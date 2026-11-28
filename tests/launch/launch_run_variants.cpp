@@ -696,78 +696,7 @@ void test_command(const Options& o)
 
     // Full end-to-end `run_alone()` execution audit: spaces, quotes, shell metacharacters,
     // `--request` (stop_at_ms + late_tolerance_ms), `--variant`, `--case`, filtered `--param`,
-    // `--disable`/`--enable`, `--strict`, `--time-policy free`, timeouts, and leading-dash config.
-    const auto extract_alone = [](const std::string& out_text) -> std::string {
-        const std::string prefix = "to see a failed run in full, run it alone: ";
-        const std::size_t pos = out_text.find(prefix);
-        require(pos != std::string::npos, "missing run_alone() line:\n" + out_text);
-        const std::size_t start = pos + prefix.size();
-        const std::size_t end = out_text.find('\n', start);
-        return end == std::string::npos ? out_text.substr(start) : out_text.substr(start, end - start);
-    };
-    const auto run_alone_cmd = [&](const std::string& cmd, bool add_json) -> Captured {
-        constexpr std::string_view kProg = "vehicle_sil_launch ";
-        require(cmd.rfind(kProg, 0) == 0, "run_alone() starts with vehicle_sil_launch: " + cmd);
-#ifdef _WIN32
-        std::vector<std::string> words;
-        std::size_t i = 0;
-        while (i < cmd.size())
-        {
-            while (i < cmd.size() && cmd[i] == ' ') ++i;
-            if (i >= cmd.size()) break;
-            std::string word;
-            while (i < cmd.size() && cmd[i] != ' ')
-            {
-                if (cmd[i] == '\'')
-                {
-                    ++i;
-                    while (i < cmd.size() && cmd[i] != '\'') word.push_back(cmd[i++]);
-                    require(i < cmd.size() && cmd[i] == '\'', "unterminated single quote: " + cmd);
-                    ++i;
-                }
-                else if (cmd[i] == '\\' && i + 1 < cmd.size())
-                {
-                    ++i;
-                    word.push_back(cmd[i++]);
-                }
-                else
-                {
-                    word.push_back(cmd[i++]);
-                }
-            }
-            words.push_back(std::move(word));
-        }
-        require(words.size() >= 2 && words.front() == "vehicle_sil_launch", "unexpected words: " + cmd);
-        words.erase(words.begin());
-        if (add_json)
-        {
-            words.insert(words.begin() + 1, "--json");
-        }
-        return launch(o, words, dir);
-#else
-        const auto shell_single = [](const std::string& text) -> std::string {
-            std::string quoted = "'";
-            for (const char c : text)
-            {
-                quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
-            }
-            return quoted + "'";
-        };
-        std::string tail = cmd.substr(kProg.size());
-        if (add_json)
-        {
-            constexpr std::string_view kRun = "run ";
-            require(tail.rfind(kRun, 0) == 0, "run_alone() starts with 'run ': " + cmd);
-            tail.insert(kRun.size(), "--json ");
-        }
-        const std::string shell_cmd = shell_single(shown_path(o.launch)) + " " + tail;
-        vehicle_sil::process::CaptureOptions opts;
-        opts.timeout = scaled_timeout(120s);
-        opts.working_directory = dir;
-        return vehicle_sil::process::run_captured("/bin/sh", {"-c", shell_cmd}, opts);
-#endif
-    };
-
+    // `--disable`/`--enable`, `--strict`, `--time-policy free`, timeouts, `-h` case, and leading-dash config.
     const fs::path meta_cfg_dir = dir / "my 'cfg'";
     const fs::path meta_scn_dir = dir / "scn 'dir'";
     fs::create_directories(meta_cfg_dir);
@@ -812,7 +741,7 @@ void test_command(const Options& o)
          "--scenarios", "scn 'dir'/case $x.yaml", "scn 'dir'/other.yaml"},
         dir);
     expect_code(meta_test, 1, "test with spaces/metacharacters and all options");
-    const std::string meta_cmd = extract_alone(lf(meta_test.standard_output));
+    const std::string meta_cmd = extract_run_alone_command(lf(meta_test.standard_output));
     require(contains(meta_cmd, "--stop-at-ms 40") && contains(meta_cmd, "--late-tolerance-ms 25") &&
                 contains(meta_cmd, "--time-policy free") && contains(meta_cmd, "--strict") &&
                 contains(meta_cmd, "--disable Extra") && contains(meta_cmd, "--enable Body") &&
@@ -822,7 +751,7 @@ void test_command(const Options& o)
                 !contains(meta_cmd, "other_only"),
             "meta run_alone() contains all applicable options and omits other_only:\n" + meta_cmd);
 
-    const Captured meta_rerun = run_alone_cmd(meta_cmd, /*add_json=*/true);
+    const Captured meta_rerun = run_generated_alone_command(o, meta_cmd, dir, /*add_json=*/true);
     // `--stop-at-ms 40` from `--request` stops the 200 ms scenario early -> run exit code 5 (incomplete).
     expect_code(meta_rerun, 5, "executing meta run_alone() reproduces stop_at_ms incomplete exit 5");
     const std::string meta_json = lf(meta_rerun.standard_output);
@@ -844,14 +773,42 @@ void test_command(const Options& o)
     const Captured dash_test = launch(
         o, {"test", "--scenarios", "scn/c_fails.yaml", "--", "-dash 'sim'.yaml"}, dir);
     expect_code(dash_test, 1, "test with leading-dash config filename");
-    const std::string dash_cmd = extract_alone(lf(dash_test.standard_output));
+    const std::string dash_cmd = extract_run_alone_command(lf(dash_test.standard_output));
     require(contains(dash_cmd, " -- '-dash '\\''sim'\\''.yaml'"),
             "leading-dash config placed after -- in run_alone():\n" + dash_cmd);
-    const Captured dash_rerun = run_alone_cmd(dash_cmd, /*add_json=*/true);
+    const Captured dash_rerun = run_generated_alone_command(o, dash_cmd, dir, /*add_json=*/true);
     expect_code(dash_rerun, 1, "executing leading-dash run_alone() reproduces failure (not exit 4 usage)");
     require(contains(lf(dash_rerun.standard_output), "\"file\": \"-dash 'sim'.yaml\"") &&
                 contains(lf(dash_rerun.standard_output), "\"result\": \"failed\""),
             "leading-dash run_alone() JSON:\n" + dash_rerun.standard_output);
+
+    // Regression: a scenario case named `-h` must reproduce exit 1 via `run_alone()` (not print help and exit 0).
+    fs::create_directories(dir / "scn_dash_h");
+    write_file(dir / "scn_dash_h" / "case_h.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "params: { target: 5 }\n"
+               "cases:\n"
+               "  \"-h\": { params: { target: 4 } }\n"
+               "steps:\n"
+               "  - set: { Body.body.fill: \"${target}\" }\n"
+               "  - after_ms: 20\n"
+               "    expect: { Body.body.fill: 5 }\n");
+    const Captured dash_h_test = launch(
+        o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn_dash_h/case_h.yaml"}, dir);
+    expect_code(dash_h_test, 1, "test with case '-h'");
+    const std::string dash_h_cmd = extract_run_alone_command(lf(dash_h_test.standard_output));
+    require(contains(dash_h_cmd, "--case -h"), "run_alone() includes --case -h:\n" + dash_h_cmd);
+    const Captured dash_h_rerun = run_generated_alone_command(o, dash_h_cmd, dir);
+    expect_code(dash_h_rerun, 1, "executing run_alone() for case '-h' reproduces exit 1 (not exit 0 help)");
+    require(!contains(lf(dash_h_rerun.standard_output), "usage: vehicle_sil_launch") &&
+                contains(lf(dash_h_rerun.standard_output), "Body.body.fill eq 5"),
+            "run_alone() for case '-h' ran the scenario failure instead of printing help:\n" +
+                dash_h_rerun.standard_output);
+    const Captured dash_h_json = run_generated_alone_command(o, dash_h_cmd, dir, /*add_json=*/true);
+    expect_code(dash_h_json, 1, "executing run_alone() --json for case '-h'");
+    require(contains(lf(dash_h_json.standard_output), "\"case\": \"-h\"") &&
+                contains(lf(dash_h_json.standard_output), "\"result\": \"failed\""),
+            "run_alone() --json for case '-h':\n" + dash_h_json.standard_output);
 
     log("CHECK test: what ends it before its first run (usage, an unreadable file) and full run_alone() execution -> ok");
 }

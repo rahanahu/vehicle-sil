@@ -134,6 +134,13 @@ void expect_text(const std::string& actual, const std::string& expected, const s
 /// against a hang.
 Captured launch(const Options& o, const std::vector<std::string>& args, const fs::path& dir);
 
+/// Extracts the command after `to see a failed run in full, run it alone: ` from `test` text output.
+std::string extract_run_alone_command(const std::string& text);
+
+/// Executes a `run_alone()` command line (on POSIX through `/bin/sh -c` with `o.launch` substituted;
+/// on Windows via POSIX single-quote unquoting and `launch()`), optionally inserting `--json` after `run`.
+Captured run_generated_alone_command(const Options& o, const std::string& cmd, const fs::path& dir, bool add_json = false);
+
 void expect_code(const Captured& run, int code, const std::string& what);
 
 /// A stop request can be sent: always on POSIX; on Windows only with a console that the
