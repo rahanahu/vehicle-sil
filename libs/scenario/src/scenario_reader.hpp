@@ -9,6 +9,8 @@
 
 #include "vehicle_sil/scenario/scenario.hpp"
 
+#include "scenario_declaration.hpp"
+#include "vehicle_sil/scenario/detail/read_counters.hpp"
 #include "vehicle_sil/scenario/detail/scenario_csv.hpp"
 #include "vehicle_sil/scenario/detail/scenario_line.hpp"
 #include "vehicle_sil/scenario/detail/scenario_shapes.hpp"
@@ -30,12 +32,7 @@
 
 namespace vehicle_sil::scenario::reader {
 
-// kTopKeys is what the message of an unknown key shows; the reader takes each key in a branch of its own. A key with
-// a new branch must be added here too, or the JSON Schema (schema/) and its test (tests/schema), which compare with
-// the list in the message, pass without the key. (The keys of a step are taken from kStepKeys itself.)
-
-inline const std::vector<std::string> kTopKeys = {"vehicle_sil_scenario", "name", "samples", "only", "params", "cases", "inputs", "end_ms", "steps"};
-inline const std::vector<std::string> kCaseKeys = {"params", "only"};
+// kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",      "after_ms", "set",        "ramp",       "wave",
                                                    "dither",     "wait_until", "timeout_ms", "expect",  "within_ms",  "hold_for_ms",
                                                    "undersampled", "template", "params"};
@@ -240,7 +237,7 @@ private:
     void scan_steps_metadata(ryml::id_type steps_node);
 
     /// The scenario's defaults (`node`, or ryml::NONE), then the context's and chosen case's by rank.
-    void take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params = nullptr);
+    void take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params, bool& root_params_incomplete);
 
     /// Finds every "${name}" under `node` (the steps): as a whole value it stands for the
     /// parameter's value from here on (param_at()); anywhere else, or without a value, it is an
@@ -297,18 +294,7 @@ private:
 
     // --- cases & the variants the scenario/case is for ---
 
-    struct CaseDef
-    {
-        std::string name;
-        std::size_t line = 0;
-        std::vector<config::ParamValue> params{};
-        std::optional<std::vector<std::string>> only{};
-        std::size_t only_line = 0;
-    };
-
-    void read_cases(ryml::id_type node);
     const CaseDef* resolve_case_selection(ryml::id_type casesNode, bool hasTopLevelErrors, bool& skipReading);
-    std::optional<std::vector<std::string>> read_only_list(ryml::id_type node, const std::string& prefix);
     void resolve_only_and_case(ryml::id_type onlyNode, const CaseDef* chosenCase);
 
     /// A whole number of milliseconds from `least` to kMaxMillis, or empty (and an error).

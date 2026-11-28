@@ -50,7 +50,7 @@ Where to change (configuration file side, `libs/config/src/config.cpp`):
 Where to change (scenario side and around it):
 
 - How `params` is read: `read_params()` in `libs/config/include/vehicle_sil/config/detail/yaml_reader.hpp`
-- `take_params()`, `resolve_params()`, `read_cases()`, `resolve_case_selection()`, `resolve_only_and_case()`, `inspect_scenario()`, and `skip()` in `scenario.cpp`
+- `DeclarationReader` (`read_header()`, `read_cases()`, `read_only_list()`, `read_root_params()`) and `read_scenario_declaration()` in `scenario_declaration.cpp`; `take_params()`, `resolve_params()`, `resolve_case_selection()`, `resolve_only_and_case()`, `inspect_scenario()`, and `skip()` in `scenario.cpp`
 - The code that passes them on: `ScenarioContext` in `check.cpp`
 - The code that skips: `issue_step()` in `scenario_run.cpp` (`StepStatus::Skipped`)
 - Arguments: `common()` in `tools/launch/main.cpp`
@@ -80,7 +80,7 @@ Where to change:
 
 | What | Location |
 |---|---|
-| Reading and checking | `libs/scenario/src/scenario.cpp` (the file, parameters, variants, steps), `scenario_templates.cpp` (step templates, scoping, scoped paths, `call_stack`), `scenario_values.cpp` (variables and values), `scenario_waves.cpp` (waves and points), `scenario_inputs.cpp` (`inputs` and dithers). The class `Reader` is in `scenario_reader.hpp` |
+| Reading and checking | `libs/scenario/src/scenario_declaration.cpp` (top-level header, `cases:`, `only:`, root `params:`, `read_scenario_declaration()`), `scenario.cpp` (parameters, variants, case selection, steps, `inspect_scenario()`), `scenario_templates.cpp` (step templates, scoping, scoped paths, `call_stack`), `scenario_values.cpp` (variables and values), `scenario_waves.cpp` (waves and points), `scenario_inputs.cpp` (`inputs` and dithers). The class `Reader` is in `scenario_reader.hpp` |
 | Advancing the steps | `libs/scenario/src/scenario_run.cpp` |
 | Why a step failed: the conditions not met and the writes not applied, in the message and in the record (`failed.conditions[]`, `failed.writes[]`) | `libs/scenario/src/scenario_failure.cpp` (`unmet()`, `unmet_values()`, `failed_write()`, `applied_text()`, `during()`) |
 | The functions that compute `ramp` and `wave` values (implementations of `Waveform`) | `libs/scenario/src/scenario_shapes.cpp` |
@@ -222,7 +222,7 @@ Where to change (`libs/launch/include/vehicle_sil/launch/test.hpp` and `src/usec
 | Function or member | Details |
 |---|---|
 | `list_scenarios()` | How scenarios are collected from a directory, and their order |
-| `inspect_scenarios()` / `scenario::inspect_scenario()` | Lightweight case discovery and parameter usage check for `unused_params()` and `(variant, scenario, case)` expansion |
+| `inspect_scenarios()` / `scenario::read_scenario_declaration()` / `scenario::inspect_scenario()` | Declaration-only case enumeration for normal `test` (no `--case`, no CLI `--param`), and selection/expansion inspection for `--case` filtering and `unused_params()` |
 | `test_file()` | Calls `run_file()` for each run (`--case` filters cases in file order) |
 | `format_test_text()` | The command that reruns a single run takes its arguments from `TestArguments` and appends `--case` when present |
 | `format_test_json()` | `kTestFormat` |

@@ -489,6 +489,34 @@ struct ScenarioRead
 [[nodiscard]] ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog,
                                          const ScenarioContext& context = {});
 
+/// Declaration-only summary of a scenario file (top-level header, declared cases in file order,
+/// and root `params:`), read with the same authoritative grammar as `read_scenario()` without
+/// reading steps, loading templates or CSV files, or constructing the execution `Reader`.
+struct ScenarioDeclaration
+{
+    std::string name{};
+    bool has_cases = false;
+    /// Declared case names in file order (partially recovered when a sibling case entry or body
+    /// has errors).
+    std::vector<std::string> cases{};
+    /// Root `params:` declared at the top level (does not include step-only or template-forwarded
+    /// parameters).
+    std::vector<config::ParamValue> root_params{};
+    /// True when the `cases:` declaration had structural/entry errors (empty/non-map, duplicate
+    /// `cases:` or case names, invalid case name, non-map case body, duplicate/unknown keys, or
+    /// malformed per-case `params:`/`only:`).
+    bool cases_incomplete = false;
+    /// True when root `params:` was duplicated or had entry errors.
+    bool params_incomplete = false;
+    /// True when header/cases/root-params declaration reading could not finish cleanly (encoding,
+    /// YAML syntax, empty file, non-map root, anchors/aliases, wrong format version, template file,
+    /// `cases_incomplete`, or `params_incomplete`).
+    bool incomplete = false;
+    std::vector<config::Finding> findings{};
+};
+
+[[nodiscard]] ScenarioDeclaration read_scenario_declaration(std::string_view text);
+
 /// Per-case inspection result recorded by inspect_scenario() so callers do not re-parse per case.
 struct CaseInspection
 {
@@ -502,6 +530,7 @@ struct CaseInspection
 struct ScenarioInspection
 {
     bool has_cases = false;
+    bool cases_incomplete = false;
     std::vector<std::string> cases{};
     std::vector<CaseInspection> case_inspections{};
     std::vector<std::string> param_names{};

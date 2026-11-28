@@ -185,21 +185,28 @@ struct InspectedScenario
 {
     bool read_ok = false;
     bool broken = false;
-    std::string text{};
+    bool has_cases = false;
+    bool cases_incomplete = false;
+    std::vector<std::string> cases{};
     scenario::ScenarioInspection inspection{};
 };
 
+bool has_error_finding(const std::vector<config::Finding>& findings)
+{
+    return std::any_of(findings.begin(), findings.end(),
+                       [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+}
+
 bool has_inspection_error(const InspectedScenario& item)
 {
-    return !item.read_ok || item.inspection.params_incomplete ||
-           std::any_of(item.inspection.findings.begin(), item.inspection.findings.end(),
-                       [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+    return !item.read_ok || item.inspection.params_incomplete || has_error_finding(item.inspection.findings);
 }
 
 std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>& scenarios,
                                                  const std::vector<std::string>& variants,
                                                  const std::vector<config::ParamValue>& configured,
-                                                 const std::vector<config::ParamValue>& given)
+                                                 const std::vector<config::ParamValue>& given,
+                                                 bool need_full_inspection)
 {
     std::vector<InspectedScenario> out;
     out.reserve(scenarios.size());
@@ -214,23 +221,40 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
             if (in)
             {
                 item.read_ok = true;
-                item.text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-                scenario::ScenarioContext context;
-                context.variants = variants;
-                context.params = configured;
-                context.params.insert(context.params.end(), given.begin(), given.end());
-                context.params_for_many = true;
-                context.scenario_file = scenario.shown;
-                context.read_file = files_beside(path);
-                context.read_template = files_beside(path, "the template file");
-                item.inspection = scenario::inspect_scenario(item.text, context);
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (!need_full_inspection)
+                {
+                    // Normal `test` (no --case filter and no CLI --param): declaration-only header
+                    // grammar; no execution Reader, no template loading, and no CSV loading.
+                    scenario::ScenarioDeclaration decl = scenario::read_scenario_declaration(text);
+                    item.has_cases = decl.has_cases;
+                    item.cases_incomplete = decl.cases_incomplete;
+                    item.cases = std::move(decl.cases);
+                    item.broken = decl.incomplete || has_error_finding(decl.findings);
+                }
+                else
+                {
+                    scenario::ScenarioContext context;
+                    context.variants = variants;
+                    context.params = configured;
+                    context.params.insert(context.params.end(), given.begin(), given.end());
+                    context.params_for_many = true;
+                    context.scenario_file = scenario.shown;
+                    context.read_file = files_beside(path);
+                    context.read_template = files_beside(path, "the template file");
+                    item.inspection = scenario::inspect_scenario(text, context);
+                    item.has_cases = item.inspection.has_cases;
+                    item.cases_incomplete = item.inspection.cases_incomplete;
+                    item.cases = item.inspection.cases;
+                    item.broken = has_inspection_error(item);
+                }
             }
         }
         if (!item.read_ok)
         {
             item.inspection.params_incomplete = true;
+            item.broken = true;
         }
-        item.broken = has_inspection_error(item);
         out.push_back(std::move(item));
     }
     return out;
@@ -279,13 +303,15 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
             }
             continue;
         }
-        if (item.inspection.cases.empty())
+        if (item.inspection.cases.empty() || item.inspection.cases_incomplete)
         {
             return {};
         }
         if (filterCases.empty())
         {
-            if (item.inspection.params_incomplete)
+            if (item.inspection.params_incomplete ||
+                std::any_of(item.inspection.case_inspections.begin(), item.inspection.case_inspections.end(),
+                            [](const scenario::CaseInspection& c) { return c.params_incomplete || c.has_error; }))
             {
                 return {};
             }
@@ -770,19 +796,20 @@ TestReport test_file(const TestOptions& options)
     {
         configured.insert(configured.end(), config->params.begin(), config->params.end());
     }
+    const bool needFullInspection = !options.cases.empty() || !intent.params.empty();
     const std::vector<InspectedScenario> inspected =
-        inspect_scenarios(options.scenarios, file.variants, configured, intent.params);
+        inspect_scenarios(options.scenarios, file.variants, configured, intent.params, needFullInspection);
     if (!options.cases.empty())
     {
         std::vector<std::string> allCases;
         bool anyCasesUnreadable = false;
         for (const InspectedScenario& item : inspected)
         {
-            if (item.broken && item.inspection.cases.empty())
+            if ((item.broken && item.cases.empty()) || item.cases_incomplete)
             {
                 anyCasesUnreadable = true;
             }
-            for (const std::string& c : item.inspection.cases)
+            for (const std::string& c : item.cases)
             {
                 if (std::find(allCases.begin(), allCases.end(), c) == allCases.end())
                 {
@@ -835,9 +862,10 @@ TestReport test_file(const TestOptions& options)
         {
             const TestScenario& scenario = options.scenarios[si];
             const InspectedScenario& item = inspected[si];
-            if (!item.inspection.cases.empty())
+            if (!item.cases.empty())
             {
-                for (const std::string& caseName : item.inspection.cases)
+                bool matchedAny = false;
+                for (const std::string& caseName : item.cases)
                 {
                     if (options.cases.empty() ||
                         std::find(options.cases.begin(), options.cases.end(), caseName) != options.cases.end())
@@ -845,10 +873,15 @@ TestReport test_file(const TestOptions& options)
                         TestRun entry{variant, scenario.shown, TestRunResult::NotRun, "", {}};
                         entry.case_name = caseName;
                         report.runs.push_back(std::move(entry));
+                        matchedAny = true;
                     }
                 }
+                if (!matchedAny && item.cases_incomplete)
+                {
+                    report.runs.push_back(TestRun{variant, scenario.shown, TestRunResult::NotRun, "", {}});
+                }
             }
-            else if (options.cases.empty() || item.inspection.has_cases || item.broken)
+            else if (options.cases.empty() || item.has_cases || item.broken)
             {
                 report.runs.push_back(TestRun{variant, scenario.shown, TestRunResult::NotRun, "", {}});
             }
