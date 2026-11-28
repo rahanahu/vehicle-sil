@@ -345,16 +345,27 @@ void docs(const Options& o)
     replace_all(features, ",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n", "\n");
     expect_text(without_versions(features),
                 without_versions(block_after(o.docs, "<!-- vehicle_sil_launch version --json -->")), "version --json");
-    for (const std::vector<std::string>& args : {std::vector<std::string>{"version"}, {"--version"}, {"check", "--version"}})
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{"version"}, {"--version"}, {"check", "--version"}, {"run", "--version"},
+          {"serve", "--version"}, {"test", "--version"}, {"connections", "--version"}, {"version", "--version"}})
     {
         const Captured text = launch(o, args);
         expect_code(text, 0, args.front() + " (text)");
         require(text.standard_output.rfind("vehicle_sil_launch ", 0) == 0 && text.standard_output.find('\n') ==
-                                                                                   text.standard_output.size() - 1,
-                "the version is one line:\n" + text.standard_output);
+                                                                                   text.standard_output.size() - 1 &&
+                    text.standard_error.empty(),
+                "the version is one line:\n" + text.standard_output + text.standard_error);
     }
-    const Captured wrong = launch(o, {"version", "--strict"});
-    expect_code(wrong, 4, "version --strict");
+    const Captured topVersionJson = launch(o, {"--version", "--json"});
+    expect_code(topVersionJson, 0, "--version --json");
+    expect_text(topVersionJson.standard_output, version.standard_output, "--version --json matches version --json");
+    for (const std::vector<std::string>& badVersion :
+         {std::vector<std::string>{"version", "--strict"}, {"--version", "--strict"}})
+    {
+        const Captured wrong = launch(o, badVersion);
+        expect_code(wrong, 4, badVersion.front() + " --strict");
+        require(wrong.standard_output.empty(), badVersion.front() + " --strict stdout:\n" + wrong.standard_output);
+    }
     howto_copies_agree(o.docs, "check");
 }
 
@@ -603,15 +614,27 @@ void usage(const Options& o)
     const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
         const Captured run = launch(o, args);
         expect_code(run, 4, "vehicle_sil_launch " + error);
-        const bool json = std::find(args.begin(), args.end(), "--json") != args.end();
+        const bool json = !args.empty() && args.front()[0] != '-' &&
+                          std::find(args.begin() + 1, args.end(), "--json") != args.end();
         require(json ? contains(run.standard_output, "\"result\": \"usage\"") : run.standard_output.empty(),
                 "usage error, stdout: " + run.standard_output);
         const std::string err = lf(run.standard_error);
-        require(err.rfind("error: " + error + "\nusage: vehicle_sil_launch check [--json]", 0) == 0,
+        require(err.rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + err);
     };
     expect_usage({}, "no command: give check <file>, run <file>, serve <file>, test <file>, connections <file> or version");
     expect_usage({"start", "x.yaml"}, "unknown command 'start': the commands are check, run, serve, test, connections and version");
+    // Pre-command option syntax is rejected (options must follow <command>).
+    for (const std::vector<std::string>& preOpt :
+         {std::vector<std::string>{"--json", "run", "a.yaml"},
+          {"--strict", "check", "a.yaml"},
+          {"--disable", "Engine", "run", "a.yaml"},
+          {"--", "check", "a.yaml"}})
+    {
+        expect_usage(preOpt,
+                     "expected a command first: vehicle_sil_launch <command> [options] (got '" + preOpt.front() +
+                         "'; the commands are check, run, serve, test, connections and version)");
+    }
     expect_usage({"check"}, "check needs the configuration file: vehicle_sil_launch check <file>");
     expect_usage({"check", "a.yaml", "b.yaml"}, "check takes one file, not 2");
     expect_usage({"check", "a.yaml", "--bogus"}, "unknown option --bogus");
@@ -668,20 +691,62 @@ void usage(const Options& o)
     const Captured version = launch(o, {"version", "--json"});
     expect_code(version, 0, "vehicle_sil_launch version --json");
     const bool hasControlServer = contains(version.standard_output, "\"control-server\"");
-    for (const std::vector<std::string>& args : {std::vector<std::string>{"--help"}, {"check", "x.yaml", "-h"}})
+    // Top-level --help / -h.
+    for (const std::vector<std::string>& args : {std::vector<std::string>{"--help"}, {"-h"}})
     {
         const Captured help = launch(o, args);
-        expect_code(help, 0, "vehicle_sil_launch --help");
-        require(lf(help.standard_output).rfind("usage: vehicle_sil_launch check [--json]", 0) == 0 && help.standard_error.empty() &&
-                    contains(help.standard_output, "[--time-policy realtime|free] [--request <file>]\n") &&
-                    contains(lf(help.standard_output),
-                             "[--stop-at-ms <ms>] [--late-tolerance-ms <ms>]\n"
-                             "                                [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]\n") &&
-                    contains(help.standard_output, "\n  --time-policy realtime|free the time of a run that is connected outside") &&
-                    contains(help.standard_output, "VEHICLE_SIL_BUILD_CONTROL_SERVER=ON") != hasControlServer,
-                "--help wrote:\n" + help.standard_output + help.standard_error);
+        expect_code(help, 0, "vehicle_sil_launch " + args.front());
+        const std::string out = lf(help.standard_output);
+        require(out.rfind("Usage: vehicle_sil_launch <command> [options]\n", 0) == 0 && help.standard_error.empty() &&
+                    contains(out, "  check <file>") && contains(out, "  run <config>") &&
+                    contains(out, "  test <file>") && contains(out, "  serve <file>") &&
+                    contains(out, "  connections <file>") && contains(out, "  version") &&
+                    contains(out, "vehicle_sil_launch <command> --help"),
+                "top-level --help wrote:\n" + out + help.standard_error);
     }
-    // With --json, a wrong command line is JSON on stdout too.
+    // Redesigned run --help / -h: 3 copy-pasteable examples at the top from build/<preset>/examples/ecu_main,
+    // followed by purpose-grouped guidance, latest recording options, and --request vs RunHost boundaries.
+    for (const std::vector<std::string>& args : {std::vector<std::string>{"run", "--help"}, {"run", "-h"}})
+    {
+        const Captured help = launch(o, args);
+        expect_code(help, 0, "vehicle_sil_launch run " + args.back());
+        const std::string out = lf(help.standard_output);
+        const auto posQuick = out.find("Quick start (from build/<preset>/examples/ecu_main");
+        const auto posStop = out.find("  vehicle_sil_launch run simulation.yaml --stop-at-ms 1000\n");
+        const auto posScn = out.find("  vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml\n");
+        const auto posReq = out.find("  vehicle_sil_launch run simulation.yaml --request requests/throttle_step.json\n");
+        const auto posPurpose = out.find("More by purpose:\n");
+        const auto posHost = out.find("Host, control & diagnostics options");
+        require(out.rfind("Usage: vehicle_sil_launch run [options] [--] <config>\n", 0) == 0 && help.standard_error.empty() &&
+                    posQuick != std::string::npos && posStop != std::string::npos && posScn != std::string::npos &&
+                    posReq != std::string::npos && posPurpose != std::string::npos && posHost != std::string::npos &&
+                    posQuick < posStop && posStop < posScn && posScn < posReq && posReq < posPurpose && posPurpose < posHost &&
+                    contains(out, "--timeline <file>") && contains(out, "--record <participant>.<variable>") &&
+                    contains(out, "--record-events") && contains(out, "--record-can") &&
+                    contains(out, "--record-after-fail-ms <ms>") && contains(out, "--late-tolerance-ms <ms>") &&
+                    contains(out, "--request <file>") && contains(out, "after_scenario") &&
+                    !contains(out, "--after-scenario") &&
+                    contains(out, "VEHICLE_SIL_BUILD_CONTROL_SERVER=ON") != hasControlServer,
+                "run --help wrote:\n" + out + help.standard_error);
+    }
+    // Per-command --help / -h for check, serve, test, connections, version (serve must emit no NDJSON hello).
+    for (const auto& [args, prefix] : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"check", "--help"}, "Usage: vehicle_sil_launch check "},
+             {{"check", "x.yaml", "-h"}, "Usage: vehicle_sil_launch check "},
+             {{"serve", "--help"}, "Usage: vehicle_sil_launch serve "},
+             {{"serve", "-h"}, "Usage: vehicle_sil_launch serve "},
+             {{"test", "--help"}, "Usage: vehicle_sil_launch test "},
+             {{"test", "x.yaml", "--scenarios", "s.yaml", "--help"}, "Usage: vehicle_sil_launch test "},
+             {{"connections", "--help"}, "Usage: vehicle_sil_launch connections "},
+             {{"version", "--help"}, "Usage: vehicle_sil_launch version "}})
+    {
+        const Captured help = launch(o, args);
+        expect_code(help, 0, args.front() + " --help");
+        const std::string out = lf(help.standard_output);
+        require(out.rfind(prefix, 0) == 0 && help.standard_error.empty() && !contains(out, "\"event\":\"hello\""),
+                args.front() + " --help wrote:\n" + out + help.standard_error);
+    }
+    // With --json, a wrong command line is JSON on stdout too, retaining target `file`.
     const Captured json = launch(o, {"check", "--json", "a.yaml", "--bogus"});
     expect_code(json, 4, "vehicle_sil_launch check --json --bogus");
     // The file is known from the arguments: the JSON names it.
@@ -689,16 +754,44 @@ void usage(const Options& o)
                 contains(json.standard_output, "\n      \"code\": \"usage\",\n") &&
                 contains(json.standard_output, "\"message\": \"unknown option --bogus\""),
             "check --json --bogus wrote:\n" + json.standard_output);
+    // Value options before the file do not hide target `file` on parse failure across commands.
+    for (const auto& [args, what] : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"check", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "check --json --variant fast a.yaml --bogus"},
+             {{"run", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "run --json --variant fast a.yaml --bogus"},
+             {{"test", "--json", "a.yaml", "--scenarios", "s1.yaml", "s2.yaml", "--bogus"},
+              "test --json a.yaml --scenarios s1.yaml s2.yaml --bogus"}})
+    {
+        const Captured parseFail = launch(o, args);
+        expect_code(parseFail, 4, what);
+        require(contains(parseFail.standard_output, "\n  \"file\": \"a.yaml\",\n  \"result\": \"usage\",\n") &&
+                    contains(parseFail.standard_output, "\"message\": \"unknown option --bogus\""),
+                what + " wrote:\n" + parseFail.standard_output);
+    }
+    // serve --once with invalid arguments preserves hello -> result NDJSON ordering and target file.
+    {
+        const Captured serveBad = launch(o, {"serve", "--once", "--bogus", "a.yaml"});
+        expect_code(serveBad, 4, "serve --once --bogus a.yaml");
+        const std::string out = lf(serveBad.standard_output);
+        const auto posHello = out.find("\"event\":\"hello\"");
+        const auto posResult = out.find("\"event\":\"result\"");
+        require(posHello != std::string::npos && posResult != std::string::npos && posHello < posResult &&
+                    contains(out, "\"file\":\"a.yaml\"") && contains(out, "\"result\":\"usage\"") &&
+                    contains(out, "\"launcher_ends\":true") &&
+                    contains(lf(serveBad.standard_error), "usage: vehicle_sil_launch serve "),
+                "serve --once --bogus a.yaml wrote:\n" + out + serveBad.standard_error);
+    }
     // Two files: which one is meant is not known, so no file.
     const Captured twoFiles = launch(o, {"check", "--json", "a.yaml", "b.yaml"});
     expect_code(twoFiles, 4, "vehicle_sil_launch check --json a.yaml b.yaml");
     require(contains(twoFiles.standard_output, "\n  \"file\": null,\n  \"result\": \"usage\",\n"),
             "check --json a.yaml b.yaml wrote:\n" + twoFiles.standard_output);
-    // After "--", a name that starts with '-' is the file.
+    // After "--", a name that starts with '-' is the file, not an option; "-h" as a value of --case is not help.
     const Captured dashed = launch(o, {"check", "--", "-h"});
     expect_code(dashed, 3, "vehicle_sil_launch check -- -h");
     require(dashed.standard_output.rfind("error: -h: the file does not exist", 0) == 0,
             "check -- -h wrote:\n" + dashed.standard_output);
+    expect_usage({"check", "--case", "-h", "a.yaml"},
+                 "--case chooses a case of a scenario: give --scenario <file> too, or leave --case out");
 
     // Unselected case preserves prior configuration/scenario errors, warnings, and notes in CLI and --json.
     {
@@ -914,7 +1007,7 @@ void request(const Options& o)
         require(json ? contains(run.standard_output, "\"result\": \"usage\"") && contains(run.standard_output, json_string(error))
                      : run.standard_output.empty(),
                 "usage error, stdout: " + run.standard_output);
-        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch check [--json]", 0) == 0,
+        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
     };
     const std::string absent = shown_path(o.work_dir / "bench" / "absent.json");
@@ -948,7 +1041,8 @@ void request(const Options& o)
         require(synErr.rfind("error: " + badSyntax + ", line ", 0) == 0 &&
                     !contains(synErr, badSyntax + ":") &&
                     !contains(synErr, "[usage]") &&
-                    contains(synErr, "\n    "),
+                    contains(synErr, ": syntax error: ") &&
+                    contains(synErr, "\nusage: vehicle_sil_launch check "),
                 "check --request syntax error stderr:\n" + synErr);
     }
     expect_usage({"check", "--request", "", config}, "--request needs a request file: --request <file>.json");
@@ -1023,10 +1117,15 @@ void request(const Options& o)
     // test accepts only the shared timing fields of a request file.
     expect_usage({"test", config, "--request", bench, "--scenarios", shown_path(dir / "scenarios")},
                  "test --request takes only stop_at_ms and late_tolerance_ms; it selects its own runs");
-    // --help has the option.
-    const Captured help = launch(o, {"--help"});
-    require(contains(help.standard_output, "\n  --request <file>            check, run, connections: what to run, from the request file <file>"),
-            "--help wrote:\n" + help.standard_output);
+    // run --help and check --help describe --request.
+    const Captured runHelp = launch(o, {"run", "--help"});
+    expect_code(runHelp, 0, "run --help");
+    require(contains(runHelp.standard_output, "\n  --request <file>"),
+            "run --help wrote:\n" + runHelp.standard_output);
+    const Captured checkHelp = launch(o, {"check", "--help"});
+    expect_code(checkHelp, 0, "check --help");
+    require(contains(checkHelp.standard_output, "\n  --request <file>"),
+            "check --help wrote:\n" + checkHelp.standard_output);
     log("CHECK --request: as the arguments, an argument wins, the scenario beside the configuration, usage errors -> ok");
 }
 
@@ -1078,7 +1177,7 @@ void enabled(const Options& o)
                              contains(run.standard_output, "\"message\": \"" + error + "\"")
                        : run.standard_output.empty(),
                 "usage error, stdout: " + run.standard_output);
-        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch check [--json]", 0) == 0,
+        require(lf(run.standard_error).rfind("error: " + error + "\nusage: vehicle_sil_launch ", 0) == 0,
                 "for the error '" + error + "' vehicle_sil_launch wrote:\n" + run.standard_error);
     };
     expect_usage({"check", c, "--disable", "logger"},

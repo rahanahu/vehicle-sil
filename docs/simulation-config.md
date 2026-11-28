@@ -917,6 +917,8 @@ vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [-
 vehicle_sil_launch version [--json]
 ```
 
+Always pass the command first (`vehicle_sil_launch <command> [options]`); options placed before `<command>` (other than top-level `--help`, `-h`, and `--version`) are rejected with exit code 4. Run `vehicle_sil_launch <command> --help` for command-specific options and examples (for example, `vehicle_sil_launch run --help`).
+
 `connections` lists where each network of the file can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-run.md](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)).
 
 `test` runs each scenario once for each variant and shows all results in one table (see "Running several scenarios (`vehicle_sil_launch test`)" in [simulation-run.md](simulation-run.md#running-several-scenarios-vehicle_sil_launch-test)).
@@ -970,8 +972,8 @@ The usage above shows which commands accept each option. The Condition column of
 | `--enable <name>` | | Enables participant `<name>` again (same as `enabled: true`; can be repeated). |
 | `--manual <name>` | | You start participant `<name>` yourself (same as `manual: true`; can be repeated). |
 | `--` | | Everything after it is the file name (for names that start with `-`). |
-| `--help`, `-h` | | Writes the usage to stdout and exits with 0 (anywhere before `--`). |
-| `--version` | | Same as `version` (anywhere before `--`). |
+| `--help`, `-h` | | Writes top-level or per-command usage to stdout and exits with 0 (before `--`). |
+| `--version` | | Same as `version` (top-level `--version [--json]` or after `<command>`, before `--`). |
 
 Notes on individual options:
 
@@ -1041,7 +1043,7 @@ When each exit code occurs:
 | 3 | The configuration file does not exist, a syntax error, an unknown format version and so on. |
 | 3 | Also when `run` cannot set up the registry or the controller. |
 | 3 | Also when the result cannot be written to stdout, and on an unexpected failure of `vehicle_sil_launch` itself. |
-| 4 | The error and the usage go to stderr (the table below lists the cases). |
+| 4 | The error and a concise usage hint go to stderr (the table below lists the cases). |
 | 5 | For `run`, when the requested stop time, `{"command":"stop"}` or `Stop` from a Control Server client stopped a scenario before its end and nothing else was wrong. |
 | 130 | Ctrl+C and other signals, the end of stdin, a closed stdout. |
 
@@ -1051,7 +1053,7 @@ The following give exit code 4:
 
 | Applies to | Usage error |
 |---|---|
-| Every command | An unknown command or option |
+| Every command | Missing command, an option placed before `<command>`, or an unknown command or option |
 | Every command | No configuration file name, or 2 or more files |
 | Every command | An option given twice (`--disable` and `--enable` can be repeated) |
 | Every command | `--describe-timeout-ms` without a value |

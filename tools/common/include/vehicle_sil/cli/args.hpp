@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -50,10 +51,10 @@ public:
 class Args
 {
 public:
-    Args(const std::vector<std::string>& arguments, std::initializer_list<std::string_view> value_options,
-         std::initializer_list<std::string_view> flags, std::initializer_list<std::string_view> repeatable = {})
+    Args(const std::vector<std::string>& arguments, std::span<const std::string_view> value_options,
+         std::span<const std::string_view> flags, std::span<const std::string_view> repeatable = {})
     {
-        const auto known = [](std::initializer_list<std::string_view> names, std::string_view name) {
+        const auto known = [](std::span<const std::string_view> names, std::string_view name) {
             return std::find(names.begin(), names.end(), name) != names.end();
         };
         bool optionsEnded = false;
@@ -100,6 +101,14 @@ public:
             }
             values_[key] = arguments[++i];
         }
+    }
+
+    Args(const std::vector<std::string>& arguments, std::initializer_list<std::string_view> value_options,
+         std::initializer_list<std::string_view> flags, std::initializer_list<std::string_view> repeatable = {})
+        : Args(arguments, std::span<const std::string_view>(value_options.begin(), value_options.size()),
+               std::span<const std::string_view>(flags.begin(), flags.size()),
+               std::span<const std::string_view>(repeatable.begin(), repeatable.size()))
+    {
     }
 
     Args(int argc, char** argv)
