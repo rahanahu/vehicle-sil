@@ -187,6 +187,7 @@ void DeclarationReader::read_cases(ryml::id_type node, ParsedDeclaration& out)
                 const std::string prefix = "case '" + def.name + "': ";
                 if (!first_occurrence(caseSeen, propKey, prop, prefix))
                 {
+                    out.cases_incomplete = true;
                     continue;
                 }
                 if (propKey == "params")
@@ -203,10 +204,15 @@ void DeclarationReader::read_cases(ryml::id_type node, ParsedDeclaration& out)
                 {
                     def.only_line = doc().line(prop);
                     def.only = read_only_list(prop, prefix);
+                    if (!def.only)
+                    {
+                        out.cases_incomplete = true;
+                    }
                 }
                 else
                 {
                     unknown_key(prop, propKey, prefix, kCaseKeys);
+                    out.cases_incomplete = true;
                 }
             }
         }
@@ -253,6 +259,14 @@ ParsedDeclaration DeclarationReader::read_header()
         const std::string key = config::detail::to_string(tree().key(child));
         if (!first_occurrence(seen, key, child))
         {
+            if (key == "cases")
+            {
+                out.cases_incomplete = true;
+            }
+            else if (key == "params")
+            {
+                out.params_incomplete = true;
+            }
             continue;
         }
         if (key == "params")
@@ -398,13 +412,15 @@ ScenarioDeclaration read_scenario_declaration(std::string_view text)
     out.name = std::move(decl.name);
     out.has_cases = decl.has_cases;
     out.cases = std::move(decl.case_names);
-    out.incomplete = decl.aborted || decl.cases_incomplete;
+    out.cases_incomplete = decl.cases_incomplete;
+    out.params_incomplete = decl.params_incomplete;
     if (!decl.aborted && decl.params_node != ryml::NONE)
     {
         bool paramsError = false;
         out.root_params = declReader.read_root_params(decl.params_node, paramsError);
-        out.incomplete = out.incomplete || paramsError;
+        out.params_incomplete = out.params_incomplete || paramsError;
     }
+    out.incomplete = decl.aborted || out.cases_incomplete || out.params_incomplete;
     return out;
 }
 

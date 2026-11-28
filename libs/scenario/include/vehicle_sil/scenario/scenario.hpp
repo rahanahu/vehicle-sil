@@ -502,9 +502,15 @@ struct ScenarioDeclaration
     /// Root `params:` declared at the top level (does not include step-only or template-forwarded
     /// parameters).
     std::vector<config::ParamValue> root_params{};
+    /// True when the `cases:` declaration had structural/entry errors (empty/non-map, duplicate
+    /// `cases:` or case names, invalid case name, non-map case body, duplicate/unknown keys, or
+    /// malformed per-case `params:`/`only:`).
+    bool cases_incomplete = false;
+    /// True when root `params:` was duplicated or had entry errors.
+    bool params_incomplete = false;
     /// True when header/cases/root-params declaration reading could not finish cleanly (encoding,
     /// YAML syntax, empty file, non-map root, anchors/aliases, wrong format version, template file,
-    /// or malformed `cases:` or root `params:`).
+    /// `cases_incomplete`, or `params_incomplete`).
     bool incomplete = false;
     std::vector<config::Finding> findings{};
 };

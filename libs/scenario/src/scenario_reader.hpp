@@ -237,7 +237,7 @@ private:
     void scan_steps_metadata(ryml::id_type steps_node);
 
     /// The scenario's defaults (`node`, or ryml::NONE), then the context's and chosen case's by rank.
-    void take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params = nullptr);
+    void take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params, bool& root_params_incomplete);
 
     /// Finds every "${name}" under `node` (the steps): as a whole value it stands for the
     /// parameter's value from here on (param_at()); anywhere else, or without a value, it is an

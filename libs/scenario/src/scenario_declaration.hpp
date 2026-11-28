@@ -43,6 +43,7 @@ struct ParsedDeclaration
     bool has_steps = false;
     bool has_cases = false;
     bool cases_incomplete = false;
+    bool params_incomplete = false;
     bool has_top_level_errors = false;
 
     std::string name{};

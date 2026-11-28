@@ -1164,4 +1164,58 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
         // 1 template read during inspect_scenario (shared across all 3 cases) + 1 during s2/alpha check.
         CHECK(counters.template_reads >= std::size_t{1});
     }
+
+    // 5. B3: single-file `test --case <unmatched>` on partially broken `cases:` exits 1 (not 4)
+    //    and surfaces the broken case entry in the table.
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.scenarios = {{"s3_partial.yaml"}};
+        opts.cases = {"unmatched"};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK_EQ(rep.runs.size(), std::size_t{1});
+        CHECK(rep.runs[0].scenario == "s3_partial.yaml" && rep.runs[0].case_name.empty() &&
+              rep.runs[0].result == TestRunResult::Failed && rep.runs[0].run &&
+              std::any_of(rep.runs[0].run->check.findings.begin(), rep.runs[0].run->check.findings.end(),
+                          [](const Finding& f) {
+                              return f.severity == Severity::Error &&
+                                     f.message.find("case 'bad' must be a mapping") != std::string::npos;
+                          }));
+    }
+
+    // 6. B1 & B2: malformed/duplicate root `params:`, duplicate `cases:`, duplicate per-case `params:`,
+    //    malformed per-case `only:`, unknown per-case key, and filterless broken case param never
+    //    falsely fail CLI `--param bogus=1` as unused (exit 4); all exit 1 and surface the file error.
+    write(dir / "b1_bad_params.yaml", "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b1_dup_params.yaml",
+          "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b2_dup_cases.yaml",
+          "vehicle_sil_scenario: 1\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b2_dup_cparams.yaml",
+          "vehicle_sil_scenario: 1\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b2_bad_conly.yaml",
+          "vehicle_sil_scenario: 1\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b2_unknown_ckey.yaml",
+          "vehicle_sil_scenario: 1\ncases:\n  a: { unknown_ckey: 1 }\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "b2_case_typo_param.yaml",
+          "vehicle_sil_scenario: 1\nparams: { x: 1 }\n"
+          "cases:\n  good: { params: { x: 5 } }\n  bad: { params: { typo: 99 } }\n"
+          "steps:\n  - set: { Engine.level: \"${x}\" }\n");
+    for (const std::string& file : std::vector<std::string>{
+             "b1_bad_params.yaml", "b1_dup_params.yaml", "b2_dup_cases.yaml", "b2_dup_cparams.yaml",
+             "b2_bad_conly.yaml", "b2_unknown_ckey.yaml", "b2_case_typo_param.yaml"})
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.scenarios = {{file}};
+        opts.request.intent.params = {ParamValue{"bogus", "1", false, ParamSource::CommandLine, 0, true}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK(!rep.runs.empty());
+        CHECK(std::any_of(rep.runs.begin(), rep.runs.end(),
+                          [](const TestRun& r) { return r.result == TestRunResult::Failed; }));
+    }
 }

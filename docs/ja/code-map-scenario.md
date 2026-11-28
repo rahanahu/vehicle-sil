@@ -50,7 +50,7 @@
 変える場所（シナリオの側とその周り）:
 
 - `params` の読み方: `libs/config/include/vehicle_sil/config/detail/yaml_reader.hpp` の `read_params()`
-- `scenario.cpp` の `take_params()`、`resolve_params()`、`read_cases()`、`resolve_case_selection()`、`resolve_only_and_case()`、`inspect_scenario()`、`skip()`
+- `scenario_declaration.cpp` の `DeclarationReader`（`read_header()`、`read_cases()`、`read_only_list()`、`read_root_params()`）と `read_scenario_declaration()`、`scenario.cpp` の `take_params()`、`resolve_params()`、`resolve_case_selection()`、`resolve_only_and_case()`、`inspect_scenario()`、`skip()`
 - 渡すコード: `check.cpp` の `ScenarioContext`
 - スキップするコード: `scenario_run.cpp` の `issue_step()`（`StepStatus::Skipped`）
 - 引数: `tools/launch/main.cpp` の `common()`
@@ -80,7 +80,7 @@
 
 | 内容 | 場所 |
 |---|---|
-| 読み方と照合 | `libs/scenario/src/scenario.cpp`（ファイル、パラメーター、variant、手順）、`scenario_templates.cpp`（手順テンプレート、スコープ、相対パス検証、`call_stack`）、`scenario_values.cpp`（変数と値）、`scenario_waves.cpp`（波形と点）、`scenario_inputs.cpp`（`inputs` と dither）。クラス `Reader` は `scenario_reader.hpp` |
+| 読み方と照合 | `libs/scenario/src/scenario_declaration.cpp`（最上位ヘッダー、`cases:`、`only:`、ルート `params:`、`read_scenario_declaration()`）、`scenario.cpp`（パラメーター、variant、ケース選択、手順、`inspect_scenario()`）、`scenario_templates.cpp`（手順テンプレート、スコープ、相対パス検証、`call_stack`）、`scenario_values.cpp`（変数と値）、`scenario_waves.cpp`（波形と点）、`scenario_inputs.cpp`（`inputs` と dither）。クラス `Reader` は `scenario_reader.hpp` |
 | 手順を進める処理 | `libs/scenario/src/scenario_run.cpp` |
 | 手順が失敗した理由: 満たさなかった条件と、反映されなかった書き込み。メッセージと記録（`failed.conditions[]`、`failed.writes[]`）の両方 | `libs/scenario/src/scenario_failure.cpp`（`unmet()`、`unmet_values()`、`failed_write()`、`applied_text()`、`during()`） |
 | `ramp` と `wave` の値を計算する関数（`Waveform` の実装） | `libs/scenario/src/scenario_shapes.cpp` |
@@ -222,7 +222,7 @@
 | 関数など | 内容 |
 |---|---|
 | `list_scenarios()` | ディレクトリからのシナリオの集め方と順 |
-| `inspect_scenarios()` / `scenario::inspect_scenario()` | `unused_params()` と `(variant, scenario, case)` 展開のための軽量ケース・パラメーター検査 |
+| `inspect_scenarios()` / `scenario::read_scenario_declaration()` / `scenario::inspect_scenario()` | 通常の `test`（`--case` / CLI `--param` なし）向けの宣言のみケース列挙と、`--case` 絞り込み・`unused_params()` 向けの選択・展開検査 |
 | `test_file()` | 組ごとに `run_file()` を呼ぶ（`--case` はファイル順でケースを絞り込む） |
 | `format_test_text()` | 1 組だけを実行し直すコマンドに並べる引数は `TestArguments` で、ケース実行時は `--case` を付ける |
 | `format_test_json()` | `kTestFormat` |

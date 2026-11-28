@@ -6166,8 +6166,37 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
 
         const ScenarioDeclaration badParams = read_scenario_declaration(
             "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n");
-        CHECK(!badParams.has_cases && badParams.incomplete);
+        CHECK(!badParams.has_cases && !badParams.cases_incomplete && badParams.params_incomplete && badParams.incomplete);
         CHECK(lines(badParams.findings).find("params must be a mapping") != std::string::npos);
+
+        // B1: malformed and duplicate root `params:` set params_incomplete and suppress false unused CLI `--param` errors.
+        for (const std::string& badRootParams : std::vector<std::string>{
+                 "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 1\nparams: { \"1bad\": 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
+        {
+            const ScenarioDeclaration d = read_scenario_declaration(badRootParams);
+            CHECK(d.params_incomplete && d.incomplete && !d.cases_incomplete);
+            ScenarioContext cliCtx;
+            cliCtx.params = {ParamValue{"bogus", "1", false, ParamSource::CommandLine, 0, true}};
+            const ScenarioRead r = read_scenario(badRootParams, catalog(), cliCtx);
+            CHECK(r.params_incomplete);
+            CHECK(r.usage_errors.empty());
+        }
+
+        // B2: duplicate top-level `cases:`, duplicate per-case `params:`, malformed per-case `only:`,
+        // and unknown keys inside a case all mark `cases_incomplete`.
+        for (const std::string& badCasesDecl : std::vector<std::string>{
+                 "vehicle_sil_scenario: 1\ncases: { a: {} }\ncases: { b: {} }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 1\ncases:\n  a:\n    params: { x: 1 }\n    params: { y: 2 }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 1\ncases:\n  a: { only: [] }\nsteps:\n  - set: { Body.level: 1 }\n",
+                 "vehicle_sil_scenario: 1\ncases:\n  a: { bogus_key: 1 }\nsteps:\n  - set: { Body.level: 1 }\n"})
+        {
+            const ScenarioDeclaration d = read_scenario_declaration(badCasesDecl);
+            CHECK(d.has_cases && d.cases_incomplete && d.incomplete);
+            const ScenarioInspection i = inspect_scenario(badCasesDecl);
+            CHECK(i.has_cases && i.cases_incomplete && i.params_incomplete);
+        }
     }
 
     // 5. inspect_scenario() uses the declaration header without a redundant dummy unselected Reader

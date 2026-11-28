@@ -161,7 +161,8 @@ void Reader::read()
     cases_ = std::move(decl.cases);
     out_.cases = decl.case_names;
     scenario_.cases = std::move(decl.case_names);
-    if (cases_incomplete_)
+    bool rootParamsIncomplete = decl.params_incomplete;
+    if (cases_incomplete_ || rootParamsIncomplete)
     {
         out_.params_incomplete = true;
     }
@@ -177,7 +178,11 @@ void Reader::read()
     const CaseDef* chosenCase = resolve_case_selection(casesNode, hasTopLevelErrors, skipReading);
     // The steps last, wherever the file has them: they use the parameters, and are read only
     // for a variant the scenario is for.
-    take_params(paramsNode, chosenCase != nullptr ? &chosenCase->params : nullptr);
+    take_params(paramsNode, chosenCase != nullptr ? &chosenCase->params : nullptr, rootParamsIncomplete);
+    if (rootParamsIncomplete)
+    {
+        out_.params_incomplete = true;
+    }
     resolve_only_and_case(onlyNode, chosenCase);
     // The inputs before the steps, wherever the file has them: what they declare is there
     // from the start. (Both are looked through for parameters before either is read.)
@@ -200,7 +205,7 @@ void Reader::read()
                       std::to_string(min_end_ms_) + " ms): raise end_ms or shorten the steps");
         }
         check_dithers();
-        if (caller_template_params_incomplete_)
+        if (caller_template_params_incomplete_ || rootParamsIncomplete || cases_incomplete_)
         {
             out_.params_incomplete = true;
         }
@@ -277,14 +282,20 @@ void Reader::read()
     }
 }
 
-void Reader::take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params)
+void Reader::take_params(ryml::id_type node, const std::vector<config::ParamValue>* case_params,
+                         bool& root_params_incomplete)
 {
     if (node != ryml::NONE)
     {
-        for (config::ParamValue& param : read_params(node, "", config::ParamSource::Scenario))
+        bool hadErrors = false;
+        for (config::ParamValue& param : DeclarationReader(doc(), out_.findings).read_root_params(node, hadErrors))
         {
             const std::string rootName = param.name;
             scope().params.push_back(Known{std::move(param), true, false, rootName});
+        }
+        if (hadErrors)
+        {
+            root_params_incomplete = true;
         }
     }
     const auto merge_param = [this](const config::ParamValue& param) {
@@ -766,7 +777,7 @@ const CaseDef* Reader::resolve_case_selection(ryml::id_type casesNode, bool hasT
     skipReading = false;
     if (casesNode != ryml::NONE)
     {
-        if (cases_.empty() || (cases_incomplete_ && !context_.case_name))
+        if (cases_.empty() || (cases_incomplete_ && !context_.case_name && context_.params_for_many))
         {
             skipReading = true;
             out_.params_incomplete = true;

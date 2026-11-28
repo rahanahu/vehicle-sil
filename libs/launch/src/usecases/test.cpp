@@ -228,7 +228,7 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
                     // grammar; no execution Reader, no template loading, and no CSV loading.
                     scenario::ScenarioDeclaration decl = scenario::read_scenario_declaration(text);
                     item.has_cases = decl.has_cases;
-                    item.cases_incomplete = decl.incomplete;
+                    item.cases_incomplete = decl.cases_incomplete;
                     item.cases = std::move(decl.cases);
                     item.broken = decl.incomplete || has_error_finding(decl.findings);
                 }
@@ -309,7 +309,9 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
         }
         if (filterCases.empty())
         {
-            if (item.inspection.params_incomplete)
+            if (item.inspection.params_incomplete ||
+                std::any_of(item.inspection.case_inspections.begin(), item.inspection.case_inspections.end(),
+                            [](const scenario::CaseInspection& c) { return c.params_incomplete || c.has_error; }))
             {
                 return {};
             }
@@ -792,7 +794,7 @@ TestReport test_file(const TestOptions& options)
         bool anyCasesUnreadable = false;
         for (const InspectedScenario& item : inspected)
         {
-            if (item.broken && item.cases.empty())
+            if ((item.broken && item.cases.empty()) || item.cases_incomplete)
             {
                 anyCasesUnreadable = true;
             }

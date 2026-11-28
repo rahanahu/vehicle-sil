@@ -1719,6 +1719,63 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
         CHECK(std::any_of(res.findings.begin(), res.findings.end(),
                           [](const Finding& f) { return f.code == "unknown-key"; }));
     }
+
+    // O1 Option A regression: direct `check` on partially broken `cases:` without `--case` keeps
+    // exit 4 (`usage`), preserves prior config + `cases:` findings, and returns GUI metadata.
+    {
+        {
+            std::ofstream out(dir / "partial_cases_tpl.yaml", std::ios::binary);
+            out << "vehicle_sil_scenario: 1\n"
+                   "params: { lvl: 10 }\n"
+                   "cases:\n"
+                   "  good: { only: [small], params: { lvl: 0 } }\n"
+                   "  bad: 123\n"
+                   "  after: { params: { lvl: 50 } }\n"
+                   "steps:\n"
+                   "  - template: templates/meta_step.yaml\n"
+                   "    params: { lvl: \"${lvl}\" }\n";
+        }
+        RunRequest partialReq;
+        partialReq.host.config = "sim.yaml";
+        partialReq.intent.variant = "small";
+        partialReq.intent.scenario = "partial_cases_tpl.yaml";
+        const Checked res = check_file(partialReq);
+        CHECK(res.usage);
+        CHECK_EQ(check_exit_code(res), 4);
+        CHECK(res.scenario.has_value());
+        CHECK((res.scenario->cases == std::vector<std::string>{"good", "bad", "after"}));
+        CHECK_EQ(res.scenario->case_details.size(), std::size_t{3});
+        CHECK_EQ(res.scenario->param_meta.size(), std::size_t{1});
+        CHECK(res.scenario->param_meta[0].name == "lvl" && res.scenario->param_meta[0].type == "integer");
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(),
+                          [](const Finding& f) { return f.code == "usage"; }));
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(),
+                          [](const Finding& f) { return f.code == "executable"; }));
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(), [](const Finding& f) {
+            return f.code == "value" && f.message.find("case 'bad' must be a mapping") != std::string::npos;
+        }));
+    }
+
+    // B1 regression: malformed or duplicate root `params:` with CLI `--param bogus=1` returns
+    // exit 1 (file error), never exit 4 (unused `--param` usage error).
+    for (const auto& [fname, body] : std::vector<std::pair<std::string, std::string>>{
+             {"bad_root_params.yaml", "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Engine.level: 1 }\n"},
+             {"dup_root_params.yaml",
+              "vehicle_sil_scenario: 1\nparams: { a: 1 }\nparams: { b: 2 }\nsteps:\n  - set: { Engine.level: 1 }\n"}})
+    {
+        {
+            std::ofstream out(dir / fname, std::ios::binary);
+            out << body;
+        }
+        RunRequest badParamsReq;
+        badParamsReq.host.config = "sim_healthy.yaml";
+        badParamsReq.host.descriptions = "ok_descriptions.json";
+        badParamsReq.intent.scenario = fname;
+        badParamsReq.intent.params = {ParamValue{"bogus", "1", false, ParamSource::CommandLine, 0, true}};
+        const Checked res = check_file(badParamsReq);
+        CHECK(!res.usage);
+        CHECK_EQ(check_exit_code(res), 1);
+    }
 }
 
 TEST_CASE(check_json_records_template_after_file_and_after_line_in_scenario_lines)
