@@ -1123,13 +1123,20 @@ void disabled(const Options& o)
                                           "'Brake'?); its participants are Engine, Brake, Ghost\nusage: ", 0) == 0 &&
                 typo.standard_output.empty(),
             "run --enable Brak wrote:\n" + typo.standard_output + typo.standard_error);
-    // The options may come before the command.
-    const Captured typoJson = launch(o, {"--json", "--disable", "Engine", "run", "sim.yaml", "--enable", "Engine"}, dir);
+    // Conflicting --disable and --enable with --json: usage error JSON retains file, nothing starts.
+    const Captured typoJson = launch(o, {"run", "--json", "--disable", "Engine", "sim.yaml", "--enable", "Engine"}, dir);
     expect_code(typoJson, 4, "run --json --disable Engine --enable Engine");
     require(contains(typoJson.standard_output, "\"vehicle_sil_run\": 2,\n") &&
+                contains(typoJson.standard_output, "\"file\": \"sim.yaml\",\n") &&
                 contains(typoJson.standard_output, "\"result\": \"usage\",\n") &&
                 contains(typoJson.standard_output, "\"message\": \"--disable and --enable both name Engine: give one of them\""),
             "the run's JSON for --disable and --enable of one name:\n" + typoJson.standard_output);
+    // Options before the command are rejected (exit code 4, nothing starts).
+    const Captured preCmd = launch(o, {"--json", "--disable", "Engine", "run", "sim.yaml", "--enable", "Engine"}, dir);
+    expect_code(preCmd, 4, "options before command");
+    require(preCmd.standard_output.empty() &&
+                contains(lf(preCmd.standard_error), "error: expected a command first: vehicle_sil_launch <command> [options]"),
+            "options before command wrote:\n" + preCmd.standard_output + preCmd.standard_error);
     require(!fs::exists(dir / "Engine.pid") && !fs::exists(dir / "Brake.pid"), "nothing was started after a usage error");
 
     // A run that fails with a disabled participant: it stays not started, with no finding.

@@ -915,6 +915,8 @@ vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [-
 vehicle_sil_launch version [--json]
 ```
 
+コマンドを必ず先頭に書いてください（`vehicle_sil_launch <command> [options]`）。先頭の `--help`・`-h`・`--version` 以外にコマンドより前へ置いたオプションは終了コード 4 のエラーになります。コマンドごとのオプションと実行例は `vehicle_sil_launch <command> --help`（例: `vehicle_sil_launch run --help`）で確認できます。
+
 `connections` は、この PC でファイルの各ネットワークをどこにつなげるかを出します（[simulation-run.md](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)「つなげる先の一覧（`vehicle_sil_launch connections`）」）。
 
 `test` は、機種ごとにシナリオを 1 つずつ実行して、全部の結果を表にします（[simulation-run.md](simulation-run.md#シナリオをまとめて実行するvehicle_sil_launch-test)「シナリオをまとめて実行する」）。
@@ -968,8 +970,8 @@ vehicle_sil_launch version [--json]
 | `--enable <name>` | | participant `<name>` を有効に戻します（`enabled: true` と同じ。繰り返せます）。 |
 | `--manual <name>` | | participant `<name>` を自分で起動します（`manual: true` と同じ。繰り返せます）。 |
 | `--` | | これより後はファイル名です（`-` で始まる名前のとき）。 |
-| `--help`、`-h` | | 使い方を標準出力に書いて 0 で終わります（`--` より前のどこにあっても）。 |
-| `--version` | | `version` と同じです（`--` より前のどこにあっても）。 |
+| `--help`、`-h` | | 全体またはコマンドごとの使い方を標準出力に書いて 0 で終わります（`--` より前）。 |
+| `--version` | | `version` と同じです（先頭の `--version [--json]` または `<command>` の後ろ、`--` より前）。 |
 
 引数ごとの補足です。
 
@@ -1039,7 +1041,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | 3 | 設定ファイルがない、文法のエラー、知らない形式のバージョンなどです。 |
 | 3 | `run` で registry や controller を用意できないときも 3 です。 |
 | 3 | 結果を標準出力に書けないときと、`vehicle_sil_launch` 自身の想定外の失敗も 3 です。 |
-| 4 | エラーと使い方を標準エラーに書きます（対象の引数は下の表）。 |
+| 4 | エラーと簡潔な使い方の案内を標準エラーに書きます（対象の引数は下の表）。 |
 | 5 | `run` では、指定した停止時刻、`{"command":"stop"}`、または Control Server のクライアントの `Stop` で、シナリオが終わる前に止め、ほかに問題がなかったときです。 |
 | 130 | Ctrl+C などのシグナル、標準入力の終わり、閉じた標準出力です。 |
 
@@ -1049,7 +1051,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 
 | 対象 | 引数のエラー |
 |---|---|
-| どのコマンドでも | 知らないコマンドや引数 |
+| どのコマンドでも | コマンドがない、`<command>` より前にオプションがある、知らないコマンドや引数 |
 | どのコマンドでも | 設定ファイルの名前がない、2 つ以上のファイル |
 | どのコマンドでも | 同じ引数の 2 回目（`--disable` と `--enable` は繰り返せます） |
 | どのコマンドでも | 値のない `--describe-timeout-ms` |

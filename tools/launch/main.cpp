@@ -75,6 +75,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -101,195 +102,477 @@ namespace {
 
 using namespace vehicle_sil;
 
-constexpr const char* kUsage =
-    "usage: vehicle_sil_launch check [--json] [--file-only] [--strict] [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]\n"
-    "                                [--describe-timeout-ms <ms>] [--connect <network>=<target>]...\n"
-    "                                [--time-policy realtime|free] [--request <file>] [--speed <speed>]\n"
-    "                                [--stop-at-ms <ms>] [--late-tolerance-ms <ms>]\n"
-    "                                [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]\n"
-    "                                [--text-from-stdin] [--descriptions <file>] [--write-descriptions <file>]\n"
-    "                                [--compare-commands <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]\n"
-    "                                [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>\n"
-    "       vehicle_sil_launch run [--json] [--stdin-commands] [--start-paused]\n"
-    "                              [--control <address> [--control-credentials <file>] [--control-tls-cert <file>\n"
-    "                              --control-tls-key <file>] [--control-audit-log <file>]]\n"
-    "                              [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]\n"
-    "                              [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]\n"
-    "                              [--speed <speed>] [--strict] [--log-dir <dir>] [--control-metrics <file>]\n"
-    "                              [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]\n"
-    "                              [--late-tolerance-ms <ms>]\n"
-    "                              [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]\n"
-    "                              [--describe-timeout-ms <ms>] [--connect <network>=<target>]...\n"
-    "                              [--time-policy realtime|free] [--request <file>]\n"
-    "                              [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>\n"
-    "       vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] [--timeout-ms <ms>]\n"
-    "                                [--describe-timeout-ms <ms>]\n"
-    "                                [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]\n"
-    "                                [--events-stall-ms <ms>] [--control <address> [--control-credentials <file>]\n"
-    "                                [--control-tls-cert <file> --control-tls-key <file>] [--control-audit-log <file>]]\n"
-    "                                [--] <file>\n"
-    "       vehicle_sil_launch test [--json] [--strict] [--fail-fast] [--external-registry <uri>] [--variant <name>]...\n"
-    "                               [--case <name>]... [--param <name>=<value>]...\n"
-    "                               [--timeout-ms <ms>] [--describe-timeout-ms <ms>] [--time-policy realtime|free]\n"
-    "                               [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]\n"
-    "                               [--stop-at-ms <ms>] [--late-tolerance-ms <ms>] [--request <file>]\n"
-    "                               [--disable <name>]... [--enable <name>]... <file> --scenarios <directory or files>...\n"
-    "       vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>\n"
-    "       vehicle_sil_launch version [--json]\n"
-    "  check <file>                compare the simulation configuration <file> (YAML or JSON) with what each\n"
-    "                              ecu_main executable in it reports (--describe); list the participants,\n"
-    "                              the networks and every error and warning\n"
-    "  run <file>                  check <file>; if it passes, run the simulation: the registry and the\n"
-    "                              controller in this process, each participant as a process of its own\n"
-    "                              (its output on stderr, each line after [<name>]); then end every\n"
-    "                              participant and report how each ended. Ctrl+C stops it in order\n"
-    "  serve <file>                stay and run <file> once for each {\"command\":\"run\"} on stdin, one run after the\n"
-    "                              other (with --once: exit after one run; its request file in \"request\" or inline\n"
-    "                              \"intent\"); events on stdout, each run's lines with its run ID; commands for a run\n"
-    "                              need \"run\":\"<run ID>\". Ends with the end of stdin, Ctrl+C or a signal\n"
-    "                              (docs/simulation-run.md)\n"
-    "  test <file>                 run every scenario of --scenarios with <file>, once for each of its variants, one\n"
-    "                              run after the other (each as run --speed max --scenario: its own registry and\n"
-    "                              processes); then a table of all runs: passed, FAILED or skipped, and why. A\n"
-    "                              failed run does not end the test. Ctrl+C stops the current run in order and\n"
-    "                              leaves the rest out\n"
-    "  connections <file>          where each network of <file> can be connected on this computer: asks the bridge\n"
-    "                              of each can and ethernet network for its list and writes the targets as\n"
-    "                              --connect lines to copy (connects to nothing). With --request <request file>: only\n"
-    "                              the networks that the request file connects, and whether each target is there\n"
-    "                              and usable here (exit code 1 if one is not)\n"
-    "  version                     the version of vehicle_sil_launch (--json: also its formats and features)\n"
-    "  --json                      write the result as JSON\n"
-    "  --once                      serve: exit after one run's result (launcher_ends: true), allowing fixed\n"
-    "                              registry_uri, manual participants and VEHICLE_SIL_TRACE\n"
-    "  --events-stall-ms <ms>      serve: give up a reader of the events that takes nothing for <ms>, and wait\n"
-    "                              at most <ms> for it to take a run's result (1000 or more; default 30000)\n"
-    "  --stdin-commands            run: read commands from stdin, one JSON object per line: {\"command\":\"stop\"}\n"
-    "                              stops in order (twice: without waiting); the end of stdin stops as well;\n"
-    "                              pause, resume, step (with \"ms\"), run_until (with \"at_ms\") and speed (with\n"
-    "                              \"value\") control the time\n"
-    "  --start-paused              run --stdin-commands or --control: stand still at 0 until a resume or step\n"
-    "                              command (with --control: before the first step, so that a client's writes\n"
-    "                              take effect at 0)\n"
-    "  --control <address>         run: serve the Control API (gRPC) for clients: the ECUs' variables and the\n"
-    "                              time; <port> (on 127.0.0.1; 0: any free port), <host>:<port> or unix:<path>;\n"
+enum class Subcommand
+{
+    None,
+    Check,
+    Run,
+    Serve,
+    Test,
+    Connections,
+    Version,
+};
+
+std::optional<Subcommand> parse_subcommand(std::string_view token)
+{
+    if (token == "check")
+    {
+        return Subcommand::Check;
+    }
+    if (token == "run")
+    {
+        return Subcommand::Run;
+    }
+    if (token == "serve")
+    {
+        return Subcommand::Serve;
+    }
+    if (token == "test")
+    {
+        return Subcommand::Test;
+    }
+    if (token == "connections")
+    {
+        return Subcommand::Connections;
+    }
+    if (token == "version")
+    {
+        return Subcommand::Version;
+    }
+    return std::nullopt;
+}
+
+launch::CommandKind command_kind(Subcommand subcommand)
+{
+    switch (subcommand)
+    {
+    case Subcommand::Run:
+    case Subcommand::Serve:
+        return launch::CommandKind::Run;
+    case Subcommand::Test:
+        return launch::CommandKind::Test;
+    case Subcommand::Connections:
+        return launch::CommandKind::Connections;
+    case Subcommand::None:
+    case Subcommand::Check:
+    case Subcommand::Version:
+        return launch::CommandKind::Check;
+    }
+    return launch::CommandKind::Check;
+}
+
+std::string_view usage_hint(Subcommand subcommand)
+{
+    switch (subcommand)
+    {
+    case Subcommand::Check:
+        return "usage: vehicle_sil_launch check [options] [--] <file> (see 'vehicle_sil_launch check --help')";
+    case Subcommand::Run:
+        return "usage: vehicle_sil_launch run [options] [--] <config> (see 'vehicle_sil_launch run --help')";
+    case Subcommand::Serve:
+        return "usage: vehicle_sil_launch serve [options] [--] <file> (see 'vehicle_sil_launch serve --help')";
+    case Subcommand::Test:
+        return "usage: vehicle_sil_launch test [options] <file> --scenarios <directory or files>... (see 'vehicle_sil_launch test --help')";
+    case Subcommand::Connections:
+        return "usage: vehicle_sil_launch connections [options] [--] <file> (see 'vehicle_sil_launch connections --help')";
+    case Subcommand::Version:
+        return "usage: vehicle_sil_launch version [--json] (see 'vehicle_sil_launch version --help')";
+    case Subcommand::None:
+        return "usage: vehicle_sil_launch <command> [options] (see 'vehicle_sil_launch --help')";
+    }
+    return "usage: vehicle_sil_launch <command> [options] (see 'vehicle_sil_launch --help')";
+}
+
+constexpr const char* kTopLevelHelp =
+    "Usage: vehicle_sil_launch <command> [options]\n"
+    "       vehicle_sil_launch --help | -h | --version [--json]\n"
+    "\n"
+    "Commands:\n"
+    "  check <file>        Check <file> (YAML or JSON) against each executable's --describe output\n"
+    "  run <config>        Check <config> and run one simulation (single execution)\n"
+    "  test <file>         Run scenarios across variants in one batch and print a summary table\n"
+    "  serve <file>        Stay running for <file> and execute runs from stdin JSON commands (NDJSON events)\n"
+    "  connections <file>  List real-bus targets for each network of <file> on this computer\n"
+    "  version             Print vehicle_sil_launch version (--json: also formats and features)\n"
+    "\n"
+    "Run 'vehicle_sil_launch <command> --help' for command-specific options and examples.\n"
+    "Options must follow <command> (pre-command options are not accepted).\n"
+    "\n"
+    "Exit codes:\n"
+    "  0 passed (run: also stopped by command), 1 error or --strict warning failure,\n"
+    "  3 unreadable file or setup error, 4 usage error, 5 run scenario stopped early,\n"
+    "  6 serve left unclean (launcher_ends: true), 130 interrupted\n"
+    "\n"
+    "Docs: docs/simulation-config.md, docs/simulation-check.md, docs/simulation-run.md,\n"
+    "      docs/simulation-events.md, docs/scenario.md, docs/control-api.md\n";
+
+constexpr const char* kRunHelp =
+    "Usage: vehicle_sil_launch run [options] [--] <config>\n"
+    "       vehicle_sil_launch run <config> [options]\n"
+    "\n"
+    "Check <config>, run one simulation, and stop all participants when done.\n"
+    "<config> defines topology only; pass --stop-at-ms, --scenario, or --control (otherwise Ctrl+C stops).\n"
+    "\n"
+    "Quick start (from build/<preset>/examples/ecu_main, with vehicle_sil_launch on PATH):\n"
+    "  vehicle_sil_launch run simulation.yaml --stop-at-ms 1000\n"
+    "  vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml\n"
+    "  vehicle_sil_launch run simulation.yaml --request requests/throttle_step.json\n"
+    "\n"
+    "More by purpose:\n"
+    "  Manual control (pause at t=0 for Control API or stdin commands):\n"
+    "    vehicle_sil_launch run simulation.yaml --control 8510 --start-paused\n"
+    "  Real-bus connection (run `connections <config>` first to list targets; defaults to speed 1):\n"
+    "    vehicle_sil_launch run simulation.yaml --connect J1939_CAN=can0 --scenario scenarios/throttle_step.yaml\n"
+    "  Recording (timeline with extra signals, ECU events, CAN frames, and post-failure tail):\n"
+    "    vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml \\\n"
+    "      --timeline out/timeline.json --record Engine.engine.speed --record-events --record-can \\\n"
+    "      --record-after-fail-ms 500\n"
+    "  External observation & diagnostics (external registry, JSON report, participant logs, hub metrics):\n"
+    "    vehicle_sil_launch run simulation.yaml --external-registry silkit://127.0.0.1:8500 --speed 1 --stop-at-ms 1000\n"
+    "    vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --json --strict \\\n"
+    "      --log-dir out/logs --control-metrics out/metrics.json\n"
+    "\n"
+    "Run intent options (also configurable in --request JSON; CLI wins per field):\n"
+    "  --stop-at-ms <ms>                   Stop automatically at virtual time <ms> (default: no automatic stop)\n"
+    "  --speed <speed>                     Virtual/real speed (e.g. 1, 2) or max (default: max; 1 when connected)\n"
+    "  --variant <name>                    Select a variant defined in <config> (required if <config> has variants)\n"
+    "  --scenario <file>                   Run scenario YAML/JSON and exit with its verdict (not with --start-paused)\n"
+    "  --case <name>                       Select a named case from the scenario's cases: (requires --scenario)\n"
+    "  --param <name>=<value>              Override scenario parameter ${<name>} (requires --scenario; repeatable)\n"
+    "  --strict                            Fail on warnings as well as errors (additive with --request)\n"
+    "  --start-paused                      Pause at virtual time 0 until resume/step (needs --control or --stdin-commands;\n"
+    "                                      with --control pauses before step 0; additive with --request)\n"
+    "\n"
+    "Real-bus connection (also in --request JSON):\n"
+    "  --connect <network>=<target>        Connect <network> to a real bus (<network>=none undoes --request; repeatable)\n"
+    "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
+    "\n"
+    "Recording (also in --request JSON, except --timeline which is caller/host-only):\n"
+    "  --timeline <file>                   Write timeline JSON (requires --scenario, --record, --record-events, or --record-can)\n"
+    "  --record <participant>.<variable>   Also sample and record this ECU variable in --timeline (repeatable)\n"
+    "  --record-events                     Also record virtual-timestamped structured ECU events in --timeline (additive)\n"
+    "  --record-can                        Also record virtual-timestamped CAN frames passively in --timeline (additive)\n"
+    "  --record-after-fail-ms <ms>         Keep recording passively for <ms> virtual ms after scenario failure (1..600000;\n"
+    "                                      requires --scenario)\n"
+    "\n"
+    "Participant & pacing overrides (also in --request JSON):\n"
+    "  --disable <name>                    Disable participant <name> for this run (repeatable)\n"
+    "  --enable <name>                     Enable a disabled participant <name> for this run (repeatable)\n"
+    "  --manual <name>                     Print <name>'s command and wait for external start (repeatable)\n"
+    "  --late-tolerance-ms <ms>            Wall-clock pacing tolerance in ms (default: 10)\n"
+    "\n"
+    "Saved request file & merge rules:\n"
+    "  --request <file>                    Load run intent from JSON (schema/run-request.schema.json; only this file is read).\n"
+    "                                      CLI replaces single values, merges --param/--connect by name, combines participant\n"
+    "                                      and --record lists, and ORs boolean flags (--strict, --start-paused, --record-events,\n"
+    "                                      --record-can). Request-only key: after_scenario (\"stop\"|\"pause\"). Relative scenario\n"
+    "                                      paths in --request resolve from <config>'s directory.\n"
+    "\n"
+    "Host, control & diagnostics options (caller RunHost settings; CLI only, never in --request):\n"
+    "  --json                              Write the run report as JSON to stdout\n"
 #ifndef VEHICLE_SIL_LAUNCH_CONTROL_SERVER
-    "                              the event control_server and a line say where (only in a build with\n"
-    "                              VEHICLE_SIL_BUILD_CONTROL_SERVER=ON)\n"
+    "  --control <address>                 Serve Control API (gRPC) at <port>, <host>:<port>, or unix:<path>\n"
+    "                                      (only in builds with VEHICLE_SIL_BUILD_CONTROL_SERVER=ON)\n"
 #else
-    "                              the event control_server and a line say where\n"
+    "  --control <address>                 Serve Control API (gRPC) at <port>, <host>:<port>, or unix:<path>\n"
 #endif
-    "  --control-credentials <file> run --control: tokens and roles, one per line: <role> <name> <token>\n"
-    "                              (every call then needs a token; never put a token on the command line)\n"
-    "  --control-tls-cert <file>   run --control: PEM certificate chain of the server (with --control-tls-key: TLS)\n"
-    "  --control-tls-key <file>    run --control: PEM private key of the server\n"
-    "  --control-audit-log <file>  run --control: append who changed what\n"
-    "  --scenario <file>           check: also check the scenario <file> against the participants' variables;\n"
-    "                              run: then run it: write the ECUs' variables and compare their values at\n"
-    "                              virtual times, stop the simulation when the scenario is over, and fail if a\n"
-    "                              step failed (docs/scenario.md; not with --start-paused; with --control the\n"
-    "                              clients read, move the time and stop, and cannot write)\n"
-    "  --case <name>               check, run: the case of the scenario (its cases:) to check or run; a\n"
-    "                              scenario with cases needs it: none is the default. test: only this case\n"
-    "                              (repeatable, skipping scenarios without cases); without it, every case\n"
-    "  --variant <name>            the variant of <file> to check or run (its variants: the common part with the\n"
-    "                              variant's commands, variable maps, params and enabled laid over it); a file\n"
-    "                              that defines variants needs it: none is the default. test: only this variant\n"
-    "                              (repeatable); without it, every variant\n"
-    "  --param <name>=<value>      with --scenario: the value of the scenario's parameter ${<name>}, over the\n"
-    "                              scenario's, the file's and the variant's params; repeatable. test: for each\n"
-    "                              scenario that has the parameter (at least one must)\n"
-    "  --scenarios <dir or files>  test: the scenarios: a directory (the files directly in it that end in .yaml,\n"
-    "                              .yml or .json, in the order of their names) or files, in the order given;\n"
-    "                              several after one --scenarios (so <file> comes first, or after --); repeatable\n"
-    "  --timeline <file>           run (with --scenario, --record, --record-events or --record-can): write what the run\n"
-    "                              wrote and saw over virtual time (scenario steps, written/sampled values, and opt-in\n"
-    "                              ECU events / CAN frames) to <file> as JSON (docs/simulation-run.md; schema/timeline.schema.json)\n"
-    "  --record <participant>.<variable> check, run: also record this ECU variable in the timeline, independent of\n"
-    "                              scenario assertions; repeatable (empty by default)\n"
-    "  --record-after-fail-ms <ms> check, run (with --scenario): keep recording samples for <ms> virtual\n"
-    "                              milliseconds after a normal scenario assertion or wait-timeout failure (1 to\n"
-    "                              600000; omitted: stop immediately at failure; no writes or steps execute)\n"
-    "  --record-events             check, run: also record virtual-timestamped structured ECU events (Ecu::log() /\n"
-    "                              control::Agent::log()) in the timeline (raw stdout/stderr pipes are not included)\n"
-    "  --record-can                check, run: also record virtual-timestamped CAN frames via passive SIL Kit CAN\n"
-    "                              observers in the timeline (untimed frames with timestamp < 0 are dropped and counted)\n"
-    "  --control-metrics <file>    run: write the Control Hub SIL Kit transport counters (HubTransport::stats())\n"
-    "                              to <file> as JSON at the end of the run (docs/simulation-run.md;\n"
-    "                              schema/control-metrics.schema.json)\n"
-    "  --external-registry <uri>   run, serve, test: connect each run to a user-started SIL Kit registry at\n"
-    "                              silkit://<loopback-host>:<port> (port 1..65535; e.g. official sil-kit-registry\n"
-    "                              started with --dashboard-uri for Vector SIL Kit Dashboard) instead of starting\n"
-    "                              an in-process registry; each run joins an isolated /vsil-<id> path\n"
-    "  --fail-fast                 test: do not run what comes after the first run that fails\n"
-    "  --speed <speed>             check, run: simulation seconds per wall-clock second (1 real time, 2 twice as fast)\n"
-    "                              or max (as fast as possible); overrides speed in the request file\n"
-    "  --strict                    fail on warnings too\n"
-    "  --log-dir <dir>             run: also write each participant's output to <dir>/<name>.log; serve: to\n"
-    "                              <dir>/<run ID>/<name>.log\n"
-    "  --stop-at-ms <ms>           stop at this exact virtual time (default: no automatic stop)\n"
-    "  --late-tolerance-ms <ms>    wall-clock pacing tolerance (default 10)\n"
-    "  --participant-start-timeout-ms <ms>  wait for required participants (default 30000)\n"
-    "  --participant-stop-timeout-ms <ms>   wait per participant shutdown stage (default 10000)\n"
-    "  --timeout-ms <ms>           run: abort the simulation if it has not ended <ms> after its start (wall clock;\n"
-    "                              with --start-paused and --control, from when it stands still before the start);\n"
-    "                              test: each run\n"
-    "  --describe-timeout-ms <ms>  how long one executable may take for --describe (default 10000)\n"
-    "  --text-from-stdin           check: read the configuration's text from stdin, not from <file>; <file> still\n"
-    "                              says where it is (its relative paths are from its directory) and names it in\n"
-    "                              the findings, and need not exist\n"
-    "  --file-only                 check: only read the file (no executable is looked for or run); --json adds\n"
-    "                              file_sha256 and hot_eligibility\n"
-    "  --write-descriptions <file> check: write each participant's --describe output that the check read to <file>,\n"
-    "                              for --descriptions (only the same vehicle_sil_launch reads it)\n"
-    "  --descriptions <file>       check: start no process: take each participant's --describe output from <file>\n"
-    "                              (check --write-descriptions) if its command and executable are as they were;\n"
-    "                              any other participant is not described. --connect: only its form and names\n"
-    "  --compare-commands <file>   check: say in \"commands\" of --json (same, changed or not_compared) whether\n"
-    "                              the commands that run (each participant's command, describe, manual, enabled\n"
-    "                              and, for describe: false, what run adds to its arguments, in every variant;\n"
-    "                              the participants, the variants, registry_uri) are as in <file>; it only\n"
-    "                              reads <file>\n"
-    "  --connect <network>=<target> connect the network <network> of <file> to a real bus at <target>: an\n"
-    "                              Ethernet adapter (or tap:<device>), a SocketCAN interface (can0, vcan0 or\n"
-    "                              socketcan:<name>), or virtual:<n> or physical:<n> for a Vector XL channel\n"
-    "                              (connections <file> lists those of this computer, as lines to copy); none:\n"
-    "                              SIL Kit only. check finds the network's bridge (next to vehicle_sil_launch or\n"
-    "                              on PATH) and asks it --describe;\n"
-    "                              run starts it before the other participants (as bridge.<network>) and fails if\n"
-    "                              it ends. Repeatable, each network once\n"
-    "  --time-policy realtime|free the time of a run that is connected outside the simulation (by --connect, or by\n"
-    "                              an enabled participant with role: bridge). realtime (the default): it goes at\n"
-    "                              speed 1; another --speed and --start-paused are the\n"
-    "                              error outside-real-time, and the commands that pause or step it or change its\n"
-    "                              speed are refused while it runs. free: the speed and the time are yours to\n"
-    "                              change as in any run; the bridge still carries frames both ways, so what is\n"
-    "                              connected there sees the simulation pause or run ahead. No effect on other\n"
-    "                              runs\n"
-    "  --request <file>            check, run, connections: what to run, from the request file <file> (JSON:\n"
-    "                              variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed,\n"
-    "                              start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can; schema/run-request.schema.json). An argument wins over the\n"
-    "                              file, field by field: --connect and --param by name, --connect <network>=none\n"
-    "                              takes the file's target away; the lists add up. scenario in <file> is from the\n"
-    "                              directory of the configuration file. Only this file is read: none is looked for.\n"
-    "                              connections reads only its connect; test reads only stop_at_ms and late_tolerance_ms\n"
-    "  --network <name>            connections: only the network <name>\n"
-    "  --disable <name>            leave the participant <name> out (as enabled: false in <file>); repeatable\n"
-    "  --enable <name>             take the participant <name> in (as enabled: true in <file>); repeatable\n"
-    "  --manual <name>             you start the participant <name> yourself (from a debugger, say): run does not\n"
-    "                              start it, prints the command to start it with and waits for it to join, with\n"
-    "                              no time limit (as manual: true in <file>); repeatable\n"
-    "  --help, -h                  this text\n"
-    "  --version                   as version\n"
-    "  --                          what follows is the file, also if it starts with '-'\n"
-    "exit codes: 0 passed (run: also stopped by a command), 1 errors (with --strict: or warnings; run: also a failed\n"
-    "            simulation; test: a run failed or was left out; connections: a list could not be made, or a\n"
-    "            target of --request cannot be used), 3 the file cannot be read (run: or the registry cannot be set\n"
-    "            up), 4 usage, 5 run: a scenario stopped before its end, 6 serve: a run left the launcher\n"
-    "            unclean (its result says launcher_ends), 130 run, test or serve was interrupted (a signal, or\n"
-    "            its input or output closed; serve: 0 when stdin ends between runs)\n"
-    "the file format: docs/simulation-config.md; check: docs/simulation-check.md; run: docs/simulation-run.md;\n"
-    "events and commands: docs/simulation-events.md; scenarios: docs/scenario.md\n";
+    "  --control-credentials <file>        Token/role file for --control (<role> <name> <token> per line)\n"
+    "  --control-tls-cert <file>           PEM certificate chain for --control (with --control-tls-key)\n"
+    "  --control-tls-key <file>            PEM private key for --control\n"
+    "  --control-audit-log <file>          Append Control API change audit log to <file>\n"
+    "  --stdin-commands                    Read JSON time/stop commands from stdin (EOF also stops)\n"
+    "  --external-registry <uri>           Join an external loopback SIL Kit registry (silkit://<host>:<port>)\n"
+    "  --log-dir <dir>                     Write each participant's output to <dir>/<name>.log\n"
+    "  --control-metrics <file>            Write Control Hub SIL Kit transport counters JSON to <file>\n"
+    "  --timeout-ms <ms>                   Abort if wall-clock runtime exceeds <ms> (default: no limit)\n"
+    "  --describe-timeout-ms <ms>          Timeout per executable --describe check in ms (default: 10000)\n"
+    "  --participant-start-timeout-ms <ms> Timeout waiting for required participants to start in ms (default: 30000)\n"
+    "  --participant-stop-timeout-ms <ms>  Timeout per participant shutdown stage in ms (default: 10000)\n"
+    "  --help, -h                          Show this help\n"
+    "  --version                           Show vehicle_sil_launch version\n"
+    "  --                                  End of options (<config> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes:\n"
+    "  0 passed (or stopped by command), 1 check/run/strict failure, 3 unreadable file or setup error,\n"
+    "  4 usage error, 5 scenario stopped before its end, 130 interrupted (signal or closed stdin/stdout)\n"
+    "\n"
+    "Docs: docs/simulation-run.md, docs/simulation-config.md, docs/scenario.md, docs/control-api.md\n";
+
+constexpr const char* kCheckHelp =
+    "Usage: vehicle_sil_launch check [options] [--] <file>\n"
+    "       vehicle_sil_launch check <file> [options]\n"
+    "\n"
+    "Compare the simulation configuration <file> (YAML or JSON) with each executable's --describe output\n"
+    "and report participants, networks, errors, warnings, and notes without starting a simulation.\n"
+    "\n"
+    "Options:\n"
+    "  --json                              Write the check report as JSON to stdout\n"
+    "  --strict                            Fail on warnings as well as errors\n"
+    "  --file-only                         Check configuration text only (no executables run; adds file_sha256/hot_eligibility)\n"
+    "  --variant <name>                    Select a variant defined in <file>\n"
+    "  --scenario <file>                   Also check scenario <file> against participant variables\n"
+    "  --case <name>                       Select a named case from the scenario's cases: (requires --scenario)\n"
+    "  --param <name>=<value>              Override scenario parameter ${<name>} (requires --scenario; repeatable)\n"
+    "  --record <participant>.<variable>   Validate an extra variable to record in a timeline (repeatable)\n"
+    "  --record-after-fail-ms <ms>         Validate post-failure tail recording duration (1..600000; requires --scenario)\n"
+    "  --record-events                     Include opt-in ECU event recording in request validation\n"
+    "  --record-can                        Include opt-in CAN frame recording in request validation\n"
+    "  --connect <network>=<target>        Check real-bus connection via its bridge (or <network>=none; repeatable)\n"
+    "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
+    "  --speed <speed>                     Validate run speed (number or max)\n"
+    "  --stop-at-ms <ms>                   Validate automatic virtual stop time\n"
+    "  --late-tolerance-ms <ms>            Validate wall-clock pacing tolerance (default: 10)\n"
+    "  --request <file>                    Load run intent from JSON (schema/run-request.schema.json); CLI wins per field\n"
+    "  --disable <name>                    Disable participant <name> (repeatable)\n"
+    "  --enable <name>                     Enable participant <name> (repeatable)\n"
+    "  --manual <name>                     Mark participant <name> as manually started (repeatable)\n"
+    "  --text-from-stdin                   Read configuration text from stdin (<file> supplies path context; not with --file-only)\n"
+    "  --descriptions <file>               Reuse saved --describe outputs from <file> (starts no process)\n"
+    "  --write-descriptions <file>         Save read --describe outputs to <file> for --descriptions\n"
+    "  --compare-commands <file>           Compare runnable commands with <file> (sets \"commands\" in --json)\n"
+    "  --describe-timeout-ms <ms>          Timeout per executable --describe check in ms (default: 10000)\n"
+    "  --participant-start-timeout-ms <ms> Validate participant start wait in ms (default: 30000)\n"
+    "  --participant-stop-timeout-ms <ms>  Validate participant stop wait in ms (default: 10000)\n"
+    "  --help, -h                          Show this help\n"
+    "  --version                           Show vehicle_sil_launch version\n"
+    "  --                                  End of options (<file> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes: 0 passed, 1 errors (or --strict warnings), 3 unreadable file, 4 usage error\n"
+    "Docs: docs/simulation-check.md, docs/simulation-config.md\n";
+
+constexpr const char* kServeHelp =
+    "Usage: vehicle_sil_launch serve [options] [--] <file>\n"
+    "       vehicle_sil_launch serve <file> [options]\n"
+    "\n"
+    "Stay running for <file> and execute runs sequentially on stdin {\"command\":\"run\"} requests,\n"
+    "writing NDJSON events to stdout (with --once: exit after one run's result).\n"
+    "Per-run intent belongs in each run command's \"request\" file or inline \"intent\" object.\n"
+    "\n"
+    "Options:\n"
+    "  --once                              Exit after one run's result (launcher_ends: true; allows fixed registry/manual/trace)\n"
+    "  --events-stall-ms <ms>              Abort if event stdout stalls for <ms> (1000..86400000; default: 30000)\n"
+    "  --external-registry <uri>           Join an external loopback SIL Kit registry (silkit://<host>:<port>)\n"
+    "  --log-dir <dir>                     Write participant logs to <dir>/<run ID>/<name>.log\n"
+    "  --timeout-ms <ms>                   Wall-clock timeout per run in ms (default: no limit)\n"
+    "  --describe-timeout-ms <ms>          Timeout per executable --describe check in ms (default: 10000)\n"
+    "  --participant-start-timeout-ms <ms> Timeout waiting for required participants to start in ms (default: 30000)\n"
+    "  --participant-stop-timeout-ms <ms>  Timeout per participant shutdown stage in ms (default: 10000)\n"
+#ifndef VEHICLE_SIL_LAUNCH_CONTROL_SERVER
+    "  --control <address>                 Serve Control API (gRPC) at <port>, <host>:<port>, or unix:<path>\n"
+    "                                      (only in builds with VEHICLE_SIL_BUILD_CONTROL_SERVER=ON)\n"
+#else
+    "  --control <address>                 Serve Control API (gRPC) at <port>, <host>:<port>, or unix:<path>\n"
+#endif
+    "  --control-credentials <file>        Token/role file for --control (re-read before each run)\n"
+    "  --control-tls-cert <file>           PEM certificate chain for --control (with --control-tls-key)\n"
+    "  --control-tls-key <file>            PEM private key for --control\n"
+    "  --control-audit-log <file>          Append Control API change audit log to <file>\n"
+    "  --help, -h                          Show this help\n"
+    "  --version                           Show vehicle_sil_launch version\n"
+    "  --                                  End of options (<file> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes: 0 stdin EOF while idle (or --once passed), 4 startup usage error, 6 unclean end, 130 interrupted\n"
+    "Docs: docs/simulation-run.md, docs/simulation-events.md\n";
+
+constexpr const char* kTestHelp =
+    "Usage: vehicle_sil_launch test [options] <file> --scenarios <directory or files>...\n"
+    "       vehicle_sil_launch test [options] --scenarios <directory or files>... -- <file>\n"
+    "\n"
+    "Run every scenario in --scenarios with <file> across variants (one fresh run at a time) and print a summary table.\n"
+    "\n"
+    "Options:\n"
+    "  --scenarios <dir or files>...       Directories (.yaml/.yml/.json directly inside) or scenario files (repeatable)\n"
+    "  --variant <name>                    Run only this variant (repeatable; default: all variants)\n"
+    "  --case <name>                       Run only this named case (repeatable; skips caseless scenarios; default: all)\n"
+    "  --param <name>=<value>              Override scenario parameter ${<name>} for scenarios that declare/use it (repeatable)\n"
+    "  --fail-fast                         Stop after the first failed run\n"
+    "  --strict                            Fail on warnings (and when all runs are skipped)\n"
+    "  --json                              Write the batch report as JSON to stdout\n"
+    "  --stop-at-ms <ms>                   Automatic virtual stop time for each run\n"
+    "  --late-tolerance-ms <ms>            Wall-clock pacing tolerance in ms (default: 10)\n"
+    "  --time-policy realtime|free         Time lock for role: bridge participants: realtime (speed 1) or free\n"
+    "  --request <file>                    Load shared timing fields from JSON (stop_at_ms and late_tolerance_ms only)\n"
+    "  --disable <name>                    Disable participant <name> for every run (repeatable)\n"
+    "  --enable <name>                     Enable participant <name> for every run (repeatable)\n"
+    "  --external-registry <uri>           Join an external loopback SIL Kit registry (silkit://<host>:<port>)\n"
+    "  --timeout-ms <ms>                   Wall-clock timeout per run in ms (default: no limit)\n"
+    "  --describe-timeout-ms <ms>          Timeout per executable --describe check in ms (default: 10000)\n"
+    "  --participant-start-timeout-ms <ms> Timeout waiting for required participants to start in ms (default: 30000)\n"
+    "  --participant-stop-timeout-ms <ms>  Timeout per participant shutdown stage in ms (default: 10000)\n"
+    "  --help, -h                          Show this help\n"
+    "  --version                           Show vehicle_sil_launch version\n"
+    "  --                                  End of options (<file> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes: 0 all passed, 1 any run failed/left out (or --strict nothing run), 3 unreadable file, 4 usage error, 130 interrupted\n"
+    "Docs: docs/simulation-run.md, docs/scenario.md\n";
+
+constexpr const char* kConnectionsHelp =
+    "Usage: vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>\n"
+    "       vehicle_sil_launch connections <file> [--json] [--network <name>] [--request <file>]\n"
+    "\n"
+    "List real-bus targets available on this computer for each CAN and Ethernet network of <file>\n"
+    "as copy-pasteable --connect arguments (connects to nothing). With --request, checks whether\n"
+    "each target in the request file's \"connect\" mapping is listed and usable here.\n"
+    "\n"
+    "Options:\n"
+    "  --json                              Write the target lists as JSON to stdout\n"
+    "  --network <name>                    List only the network <name>\n"
+    "  --request <file>                    Check usability of targets in <file>'s \"connect\" mapping\n"
+    "  --help, -h                          Show this help\n"
+    "  --version                           Show vehicle_sil_launch version\n"
+    "  --                                  End of options (<file> follows, even if it starts with '-')\n"
+    "\n"
+    "Exit codes: 0 listed, 1 bridge list failed / config errors / --request target unusable, 3 unreadable file, 4 usage error\n"
+    "Docs: docs/simulation-run.md, docs/simulation-config.md\n";
+
+constexpr const char* kVersionHelp =
+    "Usage: vehicle_sil_launch version [--json]\n"
+    "       vehicle_sil_launch --version [--json]\n"
+    "\n"
+    "Print vehicle_sil_launch version. With --json, also print supported output format versions and features.\n"
+    "\n"
+    "Options:\n"
+    "  --json                              Write version, formats, and features as JSON to stdout\n"
+    "  --help, -h                          Show this help\n"
+    "\n"
+    "Exit codes: 0 ok, 4 usage error\n";
+
+const char* help_text(Subcommand subcommand)
+{
+    switch (subcommand)
+    {
+    case Subcommand::Check:
+        return kCheckHelp;
+    case Subcommand::Run:
+        return kRunHelp;
+    case Subcommand::Serve:
+        return kServeHelp;
+    case Subcommand::Test:
+        return kTestHelp;
+    case Subcommand::Connections:
+        return kConnectionsHelp;
+    case Subcommand::Version:
+        return kVersionHelp;
+    case Subcommand::None:
+        return kTopLevelHelp;
+    }
+    return kTopLevelHelp;
+}
+
+struct CommandSpec
+{
+    std::span<const std::string_view> value_options;
+    std::span<const std::string_view> flags;
+    std::span<const std::string_view> repeatable;
+};
+
+CommandSpec command_spec(Subcommand subcommand)
+{
+    static constexpr std::string_view kConnectionsValues[] = {"network", "variant", "request"};
+    static constexpr std::string_view kConnectionsFlags[] = {"json"};
+
+    static constexpr std::string_view kTestValues[] = {
+        "describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms", "late-tolerance-ms",
+        "participant-start-timeout-ms", "participant-stop-timeout-ms", "events-stall-ms", "speed", "scenario",
+        "record-after-fail-ms", "control", "control-credentials", "control-tls-cert", "control-tls-key",
+        "control-audit-log", "timeline", "control-metrics", "external-registry", "time-policy", "request",
+        "descriptions", "write-descriptions", "compare-commands"};
+    static constexpr std::string_view kTestFlags[] = {
+        "json", "strict", "events", "once", "stdin-commands", "start-paused", "fail-fast", "text-from-stdin",
+        "file-only", "record-events", "record-can"};
+    static constexpr std::string_view kTestRepeatable[] = {
+        "disable", "enable", "manual", "record", "param", "variant", "case", "scenarios", "connect"};
+
+    static constexpr std::string_view kStandardValues[] = {
+        "describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms", "late-tolerance-ms",
+        "participant-start-timeout-ms", "participant-stop-timeout-ms", "events-stall-ms", "speed", "scenario",
+        "case", "record-after-fail-ms", "control", "control-credentials", "control-tls-cert", "control-tls-key",
+        "control-audit-log", "variant", "timeline", "control-metrics", "external-registry", "time-policy",
+        "request", "descriptions", "write-descriptions", "compare-commands"};
+    static constexpr std::string_view kStandardFlags[] = {
+        "json", "strict", "events", "once", "stdin-commands", "start-paused", "text-from-stdin", "file-only",
+        "record-events", "record-can"};
+    static constexpr std::string_view kStandardRepeatable[] = {
+        "disable", "enable", "manual", "record", "param", "connect"};
+
+    switch (subcommand)
+    {
+    case Subcommand::Connections:
+        return {kConnectionsValues, kConnectionsFlags, {}};
+    case Subcommand::Test:
+        return {kTestValues, kTestFlags, kTestRepeatable};
+    case Subcommand::Check:
+    case Subcommand::Run:
+    case Subcommand::Serve:
+    case Subcommand::Version:
+    case Subcommand::None:
+        return {kStandardValues, kStandardFlags, kStandardRepeatable};
+    }
+    return {{}, {}, {}};
+}
+
+struct CommandScan
+{
+    bool help = false;
+    bool version = false;
+    bool json = false;
+    std::string file{};
+};
+
+/// Scans the arguments after `<command>` using that command's option schema: locates `--help`/`-h`,
+/// `--version`, `--json`, and the single target `<file>` (for usage-error JSON and `serve` hello
+/// before `cli::Args` parses).
+CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::string>& rest)
+{
+    const auto takes_value = [&spec](std::string_view key) {
+        return std::find(spec.value_options.begin(), spec.value_options.end(), key) != spec.value_options.end() ||
+               std::find(spec.repeatable.begin(), spec.repeatable.end(), key) != spec.repeatable.end();
+    };
+    CommandScan out;
+    std::vector<std::string> files;
+    bool options_ended = false;
+    for (std::size_t i = 0; i < rest.size(); ++i)
+    {
+        const std::string& arg = rest[i];
+        if (!options_ended && arg == "--")
+        {
+            options_ended = true;
+            continue;
+        }
+        if (options_ended || arg.empty() || arg[0] != '-')
+        {
+            files.push_back(arg);
+            continue;
+        }
+        if (arg == "--help" || arg == "-h")
+        {
+            out.help = true;
+            continue;
+        }
+        if (arg == "--version")
+        {
+            out.version = true;
+            continue;
+        }
+        if (arg == "--json")
+        {
+            out.json = true;
+            continue;
+        }
+        if (arg.size() > 2 && arg.substr(0, 2) == "--" && takes_value(std::string_view(arg).substr(2)))
+        {
+            if (i + 1 < rest.size() && rest[i + 1].substr(0, 2) != "--")
+            {
+                ++i;
+            }
+        }
+    }
+    if (files.size() == 1)
+    {
+        out.file = files[0];
+    }
+    return out;
+}
 
 /// Writes `text` with "\n" line ends on every system (also on Windows, for the report for people
 /// as for the JSON: the same bytes everywhere; a Windows console shows it as UTF-8). false if it
@@ -960,7 +1243,7 @@ int write_serve_error_event(launch::EventStream& events, const launch::RunReport
     return code;
 }
 
-void write_usage_stderr(const std::vector<config::Finding>& errors, const std::string& file = {})
+void write_usage_stderr(const std::vector<config::Finding>& errors, Subcommand subcommand, const std::string& file = {})
 {
     for (const auto& error : errors)
     {
@@ -1004,67 +1287,28 @@ void write_usage_stderr(const std::vector<config::Finding>& errors, const std::s
             pos = nl == std::string::npos ? error.detail.size() : nl + 1;
         }
     }
-    const std::unique_lock lock(shared().stderr_mutex, kStderrWait);
-    if (lock.owns_lock())
-    {
-        std::fputs(kUsage, stderr);
-        std::fflush(stderr);
-    }
+    write_stderr_line(usage_hint(subcommand));
 }
 
-/// A wrong command line: each error and the usage on stderr; with --json also the JSON (result
-/// "usage") on stdout, with serve the result event, so that a program that reads it gets an
+/// A wrong command line: each error and a concise usage hint on stderr; with --json also the JSON
+/// (result "usage") on stdout, with serve the result event, so that a program that reads it gets an
 /// answer. `file`: the configuration file if the arguments name one, else "" (null in the JSON).
 /// `variants`: the variants the file defines, if it was read (the JSON lists what --variant takes).
-int usage_error(const std::vector<config::Finding>& errors, bool json, launch::CommandKind command, const std::string& file,
+int usage_error(const std::vector<config::Finding>& errors, bool json, Subcommand subcommand, const std::string& file,
                 launch::EventStream* events, const std::vector<std::string>& variants = {})
 {
-    write_usage_stderr(errors, file);
+    write_usage_stderr(errors, subcommand, file);
     if (events != nullptr)
     {
         return write_serve_error_event(*events, launch::usage_run_report(file, errors, variants), cli::kExitUsage);
     }
-    return json ? write_or_fail(launch::format_usage_json(command, file, errors, variants), cli::kExitUsage)
+    return json ? write_or_fail(launch::format_usage_json(command_kind(subcommand), file, errors, variants), cli::kExitUsage)
                 : cli::kExitUsage;
 }
 
-int usage_error(const std::string& message, bool json, launch::CommandKind command, const std::string& file, launch::EventStream* events)
+int usage_error(const std::string& message, bool json, Subcommand subcommand, const std::string& file, launch::EventStream* events)
 {
-    return usage_error({config::Finding{config::Severity::Error, "usage", message, 0, "", ""}}, json, command, file, events);
-}
-
-/// The arguments that are no option or an option's value (as cli::Args reads them), for a usage
-/// error that comes before cli::Args has read them.
-std::vector<std::string> positional_arguments(const std::vector<std::string>& arguments)
-{
-    std::vector<std::string> out;
-    bool optionsEnded = false;
-    for (std::size_t i = 0; i < arguments.size(); ++i)
-    {
-        const std::string& a = arguments[i];
-        if (optionsEnded || a.empty() || a[0] != '-')
-        {
-            out.push_back(a);
-        }
-        else if (a == "--")
-        {
-            optionsEnded = true;
-        }
-        else if (a == "--describe-timeout-ms" || a == "--log-dir" || a == "--timeout-ms" || a == "--events-stall-ms" ||
-                 a == "--stop-at-ms" || a == "--late-tolerance-ms" || a == "--participant-start-timeout-ms" ||
-                 a == "--participant-stop-timeout-ms" ||
-                 a == "--disable" || a == "--enable" || a == "--manual" || a == "--record" || a == "--record-after-fail-ms" || a == "--speed" || a == "--scenario" ||
-                 a == "--case" || a == "--control" ||
-                 a == "--variant" || a == "--param" || a == "--scenarios" || a == "--timeline" || a == "--connect" ||
-                 a == "--network" || a == "--time-policy" || a == "--request" || a == "--descriptions" ||
-                 a == "--write-descriptions" || a == "--compare-commands" || a == "--control-credentials" ||
-                 a == "--control-tls-cert" || a == "--control-tls-key" || a == "--control-audit-log" ||
-                 a == "--control-metrics" || a == "--external-registry")
-        {
-            ++i;
-        }
-    }
-    return out;
+    return usage_error({config::Finding{config::Severity::Error, "usage", message, 0, "", ""}}, json, subcommand, file, events);
 }
 
 /// What is wrong with the file of --request: every error of it, for usage_error().
@@ -1185,20 +1429,20 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     const bool isTest = command == launch::RequestCommand::Test;
     const std::string name = isTest ? "test" : command == launch::RequestCommand::Run ? "run" : "check";
     const auto& positionals = args.positionals();
-    if (positionals.size() != 2)
+    if (positionals.size() != 1)
     {
         if (isTest)
         {
-            throw cli::UsageError(positionals.size() < 2
+            throw cli::UsageError(positionals.empty()
                                       ? "test needs the configuration file: vehicle_sil_launch test <file> --scenarios <directory "
                                         "or files> (the file comes before --scenarios, which takes every path after it; or "
                                         "last, after --)"
-                                      : "test takes one configuration file, not " + std::to_string(positionals.size() - 1) +
+                                      : "test takes one configuration file, not " + std::to_string(positionals.size()) +
                                             ": the scenarios come after --scenarios");
         }
-        throw cli::UsageError(positionals.size() < 2
+        throw cli::UsageError(positionals.empty()
                                   ? name + " needs the configuration file: vehicle_sil_launch " + name + " <file>"
-                                  : name + " takes one file, not " + std::to_string(positionals.size() - 1));
+                                  : name + " takes one file, not " + std::to_string(positionals.size()));
     }
     launch::RunRequest request;
     launch::RunIntent& intent = request.intent;
@@ -1348,7 +1592,7 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     {
         throw cli::UsageError("--compare-commands needs a file: --compare-commands <configuration file>");
     }
-    host.config = positionals[1];
+    host.config = positionals[0];
     return request;
 }
 
@@ -1393,7 +1637,7 @@ int check(const cli::Args& args)
     const launch::Checked report = launch::check_file(request, options);
     if (report.usage)
     {
-        write_usage_stderr(report.findings, report.file);
+        write_usage_stderr(report.findings, Subcommand::Check, report.file);
         return args.flag("json") ? write_or_fail(launch::format_json(report), cli::kExitUsage) : cli::kExitUsage;
     }
     return write_or_fail(args.flag("json") ? launch::format_json(report) : launch::format_text(report), launch::check_exit_code(report));
@@ -1407,11 +1651,11 @@ int connections(const cli::Args& args)
         throw cli::UsageError("connections takes no --variant: every variant has the networks of the file, so leave it out");
     }
     const auto& positionals = args.positionals();
-    if (positionals.size() != 2)
+    if (positionals.size() != 1)
     {
-        throw cli::UsageError(positionals.size() < 2
+        throw cli::UsageError(positionals.empty()
                                   ? "connections needs the configuration file: vehicle_sil_launch connections <file>"
-                                  : "connections takes one file, not " + std::to_string(positionals.size() - 1));
+                                  : "connections takes one file, not " + std::to_string(positionals.size()));
     }
     launch::ConnectionsOptions options;
     if (args.has("network"))
@@ -1424,11 +1668,11 @@ int connections(const cli::Args& args)
     }
     options.tool_directory = process::current_executable().parent_path();
     options.request = read_request_argument(args).file;
-    const std::string& file = positionals[1];
+    const std::string& file = positionals[0];
     const launch::ConnectionsReport report = launch::list_connections(process::path_from_utf8(file), file, options);
     if (report.usage)
     {
-        return usage_error(report.findings, args.flag("json"), launch::CommandKind::Connections, file, nullptr);
+        return usage_error(report.findings, args.flag("json"), Subcommand::Connections, file, nullptr);
     }
     return write_or_fail(args.flag("json") ? launch::format_connections_json(report) : launch::format_connections_text(report),
                          report.exit_code());
@@ -1611,7 +1855,7 @@ int run(const cli::Args& args, std::string& active_control_metrics, std::optiona
     write_stdin_notes(true); // before the result
     if (report.check.usage)
     {
-        write_usage_stderr(report.check.findings, report.check.file);
+        write_usage_stderr(report.check.findings, Subcommand::Run, report.check.file);
         return args.flag("json") ? write_or_fail(launch::format_run_json(report), cli::kExitUsage) : cli::kExitUsage;
     }
     int code = write_or_fail(args.flag("json") ? launch::format_run_json(report) : launch::format_run_text(report),
@@ -1639,7 +1883,7 @@ int serve(const cli::Args& args, launch::EventStream* events, const std::string&
     if (vehicle_sil::trace::enabled() && !once)
     {
         const auto& pos = args.positionals();
-        const std::string file = pos.size() == 2 ? pos[1] : std::string{};
+        const std::string file = pos.size() == 1 ? pos[0] : std::string{};
         return usage_error({config::Finding{config::Severity::Error,
                                             "trace-enabled",
                                             "serve does not run with VEHICLE_SIL_TRACE set: tracing keeps per-run trace rings in the "
@@ -1648,7 +1892,7 @@ int serve(const cli::Args& args, launch::EventStream* events, const std::string&
                                             0,
                                             "",
                                             ""}},
-                           false, launch::CommandKind::Run, file, events);
+                           false, Subcommand::Serve, file, events);
     }
     for (const char* perRun : {"scenario", "case", "variant", "param", "speed", "strict", "start-paused", "stop-at-ms",
                                "late-tolerance-ms", "disable", "enable", "manual", "record", "record-after-fail-ms",
@@ -1687,15 +1931,15 @@ int serve(const cli::Args& args, launch::EventStream* events, const std::string&
         }
     }
     const auto& positionals = args.positionals();
-    if (positionals.size() != 2)
+    if (positionals.size() != 1)
     {
-        throw cli::UsageError(positionals.size() < 2
+        throw cli::UsageError(positionals.empty()
                                   ? "serve needs the configuration file: vehicle_sil_launch serve <file>"
-                                  : "serve takes one file, not " + std::to_string(positionals.size() - 1));
+                                  : "serve takes one file, not " + std::to_string(positionals.size()));
     }
     launch::RunRequest base;
     launch::RunHost& host = base.host;
-    host.config = positionals[1];
+    host.config = positionals[0];
     host.tool_directory = process::current_executable().parent_path();
     host.stdin_commands = true;
     host.describe_timeout = args.millis("describe-timeout-ms", host.describe_timeout);
@@ -1942,7 +2186,7 @@ int test(const cli::Args& args)
     launch::ScenarioList list = launch::list_scenarios(given);
     if (!list.errors.empty())
     {
-        return usage_error(list.errors, json, launch::CommandKind::Test, file, nullptr);
+        return usage_error(list.errors, json, Subcommand::Test, file, nullptr);
     }
     options.scenarios = std::move(list.scenarios);
     // As fast as possible, whatever the file says (at speed 1 with the time lock): a default, not
@@ -1965,7 +2209,7 @@ int test(const cli::Args& args)
     const launch::TestReport report = launch::test_file(options);
     if (report.usage)
     {
-        return usage_error(report.findings, json, launch::CommandKind::Test, file, nullptr);
+        return usage_error(report.findings, json, Subcommand::Test, file, nullptr);
     }
     const int code = write_or_fail(json ? launch::format_test_json(report) : launch::format_test_text(report), report.exit_code());
     if (report.connection_not_closed)
@@ -1985,25 +2229,19 @@ std::vector<std::string_view> build_features()
 #endif
 }
 
-/// `version [--json]`: nothing else on its command line.
-int version(const std::vector<std::string>& arguments)
+/// `version [--json]` and `--version [--json]`: nothing else on its command line.
+int version(const std::vector<std::string>& rest)
 {
     bool json = false;
-    bool command = false;
-    for (const auto& argument : arguments)
+    for (const auto& argument : rest)
     {
-        if (argument == "version" && !command)
-        {
-            command = true;
-            continue;
-        }
         if (argument == "--json" && !json)
         {
             json = true;
             continue;
         }
         write_stderr_line("error: version takes only --json, not " + argument);
-        std::fputs(kUsage, stderr);
+        write_stderr_line(usage_hint(Subcommand::Version));
         return cli::kExitUsage;
     }
     return write_stdout(json ? launch::format_version_json(build_features()) : launch::format_version_text())
@@ -2026,46 +2264,79 @@ int main(int argc, char** argv)
     // reap the participants itself, and their exit codes would be lost.
     std::signal(SIGCHLD, SIG_DFL);
 #endif
-    std::vector<std::string> arguments = cli::utf8_arguments(argc, argv);
-    if (const auto first = positional_arguments(arguments); !first.empty() && first.front() == "test")
+    const std::vector<std::string> arguments = cli::utf8_arguments(argc, argv);
+    if (arguments.empty())
     {
-        arguments = spread_scenarios(arguments);
+        return usage_error("no command: give check <file>, run <file>, serve <file>, test <file>, connections <file> or version",
+                           false, Subcommand::None, "", nullptr);
     }
-    bool json = false;
-    for (const auto& argument : arguments)
+    const std::string& first = arguments.front();
+    if (first == "--help" || first == "-h")
     {
-        if (argument == "--")
-        {
-            break; // file names follow
-        }
-        if (argument == "--help" || argument == "-h")
-        {
-            return write_stdout(kUsage) ? cli::kExitOk : cli::kExitSetupFailed;
-        }
-        if (argument == "--version")
-        {
-            return write_stdout(launch::format_version_text()) ? cli::kExitOk : cli::kExitSetupFailed;
-        }
-        json = json || argument == "--json";
+        return write_stdout(help_text(Subcommand::None)) ? cli::kExitOk : cli::kExitSetupFailed;
     }
-    // The command and the file, for a usage error's JSON.
-    const std::vector<std::string> positionals = positional_arguments(arguments);
-    const bool isRun = !positionals.empty() && positionals.front() == "run";
-    const bool isServe = !positionals.empty() && positionals.front() == "serve";
-    const bool isTest = !positionals.empty() && positionals.front() == "test";
-    const bool isConnections = !positionals.empty() && positionals.front() == "connections";
-    const launch::CommandKind command = (isRun || isServe) ? launch::CommandKind::Run
-                                      : isTest             ? launch::CommandKind::Test
-                                      : isConnections      ? launch::CommandKind::Connections
-                                                           : launch::CommandKind::Check;
-    const std::string file = positionals.size() == 2 ? positionals[1] : std::string{};
-    if (!positionals.empty() && positionals.front() == "version")
+    if (first == "--version")
     {
-        return version(arguments);
+        std::vector<std::string> rest(arguments.begin() + 1, arguments.end());
+        return version(rest);
     }
+    if (!first.empty() && first[0] == '-')
+    {
+        return usage_error("expected a command first: vehicle_sil_launch <command> [options] (got '" + first +
+                               "'; the commands are check, run, serve, test, connections and version)",
+                           false, Subcommand::None, "", nullptr);
+    }
+    const std::optional<Subcommand> parsed = parse_subcommand(first);
+    if (!parsed)
+    {
+        return usage_error("unknown command '" + first +
+                               "': the commands are check, run, serve, test, connections and version",
+                           false, Subcommand::None, "", nullptr);
+    }
+    const Subcommand subcommand = *parsed;
+    std::vector<std::string> rest(arguments.begin() + 1, arguments.end());
+    if (subcommand == Subcommand::Version)
+    {
+        for (const auto& argument : rest)
+        {
+            if (argument == "--")
+            {
+                break;
+            }
+            if (argument == "--help" || argument == "-h")
+            {
+                return write_stdout(help_text(Subcommand::Version)) ? cli::kExitOk : cli::kExitSetupFailed;
+            }
+            if (argument == "--version")
+            {
+                return write_stdout(launch::format_version_text()) ? cli::kExitOk : cli::kExitSetupFailed;
+            }
+        }
+        return version(rest);
+    }
+    if (subcommand == Subcommand::Test)
+    {
+        rest = spread_scenarios(rest);
+    }
+    const CommandSpec spec = command_spec(subcommand);
+    const CommandScan scan = scan_command_args(spec, rest);
+    if (scan.help)
+    {
+        return write_stdout(help_text(subcommand)) ? cli::kExitOk : cli::kExitSetupFailed;
+    }
+    if (scan.version)
+    {
+        return write_stdout(launch::format_version_text()) ? cli::kExitOk : cli::kExitSetupFailed;
+    }
+    const bool isRun = subcommand == Subcommand::Run;
+    const bool isServe = subcommand == Subcommand::Serve;
+    const bool isTest = subcommand == Subcommand::Test;
+    const bool isConnections = subcommand == Subcommand::Connections;
+    const bool json = !isServe && scan.json;
+    const std::string& file = scan.file;
     launch::EventStream* stream = nullptr;
     std::string serve_instance;
-    if (isRun)
+    if (isRun || isTest)
     {
         ignore_broken_pipes();
     }
@@ -2078,65 +2349,28 @@ int main(int argc, char** argv)
         {
             return usage_error("serve needs a standard output to write the events to, and there is none (it is "
                                "closed): start vehicle_sil_launch with its standard output as a pipe or a file",
-                               false, launch::CommandKind::Run, file, nullptr);
+                               false, Subcommand::Serve, file, nullptr);
         }
-    }
-    if (isTest)
-    {
-        ignore_broken_pipes();
     }
     int code = cli::kExitSetupFailed;
     std::string active_control_metrics;
     std::optional<std::string> active_variant;
     try
     {
-        // test takes --variant more than once, and has options of its own.
-        const cli::Args args =
-            isConnections ? cli::Args(arguments, {"network", "variant", "request"}, {"json"})
-            : isTest ? cli::Args(arguments,
-                               {"describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms", "late-tolerance-ms",
-                                "participant-start-timeout-ms", "participant-stop-timeout-ms",
-                                "events-stall-ms", "speed", "scenario", "record-after-fail-ms", "control",
-                                "control-credentials", "control-tls-cert", "control-tls-key", "control-audit-log", "timeline",
-                                "control-metrics", "external-registry", "time-policy", "request", "descriptions", "write-descriptions", "compare-commands"},
-                               {"json", "strict", "events", "once", "stdin-commands", "start-paused", "fail-fast", "text-from-stdin", "file-only", "record-events", "record-can"},
-                               {"disable", "enable", "manual", "record", "param", "variant", "case", "scenarios", "connect"})
-                   : cli::Args(arguments,
-                               {"describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms", "late-tolerance-ms",
-                                "participant-start-timeout-ms", "participant-stop-timeout-ms",
-                                "events-stall-ms", "speed", "scenario", "case", "record-after-fail-ms", "control",
-                                "control-credentials", "control-tls-cert", "control-tls-key", "control-audit-log", "variant",
-                                "timeline", "control-metrics", "external-registry", "time-policy", "request", "descriptions", "write-descriptions",
-                                "compare-commands"},
-                               {"json", "strict", "events", "once", "stdin-commands", "start-paused", "text-from-stdin", "file-only", "record-events", "record-can"},
-                               {"disable", "enable", "manual", "record", "param", "connect"});
-        if (args.positionals().empty())
-        {
-            code = usage_error("no command: give check <file>, run <file>, serve <file>, test <file>, connections <file> or version", json,
-                               command, file, stream);
-        }
-        else if (args.positionals().front() != "check" && !isRun && !isServe && !isTest && !isConnections)
-        {
-            code = usage_error("unknown command '" + args.positionals().front() +
-                                   "': the commands are check, run, serve, test, connections and version",
-                               json, command, file, stream);
-        }
-        else
-        {
-            code = isRun           ? run(args, active_control_metrics, active_variant)
-                   : isServe       ? serve(args, stream, serve_instance)
-                   : isTest        ? test(args)
-                   : isConnections ? connections(args)
-                                   : check(args);
-        }
+        const cli::Args args(rest, spec.value_options, spec.flags, spec.repeatable);
+        code = isRun           ? run(args, active_control_metrics, active_variant)
+               : isServe       ? serve(args, stream, serve_instance)
+               : isTest        ? test(args)
+               : isConnections ? connections(args)
+                               : check(args);
     }
     catch (const cli::UsageError& e)
     {
-        code = usage_error(e.what(), json, command, file, stream);
+        code = usage_error(e.what(), json, subcommand, file, stream);
     }
     catch (const RequestFileError& e)
     {
-        code = usage_error(e.findings, json, command, file, stream);
+        code = usage_error(e.findings, json, subcommand, file, stream);
     }
     catch (const std::exception& e)
     {
@@ -2147,7 +2381,7 @@ int main(int argc, char** argv)
         }
         else if (json)
         {
-            static_cast<void>(write_or_fail(launch::format_internal_error_json(command, file, e.what()), cli::kExitSetupFailed));
+            static_cast<void>(write_or_fail(launch::format_internal_error_json(command_kind(subcommand), file, e.what()), cli::kExitSetupFailed));
         }
         if (isRun && !active_control_metrics.empty())
         {
