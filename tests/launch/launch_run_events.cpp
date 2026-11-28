@@ -241,7 +241,7 @@ void events_usage(const Options& o)
     for (const auto& [args, message] :
          std::vector<std::pair<std::vector<std::string>, std::string>>{
              {{"serve", "--once", "--bad", "x.yaml"}, "unknown option --bad"},
-             {{"serve", "--once", "--json", "x.yaml"}, "--json is not for serve"},
+             {{"serve", "--once", "--json", "x.yaml"}, "unknown option --json"},
              {{"serve", "--once", "--events-stall-ms", "999", "x.yaml"}, "--events-stall-ms must be from 1000 to 86400000"},
              {{"serve", "--once", "--events-stall-ms", "soon", "x.yaml"}, "invalid value for --events-stall-ms: soon"},
              {{"serve", "--once"}, "serve needs the configuration file"}})
@@ -256,7 +256,7 @@ void events_usage(const Options& o)
     // The limit is for serve: with run it is a mistake (and no event is written).
     const Captured alone = launch(o, {"run", "--events-stall-ms", "5000", "x.yaml"}, dir);
     expect_code(alone, 4, "run --events-stall-ms");
-    require(alone.standard_output.empty() && contains(lf(alone.standard_error), "error: --events-stall-ms is for serve, not for run"),
+    require(alone.standard_output.empty() && contains(lf(alone.standard_error), "error: unknown option --events-stall-ms"),
             "the error on stderr:\n" + alone.standard_error);
     const Captured missing = launch(o, {"serve", "--once", "missing.yaml"}, dir);
     expect_code(missing, 3, "serve --once missing.yaml");

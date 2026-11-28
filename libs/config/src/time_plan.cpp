@@ -276,7 +276,7 @@ std::vector<Finding> time_lock_findings(const TimeLock& lock, const std::optiona
     // As the user wrote them: an option, or a key of the request file.
     const std::string speed = origin.named("speed", "--speed", "speed");
     const std::string paused = origin.named("start_paused", "--start-paused", "start_paused");
-    const std::string afterPaused = origin.named("after_scenario", "after_scenario \"pause\"", "after_scenario \"pause\"");
+    const std::string afterPaused = origin.named("after_scenario", "--after-scenario pause", "after_scenario \"pause\"");
     const std::string policy = origin.named("time_policy", "--time-policy free", "time_policy free");
     if (lock.locked)
     {

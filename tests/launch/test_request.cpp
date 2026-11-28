@@ -610,12 +610,17 @@ TEST_CASE(validate_request_enforces_after_scenario_pause_rules)
 {
     RunRequest r;
     r.intent.after_scenario = AfterScenario::Pause;
-    // Missing scenario and missing stdin/control.
-    CHECK(!validate_request(r, RequestCommand::Run).empty());
+    // Missing scenario and missing stdin/control; CLI origin names --after-scenario.
+    const auto missing = validate_request(r, RequestCommand::Run);
+    CHECK(!missing.empty());
+    CHECK(missing.front().message.find("--after-scenario \"pause\" requires a scenario") != std::string::npos);
 
     r.intent.scenario = "drive.yaml";
     // Still missing stdin/control for Run.
-    CHECK(!validate_request(r, RequestCommand::Run).empty());
+    const auto noControl = validate_request(r, RequestCommand::Run);
+    CHECK(!noControl.empty());
+    CHECK(noControl.front().message.find("--after-scenario \"pause\" needs --stdin-commands or --control") !=
+          std::string::npos);
     // Accepted for Check (no control needed during check).
     CHECK(validate_request(r, RequestCommand::Check).empty());
     // Refused for Test even with scenario.
@@ -627,6 +632,12 @@ TEST_CASE(validate_request_enforces_after_scenario_pause_rules)
     // Refused if stop_at_ms is set.
     r.intent.stop_at_ms = 500;
     CHECK(!validate_request(r, RequestCommand::Run).empty());
+
+    // When after_scenario came from a request file, messages name the request file key.
+    r.origin.file = "bench.json";
+    r.origin.fields = {"after_scenario"};
+    CHECK(validate_request(r, RequestCommand::Run).front().message.find("after_scenario in bench.json \"pause\"") !=
+          std::string::npos);
 }
 
 TEST_CASE(validate_request_requires_scenario_when_case_is_given)

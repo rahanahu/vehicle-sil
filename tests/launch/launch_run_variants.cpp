@@ -584,11 +584,10 @@ void test_command(const Options& o)
             "(docs/simulation-config.md)",
             "test --variant with a file without variants");
     refused({"test", "sim.yaml", "--scenario", "scn/b_fill.yaml"},
-            "--scenario is for check and run: test takes its scenarios with --scenarios <directory or files>",
+            "unknown option --scenario",
             "test --scenario");
     refused({"test", "sim.yaml", "--speed", "2", "--scenarios", "scn"},
-            "--speed is for run, not for test (which runs one simulation after the other, each as fast as possible, or at speed 1 if a role: bridge participant connects it outside the simulation): to use "
-            "it, run one scenario with vehicle_sil_launch run --scenario <file>",
+            "unknown option --speed",
             "test --speed");
     // A participant that someone starts by hand: refused before the first run (each run would
     // wait for a person); left out with --disable, the test runs.
@@ -742,14 +741,15 @@ void test_command(const Options& o)
         dir);
     expect_code(meta_test, 1, "test with spaces/metacharacters and all options");
     const std::string meta_cmd = extract_run_alone_command(lf(meta_test.standard_output));
-    require(contains(meta_cmd, "--stop-at-ms 40") && contains(meta_cmd, "--late-tolerance-ms 25") &&
+    require(contains(meta_cmd, "--request req_timing.json") && !contains(meta_cmd, "--stop-at-ms") &&
+                !contains(meta_cmd, "--late-tolerance-ms") &&
                 contains(meta_cmd, "--time-policy free") && contains(meta_cmd, "--strict") &&
                 contains(meta_cmd, "--disable Extra") && contains(meta_cmd, "--enable Body") &&
                 contains(meta_cmd, "--participant-start-timeout-ms 25000") &&
                 contains(meta_cmd, "--participant-stop-timeout-ms 9000") &&
                 contains(meta_cmd, "--timeout-ms 45000") && contains(meta_cmd, "--describe-timeout-ms 9000") &&
                 !contains(meta_cmd, "other_only"),
-            "meta run_alone() contains all applicable options and omits other_only:\n" + meta_cmd);
+            "meta run_alone() carries over --request (without redundant --stop-at-ms or removed --late-tolerance-ms) and omits other_only:\n" + meta_cmd);
 
     const Captured meta_rerun = run_generated_alone_command(o, meta_cmd, dir, /*add_json=*/true);
     // `--stop-at-ms 40` from `--request` stops the 200 ms scenario early -> run exit code 5 (incomplete).
@@ -768,6 +768,65 @@ void test_command(const Options& o)
                 contains(meta_json, "\"name\": \"Extra\",\n      \"required\": true,\n      \"enabled\": false"),
             "meta run_alone() JSON faithfully reproduces config, variant, case, params, overrides, and timing:\n" +
                 meta_json);
+
+    // When CLI --stop-at-ms overrides --request, run_alone() emits both --request and --stop-at-ms,
+    // and executing it reproduces CLI stop_at_ms alongside request late_tolerance_ms.
+    const Captured override_test = launch(
+        o,
+        {"test", "my 'cfg'/sim $1.yaml", "--variant", "v '1'", "--case", "case 'q' \"dq\" $var",
+         "--disable", "Extra", "--enable", "Body", "--request", "req_timing.json", "--stop-at-ms", "50",
+         "--scenarios", "scn 'dir'/case $x.yaml"},
+        dir);
+    expect_code(override_test, 1, "test with --request and overriding --stop-at-ms");
+    const std::string override_cmd = extract_run_alone_command(lf(override_test.standard_output));
+    require(contains(override_cmd, "--request req_timing.json") && contains(override_cmd, "--stop-at-ms 50") &&
+                !contains(override_cmd, "--late-tolerance-ms"),
+            "override run_alone() emits --request and CLI --stop-at-ms:\n" + override_cmd);
+    const Captured override_rerun = run_generated_alone_command(o, override_cmd, dir, /*add_json=*/true);
+    expect_code(override_rerun, 5, "executing override run_alone() reproduces stop_at_ms 50 incomplete exit 5");
+    require(contains(lf(override_rerun.standard_output), "\"stop_at_ms\": 50") &&
+                contains(lf(override_rerun.standard_output), "\"late_tolerance_ms\": 25") &&
+                contains(lf(override_rerun.standard_output), "\"case\": \"case 'q' \\\"dq\\\" $var\""),
+            "override run_alone() JSON:\n" + lf(override_rerun.standard_output));
+
+    // `--scenarios=a.yaml b.yaml` and `--scenarios a.yaml b.yaml` select and run the exact same 2 files.
+    const Captured spread_space = launch(
+        o, {"test", "sim.yaml", "--json", "--variant", "medium", "--scenarios", "scn/a_only.yaml", "scn/b_fill.yaml"}, dir);
+    const Captured spread_eq = launch(
+        o, {"test", "sim.yaml", "--json", "--variant", "medium", "--scenarios=scn/a_only.yaml", "scn/b_fill.yaml"}, dir);
+    expect_code(spread_space, 0, "test --scenarios a b");
+    expect_code(spread_eq, 0, "test --scenarios=a b");
+    require(contains(lf(spread_space.standard_output), "\"passed\": 2") &&
+                contains(lf(spread_eq.standard_output), "\"passed\": 2") &&
+                contains(lf(spread_eq.standard_output), "\"scn/a_only.yaml\"") &&
+                contains(lf(spread_eq.standard_output), "\"scn/b_fill.yaml\""),
+            "--scenarios=a b parity:\nspace:\n" + lf(spread_space.standard_output) + "\neq:\n" + lf(spread_eq.standard_output));
+
+    // `--`-prefixed `--request=` and `--scenarios=` files produce inline `--opt=<val>` in `run_alone()`
+    // that parses cleanly and reproduces the original failure when executed via `/bin/sh -c`.
+    write_file(dir / "--req 't'.json",
+               "{\"vehicle_sil_run_request\": 1, \"stop_at_ms\": 40, \"late_tolerance_ms\": 25}\n");
+    write_file(dir / "--fail 'scn'.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "steps:\n"
+               "  - at_ms: 0\n"
+               "    set: { Body.body.fill: 5 }\n"
+               "  - after_ms: 200\n"
+               "    expect: { Body.body.fill: 5 }\n");
+    const Captured dd_test = launch(
+        o,
+        {"test", "plain.yaml", "--request=--req 't'.json", "--scenarios=--fail 'scn'.yaml"},
+        dir);
+    expect_code(dd_test, 1, "test with -- prefixed --request= and --scenarios=");
+    const std::string dd_cmd = extract_run_alone_command(lf(dd_test.standard_output));
+    require(contains(dd_cmd, "--scenario='--fail '\\''scn'\\''.yaml'") &&
+                contains(dd_cmd, "--request='--req '\\''t'\\''.json'"),
+            "double-dash prefixed options emitted inline in run_alone():\n" + dd_cmd);
+    const Captured dd_rerun = run_generated_alone_command(o, dd_cmd, dir, /*add_json=*/true);
+    expect_code(dd_rerun, 5, "executing double-dash run_alone() reproduces stop_at_ms incomplete exit 5");
+    require(contains(lf(dd_rerun.standard_output), "\"stop_at_ms\": 40") &&
+                contains(lf(dd_rerun.standard_output), "\"late_tolerance_ms\": 25"),
+            "double-dash run_alone() JSON:\n" + lf(dd_rerun.standard_output));
 
     // Leading-dash config filename (`-dash 'sim'.yaml`) is placed after `--` so `run_alone()` parses cleanly.
     const Captured dash_test = launch(

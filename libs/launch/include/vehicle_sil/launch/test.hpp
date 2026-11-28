@@ -93,12 +93,12 @@ struct TestArguments
     std::vector<std::string> disable{};  ///< --disable
     std::vector<std::string> enable{};   ///< --enable
     std::optional<std::chrono::milliseconds> timeout{};           ///< --timeout-ms
-    std::optional<std::int64_t> stop_at_ms{};                     ///< --stop-at-ms
-    std::optional<std::int64_t> late_tolerance_ms{};              ///< --late-tolerance-ms
+    std::optional<std::int64_t> stop_at_ms{};                     ///< --stop-at-ms (when CLI set or overrode it)
     std::optional<std::chrono::milliseconds> describe_timeout{};  ///< --describe-timeout-ms, if not the default
     config::TimePolicy time_policy = config::TimePolicy::Realtime; ///< --time-policy
     std::optional<std::int64_t> participant_start_timeout_ms{};   ///< --participant-start-timeout-ms, if not the default
     std::optional<std::int64_t> participant_stop_timeout_ms{};    ///< --participant-stop-timeout-ms, if not the default
+    std::string request_file{};                                   ///< --request, if given
     std::string external_registry_uri{};                          ///< --external-registry, if given
 };
 
@@ -107,6 +107,8 @@ struct TestReport
 {
     std::string file; ///< the configuration as the user named it
     bool strict = false;
+    std::optional<std::int64_t> stop_at_ms{};        ///< effective stop_at_ms (CLI or --request)
+    std::optional<std::int64_t> late_tolerance_ms{}; ///< effective late_tolerance_ms (--request)
     TestArguments given{};
     /// The variants that were to run, in the file's order; empty if the file defines none.
     std::vector<std::string> variants{};
@@ -160,6 +162,8 @@ struct TestOptions
     /// --case: only these cases (caseless scenarios skipped; error if no scenario defines a named case); empty: all.
     std::vector<std::string> cases{};
     std::vector<TestScenario> scenarios{};
+    /// --request <file>: carried over to run_alone() as given on the command line; empty: none.
+    std::string request_file{};
     /// Stop after the first run that fails; the rest is TestRunResult::NotRun.
     bool fail_fast = false;
 };

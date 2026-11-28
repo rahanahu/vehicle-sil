@@ -241,6 +241,9 @@ std::vector<std::string> fixture_run_arguments(const fs::path& dir, const std::v
         std::istringstream lines(text);
         std::string line;
         std::vector<std::string> options;
+        const bool hasRequest = std::any_of(args.begin(), args.end(), [](const std::string& option) {
+            return option == "--request" || option.starts_with("--request=");
+        });
         while (std::getline(lines, line))
         {
             constexpr std::string_view prefix = "# run-option ";
@@ -256,6 +259,16 @@ std::vector<std::string> fixture_run_arguments(const fs::path& dir, const std::v
                     return option == flag || option.starts_with(flag + "=");
                 }))
             {
+                if (flag == "--late-tolerance-ms" && args.front() != "serve")
+                {
+                    if (!hasRequest)
+                    {
+                        const fs::path reqPath = file.parent_path() / ".fixture_late_tolerance.json";
+                        write_file(reqPath, "{\"vehicle_sil_run_request\": 1, \"late_tolerance_ms\": " + value + "}\n");
+                        options.insert(options.end(), {"--request", shown_path(reqPath)});
+                    }
+                    continue;
+                }
                 options.insert(options.end(), {flag, value});
             }
         }

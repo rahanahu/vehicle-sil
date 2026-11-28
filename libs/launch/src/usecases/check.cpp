@@ -820,6 +820,39 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             report.findings.push_back(std::move(finding));
         }
     }
+    if (options.note_unused_record && host.timeline.empty() && !request.origin.file.empty())
+    {
+        std::vector<std::string> unused_record;
+        if (!intent.record.empty() && request.origin.has("record"))
+        {
+            unused_record.emplace_back("record");
+        }
+        if (intent.record_after_fail_ms && request.origin.has("record_after_fail_ms"))
+        {
+            unused_record.emplace_back("record_after_fail_ms");
+        }
+        if (intent.record_events && request.origin.has("record_events"))
+        {
+            unused_record.emplace_back("record_events");
+        }
+        if (intent.record_can && request.origin.has("record_can"))
+        {
+            unused_record.emplace_back("record_can");
+        }
+        if (!unused_record.empty())
+        {
+            std::string list;
+            for (const std::string& key : unused_record)
+            {
+                list += (list.empty() ? "" : ", ") + key;
+            }
+            report.findings.push_back(config::Finding{
+                config::Severity::Note, "request-record-unused",
+                list + " in " + request.origin.file + (unused_record.size() == 1 ? " is" : " are") +
+                    " not used because no --timeline file was given; pass --timeline <file> to write a timeline",
+                0, "", ""});
+        }
+    }
     finalize(report);
     return report;
 }

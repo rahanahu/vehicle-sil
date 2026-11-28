@@ -187,7 +187,7 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     }
     if (intent.after_scenario == config::AfterScenario::Pause)
     {
-        const std::string after = origin.named("after_scenario", "after_scenario", "after_scenario");
+        const std::string after = origin.named("after_scenario", "--after-scenario", "after_scenario");
         if (!intent.scenario)
         {
             out.push_back(usage(after + " \"pause\" requires a scenario: give --scenario <file> or \"scenario\" in the "
@@ -233,7 +233,7 @@ std::vector<config::ConnectRequest> merge_connect(std::span<const config::Connec
     return out;
 }
 
-RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file, bool time_policy_given)
+RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file, const RequestOverrides& overrides)
 {
     RunRequest out = arguments;
     RunIntent& intent = out.intent;
@@ -263,17 +263,17 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
         intent.speed = written.speed;
         origin.fields.emplace_back("speed");
     }
-    if (!time_policy_given && wrote("time_policy"))
+    if (!overrides.time_policy && wrote("time_policy"))
     {
         intent.time_policy = written.time_policy;
         origin.fields.emplace_back("time_policy");
     }
-    if (!given.start_paused && written.start_paused)
+    if (!overrides.start_paused && !given.start_paused && written.start_paused)
     {
         intent.start_paused = true;
         origin.fields.emplace_back("start_paused");
     }
-    if (!given.strict && written.strict)
+    if (!overrides.strict && !given.strict && written.strict)
     {
         intent.strict = true;
         origin.fields.emplace_back("strict");
@@ -288,7 +288,7 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
         intent.late_tolerance_ms = written.late_tolerance_ms;
         origin.fields.emplace_back("late_tolerance_ms");
     }
-    if (given.after_scenario == config::AfterScenario::Stop && wrote("after_scenario") &&
+    if (!overrides.after_scenario && given.after_scenario == config::AfterScenario::Stop && wrote("after_scenario") &&
         written.after_scenario != config::AfterScenario::Stop)
     {
         intent.after_scenario = written.after_scenario;
@@ -299,12 +299,12 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
         intent.record_after_fail_ms = written.record_after_fail_ms;
         origin.fields.emplace_back("record_after_fail_ms");
     }
-    if (!given.record_events && written.record_events)
+    if (!overrides.record_events && !given.record_events && written.record_events)
     {
         intent.record_events = true;
         origin.fields.emplace_back("record_events");
     }
-    if (!given.record_can && written.record_can)
+    if (!overrides.record_can && !given.record_can && written.record_can)
     {
         intent.record_can = true;
         origin.fields.emplace_back("record_can");

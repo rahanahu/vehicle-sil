@@ -221,12 +221,28 @@ struct RequestFileRead
                                                         std::span<const config::ConnectRequest> file,
                                                         std::vector<std::string>* from_file = nullptr);
 
+/// Which non-optional fields of RunIntent the caller explicitly specified on the command line
+/// (including explicit default values such as `--strict=false`, `--start-paused=false`,
+/// `--after-scenario stop`, `--record-events=false`, `--record-can=false`, or `--time-policy realtime`),
+/// so with_request_file() does not overwrite them with values from the request file.
+struct RequestOverrides
+{
+    bool time_policy = false;
+    bool strict = false;
+    bool start_paused = false;
+    bool after_scenario = false;
+    bool record_events = false;
+    bool record_can = false;
+};
+
 /// `arguments` (the request as the command line gave it) with what `file` adds: an argument wins,
 /// field by field.
 /// - variant, scenario, speed, stop_at_ms, late_tolerance_ms, record_after_fail_ms: the file's if
-///   the command line gave none. time_policy: the file's unless `time_policy_given` (the command
-///   line named one, also realtime).
-/// - start_paused, strict, record_events, record_can: true if either is (no argument says false).
+///   the command line gave none.
+/// - time_policy, strict, start_paused, after_scenario, record_events, record_can: the file's
+///   unless explicitly overridden in `overrides` (e.g. `--strict=false`, `--start-paused=false`,
+///   `--after-scenario stop`, `--record-events=false`, `--record-can=false`, `--time-policy realtime`)
+///   or already set to a non-default value in `arguments`.
 /// - params: by name, the argument's value wins.
 /// - connect: merge_connect().
 /// - disable, enable, manual: both lists; a name that the command line gives the other way
@@ -235,6 +251,16 @@ struct RequestFileRead
 /// - record: the file's entries followed by the command line's entries, deduplicated preserving
 ///   first-seen order.
 /// RunRequest::origin of the result says what came from the file. RunHost is `arguments`'.
-[[nodiscard]] RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file, bool time_policy_given);
+[[nodiscard]] RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file,
+                                           const RequestOverrides& overrides = {});
+
+/// Compatibility overload for callers that only track `time_policy_given`.
+[[nodiscard]] inline RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file,
+                                                  bool time_policy_given)
+{
+    RequestOverrides overrides;
+    overrides.time_policy = time_policy_given;
+    return with_request_file(arguments, file, overrides);
+}
 
 } // namespace vehicle_sil::launch

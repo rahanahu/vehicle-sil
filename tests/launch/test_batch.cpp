@@ -607,6 +607,9 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     opts.request.intent.enable = {"Aux"};
     opts.request.intent.stop_at_ms = 250;
     opts.request.intent.late_tolerance_ms = 25;
+    opts.request.origin.file = "req '1'.json";
+    opts.request.origin.fields = {"late_tolerance_ms"};
+    opts.request_file = "req '1'.json";
     opts.request.intent.time_policy = TimePolicy::Free;
     opts.request.host.timeout = std::chrono::milliseconds(45000);
     opts.request.host.describe_timeout = std::chrono::milliseconds(1500);
@@ -617,13 +620,28 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     const TestReport rep = test_in(dir, "sim.yaml", opts);
     CHECK(rep.result() == TestResult::Failed);
     check_text(rep.given.external_registry_uri, "silkit://127.0.0.1:8500");
+    check_text(rep.given.request_file, "req '1'.json");
+    // CLI --stop-at-ms overrode --request, so both --request and --stop-at-ms are emitted (never --late-tolerance-ms).
     check_text(
         extract_run_alone(rep),
         "vehicle_sil_launch run sim.yaml --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
         "--case 'c '\\''1'\\''' --param 'fill=a '\\''b'\\'' $HOME' --disable Dash --enable Aux --strict "
-        "--stop-at-ms 250 --late-tolerance-ms 25 --participant-start-timeout-ms 12000 "
+        "--request 'req '\\''1'\\''.json' --stop-at-ms 250 --participant-start-timeout-ms 12000 "
         "--participant-stop-timeout-ms 4000 --timeout-ms 45000 --describe-timeout-ms 1500 "
         "--external-registry silkit://127.0.0.1:8500");
+    const std::string repJson = format_test_json(rep);
+    CHECK(repJson.find("\"stop_at_ms\": 250") != std::string::npos);
+    CHECK(repJson.find("\"late_tolerance_ms\": 25") != std::string::npos);
+
+    // When stop_at_ms came from --request (not overridden on CLI), run_alone omits separate --stop-at-ms.
+    TestOptions fromReq = opts;
+    fromReq.request.origin.fields = {"stop_at_ms", "late_tolerance_ms"};
+    const TestReport reqRep = test_in(dir, "sim.yaml", fromReq);
+    CHECK(reqRep.result() == TestResult::Failed);
+    const std::string reqCmd = extract_run_alone(reqRep);
+    CHECK(reqCmd.find("--request 'req '\\''1'\\''.json'") != std::string::npos);
+    CHECK(reqCmd.find("--stop-at-ms") == std::string::npos);
+    CHECK(reqCmd.find("--late-tolerance-ms") == std::string::npos);
 
     // 2. IPv6 loopback external registry URI is POSIX-shell quoted so '[' and ']' are not globbed.
     opts.request.host.external_registry_uri = "silkit://[::1]:8500";
@@ -638,7 +656,7 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
         extract_run_alone(dash),
         "vehicle_sil_launch run --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
         "--case 'c '\\''1'\\''' --param 'fill=a '\\''b'\\'' $HOME' --disable Dash --enable Aux --strict "
-        "--stop-at-ms 250 --late-tolerance-ms 25 --participant-start-timeout-ms 12000 "
+        "--request 'req '\\''1'\\''.json' --stop-at-ms 250 --participant-start-timeout-ms 12000 "
         "--participant-stop-timeout-ms 4000 --timeout-ms 45000 --describe-timeout-ms 1500 "
         "--external-registry 'silkit://[::1]:8500' -- '-dash '\\''sim'\\''.yaml'");
 
@@ -653,6 +671,24 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     check_text(
         extract_run_alone(locked),
         "vehicle_sil_launch run bridged.yaml --scenario scn/simple.yaml --external-registry silkit://localhost:18500");
+
+    // 5. Option values starting with '--' use inline '--opt=<shell_word>' so cli::Args does not reject them.
+    TestReport dd;
+    dd.file = "sim.yaml";
+    dd.variants = {"--var"};
+    dd.given.request_file = "--req '1'.json";
+    dd.given.disable = {"--Dash"};
+    dd.given.enable = {"--Aux"};
+    TestRun ddRun;
+    ddRun.variant = "--var";
+    ddRun.scenario = "--fail 'scn'.yaml";
+    ddRun.case_name = "--case '1'";
+    ddRun.result = TestRunResult::Failed;
+    dd.runs.push_back(std::move(ddRun));
+    check_text(
+        extract_run_alone(dd),
+        "vehicle_sil_launch run sim.yaml --speed max --variant=--var --scenario='--fail '\\''scn'\\''.yaml' "
+        "--case='--case '\\''1'\\''' --disable=--Dash --enable=--Aux --request='--req '\\''1'\\''.json'");
 }
 
 TEST_CASE(a_test_that_left_runs_out_or_ran_nothing_does_not_just_pass)

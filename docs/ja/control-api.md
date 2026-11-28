@@ -118,7 +118,7 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 
 ### シナリオの実行中
 
-シナリオの実行（`--scenario`）では、クライアントは、読む、待つ、時刻を動かす、止めることができます。シナリオの再生中（`end_ms` までを含む）は変数を書けません。実行要求に `"after_scenario": "pause"` を指定した場合（ランチャーの feature `scenario-handover`）は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。
+シナリオの実行（`--scenario`）では、クライアントは、読む、待つ、時刻を動かす、止めることができます。シナリオの再生中（`end_ms` までを含む）は変数を書けません。`--after-scenario pause`（または `--request` ファイル・`serve` `intent` の `"after_scenario": "pause"`、ランチャーの feature `scenario-handover`）を指定した場合は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。
 
 | 呼び出し | シナリオの再生中 | `after_scenario: "pause"` の引き継ぎ後 |
 |---|---|---|
@@ -521,7 +521,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
     print(launch.wait()["result"])       # run --json と同じ結果
 ```
 
-`Launch(launcher, config, *, address="0", start_paused=False, case=None, params=None, after_scenario=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。`case`、`params`（型付き JSON パラメーターの対応）、`after_scenario` は最初の標準入力 `run` コマンドの `intent` へそのまま入ります。`arguments` には実行ごとの引数（`--speed`、`--stop-at-ms`、`--scenario`、`--case`、`--variant`、`--disable`、`--enable`、`--manual`、`--param`、`--connect`、`--time-policy`、`--strict`、`--late-tolerance-ms`、`--request`、`--timeline`、`--start-paused` に加え、`after_scenario=` キーワードの短縮記法である `Launch` 専用の `--after-scenario`。`vehicle_sil_launch run` の CLI オプション自体には存在しません）を渡せて最初の標準入力 `run` コマンドに変換され、ホスト側の引数（`--control-credentials`、`--control-tls-cert`、`--control-tls-key`、`--control-audit-log`、`--log-dir`、`--timeout-ms`、`--describe-timeout-ms`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--events-stall-ms`）は `serve --once` に渡されます。`--param <k>=<v>` は Python 側で型推測せず `intent.cli_params` へそのまま転送されます（型付き `params` よりコマンドライン優先順位で優先し、同一キーの重複指定は `ValueError` です）。`--request` とインライン実行指定（キーワード引数または `arguments` 内の実行ごとの引数）の併用や、`case`・`after_scenario` の重複指定も `ValueError` です。
+`Launch(launcher, config, *, address="0", start_paused=False, case=None, params=None, after_scenario=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。`case`、`params`（型付き JSON パラメーターの対応）、`after_scenario` は最初の標準入力 `run` コマンドの `intent` へそのまま入ります。`arguments` には実行ごとの引数（`--speed`、`--stop-at-ms`、`--scenario`、`--case`、`--variant`、`--disable`、`--enable`、`--manual`、`--param`、`--connect`、`--time-policy`、`--strict`、`--after-scenario`、`--request`、`--timeline`、`--start-paused`、および Python SDK 互換のため引き続き受理され `intent.late_tolerance_ms` へ変換される `--late-tolerance-ms`。なお `--late-tolerance-ms` 自体は `vehicle_sil_launch` の CLI からは廃止され要求 JSON の `late_tolerance_ms` に移行しています）を渡せて最初の標準入力 `run` コマンドに変換され、ホスト側の引数（`--control-credentials`、`--control-tls-cert`、`--control-tls-key`、`--control-audit-log`、`--log-dir`、`--timeout-ms`、`--describe-timeout-ms`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--events-stall-ms`）は `serve --once` に渡されます。`--param <k>=<v>` は Python 側で型推測せず `intent.cli_params` へそのまま転送されます（型付き `params` よりコマンドライン優先順位で優先し、同一キーの重複指定は `ValueError` です）。`--request` とインライン実行指定（キーワード引数または `arguments` 内の実行ごとの引数）の併用や、`case`・`after_scenario` の重複指定も `ValueError` です。
 
 | メンバー | 内容 |
 |---|---|

@@ -692,6 +692,7 @@ void connect_request(const Options& base)
     const fs::path dir = connect_dir(o, "request", "# run-option --stop-at-ms 300\n", talker(o), {{"Talker", "talk CAN"}});
     const auto bench = [&dir](const std::string& more) {
         write_file(dir / "bench.json", "{ \"vehicle_sil_run_request\": 1,\n"
+                                       "  \"late_tolerance_ms\": 60000,\n"
                                        "  \"connect\": { \"ETH_EXT\": \"fake0\", \"CAN\": \"virtual:1\", \"LIN_BODY\": \"1\" }" +
                                            more + " }\n");
     };

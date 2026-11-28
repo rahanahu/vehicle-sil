@@ -902,7 +902,7 @@ void time_usage(const Options& o)
             run.standard_error);
     run = launch(o, {"check", "--control", "0", "sim.yaml"}, dir);
     expect_code(run, 4, "check --control");
-    require(contains(run.standard_error, "error: --control is for run: check starts no participant\n"), run.standard_error);
+    require(contains(run.standard_error, "error: unknown option --control\n"), run.standard_error);
     const Captured version = launch(o, {"version", "--json"}, dir);
     if (!contains(version.standard_output, "\"control-server\""))
     {

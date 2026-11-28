@@ -614,7 +614,7 @@ void usage(const Options& o)
     const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
         const Captured run = launch(o, args);
         expect_code(run, 4, "vehicle_sil_launch " + error);
-        const bool json = !args.empty() && args.front()[0] != '-' &&
+        const bool json = !args.empty() && args.front()[0] != '-' && args.front() != "version" &&
                           std::find(args.begin() + 1, args.end(), "--json") != args.end();
         require(json ? contains(run.standard_output, "\"result\": \"usage\"") : run.standard_output.empty(),
                 "usage error, stdout: " + run.standard_output);
@@ -670,13 +670,15 @@ void usage(const Options& o)
     {
         const Captured serveCase = launch(o, {"serve", "a.yaml", "--case", "nominal"});
         expect_code(serveCase, 4, "serve --case");
-        require(contains(serveCase.standard_output, "\"--case is per-run, not for serve"),
+        require(contains(serveCase.standard_output, "\"unknown option --case\""),
                 "serve --case stdout:\n" + serveCase.standard_output);
     }
     expect_usage({"run", "a.yaml", "--timeline", "t.json", "--timeout-ms", "0"},
                  "--timeline needs --scenario, --record, --record-events or --record-can: give --scenario <file>, at least "
                  "one --record <participant>.<variable>, --record-events or --record-can, or leave --timeline out");
     expect_usage({"run", "a.yaml", "--record-can", "--record-can"}, "--record-can is given twice");
+    expect_usage({"run", "a.yaml", "--record-can", "--record-can=false"}, "--record-can is given twice");
+    expect_usage({"run", "a.yaml", "--record-can=maybe"}, "invalid value for --record-can: maybe (expected true or false)");
     expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--start-paused", "--speed", "fast"},
                  "--speed must be a number of simulation seconds per wall-clock second from 0.000001 to 1000000 (1: real time, "
                  "2: twice as fast) or max (as fast as possible), not 'fast'");
@@ -685,12 +687,57 @@ void usage(const Options& o)
                  "runs by itself; pause and step it with --stdin-commands or from a Control Server client (--control) if needed");
     expect_usage({"run", "a.yaml", "--start-paused", "--control-audit-log", "a.log"},
                  "--control-audit-log is for --control: without it there is no control server");
-    expect_usage({"check", "a.yaml", "--events"}, "--events is not for check: check starts no participant");
-    expect_usage({"check", "a.yaml", "--events-stall-ms", "1000"}, "--events-stall-ms is for serve, not for check");
-    expect_usage({"check", "a.yaml", "--stdin-commands"}, "--stdin-commands is for run: check starts no participant");
+    expect_usage({"check", "a.yaml", "--events"}, "unknown option --events");
+    expect_usage({"check", "a.yaml", "--events-stall-ms", "1000"}, "unknown option --events-stall-ms");
+    expect_usage({"check", "a.yaml", "--stdin-commands"}, "unknown option --stdin-commands");
+    // --late-tolerance-ms is removed from check, run, test, and serve CLI (request JSON only).
+    for (const char* cmd : {"check", "run", "test"})
+    {
+        expect_usage({cmd, "a.yaml", "--late-tolerance-ms", "20"}, "unknown option --late-tolerance-ms");
+    }
+    {
+        const Captured serveTol = launch(o, {"serve", "a.yaml", "--late-tolerance-ms", "20"});
+        expect_code(serveTol, 4, "serve --late-tolerance-ms");
+        require(contains(serveTol.standard_output, "\"unknown option --late-tolerance-ms\""),
+                "serve --late-tolerance-ms stdout:\n" + serveTol.standard_output);
+    }
+    // --after-scenario validation on check and run.
+    expect_usage({"run", "a.yaml", "--after-scenario", "continue"},
+                 "--after-scenario must be stop (end the run when the scenario finishes; the default) or pause (pause at the "
+                 "scenario end time for manual handover), not 'continue'");
+    expect_usage({"check", "a.yaml", "--after-scenario", "pause"},
+                 "--after-scenario \"pause\" requires a scenario: give --scenario <file> or \"scenario\" in the request, or use \"stop\"");
+    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--after-scenario", "pause"},
+                 "--after-scenario \"pause\" needs --stdin-commands or --control: without commands nothing could resume or step the paused simulation");
+    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--after-scenario=pause", "--stop-at-ms=100", "--stdin-commands"},
+                 "--after-scenario \"pause\" cannot be used with --stop-at-ms: a paused handover keeps the run open instead of stopping at a stop time");
+    // Missing --timeline on run with explicit CLI recording options is exit 4 (not on check).
+    expect_usage({"run", "a.yaml", "--record", "Engine.speed"},
+                 "--record writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record out");
+    expect_usage({"run", "a.yaml", "--scenario", "s.yaml", "--record-after-fail-ms", "500"},
+                 "--record-after-fail-ms writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-after-fail-ms out");
+    expect_usage({"run", "a.yaml", "--record-events"},
+                 "--record-events writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-events out");
+    expect_usage({"run", "a.yaml", "--record-can=true"},
+                 "--record-can writes to a timeline file and requires --timeline <file>: pass --timeline <file> or leave --record-can out");
+    expect_usage({"run", "a.yaml", "--record", "Engine.speed", "--record-events"},
+                 "--record and --record-events write to a timeline file and require --timeline <file>: pass --timeline <file> or leave --record and --record-events out");
+    // version and --version accept --json, --json=true, --json=false and reject invalid/duplicate.
     const Captured version = launch(o, {"version", "--json"});
     expect_code(version, 0, "vehicle_sil_launch version --json");
     const bool hasControlServer = contains(version.standard_output, "\"control-server\"");
+    {
+        const Captured versionText = launch(o, {"version"});
+        expect_code(versionText, 0, "vehicle_sil_launch version");
+        expect_text(launch(o, {"version", "--json=true"}).standard_output, version.standard_output, "version --json=true");
+        expect_text(launch(o, {"--version", "--json=true"}).standard_output, version.standard_output, "--version --json=true");
+        expect_text(launch(o, {"version", "--json=false"}).standard_output, versionText.standard_output, "version --json=false");
+        expect_text(launch(o, {"--version", "--json=false"}).standard_output, versionText.standard_output, "--version --json=false");
+        expect_usage({"version", "--json=maybe"}, "invalid value for --json: maybe (expected true or false)");
+        expect_usage({"--version", "--json=maybe"}, "invalid value for --json: maybe (expected true or false)");
+        expect_usage({"version", "--json", "--json=false"}, "--json is given twice");
+        expect_usage({"--version", "--json=false", "--json=false"}, "--json is given twice");
+    }
     // Top-level --help / -h.
     for (const std::vector<std::string>& args : {std::vector<std::string>{"--help"}, {"-h"}})
     {
@@ -704,28 +751,33 @@ void usage(const Options& o)
                     contains(out, "vehicle_sil_launch <command> --help"),
                 "top-level --help wrote:\n" + out + help.standard_error);
     }
-    // Redesigned run --help / -h: 3 copy-pasteable examples at the top from build/<preset>/examples/ecu_main,
-    // followed by purpose-grouped guidance, latest recording options, and --request vs RunHost boundaries.
-    for (const std::vector<std::string>& args : {std::vector<std::string>{"run", "--help"}, {"run", "-h"}})
+    // Redesigned run --help / -h per Rev 3 §3.
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{"run", "--help"}, {"run", "-h"}, {"run", "--scenario", "--help"}})
     {
         const Captured help = launch(o, args);
         expect_code(help, 0, "vehicle_sil_launch run " + args.back());
         const std::string out = lf(help.standard_output);
-        const auto posQuick = out.find("Quick start (from build/<preset>/examples/ecu_main");
-        const auto posStop = out.find("  vehicle_sil_launch run simulation.yaml --stop-at-ms 1000\n");
-        const auto posScn = out.find("  vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml\n");
-        const auto posReq = out.find("  vehicle_sil_launch run simulation.yaml --request requests/throttle_step.json\n");
-        const auto posPurpose = out.find("More by purpose:\n");
-        const auto posHost = out.find("Host, control & diagnostics options");
-        require(out.rfind("Usage: vehicle_sil_launch run [options] [--] <config>\n", 0) == 0 && help.standard_error.empty() &&
-                    posQuick != std::string::npos && posStop != std::string::npos && posScn != std::string::npos &&
-                    posReq != std::string::npos && posPurpose != std::string::npos && posHost != std::string::npos &&
-                    posQuick < posStop && posStop < posScn && posScn < posReq && posReq < posPurpose && posPurpose < posHost &&
+        const auto posQuick = out.find("Quick start:\n");
+        const auto posCommon = out.find("Common options:\n");
+        const auto posAdv = out.find("Advanced & host options:\n");
+        const auto posExit = out.find("Exit codes:\n");
+        const auto posDocs = out.find("Docs: ");
+        const auto posRecEvents = out.find("--record-events[=true|false]");
+        const auto posRecCan = out.find("--record-can[=true|false]");
+        require(out.rfind("Usage: vehicle_sil_launch run <config> [options]\n", 0) == 0 && help.standard_error.empty() &&
+                    contains(out, "Without a scenario or stop time, the simulation runs until you stop it (e.g. Ctrl+C).\n") &&
+                    !contains(out, "<config> defines topology only") &&
+                    posQuick != std::string::npos && posCommon != std::string::npos && posAdv != std::string::npos &&
+                    posExit != std::string::npos && posDocs != std::string::npos &&
+                    posRecEvents != std::string::npos && posRecCan != std::string::npos &&
+                    posQuick < posCommon && posCommon < posAdv && posAdv < posRecEvents && posRecEvents < posRecCan &&
+                    posRecCan < posExit && posExit < posDocs &&
+                    contains(out, "--after-scenario stop|pause") &&
                     contains(out, "--timeline <file>") && contains(out, "--record <participant>.<variable>") &&
-                    contains(out, "--record-events") && contains(out, "--record-can") &&
-                    contains(out, "--record-after-fail-ms <ms>") && contains(out, "--late-tolerance-ms <ms>") &&
-                    contains(out, "--request <file>") && contains(out, "after_scenario") &&
-                    !contains(out, "--after-scenario") &&
+                    contains(out, "--start-paused[=true|false]") && contains(out, "--strict[=true|false]") &&
+                    contains(out, "--record-after-fail-ms <ms>") && !contains(out, "--late-tolerance-ms") &&
+                    contains(out, "--request <file>") &&
                     contains(out, "VEHICLE_SIL_BUILD_CONTROL_SERVER=ON") != hasControlServer,
                 "run --help wrote:\n" + out + help.standard_error);
     }
@@ -743,23 +795,41 @@ void usage(const Options& o)
         const Captured help = launch(o, args);
         expect_code(help, 0, args.front() + " --help");
         const std::string out = lf(help.standard_output);
-        require(out.rfind(prefix, 0) == 0 && help.standard_error.empty() && !contains(out, "\"event\":\"hello\""),
+        require(out.rfind(prefix, 0) == 0 && help.standard_error.empty() && !contains(out, "\"event\":\"hello\"") &&
+                    !contains(out, "--late-tolerance-ms"),
                 args.front() + " --help wrote:\n" + out + help.standard_error);
+        if (args.front() == "check")
+        {
+            require(contains(out, "--after-scenario stop|pause"), "check --help missing --after-scenario:\n" + out);
+        }
     }
-    // With --json, a wrong command line is JSON on stdout too, retaining target `file`.
-    const Captured json = launch(o, {"check", "--json", "a.yaml", "--bogus"});
-    expect_code(json, 4, "vehicle_sil_launch check --json --bogus");
-    // The file is known from the arguments: the JSON names it.
-    require(contains(json.standard_output, "\n  \"file\": \"a.yaml\",\n  \"result\": \"usage\",\n") &&
-                contains(json.standard_output, "\n      \"code\": \"usage\",\n") &&
-                contains(json.standard_output, "\"message\": \"unknown option --bogus\""),
-            "check --json --bogus wrote:\n" + json.standard_output);
-    // Value options before the file do not hide target `file` on parse failure across commands.
+    // With --json or --json=true, a wrong command line is JSON on stdout too, retaining target `file`.
+    // With --json=false, JSON mode is NOT enabled (stdout stays empty).
+    for (const std::string& jsonFlag : {std::string("--json"), std::string("--json=true")})
+    {
+        const Captured json = launch(o, {"check", jsonFlag, "a.yaml", "--bogus"});
+        expect_code(json, 4, "vehicle_sil_launch check " + jsonFlag + " --bogus");
+        require(contains(json.standard_output, "\n  \"file\": \"a.yaml\",\n  \"result\": \"usage\",\n") &&
+                    contains(json.standard_output, "\n      \"code\": \"usage\",\n") &&
+                    contains(json.standard_output, "\"message\": \"unknown option --bogus\""),
+                "check " + jsonFlag + " --bogus wrote:\n" + json.standard_output);
+    }
+    {
+        const Captured noJson = launch(o, {"check", "--json=false", "a.yaml", "--bogus"});
+        expect_code(noJson, 4, "vehicle_sil_launch check --json=false --bogus");
+        require(noJson.standard_output.empty() && contains(lf(noJson.standard_error), "error: unknown option --bogus"),
+                "check --json=false --bogus wrote:\n" + noJson.standard_output + noJson.standard_error);
+    }
+    // Value options (both space-separated and inline --key=value) before the file do not hide target `file` on parse failure.
     for (const auto& [args, what] : std::vector<std::pair<std::vector<std::string>, std::string>>{
              {{"check", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "check --json --variant fast a.yaml --bogus"},
+             {{"check", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "check --json=true --variant=fast a.yaml --bogus"},
              {{"run", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "run --json --variant fast a.yaml --bogus"},
+             {{"run", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "run --json=true --variant=fast a.yaml --bogus"},
              {{"test", "--json", "a.yaml", "--scenarios", "s1.yaml", "s2.yaml", "--bogus"},
-              "test --json a.yaml --scenarios s1.yaml s2.yaml --bogus"}})
+              "test --json a.yaml --scenarios s1.yaml s2.yaml --bogus"},
+             {{"test", "--json", "a.yaml", "--scenarios=s1.yaml", "s2.yaml", "--bogus"},
+              "test --json a.yaml --scenarios=s1.yaml s2.yaml --bogus"}})
     {
         const Captured parseFail = launch(o, args);
         expect_code(parseFail, 4, what);
@@ -1568,9 +1638,7 @@ void connect(const Options& o)
                 "run --disable bridge.ETH_EXT wrote:\n" + run.standard_output + run.standard_error);
     }
     expect_usage({"test", shown_path(config), "--connect", "ETH_EXT=eth0", "--scenarios", shown_path(o.work_dir)},
-                 "--connect is not for test: test is made for runs that go as fast as possible, one after the other, and a real bus does not wait for "
-                 "the virtual time; for a test with a device, run one scenario: vehicle_sil_launch run --scenario "
-                 "<scenario> --speed 1 --strict --connect <network>=<target> <file>");
+                 "unknown option --connect");
     // The value after --connect is not the file.
     const Captured json =
         launch(o, {"run", "--json", "--connect", "ETH_EXT=eth0", "--disable", "bridge.ETH_EXT", shown_path(config)});
@@ -1832,8 +1900,7 @@ void connections(const Options& o)
     expect_usage({"connections", "--network", "ETH", file},
                  "--network names the network 'ETH', which the file does not have: did you mean 'ETH_EXT'? (the networks: "
                  "ETH_EXT, J1939_CAN1, BODY_LIN)");
-    expect_usage({"connections", "--variant", "a", file},
-                 "connections takes no --variant: every variant has the networks of the file, so leave it out");
+    expect_usage({"connections", "--variant", "a", file}, "unknown option --variant");
     expect_usage({"connections"}, "connections needs the configuration file: vehicle_sil_launch connections <file>");
     expect_usage({"connections", "--strict", file}, "unknown option --strict");
     // A request file that cannot be read: a usage error, as for check --request.
@@ -2118,10 +2185,10 @@ void descriptions(const Options& o)
     // Only check takes them.
     fs::create_directories(dir / "scenarios");
     for (const auto& [args, message] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--text-from-stdin", file}, "--text-from-stdin is for check"},
-             {{"run", "--descriptions", saved, file}, "--descriptions is for check"},
-             {{"run", "--request", request, "--write-descriptions", saved, file}, "--write-descriptions is for check"},
-             {{"test", file, "--descriptions", saved, "--scenarios", shown_path(dir / "scenarios")}, "--descriptions is for check"}})
+             {{"run", "--text-from-stdin", file}, "unknown option --text-from-stdin"},
+             {{"run", "--descriptions", saved, file}, "unknown option --descriptions"},
+             {{"run", "--request", request, "--write-descriptions", saved, file}, "unknown option --write-descriptions"},
+             {{"test", file, "--descriptions", saved, "--scenarios", shown_path(dir / "scenarios")}, "unknown option --descriptions"}})
     {
         const Captured refused = launch(o, args);
         expect_code(refused, 4, args.front() + " " + args.at(1));
@@ -2234,9 +2301,9 @@ void compare(const Options& o)
     // Only check takes it, and with a file.
     fs::create_directories(dir / "scenarios");
     for (const auto& [args, message] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--compare-commands", file, file}, "--compare-commands is for check"},
+             {{"run", "--compare-commands", file, file}, "unknown option --compare-commands"},
              {{"test", file, "--compare-commands", file, "--scenarios", shown_path(dir / "scenarios")},
-              "--compare-commands is for check"},
+              "unknown option --compare-commands"},
              {{"check", "--compare-commands", "", file}, "--compare-commands needs a file"}})
     {
         const Captured refused = launch(o, args);
@@ -2328,9 +2395,9 @@ void file_only(const Options& o)
 
     fs::create_directories(dir / "scenarios");
     for (const auto& [args, expected_err] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{"run", "--file-only", shown_path(lf)}, "--file-only is for check"},
-             {{"test", "--file-only", shown_path(lf), "--scenarios", shown_path(dir / "scenarios")}, "--file-only is for check"},
-             {{"serve", "--file-only", shown_path(lf)}, "--file-only is not for serve"}})
+             {{"run", "--file-only", shown_path(lf)}, "unknown option --file-only"},
+             {{"test", "--file-only", shown_path(lf), "--scenarios", shown_path(dir / "scenarios")}, "unknown option --file-only"},
+             {{"serve", "--file-only", shown_path(lf)}, "unknown option --file-only"}})
     {
         const Captured refused = launch(o, args);
         expect_code(refused, 4, args.front() + " --file-only");

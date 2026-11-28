@@ -12,7 +12,6 @@
 #include <initializer_list>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -43,11 +42,11 @@ public:
 /// Parses `--key value` pairs. Every option takes exactly one value. All accessors throw
 /// UsageError for a missing required option or a malformed value.
 ///
-/// The second constructor knows its options: value options (`--key value`), flags (`--key`,
-/// no value), repeatable value options (`--key a --key b`: all() has every value, the other
-/// accessors see the last one) and positional
-/// arguments (anything not starting with '-', and everything after "--"); an unknown option, a
-/// repeated one (but a repeatable one) and a missing value are UsageErrors.
+/// The second constructor knows its options: value options (`--key value` or `--key=value`), flags
+/// (`--key` or `--key=true|false`), repeatable value options (`--key a --key=b`: all() has every
+/// value, the other accessors see the last one) and positional arguments (anything not starting
+/// with '-', and everything after "--"); an unknown option, a repeated one (but a repeatable one),
+/// an invalid flag value and a missing value are UsageErrors.
 class Args
 {
 public:
@@ -71,9 +70,23 @@ public:
                 positionals_.push_back(arg);
                 continue;
             }
-            const std::string key = arg.size() > 2 && arg.substr(0, 2) == "--" ? arg.substr(2) : std::string{};
+            if (arg.size() <= 2 || arg.substr(0, 2) != "--")
+            {
+                throw UsageError("unknown option " + arg);
+            }
+            const std::string_view body = std::string_view(arg).substr(2);
+            const std::size_t eq = body.find('=');
+            const bool hasEq = eq != std::string_view::npos;
+            const std::string key(hasEq ? body.substr(0, eq) : body);
+            const std::string inlineValue(hasEq ? body.substr(eq + 1) : std::string_view{});
             if (!key.empty() && known(repeatable, key))
             {
+                if (hasEq)
+                {
+                    values_[key] = inlineValue;
+                    repeated_[key].push_back(values_[key]);
+                    continue;
+                }
                 if (i + 1 >= arguments.size() || arguments[i + 1].substr(0, 2) == "--")
                 {
                     throw UsageError("missing value for " + arg);
@@ -88,11 +101,34 @@ public:
             }
             if (values_.count(key) != 0 || flags_.count(key) != 0)
             {
-                throw UsageError(arg + " is given twice");
+                throw UsageError("--" + key + " is given twice");
             }
             if (known(flags, key))
             {
-                flags_.insert(key);
+                if (hasEq)
+                {
+                    if (inlineValue == "true")
+                    {
+                        flags_[key] = true;
+                    }
+                    else if (inlineValue == "false")
+                    {
+                        flags_[key] = false;
+                    }
+                    else
+                    {
+                        throw UsageError("invalid value for --" + key + ": " + inlineValue + " (expected true or false)");
+                    }
+                }
+                else
+                {
+                    flags_[key] = true;
+                }
+                continue;
+            }
+            if (hasEq)
+            {
+                values_[key] = inlineValue;
                 continue;
             }
             if (i + 1 >= arguments.size() || arguments[i + 1].substr(0, 2) == "--")
@@ -137,8 +173,22 @@ public:
         return it == repeated_.end() ? std::vector<std::string>{} : it->second;
     }
 
-    /// true if the flag `--key` was given (second constructor).
-    [[nodiscard]] bool flag(const std::string& key) const { return flags_.count(key) != 0; }
+    /// true if the flag `--key` was given with value true (or bare `--key`).
+    [[nodiscard]] bool flag(const std::string& key) const
+    {
+        const auto it = flags_.find(key);
+        return it != flags_.end() && it->second;
+    }
+
+    /// true if the flag `--key` was explicitly given (as `--key`, `--key=true`, or `--key=false`).
+    [[nodiscard]] bool has_flag(const std::string& key) const { return flags_.count(key) != 0; }
+
+    /// The explicit value of flag `--key`, or nullopt if the flag was not given.
+    [[nodiscard]] std::optional<bool> optional_flag(const std::string& key) const
+    {
+        const auto it = flags_.find(key);
+        return it == flags_.end() ? std::nullopt : std::optional<bool>(it->second);
+    }
 
     /// The arguments that are not options, in order (second constructor).
     [[nodiscard]] const std::vector<std::string>& positionals() const noexcept { return positionals_; }
@@ -269,7 +319,7 @@ private:
 
     std::map<std::string, std::string> values_;
     std::map<std::string, std::vector<std::string>> repeated_;
-    std::set<std::string> flags_;
+    std::map<std::string, bool> flags_;
     std::vector<std::string> positionals_;
 };
 

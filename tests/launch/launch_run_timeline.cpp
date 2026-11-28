@@ -238,7 +238,7 @@ void timeline(const Options& o)
             "--timeline without --scenario, --record, --record-events or --record-can:\n" + lf(alone.standard_error));
     const Captured checked = launch(o, {"check", "sim.yaml", "--scenario", "s.yaml", "--timeline", "x.json"}, dir);
     expect_code(checked, 4, "check --timeline");
-    require(contains(lf(checked.standard_error), "error: --timeline is for run: check starts no participant\n"),
+    require(contains(lf(checked.standard_error), "error: unknown option --timeline\n"),
             "check --timeline:\n" + lf(checked.standard_error));
     require(!fs::exists(dir / "x.json"), "a wrong command line writes no file");
 
@@ -320,7 +320,8 @@ void timeline(const Options& o)
         require(contains(lf(badCheck.standard_output), "[record-unknown-variable]"),
                 "check reports record-unknown-variable:\n" + lf(badCheck.standard_output));
 
-        const Captured badRun = launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--record", "Body.nonexistent"}, recDir);
+        const Captured badRun =
+            launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--timeline", "bad.json", "--record", "Body.nonexistent"}, recDir);
         expect_code(badRun, 1, "run --record Body.nonexistent");
         require(contains(lf(badRun.standard_output), "[record-unknown-variable]") &&
                     !contains(lf(badRun.standard_error), "registry at"),
@@ -639,14 +640,139 @@ void timeline(const Options& o)
             const std::string manualTl = read_text(exDir / "manual.json");
             checkManualTimeline(manualTl, "manual timeline");
 
-            // Without --timeline, manual run --json omits top-level "timeline".
-            const Captured manualNoTl = launch(
+            // Without --timeline, explicit CLI --record fails with exit 4 (usage error).
+            const Captured manualNoTlCli = launch(
                 o,
                 {"run", "simulation.yaml", "--stop-at-ms", "100", "--json", "--record", "Engine.engine.speed"},
                 exDir);
-            expect_code(manualNoTl, 0, "manual run --record without --timeline");
-            require(!contains(lf(manualNoTl.standard_output), "\"timeline\""),
-                    "manual run --json without --timeline omits timeline:\n" + lf(manualNoTl.standard_output));
+            expect_code(manualNoTlCli, 4, "manual run --record without --timeline is usage error");
+            require(contains(lf(manualNoTlCli.standard_output), "\"result\": \"usage\"") &&
+                        contains(lf(manualNoTlCli.standard_output), "requires --timeline <file>"),
+                    "manual run --record without --timeline JSON:\n" + lf(manualNoTlCli.standard_output));
+
+            // Without --timeline, recording settings from --request pass (even with --strict) and emit
+            // Note request-record-unused, omitting top-level "timeline"; standalone check emits no such note.
+            write_file(exDir / "req_rec_only.json",
+                       "{\"vehicle_sil_run_request\": 1, \"record\": [\"Engine.engine.speed\"], "
+                       "\"record_events\": true, \"record_can\": true}\n");
+            const Captured manualNoTlReq = launch(
+                o,
+                {"run", "simulation.yaml", "--stop-at-ms", "100", "--strict", "--json", "--request", "req_rec_only.json"},
+                exDir);
+            expect_code(manualNoTlReq, 0, "manual run --request with record without --timeline passes with Note");
+            const std::string noTlReqOut = lf(manualNoTlReq.standard_output);
+            require(!contains(noTlReqOut, "\"timeline\"") &&
+                        contains(noTlReqOut, "\"severity\": \"note\"") &&
+                        contains(noTlReqOut, "\"code\": \"request-record-unused\"") &&
+                        contains(noTlReqOut, "record, record_events, record_can in req_rec_only.json"),
+                    "run --request without --timeline emits request-record-unused:\n" + noTlReqOut);
+
+            const Captured checkRecNoTl = launch(
+                o, {"check", "simulation.yaml", "--json", "--request", "req_rec_only.json"}, exDir);
+            expect_code(checkRecNoTl, 0, "check --request with record emits no request-record-unused");
+            require(!contains(lf(checkRecNoTl.standard_output), "request-record-unused"),
+                    "check --request must not emit request-record-unused:\n" + lf(checkRecNoTl.standard_output));
+
+            // CLI --record-events=false --record-can=false disables request recording flags cleanly.
+            write_file(exDir / "req_flags_only.json",
+                       "{\"vehicle_sil_run_request\": 1, \"strict\": true, \"start_paused\": true, "
+                       "\"record_events\": true, \"record_can\": true}\n");
+            const Captured flagsOverridden = launch(
+                o,
+                {"run", "simulation.yaml", "--stop-at-ms", "100", "--json", "--request", "req_flags_only.json",
+                 "--strict=false", "--start-paused=false", "--record-events=false", "--record-can=false"},
+                exDir);
+            expect_code(flagsOverridden, 0, "CLI =false overrides request strict/start_paused/record_events/record_can");
+            const std::string flagsOut = lf(flagsOverridden.standard_output);
+            require(contains(flagsOut, "\"result\": \"passed\"") &&
+                        contains(flagsOut, "\"strict\": false") &&
+                        !contains(flagsOut, "request-record-unused"),
+                    "CLI =false override JSON:\n" + flagsOut);
+
+            // --after-scenario pause handover on scenario pass -> paused -> resume -> stop via stdin-commands,
+            // plus CLI --after-scenario stop overriding request "after_scenario": "pause".
+            write_file(exDir / "handover_cli.yaml",
+                       "vehicle_sil_scenario: 1\n"
+                       "name: cli handover\n"
+                       "end_ms: 500\n"
+                       "steps:\n"
+                       "  - at_ms: 0\n"
+                       "    set: { Engine.engine.throttle: 45 }\n"
+                       "  - at_ms: 30\n"
+                       "    expect: { Engine.engine.throttle: 45 }\n");
+            {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool saw500 = false;
+                bool saw1000 = false;
+                std::string errLog;
+                std::string outLog;
+                vehicle_sil::process::ProcessOptions procOpts;
+                procOpts.working_directory = exDir;
+                procOpts.input = true;
+                procOpts.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+                    const std::lock_guard lock(mu);
+                    if (stream == vehicle_sil::process::Stream::Error)
+                    {
+                        errLog += std::string(line) + "\n";
+                        if (line.find("[Dashboard] t=500 ms") != std::string_view::npos)
+                        {
+                            saw500 = true;
+                            cv.notify_all();
+                        }
+                        if (line.find("[Dashboard] t=1000 ms") != std::string_view::npos)
+                        {
+                            saw1000 = true;
+                            cv.notify_all();
+                        }
+                    }
+                    else
+                    {
+                        outLog += std::string(line) + "\n";
+                    }
+                };
+                vehicle_sil::process::Process proc(
+                    o.launch,
+                    {"run", "simulation.yaml", "--scenario", "handover_cli.yaml", "--after-scenario", "pause",
+                     "--stdin-commands", "--json"},
+                    std::move(procOpts));
+                {
+                    std::unique_lock lock(mu);
+                    require(cv.wait_for(lock, scaled_timeout(60s), [&] { return saw500; }),
+                            "after-scenario pause handover did not reach t=500 ms:\n" + errLog);
+                }
+                // After handover, process stays paused until resumed; sending resume advances to t=1000 ms.
+                require(!proc.poll().has_value(), "after-scenario pause should remain running while paused");
+                require(proc.write_input("{\"command\":\"resume\"}\n"), "write resume after handover");
+                {
+                    std::unique_lock lock(mu);
+                    require(cv.wait_for(lock, scaled_timeout(60s), [&] { return saw1000; }),
+                            "after-scenario pause resume did not reach t=1000 ms:\n" + errLog);
+                }
+                require(proc.write_input("{\"command\":\"stop\"}\n"), "write stop after resume");
+                proc.close_input();
+                const auto st = proc.wait_for(scaled_timeout(60s));
+                proc.finish_output(scaled_timeout(10s));
+                require(st && st->code == 0,
+                        "after-scenario pause handover exit " + code_text(st) + "\n" + outLog + errLog);
+                const std::string handoverJson = lf(outLog);
+                require(contains(handoverJson, "\"result\": \"stopped\"") &&
+                            contains(handoverJson, "\"end\": \"stopped\"") &&
+                            contains(handoverJson, "\"ok\": true") &&
+                            contains(handoverJson, "\"status\": \"passed\"") &&
+                            contains(handoverJson, "\"over_at_ms\": 500"),
+                        "after-scenario pause handover JSON:\n" + handoverJson);
+            }
+            write_file(exDir / "req_handover.json",
+                       "{\"vehicle_sil_run_request\": 1, \"scenario\": \"handover_cli.yaml\", \"after_scenario\": \"pause\"}\n");
+            const Captured afterOverride = launch(
+                o, {"run", "simulation.yaml", "--request", "req_handover.json", "--after-scenario", "stop", "--json"}, exDir);
+            expect_code(afterOverride, 0, "CLI --after-scenario stop overrides request pause");
+            const std::string afterOut = lf(afterOverride.standard_output);
+            require(contains(afterOut, "\"result\": \"passed\"") &&
+                        contains(afterOut, "\"end\": \"completed\"") &&
+                        contains(afterOut, "\"over_at_ms\": 500"),
+                    "CLI --after-scenario stop override JSON:\n" + afterOut);
 
             // serve --once manual run with record + timeline parity.
             const Captured manualServe = launch(
