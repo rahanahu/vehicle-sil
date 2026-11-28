@@ -740,14 +740,36 @@ void timeline(const Options& o)
                     std::unique_lock lock(mu);
                     require(cv.wait_for(lock, scaled_timeout(60s), [&] { return saw500; }),
                             "after-scenario pause handover did not reach t=500 ms:\n" + errLog);
+                    // Wait briefly to confirm the simulation stays paused at t=500 ms rather than advancing or exiting.
+                    require(!cv.wait_for(lock, 200ms, [&] { return saw1000; }),
+                            "after-scenario pause advanced to t=1000 ms before resume:\n" + errLog);
                 }
-                // After handover, process stays paused until resumed; sending resume advances to t=1000 ms.
                 require(!proc.poll().has_value(), "after-scenario pause should remain running while paused");
-                require(proc.write_input("{\"command\":\"resume\"}\n"), "write resume after handover");
+                // Dashboard prints t=500 ms concurrently with handover_from_scenario(); retry resume until t=1000 ms.
+                const auto resumeDeadline = std::chrono::steady_clock::now() + scaled_timeout(60s);
+                for (;;)
                 {
+                    {
+                        std::unique_lock lock(mu);
+                        if (saw1000)
+                        {
+                            break;
+                        }
+                        require(std::chrono::steady_clock::now() < resumeDeadline,
+                                "after-scenario pause resume did not reach t=1000 ms:\n" + outLog + errLog);
+                    }
+                    if (proc.poll().has_value())
+                    {
+                        proc.finish_output(scaled_timeout(10s));
+                        const std::lock_guard lock(mu);
+                        require(false, "after-scenario pause exited before reaching t=1000 ms:\n" + outLog + errLog);
+                    }
+                    require(proc.write_input("{\"command\":\"resume\"}\n"), "write resume after handover");
                     std::unique_lock lock(mu);
-                    require(cv.wait_for(lock, scaled_timeout(60s), [&] { return saw1000; }),
-                            "after-scenario pause resume did not reach t=1000 ms:\n" + errLog);
+                    if (cv.wait_for(lock, 100ms, [&] { return saw1000; }))
+                    {
+                        break;
+                    }
                 }
                 require(proc.write_input("{\"command\":\"stop\"}\n"), "write stop after resume");
                 proc.close_input();
