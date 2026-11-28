@@ -6623,4 +6623,96 @@ TEST_CASE(scenario_nested_template_second_condition_failure_and_paren_filename)
         CHECK(config::format_call_site_inline(errIt->call_stack) ==
               "called from scenarios/templates/outer (stage 1).yaml:5, scenarios/test (cold).yaml:4");
     }
+
+    // Caller-site scenario-template-file errors must NOT include a self-referencing caller frame:
+    // direct missing/cached-missing/cached-broken/no-reader -> empty call_stack;
+    // 1-level nested missing template -> 1-frame call_stack (root only, not outer twice).
+    {
+        ScenarioContext directCtx;
+        directCtx.scenario_file = "scenarios/direct_missing (cold).yaml";
+        directCtx.read_template = [](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/broken.yaml")
+            {
+                return "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: [1 }\n";
+            }
+            err = "does not exist";
+            return std::nullopt;
+        };
+        const ScenarioRead directRead = read_scenario(
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - template: templates/missing.yaml\n"
+            "  - template: templates/missing.yaml\n"
+            "  - template: templates/broken.yaml\n"
+            "  - template: templates/broken.yaml\n",
+            catalog(), directCtx);
+        CHECK(!directRead.scenario);
+        std::size_t templateFileErrors = 0;
+        std::size_t syntaxErrors = 0;
+        for (const config::Finding& f : directRead.findings)
+        {
+            if (f.code == "scenario-template-file")
+            {
+                ++templateFileErrors;
+                CHECK(f.file.empty());
+                CHECK(f.call_stack.empty());
+                CHECK(f.detail.empty());
+            }
+            else if (f.code == "syntax")
+            {
+                ++syntaxErrors;
+                CHECK(f.file == "scenarios/templates/broken.yaml");
+                CHECK_EQ(f.call_stack.size(), std::size_t{1});
+                CHECK(f.call_stack[0].file == "scenarios/direct_missing (cold).yaml");
+                CHECK_EQ(f.call_stack[0].line, std::size_t{5});
+            }
+        }
+        CHECK_EQ(templateFileErrors, std::size_t{3}); // missing #1, cached missing #2, cached broken #2
+        CHECK_EQ(syntaxErrors, std::size_t{1});       // broken #1 inside template file
+
+        // No-reader path: caller-site scenario-template-file also has empty call_stack.
+        ScenarioContext noReaderCtx;
+        noReaderCtx.scenario_file = "scenarios/no_reader.yaml";
+        const ScenarioRead noReaderRead = read_scenario(
+            "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/missing.yaml\n", catalog(), noReaderCtx);
+        CHECK(!noReaderRead.scenario);
+        CHECK_EQ(noReaderRead.findings.size(), std::size_t{1});
+        CHECK(noReaderRead.findings[0].code == "scenario-template-file");
+        CHECK(noReaderRead.findings[0].call_stack.empty());
+        CHECK(noReaderRead.findings[0].detail.empty());
+
+        // 1-level nested missing template: outer_missing (v1).yaml:3 reports with 1-frame call_stack
+        // pointing only at root scenarios/test_nested_missing (cold).yaml:4 (never self-referencing outer).
+        ScenarioContext nestedCtx;
+        nestedCtx.scenario_file = "scenarios/test_nested_missing (cold).yaml";
+        nestedCtx.read_template = [](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/outer_missing (v1).yaml")
+            {
+                return "vehicle_sil_scenario_template: 1\nsteps:\n  - template: missing_inner.yaml\n";
+            }
+            err = "does not exist";
+            return std::nullopt;
+        };
+        const ScenarioRead nestedRead = read_scenario(
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - set: { Body.level: 1 }\n"
+            "  - name: call outer\n"
+            "    template: \"templates/outer_missing (v1).yaml\"\n",
+            catalog(), nestedCtx);
+        CHECK(!nestedRead.scenario);
+        const auto missIt = std::find_if(nestedRead.findings.begin(), nestedRead.findings.end(),
+                                         [](const config::Finding& f) { return f.code == "scenario-template-file"; });
+        CHECK(missIt != nestedRead.findings.end());
+        if (missIt != nestedRead.findings.end())
+        {
+            CHECK(missIt->file == "scenarios/templates/outer_missing (v1).yaml");
+            CHECK_EQ(missIt->line, std::size_t{3});
+            CHECK_EQ(missIt->call_stack.size(), std::size_t{1});
+            CHECK(missIt->call_stack[0].file == "scenarios/test_nested_missing (cold).yaml");
+            CHECK_EQ(missIt->call_stack[0].line, std::size_t{4});
+            CHECK(config::format_call_site_inline(missIt->call_stack) ==
+                  "called from scenarios/test_nested_missing (cold).yaml:4");
+        }
+    }
 }

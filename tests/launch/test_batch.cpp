@@ -1357,4 +1357,40 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
     CHECK(rep.runs[0].reason.find("templates/inner.yaml:3:") != std::string::npos);
     CHECK(rep.runs[0].reason.find("(called from templates/outer (stage 1).yaml:3, test (cold).yaml:3)") !=
           std::string::npos);
+
+    // Direct missing template: caller-site error has no self-referencing "(called from ...)".
+    write(dir / "direct_missing (cold).yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - template: templates/does_not_exist.yaml\n");
+    {
+        TestOptions missOpts;
+        missOpts.variants = {"small"};
+        missOpts.scenarios = {{"direct_missing (cold).yaml"}};
+        const TestReport missRep = test_in(dir, "sim.yaml", missOpts);
+        CHECK_EQ(missRep.exit_code(), 1);
+        CHECK_EQ(missRep.runs.size(), std::size_t{1});
+        CHECK(missRep.runs[0].reason.find("line 3:") != std::string::npos);
+        CHECK(missRep.runs[0].reason.find("called from") == std::string::npos);
+    }
+
+    // 1-level nested missing template: caller-site error names outer once and cites root once (no self-frame).
+    write(dir / "templates" / "outer_missing (v1).yaml",
+          "vehicle_sil_scenario_template: 1\n"
+          "steps:\n"
+          "  - template: missing_inner.yaml\n");
+    write(dir / "test_nested_missing (cold).yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - template: \"templates/outer_missing (v1).yaml\"\n");
+    {
+        TestOptions nestOpts;
+        nestOpts.variants = {"small"};
+        nestOpts.scenarios = {{"test_nested_missing (cold).yaml"}};
+        const TestReport nestRep = test_in(dir, "sim.yaml", nestOpts);
+        CHECK_EQ(nestRep.exit_code(), 1);
+        CHECK_EQ(nestRep.runs.size(), std::size_t{1});
+        CHECK(nestRep.runs[0].reason.find("templates/outer_missing (v1).yaml:3:") != std::string::npos);
+        CHECK(nestRep.runs[0].reason.find("(called from test_nested_missing (cold).yaml:3)") != std::string::npos);
+    }
 }

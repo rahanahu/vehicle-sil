@@ -597,7 +597,8 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
     return ok;
 }
 
-const CachedTemplate* Reader::load_template(const std::string& normalized_rel, std::size_t call_line)
+const CachedTemplate* Reader::load_template(const std::string& normalized_rel, std::size_t call_line,
+                                            const SourceFrame* call_frame)
 {
     if (const auto it = cache_.templates.find(normalized_rel); it != cache_.templates.end())
     {
@@ -642,6 +643,17 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
         error("scenario-template-file", call_line, "template '" + normalized_rel + "' " + tpl.read_error);
         return nullptr;
     }
+    const bool pushedCallFrame = call_frame != nullptr;
+    if (pushedCallFrame)
+    {
+        active_templates_.push_back(*call_frame);
+    }
+    ScopeGuard popCallFrame([this, pushedCallFrame]() {
+        if (pushedCallFrame)
+        {
+            active_templates_.pop_back();
+        }
+    });
     const std::size_t loadFindingsStart = findings_.size();
     if (bytes->substr(0, 2) == "\xFF\xFE" || bytes->substr(0, 2) == "\xFE\xFF" ||
         bytes->find('\0') != std::string::npos)
@@ -1074,12 +1086,7 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
     frame.line = step_line;
     frame.name = step_name;
 
-    const CachedTemplate* tpl = nullptr;
-    {
-        active_templates_.push_back(frame);
-        ScopeGuard popLoadFrame([this]() { active_templates_.pop_back(); });
-        tpl = load_template(normalizedRel, tplLine);
-    }
+    const CachedTemplate* tpl = load_template(normalizedRel, tplLine, &frame);
     if (tpl == nullptr)
     {
         caller_template_params_incomplete_ = true;

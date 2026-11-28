@@ -344,7 +344,8 @@ private:
     void read_template_step(const std::map<std::string, ryml::id_type>& nodes, const std::string& step_name,
                             std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line);
 
-    const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line);
+    const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line,
+                                        const SourceFrame* call_frame = nullptr);
 
     bool parse_template_parameters(ryml::id_type node, std::vector<ParameterDef>& out);
 
