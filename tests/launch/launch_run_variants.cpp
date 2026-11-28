@@ -693,7 +693,167 @@ void test_command(const Options& o)
     require(contains(lf(emptyCasesCli.standard_output), "cases must be a non-empty mapping") &&
                 contains(lf(emptyCasesCli.standard_output), "FAILED: "),
             "broken cases: {} stdout:\n" + lf(emptyCasesCli.standard_output));
-    log("CHECK test: what ends it before its first run (usage, an unreadable file) -> ok");
+
+    // Full end-to-end `run_alone()` execution audit: spaces, quotes, shell metacharacters,
+    // `--request` (stop_at_ms + late_tolerance_ms), `--variant`, `--case`, filtered `--param`,
+    // `--disable`/`--enable`, `--strict`, `--time-policy free`, timeouts, and leading-dash config.
+    const auto extract_alone = [](const std::string& out_text) -> std::string {
+        const std::string prefix = "to see a failed run in full, run it alone: ";
+        const std::size_t pos = out_text.find(prefix);
+        require(pos != std::string::npos, "missing run_alone() line:\n" + out_text);
+        const std::size_t start = pos + prefix.size();
+        const std::size_t end = out_text.find('\n', start);
+        return end == std::string::npos ? out_text.substr(start) : out_text.substr(start, end - start);
+    };
+    const auto run_alone_cmd = [&](const std::string& cmd, bool add_json) -> Captured {
+        constexpr std::string_view kProg = "vehicle_sil_launch ";
+        require(cmd.rfind(kProg, 0) == 0, "run_alone() starts with vehicle_sil_launch: " + cmd);
+#ifdef _WIN32
+        std::vector<std::string> words;
+        std::size_t i = 0;
+        while (i < cmd.size())
+        {
+            while (i < cmd.size() && cmd[i] == ' ') ++i;
+            if (i >= cmd.size()) break;
+            std::string word;
+            while (i < cmd.size() && cmd[i] != ' ')
+            {
+                if (cmd[i] == '\'')
+                {
+                    ++i;
+                    while (i < cmd.size() && cmd[i] != '\'') word.push_back(cmd[i++]);
+                    require(i < cmd.size() && cmd[i] == '\'', "unterminated single quote: " + cmd);
+                    ++i;
+                }
+                else if (cmd[i] == '\\' && i + 1 < cmd.size())
+                {
+                    ++i;
+                    word.push_back(cmd[i++]);
+                }
+                else
+                {
+                    word.push_back(cmd[i++]);
+                }
+            }
+            words.push_back(std::move(word));
+        }
+        require(words.size() >= 2 && words.front() == "vehicle_sil_launch", "unexpected words: " + cmd);
+        words.erase(words.begin());
+        if (add_json)
+        {
+            words.insert(words.begin() + 1, "--json");
+        }
+        return launch(o, words, dir);
+#else
+        const auto shell_single = [](const std::string& text) -> std::string {
+            std::string quoted = "'";
+            for (const char c : text)
+            {
+                quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+            }
+            return quoted + "'";
+        };
+        std::string tail = cmd.substr(kProg.size());
+        if (add_json)
+        {
+            constexpr std::string_view kRun = "run ";
+            require(tail.rfind(kRun, 0) == 0, "run_alone() starts with 'run ': " + cmd);
+            tail.insert(kRun.size(), "--json ");
+        }
+        const std::string shell_cmd = shell_single(shown_path(o.launch)) + " " + tail;
+        vehicle_sil::process::CaptureOptions opts;
+        opts.timeout = scaled_timeout(120s);
+        opts.working_directory = dir;
+        return vehicle_sil::process::run_captured("/bin/sh", {"-c", shell_cmd}, opts);
+#endif
+    };
+
+    const fs::path meta_cfg_dir = dir / "my 'cfg'";
+    const fs::path meta_scn_dir = dir / "scn 'dir'";
+    fs::create_directories(meta_cfg_dir);
+    fs::create_directories(meta_scn_dir);
+    write_file(meta_cfg_dir / "Body.behaviour", "scenario-variables\n");
+    const std::string meta_cfg =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        "  - name: Body\n    command: [" + ecu(o) + "]\n    enabled: false\n"
+        "    variables:\n      body.fill: level\n"
+        "  - name: Extra\n    command: [./missing_extra_ecu]\n"
+        "variants:\n"
+        "  \"v '1'\": {}\n";
+    write_file(meta_cfg_dir / "sim $1.yaml", meta_cfg);
+    write_file(dir / "-dash 'sim'.yaml", participants);
+    write_file(dir / "req_timing.json",
+               "{\"vehicle_sil_run_request\": 1, \"stop_at_ms\": 40, \"late_tolerance_ms\": 25}\n");
+    write_file(meta_scn_dir / "case $x.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "params: { fill: 1, note: base }\n"
+               "cases:\n"
+               "  \"case 'q' \\\"dq\\\" $var\": {}\n"
+               "steps:\n"
+               "  - name: \"step ${note}\"\n"
+               "    set: { Body.body.fill: \"${fill}\" }\n"
+               "  - after_ms: 200\n"
+               "    expect: { Body.body.fill: \"${fill}\" }\n");
+    write_file(meta_scn_dir / "other.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "params: { other_only: 1 }\n"
+               "cases:\n"
+               "  \"case 'q' \\\"dq\\\" $var\": {}\n"
+               "steps:\n"
+               "  - set: { Body.body.fill: \"${other_only}\" }\n");
+
+    const Captured meta_test = launch(
+        o,
+        {"test", "my 'cfg'/sim $1.yaml", "--variant", "v '1'", "--case", "case 'q' \"dq\" $var",
+         "--param", "fill=7", "--param", "note=a 'b' $HOME ; echo bad", "--param", "other_only=9",
+         "--disable", "Extra", "--enable", "Body", "--strict", "--request", "req_timing.json",
+         "--time-policy", "free", "--timeout-ms", "45000", "--describe-timeout-ms", "9000",
+         "--participant-start-timeout-ms", "25000", "--participant-stop-timeout-ms", "9000",
+         "--scenarios", "scn 'dir'/case $x.yaml", "scn 'dir'/other.yaml"},
+        dir);
+    expect_code(meta_test, 1, "test with spaces/metacharacters and all options");
+    const std::string meta_cmd = extract_alone(lf(meta_test.standard_output));
+    require(contains(meta_cmd, "--stop-at-ms 40") && contains(meta_cmd, "--late-tolerance-ms 25") &&
+                contains(meta_cmd, "--time-policy free") && contains(meta_cmd, "--strict") &&
+                contains(meta_cmd, "--disable Extra") && contains(meta_cmd, "--enable Body") &&
+                contains(meta_cmd, "--participant-start-timeout-ms 25000") &&
+                contains(meta_cmd, "--participant-stop-timeout-ms 9000") &&
+                contains(meta_cmd, "--timeout-ms 45000") && contains(meta_cmd, "--describe-timeout-ms 9000") &&
+                !contains(meta_cmd, "other_only"),
+            "meta run_alone() contains all applicable options and omits other_only:\n" + meta_cmd);
+
+    const Captured meta_rerun = run_alone_cmd(meta_cmd, /*add_json=*/true);
+    // `--stop-at-ms 40` from `--request` stops the 200 ms scenario early -> run exit code 5 (incomplete).
+    expect_code(meta_rerun, 5, "executing meta run_alone() reproduces stop_at_ms incomplete exit 5");
+    const std::string meta_json = lf(meta_rerun.standard_output);
+    require(contains(meta_json, "\"file\": \"my 'cfg'/sim $1.yaml\"") &&
+                contains(meta_json, "\"result\": \"incomplete\"") &&
+                contains(meta_json, "\"strict\": true") &&
+                contains(meta_json, "\"stop_at_ms\": 40") &&
+                contains(meta_json, "\"late_tolerance_ms\": 25") &&
+                contains(meta_json, "\"speed\": \"max\"") &&
+                contains(meta_json, "\"variant\": \"v '1'\"") &&
+                contains(meta_json, "\"case\": \"case 'q' \\\"dq\\\" $var\"") &&
+                contains(meta_json, "\"name\": \"step a 'b' $HOME ; echo bad\"") &&
+                contains(meta_json, "\"text\": \"set Body.body.fill = 7\"") &&
+                contains(meta_json, "\"name\": \"Extra\",\n      \"required\": true,\n      \"enabled\": false"),
+            "meta run_alone() JSON faithfully reproduces config, variant, case, params, overrides, and timing:\n" +
+                meta_json);
+
+    // Leading-dash config filename (`-dash 'sim'.yaml`) is placed after `--` so `run_alone()` parses cleanly.
+    const Captured dash_test = launch(
+        o, {"test", "--scenarios", "scn/c_fails.yaml", "--", "-dash 'sim'.yaml"}, dir);
+    expect_code(dash_test, 1, "test with leading-dash config filename");
+    const std::string dash_cmd = extract_alone(lf(dash_test.standard_output));
+    require(contains(dash_cmd, " -- '-dash '\\''sim'\\''.yaml'"),
+            "leading-dash config placed after -- in run_alone():\n" + dash_cmd);
+    const Captured dash_rerun = run_alone_cmd(dash_cmd, /*add_json=*/true);
+    expect_code(dash_rerun, 1, "executing leading-dash run_alone() reproduces failure (not exit 4 usage)");
+    require(contains(lf(dash_rerun.standard_output), "\"file\": \"-dash 'sim'.yaml\"") &&
+                contains(lf(dash_rerun.standard_output), "\"result\": \"failed\""),
+            "leading-dash run_alone() JSON:\n" + dash_rerun.standard_output);
+
+    log("CHECK test: what ends it before its first run (usage, an unreadable file) and full run_alone() execution -> ok");
 }
 
 /// vehicle_sil_launch test, interrupted: the current run is stopped in order, the rest is not
