@@ -8,6 +8,7 @@
 
 #include "vehicle_sil/launch/test.hpp"
 #include "vehicle_sil/process/paths.hpp"
+#include "vehicle_sil/scenario/detail/read_counters.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -1023,5 +1024,144 @@ TEST_CASE(batch_template_forwarded_params_and_only_intersection_with_case_filter
         CHECK_EQ(rep.runs.size(), std::size_t{1});
         CHECK(rep.runs[0].reason.find("templates/bad_step.yaml:3:") != std::string::npos);
         CHECK(rep.runs[0].reason.find("(called from calls_bad_step.yaml:3)") != std::string::npos);
+    }
+}
+
+TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
+{
+    const auto dir = fresh_dir("batch-decl-only");
+    std::filesystem::create_directories(dir / "templates");
+    std::filesystem::create_directories(dir / "traces");
+    write(dir / "sim.yaml", kConfig);
+    write(dir / "templates" / "forward.yaml",
+          "vehicle_sil_scenario_template: 1\n"
+          "parameters:\n"
+          "  v: { type: integer }\n"
+          "steps:\n"
+          "  - set: { Engine.level: \"${v}\" }\n");
+    write(dir / "traces" / "drive.csv", "time_ms,v\n0,0\n100,50\n");
+
+    // s1 fails check immediately (missing Engine executable) without referencing any template/CSV.
+    write(dir / "s1_fail.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
+    // s2 defines 3 cases and uses both a template (with `${fwd_only}`) and a CSV wave file.
+    write(dir / "s2_cases.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "cases:\n"
+          "  alpha: { params: { fwd_only: 10 } }\n"
+          "  beta: { params: { fwd_only: 20 } }\n"
+          "  gamma: { params: { fwd_only: 30 } }\n"
+          "steps:\n"
+          "  - template: templates/forward.yaml\n"
+          "    params: { v: \"${fwd_only}\" }\n"
+          "  - wave:\n"
+          "      Engine.level: { points: { file: traces/drive.csv, value: v } }\n");
+    // s3 has partially broken cases (`good` valid, `bad` non-mapping, `after` valid).
+    write(dir / "s3_partial.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "cases:\n"
+          "  good: {}\n"
+          "  bad: 123\n"
+          "  after: {}\n"
+          "steps:\n"
+          "  - set: { Engine.level: 1 }\n");
+    // s4 has empty cases (broken).
+    write(dir / "s4_empty.yaml", "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Engine.level: 1 }\n");
+
+    // 1. Normal `test` (no --case, no --param) with --fail-fast proves pre-enumeration reads ONLY
+    //    scenario declarations: 0 execution Reader runs, 0 template loads, 0 CSV loads for pre-enum,
+    //    while preserving exact declaration order and keeping broken inputs in the table.
+    {
+        scenario::detail::ReadCounters counters;
+        scenario::detail::ScopedReadCounters guard(counters);
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.fail_fast = true;
+        opts.scenarios = {{"s1_fail.yaml"}, {"s2_cases.yaml"}, {"s3_partial.yaml"}, {"s4_empty.yaml"}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK(!rep.usage);
+        // 1 (s1) + 3 (s2: alpha, beta, gamma) + 3 (s3: good, bad, after) + 1 (s4: "") = 8 rows.
+        CHECK_EQ(rep.runs.size(), std::size_t{8});
+        CHECK(rep.runs[0].scenario == "s1_fail.yaml" && rep.runs[0].case_name.empty() &&
+              rep.runs[0].result == TestRunResult::Failed);
+        CHECK(rep.runs[1].scenario == "s2_cases.yaml" && rep.runs[1].case_name == "alpha" &&
+              rep.runs[1].result == TestRunResult::NotRun);
+        CHECK(rep.runs[2].scenario == "s2_cases.yaml" && rep.runs[2].case_name == "beta" &&
+              rep.runs[2].result == TestRunResult::NotRun);
+        CHECK(rep.runs[3].scenario == "s2_cases.yaml" && rep.runs[3].case_name == "gamma" &&
+              rep.runs[3].result == TestRunResult::NotRun);
+        CHECK(rep.runs[4].scenario == "s3_partial.yaml" && rep.runs[4].case_name == "good" &&
+              rep.runs[4].result == TestRunResult::NotRun);
+        CHECK(rep.runs[5].scenario == "s3_partial.yaml" && rep.runs[5].case_name == "bad" &&
+              rep.runs[5].result == TestRunResult::NotRun);
+        CHECK(rep.runs[6].scenario == "s3_partial.yaml" && rep.runs[6].case_name == "after" &&
+              rep.runs[6].result == TestRunResult::NotRun);
+        CHECK(rep.runs[7].scenario == "s4_empty.yaml" && rep.runs[7].case_name.empty() &&
+              rep.runs[7].result == TestRunResult::NotRun);
+
+        // Pre-enumeration ran declaration-only on all 4 files; only s1_fail.yaml ran execution Reader.
+        CHECK_EQ(counters.declaration_reads, std::size_t{4});
+        CHECK_EQ(counters.reader_runs, std::size_t{1});
+        CHECK_EQ(counters.template_reads, std::size_t{0});
+        CHECK_EQ(counters.csv_reads, std::size_t{0});
+    }
+
+    // 2. Without --fail-fast, broken inputs (partial broken cases, empty cases, unreadable file)
+    //    all run their per-row check, appear in the table, and fail loudly.
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.scenarios = {{"s3_partial.yaml"}, {"s4_empty.yaml"}, {"missing_file.yaml"}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK(!rep.usage);
+        // 3 (s3: good, bad, after) + 1 (s4) + 1 (missing_file) = 5 rows, all Failed.
+        CHECK_EQ(rep.runs.size(), std::size_t{5});
+        for (const TestRun& r : rep.runs)
+        {
+            CHECK(r.result == TestRunResult::Failed);
+        }
+    }
+
+    // 3. Under --case + --param with a partially broken `cases:` file whose recovered names do not
+    //    match `--case`, CLI `--param` is NEVER falsely flagged unused (exit 4) and the broken file
+    //    still appears in the table (never silently omitted).
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.scenarios = {{"s2_cases.yaml"}, {"s3_partial.yaml"}};
+        opts.cases = {"alpha"};
+        opts.request.intent.params = {ParamValue{"bogus", "99", false, ParamSource::CommandLine, 0, true}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK_EQ(rep.runs.size(), std::size_t{2});
+        CHECK(rep.runs[0].scenario == "s2_cases.yaml" && rep.runs[0].case_name == "alpha");
+        CHECK(rep.runs[1].scenario == "s3_partial.yaml" && rep.runs[1].case_name.empty() &&
+              rep.runs[1].result == TestRunResult::Failed && rep.runs[1].run &&
+              std::any_of(rep.runs[1].run->check.findings.begin(), rep.runs[1].run->check.findings.end(),
+                          [](const Finding& f) {
+                              return f.severity == Severity::Error &&
+                                     f.message.find("case 'bad' must be a mapping") != std::string::npos;
+                          }));
+    }
+
+    // 4. With CLI `--param fwd_only=42` (forwarded only into template, not declared in root params),
+    //    selection/expansion inspection recognizes `fwd_only` as used (no exit 4 usage error).
+    {
+        scenario::detail::ReadCounters counters;
+        scenario::detail::ScopedReadCounters guard(counters);
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.fail_fast = true;
+        opts.scenarios = {{"s2_cases.yaml"}};
+        opts.request.intent.params = {ParamValue{"fwd_only", "42", false, ParamSource::CommandLine, 0, true}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage);
+        CHECK_EQ(rep.exit_code(), 1);
+        CHECK_EQ(rep.runs.size(), std::size_t{3});
+        CHECK_EQ(counters.declaration_reads, std::size_t{0});
+        // 1 template read during inspect_scenario (shared across all 3 cases) + 1 during s2/alpha check.
+        CHECK(counters.template_reads >= std::size_t{1});
     }
 }

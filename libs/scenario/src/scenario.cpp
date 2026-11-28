@@ -26,8 +26,6 @@ namespace vehicle_sil::scenario::reader {
 
 namespace {
 
-constexpr const char* kDocs = "docs/scenario.md";
-
 bool is_unicode_whitespace(std::uint32_t cp) noexcept
 {
     // Matches Python 3 re \s (all codepoints rejected by \S).
@@ -143,170 +141,38 @@ std::string items_text(const std::vector<control::EnumItem>& items)
 
 void Reader::read()
 {
-    const ryml::id_type root = doc().root();
-    if (root == ryml::NONE || !tree().is_map(root))
+    if (auto* counters = detail::active_read_counters())
     {
-        error("not-a-scenario", root == ryml::NONE ? 0 : doc().line(root),
-              std::string("the file is not a scenario: it must be a mapping with vehicle_sil_scenario: 1 and steps (") +
-                  kDocs + ")");
+        ++counters->reader_runs;
+    }
+    ParsedDeclaration decl = DeclarationReader(doc(), out_.findings).read_header();
+    cases_written_ = decl.has_cases;
+    cases_incomplete_ = decl.cases_incomplete;
+    scenario_.name = decl.name;
+    out_.name = std::move(decl.name);
+    scenario_.samples = decl.samples;
+    scenario_.end_ms = decl.end_ms;
+    out_.end_ms = decl.end_ms;
+    if (decl.aborted)
+    {
         out_.params_incomplete = true;
         return;
     }
-    std::vector<std::size_t> refs;
-    find_references(root, refs);
-    if (!refs.empty())
+    cases_ = std::move(decl.cases);
+    out_.cases = decl.case_names;
+    scenario_.cases = std::move(decl.case_names);
+    if (cases_incomplete_)
     {
-        for (const std::size_t line : refs)
-        {
-            error("unsupported-yaml", line,
-                  "anchors and aliases (&name, *name, <<) are not read: write the values out (a value that "
-                  "starts with * or & must be in quotes)");
-        }
         out_.params_incomplete = true;
-        return;
     }
-    if (const ryml::id_type second = doc().second_document(); second != ryml::NONE)
-    {
-        error("unsupported-yaml", doc().line(second),
-              "a second document (after ---): a file has one scenario; remove the others or put them in files of "
-              "their own");
-    }
-    bool hasVersion = false;
-    bool hasTemplateVersion = false;
-    ryml::id_type paramsNode = ryml::NONE;
-    ryml::id_type onlyNode = ryml::NONE;
-    ryml::id_type casesNode = ryml::NONE;
-    ryml::id_type stepsNode = ryml::NONE;
-    ryml::id_type inputsNode = ryml::NONE;
-    ryml::id_type endMsNode = ryml::NONE;
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(root); child != ryml::NONE; child = tree().next_sibling(child))
-    {
-        const std::string key = config::detail::to_string(tree().key(child));
-        if (!first_occurrence(seen, key, child))
-        {
-            continue;
-        }
-        if (key == "params")
-        {
-            paramsNode = child;
-        }
-        else if (key == "only")
-        {
-            onlyNode = child;
-        }
-        else if (key == "cases")
-        {
-            casesNode = child;
-            cases_written_ = true;
-        }
-        else if (key == "vehicle_sil_scenario_template")
-        {
-            hasTemplateVersion = true;
-        }
-        else if (key == "vehicle_sil_scenario")
-        {
-            hasVersion = true;
-            std::int64_t version = 0;
-            if (!plain_integer(child, version))
-            {
-                error("format-version", doc().line(child),
-                      "vehicle_sil_scenario must be the format version " + std::to_string(kScenarioFormat) + ", not " +
-                          shown_value(child) + ": write vehicle_sil_scenario: " + std::to_string(kScenarioFormat));
-            }
-            else if (version != kScenarioFormat)
-            {
-                out_.findings.clear();
-                error("format-version", doc().line(child),
-                      "vehicle_sil_scenario is " + std::to_string(version) + ", but this vehicle_sil_launch reads format " +
-                          std::to_string(kScenarioFormat) + " only: use the vehicle-sil that the file was written for");
-                out_.params_incomplete = true;
-                return;
-            }
-        }
-        else if (key == "name")
-        {
-            if (!is_scalar(child) || is_null(child))
-            {
-                error("value", doc().line(child), "name must be a text (what the scenario is about), not " + shown_value(child));
-            }
-            else
-            {
-                scenario_.name = config::detail::to_string(tree().val(child));
-                out_.name = scenario_.name;
-            }
-        }
-        else if (key == "samples")
-        {
-            const std::string word = is_scalar(child) && !is_null(child) ? config::detail::to_string(tree().val(child)) : std::string{};
-            if (word == scenario_samples_name(ScenarioSamples::EveryStep))
-            {
-                scenario_.samples = ScenarioSamples::EveryStep;
-            }
-            else if (word == scenario_samples_name(ScenarioSamples::AsSent))
-            {
-                scenario_.samples = ScenarioSamples::AsSent;
-            }
-            else
-            {
-                error("value", doc().line(child),
-                      "samples must be every_step or as_sent, not " + shown_value(child) +
-                          ": every_step (the default) makes the ECUs whose values the scenario reads send them after "
-                          "every step of theirs; as_sent takes the values as often as each ECU sends them");
-            }
-        }
-        else if (key == "steps")
-        {
-            stepsNode = child;
-        }
-        else if (key == "inputs")
-        {
-            inputsNode = child;
-        }
-        else if (key == "end_ms")
-        {
-            endMsNode = child;
-            scenario_.end_ms = millis(child, "end_ms", 0, "the virtual time when the scenario ends in milliseconds");
-            out_.end_ms = scenario_.end_ms;
-        }
-        else
-        {
-            unknown_key(child, key, "", kTopKeys);
-        }
-    }
-    if (hasTemplateVersion && !hasVersion)
-    {
-        out_.findings.clear();
-        error("not-a-scenario", doc().line(root),
-              "this file is a scenario template (vehicle_sil_scenario_template: 1), not a runnable scenario: call it from "
-              "a scenario's steps with '- template: ...'");
-        out_.params_incomplete = true;
-        return;
-    }
-    if (!hasVersion)
-    {
-        error("missing-key", 0,
-              "the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: " +
-                  std::to_string(kScenarioFormat));
-    }
-    const bool hasSteps = stepsNode != ryml::NONE;
-    if (!hasSteps)
-    {
-        error("missing-key", 0,
-              "the file has no steps: add steps, a list of what to do in order (set, ramp, wave, dither, wait_until, expect)");
-    }
-    if (casesNode != ryml::NONE)
-    {
-        read_cases(casesNode);
-        if (cases_incomplete_)
-        {
-            out_.params_incomplete = true;
-        }
-    }
-    const bool hasTopLevelErrors =
-        !hasVersion || !hasSteps ||
-        std::any_of(out_.findings.begin(), out_.findings.end(),
-                    [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+    const ryml::id_type paramsNode = decl.params_node;
+    const ryml::id_type onlyNode = decl.only_node;
+    const ryml::id_type casesNode = decl.cases_node;
+    const ryml::id_type stepsNode = decl.steps_node;
+    const ryml::id_type inputsNode = decl.inputs_node;
+    const ryml::id_type endMsNode = decl.end_ms_node;
+    const bool hasSteps = decl.has_steps;
+    const bool hasTopLevelErrors = decl.has_top_level_errors;
     bool skipReading = false;
     const CaseDef* chosenCase = resolve_case_selection(casesNode, hasTopLevelErrors, skipReading);
     // The steps last, wherever the file has them: they use the parameters, and are read only
@@ -895,91 +761,12 @@ std::string Reader::shown_value(ryml::id_type node) const
            ", from " + config::param_source_text(param->source) + ")";
 }
 
-void Reader::read_cases(ryml::id_type node)
-{
-    const std::size_t line = doc().line(node);
-    if (!tree().is_map(node) || !tree().has_children(node))
-    {
-        error("value", line,
-              "cases must be a non-empty mapping of case names to { params, only }, not " +
-                  (tree().is_map(node) ? std::string("an empty mapping") : shown_value(node)));
-        cases_incomplete_ = true;
-        return;
-    }
-    std::map<std::string, std::size_t> seen;
-    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
-    {
-        CaseDef def;
-        def.name = config::detail::to_string(tree().key(child));
-        def.line = doc().line(child);
-        if (!first_occurrence(seen, def.name, child, "cases: "))
-        {
-            cases_incomplete_ = true;
-            continue;
-        }
-        const auto control = std::find_if(def.name.begin(), def.name.end(), [](char c) {
-            return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
-        });
-        if (def.name.empty() || def.name.rfind("--", 0) == 0 || control != def.name.end() ||
-            !vehicle_sil::detail::is_utf8(def.name))
-        {
-            error("value", def.line,
-                  "cases: a case name must be non-empty UTF-8 text on one line that does not start with '--', not '" +
-                      def.name + "'");
-            cases_incomplete_ = true;
-            continue;
-        }
-        if (!tree().is_map(child))
-        {
-            error("value", def.line,
-                  "case '" + def.name + "' must be a mapping ({ params: ..., only: ... } or {}), not " + shown_value(child));
-            cases_incomplete_ = true;
-        }
-        else
-        {
-            std::map<std::string, std::size_t> caseSeen;
-            for (auto prop = tree().first_child(child); prop != ryml::NONE; prop = tree().next_sibling(prop))
-            {
-                const std::string propKey = config::detail::to_string(tree().key(prop));
-                const std::string prefix = "case '" + def.name + "': ";
-                if (!first_occurrence(caseSeen, propKey, prop, prefix))
-                {
-                    continue;
-                }
-                if (propKey == "params")
-                {
-                    const std::size_t beforeFindings = out_.findings.size();
-                    def.params = read_params(prop, prefix, config::ParamSource::Case);
-                    if (std::any_of(out_.findings.begin() + static_cast<std::ptrdiff_t>(beforeFindings),
-                                    out_.findings.end(),
-                                    [](const config::Finding& f) { return f.severity == config::Severity::Error; }))
-                    {
-                        cases_incomplete_ = true;
-                    }
-                }
-                else if (propKey == "only")
-                {
-                    def.only_line = doc().line(prop);
-                    def.only = read_only_list(prop, prefix);
-                }
-                else
-                {
-                    unknown_key(prop, propKey, prefix, kCaseKeys);
-                }
-            }
-        }
-        out_.cases.push_back(def.name);
-        scenario_.cases.push_back(def.name);
-        cases_.push_back(std::move(def));
-    }
-}
-
-const Reader::CaseDef* Reader::resolve_case_selection(ryml::id_type casesNode, bool hasTopLevelErrors, bool& skipReading)
+const CaseDef* Reader::resolve_case_selection(ryml::id_type casesNode, bool hasTopLevelErrors, bool& skipReading)
 {
     skipReading = false;
     if (casesNode != ryml::NONE)
     {
-        if (cases_.empty())
+        if (cases_.empty() || (cases_incomplete_ && !context_.case_name))
         {
             skipReading = true;
             out_.params_incomplete = true;
@@ -1037,43 +824,13 @@ const Reader::CaseDef* Reader::resolve_case_selection(ryml::id_type casesNode, b
     return nullptr;
 }
 
-std::optional<std::vector<std::string>> Reader::read_only_list(ryml::id_type node, const std::string& prefix)
-{
-    const std::size_t line = doc().line(node);
-    if (!tree().is_seq(node) || !tree().has_children(node))
-    {
-        error("value", line,
-              prefix + "only must be a list of the variants " +
-                  (prefix.empty() ? "the scenario" : "the case") + " is for (only: [small, medium]), not " +
-                  (tree().is_seq(node) ? std::string("an empty list") : shown_value(node)) +
-                  "; remove it for " + (prefix.empty() ? "a scenario for every variant" : "every variant"));
-        return std::nullopt;
-    }
-    std::vector<std::string> names;
-    for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item))
-    {
-        if (!is_scalar(item) || is_null(item) || tree().val(item).empty())
-        {
-            error("value", doc().line(item),
-                  prefix + "only must list variants by name (only: [small, medium]), not " + shown_value(item));
-            return std::nullopt;
-        }
-        const std::string name = config::detail::to_string(tree().val(item));
-        if (std::find(names.begin(), names.end(), name) == names.end())
-        {
-            names.push_back(name);
-        }
-    }
-    return names;
-}
-
 void Reader::resolve_only_and_case(ryml::id_type onlyNode, const CaseDef* chosenCase)
 {
     std::optional<std::vector<std::string>> scenarioOnly;
     const std::size_t scenarioOnlyLine = onlyNode != ryml::NONE ? doc().line(onlyNode) : 0;
     if (onlyNode != ryml::NONE)
     {
-        scenarioOnly = read_only_list(onlyNode, "");
+        scenarioOnly = DeclarationReader(doc(), out_.findings).read_only_list(onlyNode, "");
     }
     out_.case_details.clear();
     out_.case_details.reserve(cases_.size());
@@ -2495,7 +2252,6 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
 namespace vehicle_sil::scenario {
 
 using reader::as_number;
-using reader::kDocs;
 using reader::number_text;
 using reader::Reader;
 
@@ -2909,150 +2665,109 @@ std::vector<bool> participants_read(const Scenario& scenario)
 ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog, const ScenarioContext& context)
 {
     ScenarioRead out;
-    if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
+    std::unique_ptr<config::detail::YamlDocument> doc;
+    if (!reader::parse_scenario_document(text, doc, out.findings))
     {
-        out.findings.push_back(config::Finding{config::Severity::Error, "encoding",
-                                       "the file is not UTF-8 text (it looks like UTF-16, or has NUL bytes): save it as UTF-8", 0,
-                                       "", ""});
         out.params_incomplete = true;
         return out;
     }
-    try
-    {
-        const config::detail::YamlDocument doc(text);
-        if (doc.empty())
-        {
-            out.findings.push_back(config::Finding{config::Severity::Error, "not-a-scenario",
-                                           std::string("the file is empty: write vehicle_sil_scenario: 1 and steps (") + kDocs + ")",
-                                           0, "", ""});
-            out.params_incomplete = true;
-            return out;
-        }
-        Reader(doc, catalog, context, out).read();
-    }
-    catch (const config::detail::YamlSyntaxError& e)
-    {
-        out.findings.clear();
-        // "{ ge: ${idle_rpm} }" is what one writes first, and YAML does not take it.
-        const bool param = e.context().find("${") != std::string::npos;
-        out.findings.push_back(config::Finding{config::Severity::Error, "syntax",
-                                       "syntax error: " + e.message() +
-                                           (param ? ": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")" : ""),
-                                       e.line(), "", "", e.context()});
-        out.params_incomplete = true;
-    }
+    Reader(*doc, catalog, context, out).read();
     return out;
 }
 
 ScenarioInspection inspect_scenario(std::string_view text, const ScenarioContext& context)
 {
     ScenarioInspection out;
-    if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
+    std::unique_ptr<config::detail::YamlDocument> doc;
+    if (!reader::parse_scenario_document(text, doc, out.findings))
     {
-        out.findings.push_back(config::Finding{config::Severity::Error, "encoding",
-                                               "the file is not UTF-8 text (it looks like UTF-16, or has NUL bytes): save it as UTF-8",
-                                               0, "", ""});
         out.params_incomplete = true;
         return out;
     }
-    try
+    std::vector<config::Finding> declFindings;
+    reader::ParsedDeclaration decl = reader::DeclarationReader(*doc, declFindings).read_header();
+    out.has_cases = decl.has_cases;
+    out.cases = decl.case_names;
+    out.cases_incomplete = decl.cases_incomplete;
+    if (decl.aborted)
     {
-        const config::detail::YamlDocument doc(text);
-        if (doc.empty())
-        {
-            out.findings.push_back(config::Finding{config::Severity::Error, "not-a-scenario",
-                                                   std::string("the file is empty: write vehicle_sil_scenario: 1 and steps (") + kDocs + ")",
-                                                   0, "", ""});
-            out.params_incomplete = true;
-            return out;
-        }
-        reader::SharedReadCache sharedCache;
+        out.params_incomplete = true;
+        out.findings = std::move(declFindings);
+        return out;
+    }
+    reader::SharedReadCache sharedCache;
+    if (!out.has_cases)
+    {
         ScenarioContext baseCtx = context;
         baseCtx.case_name.reset();
         baseCtx.params_for_many = true;
         ScenarioRead firstRead;
-        Reader firstReader(doc, {}, baseCtx, firstRead, false, &sharedCache);
-        firstReader.read();
-        out.has_cases = firstReader.has_cases();
-        out.cases = firstRead.cases;
-        if (!out.has_cases)
+        Reader(*doc, {}, baseCtx, firstRead, false, &sharedCache).read();
+        out.params_incomplete = firstRead.params_incomplete;
+        for (const config::ParamValue& p : firstRead.params)
         {
-            out.params_incomplete = firstRead.params_incomplete;
-            for (const config::ParamValue& p : firstRead.params)
+            if (std::find(out.param_names.begin(), out.param_names.end(), p.name) == out.param_names.end())
             {
-                if (std::find(out.param_names.begin(), out.param_names.end(), p.name) == out.param_names.end())
-                {
-                    out.param_names.push_back(p.name);
-                }
-            }
-            out.findings = std::move(firstRead.findings);
-            return out;
-        }
-        if (out.cases.empty() || firstReader.cases_incomplete())
-        {
-            out.params_incomplete = true;
-            out.findings = std::move(firstRead.findings);
-            return out;
-        }
-        std::vector<std::string> targets;
-        if (context.case_name)
-        {
-            if (std::find(out.cases.begin(), out.cases.end(), *context.case_name) != out.cases.end())
-            {
-                targets.push_back(*context.case_name);
+                out.param_names.push_back(p.name);
             }
         }
-        else
+        out.findings = std::move(firstRead.findings);
+        return out;
+    }
+    if (out.cases.empty() || decl.cases_incomplete)
+    {
+        out.params_incomplete = true;
+        out.findings = std::move(declFindings);
+        return out;
+    }
+    std::vector<std::string> targets;
+    if (context.case_name)
+    {
+        if (std::find(out.cases.begin(), out.cases.end(), *context.case_name) != out.cases.end())
         {
-            targets = out.cases;
-        }
-        const auto has_err = [](const std::vector<config::Finding>& fs) {
-            return std::any_of(fs.begin(), fs.end(),
-                               [](const config::Finding& f) { return f.severity == config::Severity::Error; });
-        };
-        for (const std::string& caseName : targets)
-        {
-            ScenarioContext caseCtx = context;
-            caseCtx.case_name = caseName;
-            caseCtx.params_for_many = true;
-            ScenarioRead caseRead;
-            Reader(doc, {}, caseCtx, caseRead, false, &sharedCache).read();
-            out.params_incomplete = out.params_incomplete || caseRead.params_incomplete;
-            CaseInspection caseInfo;
-            caseInfo.name = caseName;
-            caseInfo.params_incomplete = caseRead.params_incomplete;
-            caseInfo.has_error = has_err(caseRead.findings);
-            for (const config::ParamValue& p : caseRead.params)
-            {
-                if (std::find(caseInfo.param_names.begin(), caseInfo.param_names.end(), p.name) == caseInfo.param_names.end())
-                {
-                    caseInfo.param_names.push_back(p.name);
-                }
-                if (std::find(out.param_names.begin(), out.param_names.end(), p.name) == out.param_names.end())
-                {
-                    out.param_names.push_back(p.name);
-                }
-            }
-            out.case_inspections.push_back(std::move(caseInfo));
-            if (out.findings.empty() || (!has_err(out.findings) && has_err(caseRead.findings)))
-            {
-                out.findings = std::move(caseRead.findings);
-            }
-        }
-        if (out.findings.empty())
-        {
-            out.findings = std::move(firstRead.findings);
+            targets.push_back(*context.case_name);
         }
     }
-    catch (const config::detail::YamlSyntaxError& e)
+    else
     {
-        out.findings.clear();
-        const bool param = e.context().find("${") != std::string::npos;
-        out.findings.push_back(config::Finding{config::Severity::Error, "syntax",
-                                               "syntax error: " + e.message() +
-                                                   (param ? ": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")" : ""),
-                                               e.line(), "", "", e.context()});
-        out.params_incomplete = true;
+        targets = out.cases;
+    }
+    const auto has_err = [](const std::vector<config::Finding>& fs) {
+        return std::any_of(fs.begin(), fs.end(),
+                           [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+    };
+    for (const std::string& caseName : targets)
+    {
+        ScenarioContext caseCtx = context;
+        caseCtx.case_name = caseName;
+        caseCtx.params_for_many = true;
+        ScenarioRead caseRead;
+        Reader(*doc, {}, caseCtx, caseRead, false, &sharedCache).read();
+        out.params_incomplete = out.params_incomplete || caseRead.params_incomplete;
+        CaseInspection caseInfo;
+        caseInfo.name = caseName;
+        caseInfo.params_incomplete = caseRead.params_incomplete;
+        caseInfo.has_error = has_err(caseRead.findings);
+        for (const config::ParamValue& p : caseRead.params)
+        {
+            if (std::find(caseInfo.param_names.begin(), caseInfo.param_names.end(), p.name) == caseInfo.param_names.end())
+            {
+                caseInfo.param_names.push_back(p.name);
+            }
+            if (std::find(out.param_names.begin(), out.param_names.end(), p.name) == out.param_names.end())
+            {
+                out.param_names.push_back(p.name);
+            }
+        }
+        out.case_inspections.push_back(std::move(caseInfo));
+        if (out.findings.empty() || (!has_err(out.findings) && has_err(caseRead.findings)))
+        {
+            out.findings = std::move(caseRead.findings);
+        }
+    }
+    if (out.findings.empty())
+    {
+        out.findings = std::move(declFindings);
     }
     return out;
 }

@@ -1674,6 +1674,51 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     const std::string json = format_json(ok);
     CHECK(json.find("\"case\": \"無負荷\"") != std::string::npos);
     CHECK(json.find("\"from\": \"case\"") != std::string::npos);
+
+    // #498 regression: unselected multi-case scenario with a top-level scenario finding AND a
+    // template parameter preserves config errors, top-level scenario findings, GUI metadata
+    // (`cases`, `case_details`, `param_meta`), and exit code 4.
+    {
+        std::filesystem::create_directories(dir / "templates");
+        {
+            std::ofstream out(dir / "templates" / "meta_step.yaml", std::ios::binary);
+            out << "vehicle_sil_scenario_template: 1\n"
+                   "parameters:\n"
+                   "  lvl: { type: integer, description: \"target level\" }\n"
+                   "steps:\n"
+                   "  - set: { Engine.level: \"${lvl}\" }\n";
+        }
+        {
+            std::ofstream out(dir / "cases_with_top_err.yaml", std::ios::binary);
+            out << "vehicle_sil_scenario: 1\n"
+                   "extra_unknown_key: 1\n"
+                   "params: { lvl: 10 }\n"
+                   "cases:\n"
+                   "  first: { only: [small], params: { lvl: 0 } }\n"
+                   "  second: { params: { lvl: 50 } }\n"
+                   "steps:\n"
+                   "  - template: templates/meta_step.yaml\n"
+                   "    params: { lvl: \"${lvl}\" }\n";
+        }
+        RunRequest topErrReq;
+        topErrReq.host.config = "sim.yaml";
+        topErrReq.intent.variant = "small";
+        topErrReq.intent.scenario = "cases_with_top_err.yaml";
+        const Checked res = check_file(topErrReq);
+        CHECK(res.usage);
+        CHECK_EQ(check_exit_code(res), 4);
+        CHECK(res.scenario.has_value());
+        CHECK((res.scenario->cases == std::vector<std::string>{"first", "second"}));
+        CHECK_EQ(res.scenario->case_details.size(), std::size_t{2});
+        CHECK_EQ(res.scenario->param_meta.size(), std::size_t{1});
+        CHECK(res.scenario->param_meta[0].name == "lvl" && res.scenario->param_meta[0].type == "integer");
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(),
+                          [](const Finding& f) { return f.code == "usage"; }));
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(),
+                          [](const Finding& f) { return f.code == "executable"; }));
+        CHECK(std::any_of(res.findings.begin(), res.findings.end(),
+                          [](const Finding& f) { return f.code == "unknown-key"; }));
+    }
 }
 
 TEST_CASE(check_json_records_template_after_file_and_after_line_in_scenario_lines)

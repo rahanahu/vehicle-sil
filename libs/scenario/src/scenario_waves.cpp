@@ -1246,9 +1246,16 @@ const CsvFile& Reader::csv(const std::string& path)
     {
         file.problem = "is not read here: points from a file are read with the scenario file (check --scenario, run --scenario)";
     }
-    else if (const auto text = context_.read_file(path, file.problem))
+    else
     {
-        file.table = detail::read_csv(*text, file.problem);
+        if (auto* counters = detail::active_read_counters())
+        {
+            ++counters->csv_reads;
+        }
+        if (const auto text = context_.read_file(path, file.problem))
+        {
+            file.table = detail::read_csv(*text, file.problem);
+        }
     }
     return cache_.files.emplace(path, std::move(file)).first->second;
 }

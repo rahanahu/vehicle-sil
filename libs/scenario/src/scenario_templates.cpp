@@ -685,6 +685,10 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
         error("scenario-template-file", call_line, "template '" + normalized_rel + "' " + tpl.read_error);
         return nullptr;
     }
+    if (auto* counters = detail::active_read_counters())
+    {
+        ++counters->template_reads;
+    }
     const auto bytes = readerFn(normalized_rel, tpl.read_error);
     if (!bytes)
     {

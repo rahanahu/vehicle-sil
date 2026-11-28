@@ -11,6 +11,7 @@
 #include "scenario_model.hpp"
 #include "test_harness.hpp"
 
+#include "vehicle_sil/scenario/detail/read_counters.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
@@ -6057,5 +6058,178 @@ TEST_CASE(scenario_unknown_variable_prefers_ranked_candidates_and_sorts_fallback
         const std::string err = lines(r.findings);
         CHECK(err.find("its variables include alpha_cmd, beta_cmd, delta_cmd, engine.speed, epsilon_cmd, gamma_cmd, iota_cmd, kappa_cmd (and 3 more)") !=
               std::string::npos);
+    }
+}
+
+TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
+{
+    // 1. Declaration-only read extracts cases in exact declaration order and root params without
+    //    constructing the execution Reader or loading templates/CSVs, even when steps reference
+    //    missing files or invalid step bodies.
+    {
+        scenario::detail::ReadCounters counters;
+        scenario::detail::ScopedReadCounters guard(counters);
+        const std::string text =
+            "vehicle_sil_scenario: 1\n"
+            "name: \"Load cases\"\n"
+            "params:\n"
+            "  base_lvl: 10\n"
+            "  tag: \"cold\"\n"
+            "cases:\n"
+            "  \"無負荷\": { params: { base_lvl: 0 } }\n"
+            "  \"-10C\": { only: [small], params: { base_lvl: 25 } }\n"
+            "  nominal: {}\n"
+            "steps:\n"
+            "  - template: templates/does_not_exist.yaml\n"
+            "    params: { v: \"${fwd_only}\" }\n"
+            "  - wave:\n"
+            "      Body.level: { points: { file: traces/does_not_exist.csv, value: v } }\n"
+            "  - bogus_step_ignored_by_declaration: [1, 2, 3]\n";
+        const ScenarioDeclaration decl = read_scenario_declaration(text);
+        CHECK(decl.name == "Load cases");
+        CHECK(decl.has_cases);
+        CHECK(!decl.incomplete);
+        CHECK(decl.findings.empty());
+        CHECK((decl.cases == std::vector<std::string>{"無負荷", "-10C", "nominal"}));
+        CHECK_EQ(decl.root_params.size(), std::size_t{2});
+        CHECK(decl.root_params[0].name == "base_lvl" && decl.root_params[0].text == "10");
+        CHECK(decl.root_params[1].name == "tag" && decl.root_params[1].text == "cold" && decl.root_params[1].quoted);
+        CHECK_EQ(counters.declaration_reads, std::size_t{1});
+        CHECK_EQ(counters.reader_runs, std::size_t{0});
+        CHECK_EQ(counters.template_reads, std::size_t{0});
+        CHECK_EQ(counters.csv_reads, std::size_t{0});
+    }
+
+    // 2. Caseless scenario with root params.
+    {
+        const ScenarioDeclaration decl = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\nparams: { p: 42 }\nsteps:\n  - set: { Body.level: \"${p}\" }\n");
+        CHECK(!decl.has_cases);
+        CHECK(decl.cases.empty());
+        CHECK(!decl.incomplete);
+        CHECK(decl.findings.empty());
+        CHECK_EQ(decl.root_params.size(), std::size_t{1});
+        CHECK(decl.root_params[0].name == "p" && decl.root_params[0].text == "42");
+    }
+
+    // 3. Partial recovery from broken cases declarations preserves valid case names in order and
+    //    sets incomplete == true.
+    {
+        const ScenarioDeclaration nonMapBody = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  bad: 123\n  after: { params: { x: 1 } }\n"
+            "steps:\n  - set: { Body.level: 1 }\n");
+        CHECK(nonMapBody.has_cases);
+        CHECK((nonMapBody.cases == std::vector<std::string>{"good", "bad", "after"}));
+        CHECK(nonMapBody.incomplete);
+        CHECK(lines(nonMapBody.findings).find("case 'bad' must be a mapping") != std::string::npos);
+
+        const ScenarioDeclaration badName = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  \"--bad\": {}\n  after: {}\n"
+            "steps:\n  - set: { Body.level: 1 }\n");
+        CHECK(badName.has_cases);
+        CHECK((badName.cases == std::vector<std::string>{"good", "after"}));
+        CHECK(badName.incomplete);
+        CHECK(lines(badName.findings).find("does not start with '--'") != std::string::npos);
+
+        const ScenarioDeclaration dupCase = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\ncases:\n  good: {}\n  good: { params: { x: 2 } }\n  after: {}\n"
+            "steps:\n  - set: { Body.level: 1 }\n");
+        CHECK(dupCase.has_cases);
+        CHECK((dupCase.cases == std::vector<std::string>{"good", "after"}));
+        CHECK(dupCase.incomplete);
+        CHECK(lines(dupCase.findings).find("appears twice") != std::string::npos);
+    }
+
+    // 4. Malformed headers, encoding, syntax, template files, wrong versions, and bad root params.
+    {
+        const ScenarioDeclaration emptyCases = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.level: 1 }\n");
+        CHECK(emptyCases.has_cases && emptyCases.cases.empty() && emptyCases.incomplete);
+
+        const ScenarioDeclaration tplFile = read_scenario_declaration(
+            "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+        CHECK(!tplFile.has_cases && tplFile.cases.empty() && tplFile.incomplete);
+        CHECK(lines(tplFile.findings).find("not-a-scenario") != std::string::npos);
+
+        const ScenarioDeclaration wrongVerAfterCases = read_scenario_declaration(
+            "cases:\n  a: {}\nvehicle_sil_scenario: 99\nsteps:\n  - set: { Body.level: 1 }\n");
+        CHECK(wrongVerAfterCases.has_cases && wrongVerAfterCases.cases.empty() && wrongVerAfterCases.incomplete);
+        CHECK(lines(wrongVerAfterCases.findings).find("format-version") != std::string::npos);
+
+        const ScenarioDeclaration nulBytes = read_scenario_declaration(std::string_view("a\0b", 3));
+        CHECK(!nulBytes.has_cases && nulBytes.incomplete);
+        CHECK(lines(nulBytes.findings).find("encoding") != std::string::npos);
+
+        const ScenarioDeclaration syntaxErr = read_scenario_declaration("vehicle_sil_scenario: 1\nsteps: [1\n");
+        CHECK(!syntaxErr.has_cases && syntaxErr.incomplete);
+        CHECK(lines(syntaxErr.findings).find("syntax") != std::string::npos);
+
+        const ScenarioDeclaration badParams = read_scenario_declaration(
+            "vehicle_sil_scenario: 1\nparams: 123\nsteps:\n  - set: { Body.level: 1 }\n");
+        CHECK(!badParams.has_cases && badParams.incomplete);
+        CHECK(lines(badParams.findings).find("params must be a mapping") != std::string::npos);
+    }
+
+    // 5. inspect_scenario() uses the declaration header without a redundant dummy unselected Reader
+    //    pass: 2 cases -> exactly 2 Reader runs, 1 shared template read, and `${fwd_only}` discovered.
+    {
+        const std::string tplText =
+            "vehicle_sil_scenario_template: 1\n"
+            "parameters:\n"
+            "  v: { type: integer }\n"
+            "steps:\n"
+            "  - set: { Body.level: \"${v}\" }\n";
+        const std::string scenarioText =
+            "vehicle_sil_scenario: 1\n"
+            "cases:\n"
+            "  c1: { params: { fwd_only: 10 } }\n"
+            "  c2: { params: { fwd_only: 20 } }\n"
+            "steps:\n"
+            "  - template: templates/fwd.yaml\n"
+            "    params: { v: \"${fwd_only}\" }\n";
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/fwd.yaml";
+        ctx.read_template = [&](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/fwd.yaml")
+            {
+                return tplText;
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        scenario::detail::ReadCounters counters;
+        scenario::detail::ScopedReadCounters guard(counters);
+        const ScenarioInspection insp = inspect_scenario(scenarioText, ctx);
+        CHECK(insp.has_cases);
+        CHECK(!insp.cases_incomplete);
+        CHECK(!insp.params_incomplete);
+        CHECK((insp.cases == std::vector<std::string>{"c1", "c2"}));
+        CHECK((insp.param_names == std::vector<std::string>{"fwd_only"}));
+        CHECK_EQ(counters.reader_runs, std::size_t{2});
+        CHECK_EQ(counters.template_reads, std::size_t{1});
+        CHECK_EQ(counters.csv_reads, std::size_t{0});
+    }
+
+    // 6. inspect_scenario() on partially broken cases aborts before execution Reader / template load.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/broken.yaml";
+        ctx.read_template = [](const std::string&, std::string&) -> std::optional<std::string> {
+            return "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: 1 }\n";
+        };
+        scenario::detail::ReadCounters counters;
+        scenario::detail::ScopedReadCounters guard(counters);
+        const ScenarioInspection insp = inspect_scenario(
+            "vehicle_sil_scenario: 1\n"
+            "cases:\n  good: {}\n  \"--bad\": {}\n"
+            "steps:\n  - template: templates/t.yaml\n",
+            ctx);
+        CHECK(insp.has_cases);
+        CHECK(insp.cases_incomplete);
+        CHECK(insp.params_incomplete);
+        CHECK((insp.cases == std::vector<std::string>{"good"}));
+        CHECK_EQ(counters.reader_runs, std::size_t{0});
+        CHECK_EQ(counters.template_reads, std::size_t{0});
+        CHECK_EQ(counters.csv_reads, std::size_t{0});
     }
 }
