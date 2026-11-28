@@ -87,7 +87,7 @@
     },
     "start_paused": {
       "type": "boolean",
-      "description": "true: stand still at 0 until a resume or step command (--start-paused; a run then needs --stdin-commands or --control). false is as if the key was not written: --start-paused still counts."
+      "description": "true: stand still at 0 until a resume or step command (--start-paused; a run then needs --stdin-commands or --control). false is as if the key was not written; on the command line, --start-paused=false overrides true."
     },
     "stop_at_ms": {
       "type": "integer",
@@ -100,16 +100,16 @@
       "minimum": 0,
       "maximum": 1000000000000,
       "default": 10,
-      "description": "Wall-clock milliseconds of lateness before a paced step counts as late."
+      "description": "Wall-clock milliseconds of lateness before a paced step counts as late (set in the request file or serve intent; not a CLI option)."
     },
     "strict": {
       "type": "boolean",
-      "description": "true: fail on warnings too (--strict). false is as if the key was not written: --strict still counts."
+      "description": "true: fail on warnings too (--strict). false is as if the key was not written; on the command line, --strict=false overrides true."
     },
     "after_scenario": {
       "enum": ["stop", "pause"],
       "default": "stop",
-      "description": "What to do after the scenario passes: \"stop\" (the default) ends the run, \"pause\" pauses the simulation at the scenario end time for manual handover (requires scenario, cannot be combined with stop_at_ms, and needs --stdin-commands or --control)."
+      "description": "What to do after the scenario passes (--after-scenario): \"stop\" (the default) ends the run, \"pause\" pauses the simulation at the scenario end time for manual handover (requires scenario, cannot be combined with stop_at_ms, and needs --stdin-commands or --control)."
     },
     "record": {
       "type": "array",
@@ -126,11 +126,11 @@
     },
     "record_events": {
       "type": "boolean",
-      "description": "true: record virtual-timestamped structured ECU control events (control::Agent::log / Ecu::log) into the timeline (--record-events). Raw child stdout/stderr pipes carry wall-clock times only and are not included. false is as if the key was not written: --record-events still counts."
+      "description": "true: record virtual-timestamped structured ECU control events (control::Agent::log / Ecu::log) into the timeline (--record-events). Raw child stdout/stderr pipes carry wall-clock times only and are not included. false is as if the key was not written; on the command line, --record-events=false overrides true."
     },
     "record_can": {
       "type": "boolean",
-      "description": "true: record virtual-timestamped CAN frames via passive SIL Kit CAN observers into the timeline (--record-can). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with timestamp < 0 (such as before SimulationController's first step) are dropped and counted instead of fabricating a timestamp. Once virtual time is running (t >= 0), SIL Kit's synchronized receiver stamps frames from unsynchronized/real-time senders (e.g. external bridges in mixed runs) with the controller's current virtual step time before the handler runs. false is as if the key was not written: --record-can still counts."
+      "description": "true: record virtual-timestamped CAN frames via passive SIL Kit CAN observers into the timeline (--record-can). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with timestamp < 0 (such as before SimulationController's first step) are dropped and counted instead of fabricating a timestamp. Once virtual time is running (t >= 0), SIL Kit's synchronized receiver stamps frames from unsynchronized/real-time senders (e.g. external bridges in mixed runs) with the controller's current virtual step time before the handler runs. false is as if the key was not written; on the command line, --record-can=false overrides true."
     }
   }
 }

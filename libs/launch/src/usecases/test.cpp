@@ -426,6 +426,13 @@ std::string shell_word(std::string_view text)
     return out + "'";
 }
 
+/// Formats `--<option>` with `value` so `cli::Args` parses it cleanly even when `value` starts with `--`.
+std::string option_arg(std::string_view option, std::string_view value)
+{
+    const bool needs_inline = value.rfind("--", 0) == 0;
+    return " " + std::string(option) + (needs_inline ? "=" : " ") + shell_word(value);
+}
+
 /// The command that runs `run` alone as the test ran it: the options of the test that a run
 /// takes. A --param only if the run's scenario has a parameter of that name (run refuses one it
 /// does not have); none if the scenario was not read that far.
@@ -438,9 +445,9 @@ std::string run_alone(const TestReport& report, const TestRun& run)
     std::string out = "vehicle_sil_launch run" + (dash_file ? std::string{} : " " + shell_word(report.file)) +
                       (locked ? "" : " --speed " + config::speed_text(speed)) +
                       (report.given.time_policy == config::TimePolicy::Free ? " --time-policy free" : "") +
-                      (run.variant.empty() ? std::string{} : " --variant " + shell_word(run.variant)) + " --scenario " +
-                      shell_word(run.scenario) +
-                      (run.case_name.empty() ? std::string{} : " --case " + shell_word(run.case_name));
+                      (run.variant.empty() ? std::string{} : option_arg("--variant", run.variant)) +
+                      option_arg("--scenario", run.scenario) +
+                      (run.case_name.empty() ? std::string{} : option_arg("--case", run.case_name));
     if (run.run && run.run->check.scenario)
     {
         const std::vector<config::ParamValue>& has = run.run->check.scenario->params;
@@ -448,26 +455,26 @@ std::string run_alone(const TestReport& report, const TestRun& run)
         {
             if (std::any_of(has.begin(), has.end(), [&param](const config::ParamValue& one) { return one.name == param.name; }))
             {
-                out += " --param " + shell_word(param.name + "=" + param.text);
+                out += option_arg("--param", param.name + "=" + param.text);
             }
         }
     }
     for (const std::string& name : report.given.disable)
     {
-        out += " --disable " + shell_word(name);
+        out += option_arg("--disable", name);
     }
     for (const std::string& name : report.given.enable)
     {
-        out += " --enable " + shell_word(name);
+        out += option_arg("--enable", name);
     }
     out += report.strict ? " --strict" : "";
+    if (!report.given.request_file.empty())
+    {
+        out += option_arg("--request", report.given.request_file);
+    }
     if (report.given.stop_at_ms)
     {
         out += " --stop-at-ms " + std::to_string(*report.given.stop_at_ms);
-    }
-    if (report.given.late_tolerance_ms)
-    {
-        out += " --late-tolerance-ms " + std::to_string(*report.given.late_tolerance_ms);
     }
     if (report.given.participant_start_timeout_ms)
     {
@@ -487,7 +494,7 @@ std::string run_alone(const TestReport& report, const TestRun& run)
     }
     if (!report.given.external_registry_uri.empty())
     {
-        out += " --external-registry " + shell_word(report.given.external_registry_uri);
+        out += option_arg("--external-registry", report.given.external_registry_uri);
     }
     if (dash_file)
     {
@@ -688,14 +695,19 @@ TestReport test_file(const TestOptions& options)
     TestReport report;
     report.file = host.config;
     report.strict = intent.strict;
+    report.stop_at_ms = intent.stop_at_ms;
+    report.late_tolerance_ms = intent.late_tolerance_ms;
     report.given.variants = options.variants;
     report.given.cases = options.cases;
     report.given.params = intent.params;
     report.given.disable = intent.disable;
     report.given.enable = intent.enable;
     report.given.timeout = host.timeout;
-    report.given.stop_at_ms = intent.stop_at_ms;
-    report.given.late_tolerance_ms = intent.late_tolerance_ms;
+    report.given.request_file = !options.request_file.empty() ? options.request_file : options.request.origin.file;
+    if (intent.stop_at_ms && !options.request.origin.has("stop_at_ms"))
+    {
+        report.given.stop_at_ms = intent.stop_at_ms;
+    }
     if (host.start_timeout_ms != RunHost{}.start_timeout_ms)
     {
         report.given.participant_start_timeout_ms = host.start_timeout_ms;
@@ -1024,13 +1036,13 @@ std::string format_test_json(const TestReport& report)
         }
         w.end_array();
     };
-    if (report.given.stop_at_ms)
+    if (report.stop_at_ms)
     {
-        w.integer("stop_at_ms", *report.given.stop_at_ms);
+        w.integer("stop_at_ms", *report.stop_at_ms);
     }
-    if (report.given.late_tolerance_ms)
+    if (report.late_tolerance_ms)
     {
-        w.integer("late_tolerance_ms", *report.given.late_tolerance_ms);
+        w.integer("late_tolerance_ms", *report.late_tolerance_ms);
     }
     names("variants", report.variants);
     names("scenarios", report.scenarios);

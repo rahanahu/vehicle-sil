@@ -1049,3 +1049,78 @@ TEST_CASE(record_can_is_read_validated_and_merged_like_strict)
     CHECK(mergedBoth.intent.record_can);
     CHECK(!mergedBoth.origin.has("record_can"));
 }
+
+TEST_CASE(request_overrides_allow_bidirectional_cli_override_and_note_unused_record)
+{
+    const RequestFile req = file_of(with(
+        "\"time_policy\": \"free\", \"strict\": true, \"start_paused\": true, \"after_scenario\": \"pause\", "
+        "\"record\": [\"A.level\"], \"record_after_fail_ms\": 100, \"record_events\": true, \"record_can\": true"));
+
+    // Explicit CLI overrides clear every boolean/enum field back to its default and strip origin.
+    RunRequest cli;
+    cli.intent.time_policy = TimePolicy::Realtime;
+    cli.intent.strict = false;
+    cli.intent.start_paused = false;
+    cli.intent.after_scenario = AfterScenario::Stop;
+    cli.intent.record_events = false;
+    cli.intent.record_can = false;
+    RequestOverrides overrides;
+    overrides.time_policy = true;
+    overrides.strict = true;
+    overrides.start_paused = true;
+    overrides.after_scenario = true;
+    overrides.record_events = true;
+    overrides.record_can = true;
+
+    const RunRequest merged = with_request_file(cli, req, overrides);
+    CHECK(merged.intent.time_policy == TimePolicy::Realtime);
+    CHECK(!merged.intent.strict);
+    CHECK(!merged.intent.start_paused);
+    CHECK(merged.intent.after_scenario == AfterScenario::Stop);
+    CHECK(!merged.intent.record_events);
+    CHECK(!merged.intent.record_can);
+    CHECK(!merged.origin.has("time_policy"));
+    CHECK(!merged.origin.has("strict"));
+    CHECK(!merged.origin.has("start_paused"));
+    CHECK(!merged.origin.has("after_scenario"));
+    CHECK(!merged.origin.has("record_events"));
+    CHECK(!merged.origin.has("record_can"));
+
+    // note_unused_record emits request-record-unused only when enabled and timeline is empty.
+    const std::filesystem::path dir = project("unused_record_note");
+    const vehicle_sil::config::test::InDirectory there(dir / "project");
+    RunRequest base;
+    base.host.config = "sim.yaml";
+    const RequestFile recOnly = file_of(with("\"record_events\": true, \"record_can\": true"));
+    const RunRequest fromReq = with_request_file(base, recOnly, RequestOverrides{});
+
+    // Standalone check (default note_unused_record = false) never emits request-record-unused.
+    const Checked standalone = check_file(fromReq, CheckOptions{});
+    CHECK(codes(standalone, "request-record-unused").empty());
+
+    // Run check (note_unused_record = true) without timeline emits request-record-unused.
+    CheckOptions runCheck;
+    runCheck.note_unused_record = true;
+    const Checked withoutTimeline = check_file(fromReq, runCheck);
+    check_text(codes(withoutTimeline, "request-record-unused"), "request-record-unused ");
+    for (const Finding& f : withoutTimeline.findings)
+    {
+        if (f.code == "request-record-unused")
+        {
+            CHECK(f.severity == Severity::Note);
+            CHECK(f.message.find("record_events, record_can in bench.json") != std::string::npos);
+        }
+    }
+
+    // With timeline set, no request-record-unused note is emitted.
+    RunRequest withTimeline = fromReq;
+    withTimeline.host.timeline = "out.json";
+    CHECK(codes(check_file(withTimeline, runCheck), "request-record-unused").empty());
+
+    // When CLI explicitly disables record_events and record_can, no note is emitted either.
+    RequestOverrides disableRec;
+    disableRec.record_events = true;
+    disableRec.record_can = true;
+    const RunRequest disabled = with_request_file(base, recOnly, disableRec);
+    CHECK(codes(check_file(disabled, runCheck), "request-record-unused").empty());
+}

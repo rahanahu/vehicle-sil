@@ -169,3 +169,51 @@ TEST_CASE(cli_args_repeatable_options_keep_every_value)
     CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--disable", "--json"}); },
                                                      "missing value for --disable"));
 }
+
+TEST_CASE(cli_args_inline_key_value_and_boolean_flags)
+{
+    const std::vector<std::string> words{
+        "--variant=",
+        "--param=a=b=c",
+        "--param",
+        "k=v",
+        "--scenario=--file.yaml",
+        "--strict=true",
+        "--json=false",
+        "--disable=A",
+        "--disable",
+        "B",
+        "sim.yaml",
+    };
+    const Args args(words, {"variant", "scenario"}, {"strict", "json", "once"}, {"param", "disable"});
+    CHECK(args.has("variant") && args.str("variant", "fallback").empty());
+    CHECK(args.has("scenario") && args.str("scenario", "") == "--file.yaml");
+    CHECK((args.all("param") == std::vector<std::string>{"a=b=c", "k=v"}));
+    CHECK((args.all("disable") == std::vector<std::string>{"A", "B"}));
+    CHECK(args.flag("strict"));
+    CHECK(args.has_flag("strict"));
+    CHECK(args.optional_flag("strict") == std::optional<bool>(true));
+    CHECK(!args.flag("json"));
+    CHECK(args.has_flag("json"));
+    CHECK(args.optional_flag("json") == std::optional<bool>(false));
+    CHECK(!args.flag("once"));
+    CHECK(!args.has_flag("once"));
+    CHECK(!args.optional_flag("once").has_value());
+    CHECK((args.positionals() == std::vector<std::string>{"sim.yaml"}));
+
+    const auto parse = [](std::vector<std::string> w) { return Args(w, {"timeout-ms"}, {"strict", "json"}); };
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict=yes"}); }, "invalid value for --strict: yes"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict=1"}); }, "invalid value for --strict: 1"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict="}); }, "invalid value for --strict: "));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict=TRUE"}); }, "invalid value for --strict: TRUE"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict", "--strict=false"}); },
+                                                     "--strict is given twice"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict=false", "--strict=false"}); },
+                                                     "--strict is given twice"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--strict=true", "--strict"}); },
+                                                     "--strict is given twice"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--timeout-ms=1", "--timeout-ms", "2"}); },
+                                                     "--timeout-ms is given twice"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--=x"}); }, "unknown option --=x"));
+    CHECK(vehicle_sil::unit::throws_with<UsageError>([&] { parse({"--bogus=1"}); }, "unknown option --bogus=1"));
+}

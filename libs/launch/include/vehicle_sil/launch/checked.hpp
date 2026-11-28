@@ -96,6 +96,10 @@ struct CheckOptions
     /// Injected by caller (e.g. tools/launch/main.cpp via trace::enabled()) so libs/launch never
     /// links vehicle_sil::trace; evaluated for HotEligibility when file_only is true.
     bool trace_enabled = false;
+    /// Emit a Note ("request-record-unused") when host.timeline is empty and effective recording
+    /// settings (record, record_after_fail_ms, record_events, record_can) came from request.origin.
+    /// Set by run_file() when running without a timeline; never set for standalone `check`.
+    bool note_unused_record = false;
 };
 
 /// Checks the file of `request` (RunHost::config, shown as given): reads it, checks the

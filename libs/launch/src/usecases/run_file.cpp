@@ -320,6 +320,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     CheckOptions check = check_options;
     check.file_only = false;
     check.refuse_fixed_registry = lent.refuse_fixed_registry;
+    if (request.host.timeline.empty())
+    {
+        check.note_unused_record = true;
+    }
     // The controls get the time lock as soon as the configuration has been read, before any
     // --describe: the time commands that came until then wait for it, and are decided there.
     report.check = check_file(request, check, [&controls](const config::TimeLock& lock) { controls.set_time_lock(lock); });

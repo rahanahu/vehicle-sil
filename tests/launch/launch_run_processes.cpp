@@ -953,7 +953,7 @@ void usage(const Options& o)
             "the run's JSON for a usage error:\n" + json.standard_output);
     const Captured logDir = launch(o, {"check", "--log-dir", "x", "sim.yaml"}, dir);
     expect_code(logDir, 4, "check --log-dir");
-    require(contains(lf(logDir.standard_error), "error: --log-dir is for run: check starts no participant\n"),
+    require(contains(lf(logDir.standard_error), "error: unknown option --log-dir\n"),
             "the message:\n" + logDir.standard_error);
     const Captured missing = launch(o, {"run", "--json", "missing.yaml"}, dir);
     expect_code(missing, 3, "run missing.yaml");

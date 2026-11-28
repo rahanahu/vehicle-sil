@@ -131,7 +131,7 @@ For the steps to let participants join from other computers, see the guide [Run 
 
 **`time_step_ms`** sets the controller’s virtual-time step. If omitted, the launcher resolves it from the greatest common divisor of 10 ms, the active ECU periods and the requested stop time, when supplied. When the step is fixed, `check` and `run` report `stop-not-on-step` if the requested stop time is off that grid.
 
-To migrate from format 1, set `vehicle_sil_simulation: 2` and move `stop_at_ms`, `speed` and `late_tolerance_ms` to run arguments or the request file. Move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
+To migrate from format 1, set `vehicle_sil_simulation: 2`, move `stop_at_ms` and `speed` to run arguments or the request file, and move `late_tolerance_ms` to the request file. Move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
 
 **`participants[].name`**: The name must not be empty, must fit on one line (no control characters) and must not start with `-`. `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
 
@@ -883,23 +883,24 @@ For the syntax and the errors, see "Variants and parameters" in [scenario.md](sc
 ## Arguments and exit codes
 
 ```text
-vehicle_sil_launch check [--json] [--file-only] [--strict] [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]
-                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]
+vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|false]] [--variant <name>]
+                         [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
+                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                         [--record-events[=true|false]] [--record-can[=true|false]]
                          [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
-                         [--time-policy realtime|free] [--request <file>] [--speed <speed>]
-                         [--stop-at-ms <ms>] [--late-tolerance-ms <ms>]
+                         [--time-policy realtime|free] [--request <file>] [--speed <speed>] [--stop-at-ms <ms>]
                          [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                          [--text-from-stdin] [--descriptions <file>] [--write-descriptions <file>]
                          [--compare-commands <file>]
                          [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>
-vehicle_sil_launch run [--json] [--stdin-commands] [--start-paused]
+vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[=true|false]]
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
-                       [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]
-                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]
-                       [--speed <speed>] [--strict] [--log-dir <dir>] [--control-metrics <file>]
-                       [--external-registry <uri>] [--timeout-ms <ms>]
-                       [--stop-at-ms <ms>] [--late-tolerance-ms <ms>]
+                       [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
+                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                       [--record-events[=true|false]] [--record-can[=true|false]]
+                       [--speed <speed>] [--strict[=true|false]] [--log-dir <dir>] [--control-metrics <file>]
+                       [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]
                        [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                        [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
                        [--time-policy realtime|free] [--request <file>] [--disable <name>]...
@@ -907,17 +908,20 @@ vehicle_sil_launch run [--json] [--stdin-commands] [--start-paused]
 vehicle_sil_launch serve [--once] [--external-registry <uri>] [--events-stall-ms <ms>]
                          [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                          [--control-audit-log <file>]] [--] <file>
-vehicle_sil_launch test [--json] [--strict] [--fail-fast] [--external-registry <uri>] [--variant <name>]... [--case <name>]... [--param <name>=<value>]...
+vehicle_sil_launch test [--json[=true|false]] [--strict[=true|false]] [--fail-fast] [--external-registry <uri>]
+                        [--variant <name>]... [--case <name>]... [--param <name>=<value>]...
                         [--timeout-ms <ms>] [--describe-timeout-ms <ms>] [--time-policy realtime|free]
-                        [--stop-at-ms <ms>] [--late-tolerance-ms <ms>] [--request <file>]
+                        [--stop-at-ms <ms>] [--request <file>]
                         [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                         [--disable <name>]... [--enable <name>]...
                         <file> --scenarios <directory or files>...
-vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>
-vehicle_sil_launch version [--json]
+vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--] <file>
+vehicle_sil_launch version [--json[=true|false]]
 ```
 
 Always pass the command first (`vehicle_sil_launch <command> [options]`); options placed before `<command>` (other than top-level `--help`, `-h`, and `--version`) are rejected with exit code 4. Run `vehicle_sil_launch <command> --help` for command-specific options and examples (for example, `vehicle_sil_launch run --help`).
+
+Value options accept both `--key value` and `--key=value` (split on the first `=`, so values such as `--param=a=b=c` or `--scenario=--file.yaml` work; in `test`, `--scenarios=a.yaml b.yaml` expands identically to `--scenarios a.yaml b.yaml`). Boolean flags accept `--flag`, `--flag=true`, or `--flag=false`, which lets you override a `--request` file in either direction (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`; passing any other value or repeating a flag such as `--strict --strict=false` is a usage error, exit code 4). `late_tolerance_ms` is configured in a `--request` JSON file (or `serve` `intent`) rather than via a CLI option (the former `--late-tolerance-ms` CLI flag was removed).
 
 `connections` lists where each network of the file can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-run.md](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)).
 
@@ -929,11 +933,11 @@ The usage above shows which commands accept each option. The Condition column of
 
 | Option | Condition | Meaning |
 |---|---|---|
-| `--json` | | Writes the result as JSON. |
+| `--json[=true\|false]` | | Writes the result as JSON (`--json=false` keeps human-readable output). |
 | `--once` | `serve` only | Runs a single run on the NDJSON `serve` stream and exits after its `result` ([Programmatic use](simulation-events.md)). |
 | `--events-stall-ms <ms>` | `serve` only | If writing events makes no progress at all for this long, the reader is treated as gone (an integer from 1000 to 86400000; default 30000). |
 | `--stdin-commands` | `run` only | Reads commands from stdin (the end of stdin is also a stop request). |
-| `--start-paused` | `run` with `--stdin-commands` or `--control` only | When all participants have joined, pauses at virtual time 0 and waits for the `resume` or `step` command. |
+| `--start-paused[=true\|false]` | `run` with `--stdin-commands` or `--control` only | When all participants have joined, pauses at virtual time 0 and waits for the `resume` or `step` command (`--start-paused=false` overrides `start_paused: true` in `--request`). |
 | `--control <address>` | `run` only, and only in builds with the Control Server | Starts a Control API (gRPC) server (see "Connect to the launcher" in [control-api.md](control-api.md#connect-to-the-launcher)). |
 | `--control-credentials <file>` | `--control` only | A file of tokens and roles (one `<role> <name> <token>` per line). With it, every call needs a token. |
 | `--control-tls-cert <file>`, `--control-tls-key <file>` | `--control` only | The server's certificate chain and private key (PEM). Passing both turns on TLS. |
@@ -942,26 +946,26 @@ The usage above shows which commands accept each option. The Condition column of
 | `--case <name>` | `check`, `run` (with `--scenario`), and `test` | Selects a named case from the scenario's `cases` (see "Named cases (`cases`, `--case`)" in [scenario.md](scenario.md#named-cases-cases---case)). Repeatable in `test`. |
 | `--variant <name>` | | Selects a variant of the configuration file (see [Variants](#variants-variants---variant)). |
 | `--param <name>=<value>` | Only with `--scenario` | The value of the scenario parameter `${name}` (see [Scenario parameters](#scenario-parameters-params---param)). |
+| `--after-scenario stop\|pause` | `check` and `run` (`pause` requires `--scenario`, and in `run` also needs `--stdin-commands` or `--control`) | What to do when the scenario passes: `stop` (default; also overrides `"after_scenario": "pause"` in `--request`) or `pause` (pause atomically at handover for manual control; cannot be combined with `--stop-at-ms`). |
 | `--timeline <file>` | `run` only, with `--scenario`, `--record`, `--record-events` or `--record-can` | Writes the values and optional virtual-timestamped ECU events / CAN frames that the run wrote and saw (scenario runs, or manual runs with `--record`, `--record-events` or `--record-can`) to a JSON file, in virtual-time order (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)). |
-| `--record <participant>.<variable>` | `check` and `run` | Samples and records an extra ECU variable into the `--timeline` file without affecting scenario verdicts (can be repeated; also validated before starting participants). |
-| `--record-after-fail-ms <ms>` | `check` and `run`, only with `--scenario` | Continues advancing virtual time passively for up to `<ms>` ms (1 to 600000) after a normal scenario assertion or wait-timeout failure to record post-failure samples into `--timeline` without executing further scenario steps, writes, or dithers (harmless no-op when `--timeline` is omitted). |
-| `--record-events` | `check` and `run` | Opts in to bounded recording of virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`) from all connected control agents into `--timeline` (`events[]`). Raw child `stdout`/`stderr` pipes carry wall-clock times only and are never placed on the virtual-time axis (harmless no-op when `--timeline` is omitted). |
-| `--record-can` | `check` and `run` | Opts in to bounded recording of virtual-timestamped CAN frames via passive RX-only SIL Kit CAN observers into `--timeline` (`can_frames[]`), without calling `SetBaudRate()` or `SendFrame()`. Grounded virtual timestamps apply to time-synchronized participants; frames arriving with `timestamp < 0` (e.g. before the controller's first step) are dropped and counted rather than given fabricated timestamps, while once virtual time is running (`t >= 0`), SIL Kit's synchronized receiver stamps unsynchronized/bridge senders with the controller's current step time (harmless no-op when `--timeline` is omitted). |
+| `--record <participant>.<variable>` | `check` and `run` (`run` CLI requires `--timeline`) | Samples and records an extra ECU variable into the `--timeline` file without affecting scenario verdicts (can be repeated; also validated before starting participants; on `run` CLI without `--timeline`, fails with exit code 4). |
+| `--record-after-fail-ms <ms>` | `check` and `run`, only with `--scenario` (`run` CLI requires `--timeline`) | Continues advancing virtual time passively for up to `<ms>` ms (1 to 600000) after a normal scenario assertion or wait-timeout failure to record post-failure samples into `--timeline` without executing further scenario steps, writes, or dithers (on `run` CLI without `--timeline`, fails with exit code 4; `--request` fields without `--timeline` emit note `request-record-unused`). |
+| `--record-events[=true\|false]` | `check` and `run` (`run` CLI `true` requires `--timeline`) | Opts in to bounded recording of virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`) from all connected control agents into `--timeline` (`events[]`). Raw child `stdout`/`stderr` pipes carry wall-clock times only and are never placed on the virtual-time axis (`--record-events=false` overrides `record_events: true` in `--request`; on `run` CLI without `--timeline`, enabling it fails with exit code 4). |
+| `--record-can[=true\|false]` | `check` and `run` (`run` CLI `true` requires `--timeline`) | Opts in to bounded recording of virtual-timestamped CAN frames via passive RX-only SIL Kit CAN observers into `--timeline` (`can_frames[]`), without calling `SetBaudRate()` or `SendFrame()`. Grounded virtual timestamps apply to time-synchronized participants; frames arriving with `timestamp < 0` (e.g. before the controller's first step) are dropped and counted rather than given fabricated timestamps, while once virtual time is running (`t >= 0`), SIL Kit's synchronized receiver stamps unsynchronized/bridge senders with the controller's current step time (`--record-can=false` overrides `record_can: true` in `--request`; on `run` CLI without `--timeline`, enabling it fails with exit code 4). |
 | `--control-metrics <file>` | `run` only | Writes the cumulative Control Hub SIL Kit transport counters (`HubTransport::stats()`) to a JSON file at the end of the run; does not require `--control` (see "Recording Control Hub transport metrics (`--control-metrics`)" in [simulation-run.md](simulation-run.md#recording-control-hub-transport-metrics---control-metrics)). |
 | `--external-registry <uri>` | `run`, `serve`, `test` | Connects each run to a user-started loopback SIL Kit registry at `silkit://<loopback-host>:<port>` (port 1 to 65535, no path) instead of starting an in-process registry, giving each run an isolated `/vsil-<id>` simulation path (see "Observing runs in Vector SIL Kit Dashboard (`--external-registry`)" in [simulation-run.md](simulation-run.md#observing-runs-in-vector-sil-kit-dashboard---external-registry)). |
-| `--scenarios <dir or files>` | `test` only | The scenarios to run. |
+| `--scenarios <dir or files>` | `test` only | The scenarios to run (`--scenarios=a.yaml b.yaml` works identically to `--scenarios a.yaml b.yaml`). |
 | `--fail-fast` | `test` only | Runs nothing after the first run that fails. |
 | `--speed <speed>` | `check`, `run` | Run speed (a number or `max`). |
 | `--stop-at-ms <ms>` | `check`, `run`, `test` | Automatic stop at the specified virtual time. Omit for no automatic stop. |
-| `--late-tolerance-ms <ms>` | `check`, `run`, `test` | Wall-clock pacing tolerance. Defaults to 10 ms. |
 | `--participant-start-timeout-ms <ms>`, `--participant-stop-timeout-ms <ms>` | `check`, `run`, `test` | Host startup and shutdown waits. Default to 30000 ms and 10000 ms. |
-| `--strict` | | Fails on warnings too (not on notes). |
+| `--strict[=true\|false]` | | Fails on warnings too (not on notes; `--strict=false` overrides `strict: true` in `--request`). |
 | `--log-dir <dir>` | `run` only | Directory for the output files, one per participant. |
 | `--timeout-ms <ms>` | `run`, and `test` (per run) | Limit on the wall-clock time from the start to the end of the simulation (an integer of 1 or more; default no limit). |
 | `--describe-timeout-ms <ms>` | | How long to wait for the `--describe` of one executable (an integer of 1 or more; default 10000). |
 | `--connect <network>=<target>` | `check` and `run` | Connects the network to a real bus at `<target>` through its bridge; `none`: SIL Kit only (can be repeated, each network once; see [Connecting a network outside](#connecting-a-network-outside-external---connect)). |
-| `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)). |
-| `--request <file>` | `check`, `run` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field. `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
+| `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)). |
+| `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts only `stop_at_ms` and `late_tolerance_ms`; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
 | `--network <name>` | `connections` only | Lists the network `<name>` only. |
 | `--text-from-stdin` | `check` only | Reads the text of the configuration from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
 | `--file-only` | `check` only | Checks only the configuration text without looking up or running executables (see "Checking the file only (`--file-only`)" in [simulation-check.md](simulation-check.md#checking-the-file-only---file-only)). Cannot be combined with `--text-from-stdin`. |
@@ -986,7 +990,8 @@ Notes on individual options:
 | `--scenario` | `check` only checks; `run` checks, then runs. |
 | `--scenario` | When the scenario ends, the simulation stops. If a step failed, the run fails. |
 | `--scenario` | Cannot be used with `--start-paused`. |
-| `--scenario` | With `--control`, clients can read and move time, and cannot write (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)). |
+| `--scenario` | With `--control`, clients can read and move time, and cannot write (until handover with `--after-scenario pause`; see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)). |
+| `--after-scenario` | `stop` (default) stops when the scenario ends; `pause` hands over to manual control when the scenario passes (requires `--scenario`, cannot be combined with `--stop-at-ms`, and in `run` needs `--control` or `--stdin-commands`). `--after-scenario stop` overrides `"after_scenario": "pause"` in `--request`. |
 | `--variant` | Always required for a configuration file with variants. |
 | `--variant` | Not allowed for a configuration file without variants. |
 | `--variant` | In `test`, limits the variants to run (can be repeated; without it, all variants run). |
@@ -996,7 +1001,7 @@ Notes on individual options:
 | `--control-metrics` | Written atomically at the end of `run` (missing parent directories are created). If writing fails, stderr prints the error, stdout/`run --json` stay unchanged, a non-zero run exit code is preserved, and exit code 0 becomes 3. |
 | `--external-registry` | Cannot be combined with `registry_uri` in the configuration file (exit code 4). If the external registry is not listening when a run starts, setup fails before starting any participant (exit code 3). |
 | `--scenarios` | A directory (the `.yaml`, `.yml` and `.json` files directly in it, in name order) or files (in the order written). |
-| `--scenarios` | Takes any number of paths after it, and can be repeated. |
+| `--scenarios` | Takes any number of paths after it up to `--` or the next `--...` option, and can be repeated. `--scenarios=a.yaml b.yaml` expands identically to `--scenarios a.yaml b.yaml`. |
 | `--scenarios` | Write the configuration file before `--scenarios` or after `--`. |
 | `--timeout-ms` | Also counts the time the run is paused. |
 | `--timeout-ms` | With `--control` and `--start-paused`, counts from the pause before the step at time 0. |
@@ -1055,16 +1060,19 @@ The following give exit code 4:
 |---|---|
 | Every command | Missing command, an option placed before `<command>`, or an unknown command or option |
 | Every command | No configuration file name, or 2 or more files |
-| Every command | An option given twice (`--disable` and `--enable` can be repeated) |
+| Every command | An option given twice (including duplicate flags such as `--strict --strict=false`; `--disable`, `--enable`, `--manual`, `--param`, `--record`, `--connect`, and `test`'s `--variant`/`--case`/`--scenarios` can be repeated) |
+| Every command | Invalid boolean value for `--flag=<value>` (only `true` and `false` are accepted) |
 | Every command | `--describe-timeout-ms` without a value |
-| Every command | `--events` (removed: use `serve --once` or `serve`) |
+| Every command | Removed CLI options `--events` (use `serve --once` or `serve`) and `--late-tolerance-ms` (use `late_tolerance_ms` in `--request` JSON) |
 | `check` | `--stdin-commands`, `--events-stall-ms` |
 | `check` | `--log-dir`, `--timeout-ms`, `--start-paused`, `--control` and `--control-*`, `--external-registry` |
 | `run`, `serve` or `test` | An invalid or non-loopback `--external-registry`, or `--external-registry` together with `registry_uri` in the configuration file |
 | `run` | `--file-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
 | `run` | `--events-stall-ms` (it is for `serve`), or `--events-stall-ms` out of range on `serve` |
 | `run` | `--start-paused` with neither `--stdin-commands` nor `--control` |
+| `run` | `--record`, `--record-after-fail-ms`, `--record-events` (`true`), or `--record-can` (`true`) passed on the CLI without `--timeline` (recording fields that come only from `--request` emit note `request-record-unused` instead) |
 | `check` or `run` | `--speed` that is neither a number nor `max` |
+| `check` or `run` | `--after-scenario pause` without `--scenario`, an invalid `--after-scenario` value (not `stop` or `pause`), `--after-scenario pause` with `--stop-at-ms`, or (in `run`) `--after-scenario pause` without `--stdin-commands` or `--control` |
 | `run` | `--scenario` together with `--start-paused` |
 | `--control` | `--control-credentials` and the like without `--control` |
 | `--control` | `--control` in a build without the Control Server |

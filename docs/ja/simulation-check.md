@@ -26,6 +26,8 @@
 | 警告 | `warning:` | `--strict` のときだけ失敗にします。 |
 | 注記 | `note:` | 失敗にしません（照合が確認できなかったことを伝えます）。 |
 
+`check` は `run` と同じ実行条件のオプション（`--after-scenario stop|pause` や `--request <file>` を含む）を検証します。オプションは `--key=value` と `--flag=true|false` の記法を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--record-events=false`、`--record-can=false`、`--after-scenario stop`、`--time-policy realtime`）。`late_tolerance_ms` は `--request` の JSON ファイルに書かれた値を検証します（`--late-tolerance-ms` の CLI 引数はありません）。
+
 ### 照合の順序
 
 | 順 | 照合するもの | 内容 |
@@ -167,6 +169,7 @@
 | `connect-network` | 誤り | `--connect` が、`networks` にないネットワークを指しています。 | 名前を直します（指摘の文が近い名前を出します）。名前に `=` を含むネットワークはつなげないので、名前を変えます。 |
 | `connect-network-unused` | 注記 | 要求ファイル（`--request`）の `connect` が、`networks` にないネットワークを指しています。そのネットワークは外します。つながず、時間のロックもかけません。 | そのファイルをほかの設定ファイルでも使うなら、直すものはありません。そうでなければ、要求ファイルの名前を直します。 |
 | `request-params-unused` | 注記 | 要求ファイル（`--request`）の `params` が、実行で使わないパラメーターを指しています。シナリオにない名前（シナリオが `--scenario` から来て、ファイルのシナリオでないとき）か、シナリオなしの実行です。無視します。ファイルが自分でシナリオを書いているときは、同じ名前が使い方の誤り（終了コード 4）になります。 | そのファイルをほかのシナリオでも使うなら、直すものはありません。そうでなければ、要求ファイルの名前を直します。 |
+| `request-record-unused` | 注記 | `--timeline` なしの `run` で、要求ファイル（`--request`）由来の有効な記録設定（`record`、`record_after_fail_ms`、`record_events`、`record_can`）がありますが、タイムライン出力先が指定されていないため書き出されません。単独の `vehicle_sil_launch check` では出力されません。 | タイムラインを記録するなら `--timeline <file>` を付けるか、フラグを `--record-events=false` / `--record-can=false` で無効にします。`--timeline` 付きの実行と要求ファイルを共有しているだけなら対応は不要です。 |
 | `connect-kind` | 誤り | `--connect` が LIN のネットワークを指しています（LIN をつなぐブリッジはありません）。 | その `--connect` を外します。 |
 | `connect-backend` | 誤り | `--connect` の先が、この OS にない backend（`tap:`、`packet:`、`npcap:`、`xl:`、`socketcan:`）で始まっています。 | 接頭辞なしで書くか、メッセージに並ぶ backend を書きます。`vehicle_sil_launch connections <file>` が、backend ごとの先を出します。 |
 | `connect-target` | 誤り | `--connect` の先が、空、256 バイトより長い、UTF-8 でない、制御文字を含む、のどれかです。selector（backend の後ろ）が、空か `-` で始まる場合も、`xl` の backend で `virtual:<n>` か `physical:<n>`（`<n>` は 1 から）でない場合も誤りです。 | `vehicle_sil_launch connections <file>` が出す先か、`none` を書きます。 |
@@ -178,9 +181,9 @@
 | `connect-maybe-loop` | 警告 | 有効な `role: bridge` の participant が `describe: false` で、つなぐネットワークがあります（そのネットワークを中継するかもしれません）。 | そのネットワークを中継するなら、2 つのブリッジのどちらかを外します。 |
 | `connect-target-shared` | 警告 | つないだ 2 つのネットワークの先が同じです。同じ Ethernet のインターフェース（Windows ではアダプター名の大文字小文字を区別しません。`enp3s0`、`packet:enp3s0`、`tap:enp3s0` は同じインターフェースです）、同じ SocketCAN のインターフェース、同じ `physical:<n>` のチャンネル、または 2 つの `virtual:<n>`（Vector Virtual CAN は全チャンネルが 1 つのバスです）。両方のネットワークのフレームがそこで混ざります。`physical:1` と `physical:2` は別のデバイスです。チェックは先の文字列を比べるだけです。接続名と同じアダプターの pcap の名前は見分けず、この PC の別の実行も見えません。 | 分けておきたいなら、別のチャンネル（アダプター）につなぎます。1 つのバスなら、構成で 1 つのネットワークにします。 |
 | `connect-shared-loop` | 誤り | `connect-target-shared` の条件の 2 つのネットワークが、participant を通してもつながっています。ECU（`role: test` と `role: bridge` を除く）が両方にいるか、ECU の連なりがつなぎます。転送する ECU がいると、フレームが先とシミュレーションの間を回ります。ブリッジの回りの防ぎは外の機器の MAC を塞いで、片方のネットワークを外の機器から切ることがあります。`describe: false` の participant は名前を挙げます（ほかのネットワークもつなぐかもしれません）。その組には `connect-target-shared` の代わりに出ます。 | 2 つのネットワークを別の先につなぐか、構成で 1 つのネットワークにします。 |
-| `outside-real-time` | エラー | 実行がシミュレーションの外につながっていて（`--connect` でつなぐネットワーク、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。そこへ `run` に 1 以外の `--speed` か `--start-paused` が付いています。何も起動しません。 | `--speed` と `--start-paused` を外します。ほかの速さで動かす、または止めるなら、つながずに動かす（`--connect` を外す、ブリッジを `--disable` する）か、`--time-policy free` を付けます。 |
+| `outside-real-time` | エラー | 実行がシミュレーションの外につながっていて（`--connect` でつなぐネットワーク、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。そこへ 1 以外の `--speed`、`--start-paused`、または `--after-scenario pause` が指定されています。何も起動しません。 | `--speed`、`--start-paused`、`--after-scenario pause` を外します（要求ファイルを上書きするなら `--start-paused=false` / `--after-scenario stop`）。ほかの速さで動かす、または止めるなら、つながずに動かす（`--connect` を外す、ブリッジを `--disable` する）か、`--time-policy free` を付けます。 |
 | `outside-speed-set` | 注記 | 実行がシミュレーションの外につながっていて、実時間を保ちます。実行要求の既定の速さ（指定がなければ最速）でなく、速さ 1 で動きます。 | 直すものはありません。ほかの速さにするには `outside-real-time` を見ます。 |
-| `outside-not-real-time` | 注記 | `--time-policy free` のとき: 実行がシミュレーションの外につながっていて、速さが 1 でない（`--speed` または実行要求の速さ。指定がなければ最速）か、`--start-paused` が付いています。ブリッジは両方向にフレームを運び続けます。 | 実時間で動かすなら、`--time-policy free` を外します。 |
+| `outside-not-real-time` | 注記 | `--time-policy free` のとき: 実行がシミュレーションの外につながっていて、速さが 1 でない（`--speed` または実行要求の速さ。指定がなければ最速）か、`--start-paused` または `--after-scenario pause` が有効です。ブリッジは両方向にフレームを運び続けます。 | 実時間で動かすなら、`--time-policy free` を外します（要求ファイルを上書きするなら `--time-policy realtime`）。 |
 | `not-checked` | 注記 | `describe: false` の participant です（照合していない）。 | 対応は不要です。 |
 | `not-described` | 注記 | `--descriptions` のとき: `describe: true` の participant に、今の `command` と実行ファイルに合う保存した `--describe` の出力がありません（コマンドを変えた、実行ファイルを作り直した、保存していない）。コマンドで渡すファイル、ライブラリ、環境変数は比べません（[保存した説明](#保存した説明--write-descriptions--descriptions)）。 | `--descriptions` なしで照合します。`--write-descriptions` を付けると、出力を保存し直します。 |
 | `descriptions-not-used` | 注記 | `--descriptions` のとき: ファイルが読めない、保存した説明のファイルでない、別の vehicle-sil の版が書いた、のどれかです。どの participant も照合しません。 | `--descriptions` なしで照合します。`--write-descriptions` を付けると、出力を保存し直します。 |
@@ -263,7 +266,7 @@
 | `network-map-not-checked` | 指摘の文は、その実行で `run` が追加する引数を書きます。引数は、選んだ機種と `--disable` を当てた後の設定で決まり、追加する引数のない participant には出しません。`run` は `--map-network` を追加するので、ecu_main でない実行ファイルは、起動のときに引数のエラーで終わります。 |
 | `scenario-nothing-checked` | シナリオは、何も確認せずに通ります（[scenario.md](scenario.md) の「機種とパラメーター」）。 |
 | `scenario-samples-unsupported` | 実行は、その実行ファイルを引数なしで起動します。その ECU がステップより粗い頻度で値を送信していれば、実行は最初のステップの前に `scenario-not-observed` で失敗します（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」）。 |
-| `usage` | 機種を書いた設定ファイルに `--variant` がない、ない機種の名前、シナリオにない名前の `--param`、も含みます。 |
+| `usage` | 機種を書いた設定ファイルに `--variant` がない、ない機種の名前、シナリオにない名前の `--param`、`--after-scenario` の不正な組み合わせ（`--scenario` なしの `--after-scenario pause`、または `pause` と `--stop-at-ms` の併用）、`--flag=<value>` の不正な真偽値、重複フラグも含みます。 |
 
 **`unknown-network`**: 指摘の文は、同じ種類のネットワークで、その participant が使わず、ほかの participant が使うものがあれば、それを名指しします（`networks` にあるものも、ないものも）。そのうえで、1 つのバスのつもりなら、その participant に書く `network_names` の行（`network_names: { J1939_CAN: VehicleCAN }`。向きは「シミュレーションの名前: 実行ファイルの名前」。実行ファイルは変えない）を、別のバスなら `networks` に追加することを言います。挙げたネットワークがどれも `networks` にないときは、先に名前を 1 つ決めて `networks` に追加することを言います。名指しするネットワークがなければ、`networks` に追加することを先に言います。`network_names` で名前を替えたネットワークは、替えた後の名前で比べます。
 
@@ -528,7 +531,7 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[].kind` | 種類（読めなかったときは `null`） |
 | `networks[].line` | 設定ファイルの行 |
 | `networks[].participants` | ネットワークを使う participant 名（設定ファイルの順。`network_names` を当てた後の名前で数える） |
-| `time_lock.locked` | 実行がシミュレーションの外につながっているために実時間を保つなら `true` です。速さ 1 で動き、照合は 1 以外の `--speed` と `--start-paused` を断ります（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。設定ファイルを読めないとき、`time_lock` は `null` です |
+| `time_lock.locked` | 実行がシミュレーションの外につながっているために実時間を保つなら `true` です。速さ 1 で動き、照合は 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` を断ります（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。設定ファイルを読めないとき、`time_lock` は `null` です |
 | `time_lock.because` | 実行を外につなぐもの: `--connect` でつなぐネットワーク（先が `none` でないもの）の名前、その後に有効な `role: bridge` の participant の名前。`--time-policy free` では `locked` が `false` で、名前は同じように並びます。外につなぐものがなければ空です |
 | `networks[].outside` | `--connect` でつなぐネットワークでは、そのブリッジです（下のキー）。ほかのネットワークでは `null` です（ブリッジを探さないので、出力がその PC の道具で変わりません） |
 | `networks[].outside.tool` | ブリッジの実行ファイル（`vehicle_sil_ethernet_bridge`、`vehicle_sil_vector_xl_bridge`） |

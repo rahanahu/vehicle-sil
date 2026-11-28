@@ -131,7 +131,7 @@ participants:
 
 **`time_step_ms`** は、コントローラーの仮想時間の刻みです。省略すると、ランチャーが稼働する ECU の周期、10 ms、Run の停止時刻（指定時）の最大公約数から求めます。固定値を使う場合は、Run の停止時刻がその倍数でなければ `check` と `run` が `stop-not-on-step` を報告します。
 
-形式 1 から移行する場合は、`vehicle_sil_simulation: 2` に変更し、`stop_at_ms`、`speed`、`late_tolerance_ms` を Run の引数か要求ファイルに移します。`start_timeout_ms` と `stop_timeout_ms` はホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
+形式 1 から移行する場合は、`vehicle_sil_simulation: 2` に変更し、`stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移します。`start_timeout_ms` と `stop_timeout_ms` はホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
 
 **`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらない名前にします。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
 
@@ -881,23 +881,24 @@ variants:
 ## 引数と終了コード
 
 ```text
-vehicle_sil_launch check [--json] [--file-only] [--strict] [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]
-                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]
+vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|false]] [--variant <name>]
+                         [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
+                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                         [--record-events[=true|false]] [--record-can[=true|false]]
                          [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
-                         [--time-policy realtime|free] [--request <file>] [--speed <speed>]
-                         [--stop-at-ms <ms>] [--late-tolerance-ms <ms>]
+                         [--time-policy realtime|free] [--request <file>] [--speed <speed>] [--stop-at-ms <ms>]
                          [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                          [--text-from-stdin] [--descriptions <file>] [--write-descriptions <file>]
                          [--compare-commands <file>]
                          [--disable <name>]... [--enable <name>]... [--manual <name>]... [--] <file>
-vehicle_sil_launch run [--json] [--stdin-commands] [--start-paused]
+vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[=true|false]]
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
-                       [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]...]
-                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>] [--record-events] [--record-can]
-                       [--speed <speed>] [--strict] [--log-dir <dir>] [--control-metrics <file>]
-                       [--external-registry <uri>] [--timeout-ms <ms>]
-                       [--stop-at-ms <ms>] [--late-tolerance-ms <ms>]
+                       [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
+                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                       [--record-events[=true|false]] [--record-can[=true|false]]
+                       [--speed <speed>] [--strict[=true|false]] [--log-dir <dir>] [--control-metrics <file>]
+                       [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]
                        [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                        [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
                        [--time-policy realtime|free] [--request <file>] [--disable <name>]...
@@ -905,17 +906,20 @@ vehicle_sil_launch run [--json] [--stdin-commands] [--start-paused]
 vehicle_sil_launch serve [--once] [--external-registry <uri>] [--events-stall-ms <ms>]
                          [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                          [--control-audit-log <file>]] [--] <file>
-vehicle_sil_launch test [--json] [--strict] [--fail-fast] [--external-registry <uri>] [--variant <name>]... [--case <name>]... [--param <name>=<value>]...
+vehicle_sil_launch test [--json[=true|false]] [--strict[=true|false]] [--fail-fast] [--external-registry <uri>]
+                        [--variant <name>]... [--case <name>]... [--param <name>=<value>]...
                         [--timeout-ms <ms>] [--describe-timeout-ms <ms>] [--time-policy realtime|free]
-                        [--stop-at-ms <ms>] [--late-tolerance-ms <ms>] [--request <file>]
+                        [--stop-at-ms <ms>] [--request <file>]
                         [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                         [--disable <name>]... [--enable <name>]...
                         <file> --scenarios <directory or files>...
-vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>
-vehicle_sil_launch version [--json]
+vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--] <file>
+vehicle_sil_launch version [--json[=true|false]]
 ```
 
 コマンドを必ず先頭に書いてください（`vehicle_sil_launch <command> [options]`）。先頭の `--help`・`-h`・`--version` 以外にコマンドより前へ置いたオプションは終了コード 4 のエラーになります。コマンドごとのオプションと実行例は `vehicle_sil_launch <command> --help`（例: `vehicle_sil_launch run --help`）で確認できます。
+
+値をとるオプションは `--key value` と `--key=value` の両方を受け付けます（最初の `=` で分割するため、`--param=a=b=c` や `--scenario=--file.yaml` のような値も渡せます。`test` の `--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに展開されます）。真偽フラグは `--flag`、`--flag=true`、`--flag=false` を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`。それ以外の値や `--strict --strict=false` のような重複指定は引数のエラー、終了コード 4 です）。`late_tolerance_ms` は CLI オプションではなく `--request` の JSON ファイル（または `serve` `intent`）で指定します（従来の `--late-tolerance-ms` CLI オプションは廃止されました）。
 
 `connections` は、この PC でファイルの各ネットワークをどこにつなげるかを出します（[simulation-run.md](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)「つなげる先の一覧（`vehicle_sil_launch connections`）」）。
 
@@ -927,11 +931,11 @@ vehicle_sil_launch version [--json]
 
 | 引数 | 条件 | 意味 |
 |---|---|---|
-| `--json` | | 結果を JSON で書きます。 |
+| `--json[=true\|false]` | | 結果を JSON で書きます（`--json=false` は人向け出力を保ちます）。 |
 | `--once` | `serve` だけ | NDJSON の `serve` ストリームで 1 回だけ実行し、`result` を書いて終了します（[プログラムから使う](simulation-events.md)）。 |
 | `--events-stall-ms <ms>` | `serve` だけ | イベントの書き込みがこの時間まったく進まなければ、読む側がいなくなったものとして扱います（1000 以上 86400000 以下の整数。既定は 30000）。 |
 | `--stdin-commands` | `run` だけ | 標準入力からコマンドを読みます（標準入力の終わりも、停止の要求です）。 |
-| `--start-paused` | `--stdin-commands` か `--control` を付けた `run` だけ | 全員がそろったら仮想時間 0 で止まり、`resume` か `step` のコマンドを待ちます。 |
+| `--start-paused[=true\|false]` | `--stdin-commands` か `--control` を付けた `run` だけ | 全員がそろったら仮想時間 0 で止まり、`resume` か `step` のコマンドを待ちます（`--start-paused=false` は `--request` の `start_paused: true` を上書きして無効にします）。 |
 | `--control <address>` | `run` だけ、Control Server を持つビルドだけ | Control API（gRPC）の Server を立てます（[control-api.md](control-api.md) の「ランチャーに接続する」）。 |
 | `--control-credentials <file>` | `--control` だけ | トークンと役割のファイル（1 行に `<role> <name> <token>`）で、あれば、どの呼び出しにもトークンが必要です。 |
 | `--control-tls-cert <file>`、`--control-tls-key <file>` | `--control` だけ | サーバーの証明書チェーンと秘密鍵（PEM）で、2 つ一緒に付けると TLS になります。 |
@@ -940,26 +944,26 @@ vehicle_sil_launch version [--json]
 | `--case <name>` | `check`、`run`（`--scenario` と一緒に）、`test` | シナリオの `cases` から名前付きケースを選びます（[scenario.md](scenario.md#名前付きケースcases--case) の「名前付きケース」）。`test` では繰り返せます。 |
 | `--variant <name>` | | 設定ファイルの機種を選びます（[機種](#機種variants--variant)）。 |
 | `--param <name>=<value>` | `--scenario` と一緒にだけ | シナリオのパラメーター `${name}` の値です（[シナリオのパラメーター](#シナリオのパラメーターparams--param)）。 |
+| `--after-scenario stop\|pause` | `check` と `run`（`pause` には `--scenario` が必須で、`run` では `--stdin-commands` か `--control` も必要） | シナリオ成功後の動作を選びます。`stop`（既定。`--request` の `"after_scenario": "pause"` も上書きして無効にします）か `pause`（手動制御へ引き継ぐためアトミックに一時停止。`--stop-at-ms` とは併用できません）。 |
 | `--timeline <file>` | `run` だけ、`--scenario`、`--record`、`--record-events` または `--record-can` と一緒に | 実行が書いた値・見た値およびオプトインの仮想時刻付き ECU イベント・CAN フレーム（シナリオ実行、または `--record`・`--record-events`・`--record-can` を付けた手動実行）を、仮想時刻の順に JSON のファイルに書きます（[simulation-run.md](simulation-run.md) の「シナリオの実行を時間の軸で記録する（`--timeline`）」）。 |
-| `--record <participant>.<variable>` | `check` と `run` | シナリオの判定に影響せず追加の ECU 変数を `--timeline` にサンプリング記録します（繰り返せます。participant の起動前に検証されます）。 |
-| `--record-after-fail-ms <ms>` | `check` と `run`、`--scenario` と一緒にだけ | 通常のシナリオの判定失敗または待ち時間切れの後に、仮想時刻を最大 `<ms>` ms（1 から 600000）受動的に進め、後続の手順・書き込み・揺れを一切行わずに失敗後のサンプルを `--timeline` へ記録します（`--timeline` がない実行では何もしません）。 |
-| `--record-events` | `check` と `run` | 接続中のすべての制御エージェントから送られる仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`）を上限付きで `--timeline`（`events[]`）へ記録します。子プロセスの生の `stdout`/`stderr` パイプは実時間のみで、仮想時刻軸には配置しません（`--timeline` がない実行では何もしません）。 |
-| `--record-can` | `check` と `run` | 受動的な受信専用の SIL Kit CAN オブザーバーを使って、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]`）へ記録します（`SetBaudRate()` や `SendFrame()` は一切呼びません）。根拠のある仮想時刻は時刻同期 participant の送信フレームに適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。一方、仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、ハンドラー実行前に SIL Kit の同期受信側がコントローラーの現在ステップ時刻を付与します（`--timeline` がない実行では何もしません）。 |
+| `--record <participant>.<variable>` | `check` と `run`（`run` CLI では `--timeline` 必須） | シナリオの判定に影響せず追加の ECU 変数を `--timeline` にサンプリング記録します（繰り返せます。participant の起動前に検証されます。`run` CLI で `--timeline` なしに指定すると終了コード 4 です）。 |
+| `--record-after-fail-ms <ms>` | `check` と `run`、`--scenario` と一緒にだけ（`run` CLI では `--timeline` 必須） | 通常のシナリオの判定失敗または待ち時間切れの後に、仮想時刻を最大 `<ms>` ms（1 から 600000）受動的に進め、後続の手順・書き込み・揺れを一切行わずに失敗後のサンプルを `--timeline` へ記録します（`run` CLI で `--timeline` なしに指定すると終了コード 4、`--request` 由来のみで `--timeline` がないときは注記 `request-record-unused` を出します）。 |
+| `--record-events[=true\|false]` | `check` と `run`（`run` CLI で有効化時は `--timeline` 必須） | 接続中のすべての制御エージェントから送られる仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`）を上限付きで `--timeline`（`events[]`）へ記録します。子プロセスの生の `stdout`/`stderr` パイプは実時間のみで、仮想時刻軸には配置しません（`--record-events=false` は `--request` の `record_events: true` を上書きします。`run` CLI で `--timeline` なしに有効化すると終了コード 4 です）。 |
+| `--record-can[=true\|false]` | `check` と `run`（`run` CLI で有効化時は `--timeline` 必須） | 受動的な受信専用の SIL Kit CAN オブザーバーを使って、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]`）へ記録します（`SetBaudRate()` や `SendFrame()` は一切呼びません）。根拠のある仮想時刻は時刻同期 participant の送信フレームに適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。一方、仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、ハンドラー実行前に SIL Kit の同期受信側がコントローラーの現在ステップ時刻を付与します（`--record-can=false` は `--request` の `record_can: true` を上書きします。`run` CLI で `--timeline` なしに有効化すると終了コード 4 です）。 |
 | `--control-metrics <file>` | `run` だけ | 実行の終わりに、Control Hub の SIL Kit トランスポートの累計カウンター（`HubTransport::stats()`）を JSON のファイルに書きます。`--control` は要りません（[simulation-run.md](simulation-run.md#control-hub-トランスポートのメトリクスを記録する--control-metrics) の「Control Hub トランスポートのメトリクスを記録する（`--control-metrics`）」）。 |
 | `--external-registry <uri>` | `run`、`serve`、`test` | プロセス内の registry を立てる代わりに、起動済みのループバック SIL Kit registry（`silkit://<loopback-host>:<port>`。ポートは 1 から 65535、パスなし）へ接続し、実行ごとに分離された `/vsil-<id>` のシミュレーションパスを使います（[simulation-run.md](simulation-run.md#vector-sil-kit-dashboard-で実行を観測する--external-registry) の「Vector SIL Kit Dashboard で実行を観測する（`--external-registry`）」）。 |
-| `--scenarios <dir or files>` | `test` だけ | 実行するシナリオです。 |
+| `--scenarios <dir or files>` | `test` だけ | 実行するシナリオです（`--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに動作します）。 |
 | `--fail-fast` | `test` だけ | 最初に失敗した組の後は実行しません。 |
 | `--speed <speed>` | `check`、`run` | Run の速度（数値か `max`）。 |
 | `--stop-at-ms <ms>` | `check`、`run`、`test` | 仮想時刻での自動停止。省略時は自動停止なし。 |
-| `--late-tolerance-ms <ms>` | `check`、`run`、`test` | 実時間の遅延許容値。既定は 10 ms。 |
 | `--participant-start-timeout-ms <ms>`、`--participant-stop-timeout-ms <ms>` | `check`、`run`、`test` | ホストの起動・停止待機上限。既定は 30000 ms、10000 ms。 |
-| `--strict` | | 警告があっても失敗にします（注記では失敗にしません）。 |
+| `--strict[=true\|false]` | | 警告があっても失敗にします（注記では失敗にしません。`--strict=false` は `--request` の `strict: true` を上書きして無効にします）。 |
 | `--log-dir <dir>` | `run` だけ | participant ごとの出力のファイルを置くディレクトリです。 |
 | `--timeout-ms <ms>` | `run` と `test`（1 組ごと） | シミュレーションの開始から終わりまでの実時間の上限です（1 以上の整数。既定は上限なし）。 |
 | `--describe-timeout-ms <ms>` | | 1 つの実行ファイルの `--describe` を待つ時間です（1 以上の整数。既定は 10000）。 |
 | `--connect <network>=<target>` | `check` と `run` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。 |
-| `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
-| `--request <file>` | `check`、`run`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます。`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
+| `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
+| `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は `stop_at_ms` と `late_tolerance_ms` のみ受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
 | `--text-from-stdin` | `check` だけ | 構成の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
 | `--file-only` | `check` だけ | 実行ファイルを探したり起動したりせず、設定テキストだけを照合します（[simulation-check.md](simulation-check.md#ファイルだけを照合する--file-only) の「ファイルだけを照合する（`--file-only`）」）。`--text-from-stdin` とは併用できません。 |
@@ -984,7 +988,8 @@ vehicle_sil_launch version [--json]
 | `--scenario` | `check` では照合だけ、`run` では照合してから実行します。 |
 | `--scenario` | シナリオが終わるとシミュレーションを止め、手順が失敗していれば、実行は失敗です。 |
 | `--scenario` | `--start-paused` と一緒には使えません。 |
-| `--scenario` | `--control` と一緒なら、クライアントは読むことと時刻を動かすことができ、書けません（[scenario.md](scenario.md) の「実行中に変数を見る」）。 |
+| `--scenario` | `--control` と一緒なら、クライアントは読むことと時刻を動かすことができ、書けません（`--after-scenario pause` で引き継ぐまで。[scenario.md](scenario.md) の「実行中に変数を見る」）。 |
+| `--after-scenario` | `stop`（既定）はシナリオ終了で停止、`pause` はシナリオ成功後に一時停止して手動制御へ引き継ぎます（`--scenario` が必須で、`--stop-at-ms` とは併用できず、`run` では `--control` か `--stdin-commands` が必要）。`--after-scenario stop` は `--request` の `"after_scenario": "pause"` を上書きします。 |
 | `--variant` | 機種を書いた設定ファイルには、必ず必要です。 |
 | `--variant` | 機種のない設定ファイルには付けられません。 |
 | `--variant` | `test` では、実行する機種を絞ります（繰り返せる。なければ全部の機種）。 |
@@ -994,7 +999,7 @@ vehicle_sil_launch version [--json]
 | `--control-metrics` | `run` の終わりにアトミックに書きます（親ディレクトリがなければ作ります）。書き込みに失敗しても標準出力と `run --json` は変えず標準エラーに理由を出し、実行が非 0 ならその終了コードを保ち、0 なら 3 にします。 |
 | `--external-registry` | 設定ファイルの `registry_uri` とは併用できません（終了コード 4）。開始時に外部 registry が待ち受けていなければ、どの participant も起動せずに準備失敗（終了コード 3）になります。 |
 | `--scenarios` | ディレクトリ（直下の `.yaml`、`.yml`、`.json` を名前の順に）か、ファイル（書いた順に）です。 |
-| `--scenarios` | 後ろにいくつでも並べられ、繰り返せます。 |
+| `--scenarios` | `--` または次の `--...` オプションまで後ろにいくつでも並べられ、繰り返せます。`--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに展開されます。 |
 | `--scenarios` | 設定ファイルは、`--scenarios` より前か、`--` の後に書きます。 |
 | `--timeout-ms` | 一時停止している時間も数えます。 |
 | `--timeout-ms` | `--control` と `--start-paused` では、時刻 0 のステップの前に止まった時点から数えます。 |
@@ -1053,16 +1058,19 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 |---|---|
 | どのコマンドでも | コマンドがない、`<command>` より前にオプションがある、知らないコマンドや引数 |
 | どのコマンドでも | 設定ファイルの名前がない、2 つ以上のファイル |
-| どのコマンドでも | 同じ引数の 2 回目（`--disable` と `--enable` は繰り返せます） |
+| どのコマンドでも | 同じ引数の 2 回目（`--strict --strict=false` のような重複フラグも含みます。`--disable`、`--enable`、`--manual`、`--param`、`--record`、`--connect`、および `test` の `--variant`/`--case`/`--scenarios` は繰り返せます） |
+| どのコマンドでも | `--flag=<value>` の不正な真偽値（`true` と `false` だけを受け付けます） |
 | どのコマンドでも | 値のない `--describe-timeout-ms` |
-| どのコマンドでも | `--events`（廃止。`serve --once` または `serve` を使う） |
+| どのコマンドでも | 廃止された CLI オプション `--events`（`serve --once` または `serve` を使う）と `--late-tolerance-ms`（`--request` の JSON で `late_tolerance_ms` を指定する） |
 | `check` | `--stdin-commands`、`--events-stall-ms` |
 | `check` | `--log-dir`、`--timeout-ms`、`--start-paused`、`--control` と `--control-*`、`--external-registry` |
 | `run`、`serve`、`test` | 形式不正またはループバックでない `--external-registry`、あるいは設定ファイルに `registry_uri` があるときの `--external-registry` |
 | `run` | `--file-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
 | `run` | `--events-stall-ms`（`serve` だけのもの）、または `serve` で範囲外の `--events-stall-ms` |
 | `run` | `--stdin-commands` も `--control` もない `--start-paused` |
-| `run` | 数でも `max` でもない `--speed` |
+| `run` | `--timeline` なしで CLI に指定した `--record`、`--record-after-fail-ms`、`--record-events`（`true`）、`--record-can`（`true`）（`--request` 由来のみのときは注記 `request-record-unused` を出します） |
+| `check` または `run` | 数でも `max` でもない `--speed` |
+| `check` または `run` | `--scenario` なしの `--after-scenario pause`、不正な `--after-scenario` の値（`stop`・`pause` 以外）、`--stop-at-ms` と併用した `--after-scenario pause`、または（`run` で）`--stdin-commands` も `--control` もない `--after-scenario pause` |
 | `run` | `--start-paused` と一緒の `--scenario` |
 | `--control` | `--control` なしの `--control-credentials` など |
 | `--control` | Control Server を持たないビルドの `--control` |

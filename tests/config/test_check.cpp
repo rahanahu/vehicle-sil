@@ -2124,6 +2124,11 @@ TEST_CASE(time_lock_findings_refuse_another_speed_and_a_paused_start_with_the_lo
                "E outside-real-time\nE outside-real-time\n");
     check_text(codes(time_lock_findings(free, asked_speed(2.0), 1.0, false, RequestOrigin{}, AfterScenario::Pause)),
                "N outside-not-real-time\nN outside-not-real-time\n");
+    CHECK(lines(time_lock_findings(locked, kNoSpeedAsked, 1.0, false, RequestOrigin{}, AfterScenario::Pause))
+              .find("--after-scenario pause is refused") != std::string::npos);
+    CHECK(lines(time_lock_findings(free, kNoSpeedAsked, 1.0, false, RequestOrigin{}, AfterScenario::Pause))
+              .find("--time-policy free --after-scenario pause makes the simulation pause after the scenario") !=
+          std::string::npos);
     RequestOrigin from_file;
     from_file.file = "bench.json";
     from_file.fields = {"after_scenario", "time_policy"};
