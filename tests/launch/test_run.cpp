@@ -2084,4 +2084,61 @@ TEST_CASE(run_report_surfaces_post_pass_fail_grid_template_provenance)
     CHECK(j.find("\"file\": \"scenarios/templates/dither.yaml\"") != std::string::npos);
     CHECK(j.find("\"line\": 9") != std::string::npos);
     CHECK(j.find("called from: scenarios/load.yaml:20") != std::string::npos);
+    CHECK(j.find("\"call_stack\": [") != std::string::npos);
+}
+
+TEST_CASE(run_report_preserves_distinct_failed_line_and_paren_filename_call_stack)
+{
+    RunOutcome o = passed_run();
+    scenario::ScenarioRun sr;
+    sr.file = "scenarios/test (cold).yaml";
+    sr.name = "cold check";
+    sr.status = scenario::ScenarioStatus::Failed;
+    sr.over_at = SimTime{std::chrono::milliseconds(20)};
+
+    scenario::ScenarioStepRun st;
+    st.index = 2;
+    st.file = "scenarios/templates/inner.yaml";
+    st.line = 5;
+    st.failed_line = 9;
+    st.kind = scenario::StepKind::Expect;
+    st.name = "check pair";
+    st.text = "expect Body.level eq 5; Body.body.speed ge 999";
+    st.status = scenario::StepStatus::Failed;
+    st.start = SimTime{std::chrono::milliseconds(20)};
+    st.at = SimTime{std::chrono::milliseconds(20)};
+    st.code = "scenario-failed";
+    st.message = "Body.body.speed ge 999 (line 9), but it was 0 (its sample of 20 ms)";
+    st.call_stack = {
+        scenario::SourceFrame{"scenarios/test (cold).yaml", 4, "call outer",
+                              {scenario::SourceParam{"target", "999", false, config::ParamSource::TemplateCall}}},
+        scenario::SourceFrame{"scenarios/templates/outer (stage 1).yaml", 5, "call inner",
+                              {scenario::SourceParam{"min_speed", "999", false, config::ParamSource::TemplateCall}}},
+    };
+    sr.steps.push_back(st);
+    o.scenario.result = sr;
+
+    const RunReport rep = report_of(o);
+    CHECK_EQ(rep.findings.size(), std::size_t{1});
+    if (rep.findings.size() == 1)
+    {
+        CHECK(rep.findings[0].file == "scenarios/templates/inner.yaml");
+        CHECK_EQ(rep.findings[0].line, std::size_t{9});
+        CHECK_EQ(rep.findings[0].call_stack.size(), std::size_t{2});
+        CHECK(rep.findings[0].call_stack[0].file == "scenarios/test (cold).yaml");
+        CHECK(rep.findings[0].call_stack[1].file == "scenarios/templates/outer (stage 1).yaml");
+    }
+
+    const std::string txt = format_run_text(rep);
+    // Step table shows failing clause line 9, and finding line preserves untruncated " (" filenames.
+    CHECK(txt.find("scenarios/templates/inner.yaml:9") != std::string::npos);
+    CHECK(txt.find("(called from scenarios/templates/outer (stage 1).yaml:5, scenarios/test (cold).yaml:4)") !=
+          std::string::npos);
+
+    const std::string j = format_run_json(rep);
+    // Step JSON preserves BOTH step line (5) and distinct failed_line (9) plus structured call_stack.
+    CHECK(j.find("\"line\": 5,\n        \"failed_line\": 9,") != std::string::npos);
+    // Finding JSON also carries structured call_stack with untruncated parenthetical filenames.
+    CHECK(j.find("\"file\": \"scenarios/test (cold).yaml\"") != std::string::npos);
+    CHECK(j.find("\"file\": \"scenarios/templates/outer (stage 1).yaml\"") != std::string::npos);
 }

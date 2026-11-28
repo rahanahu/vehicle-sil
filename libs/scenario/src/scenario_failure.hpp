@@ -6,11 +6,40 @@
 
 #include "vehicle_sil/core/sim_time.hpp"
 
+#include <cstddef>
 #include <string>
+#include <vector>
 
 namespace vehicle_sil::scenario::detail {
 
 /// A virtual time in milliseconds, in the shortest form ("300", "2.5"): as the messages say it.
 [[nodiscard]] std::string ms_text(SimTime t);
+
+/// True when `items` has at least two entries with distinct non-zero source lines.
+template <class Item>
+[[nodiscard]] bool has_distinct_lines(const std::vector<Item>& items) noexcept
+{
+    if (items.size() < 2)
+    {
+        return false;
+    }
+    std::size_t first = 0;
+    for (const auto& item : items)
+    {
+        if (item.line == 0)
+        {
+            continue;
+        }
+        if (first == 0)
+        {
+            first = item.line;
+        }
+        else if (item.line != first)
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace vehicle_sil::scenario::detail

@@ -2998,3 +2998,82 @@ TEST_CASE(timeline_record_can_bounded_eviction_truncation_and_json_format)
               std::string::npos);
     }
 }
+
+TEST_CASE(timeline_json_records_nested_template_failed_line_and_finding_call_stack)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "tl-nested-failed-line";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "templates");
+    std::ofstream(dir / "templates" / "inner.yaml", std::ios::binary)
+        << "vehicle_sil_scenario_template: 1\n"
+        << "parameters:\n"
+        << "  min_speed: { type: integer }\n"
+        << "steps:\n"
+        << "  - at_ms: 20\n"
+        << "    name: check pair\n"
+        << "    expect:\n"
+        << "      Body.level: 5\n"
+        << "      Body.body.speed: { ge: \"${min_speed}\" }\n";
+    std::ofstream(dir / "templates" / "outer (stage 1).yaml", std::ios::binary)
+        << "vehicle_sil_scenario_template: 1\n"
+        << "parameters:\n"
+        << "  target: { type: integer }\n"
+        << "steps:\n"
+        << "  - name: call inner\n"
+        << "    template: inner.yaml\n"
+        << "    params: { min_speed: \"${target}\" }\n";
+    const std::string scenText =
+        "vehicle_sil_scenario: 1\n"
+        "steps:\n"
+        "  - set: { Body.level: 5 }\n"
+        "  - name: call outer\n"
+        "    template: \"templates/outer (stage 1).yaml\"\n"
+        "    params: { target: 999 }\n";
+    std::ofstream(dir / "test (cold).yaml", std::ios::binary) << scenText;
+
+    ScenarioContext ctx;
+    ctx.scenario_file = "scenarios/test (cold).yaml";
+    ctx.read_template = files_beside(dir / "test (cold).yaml", "the template file");
+    const ScenarioRead read = read_scenario(scenText, catalog(), ctx);
+    CHECK(read.scenario.has_value());
+
+    World world;
+    world.tick = 10ms;
+    TimelineRecord record(*read.scenario);
+    world.record = &record;
+    ScenarioRun run = world.run(*read.scenario);
+    run.file = "scenarios/test (cold).yaml";
+    CHECK(run.status == ScenarioStatus::Failed);
+    CHECK_EQ(run.steps[1].line, std::size_t{5});
+    CHECK_EQ(run.steps[1].failed_line, std::size_t{9});
+
+    config::Finding f;
+    f.severity = config::Severity::Error;
+    f.code = run.steps[1].code;
+    f.file = run.steps[1].file;
+    f.line = run.steps[1].failed_line;
+    f.message = run.steps[1].message;
+    f.detail = config::format_call_stack_text(run.steps[1].call_stack);
+    f.call_stack = run.steps[1].call_stack;
+
+    TimelineInput input;
+    input.file = "simulation.yaml";
+    input.time_step_ms = 10.0;
+    input.scenario = &*read.scenario;
+    input.run = &run;
+    const auto desc = catalog();
+    input.catalog = &desc;
+    input.record = &record;
+    input.findings = {f};
+
+    const std::string tl = format_timeline_json(input);
+    CHECK(tl.find("\"file\": \"scenarios/templates/inner.yaml\",\n      \"line\": 5,\n      \"failed_line\": 9,") !=
+          std::string::npos);
+    CHECK(tl.find("\"at_ms\": 20") != std::string::npos);
+    // Both step call_stack and finding call_stack preserve untruncated parenthetical filenames.
+    const std::size_t findingsPos = tl.find("\"findings\": [");
+    CHECK(findingsPos != std::string::npos);
+    CHECK(tl.find("\"file\": \"scenarios/test (cold).yaml\"", findingsPos) != std::string::npos);
+    CHECK(tl.find("\"file\": \"scenarios/templates/outer (stage 1).yaml\"", findingsPos) != std::string::npos);
+}

@@ -164,10 +164,14 @@ export class VsilScenarioResultElement extends Part {
             const label = `${step.name ? `${step.name}: ` : ''}${step.text} — ${step.status}${step.at_ms !== null ? ` at ${step.at_ms} ms` : ''}${step.message ? `: ${step.message}` : ''}`;
             const item = h('li', {}, label);
             if (step.status === 'failed') {
-              const hasLine = typeof step.line === 'number' && step.line > 0;
+              const line =
+                typeof step.failed_line === 'number' && step.failed_line > 0
+                  ? step.failed_line
+                  : step.line;
+              const hasLine = typeof line === 'number' && line > 0;
               if (step.file || hasLine) {
                 const src = step.file ?? scenario?.file ?? '';
-                const loc = hasLine ? (src ? `${src}:${step.line}` : `line ${step.line}`) : src;
+                const loc = hasLine ? (src ? `${src}:${line}` : `line ${line}`) : src;
                 item.append(h('small', { 'data-part': 'source' }, ` (${loc})`));
               }
               if (step.call_stack && step.call_stack.length > 0) {

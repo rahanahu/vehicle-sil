@@ -52,7 +52,7 @@ StopMode = Literal["graceful", "force"]
 # The summary's `variables` of a run without any (variables.Variables.summary makes the others).
 # The fields of a scenario step that the summary keeps (the launcher's scenario_step event and result.scenario.steps[])
 SCENARIO_STEP_FIELDS = (
-    "index", "file", "line", "kind", "name", "text", "status",
+    "index", "file", "line", "failed_line", "kind", "name", "text", "status",
     "start_ms", "at_ms", "end_ms", "code", "message", "call_stack",
 )
 MAX_CALL_STACK_FRAMES = 64
@@ -555,6 +555,8 @@ class Session:
                                              "bytes: only its short plain fields are kept for a screen opened later")
         elif kind == "finding":
             entry = {k: v for k, v in event.items() if k not in ENVELOPE}
+            if "call_stack" in entry:
+                entry["call_stack"] = self._keep_call_stack(entry["call_stack"])
             if len(self.findings) < self.limits.findings and self.findings_bytes + size <= self.limits.findings_bytes:
                 self.findings.append(entry)
                 self.findings_bytes += size
@@ -716,6 +718,15 @@ class Session:
                 kept[k] = index
             elif k == "line":
                 kept[k] = v if _is_int(v) and v >= 0 else None
+            elif k == "failed_line":
+                if k not in step:
+                    kept[k] = (
+                        prev[k]
+                        if prev is not None and prev.get(k) is not None and step.get("status") == "failed"
+                        else None
+                    )
+                else:
+                    kept[k] = v if _is_int(v) and v > 0 else None
             elif k in ("start_ms", "at_ms", "end_ms"):
                 kept[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
             else:

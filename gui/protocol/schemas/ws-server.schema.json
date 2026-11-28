@@ -1235,6 +1235,21 @@
         "detail": {
           "default": null,
           "title": "Detail"
+        },
+        "call_stack": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScenarioCallFrame"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Call Stack"
         }
       },
       "required": [
@@ -2487,6 +2502,19 @@
           ],
           "default": null,
           "title": "Line"
+        },
+        "failed_line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failed Line"
         },
         "kind": {
           "anyOf": [

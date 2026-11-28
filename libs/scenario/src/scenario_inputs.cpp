@@ -188,7 +188,7 @@ void Reader::check_dithers()
                        ". This is an estimate from the text (the dither that is on when the step comes, not the times): if it is "
                        "right, the run fails at the write that is outside. Lower the amplitude, keep the values of " + var.text +
                        " further from the ends of its range, or take the dither off before them (dither: { " + var.text + ": none })",
-                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack));
+                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack), dither.call_stack);
         }
         if (var.type == control::ValueType::Integer && dither.swing && *dither.swing < 0.5 && !dither.quiet)
         {
@@ -206,7 +206,7 @@ void Reader::check_dithers()
                                                     loc_text(end->file, end->line) + " it would leave the range (" + range +
                                                     "): keep that value further from the end of the range first, or remove the dither") +
                        dither.as_it_is,
-                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack));
+                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack), dither.call_stack);
         }
     }
     for (const ScenarioOverlay& input : scenario_.inputs)

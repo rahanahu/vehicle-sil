@@ -301,6 +301,7 @@ function mergeStep(prev: ScenarioStep, next: ScenarioStep): ScenarioStep {
   return {
     ...next,
     file: next.file ?? prev.file,
+    failed_line: next.status === 'failed' ? (next.failed_line ?? prev.failed_line ?? null) : null,
     name: next.name ?? prev.name,
     call_stack: next.call_stack ?? prev.call_stack,
   };

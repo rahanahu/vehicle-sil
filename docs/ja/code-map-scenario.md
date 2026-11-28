@@ -80,7 +80,7 @@
 
 | 内容 | 場所 |
 |---|---|
-| 読み方と照合 | `libs/scenario/src/scenario_declaration.cpp`（最上位ヘッダー、`cases:`、`only:`、ルート `params:`、`read_scenario_declaration()`）、`scenario.cpp`（パラメーター、variant、ケース選択、手順、`inspect_scenario()`）、`scenario_templates.cpp`（手順テンプレート、スコープ、相対パス検証、`call_stack`）、`scenario_values.cpp`（変数と値）、`scenario_waves.cpp`（波形と点）、`scenario_inputs.cpp`（`inputs` と dither）。クラス `Reader` は `scenario_reader.hpp` |
+| 読み方と照合 | `libs/scenario/src/scenario_declaration.cpp`（最上位ヘッダー、`cases:`、`only:`、ルート `params:`、`read_scenario_declaration()`）、`scenario.cpp`（パラメーター、variant、ケース選択、手順、`inspect_scenario()`）、`scenario_conditions.cpp`（`expect`・`wait_until`・併記 `expect` 共通の未束縛条件 YAML 文法とカタログ束縛）、`scenario_templates.cpp`（手順テンプレート、スコープ、相対パス検証）、`scenario_values.cpp`（変数と値）、`scenario_waves.cpp`（波形と点）、`scenario_inputs.cpp`（`inputs` と dither）。クラス `Reader` は `scenario_reader.hpp`、構造化 `SourceFrame` / `Finding::call_stack` は `libs/config/include/vehicle_sil/config/config.hpp` |
 | 手順を進める処理 | `libs/scenario/src/scenario_run.cpp` |
 | 手順が失敗した理由: 満たさなかった条件と、反映されなかった書き込み。メッセージと記録（`failed.conditions[]`、`failed.writes[]`）の両方 | `libs/scenario/src/scenario_failure.cpp`（`unmet()`、`unmet_values()`、`failed_write()`、`applied_text()`、`during()`） |
 | `ramp` と `wave` の値を計算する関数（`Waveform` の実装） | `libs/scenario/src/scenario_shapes.cpp` |

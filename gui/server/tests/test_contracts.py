@@ -776,6 +776,25 @@ def test_scenario_provenance_and_case_contracts() -> None:
     C.SessionSummary.model_validate(sess.summary(variables=True))
     C.WS_SERVER_MESSAGE_ADAPTER.validate_python(sess.message())
 
+    # 5. Distinct failed_line on ScenarioStepSummary and call_stack on FindingSummary
+    nested_frames = [
+        {"file": "scenarios/test (cold).yaml", "line": 4, "name": "call outer", "params": {"target": 999}},
+        {"file": "scenarios/templates/outer (stage 1).yaml", "line": 5, "name": "call inner", "params": {"min_speed": 999}},
+    ]
+    failed_step = C.ScenarioStepSummary.model_validate({
+        "index": 2, "status": "failed", "file": "scenarios/templates/inner.yaml",
+        "line": 5, "failed_line": 9, "call_stack": nested_frames,
+    })
+    assert failed_step.line == 5 and failed_step.failed_line == 9
+    with pytest.raises(ValidationError):
+        C.ScenarioStepSummary.model_validate({"index": 2, "status": "failed", "line": 5, "failed_line": 0})
+    finding_with_stack = C.FindingSummary.model_validate({
+        "severity": "error", "code": "scenario-failed", "file": "scenarios/templates/inner.yaml",
+        "line": 9, "message": "failed", "call_stack": nested_frames,
+    })
+    assert finding_with_stack.call_stack is not None and len(finding_with_stack.call_stack) == 2
+    assert finding_with_stack.call_stack[0].file == "scenarios/test (cold).yaml"
+
 
 def test_scenario_provenance_contracts_reject_lone_surrogates() -> None:
     for payload in (

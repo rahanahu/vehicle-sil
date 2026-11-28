@@ -361,6 +361,10 @@ export class ResultPanel {
 
   protected stepWhere(step: ScenarioStep, rootFile: string): string {
     const file = step.file ?? rootFile;
-    return step.line !== null ? `${file}:${step.line}` : file;
+    const line =
+      step.status === 'failed' && typeof step.failed_line === 'number' && step.failed_line > 0
+        ? step.failed_line
+        : step.line;
+    return line !== null ? `${file}:${line}` : file;
   }
 }

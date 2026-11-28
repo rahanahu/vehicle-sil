@@ -2338,6 +2338,14 @@ components:
         detail:
           default: null
           title: Detail
+        call_stack:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/ScenarioCallFrame'
+            type: array
+          - type: 'null'
+          default: null
+          title: Call Stack
       required:
       - severity
       - message
@@ -3249,6 +3257,13 @@ components:
           - type: 'null'
           default: null
           title: Line
+        failed_line:
+          anyOf:
+          - minimum: 1
+            type: integer
+          - type: 'null'
+          default: null
+          title: Failed Line
         kind:
           anyOf:
           - type: 'null'

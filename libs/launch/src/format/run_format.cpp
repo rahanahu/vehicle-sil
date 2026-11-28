@@ -367,8 +367,10 @@ std::string detail::scenario_text(const scenario::ScenarioRun& scenario)
     for (const scenario::ScenarioStepRun& step : scenario.steps)
     {
         std::vector<std::string> row;
-        row.push_back(hasFile ? ((step.file.empty() ? scenario.file : step.file) + ":" + std::to_string(step.line))
-                              : std::to_string(step.line));
+        const std::size_t shownLine =
+            step.status == scenario::StepStatus::Failed && step.failed_line > 0 ? step.failed_line : step.line;
+        row.push_back(hasFile ? ((step.file.empty() ? scenario.file : step.file) + ":" + std::to_string(shownLine))
+                              : std::to_string(shownLine));
         if (hasName)
         {
             row.push_back(step.name.empty() ? std::string("-") : step.name);
@@ -726,6 +728,10 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
         w.string("file", step.file);
     }
     w.integer("line", static_cast<std::int64_t>(step.line));
+    if (step.status == scenario::StepStatus::Failed && step.failed_line > 0 && step.failed_line != step.line)
+    {
+        w.integer("failed_line", static_cast<std::int64_t>(step.failed_line));
+    }
     w.string("kind", scenario::step_kind_name(step.kind));
     if (!step.name.empty())
     {

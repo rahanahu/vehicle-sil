@@ -73,6 +73,8 @@ export interface Finding extends FromLauncher {
   network: string | null;
   message: string;
   detail: string | null;
+  /** Caller frames when originating inside templates (outermost first). */
+  call_stack?: ScenarioCallFrame[] | null;
 }
 
 /** Rank for sorting by severity, most severe first (error 0, warning 1, note 2; an unknown severity ranks as error). */
@@ -92,6 +94,24 @@ export const readFinding = (value: unknown, path: string, u?: Unreadable): Findi
     network: field(f, path, 'network', soft(nullable(string), null, u)),
     message: field(f, path, 'message', string),
     detail: field(f, path, 'detail', soft(nullable(string), null, u)),
+    ...(f['call_stack'] === undefined
+      ? {}
+      : {
+          call_stack: field(
+            f,
+            path,
+            'call_stack',
+            soft(
+              nullable(
+                u
+                  ? items((v, p) => readScenarioCallFrame(v, p, u), u)
+                  : array((v, p) => readScenarioCallFrame(v, p)),
+              ),
+              null,
+              u,
+            ),
+          ),
+        }),
   });
 };
 
@@ -275,6 +295,8 @@ export interface ScenarioStep extends FromLauncher {
   file?: string | null;
   /** Line in the scenario (or source) file. */
   line: number | null;
+  /** Failing clause line when the step failed on a clause distinct from `line`. */
+  failed_line?: number | null;
   kind: Open<'set' | 'ramp' | 'wave' | 'dither' | 'expect' | 'wait_until'>;
   /** Optional human-readable step name. */
   name?: string | null;
@@ -299,6 +321,7 @@ const readScenarioStepFields = (f: Fields, path: string, u?: Unreadable): Scenar
     index: field(f, path, 'index', integer),
     file: field(f, path, 'file', soft(nullable(string), null, u)),
     line: field(f, path, 'line', soft(nullable(integer), null, u)),
+    failed_line: field(f, path, 'failed_line', soft(nullable(integer), null, u)),
     kind: field(f, path, 'kind', lenient(string, '', u)),
     name: field(f, path, 'name', soft(nullable(string), null, u)),
     text: field(f, path, 'text', lenient(string, '', u)),

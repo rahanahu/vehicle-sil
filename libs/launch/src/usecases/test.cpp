@@ -122,7 +122,7 @@ std::string failure_reason(const RunReport& report)
     {
         loc = "line " + std::to_string(first->line) + ": ";
     }
-    const std::string caller = detail::called_from_inline(first->detail);
+    const std::string caller = config::format_call_site_inline(first->call_stack);
     return loc + first->message +
            (caller.empty() ? std::string{} : " (" + caller + ")") +
            (severity == config::Severity::Warning ? " (a warning, and --strict fails on it)" : "") +

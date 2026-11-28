@@ -649,6 +649,18 @@
     return (isObject(step) && nonEmptyString(step.file)) || nonEmptyString(scenarioFile) || null;
   }
 
+  function stepDisplayLine(step) {
+    if (
+      isObject(step) &&
+      step.status === 'failed' &&
+      isNum(step.failed_line) &&
+      step.failed_line > 0
+    ) {
+      return step.failed_line;
+    }
+    return isObject(step) && isNum(step.line) ? step.line : null;
+  }
+
   function lineFile(line, scenarioFile) {
     return (isObject(line) && nonEmptyString(line.file)) || nonEmptyString(scenarioFile) || null;
   }
@@ -658,7 +670,7 @@
     const args = {
       index: step.index,
       kind: step.kind,
-      line: isNum(step.line) ? step.line : null,
+      line: stepDisplayLine(step),
       status: statusWord(step.status),
     };
     if (file && file !== scenarioFile) return t('step.titleInFile', { ...args, file });
@@ -2243,7 +2255,7 @@
       const stepName = nonEmptyString(step.name);
       const scFile = m.tl.scenario?.file ?? null;
       const failFile = stepFile(step, scFile) || '';
-      const failLine = isNum(step.line) ? step.line : null;
+      const failLine = stepDisplayLine(step);
       const failWhere =
         failFile || failLine !== null
           ? t('failure.where', { line: failLine, file: failFile })
@@ -2554,7 +2566,8 @@
           : '');
       const canShow = isNum(st.start_ms);
       const stFile = nonEmptyString(st.file);
-      const stLine = isNum(st.line) ? String(st.line) : '';
+      const stLineNum = stepDisplayLine(st);
+      const stLine = stLineNum !== null ? String(stLineNum) : '';
       const lineCell =
         stFile && stFile !== scFile ? (stLine ? `${stFile}:${stLine}` : stFile) : stLine;
       const stName = nonEmptyString(st.name);
