@@ -1609,12 +1609,14 @@ class TimelineSchema(unittest.TestCase):
             ("scenario.", "case"),
             ("variables.", "recorded"),
             ("steps.", "file"),
+            ("steps.", "failed_line"),
             ("steps.", "name"),
             ("steps.", "expect_skipped"),
             ("steps.", "call_stack"),
             ("steps.watch.conditions.compare.", "variable"),
             ("steps.failed.conditions.", "compared"),
             ("lines.", "file"),
+            ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
             ("can_frames.", "fd"),
             ("limits.", "events_per_participant"),
@@ -1705,6 +1707,15 @@ class TimelineSchema(unittest.TestCase):
                 call_stack=[{"line": 3, "name": None, "params": {}}]),
             "a step name that is a number": lambda d: d["steps"][0].update(name=123),
             "a step file that is a number": lambda d: d["steps"][0].update(file=123),
+            "a step failed_line of zero": lambda d: failed_step(d).update(failed_line=0),
+            "a step failed_line that is a text": lambda d: failed_step(d).update(failed_line="9"),
+            "a finding call_stack frame without params": lambda d: d["findings"].append(
+                {
+                    "severity": "error", "code": "scenario-failed", "file": "inner.yaml", "line": 9,
+                    "participant": None, "network": None, "message": "failed", "detail": None,
+                    "call_stack": [{"file": "test (cold).yaml", "line": 4, "name": None}],
+                }
+            ),
             "a line file that is a number": lambda d: d["lines"][0].update(file=123),
             "a watch compare variable that is a number": lambda d: failed_step(d)["watch"]["conditions"][0]["compare"][0].update(
                 value=None, variable=123),
@@ -1787,6 +1798,27 @@ class TimelineSchema(unittest.TestCase):
                     call_stack=[{"file": "scenario.yaml", "line": 10, "name": "call init", "params": {"ms": 50, "ok": True}}],
                 ),
                 d["lines"][0].update(file="templates/init.yaml"),
+            ),
+            "distinct failed_line and nested finding call_stack": lambda d: (
+                failed_step(d).update(
+                    file="scenarios/templates/inner.yaml",
+                    line=5,
+                    failed_line=9,
+                    call_stack=[
+                        {"file": "scenarios/test (cold).yaml", "line": 4, "name": "call outer", "params": {"target": 999}},
+                        {"file": "scenarios/templates/outer (stage 1).yaml", "line": 5, "name": "call inner", "params": {"min_speed": 999}},
+                    ],
+                ),
+                d["findings"].append(
+                    {
+                        "severity": "error", "code": "scenario-failed", "file": "scenarios/templates/inner.yaml", "line": 9,
+                        "participant": None, "network": None, "message": "failed", "detail": None,
+                        "call_stack": [
+                            {"file": "scenarios/test (cold).yaml", "line": 4, "name": "call outer", "params": {"target": 999}},
+                            {"file": "scenarios/templates/outer (stage 1).yaml", "line": 5, "name": "call inner", "params": {"min_speed": 999}},
+                        ],
+                    }
+                ),
             ),
             "a variable-to-variable watch and failed compared entries": lambda d: (
                 failed_step(d)["watch"]["conditions"][0]["compare"][0].update(value=None, variable="Body.other"),

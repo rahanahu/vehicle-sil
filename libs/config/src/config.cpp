@@ -2928,6 +2928,59 @@ const char* param_source_text(ParamSource source)
     return "the configuration's params";
 }
 
+std::string format_call_stack_text(const std::vector<SourceFrame>& stack, std::string_view line_prefix)
+{
+    std::string detail;
+    for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+    {
+        if (!detail.empty())
+        {
+            detail += '\n';
+        }
+        detail += line_prefix;
+        detail += "called from: ";
+        detail += it->file.empty() ? "line " + std::to_string(it->line) : it->file + ":" + std::to_string(it->line);
+        std::string meta;
+        if (!it->name.empty())
+        {
+            meta += "step '" + it->name + "'";
+        }
+        for (const SourceParam& p : it->params)
+        {
+            if (!meta.empty())
+            {
+                meta += ", ";
+            }
+            meta += p.name + " = " + (p.quoted ? "\"" + p.text + "\"" : p.text);
+        }
+        if (!meta.empty())
+        {
+            detail += " (" + meta + ")";
+        }
+    }
+    return detail;
+}
+
+std::string format_call_site_inline(const std::vector<SourceFrame>& stack)
+{
+    if (stack.empty())
+    {
+        return {};
+    }
+    std::string out = "called from ";
+    bool first = true;
+    for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+    {
+        if (!first)
+        {
+            out += ", ";
+        }
+        first = false;
+        out += it->file.empty() ? "line " + std::to_string(it->line) : it->file + ":" + std::to_string(it->line);
+    }
+    return out;
+}
+
 bool is_param_name(std::string_view name)
 {
     return !name.empty() && std::isdigit(static_cast<unsigned char>(name.front())) == 0 &&

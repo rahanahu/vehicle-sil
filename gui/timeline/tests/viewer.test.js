@@ -4472,3 +4472,139 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     0,
   );
 });
+
+test('nested template 2nd-condition failure renders distinct failed_line and paren-filename call_stack', async () => {
+  const tl = {
+    vehicle_sil_timeline: 1,
+    vehicle_sil: '0.6.0',
+    stage: 'run',
+    file: 'simulation.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    scenario: {
+      file: 'scenarios/test (cold).yaml',
+      name: 'cold check',
+      status: 'failed',
+      over_at_ms: 20,
+      recorded_to_ms: 20,
+      end_ms: null,
+    },
+    variables: [
+      {
+        name: 'Body.body.speed',
+        participant: 'Body',
+        type: 'integer',
+        causality: 'output',
+        unit: 'rpm',
+        min: 0,
+        max: 5000,
+        values: null,
+        written: false,
+        watched: true,
+        recorded: true,
+      },
+    ],
+    steps: [
+      {
+        index: 2,
+        file: 'scenarios/templates/inner.yaml',
+        line: 5,
+        failed_line: 9,
+        kind: 'expect',
+        name: 'check pair',
+        text: 'expect Body.level eq 5; Body.body.speed ge 999',
+        status: 'failed',
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: null,
+        code: 'scenario-failed',
+        message: 'Body.body.speed ge 999 (line 9), but it was 0 (its sample of 20 ms)',
+        call_stack: [
+          {
+            file: 'scenarios/test (cold).yaml',
+            line: 4,
+            name: 'call outer',
+            params: { target: 999 },
+          },
+          {
+            file: 'scenarios/templates/outer (stage 1).yaml',
+            line: 5,
+            name: 'call inner',
+            params: { min_speed: 999 },
+          },
+        ],
+        lines: [],
+        watch: {
+          mode: 'at',
+          from_ms: 20,
+          to_ms: null,
+          conditions: [
+            { variable: 'Body.body.speed', compare: [{ op: 'ge', value: 999, tolerance: null }] },
+          ],
+        },
+        failed: {
+          at_ms: 20,
+          code: 'scenario-failed',
+          conditions: [{ condition: 0, value: 0, sample_ms: 20 }],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [
+      makeSeries(
+        'Body.body.speed',
+        'sampled',
+        [
+          [0, 0],
+          [20, 0],
+        ],
+        { last_ms: 20 },
+      ),
+    ],
+    lines: [],
+    findings: [],
+    limits: { points_per_series: 100000, dropped: [] },
+  };
+
+  const { Element } = makeMockDom();
+  const el = new Element();
+  el.data = tl;
+  el.connectedCallback();
+  await new Promise((r) => Promise.resolve().then(r));
+  const banner = el._shadow.querySelectorAll('[data-testid=failure]')[0];
+  assert.ok(banner, 'failure banner should render');
+  const bannerText = banner.textContent;
+  assert.ok(
+    bannerText.includes('line 9 of scenarios/templates/inner.yaml') ||
+      bannerText.includes('scenarios/templates/inner.yaml:9'),
+    `expected failed_line 9 in banner, got: ${bannerText}`,
+  );
+  assert.ok(
+    !bannerText.includes('line 5 of scenarios/templates/inner.yaml') &&
+      !bannerText.includes('scenarios/templates/inner.yaml:5'),
+    `banner should not show step line 5 when failed_line is 9: ${bannerText}`,
+  );
+  const stackEl = el._shadow.querySelectorAll('[data-testid=failure-call-stack]')[0];
+  assert.ok(stackEl, 'failure call_stack should render');
+  const stackText = stackEl.textContent;
+  assert.ok(
+    stackText.includes('line 4 of scenarios/test (cold).yaml'),
+    `expected untruncated root paren filename: ${stackText}`,
+  );
+  assert.ok(
+    stackText.includes('line 5 of scenarios/templates/outer (stage 1).yaml'),
+    `expected untruncated outer paren filename: ${stackText}`,
+  );
+
+  const stepRow = findNodes(
+    el._shadow.getElementById('tables'),
+    (n) => n.tagName === 'tr' && n.attrs['data-step'] === '2',
+  )[0];
+  assert.ok(stepRow, 'step table row 2 should render');
+  assert.ok(
+    stepRow.textContent.includes('scenarios/templates/inner.yaml:9'),
+    `expected failed_line 9 in step table row, got: ${stepRow.textContent}`,
+  );
+});

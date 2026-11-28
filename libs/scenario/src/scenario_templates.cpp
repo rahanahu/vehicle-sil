@@ -14,63 +14,6 @@
 #include <utility>
 #include <vector>
 
-namespace vehicle_sil::scenario {
-
-std::string format_call_stack_text(const std::vector<SourceFrame>& stack, std::string_view line_prefix)
-{
-    std::string detail;
-    for (auto it = stack.rbegin(); it != stack.rend(); ++it)
-    {
-        if (!detail.empty())
-        {
-            detail += '\n';
-        }
-        detail += line_prefix;
-        detail += "called from: ";
-        detail += it->file.empty() ? "line " + std::to_string(it->line) : it->file + ":" + std::to_string(it->line);
-        std::string meta;
-        if (!it->name.empty())
-        {
-            meta += "step '" + it->name + "'";
-        }
-        for (const SourceParam& p : it->params)
-        {
-            if (!meta.empty())
-            {
-                meta += ", ";
-            }
-            meta += p.name + " = " + (p.quoted ? "\"" + p.text + "\"" : p.text);
-        }
-        if (!meta.empty())
-        {
-            detail += " (" + meta + ")";
-        }
-    }
-    return detail;
-}
-
-std::string format_call_site_inline(const std::vector<SourceFrame>& stack)
-{
-    if (stack.empty())
-    {
-        return {};
-    }
-    std::string out = "called from ";
-    bool first = true;
-    for (auto it = stack.rbegin(); it != stack.rend(); ++it)
-    {
-        if (!first)
-        {
-            out += ", ";
-        }
-        first = false;
-        out += it->file.empty() ? "line " + std::to_string(it->line) : it->file + ":" + std::to_string(it->line);
-    }
-    return out;
-}
-
-} // namespace vehicle_sil::scenario
-
 namespace vehicle_sil::scenario::reader {
 
 namespace {
@@ -654,7 +597,8 @@ bool Reader::parse_template_parameters(ryml::id_type node, std::vector<Parameter
     return ok;
 }
 
-const CachedTemplate* Reader::load_template(const std::string& normalized_rel, std::size_t call_line)
+const CachedTemplate* Reader::load_template(const std::string& normalized_rel, std::size_t call_line,
+                                            const SourceFrame* call_frame)
 {
     if (const auto it = cache_.templates.find(normalized_rel); it != cache_.templates.end())
     {
@@ -699,13 +643,24 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
         error("scenario-template-file", call_line, "template '" + normalized_rel + "' " + tpl.read_error);
         return nullptr;
     }
+    const bool pushedCallFrame = call_frame != nullptr;
+    if (pushedCallFrame)
+    {
+        active_templates_.push_back(*call_frame);
+    }
+    ScopeGuard popCallFrame([this, pushedCallFrame]() {
+        if (pushedCallFrame)
+        {
+            active_templates_.pop_back();
+        }
+    });
     const std::size_t loadFindingsStart = findings_.size();
     if (bytes->substr(0, 2) == "\xFF\xFE" || bytes->substr(0, 2) == "\xFE\xFF" ||
         bytes->find('\0') != std::string::npos)
     {
         add_at(config::Severity::Error, "encoding", tpl.shown_file, 0,
                "the file is not UTF-8 text (it looks like UTF-16, or has NUL bytes): save it as UTF-8", "", "",
-               format_call_stack(active_templates_));
+               format_call_stack(active_templates_), active_templates_);
         tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
         return nullptr;
     }
@@ -730,7 +685,7 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
                    (e.context().find("${") != std::string::npos
                         ? ": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")"
                         : ""),
-               "", "", std::move(detail));
+               "", "", std::move(detail), active_templates_);
         tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
         return nullptr;
     }
@@ -738,7 +693,7 @@ const CachedTemplate* Reader::load_template(const std::string& normalized_rel, s
     {
         add_at(config::Severity::Error, "not-a-template", tpl.shown_file, 0,
                "the template file is empty: write vehicle_sil_scenario_template: 1 and steps", "", "",
-               format_call_stack(active_templates_));
+               format_call_stack(active_templates_), active_templates_);
         tpl.invalid_summary = summarize_template_error(findings_, loadFindingsStart);
         return nullptr;
     }
@@ -1131,12 +1086,7 @@ void Reader::read_template_step(const std::map<std::string, ryml::id_type>& node
     frame.line = step_line;
     frame.name = step_name;
 
-    const CachedTemplate* tpl = nullptr;
-    {
-        active_templates_.push_back(frame);
-        ScopeGuard popLoadFrame([this]() { active_templates_.pop_back(); });
-        tpl = load_template(normalizedRel, tplLine);
-    }
+    const CachedTemplate* tpl = load_template(normalizedRel, tplLine, &frame);
     if (tpl == nullptr)
     {
         caller_template_params_incomplete_ = true;
@@ -1774,37 +1724,8 @@ void Reader::scan_steps_metadata(ryml::id_type steps_node)
             }
             else if ((fieldKey == "expect" || fieldKey == "wait_until") && tree().is_map(field))
             {
-                for (auto cond = tree().first_child(field); cond != ryml::NONE; cond = tree().next_sibling(cond))
-                {
-                    if (!tree().is_map(cond))
-                    {
-                        scan_scalar_param_refs(cond, false);
-                        continue;
-                    }
-                    for (auto part = tree().first_child(cond); part != ryml::NONE; part = tree().next_sibling(part))
-                    {
-                        const std::string partKey = tree().has_key(part) ? config::detail::to_string(tree().key(part)) : std::string{};
-                        if (partKey == "variable")
-                        {
-                            continue;
-                        }
-                        if (compare_of(partKey).has_value() && tree().is_map(part))
-                        {
-                            for (auto sub = tree().first_child(part); sub != ryml::NONE; sub = tree().next_sibling(sub))
-                            {
-                                const std::string subKey = tree().has_key(sub) ? config::detail::to_string(tree().key(sub)) : std::string{};
-                                if (subKey != "variable")
-                                {
-                                    scan_scalar_param_refs(sub, false);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            scan_scalar_param_refs(part, false);
-                        }
-                    }
-                }
+                walk_condition_param_nodes(field, {}, {},
+                                           [&](ryml::id_type valNode) { scan_scalar_param_refs(valNode, false); });
             }
             else
             {

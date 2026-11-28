@@ -6262,3 +6262,457 @@ TEST_CASE(scenario_declaration_only_grammar_and_inspect_separation)
         CHECK_EQ(counters.csv_reads, std::size_t{0});
     }
 }
+
+TEST_CASE(scenario_unified_condition_parser_precedence_and_templates)
+{
+    // 1. Unified condition-YAML parser across expect, wait_until, and ramp/wave beside-expect:
+    //    parameter resolution, metadata discovery, variable-ref rejection of ${...}, and binding.
+    {
+        const std::string text =
+            "vehicle_sil_scenario: 1\n"
+            "params:\n"
+            "  lo: 10\n"
+            "  tol: 5\n"
+            "  beside_hi: 80\n"
+            "steps:\n"
+            "  - set: { Body.level: 20, Door.level: 20 }\n"
+            "  - at_ms: 10\n"
+            "    expect:\n"
+            "      Body.level: { ge: \"${lo}\", near: { variable: Door.level }, tolerance: \"${tol}\" }\n"
+            "  - after_ms: 10\n"
+            "    wait_until:\n"
+            "      Body.level: { variable: Door.level }\n"
+            "    timeout_ms: 50\n"
+            "  - after_ms: 10\n"
+            "    ramp: { Body.level: { from: 20, to: 30, over_ms: 20 } }\n"
+            "    expect:\n"
+            "      Body.level: { le: \"${beside_hi}\", ge: { variable: Door.level } }\n";
+        const ScenarioInspection insp = inspect_scenario(text);
+        CHECK(!insp.params_incomplete);
+        CHECK((insp.param_names == std::vector<std::string>{"lo", "tol", "beside_hi"}));
+
+        const Scenario s = read(text);
+        CHECK_EQ(s.steps.size(), std::size_t{4});
+        CHECK_EQ(s.steps[1].conditions[0].all.size(), std::size_t{2});
+        CHECK(s.steps[1].conditions[0].all[1].op == Compare::Near);
+        CHECK(s.steps[1].conditions[0].all[1].rhs_variable.has_value());
+        CHECK_EQ(s.steps[1].conditions[0].all[1].tolerance, 5.0);
+        CHECK(s.steps[2].conditions[0].all[0].rhs_variable.has_value());
+        CHECK_EQ(s.steps[3].conditions[0].all.size(), std::size_t{2});
+        CHECK(s.steps[3].conditions[0].all[1].rhs_variable.has_value());
+
+        // ${param} inside { variable: ... } is forbidden in both shorthand and operator forms, and
+        // is never discovered as a parameter reference by inspect_scenario().
+        const std::string badVarRef =
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - expect:\n"
+            "      Body.level: { variable: \"${bad_short}\" }\n"
+            "      Door.level: { ge: { variable: \"${bad_op}\" } }\n"
+            "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 10 } }\n"
+            "    expect:\n"
+            "      Body.level: { near: { variable: \"${bad_beside}\" }, tolerance: 1 }\n";
+        const ScenarioInspection badInsp = inspect_scenario(badVarRef);
+        CHECK(badInsp.param_names.empty());
+        const ScenarioRead badRead = read_scenario(badVarRef, catalog());
+        CHECK(!badRead.scenario);
+        const std::string err = lines(badRead.findings);
+        CHECK(err.find("bad_short") != std::string::npos);
+        CHECK(err.find("bad_op") != std::string::npos);
+        CHECK(err.find("bad_beside") != std::string::npos);
+    }
+
+    // 2. Full 6-layer parameter precedence: scenario < config < variant < case < request < CLI.
+    {
+        const std::string text =
+            "vehicle_sil_scenario: 1\n"
+            "params:\n"
+            "  p_scen: 1\n"
+            "  p_cfg: 1\n"
+            "  p_var: 1\n"
+            "  p_case: 1\n"
+            "  p_req: 1\n"
+            "  p_cli: 1\n"
+            "cases:\n"
+            "  c1:\n"
+            "    params:\n"
+            "      p_case: 4\n"
+            "      p_req: 4\n"
+            "      p_cli: 4\n"
+            "steps:\n"
+            "  - set: { Body.level: \"${p_scen}\" }\n"
+            "  - after_ms: 10\n    set: { Body.level: \"${p_cfg}\" }\n"
+            "  - after_ms: 10\n    set: { Body.level: \"${p_var}\" }\n"
+            "  - after_ms: 10\n    set: { Body.level: \"${p_case}\" }\n"
+            "  - after_ms: 10\n    set: { Body.level: \"${p_req}\" }\n"
+            "  - after_ms: 10\n    set: { Body.level: \"${p_cli}\" }\n";
+        ScenarioContext ctx;
+        ctx.case_name = "c1";
+        ctx.params = {
+            ParamValue{"p_cfg", "2", false, ParamSource::Configuration, 1, false},
+            ParamValue{"p_var", "2", false, ParamSource::Configuration, 1, false},
+            ParamValue{"p_case", "2", false, ParamSource::Configuration, 1, false},
+            ParamValue{"p_req", "2", false, ParamSource::Configuration, 1, false},
+            ParamValue{"p_cli", "2", false, ParamSource::Configuration, 1, false},
+            ParamValue{"p_var", "3", false, ParamSource::Variant, 2, false},
+            ParamValue{"p_case", "3", false, ParamSource::Variant, 2, false},
+            ParamValue{"p_req", "3", false, ParamSource::Variant, 2, false},
+            ParamValue{"p_cli", "3", false, ParamSource::Variant, 2, false},
+            ParamValue{"p_req", "5", false, ParamSource::RequestFile, 3, false},
+            ParamValue{"p_cli", "5", false, ParamSource::RequestFile, 3, false},
+            ParamValue{"p_cli", "6", false, ParamSource::CommandLine, 0, true},
+        };
+        const ScenarioRead r = read_scenario(text, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        CHECK(r.findings.empty());
+        const auto findParam = [&](const std::string& name) -> const ParamValue* {
+            for (const ParamValue& pv : r.params)
+            {
+                if (pv.name == name)
+                {
+                    return &pv;
+                }
+            }
+            return nullptr;
+        };
+        CHECK(findParam("p_scen") && findParam("p_scen")->text == "1" && findParam("p_scen")->source == ParamSource::Scenario);
+        CHECK(findParam("p_cfg") && findParam("p_cfg")->text == "2" && findParam("p_cfg")->source == ParamSource::Configuration);
+        CHECK(findParam("p_var") && findParam("p_var")->text == "3" && findParam("p_var")->source == ParamSource::Variant);
+        CHECK(findParam("p_case") && findParam("p_case")->text == "4" && findParam("p_case")->source == ParamSource::Case);
+        CHECK(findParam("p_req") && findParam("p_req")->text == "5" && findParam("p_req")->source == ParamSource::RequestFile);
+        CHECK(findParam("p_cli") && findParam("p_cli")->text == "6" && findParam("p_cli")->source == ParamSource::CommandLine);
+        for (std::size_t i = 0; i < 6; ++i)
+        {
+            CHECK_EQ(std::get<std::int64_t>(r.scenario->steps[i].writes[0].value), static_cast<std::int64_t>(i + 1));
+        }
+    }
+
+    // 3. Same template called from multiple sites with forwarding (${fwd_only}) and defaults.
+    {
+        const std::string tplText =
+            "vehicle_sil_scenario_template: 1\n"
+            "parameters:\n"
+            "  lvl: { type: integer }\n"
+            "  wait_ms: { type: integer, default: 10 }\n"
+            "steps:\n"
+            "  - after_ms: \"${wait_ms}\"\n"
+            "    set: { Body.level: \"${lvl}\" }\n";
+        const std::string scenText =
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - name: first call\n"
+            "    template: templates/step.yaml\n"
+            "    params: { lvl: \"${fwd_only}\" }\n"
+            "  - name: second call\n"
+            "    template: templates/step.yaml\n"
+            "    params: { lvl: 77, wait_ms: 25 }\n";
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/multi_call.yaml";
+        ctx.params = {ParamValue{"fwd_only", "33", false, ParamSource::CommandLine, 0, true}};
+        ctx.read_template = [&](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/step.yaml")
+            {
+                return tplText;
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        const ScenarioRead r = read_scenario(scenText, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        CHECK(r.findings.empty());
+        CHECK_EQ(r.scenario->steps.size(), std::size_t{2});
+        CHECK_EQ(std::get<std::int64_t>(r.scenario->steps[0].writes[0].value), 33);
+        CHECK_EQ(r.scenario->steps[0].after_ms, 10);
+        CHECK_EQ(r.scenario->steps[0].call_stack.size(), std::size_t{1});
+        CHECK(r.scenario->steps[0].call_stack[0].name == "first call");
+        CHECK_EQ(r.scenario->steps[0].call_stack[0].line, std::size_t{3});
+        CHECK(r.scenario->steps[0].call_stack[0].params[1].source == ParamSource::TemplateDefault);
+        CHECK_EQ(std::get<std::int64_t>(r.scenario->steps[1].writes[0].value), 77);
+        CHECK_EQ(r.scenario->steps[1].after_ms, 25);
+        CHECK_EQ(r.scenario->steps[1].call_stack.size(), std::size_t{1});
+        CHECK(r.scenario->steps[1].call_stack[0].name == "second call");
+        CHECK_EQ(r.scenario->steps[1].call_stack[0].line, std::size_t{6});
+        CHECK(r.scenario->steps[1].call_stack[0].params[1].source == ParamSource::TemplateCall);
+    }
+}
+
+TEST_CASE(scenario_cross_ecu_multi_rate_same_time_and_skipped_motion_durations)
+{
+    // 1. Cross-ECU multi-rate comparison (fast 10 ms ECU vs slow 50 ms ECU) during a ramp.
+    {
+        ScenarioCatalog cat = catalog();
+        cat[1].step = 50ms; // Door runs at 50 ms, Body runs at 10 ms.
+        const std::string text =
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 10, Door.level: 10 }\n"
+            "  - at_ms: 10\n"
+            "    ramp: { Body.level: { from: 10, to: 60, over_ms: 50 } }\n"
+            "    expect:\n"
+            "      Body.level: { near: { variable: Door.level }, tolerance: 5 }\n";
+        const ScenarioRead r = read_scenario(text, cat);
+        CHECK(r.scenario.has_value());
+        World world;
+        world.tick = 10ms;
+        world.ecus[1].step = 50ms;
+        const ScenarioRun run = world.run(*r.scenario);
+        // During [10, 60] ms, Door.level has no fresh sample until 50 ms (its 50 ms step), where
+        // Body.level is 50 and Door.level is 10 -> fails at exact 50 ms!
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[1].at == std::optional<SimTime>(SimTime{50ms}));
+        CHECK(run.steps[1].message.find("at 50 ms") != std::string::npos);
+        CHECK(run.steps[1].message.find("Door.level was 10 (its sample of 50 ms)") != std::string::npos);
+    }
+
+    // 2. Same-virtual-time step file order: set then expect passes; expect then set warns & reads old value.
+    {
+        World w1;
+        const Scenario sOrder = read(kHead +
+                                     "  - at_ms: 20\n    set: { Body.level: 42 }\n"
+                                     "  - at_ms: 20\n    expect: { Body.level: 42 }\n");
+        const ScenarioRun r1 = w1.run(sOrder);
+        CHECK(r1.status == ScenarioStatus::Passed);
+        CHECK(r1.steps[0].at == std::optional<SimTime>(SimTime{20ms}));
+        CHECK(r1.steps[1].at == std::optional<SimTime>(SimTime{20ms}));
+
+        const ScenarioRead warnRead = read_scenario(kHead +
+                                                        "  - at_ms: 20\n    expect: { Body.level: 42 }\n"
+                                                        "  - at_ms: 20\n    set: { Body.level: 42 }\n",
+                                                    catalog());
+        CHECK(warnRead.scenario.has_value());
+        CHECK(std::any_of(warnRead.findings.begin(), warnRead.findings.end(),
+                          [](const config::Finding& f) { return f.code == "scenario-same-time-order"; }));
+    }
+
+    // 3. Skipped ramp/wave durations (including CSV final-time) and beside-expect-only skips preserve after_ms.
+    {
+        ScenarioCatalog cat = catalog();
+        cat[0].absent.push_back("ghost");
+
+        ScenarioContext ctx;
+        ctx.scenario_file = "scenarios/skips.yaml";
+        ctx.read_file = [](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "traces/ghost.csv")
+            {
+                return "time_ms,val\n0,0\n150,5\n300,10\n";
+            }
+            err = "missing";
+            return std::nullopt;
+        };
+        const std::string text =
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    ramp: { Body.ghost: { from: 0, to: 10, over_ms: 200 } }\n"
+            "  - after_ms: 50\n"
+            "    wave: { Body.ghost: { points: { file: traces/ghost.csv, value: val } } }\n"
+            "  - after_ms: 50\n"
+            "    ramp: { Body.level: { from: 0, to: 20, over_ms: 100 } }\n"
+            "    expect: { Body.ghost: 10 }\n"
+            "  - after_ms: 50\n"
+            "    expect: { Body.level: 20 }\n";
+        const ScenarioRead r = read_scenario(text, cat, ctx);
+        CHECK(r.scenario.has_value());
+        World world;
+        world.tick = 10ms;
+        const ScenarioRun run = world.run(*r.scenario);
+        CHECK(run.status == ScenarioStatus::Passed);
+        // Step 0 (skipped ramp 0..200) -> Step 1 starts at 250, skipped CSV wave (final time 300) ends at 550
+        // -> Step 2 (present ramp 100 ms, absent beside-expect) runs 600..700 with unchecked expect
+        // -> Step 3 runs at 750 ms!
+        CHECK(run.steps[0].status == StepStatus::Skipped);
+        CHECK(run.steps[0].end == std::optional<SimTime>(SimTime{200ms}));
+        CHECK(run.steps[1].status == StepStatus::Skipped);
+        CHECK(run.steps[1].start == std::optional<SimTime>(SimTime{250ms}));
+        CHECK(run.steps[1].end == std::optional<SimTime>(SimTime{550ms}));
+        CHECK(run.steps[2].status == StepStatus::Passed);
+        CHECK(!run.steps[2].expect_skipped.empty());
+        CHECK(run.steps[2].start == std::optional<SimTime>(SimTime{600ms}));
+        CHECK(run.steps[2].end == std::optional<SimTime>(SimTime{700ms}));
+        CHECK_EQ(run.unchecked_expects(), std::size_t{1});
+        CHECK(run.steps[3].status == StepStatus::Passed);
+        CHECK(run.steps[3].at == std::optional<SimTime>(SimTime{750ms}));
+    }
+}
+
+TEST_CASE(scenario_nested_template_second_condition_failure_and_paren_filename)
+{
+    const std::string innerTpl =
+        "vehicle_sil_scenario_template: 1\n"
+        "parameters:\n"
+        "  min_speed: { type: integer }\n"
+        "steps:\n"
+        "  - at_ms: 20\n"
+        "    name: check pair\n"
+        "    expect:\n"
+        "      Body.level: 5\n"
+        "      Body.body.speed: { ge: \"${min_speed}\" }\n";
+    const std::string outerTpl =
+        "vehicle_sil_scenario_template: 1\n"
+        "parameters:\n"
+        "  target: { type: integer }\n"
+        "steps:\n"
+        "  - name: call inner\n"
+        "    template: inner.yaml\n"
+        "    params: { min_speed: \"${target}\" }\n";
+    const std::string scenText =
+        "vehicle_sil_scenario: 1\n"
+        "steps:\n"
+        "  - set: { Body.level: 5 }\n"
+        "  - name: call outer\n"
+        "    template: \"templates/outer (stage 1).yaml\"\n"
+        "    params: { target: 999 }\n";
+
+    ScenarioContext ctx;
+    ctx.scenario_file = "scenarios/test (cold).yaml";
+    ctx.read_template = [&](const std::string& p, std::string& err) -> std::optional<std::string> {
+        if (p == "templates/outer (stage 1).yaml")
+        {
+            return outerTpl;
+        }
+        if (p == "templates/inner.yaml")
+        {
+            return innerTpl;
+        }
+        err = "missing " + p;
+        return std::nullopt;
+    };
+    const ScenarioRead r = read_scenario(scenText, catalog(), ctx);
+    CHECK(r.scenario.has_value());
+    CHECK(r.findings.empty());
+
+    World world;
+    const ScenarioRun run = world.run(*r.scenario);
+    CHECK(run.status == ScenarioStatus::Failed);
+    CHECK_EQ(run.steps.size(), std::size_t{2});
+    CHECK(run.steps[1].file == "scenarios/templates/inner.yaml");
+    CHECK_EQ(run.steps[1].line, std::size_t{5});
+    CHECK_EQ(run.steps[1].failed_line, std::size_t{9});
+    CHECK(run.steps[1].at == std::optional<SimTime>(SimTime{20ms}));
+    CHECK_EQ(run.steps[1].call_stack.size(), std::size_t{2});
+    CHECK(run.steps[1].call_stack[0].file == "scenarios/test (cold).yaml");
+    CHECK_EQ(run.steps[1].call_stack[0].line, std::size_t{4});
+    CHECK(run.steps[1].call_stack[1].file == "scenarios/templates/outer (stage 1).yaml");
+    CHECK_EQ(run.steps[1].call_stack[1].line, std::size_t{5});
+
+    // Check-time template error also populates structured Finding::call_stack without truncating " (".
+    ctx.read_template = [&](const std::string& p, std::string& err) -> std::optional<std::string> {
+        if (p == "templates/outer (stage 1).yaml")
+        {
+            return outerTpl;
+        }
+        if (p == "templates/inner.yaml")
+        {
+            return "vehicle_sil_scenario_template: 1\nparameters:\n  min_speed: { type: integer }\nsteps:\n  - bogus_key: 1\n";
+        }
+        err = "missing";
+        return std::nullopt;
+    };
+    const ScenarioRead bad = read_scenario(scenText, catalog(), ctx);
+    CHECK(!bad.scenario);
+    const auto errIt = std::find_if(bad.findings.begin(), bad.findings.end(),
+                                    [](const config::Finding& f) { return f.code == "unknown-key"; });
+    CHECK(errIt != bad.findings.end());
+    if (errIt != bad.findings.end())
+    {
+        CHECK(errIt->file == "scenarios/templates/inner.yaml");
+        CHECK_EQ(errIt->call_stack.size(), std::size_t{2});
+        CHECK(errIt->call_stack[0].file == "scenarios/test (cold).yaml");
+        CHECK(errIt->call_stack[1].file == "scenarios/templates/outer (stage 1).yaml");
+        CHECK(config::format_call_site_inline(errIt->call_stack) ==
+              "called from scenarios/templates/outer (stage 1).yaml:5, scenarios/test (cold).yaml:4");
+    }
+
+    // Caller-site scenario-template-file errors must NOT include a self-referencing caller frame:
+    // direct missing/cached-missing/cached-broken/no-reader -> empty call_stack;
+    // 1-level nested missing template -> 1-frame call_stack (root only, not outer twice).
+    {
+        ScenarioContext directCtx;
+        directCtx.scenario_file = "scenarios/direct_missing (cold).yaml";
+        directCtx.read_template = [](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/broken.yaml")
+            {
+                return "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Body.level: [1 }\n";
+            }
+            err = "does not exist";
+            return std::nullopt;
+        };
+        const ScenarioRead directRead = read_scenario(
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - template: templates/missing.yaml\n"
+            "  - template: templates/missing.yaml\n"
+            "  - template: templates/broken.yaml\n"
+            "  - template: templates/broken.yaml\n",
+            catalog(), directCtx);
+        CHECK(!directRead.scenario);
+        std::size_t templateFileErrors = 0;
+        std::size_t syntaxErrors = 0;
+        for (const config::Finding& f : directRead.findings)
+        {
+            if (f.code == "scenario-template-file")
+            {
+                ++templateFileErrors;
+                CHECK(f.file.empty());
+                CHECK(f.call_stack.empty());
+                CHECK(f.detail.empty());
+            }
+            else if (f.code == "syntax")
+            {
+                ++syntaxErrors;
+                CHECK(f.file == "scenarios/templates/broken.yaml");
+                CHECK_EQ(f.call_stack.size(), std::size_t{1});
+                CHECK(f.call_stack[0].file == "scenarios/direct_missing (cold).yaml");
+                CHECK_EQ(f.call_stack[0].line, std::size_t{5});
+            }
+        }
+        CHECK_EQ(templateFileErrors, std::size_t{3}); // missing #1, cached missing #2, cached broken #2
+        CHECK_EQ(syntaxErrors, std::size_t{1});       // broken #1 inside template file
+
+        // No-reader path: caller-site scenario-template-file also has empty call_stack.
+        ScenarioContext noReaderCtx;
+        noReaderCtx.scenario_file = "scenarios/no_reader.yaml";
+        const ScenarioRead noReaderRead = read_scenario(
+            "vehicle_sil_scenario: 1\nsteps:\n  - template: templates/missing.yaml\n", catalog(), noReaderCtx);
+        CHECK(!noReaderRead.scenario);
+        CHECK_EQ(noReaderRead.findings.size(), std::size_t{1});
+        CHECK(noReaderRead.findings[0].code == "scenario-template-file");
+        CHECK(noReaderRead.findings[0].call_stack.empty());
+        CHECK(noReaderRead.findings[0].detail.empty());
+
+        // 1-level nested missing template: outer_missing (v1).yaml:3 reports with 1-frame call_stack
+        // pointing only at root scenarios/test_nested_missing (cold).yaml:4 (never self-referencing outer).
+        ScenarioContext nestedCtx;
+        nestedCtx.scenario_file = "scenarios/test_nested_missing (cold).yaml";
+        nestedCtx.read_template = [](const std::string& p, std::string& err) -> std::optional<std::string> {
+            if (p == "templates/outer_missing (v1).yaml")
+            {
+                return "vehicle_sil_scenario_template: 1\nsteps:\n  - template: missing_inner.yaml\n";
+            }
+            err = "does not exist";
+            return std::nullopt;
+        };
+        const ScenarioRead nestedRead = read_scenario(
+            "vehicle_sil_scenario: 1\n"
+            "steps:\n"
+            "  - set: { Body.level: 1 }\n"
+            "  - name: call outer\n"
+            "    template: \"templates/outer_missing (v1).yaml\"\n",
+            catalog(), nestedCtx);
+        CHECK(!nestedRead.scenario);
+        const auto missIt = std::find_if(nestedRead.findings.begin(), nestedRead.findings.end(),
+                                         [](const config::Finding& f) { return f.code == "scenario-template-file"; });
+        CHECK(missIt != nestedRead.findings.end());
+        if (missIt != nestedRead.findings.end())
+        {
+            CHECK(missIt->file == "scenarios/templates/outer_missing (v1).yaml");
+            CHECK_EQ(missIt->line, std::size_t{3});
+            CHECK_EQ(missIt->call_stack.size(), std::size_t{1});
+            CHECK(missIt->call_stack[0].file == "scenarios/test_nested_missing (cold).yaml");
+            CHECK_EQ(missIt->call_stack[0].line, std::size_t{4});
+            CHECK(config::format_call_site_inline(missIt->call_stack) ==
+                  "called from scenarios/test_nested_missing (cold).yaml:4");
+        }
+    }
+}

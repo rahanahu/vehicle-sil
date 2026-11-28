@@ -2293,6 +2293,34 @@ def test_tier5_call_stack_bounds_partial_step_provenance_and_surrogates() -> Non
     feed_line(s2, line("scenario_step", 1, index=1, line=2, kind="set", text="set x = 1", status="passed"))
     fresh_step1 = s2.scenario_summary()["steps"][0]
     assert fresh_step1["file"] is None and fresh_step1["name"] is None and fresh_step1["call_stack"] is None
+    assert fresh_step1["failed_line"] is None
+
+    # 4. Distinct failed_line on failed step + structured call_stack on finding event
+    s3 = Session("prov-failed-line", "simulation.yaml", [], None, False, scenario="scenarios/test (cold).yaml")
+    feed_line(s3, line("run_start", 0, run="r-fl"))
+    nested_stack = [
+        {"file": "scenarios/test (cold).yaml", "line": 4, "name": "call outer", "params": {"target": 999}},
+        {"file": "scenarios/templates/outer (stage 1).yaml", "line": 5, "name": "call inner", "params": {"min_speed": 999}},
+    ]
+    feed_line(s3, line("scenario_step", 1, index=2, file="scenarios/templates/inner.yaml", line=5, failed_line=9,
+                       kind="expect", name="check pair", text="expect speed", status="failed",
+                       start_ms=20, at_ms=20, end_ms=None, code="scenario-failed", message="clause failed",
+                       call_stack=nested_stack))
+    # Partial failed update without failed_line preserves failed_line=9; invalid values sanitize to None.
+    feed_line(s3, line("scenario_step", 2, index=2, line=5, kind="expect", text="expect speed", status="failed",
+                       start_ms=20, at_ms=20, end_ms=None, code="scenario-failed", message="clause failed"))
+    st = s3.scenario_summary()["steps"][0]
+    assert st["line"] == 5 and st["failed_line"] == 9
+    assert st["call_stack"] == nested_stack
+    feed_line(s3, line("scenario_step", 3, index=3, line=5, failed_line=True, kind="expect", text="bad", status="failed"))
+    feed_line(s3, line("scenario_step", 4, index=4, line=5, failed_line=0, kind="expect", text="zero", status="failed"))
+    assert s3.scenario_summary()["steps"][1]["failed_line"] is None
+    assert s3.scenario_summary()["steps"][2]["failed_line"] is None
+    feed_line(s3, line("finding", 5, severity="error", code="scenario-failed",
+                       file="scenarios/templates/inner.yaml", line=9, participant=None, network=None,
+                       message="clause failed", detail=None, call_stack=nested_stack))
+    assert s3.findings[0]["call_stack"] == nested_stack
+    C.SessionSummary.model_validate(s3.summary()).model_dump_json()
 
 
 def test_external_registry_uri_validation_and_serve_command(tmp_path: Path) -> None:

@@ -1320,3 +1320,77 @@ TEST_CASE(batch_normal_test_pre_enumeration_skips_reader_templates_and_csvs)
                           [](const TestRun& r) { return r.result == TestRunResult::Failed; }));
     }
 }
+
+TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
+{
+    const auto dir = fresh_dir("batch-paren-callstack");
+    std::filesystem::create_directories(dir / "templates");
+    write(dir / "sim.yaml",
+          std::string("vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+                      "  - name: Engine\n    command: [\"") +
+              VEHICLE_SIL_PROCESS_HELPER +
+              "\"]\n    describe: false\n"
+              "variants:\n  small: {}\n");
+    write(dir / "templates" / "outer (stage 1).yaml",
+          "vehicle_sil_scenario_template: 1\n"
+          "steps:\n"
+          "  - name: call inner\n"
+          "    template: inner.yaml\n");
+    write(dir / "templates" / "inner.yaml",
+          "vehicle_sil_scenario_template: 1\n"
+          "steps:\n"
+          "  - bogus_key: 1\n");
+    write(dir / "test (cold).yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - name: call outer\n"
+          "    template: \"templates/outer (stage 1).yaml\"\n");
+
+    TestOptions opts;
+    opts.variants = {"small"};
+    opts.scenarios = {{"test (cold).yaml"}};
+    const TestReport rep = test_in(dir, "sim.yaml", opts);
+    CHECK_EQ(rep.exit_code(), 1);
+    CHECK_EQ(rep.runs.size(), std::size_t{1});
+    CHECK(rep.runs[0].result == TestRunResult::Failed);
+    // Structured Finding::call_stack preserves " (" in both caller filenames without truncation.
+    CHECK(rep.runs[0].reason.find("templates/inner.yaml:3:") != std::string::npos);
+    CHECK(rep.runs[0].reason.find("(called from templates/outer (stage 1).yaml:3, test (cold).yaml:3)") !=
+          std::string::npos);
+
+    // Direct missing template: caller-site error has no self-referencing "(called from ...)".
+    write(dir / "direct_missing (cold).yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - template: templates/does_not_exist.yaml\n");
+    {
+        TestOptions missOpts;
+        missOpts.variants = {"small"};
+        missOpts.scenarios = {{"direct_missing (cold).yaml"}};
+        const TestReport missRep = test_in(dir, "sim.yaml", missOpts);
+        CHECK_EQ(missRep.exit_code(), 1);
+        CHECK_EQ(missRep.runs.size(), std::size_t{1});
+        CHECK(missRep.runs[0].reason.find("line 3:") != std::string::npos);
+        CHECK(missRep.runs[0].reason.find("called from") == std::string::npos);
+    }
+
+    // 1-level nested missing template: caller-site error names outer once and cites root once (no self-frame).
+    write(dir / "templates" / "outer_missing (v1).yaml",
+          "vehicle_sil_scenario_template: 1\n"
+          "steps:\n"
+          "  - template: missing_inner.yaml\n");
+    write(dir / "test_nested_missing (cold).yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n"
+          "  - template: \"templates/outer_missing (v1).yaml\"\n");
+    {
+        TestOptions nestOpts;
+        nestOpts.variants = {"small"};
+        nestOpts.scenarios = {{"test_nested_missing (cold).yaml"}};
+        const TestReport nestRep = test_in(dir, "sim.yaml", nestOpts);
+        CHECK_EQ(nestRep.exit_code(), 1);
+        CHECK_EQ(nestRep.runs.size(), std::size_t{1});
+        CHECK(nestRep.runs[0].reason.find("templates/outer_missing (v1).yaml:3:") != std::string::npos);
+        CHECK(nestRep.runs[0].reason.find("(called from test_nested_missing (cold).yaml:3)") != std::string::npos);
+    }
+}

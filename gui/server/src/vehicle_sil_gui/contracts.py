@@ -800,6 +800,13 @@ class ConfigSaveResponse(ContractModel):
     stamp: StampStr
 
 
+class ScenarioCallFrame(OpenContractModel):
+    file: Utf8Str | None = None
+    line: NonNegInt | None = None
+    name: Utf8Str | None = None
+    params: dict[Utf8Str, Utf8ParamScalar] = Field(default_factory=dict)
+
+
 class FindingSummary(OpenContractModel):
     severity: StrictStr
     message: StrictStr
@@ -810,6 +817,7 @@ class FindingSummary(OpenContractModel):
     network: StrictStr | None = None
     key: StrictStr | None = None
     detail: Any = None
+    call_stack: list[ScenarioCallFrame] | None = None
 
 
 class CheckParticipant(OpenContractModel):
@@ -1038,18 +1046,12 @@ class SessionProblem(ContractModel):
     detail: Any
 
 
-class ScenarioCallFrame(OpenContractModel):
-    file: Utf8Str | None = None
-    line: NonNegInt | None = None
-    name: Utf8Str | None = None
-    params: dict[Utf8Str, Utf8ParamScalar] = Field(default_factory=dict)
-
-
 class ScenarioStepSummary(OpenContractModel):
     index: PosInt
     status: Utf8Str
     file: Utf8Str | None = None
     line: StrictInt | None = None
+    failed_line: PosInt | None = None
     kind: Utf8Str | None = None
     name: Utf8Str | None = None
     text: Utf8Str | None = None

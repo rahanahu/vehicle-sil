@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
 // The reader of a scenario's text (read_scenario()): one class, whose definitions are split by
-// subject: scenario.cpp (the file, its parameters and variants, the steps and their conditions),
-// scenario_values.cpp (variables and their values, hexadecimal included), scenario_waves.cpp
+// subject: scenario_declaration.cpp (header, cases, root params), scenario.cpp (parameters,
+// variants, case selection, steps), scenario_conditions.cpp (unified unbound condition-YAML
+// grammar and condition catalog binding), scenario_templates.cpp (step templates and metadata
+// scanning), scenario_values.cpp (variables and values, hexadecimal included), scenario_waves.cpp
 // (waves, their shapes and points, and what the ECU's step makes of them) and scenario_inputs.cpp
 // ("inputs", dithers, and what the steps put on the inputs). Internal.
 #pragma once
@@ -165,14 +167,15 @@ private:
     {
         findings_.push_back(config::Finding{severity, std::move(code), std::move(message), line,
                                             std::move(participant), std::move(network),
-                                            format_call_stack(active_templates_), current_file()});
+                                            format_call_stack(active_templates_), current_file(), active_templates_});
     }
     void add_at(config::Severity severity, std::string code, const std::string& file, std::size_t line,
                 std::string message, std::string participant = {}, std::string network = {},
-                std::string detail = {})
+                std::string detail = {}, std::vector<SourceFrame> call_stack = {})
     {
         findings_.push_back(config::Finding{severity, std::move(code), std::move(message), line,
-                                            std::move(participant), std::move(network), std::move(detail), file});
+                                            std::move(participant), std::move(network), std::move(detail), file,
+                                            std::move(call_stack)});
     }
     static std::string format_call_stack(const std::vector<SourceFrame>& stack);
     static std::string loc_text(const std::string& file, std::size_t line)
@@ -341,7 +344,8 @@ private:
     void read_template_step(const std::map<std::string, ryml::id_type>& nodes, const std::string& step_name,
                             std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line);
 
-    const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line);
+    const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line,
+                                        const SourceFrame* call_frame = nullptr);
 
     bool parse_template_parameters(ryml::id_type node, std::vector<ParameterDef>& out);
 
@@ -570,15 +574,55 @@ private:
                            const std::vector<signal::Point>& points, const std::vector<std::string>& names,
                            const std::optional<std::int64_t>& time);
 
+    // --- unified condition-YAML grammar & binding (scenario_conditions.cpp) ---
+
+    enum class UnboundRhsKind
+    {
+        Value,
+        VariableRef,
+    };
+
+    struct UnboundComparison
+    {
+        Compare op = Compare::Eq;
+        std::string key{};
+        ryml::id_type op_node = ryml::NONE;
+        UnboundRhsKind rhs_kind = UnboundRhsKind::Value;
+        ryml::id_type rhs_node = ryml::NONE;
+        std::size_t line = 0;
+    };
+
+    struct UnboundConditionEntry
+    {
+        std::string lhs_name{};
+        ryml::id_type entry_node = ryml::NONE;
+        std::size_t line = 0;
+        std::vector<UnboundComparison> comparisons{};
+        ryml::id_type tolerance_node = ryml::NONE;
+        std::size_t tolerance_line = 0;
+        bool has_near = false;
+        std::vector<ryml::id_type> key_nodes{};
+        std::vector<ryml::id_type> variable_ref_nodes{};
+        std::vector<ryml::id_type> value_nodes{};
+        bool valid = true;
+    };
+
+    UnboundConditionEntry parse_unbound_condition_entry(ryml::id_type entry_node, const std::string& lhs_name,
+                                                        bool emit_errors, const ScenarioVariable* lhs_var = nullptr);
+
+    bool parse_unbound_variable_ref_map(ryml::id_type map_node, Compare op, const std::string& lhs_name,
+                                        const std::string& key, bool emit_errors, const ScenarioVariable* lhs_var,
+                                        UnboundConditionEntry& entry, ryml::id_type& var_node_out);
+
+    void walk_condition_param_nodes(ryml::id_type map_node, const std::function<void(ryml::id_type)>& on_key_node,
+                                    const std::function<void(ryml::id_type)>& on_variable_ref_node,
+                                    const std::function<void(ryml::id_type)>& on_value_node);
+
     void read_conditions(ryml::id_type node, ScenarioStep& step, StepReadState& state, const std::string& action);
 
     bool read_rhs_variable(ryml::id_type var_node, std::size_t lhs_variable, const std::string& what,
                            const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
                            std::string& rhs_text_out);
-
-    bool read_variable_ref_map(ryml::id_type map_node, std::size_t lhs_variable, Compare op, const std::string& lhs_name,
-                               const std::string& key, StepReadState& state, std::optional<std::size_t>& rhs_out,
-                               std::string& rhs_text_out);
 
     static std::optional<Compare> compare_of(const std::string& key);
 

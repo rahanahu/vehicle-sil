@@ -51,6 +51,53 @@ inline constexpr const auto& kLauncherArguments = ecu_executable::kLauncherArgum
 /// "{{word}}" is the literal "{word}"; any other brace is text.
 inline constexpr std::string_view kPlaceholders[] = {"{registry_uri}", "{name}"};
 
+/// Where a parameter's value comes from; a later one replaces an earlier one of the same name.
+enum class ParamSource
+{
+    Scenario,        ///< the scenario's "params" (its default)
+    Configuration,   ///< the configuration's "params"
+    Variant,         ///< the chosen variant's "params"
+    Case,            ///< the chosen case's "params"
+    RequestFile,     ///< the "params" of the request file (--request); --param replaces it by name
+    CommandLine,     ///< --param <name>=<value>
+    TemplateDefault, ///< a template's "parameters.<name>.default"
+    TemplateCall,    ///< the arguments of a `- template:` call (params:)
+};
+/// "scenario", "configuration", "variant", "case", "request_file", "command_line", "template_default", "template_call" (the outputs' "from").
+[[nodiscard]] const char* param_source_name(ParamSource source);
+/// For a message: "the scenario's params", "the configuration's params", "the variant's params", "the case's params", "--param",
+/// "the request file's params", "the template's default", "the template call's params".
+[[nodiscard]] const char* param_source_text(ParamSource source);
+
+/// One parameter value captured on a template call frame (call_stack).
+struct SourceParam
+{
+    std::string name;
+    std::string text;
+    bool quoted = false;
+    ParamSource source = ParamSource::TemplateCall;
+
+    friend bool operator==(const SourceParam&, const SourceParam&) = default;
+};
+
+/// One template call frame enclosing a Finding, ScenarioStep, ScenarioOverlay, or ScenarioStepRun (outermost -> immediate).
+struct SourceFrame
+{
+    std::string file;                  ///< caller file path as shown
+    std::size_t line = 0;              ///< 1-based line of the `- template:` call step in `file`
+    std::string name{};                ///< optional human `name:` on that call step, or ""
+    std::vector<SourceParam> params{}; ///< resolved arguments passed to this template call
+
+    friend bool operator==(const SourceFrame&, const SourceFrame&) = default;
+};
+
+/// Formats `stack` as human-readable "called from: ..." lines (innermost caller first), joined by
+/// '\n' with no trailing newline. Each line starts with `line_prefix`. Empty string when `stack` is empty.
+[[nodiscard]] std::string format_call_stack_text(const std::vector<SourceFrame>& stack, std::string_view line_prefix = {});
+
+/// Formats `stack` concisely for a 1-line error ("called from a:1, b:2", innermost caller first).
+[[nodiscard]] std::string format_call_site_inline(const std::vector<SourceFrame>& stack);
+
 /// How much a finding weighs: an error fails the check, a warning fails it with --strict, a note
 /// never does (it says what the check could not look at).
 enum class Severity
@@ -78,6 +125,8 @@ struct Finding
     /// The file it is about if that is not the configuration file (a scenario file, as the user
     /// named it), or "": the outputs show it instead, and `line` is a line of it.
     std::string file{};
+    /// Template call chain enclosing this finding (outermost -> immediate), or empty for direct findings.
+    std::vector<SourceFrame> call_stack{};
 
     friend bool operator==(const Finding&, const Finding&) = default;
 };
@@ -263,24 +312,6 @@ struct J1939NodeFeatureNeed
 [[nodiscard]] std::vector<J1939NodeFeatureNeed>
 required_j1939_node_features(const ParticipantConfig& participant,
                              std::span<const J1939NodeSettingFeature> table = kJ1939NodeSettingFeatures);
-
-/// Where a parameter's value comes from; a later one replaces an earlier one of the same name.
-enum class ParamSource
-{
-    Scenario,        ///< the scenario's "params" (its default)
-    Configuration,   ///< the configuration's "params"
-    Variant,         ///< the chosen variant's "params"
-    Case,            ///< the chosen case's "params"
-    RequestFile,     ///< the "params" of the request file (--request); --param replaces it by name
-    CommandLine,     ///< --param <name>=<value>
-    TemplateDefault, ///< a template's "parameters.<name>.default"
-    TemplateCall,    ///< the arguments of a `- template:` call (params:)
-};
-/// "scenario", "configuration", "variant", "case", "request_file", "command_line", "template_default", "template_call" (the outputs' "from").
-[[nodiscard]] const char* param_source_name(ParamSource source);
-/// For a message: "the scenario's params", "the configuration's params", "the variant's params", "the case's params", "--param",
-/// "the request file's params", "the template's default", "the template call's params".
-[[nodiscard]] const char* param_source_text(ParamSource source);
 
 /// Which values of a request came from a request file (--request) and not from the command line: a
 /// message about one of them names the key and the file, not an option the user did not write.

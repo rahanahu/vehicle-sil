@@ -443,10 +443,14 @@ export class ScenarioPanel {
   }
 
   protected stepLocation(step: ScenarioStep, rootFile: string): string {
+    const line =
+      step.status === 'failed' && typeof step.failed_line === 'number' && step.failed_line > 0
+        ? step.failed_line
+        : step.line;
     if (step.file && step.file !== rootFile) {
-      return step.line !== null ? `${step.file}:${step.line}` : step.file;
+      return line !== null ? `${step.file}:${line}` : step.file;
     }
-    return step.line !== null ? String(step.line) : '—';
+    return line !== null ? String(line) : '—';
   }
 
   protected stepState(step: ScenarioStep): string {

@@ -1076,6 +1076,54 @@ describe('withStep provenance merging', () => {
       { file: 'scenarios/main.yaml', line: 5, name: 'boot', params: { ms: 100 } },
     ]);
 
+    // Partial failed scenario_step update preserves distinct failed_line.
+    const withFailedLine = applyEvents(
+      withPassedPartial,
+      eventsFrom(3, [
+        {
+          event: 'scenario_step',
+          step: {
+            index: 2,
+            file: 'scenarios/templates/inner.yaml',
+            line: 5,
+            failed_line: 9,
+            kind: 'expect',
+            name: 'check pair',
+            text: 'expect speed',
+            status: 'failed',
+            start_ms: 20,
+            at_ms: 20,
+            end_ms: null,
+            code: 'scenario-failed',
+            message: 'clause failed',
+            call_stack: [
+              { file: 'scenarios/test (cold).yaml', line: 4, name: 'call outer', params: {} },
+            ],
+          },
+        },
+        {
+          event: 'scenario_step',
+          step: {
+            index: 2,
+            line: 5,
+            kind: 'expect',
+            text: 'expect speed',
+            status: 'failed',
+            start_ms: 20,
+            at_ms: 20,
+            end_ms: null,
+            code: 'scenario-failed',
+            message: 'clause failed',
+          },
+        },
+      ]),
+    );
+    expect(withFailedLine.scenario?.steps[1]?.line).toBe(5);
+    expect(withFailedLine.scenario?.steps[1]?.failed_line).toBe(9);
+    expect(withFailedLine.scenario?.steps[1]?.call_stack?.[0]?.file).toBe(
+      'scenarios/test (cold).yaml',
+    );
+
     // A fresh summary clears prior run steps cleanly.
     const nextRun = applySummary(
       withPassedPartial,

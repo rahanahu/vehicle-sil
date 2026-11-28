@@ -301,6 +301,57 @@ describe('<vsil-scenario-result>', () => {
     expect(part.dataset['case']).toBeUndefined();
     expect(part.querySelector<HTMLDivElement>('.vsil-scenario-meta')!.hidden).toBe(true);
   });
+
+  it('prefers distinct failed_line over step line and shows 2-frame nested call_stack with paren filenames', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-scenario-result', front);
+    front.cells.scenario.set({
+      file: 'scenarios/test (cold).yaml',
+      name: 'cold check',
+      status: 'failed',
+      handed_over: false,
+      over_at_ms: 20,
+      timeline_url: null,
+      steps: [
+        {
+          index: 2,
+          file: 'scenarios/templates/inner.yaml',
+          line: 5,
+          failed_line: 9,
+          name: 'check pair',
+          text: 'expect Body.level eq 5; Body.body.speed ge 999',
+          status: 'failed',
+          at_ms: 20,
+          message: 'Body.body.speed ge 999 (line 9)',
+          call_stack: [
+            {
+              file: 'scenarios/test (cold).yaml',
+              line: 4,
+              name: 'call outer',
+              params: { target: 999 },
+            },
+            {
+              file: 'scenarios/templates/outer (stage 1).yaml',
+              line: 5,
+              name: 'call inner',
+              params: { min_speed: 999 },
+            },
+          ],
+        },
+      ],
+    } as never);
+    const item = part.querySelector<HTMLLIElement>('ol > li')!;
+    expect(item.querySelector('small[data-part="source"]')!.textContent).toBe(
+      ' (scenarios/templates/inner.yaml:9)',
+    );
+    const frames = [...item.querySelectorAll('ul[data-part="call-stack"] > li')].map(
+      (li) => li.textContent,
+    );
+    expect(frames).toEqual([
+      'scenarios/test (cold).yaml:4 (call outer) [target=999]',
+      'scenarios/templates/outer (stage 1).yaml:5 (call inner) [min_speed=999]',
+    ]);
+  });
 });
 
 describe('<vsil-timeline>', () => {

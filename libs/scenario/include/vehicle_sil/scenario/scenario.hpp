@@ -166,34 +166,10 @@ struct ScenarioMotion
     std::size_t line = 0; ///< 1-based line of this motion entry (0 if unset)
 };
 
-/// One parameter value captured on a template call frame (call_stack).
-struct SourceParam
-{
-    std::string name;
-    std::string text;
-    bool quoted = false;
-    config::ParamSource source = config::ParamSource::TemplateCall;
-
-    friend bool operator==(const SourceParam&, const SourceParam&) = default;
-};
-
-/// One template call frame enclosing a ScenarioStep, ScenarioOverlay, or ScenarioStepRun (outermost -> immediate).
-struct SourceFrame
-{
-    std::string file;                  ///< caller file path as shown
-    std::size_t line = 0;              ///< 1-based line of the `- template:` call step in `file`
-    std::string name{};                ///< optional human `name:` on that call step, or ""
-    std::vector<SourceParam> params{}; ///< resolved arguments passed to this template call
-
-    friend bool operator==(const SourceFrame&, const SourceFrame&) = default;
-};
-
-/// Formats `stack` as human-readable "called from: ..." lines (innermost caller first), joined by
-/// '\n' with no trailing newline. Each line starts with `line_prefix`. Empty string when `stack` is empty.
-[[nodiscard]] std::string format_call_stack_text(const std::vector<SourceFrame>& stack, std::string_view line_prefix = {});
-
-/// Formats `stack` concisely for a 1-line error ("called from a:1, b:2", innermost caller first).
-[[nodiscard]] std::string format_call_site_inline(const std::vector<SourceFrame>& stack);
+using config::SourceFrame;
+using config::SourceParam;
+using config::format_call_site_inline;
+using config::format_call_stack_text;
 
 /// Optional metadata derived from called templates' `parameters:` definitions for a scenario parameter.
 struct ScenarioParamMeta

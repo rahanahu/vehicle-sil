@@ -80,7 +80,7 @@ Where to change:
 
 | What | Location |
 |---|---|
-| Reading and checking | `libs/scenario/src/scenario_declaration.cpp` (top-level header, `cases:`, `only:`, root `params:`, `read_scenario_declaration()`), `scenario.cpp` (parameters, variants, case selection, steps, `inspect_scenario()`), `scenario_templates.cpp` (step templates, scoping, scoped paths, `call_stack`), `scenario_values.cpp` (variables and values), `scenario_waves.cpp` (waves and points), `scenario_inputs.cpp` (`inputs` and dithers). The class `Reader` is in `scenario_reader.hpp` |
+| Reading and checking | `libs/scenario/src/scenario_declaration.cpp` (top-level header, `cases:`, `only:`, root `params:`, `read_scenario_declaration()`), `scenario.cpp` (parameters, variants, case selection, steps, `inspect_scenario()`), `scenario_conditions.cpp` (unified unbound condition-YAML grammar and catalog binding for `expect`, `wait_until`, and beside-`expect`), `scenario_templates.cpp` (step templates, scoping, scoped paths), `scenario_values.cpp` (variables and values), `scenario_waves.cpp` (waves and points), `scenario_inputs.cpp` (`inputs` and dithers). The class `Reader` is in `scenario_reader.hpp`; structured `SourceFrame` / `Finding::call_stack` live in `libs/config/include/vehicle_sil/config/config.hpp` |
 | Advancing the steps | `libs/scenario/src/scenario_run.cpp` |
 | Why a step failed: the conditions not met and the writes not applied, in the message and in the record (`failed.conditions[]`, `failed.writes[]`) | `libs/scenario/src/scenario_failure.cpp` (`unmet()`, `unmet_values()`, `failed_write()`, `applied_text()`, `during()`) |
 | The functions that compute `ramp` and `wave` values (implementations of `Waveform`) | `libs/scenario/src/scenario_shapes.cpp` |

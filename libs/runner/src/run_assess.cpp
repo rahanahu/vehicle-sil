@@ -763,9 +763,12 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         };
         const auto add_scenario = [&](std::string code, std::string message, std::size_t line,
                                       config::Severity severity = config::Severity::Error,
-                                      std::string file = {}, std::string detail = {}) {
-            out.push_back(config::Finding{severity, std::move(code), std::move(message), line, "", "", std::move(detail),
-                                          file.empty() ? scenario.file : std::move(file)});
+                                      std::string file = {},
+                                      const std::vector<scenario::SourceFrame>* call_stack = nullptr) {
+            out.push_back(config::Finding{severity, std::move(code), std::move(message), line, "", "",
+                                          format_provenance(call_stack),
+                                          file.empty() ? scenario.file : std::move(file),
+                                          call_stack != nullptr ? *call_stack : std::vector<config::SourceFrame>{}});
         };
         for (const scenario::ScenarioStepRun& step : scenario.steps)
         {
@@ -774,7 +777,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                 const std::string what = step.name.empty() ? step.text : "'" + step.name + "' (" + step.text + ")";
                 const std::size_t line = step.failed_line > 0 ? step.failed_line : step.line;
                 add_scenario(step.code, what + ": " + step.message, line, config::Severity::Error, step.file,
-                             format_provenance(&step.call_stack));
+                             &step.call_stack);
             }
         }
         if (scenario.status == scenario::ScenarioStatus::Failed && !scenario.code.empty())
@@ -783,7 +786,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                                         ? scenario.message
                                         : "'" + scenario.failed_name + "': " + scenario.message;
             add_scenario(scenario.code, msg, scenario.failed_line, config::Severity::Error, scenario.failed_file,
-                         format_provenance(&scenario.failed_call_stack));
+                         &scenario.failed_call_stack);
         }
         for (const ScenarioNotObserved& coarse : outcome.scenario.not_observed)
         {
@@ -841,7 +844,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                          // of the run (the result says that the scenario has no verdict).
                          (cutShort || reachedLimit) ? config::Severity::Note : config::Severity::Error,
                          reached != scenario.steps.rend() ? reached->file : std::string{},
-                         format_provenance(reached != scenario.steps.rend() ? &reached->call_stack : nullptr));
+                         reached != scenario.steps.rend() ? &reached->call_stack : nullptr);
         }
     }
     if (!outcome.scenario.timeline.empty() && outcome.scenario.timeline_record &&

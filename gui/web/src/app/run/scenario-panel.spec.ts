@@ -1,7 +1,8 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { ScenarioView } from '@vehicle-sil/gui-client';
+import { FrontResult, RunResult, ScenarioView } from '@vehicle-sil/gui-client';
+import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 
 function scenario(timelineUrl: string | null, extra: Partial<ScenarioView> = {}): ScenarioView {
@@ -334,5 +335,139 @@ describe('ScenarioPanel', () => {
     // Rerun button emits rerun event
     root.querySelector<HTMLButtonElement>('[data-testid="scenario-rerun"]')?.click();
     expect(fixture.componentInstance.reruns).toBe(1);
+  });
+
+  it('displays distinct failed_line instead of step.line and 2-frame nested call_stack with paren filenames', async () => {
+    fixture.componentInstance.scenario.set(
+      scenario(null, {
+        file: 'scenarios/test (cold).yaml',
+        name: 'cold check',
+        status: 'failed',
+        steps: [
+          {
+            index: 2,
+            file: 'scenarios/templates/inner.yaml',
+            line: 5,
+            failed_line: 9,
+            kind: 'expect',
+            name: 'check pair',
+            text: 'expect Body.level eq 5; Body.body.speed ge 999',
+            status: 'failed',
+            start_ms: 20,
+            at_ms: 20,
+            end_ms: null,
+            code: 'scenario-failed',
+            message: 'Body.body.speed ge 999 (line 9)',
+            call_stack: [
+              {
+                file: 'scenarios/test (cold).yaml',
+                line: 4,
+                name: 'call outer',
+                params: { target: 999 },
+              },
+              {
+                file: 'scenarios/templates/outer (stage 1).yaml',
+                line: 5,
+                name: 'call inner',
+                params: { min_speed: 999 },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await fixture.whenStable();
+
+    const root = fixture.nativeElement as HTMLElement;
+    const row = root.querySelector<HTMLTableRowElement>('[data-testid="scenario-step"]')!;
+    expect(row.querySelector('.line')?.textContent?.trim()).toBe(
+      'scenarios/templates/inner.yaml:9',
+    );
+    const stackText =
+      root.querySelector('[data-testid="scenario-step-call-stack"]')?.textContent ?? '';
+    expect(stackText).toContain('scenarios/test (cold).yaml:4');
+    expect(stackText).toContain('scenarios/templates/outer (stage 1).yaml:5');
+  });
+});
+
+@Component({
+  imports: [ResultPanel],
+  template: `<app-result-panel [result]="result()" [outcome]="outcome()" />`,
+})
+class ResultHost {
+  readonly result = signal<RunResult>({
+    file: 'simulation.yaml',
+    result: 'failed',
+    end: 'ended',
+    ok: false,
+    message: 'scenario failed',
+    errors: 1,
+    warnings: 0,
+    notes: 0,
+    simulation: 'ended',
+    interrupted_by: null,
+    timing: null,
+    participants: [],
+    findings: [],
+    check: null,
+    scenario: {
+      file: 'scenarios/test (cold).yaml',
+      name: 'cold check',
+      status: 'failed',
+      over_at_ms: 20,
+      end_ms: null,
+      steps: [
+        {
+          index: 2,
+          file: 'scenarios/templates/inner.yaml',
+          line: 5,
+          failed_line: 9,
+          kind: 'expect',
+          name: 'check pair',
+          text: 'expect Body.level eq 5; Body.body.speed ge 999',
+          status: 'failed',
+          start_ms: 20,
+          at_ms: 20,
+          end_ms: null,
+          code: 'scenario-failed',
+          message: 'Body.body.speed ge 999 (line 9)',
+          call_stack: [
+            {
+              file: 'scenarios/test (cold).yaml',
+              line: 4,
+              name: 'call outer',
+              params: { target: 999 },
+            },
+            {
+              file: 'scenarios/templates/outer (stage 1).yaml',
+              line: 5,
+              name: 'call inner',
+              params: { min_speed: 999 },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  readonly outcome = signal<FrontResult>({
+    end: 'ended',
+    scenario: 'failed',
+    ok: false,
+    message: 'scenario failed',
+  });
+}
+
+describe('ResultPanel', () => {
+  it('shows distinct failed_line and nested call_stack with paren filenames on failed step summary', async () => {
+    await TestBed.configureTestingModule({ imports: [ResultHost] }).compileComponents();
+    const fixture = TestBed.createComponent(ResultHost);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(text).toContain('scenarios/templates/inner.yaml:9');
+    expect(text).not.toContain('scenarios/templates/inner.yaml:5');
+    expect(text).toContain('scenarios/test (cold).yaml:4');
+    expect(text).toContain('scenarios/templates/outer (stage 1).yaml:5');
   });
 });
