@@ -553,6 +553,107 @@ TEST_CASE(the_command_of_one_run_alone_has_the_options_of_the_test)
           std::string::npos);
 }
 
+TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
+{
+    const auto dir = fresh_dir("batch-run-alone-audit");
+    std::filesystem::create_directories(dir / "scn");
+    const std::string cfg =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+        "  - name: Engine\n    command: [missing/engine]\n"
+        "  - name: Dash\n    command: [missing/dash]\n"
+        "  - name: Aux\n    command: [missing/aux]\n    enabled: false\n"
+        "variants:\n  small: {}\n  medium: {}\n";
+    write(dir / "sim.yaml", cfg);
+    write(dir / "-dash 'sim'.yaml", cfg);
+    write(dir / "bridged.yaml", kBridged);
+    write(dir / "scn" / "p 1.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "params: { fill: 1 }\n"
+          "cases:\n  \"c '1'\": {}\n"
+          "steps:\n  - set: { Engine.level: \"${fill}\" }\n");
+    write(dir / "scn" / "other.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "params: { only_other: 2 }\n"
+          "cases:\n  \"c '1'\": {}\n"
+          "steps:\n  - set: { Engine.level: \"${only_other}\" }\n");
+    write(dir / "scn" / "simple.yaml",
+          "vehicle_sil_scenario: 1\n"
+          "steps:\n  - set: { Gateway.level: 1 }\n");
+
+    const auto extract_run_alone = [](const TestReport& rep) -> std::string {
+        const std::string text = format_test_text(rep);
+        const std::string begin = "to see a failed run in full, run it alone: ";
+        const auto from = text.find(begin);
+        CHECK(from != std::string::npos);
+        if (from == std::string::npos)
+        {
+            return {};
+        }
+        return text.substr(from + begin.size(), text.find('\n', from) - from - begin.size());
+    };
+
+    // 1. All accepted test options (including --external-registry) flow from TestOptions::request -> report.given -> run_alone().
+    TestOptions opts;
+    opts.scenarios = {{"scn/p 1.yaml"}, {"scn/other.yaml"}};
+    opts.variants = {"medium"};
+    opts.cases = {"c '1'"};
+    opts.fastest_by_default = true;
+    opts.request.intent.speed.emplace(std::optional<double>{});
+    opts.request.intent.strict = true;
+    opts.request.intent.params = {ParamValue{"fill", "a 'b' $HOME", false, ParamSource::CommandLine, 0, true},
+                                  ParamValue{"only_other", "9", false, ParamSource::CommandLine, 0, true}};
+    opts.request.intent.disable = {"Dash"};
+    opts.request.intent.enable = {"Aux"};
+    opts.request.intent.stop_at_ms = 250;
+    opts.request.intent.late_tolerance_ms = 25;
+    opts.request.intent.time_policy = TimePolicy::Free;
+    opts.request.host.timeout = std::chrono::milliseconds(45000);
+    opts.request.host.describe_timeout = std::chrono::milliseconds(1500);
+    opts.request.host.start_timeout_ms = 12000;
+    opts.request.host.stop_timeout_ms = 4000;
+    opts.request.host.external_registry_uri = "silkit://127.0.0.1:8500";
+
+    const TestReport rep = test_in(dir, "sim.yaml", opts);
+    CHECK(rep.result() == TestResult::Failed);
+    check_text(rep.given.external_registry_uri, "silkit://127.0.0.1:8500");
+    check_text(
+        extract_run_alone(rep),
+        "vehicle_sil_launch run sim.yaml --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
+        "--case 'c '\\''1'\\''' --param 'fill=a '\\''b'\\'' $HOME' --disable Dash --enable Aux --strict "
+        "--stop-at-ms 250 --late-tolerance-ms 25 --participant-start-timeout-ms 12000 "
+        "--participant-stop-timeout-ms 4000 --timeout-ms 45000 --describe-timeout-ms 1500 "
+        "--external-registry silkit://127.0.0.1:8500");
+
+    // 2. IPv6 loopback external registry URI is POSIX-shell quoted so '[' and ']' are not globbed.
+    opts.request.host.external_registry_uri = "silkit://[::1]:8500";
+    const TestReport ipv6 = test_in(dir, "sim.yaml", opts);
+    CHECK(ipv6.result() == TestResult::Failed);
+    CHECK(extract_run_alone(ipv6).find("--external-registry 'silkit://[::1]:8500'") != std::string::npos);
+
+    // 3. A config filename starting with '-' is placed after '--' so `run` does not parse it as an option.
+    const TestReport dash = test_in(dir, "-dash 'sim'.yaml", opts);
+    CHECK(dash.result() == TestResult::Failed);
+    check_text(
+        extract_run_alone(dash),
+        "vehicle_sil_launch run --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
+        "--case 'c '\\''1'\\''' --param 'fill=a '\\''b'\\'' $HOME' --disable Dash --enable Aux --strict "
+        "--stop-at-ms 250 --late-tolerance-ms 25 --participant-start-timeout-ms 12000 "
+        "--participant-stop-timeout-ms 4000 --timeout-ms 45000 --describe-timeout-ms 1500 "
+        "--external-registry 'silkit://[::1]:8500' -- '-dash '\\''sim'\\''.yaml'");
+
+    // 4. Time-locked (role: bridge + default realtime) omits --speed while still preserving --external-registry.
+    TestOptions bridged;
+    bridged.scenarios = {{"scn/simple.yaml"}};
+    bridged.fastest_by_default = true;
+    bridged.request.intent.speed.emplace(std::optional<double>{});
+    bridged.request.host.external_registry_uri = "silkit://localhost:18500";
+    const TestReport locked = test_in(dir, "bridged.yaml", bridged);
+    CHECK(locked.result() == TestResult::Failed);
+    check_text(
+        extract_run_alone(locked),
+        "vehicle_sil_launch run bridged.yaml --scenario scn/simple.yaml --external-registry silkit://localhost:18500");
+}
+
 TEST_CASE(a_test_that_left_runs_out_or_ran_nothing_does_not_just_pass)
 {
     // A run left the launcher's connection open: the rest was not run. No run failed, and yet

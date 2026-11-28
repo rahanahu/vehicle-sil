@@ -63,6 +63,16 @@ std::vector<std::string> extract_registry_events(const std::string& stdout_ndjso
     return uris;
 }
 
+std::string extract_stderr_registry_uri(const std::string& stderr_text)
+{
+    const std::string marker = "[vehicle_sil_launch] registry at ";
+    const std::size_t pos = stderr_text.find(marker);
+    require(pos != std::string::npos, "missing registry announcement in stderr:\n" + stderr_text);
+    const std::size_t start = pos + marker.size();
+    const std::size_t end = stderr_text.find('\n', start);
+    return end == std::string::npos ? stderr_text.substr(start) : stderr_text.substr(start, end - start);
+}
+
 } // namespace
 
 void external_registry(const Options& o)
@@ -73,6 +83,7 @@ void external_registry(const Options& o)
     fs::create_directories(reg_dir);
 
     std::string ext_uri;
+    std::string failed_run_alone_cmd;
     {
         RegistryProcess reg(o.registry, reg_dir);
         ext_uri = reg.uri();
@@ -191,6 +202,37 @@ void external_registry(const Options& o)
                     contains(test_out.standard_output, "\"passed\": 2"),
                 "test passed 2 scenarios:\n" + test_out.standard_output);
 
+        // 3b. Failing `test --external-registry` prints a `run_alone()` command carrying
+        //     `--external-registry`, and executing that exact command connects to the external
+        //     registry on a fresh `/vsil-<16hex>` path and reproduces the failure.
+        write_file(ex / "scenarios" / "fail_ext.yaml",
+                   "vehicle_sil_scenario: 1\n"
+                   "name: fail ext\n"
+                   "steps:\n"
+                   "  - at_ms: 0\n"
+                   "    set: { Engine.engine.throttle: 10 }\n"
+                   "  - at_ms: 50\n"
+                   "    expect: { Engine.engine.speed: { ge: 99999 } }\n");
+        const Captured failed_test = launch(
+            o,
+            {"test", "--external-registry", ext_uri, "simulation.yaml", "--scenarios", "scenarios/fail_ext.yaml"},
+            ex);
+        expect_code(failed_test, 1, "failing test with --external-registry");
+        const std::string test_uri = extract_stderr_registry_uri(lf(failed_test.standard_error));
+        require_scoped_external_uri(test_uri, ext_uri, "failing test");
+        failed_run_alone_cmd = extract_run_alone_command(lf(failed_test.standard_output));
+        require(contains(failed_run_alone_cmd, "--external-registry " + ext_uri),
+                "run_alone() includes --external-registry:\n" + failed_run_alone_cmd);
+
+        const Captured rerun = run_generated_alone_command(o, failed_run_alone_cmd, ex);
+        expect_code(rerun, 1, "executing run_alone() from failing test --external-registry");
+        const std::string rerun_uri = extract_stderr_registry_uri(lf(rerun.standard_error));
+        require_scoped_external_uri(rerun_uri, ext_uri, "run_alone rerun");
+        require(rerun_uri != test_uri,
+                "run_alone() minted a distinct external simulation path: " + rerun_uri + " vs " + test_uri);
+        require(contains(lf(rerun.standard_output), "Engine.engine.speed ge 99999"),
+                "run_alone() reproduced the same scenario failure:\n" + rerun.standard_output);
+
         reg.stop();
     }
 
@@ -207,6 +249,13 @@ void external_registry(const Options& o)
             "unreachable error message gives actionable sil-kit-registry hint:\n" + unreachable.standard_output);
     require(!contains(lf(unreachable.standard_error), "starting Engine"),
             "no child participant started when external registry is unreachable:\n" + unreachable.standard_error);
+
+    // 4b. Re-running the saved `run_alone()` command after the external registry stops fails setup
+    //     (exit 3) instead of silently spawning an in-process registry.
+    const Captured rerun_down = run_generated_alone_command(o, failed_run_alone_cmd, ex);
+    expect_code(rerun_down, 3, "run_alone() fails with exit 3 when external registry is stopped");
+    require(contains(lf(rerun_down.standard_output), "cannot connect to the external registry at " + ext_uri),
+            "run_alone() reports unreachable external registry:\n" + rerun_down.standard_output);
 
     // 5. CLI & configuration conflict usage rejections (exit 4).
     expect_code(launch(o, {"check", "--external-registry", ext_uri, "simulation.yaml"}, ex), 4,

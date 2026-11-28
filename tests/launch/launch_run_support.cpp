@@ -1128,3 +1128,83 @@ fs::path hand_dir(const Options& o, const std::string& part, const std::string& 
 }
 
 std::string out_of(const std::vector<std::string>& lines) { return joined_lines(lines); }
+
+std::string extract_run_alone_command(const std::string& text)
+{
+    const std::string prefix = "to see a failed run in full, run it alone: ";
+    const std::size_t pos = text.find(prefix);
+    require(pos != std::string::npos, "missing run_alone() line in test output:\n" + text);
+    const std::size_t start = pos + prefix.size();
+    const std::size_t end = text.find('\n', start);
+    return end == std::string::npos ? text.substr(start) : text.substr(start, end - start);
+}
+
+Captured run_generated_alone_command(const Options& o, const std::string& cmd, const fs::path& dir, bool add_json)
+{
+    constexpr std::string_view kProgram = "vehicle_sil_launch ";
+    require(cmd.rfind(kProgram, 0) == 0, "run_alone() must start with 'vehicle_sil_launch ': " + cmd);
+#ifdef _WIN32
+    std::vector<std::string> words;
+    std::size_t i = 0;
+    while (i < cmd.size())
+    {
+        while (i < cmd.size() && cmd[i] == ' ')
+        {
+            ++i;
+        }
+        if (i >= cmd.size())
+        {
+            break;
+        }
+        std::string word;
+        while (i < cmd.size() && cmd[i] != ' ')
+        {
+            if (cmd[i] == '\'')
+            {
+                ++i;
+                while (i < cmd.size() && cmd[i] != '\'')
+                {
+                    word.push_back(cmd[i++]);
+                }
+                require(i < cmd.size() && cmd[i] == '\'', "unterminated single quote in command: " + cmd);
+                ++i;
+            }
+            else if (cmd[i] == '\\' && i + 1 < cmd.size())
+            {
+                ++i;
+                word.push_back(cmd[i++]);
+            }
+            else
+            {
+                word.push_back(cmd[i++]);
+            }
+        }
+        words.push_back(std::move(word));
+    }
+    require(words.size() >= 2 && words.front() == "vehicle_sil_launch", "unexpected run_alone() words: " + cmd);
+    words.erase(words.begin());
+    if (add_json)
+    {
+        words.insert(words.begin() + 1, "--json");
+    }
+    return launch(o, words, dir);
+#else
+    std::string quoted = "'";
+    for (const char c : shown_path(o.launch))
+    {
+        quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    quoted += "'";
+    std::string tail = cmd.substr(kProgram.size());
+    if (add_json)
+    {
+        constexpr std::string_view kRun = "run ";
+        require(tail.rfind(kRun, 0) == 0, "run_alone() must start with 'run ': " + cmd);
+        tail.insert(kRun.size(), "--json ");
+    }
+    vehicle_sil::process::CaptureOptions opts;
+    opts.timeout = scaled_timeout(120s);
+    opts.working_directory = dir;
+    return vehicle_sil::process::run_captured("/bin/sh", {"-c", quoted + " " + tail}, opts);
+#endif
+}

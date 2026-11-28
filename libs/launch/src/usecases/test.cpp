@@ -408,7 +408,9 @@ std::string run_alone(const TestReport& report, const TestRun& run)
     // The time lock already selects speed 1. Otherwise reproduce the checked starting speed.
     const bool locked = run.run && run.run->check.time_lock.locked;
     const std::optional<double> speed = run.run && run.run->check.run_timing ? run.run->check.run_timing->speed : std::nullopt;
-    std::string out = "vehicle_sil_launch run " + shell_word(report.file) + (locked ? "" : " --speed " + config::speed_text(speed)) +
+    const bool dash_file = !report.file.empty() && report.file.front() == '-';
+    std::string out = "vehicle_sil_launch run" + (dash_file ? std::string{} : " " + shell_word(report.file)) +
+                      (locked ? "" : " --speed " + config::speed_text(speed)) +
                       (report.given.time_policy == config::TimePolicy::Free ? " --time-policy free" : "") +
                       (run.variant.empty() ? std::string{} : " --variant " + shell_word(run.variant)) + " --scenario " +
                       shell_word(run.scenario) +
@@ -456,6 +458,14 @@ std::string run_alone(const TestReport& report, const TestRun& run)
     if (report.given.describe_timeout)
     {
         out += " --describe-timeout-ms " + std::to_string(report.given.describe_timeout->count());
+    }
+    if (!report.given.external_registry_uri.empty())
+    {
+        out += " --external-registry " + shell_word(report.given.external_registry_uri);
+    }
+    if (dash_file)
+    {
+        out += " -- " + shell_word(report.file);
     }
     return out;
 }
@@ -673,6 +683,7 @@ TestReport test_file(const TestOptions& options)
     {
         report.given.describe_timeout = host.describe_timeout;
     }
+    report.given.external_registry_uri = host.external_registry_uri;
     for (const TestScenario& scenario : options.scenarios)
     {
         report.scenarios.push_back(scenario.shown);
