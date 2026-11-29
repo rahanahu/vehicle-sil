@@ -332,7 +332,7 @@ std::string missing_interface_message(std::string_view name, const std::vector<C
         {
             text += " " + info.name;
         }
-        text += " (--list-channels tells more)";
+        text += " (--list-targets tells more)";
     }
     return text;
 }

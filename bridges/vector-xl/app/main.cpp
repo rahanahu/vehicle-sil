@@ -4,7 +4,7 @@
 // CAN network and a Vector XL CAN channel (Vector Virtual CAN or CAN hardware such as CANcase).
 //
 // Exit codes: 0 stopped normally (Ctrl+C / Ctrl+Break / SIGTERM / console closed) or
-//               --list-channels/--describe/--help done,
+//               --list-targets/--describe/--help done,
 //             1 failed while running: the SIL Kit participant stopped or ended on its own (e.g.
 //               connection lost) or the XL channel stopped working (e.g. device removed),
 //             3 setup failed (XL driver, channel selection, SIL Kit), 4 bad command line.
@@ -172,7 +172,7 @@ int run(const BridgeOptions& options)
     }
 
     // Errors from here on are setup failures that main() reports.
-    if (options.list_channels)
+    if (options.list_targets)
     {
         std::string list;
         try

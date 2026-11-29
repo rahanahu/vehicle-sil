@@ -2,7 +2,7 @@
 //
 // vehicle_sil_launch connections: where each network of a configuration file can be connected on
 // this computer. For each can and ethernet network the launcher asks the network's bridge for its
-// list as JSON (--list-channels --json, --list-interfaces --json; the bridge found as --connect
+// list as JSON (--list-targets --json; the bridge found as --connect
 // finds it, find_tool()) and passes the list on; for a bridge it cannot ask, it makes a list in
 // the same form with the error. It connects to nothing: no SIL Kit, no participant's --describe.
 // Internal; the command and its outputs: docs/simulation-run.md.
@@ -30,7 +30,7 @@ inline constexpr int kTargetsFormat = 1;
 inline constexpr std::chrono::milliseconds kListTimeout{30000};
 
 /// The arguments with which the bridge of `backend` for a network of `kind` lists its targets as
-/// JSON: --list-interfaces --backend <backend> --json (ethernet), --list-channels --json (can);
+/// JSON: --list-targets --backend <backend> --json (ethernet), --list-targets --json (can);
 /// none for LIN.
 [[nodiscard]] std::vector<std::string> list_arguments(NetworkKind kind, std::string_view backend);
 

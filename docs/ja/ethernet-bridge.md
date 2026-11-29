@@ -24,7 +24,7 @@ Linux で、PC の中の TAP デバイスに接続する手順です。先に作
 
 | 手順 | すること | 確認 |
 |---|---|---|
-| 1 | 自分のユーザーを所有者にして TAP デバイスを作り、up にします。 | `--list-interfaces` に `vsil0  Ethernet, up, disconnected` と表示されます（TAP デバイスは、プログラムが開くまで carrier がありません）。 |
+| 1 | 自分のユーザーを所有者にして TAP デバイスを作り、up にします。 | `--list-targets` に `vsil0  Ethernet, up, disconnected` と表示されます（TAP デバイスは、プログラムが開くまで carrier がありません）。 |
 | 2 | SIL Kit の registry を起動します。 | registry が `silkit://127.0.0.1:8500` で待ち受けます。 |
 | 3 | 別の端末でブリッジを起動します。 | `bridging SIL Kit network ...` の行が表示されます。 |
 | 4 | Ctrl+C で止めます。 | `stopping`、統計、`stopped` の順に表示され、終了コード 0 で終わります。 |
@@ -34,7 +34,7 @@ Linux で、PC の中の TAP デバイスに接続する手順です。先に作
 ```sh
 sudo ip tuntap add dev vsil0 mode tap user $USER
 sudo ip link set vsil0 up
-vehicle_sil_ethernet_bridge --list-interfaces
+vehicle_sil_ethernet_bridge --list-targets
 ```
 
 手順 2 のコマンドです。
@@ -82,10 +82,10 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 
 ### ネットワークのアダプターに接続する（Windows）
 
-先に Npcap をインストールします（「[`npcap` と `pcap`](#npcap-と-pcap)」）。`--interface` の名前は、`--list-interfaces` が表示するとおりに書きます。
+先に Npcap をインストールします（「[`npcap` と `pcap`](#npcap-と-pcap)」）。`--interface` の名前は、`--list-targets` が表示するとおりに書きます。
 
 ```bat
-vehicle_sil_ethernet_bridge --list-interfaces
+vehicle_sil_ethernet_bridge --list-targets
 vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH1 --backend npcap --interface "Ethernet 2" ^
     --ethertype 0x88b5
 ```
@@ -93,7 +93,7 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 ## 引数
 
 ```
-vehicle_sil_ethernet_bridge --list-interfaces [--backend <backend>] [--json]
+vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]
 vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] --interface <name> [options]
 vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --interface <name> [options]
 ```
@@ -103,7 +103,6 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--registry-uri <uri>` | SIL Kit の registry のアドレスです（必須）。 |
 | `--network <name>` | SIL Kit の Ethernet ネットワークの名前です（必須。既定の名前はありません）。 |
 | `--name <name>` | participant の名前です（既定 `EthernetBridge`）。 |
-| `--participant <name>` | `--name` と同じです（どちらか 1 つを書きます）。 |
 | `--start-timeout-ms <ms>` | SIL Kit で participant が Running になるのを待つ上限です（1〜10^12、既定 15000）。なれなければ終了コード 3 で終わります。 |
 | `--stats-every-ms <ms>` | 動いている間にも統計の行を出します。最初の間隔で 1 回、その後は数が変わった間隔ごとに出します（100〜3600000）。指定しなければ、止まるときに 1 回だけです（「[統計](#統計)」）。 |
 | `--describe` | ブリッジが何かを JSON で標準出力に書いて終わります（「[設定ファイルから起こす](#設定ファイルから起こす)」を参照）。 |
@@ -119,8 +118,8 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--tap-create` | TAP デバイスを、ブリッジが動く間だけ作ります（`tap` だけ）。 |
 | `--no-mac-guard` | MAC のルール（「[ループの防止](#ループの防止macsidetable)」）を使いません。 |
 | `--mac-table-size <n>` | MAC テーブルの大きさです（16〜65536、既定 1024）。 |
-| `--list-interfaces` | バックエンドのインターフェースの一覧を表示して終わります（ほかの引数は不要です。「[インターフェースの一覧](#インターフェースの一覧--list-interfaces)」）。 |
-| `--json` | `--list-interfaces` と一緒のときだけ使えます。一覧を JSON で標準出力に書きます。プログラムが読むためのものです（「[一覧の JSON](#一覧の-json--json)」）。 |
+| `--list-targets` | バックエンドのインターフェースの一覧を表示して終わります（ほかの引数は不要です。「[インターフェースの一覧](#インターフェースの一覧--list-targets)」）。 |
+| `--json` | `--list-targets` と一緒のときだけ使えます。一覧を JSON で標準出力に書きます。プログラムが読むためのものです（「[一覧の JSON](#一覧の-json--json)」）。 |
 | `--help` | 使い方を表示します。 |
 
 引数ごとの補足です。
@@ -129,8 +128,8 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 - `--promiscuous` も `--no-promiscuous` もなければ、インターフェースが受け付けるならプロミスキャスで、受け付けなければ警告を 1 つ出してプロミスキャスなしで動きます（「[プロミスキャス](#プロミスキャス)」）。
 - `--backend` の `tap` は PC の中の仮想のインターフェース、ほかは物理のアダプターにフレームが出うるものとして扱います。`tap`、`packet`、`pcap` は Linux、`npcap` は Windows で使えます。
 - `--max-frame-bytes` の下限が 60 なのは、SIL Kit が 60 バイトより短いフレームを渡さないためです。
-- `--backend` がなければ、OS のバックエンドを使います。Linux では `packet`、Windows では `npcap` です。`--list-interfaces` の一覧とブリッジ本体は、同じバックエンドを使います。
-- `--list-interfaces` に `--backend npcap` か `--backend pcap` を付けると、pcap のライブラリが返す一覧を表示します。
+- `--backend` がなければ、OS のバックエンドを使います。Linux では `packet`、Windows では `npcap` です。`--list-targets` の一覧とブリッジ本体は、同じバックエンドを使います。
+- `--list-targets` に `--backend npcap` か `--backend pcap` を付けると、pcap のライブラリが返す一覧を表示します。
 - Windows では、引数をワイド文字のコマンドラインから UTF-8 で読みます。そのため、`--name`、`--network`、`--interface` に ASCII 以外の文字を使えます。
 
 物理のアダプターにフレームが出うるバックエンド（`packet`、`npcap`、`pcap`）では、`--backend` で指定しても既定でも、何を通すか（`--ethertype`、`--src-mac`、`--all-frames` のどれか）の指定が必須です。指定がないと、バックエンドの名前を入れた次のエラーになります。
@@ -167,7 +166,7 @@ veth のペアをケーブルの代わりにします。ブリッジが一方の
 
 | 手順 | すること | 見えるもの |
 |---|---|---|
-| 1 | veth のペアを作り、両端を up にします。 | `vehicle_sil_ethernet_bridge --list-interfaces` に、`vsil0` と `vsil1` が `Ethernet, up, connected` で出ます。 |
+| 1 | veth のペアを作り、両端を up にします。 | `vehicle_sil_ethernet_bridge --list-targets` に、`vsil0` と `vsil1` が `Ethernet, up, connected` で出ます。 |
 | 2 | ブリッジに `CAP_NET_RAW` を与えます（「[`packet`](#packet)」）。 | 何も出ません。 |
 | 3 | 別の端末で、もう一方の端を見ます。 | `tcpdump` が待ちます。 |
 | 4 | 例を速さ 1、`--connect ETH=vsil0` で実行します。 | `outside: ETH -> vsil0 (bridge.ETH)` の行、参加者の表に `stopped (SIGTERM), exit code 0` の `bridge.ETH`、`passed: 0 errors, 0 warnings, 0 notes` が出ます。 |
@@ -180,7 +179,7 @@ veth のペアをケーブルの代わりにします。ブリッジが一方の
 sudo ip link add vsil0 type veth peer name vsil1
 sudo ip link set vsil0 up
 sudo ip link set vsil1 up
-build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge --list-interfaces
+build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge --list-targets
 sudo setcap cap_net_raw+ep build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge
 ```
 
@@ -350,9 +349,9 @@ nothing has come from a device on packet 'enp3s0' (network interface) in the 10 
 interface 'vsil0' is down: no frame passes until it is up. Bring it up with 'sudo ip link set vsil0 up'.
 ```
 
-### インターフェースの一覧（`--list-interfaces`）
+### インターフェースの一覧（`--list-targets`）
 
-`--list-interfaces` は、バックエンドのインターフェースを表示します。`packet`（Linux の既定）と `tap` では、この PC のインターフェースを、イーサネットかどうかと up かどうかを付けて表示します。
+`--list-targets` は、バックエンドのインターフェースを表示します。`packet`（Linux の既定）と `tap` では、この PC のインターフェースを、イーサネットかどうかと up かどうかを付けて表示します。
 
 ```
 interfaces of this computer (--backend packet and --backend pcap take the Ethernet ones; --backend tap takes a TAP device):
@@ -382,7 +381,7 @@ interfaces Npcap offers (Npcap version 1.80, based on libpcap version 1.10.5); -
 
 #### 一覧の JSON（`--json`）
 
-`--list-interfaces --json` は、同じ一覧を bridge-contract.md の「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形で書きます。ここには違う所と例を書きます。
+`--list-targets --json` は、同じ一覧を bridge-contract.md の「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形で書きます。ここには違う所と例を書きます。
 
 ```json
 {
@@ -520,8 +519,8 @@ cannot open /dev/net/tun: No such file or directory. The kernel's TUN/TAP driver
 開けないときのメッセージです（終了コード 3）。
 
 ```
-no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-interfaces).
-interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. Choose an Ethernet interface (run --list-interfaces).
+no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-targets).
+interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. Choose an Ethernet interface (run --list-targets).
 cannot open a packet socket on 'enp3s0': Operation not permitted. A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once, or run as root.
 interface 'wlp2s0' does not accept promiscuous mode (Operation not supported), and --promiscuous asks for it: leave out --promiscuous to let the bridge run without it (it then says so).
 ```
@@ -586,7 +585,7 @@ Windows での DLL の探し方は、次のとおりです。
 | 名前 | 例 | 使える OS |
 |---|---|---|
 | pcap の名前 | Linux はインターフェースの名前そのもの、Windows は `\Device\NPF_{...}` | Linux、Windows |
-| ネットワーク接続の名前（`--list-interfaces` の行の先頭） | `Ethernet 2` | Windows |
+| ネットワーク接続の名前（`--list-targets` の行の先頭） | `Ethernet 2` | Windows |
 | アダプターの識別子 | `{4D36E972-...}` | Windows |
 
 - アダプターの識別子は、波括弧があってもなくても、大文字でも小文字でもかまいません。
@@ -626,14 +625,14 @@ Windows での DLL の探し方は、次のとおりです。
 | アダプターがなくなったとき | ライブラリの読み取りが失敗したときにだけ分かります。 |
 | 自分が送信したフレーム | ブリッジに戻りません（`ExternalLink::echoes_own_transmissions()` は false）。 |
 | 無効にしたアダプター | Npcap の一覧に出ないので、`--interface` に書くと「ない」のエラー（`no interface ...`）になります。 |
-| 「管理者だけ」の Npcap を、管理者として動いていないプロセスが使うとき | Windows が昇格を求める画面（UAC）を表示し、答えるまでブリッジは止まったままです（`--list-interfaces` も同じ）。Npcap を開く前に、ブリッジはそのことを 1 行で言います: `Npcap was installed for administrators only: Windows asks to allow it (an elevation prompt, UAC), and the bridge waits for the answer`（`--list-interfaces` では標準エラー出力）。 |
+| 「管理者だけ」の Npcap を、管理者として動いていないプロセスが使うとき | Windows が昇格を求める画面（UAC）を表示し、答えるまでブリッジは止まったままです（`--list-targets` も同じ）。Npcap を開く前に、ブリッジはそのことを 1 行で言います: `Npcap was installed for administrators only: Windows asks to allow it (an elevation prompt, UAC), and the bridge waits for the answer`（`--list-targets` では標準エラー出力）。 |
 | VLAN タグつきのフレーム | 通るかは、アダプターのドライバーとその設定で決まります（ブリッジも Npcap も、タグを変えません）。 |
 
 自分が送信したフレーム: Npcap は、アダプターを開いたソフトに、そのソフト自身が送信したフレームも渡します。ブリッジは、それを渡さない指定（`pcap_open()` の `PCAP_OPENFLAG_NOCAPTURE_LOCAL`）でアダプターを開きます。同じアダプターを開いているほかのソフトが送信したフレームは受信します。`pcap_open` のない `wpcap.dll` は、読み込むときに拒否します（下のメッセージ）。
 
 無効にしたアダプター: エラーは「down」ではなく「ない」になります。このエラーメッセージは、無効のアダプターが一覧に出ないことを示します。
 
-「管理者だけ」の Npcap: 昇格を求める画面を閉じるか拒否すると、一覧には `\Device\NPF_Loopback` しか出ず、アダプターは「ない」のエラーになります。Npcap は権限がないとは返さないので、ブリッジは、一覧にネットワークのアダプターが 1 つもないときに、`--list-interfaces` の一覧の最後の行と、「ない」のエラーメッセージの冒頭（`vehicle_sil_launch` が引用しても残る位置）でこの場合を挙げます（下のメッセージ）。昇格を求める画面で Npcap を許可するか、管理者として起動したコンソールから動かすか、Npcap をその制限なしでインストールし直します。
+「管理者だけ」の Npcap: 昇格を求める画面を閉じるか拒否すると、一覧には `\Device\NPF_Loopback` しか出ず、アダプターは「ない」のエラーになります。Npcap は権限がないとは返さないので、ブリッジは、一覧にネットワークのアダプターが 1 つもないときに、`--list-targets` の一覧の最後の行と、「ない」のエラーメッセージの冒頭（`vehicle_sil_launch` が引用しても残る位置）でこの場合を挙げます（下のメッセージ）。昇格を求める画面で Npcap を許可するか、管理者として起動したコンソールから動かすか、Npcap をその制限なしでインストールし直します。
 
 VLAN タグ: ドライバーが、既定の設定では、VLAN タグつきのフレームを渡さないことがあります。ドライバーの優先度と VLAN の処理を無効にすると受信できますが、今度は、ブリッジが送信したフレームから外側のタグが 1 つ外れて出ることがあります。そのときも送信は成功を返し、統計にも警告にも出ません。VLAN タグを使う前に、そのアダプターで両方向を確認してください。
 
@@ -652,9 +651,9 @@ libpcap does not tell when frames arrive on interface 'va': the bridge finds the
 ライブラリが使えないときのメッセージです（終了コード 3。SIL Kit に接続する前に出力します）。
 
 ```
-Npcap is not installed: cannot load C:\Windows\System32\Npcap\wpcap.dll (Windows error 126). Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-interfaces.
+Npcap is not installed: cannot load C:\Windows\System32\Npcap\wpcap.dll (Windows error 126). Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-targets.
 libpcap is not installed: cannot load libpcap.so.1 or libpcap.so.0.8 (libpcap.so.0.8: cannot open shared object file: No such file or directory). libpcap is not part of vehicle-sil: install your distribution's package (Debian and Ubuntu: 'sudo apt install libpcap0.8'; Fedora: 'sudo dnf install libpcap'), or use --backend packet, which needs no library.
-C:\Windows\System32\Npcap\wpcap.dll (WinPcap version 4.1.3) lacks the function pcap_set_immediate_mode, which the bridge needs: it is too old, or it is not Npcap. Install a current one. Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-interfaces.
+C:\Windows\System32\Npcap\wpcap.dll (WinPcap version 4.1.3) lacks the function pcap_set_immediate_mode, which the bridge needs: it is too old, or it is not Npcap. Install a current one. Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-targets.
 ```
 
 3 つ目は、足りない関数が 1 つのときの形です。`pcap_open` が足りないときも、関数の名前が変わるだけで同じ文です。
@@ -662,14 +661,14 @@ C:\Windows\System32\Npcap\wpcap.dll (WinPcap version 4.1.3) lacks the function p
 開けないときのメッセージです（終了コード 3）。
 
 ```
-no interface 'Ethernet 9' for --backend npcap. Interfaces Npcap offers here: "Ethernet 2", Ethernet (run --list-interfaces --backend npcap). Npcap does not offer an adapter that is disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter of a Hyper-V external switch: give the switch's adapter, "vEthernet (<switch>)", as --interface instead.
-no interface 'Ethernet 2' for --backend npcap: Npcap offers no network adapter here (only \Device\NPF_Loopback). If Npcap was installed for administrators only, allow it in the elevation prompt (UAC) that Windows shows when the bridge starts, run the bridge from a console started as administrator, or install Npcap again without that limit. Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-interfaces --backend npcap).
+no interface 'Ethernet 9' for --backend npcap. Interfaces Npcap offers here: "Ethernet 2", Ethernet (run --list-targets --backend npcap). Npcap does not offer an adapter that is disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter of a Hyper-V external switch: give the switch's adapter, "vEthernet (<switch>)", as --interface instead.
+no interface 'Ethernet 2' for --backend npcap: Npcap offers no network adapter here (only \Device\NPF_Loopback). If Npcap was installed for administrators only, allow it in the elevation prompt (UAC) that Windows shows when the bridge starts, run the bridge from a console started as administrator, or install Npcap again without that limit. Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-targets --backend npcap).
 'Ethernet' is the name of 2 interfaces for --backend npcap: \Device\NPF_{4D36E972-E325-11CE-BFC1-08002BE10318}, \Device\NPF_{0A1B2C3D-0000-1111-2222-333344445555}. Give one of these names as --interface instead.
-interface 'any' is not Ethernet (pcap link type 113): --backend pcap carries Ethernet frames only. Choose an Ethernet interface (run --list-interfaces --backend pcap).
+interface 'any' is not Ethernet (pcap link type 113): --backend pcap carries Ethernet frames only. Choose an Ethernet interface (run --list-targets --backend pcap).
 cannot open 'enp3s0' with libpcap (pcap_activate: result -8, socket: Operation not permitted). A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once, or run as root.
 cannot open 'va' with libpcap (pcap_activate: result -9, va: That device is not up). The interface is down: bring it up with 'sudo ip link set va up'.
-cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-interfaces --backend npcap to see whether Npcap still offers the adapter.
-cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-interfaces --backend npcap to see whether Npcap still offers the adapter. The adapter may not accept promiscuous mode: try without --promiscuous.
+cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-targets --backend npcap to see whether Npcap still offers the adapter.
+cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-targets --backend npcap to see whether Npcap still offers the adapter. The adapter may not accept promiscuous mode: try without --promiscuous.
 interface 'va' does not accept promiscuous mode (result 2, not supported), and --promiscuous asks for it: leave out --promiscuous to let the bridge run without it (it then says so), or use an adapter that accepts promiscuous mode (a wired one usually does).
 this user may not open 'va' in promiscuous mode with libpcap (result -11, the reason the library gives), and --promiscuous asks for it: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once or run as root, or leave out --promiscuous to let the bridge run without it (it then says so).
 ```
@@ -704,7 +703,7 @@ Windows には TAP デバイスに当たるバックエンドがありません�
 --backend tap cannot be used here: vehicle_sil_ethernet_bridge has no backend for this operating system (tap, packet and pcap are for Linux; npcap is for Windows). Run the bridge on a Linux or Windows computer that reaches the same SIL Kit registry.
 ```
 
-3 つ目は Linux でも Windows でもない OS のメッセージで、そこでは `--list-interfaces` も同じ理由（`there is no interface to list here: ...`）で、終了コード 3 で終わります。
+3 つ目は Linux でも Windows でもない OS のメッセージで、そこでは `--list-targets` も同じ理由（`there is no interface to list here: ...`）で、終了コード 3 で終わります。
 
 ## 統計
 
@@ -960,7 +959,7 @@ packet ソケットと pcap のライブラリは、オプションに `promiscu
 `pcap_link.hpp` の外部リンク:
 
 - 作るときにライブラリを読み込み、なければ `LinkError`（`LibraryMissing`）を投げます。インターフェースを開くのは `start()` です。
-- `pcap_interface_list()` は、`--list-interfaces` の文を返します。
+- `pcap_interface_list()` は、`--list-targets` の文を返します。
 - `PcapLinkOptions::library` が空なら PC にインストールされているライブラリ、空でなければそのファイルを読み込みます。テストがフェイクのライブラリを渡すための引数で、実行ファイルは空を渡します。
 
 テスト用のフェイクの外部リンクは `tests/eth_link/fake_link`（`FakeLink` と、フェイクの外部リンクどうしを接続する `FakeSegment`）です。受信スレッドを持ち、送信の詰まり、取りこぼし、`Fault`、リンクの up と down、自分が送信したフレームが戻るインターフェースを模擬します。
@@ -1030,8 +1029,8 @@ packet ソケットと pcap のライブラリは、オプションに `promiscu
 - タグなし、VLAN タグ 1 つ、タグ 2 つのフレームが、タグを保ったまま両方向に通る。
 - 同じインターフェースの別のソケットが送信したフレームを、SIL Kit 側の相手が受信する。`ext_from_devices` に数える（libpcap はここで送信したことを伝えない）。インターフェースのアドレスと、名前空間のほかのインターフェースのアドレスからのフレームは数えない。
 - ブリッジが送信したフレームがブリッジに戻らない。
-- `--promiscuous`、`--list-interfaces`、リンクの up と down の監視の行。
-- 同じインターフェースの `packet` のブリッジ。2 つが使用中の印で互いを見つけ（`shared`、`peers`、警告）、`--list-interfaces` がインターフェースを 2 つのブリッジが使っていると言い、2 つ目が止まると 1 つ目の `shared` が 0 に戻ります。
+- `--promiscuous`、`--list-targets`、リンクの up と down の監視の行。
+- 同じインターフェースの `packet` のブリッジ。2 つが使用中の印で互いを見つけ（`shared`、`peers`、警告）、`--list-targets` がインターフェースを 2 つのブリッジが使っていると言い、2 つ目が止まると 1 つ目の `shared` が 0 に戻ります。
 - 開けないときのメッセージ（ない、イーサネットでない、down、権限を落としたとき）。
 - CI は Ubuntu のパッケージ `libpcap0.8` の libpcap で同じテストを実行し、スキップしたら失敗にします（`VEHICLE_SIL_REQUIRE_ETHERNET_NETNS=1`）。
 
@@ -1119,7 +1118,7 @@ Linux:
 |---|---|---|
 | `eth_link.*` | 全部 | MAC アドレス、フィルター、MAC テーブル、フェイクの外部リンク |
 | `ethernet_bridge.*` | 全部 | フェイクのコントローラーとフェイクの外部リンクでの転送、統計・監視・リンクの行、引数のエラーの文言 |
-| `eth_link.os_link_*` | 全部 | OS の外部リンクが開けないときのメッセージと種類、`--list-interfaces` の表示 |
+| `eth_link.os_link_*` | 全部 | OS の外部リンクが開けないときのメッセージと種類、`--list-targets` の表示 |
 | `ethernet_bridge.app_*` | 全部 | OS ごとに使えるバックエンドと使えないときのメッセージ、起動の 1 行、プロミスキャスのヒント |
 | `ethernet_bridge.integration.*` | 全部 | フェイクの外部リンクをリンクした実行ファイルを、プロセスとして動かしたときの動作 |
 | `eth_link.pcap_*` | 全部 | pcap の外部リンクのメッセージ、開き方、名前の一致、一覧、フェイクのライブラリでの送受信と失敗 |
@@ -1149,7 +1148,7 @@ Linux:
 実行ファイルにフェイクの外部リンクをリンクしたもの（`vehicle_sil_ethernet_bridge_on_fake`。`tests/ethernet_bridge/fake_link_factory.cpp`）を、registry と SIL Kit 側の相手と一緒に、プロセスとして動かします。相手は `eth_bridge_it_peer` で、SIL Kit の `IEthernetController` を直接使います。
 
 - 確認するのは、往復と統計、起動の 1 行、引数のエラー（4）、開けないインターフェース（3）、`Fault`（1）、止める要求（統計、`stopped`、0）です。
-- `device-shared` は、`fake0` に 2 つのブリッジを起こします。偽のデバイスの既定のスコープ（プロセスごと。同時に走る試験が互いを見つけないため）では、互いを見つけません。同じスコープ（`VEHICLE_SIL_FAKE_DEVICE_SCOPE`）では、2 つ目が起動のときに 1 つ目を見つけ、1 つ目は動いている間に 2 つ目を見つけて警告し、両方が動き続け、`--list-interfaces --json` は `fake0` を 2 つのブリッジが使っていると言い、1 つ目が終わると 2 つ目の `shared` が 0 に戻ります。
+- `device-shared` は、`fake0` に 2 つのブリッジを起こします。偽のデバイスの既定のスコープ（プロセスごと。同時に走る試験が互いを見つけないため）では、互いを見つけません。同じスコープ（`VEHICLE_SIL_FAKE_DEVICE_SCOPE`）では、2 つ目が起動のときに 1 つ目を見つけ、1 つ目は動いている間に 2 つ目を見つけて警告し、両方が動き続け、`--list-targets --json` は `fake0` を 2 つのブリッジが使っていると言い、1 つ目が終わると 2 つ目の `shared` が 0 に戻ります。
 - `backend-not-here` は本物の実行ファイルで、その OS で使えないバックエンドのメッセージと、pcap の一覧を確認します。一覧は、その PC にライブラリがあれば一覧、なければインストールの方法のメッセージです。
 
 ### `eth_link.pcap_*` と `ethernet_bridge.integration.pcap-*`

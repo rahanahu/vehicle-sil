@@ -1251,6 +1251,51 @@ class PackageVerifyChecksTest(unittest.TestCase):
                         finally:
                             step_bad.close()
 
+    def test_check_bridge_alone_and_socketcan_use_list_targets(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run_json(step_self, command, env, codes=(0,)):
+            cmd = [str(c) for c in command]
+            recorded.append(cmd)
+            if "--describe" in cmd:
+                if "ethernet" in cmd[0]:
+                    return {
+                        "vehicle_sil": "0.7.0",
+                        "name": "bridge.ETH",
+                        "networks": [{"name": "ETH", "kind": "ethernet"}],
+                    }
+                return {
+                    "vehicle_sil": "0.7.0",
+                    "name": "bridge.CAN",
+                    "networks": [{"name": "CAN", "kind": "can"}],
+                }
+            if "ethernet" in cmd[0]:
+                backend = cmd[cmd.index("--backend") + 1] if "--backend" in cmd else "packet"
+                return {"vehicle_sil_targets": 1, "tool": "vehicle_sil_ethernet_bridge", "backend": backend, "targets": [], "error": None}
+            return {"vehicle_sil_targets": 1, "tool": "vehicle_sil_socketcan_bridge", "backend": None, "targets": [], "error": None}
+
+        step = pkg_common.Step("test", "bridges")
+        try:
+            with (
+                mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+                mock.patch.object(pkg_common, "WINDOWS", False),
+                mock.patch.object(pkg_common, "run_json", fake_run_json),
+            ):
+                eth_note = pkg_verify.check_bridge_alone(step, Path("vehicle_sil_ethernet_bridge"), "0.7.0")
+                can_note = pkg_verify.check_socketcan_bridge_alone(step, Path("vehicle_sil_socketcan_bridge"), "0.7.0")
+        finally:
+            step.close()
+
+        self.assertIn("--list-targets --json", eth_note)
+        self.assertIn("--list-targets --json", can_note)
+        list_cmds = [cmd for cmd in recorded if "--describe" not in cmd]
+        self.assertEqual(len(list_cmds), 3)
+        for cmd in list_cmds:
+            self.assertIn("--list-targets", cmd)
+            self.assertIn("--json", cmd)
+            self.assertNotIn("--list-interfaces", cmd)
+            self.assertNotIn("--list-channels", cmd)
+
 
 class PackageModularizationTest(unittest.TestCase):
     def setUp(self) -> None:

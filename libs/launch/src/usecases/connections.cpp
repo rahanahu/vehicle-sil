@@ -469,9 +469,9 @@ std::vector<std::string> list_arguments(NetworkKind kind, std::string_view backe
     switch (kind)
     {
     case NetworkKind::Ethernet:
-        return {"--list-interfaces", "--backend", std::string(backend), "--json"};
+        return {"--list-targets", "--backend", std::string(backend), "--json"};
     case NetworkKind::Can:
-        return {"--list-channels", "--json"};
+        return {"--list-targets", "--json"};
     case NetworkKind::Lin:
         break;
     }

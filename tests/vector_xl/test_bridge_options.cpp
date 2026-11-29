@@ -51,7 +51,7 @@ std::vector<XlChannelInfo> sample_channels()
 
 TEST_CASE(options_full_command_line)
 {
-    const auto options = parse({"--registry-uri", "silkit://127.0.0.1:8500", "--participant", "Bridge1", "--network",
+    const auto options = parse({"--registry-uri", "silkit://127.0.0.1:8500", "--name", "Bridge1", "--network",
                                 "CAN2", "--xl-target", "physical", "--xl-channel", "2", "--bitrate", "500000",
                                 "--rx-queue-size", "1024", "--tx-timeout-ms", "200", "--bus-off-restart-ms", "0"});
     CHECK(options.registry_uri == std::string("silkit://127.0.0.1:8500"));
@@ -65,7 +65,7 @@ TEST_CASE(options_full_command_line)
     CHECK(options.tx_timeout == std::optional<std::chrono::milliseconds>(std::chrono::milliseconds(200)));
     CHECK(options.bus_monitor);
     CHECK(options.bus_off_restart == std::optional<std::chrono::milliseconds>(std::chrono::milliseconds(0)));
-    CHECK(!options.list_channels);
+    CHECK(!options.list_targets);
 }
 
 TEST_CASE(options_defaults_and_special_modes)
@@ -80,7 +80,7 @@ TEST_CASE(options_defaults_and_special_modes)
     CHECK(!options.tx_timeout.has_value());
 
     CHECK(!parse({"--registry-uri", "u", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--no-bus-monitor"}).bus_monitor);
-    CHECK(parse({"--list-channels"}).list_channels); // needs nothing else, not even --network
+    CHECK(parse({"--list-targets"}).list_targets); // needs nothing else, not even --network
     CHECK(parse({"--help"}).help);
 }
 
@@ -119,6 +119,9 @@ TEST_CASE(options_reject_bad_command_lines)
     CHECK(usage_error({"--registry-uri", "u", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--bus-off-restart-ms", "60001"}));
     CHECK(usage_error({"--registry-uri", "u", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--tx-timeout-ms", "60001"}));
     CHECK(usage_error({"--registry-uri", "u", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--unknown", "1"}));
+    CHECK(vehicle_sil::unit::throws_with<BridgeUsageError>([&] { (void)parse({"--list-channels"}); }, "unknown option: --list-channels"));
+    CHECK(vehicle_sil::unit::throws_with<BridgeUsageError>([&] { (void)parse({"--participant"}); }, "unknown option: --participant"));
+    CHECK(vehicle_sil::unit::throws_with<BridgeUsageError>([&] { (void)parse({"--bogus"}); }, "unknown option: --bogus"));
     CHECK(usage_error({"--registry-uri"}));
     CHECK(usage_error({"positional"}));
 }
@@ -192,8 +195,9 @@ TEST_CASE(options_name_describe_and_start_timeout)
     CHECK(!named.describe);
     CHECK(parse({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1"}).start_timeout ==
           std::chrono::milliseconds(15000));
-    CHECK(usage_error({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--name", "A",
-                       "--participant", "B"}));
+    CHECK(usage_error({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--participant",
+                       "B"}));
+    CHECK(usage_error({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--name", ""}));
     CHECK(usage_error({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1",
                        "--start-timeout-ms", "0"}));
     CHECK(usage_error({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1",
@@ -206,8 +210,9 @@ TEST_CASE(options_name_describe_and_start_timeout)
     CHECK(described.registry_uri.empty());
     CHECK(described.network == std::string("VehicleCAN"));
     CHECK(usage_error({"--describe", "--network", "CAN", "--xl-target", "virtual"}));
-    CHECK(parse({"--list-channels", "--json"}).list_channels); // the list forms need no --network
-    CHECK(usage_error({"--describe", "--list-channels"}));
+    CHECK(parse({"--list-targets", "--json"}).list_targets); // the list forms need no --network
+    CHECK(usage_error({"--describe", "--list-targets"}));
+    CHECK(usage_error({"--list-channels", "--json"}));
 }
 
 TEST_CASE(options_stats_every_is_how_often_the_statistics_line_comes_while_running)
@@ -236,15 +241,15 @@ TEST_CASE(options_stats_every_is_how_often_the_statistics_line_comes_while_runni
     CHECK(bridge_usage().find("--stats-every-ms <ms>") != std::string::npos);
 }
 
-TEST_CASE(options_json_is_for_list_channels_only)
+TEST_CASE(options_json_is_for_list_targets_only)
 {
-    const auto list = parse({"--list-channels", "--json"});
-    CHECK(list.list_channels);
+    const auto list = parse({"--list-targets", "--json"});
+    CHECK(list.list_targets);
     CHECK(list.json);
-    CHECK(!parse({"--list-channels"}).json);
+    CHECK(!parse({"--list-targets"}).json);
     const auto json_alone = [](std::vector<std::string_view> args) {
         return vehicle_sil::unit::throws_with<BridgeUsageError>([&] { (void)parse(std::move(args)); },
-                                                                "--json is for --list-channels: it writes the list as JSON");
+                                                                "--json is for --list-targets: it writes the list as JSON");
     };
     CHECK(json_alone({"--json"}));
     CHECK(json_alone({"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1", "--json"}));

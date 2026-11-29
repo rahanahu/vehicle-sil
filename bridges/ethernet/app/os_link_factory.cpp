@@ -22,7 +22,7 @@ namespace {
 
 /// Npcap installed for administrators only holds the bridge at Windows' elevation prompt (UAC) until
 /// it is answered, and says nothing itself: one line before Npcap is opened says why the bridge
-/// waits. `stream`: stdout while running (a line like the others), stderr for --list-interfaces
+/// waits. `stream`: stdout while running (a line like the others), stderr for --list-targets
 /// (stdout holds the list). Not for a library the tests name (pcap_library() not empty).
 void tell_if_npcap_asks_for_elevation(Backend backend, std::FILE* stream)
 {

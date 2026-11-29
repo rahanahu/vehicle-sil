@@ -30,7 +30,6 @@ config::CheckReport with_bridges(const config::CheckReport& check)
         p.required = false;
         p.enabled = true;
         p.role = config::ParticipantRole::Bridge;
-        p.role_written = true;
         p.line = network != out.config->networks.end() ? network->line : 0;
         p.command_line = p.line;
         p.step_line = p.line;

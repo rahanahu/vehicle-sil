@@ -6,8 +6,8 @@
 //                      checks every answer; the launcher checks the bridge's start line and its
 //                      statistics (forwarded counts, every answer counted as from a device, the
 //                      one frame of another EtherType filtered, no problem counted, no warning).
-//   list-interfaces    --list-interfaces prints the factory's list: exit 0.
-//   list-interfaces-json  --list-interfaces --json of the real executable on Linux (packet without
+//   list-interfaces    --list-targets prints the factory's list: exit 0.
+//   list-interfaces-json  --list-targets --json of the real executable on Linux (packet without
 //                      --backend; lo is not usable), of a backend of another OS (exit 3 with the
 //                      error in the JSON) and of the executable on fake links. Skipped elsewhere.
 //   bad-usage          an unknown --backend: exit 4, with the error and where the options are,
@@ -27,11 +27,11 @@
 //   device-shared      two bridges on fake0: with the default scope of the fake devices they do
 //                      not find each other; with one scope (VEHICLE_SIL_FAKE_DEVICE_SCOPE) the
 //                      second finds the first at its start, the first finds the second while it
-//                      runs and warns, both run on, --list-interfaces --json says fake0 is in use
+//                      runs and warns, both run on, --list-targets --json says fake0 is in use
 //                      by 2 bridges, and once the first ends the second's shared is 0 again.
 //   backend-not-here   the real executable (--real-bridge): a backend that cannot be used on this
 //                      operating system ends with exit 3 and says what to use instead, before
-//                      SIL Kit is touched; --list-interfaces lists the interfaces. The pcap
+//                      SIL Kit is touched; --list-targets lists the interfaces. The pcap
 //                      library of this computer may be installed or not: with it the list is
 //                      printed, without it the bridge says how to install it (exit 3).
 // The pcap-* scenarios use the executable with its own links of the operating system and the fake
@@ -47,10 +47,10 @@
 //                      where it changed, and the one with every frame sent out has
 //                      ext_from_devices=0. The lines while running are the only ones checked, so
 //                      that the bridge can be ended as on Windows (no stop request).
-//   pcap-list          --list-interfaces prints the library's devices: exit 0.
-//   pcap-list-json     --list-interfaces --json without --backend: the default is the pcap
+//   pcap-list          --list-targets prints the library's devices: exit 0.
+//   pcap-list-json     --list-targets --json without --backend: the default is the pcap
 //                      backend, stdout is one JSON object with the library's devices: exit 0.
-//   pcap-no-library-json  --list-interfaces --json without the library: exit 3, the JSON has
+//   pcap-no-library-json  --list-targets --json without the library: exit 3, the JSON has
 //                      the error (library-missing) and stderr the FAIL line.
 //   pcap-no-library    the library is not there: exit 3 with the way to install it, before
 //                      SIL Kit is touched.
@@ -179,7 +179,7 @@ std::optional<unsigned long long> stat(const std::string& text, const std::strin
 std::vector<std::string> bridge_args(const std::string& registryUri, const std::string& interface_name,
                                      std::vector<std::string> more = {"--ethertype", "0x88b5"}, const std::string& backend = "packet")
 {
-    std::vector<std::string> args{"--registry-uri", registryUri, "--participant", kParticipant, "--network", kNetwork,
+    std::vector<std::string> args{"--registry-uri", registryUri, "--name", kParticipant, "--network", kNetwork,
                                   "--backend",      backend,     "--interface",   interface_name};
     args.insert(args.end(), more.begin(), more.end());
     return args;
@@ -345,7 +345,7 @@ int run_json(const Options& options, const fs::path& executable, const std::vect
     return ok ? 0 : 1;
 }
 
-/// --list-interfaces of the real executable for the pcap backend of this operating system: the
+/// --list-targets of the real executable for the pcap backend of this operating system: the
 /// library's list if the library is installed on this computer, else how to install it (exit 3).
 int run_list_with_or_without_the_library(const Options& options, const std::vector<std::string>& args)
 {
@@ -381,11 +381,11 @@ int run_backend_not_here(const Options& options)
                             {"[eth-bridge] FAIL setup: --backend npcap is for Windows. On Linux use --backend packet or --backend "
                              "pcap (a network interface), or --backend tap (a TAP device)."},
                             {"SIL Kit:"});
-    result |= run_single(options, options.realBridge, {"--list-interfaces"}, cli::kExitOk,
+    result |= run_single(options, options.realBridge, {"--list-targets"}, cli::kExitOk,
                          {"interfaces of this computer (--backend packet and --backend pcap take the Ethernet ones; --backend tap "
                           "takes a TAP device):",
                           "  --interface lo"});
-    result |= run_list_with_or_without_the_library(options, {"--list-interfaces", "--backend", "pcap"});
+    result |= run_list_with_or_without_the_library(options, {"--list-targets", "--backend", "pcap"});
     return result;
 #elif defined(_WIN32)
     int result = 0;
@@ -396,8 +396,8 @@ int run_backend_not_here(const Options& options)
                               " is for Linux. On Windows use --backend npcap (a network adapter through Npcap)."},
                              {"SIL Kit:"});
     }
-    result |= run_list_with_or_without_the_library(options, {"--list-interfaces"});
-    result |= run_list_with_or_without_the_library(options, {"--list-interfaces", "--backend", "npcap"});
+    result |= run_list_with_or_without_the_library(options, {"--list-targets"});
+    result |= run_list_with_or_without_the_library(options, {"--list-targets", "--backend", "npcap"});
     return result;
 #else
     const std::string why = " vehicle_sil_ethernet_bridge has no backend for this operating system (tap, packet and pcap are for "
@@ -410,7 +410,7 @@ int run_backend_not_here(const Options& options)
                              {"[eth-bridge] FAIL setup: --backend " + std::string(backend) + " cannot be used here:" + why},
                              {"SIL Kit:"});
     }
-    result |= run_single(options, options.realBridge, {"--list-interfaces"}, cli::kExitSetupFailed,
+    result |= run_single(options, options.realBridge, {"--list-targets"}, cli::kExitSetupFailed,
                          {"[eth-bridge] FAIL setup: there is no interface to list here:" + why});
     return result;
 #endif
@@ -699,14 +699,14 @@ int run_device_shared(const Options& options)
     // The list: fake0 in use by both, fake-fault by none.
     vehicle_sil::process::CaptureOptions capture;
     capture.timeout = options.timeout;
-    auto listed = vehicle_sil::process::run_captured(options.bridge, {"--list-interfaces", "--json"}, capture);
+    auto listed = vehicle_sil::process::run_captured(options.bridge, {"--list-targets", "--json"}, capture);
     std::erase(listed.standard_output, '\r');
     const std::string& json = listed.standard_output;
     const auto inUse = json.find("      \"in_use\": true,\n");
     ok = expect(listed.exit_code == 0 && inUse != std::string::npos && json.find("      \"in_use_count\": 2,\n", inUse) != std::string::npos &&
                     json.find("      \"in_use\": false,\n", inUse) != std::string::npos &&
                     json.find("in use by 2 vehicle-sil bridges") != std::string::npos,
-                "--list-interfaces --json: fake0 in use by 2 bridges, fake-fault by none") && ok;
+                "--list-targets --json: fake0 in use by 2 bridges, fake-fault by none") && ok;
     log("list:\n" + json);
 
     ok = expect(!first.process().poll() && !second.process().poll(), "both bridges run on") && ok;
@@ -906,7 +906,7 @@ int main(int argc, char** argv)
         }
         else if (options.scenario == "list-interfaces")
         {
-            result = run_single(options, options.bridge, {"--list-interfaces"}, cli::kExitOk,
+            result = run_single(options, options.bridge, {"--list-targets"}, cli::kExitOk,
                                 {"fake interfaces:", "  --interface fake0", "  --interface fake-fault"});
         }
         else if (options.scenario == "bad-usage")
@@ -932,7 +932,7 @@ int main(int argc, char** argv)
             const std::string interface_name = "\xE5\x9B\x9E\xE7\xB7\x9A 2";
             RegistryProcess registry(options.registry, options.workDir);
             result = run_single(options, options.bridge,
-                                {"--registry-uri", registry.uri(), "--participant", "\xE3\x83\x96\xE3\x83\xAA\xE3\x83\x83\xE3\x82\xB8",
+                                {"--registry-uri", registry.uri(), "--name", "\xE3\x83\x96\xE3\x83\xAA\xE3\x83\x83\xE3\x82\xB8",
                                  "--network", "\xE8\xBB\x8A\xE4\xB8\xA1\xE7\xB6\xB2", "--backend", "packet", "--interface",
                                  interface_name, "--ethertype", "0x88b5"},
                                 cli::kExitSetupFailed,
@@ -990,7 +990,7 @@ int main(int argc, char** argv)
         else if (options.scenario == "pcap-list")
         {
             use_fake_pcap(options, "vehicle_sil_fake_pcap");
-            result = run_single(options, options.pcapBridge, {"--list-interfaces", "--backend", kPcapBackend}, cli::kExitOk,
+            result = run_single(options, options.pcapBridge, {"--list-targets", "--backend", kPcapBackend}, cli::kExitOk,
                                 {std::string("interfaces ") + kPcapLibrary + " offers (fake pcap version 1.0 (TEST ONLY)); --backend " +
                                      kPcapBackend + " takes the Ethernet ones:",
                                  "  --interface fake0           up, connected  (Fake Ethernet adapter with a device that answers)",
@@ -1000,7 +1000,7 @@ int main(int argc, char** argv)
         {
             // No --backend: the executable's default is the pcap backend of this OS.
             use_fake_pcap(options, "vehicle_sil_fake_pcap");
-            result = run_json(options, options.pcapBridge, {"--list-interfaces", "--json"}, cli::kExitOk,
+            result = run_json(options, options.pcapBridge, {"--list-targets", "--json"}, cli::kExitOk,
                               {"  \"vehicle_sil_targets\": 1,\n  \"tool\": \"vehicle_sil_ethernet_bridge\",\n",
                                std::string("  \"backend\": \"") + kPcapBackend + "\",\n",
                                "  \"source\": \"fake pcap version 1.0 (TEST ONLY)\",\n",
@@ -1012,7 +1012,7 @@ int main(int argc, char** argv)
         else if (options.scenario == "pcap-no-library-json")
         {
             use_fake_pcap(options, "no_such_pcap");
-            result = run_json(options, options.pcapBridge, {"--list-interfaces", "--json"}, cli::kExitSetupFailed,
+            result = run_json(options, options.pcapBridge, {"--list-targets", "--json"}, cli::kExitSetupFailed,
                               {std::string("  \"backend\": \"") + kPcapBackend + "\",\n  \"source\": null,\n  \"targets\": [],\n",
                                "    \"code\": \"library-missing\",\n",
                                std::string("    \"message\": \"") + kPcapLibrary + " is not installed: cannot load ",
@@ -1023,18 +1023,18 @@ int main(int argc, char** argv)
         {
 #if defined(__linux__)
             // The real executable: packet without --backend, the interfaces of this computer.
-            result = run_json(options, options.realBridge, {"--list-interfaces", "--json"}, cli::kExitOk,
+            result = run_json(options, options.realBridge, {"--list-targets", "--json"}, cli::kExitOk,
                               {"  \"backend\": \"packet\",\n  \"source\": null,\n",
                                "      \"value\": \"lo\",\n      \"label\": \"lo\",\n", "      \"usable\": false,\n",
                                "      \"reason\": \"not Ethernet (link type 772)\",\n"});
             // A backend of another OS: the error in the JSON, the FAIL line for people.
-            result |= run_json(options, options.realBridge, {"--list-interfaces", "--backend", "npcap", "--json"},
+            result |= run_json(options, options.realBridge, {"--list-targets", "--backend", "npcap", "--json"},
                                cli::kExitSetupFailed,
                                {"  \"backend\": \"npcap\",\n", "    \"code\": \"backend-unavailable\",\n",
                                 "    \"message\": \"--backend npcap is for Windows. On Linux use --backend packet"},
                                {"[eth-bridge] FAIL setup: --backend npcap is for Windows."});
             // The executable on fake links: --json on its own list.
-            result |= run_json(options, options.bridge, {"--list-interfaces", "--json"}, cli::kExitOk,
+            result |= run_json(options, options.bridge, {"--list-targets", "--json"}, cli::kExitOk,
                                {"  \"backend\": \"packet\",\n", "      \"value\": \"fake0\",\n",
                                 "      \"value\": \"fake-fault\",\n"});
 #else
@@ -1051,7 +1051,7 @@ int main(int argc, char** argv)
                 bridge_args("silkit://127.0.0.1:1", "fake0", {"--ethertype", "0x88b5"}, kPcapBackend);
             result = run_single(options, options.pcapBridge, pcapArgs, cli::kExitSetupFailed, {message, "no_such_pcap", advice},
                                 {"SIL Kit:", "Ctrl+C to stop"});
-            result |= run_single(options, options.pcapBridge, {"--list-interfaces", "--backend", kPcapBackend}, cli::kExitSetupFailed,
+            result |= run_single(options, options.pcapBridge, {"--list-targets", "--backend", kPcapBackend}, cli::kExitSetupFailed,
                                  {message, advice});
         }
         else if (options.scenario == "pcap-old-library")

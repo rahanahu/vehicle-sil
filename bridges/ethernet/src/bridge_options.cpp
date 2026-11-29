@@ -153,7 +153,7 @@ bool reaches_real_adapters(Backend backend) noexcept
 std::string bridge_usage()
 {
     return "usage:\n"
-           "  vehicle_sil_ethernet_bridge --list-interfaces [--backend <backend>] [--json]\n"
+           "  vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]\n"
            "  vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name>\n"
            "                              [--backend <backend>] --interface <name> [options]\n"
            "  vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>]\n"
@@ -162,15 +162,14 @@ std::string bridge_usage()
            "Forwards Ethernet frames in both directions between a SIL Kit Ethernet network and an\n"
            "Ethernet interface outside SIL Kit until Ctrl+C.\n"
            "\n"
-           "  --list-interfaces        print the interfaces for the backend and exit: those of this computer\n"
+           "  --list-targets           print the interfaces for the backend and exit: those of this computer\n"
            "                           for packet and tap, those the pcap library offers for npcap and pcap\n"
-           "  --json                   with --list-interfaces: write the list as JSON to stdout (for programs)\n"
+           "  --json                   with --list-targets: write the list as JSON to stdout (for programs)\n"
            "  --describe               write what the bridge is (its name and network) as JSON to stdout,\n"
            "                           as an ecu_main executable does for vehicle_sil_launch, and exit\n"
            "                           without opening the interface or joining SIL Kit\n"
            "  --registry-uri <uri>     SIL Kit registry\n"
            "  --name <name>            SIL Kit participant name (EthernetBridge)\n"
-           "  --participant <name>     the same as --name\n"
            "  --start-timeout-ms <ms>  how long to wait for the participant to run in SIL Kit (15000)\n"
            "  --stats-every-ms <ms>    also print the statistics line while running, at this interval\n"
            "                           where it changed, 100..3600000 (without it: once, when stopping)\n"
@@ -179,7 +178,7 @@ std::string bridge_usage()
            "                           npcap: a network adapter through Npcap (Windows);\n"
            "                           pcap: a network interface through libpcap (Linux).\n"
            "                           Default: packet on Linux, npcap on Windows\n"
-           "  --interface <name>       the interface to bridge, see --list-interfaces\n"
+           "  --interface <name>       the interface to bridge, see --list-targets\n"
            "  --ethertype <hex>,...    pass only these EtherTypes (behind up to two VLAN tags), e.g. 0x88b5\n"
            "  --src-mac <mac>,...      pass only frames from these SIL Kit MAC addresses out, and only\n"
            "                           frames to them or to group addresses in\n"
@@ -203,7 +202,6 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
 {
     BridgeOptions options;
     auto& filter = options.bridge.filter;
-    std::string_view named; // "name" or "participant", whichever was given
     std::string_view promiscuousGiven; // "--promiscuous" or "--no-promiscuous", whichever was given
 
     for (std::size_t i = 0; i < args.size(); ++i)
@@ -214,9 +212,9 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
             options.help = true;
             return options;
         }
-        if (arg == "--list-interfaces")
+        if (arg == "--list-targets")
         {
-            options.list_interfaces = true;
+            options.list_targets = true;
             continue;
         }
         if (arg == "--describe")
@@ -261,7 +259,7 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
             throw BridgeUsageError("unexpected argument: " + std::string(arg) + " (options start with --; see --help)");
         }
         const std::string_view key = arg.substr(2);
-        const bool known = key == "registry-uri" || key == "participant" || key == "name" || key == "network" ||
+        const bool known = key == "registry-uri" || key == "name" || key == "network" ||
                            key == "backend" || key == "interface" || key == "ethertype" || key == "src-mac" ||
                            key == "vlan-tpid" || key == "max-frame-bytes" || key == "mac-table-size" ||
                            key == "start-timeout-ms" || key == "stats-every-ms";
@@ -279,13 +277,8 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         {
             options.registry_uri = value;
         }
-        else if (key == "participant" || key == "name")
+        else if (key == "name")
         {
-            if (!named.empty() && named != key)
-            {
-                throw BridgeUsageError("--name and --participant are the same option: give one of them");
-            }
-            named = key;
             options.participant = value;
         }
         else if (key == "start-timeout-ms")
@@ -340,15 +333,15 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
     {
         options.backend = default_backend;
     }
-    if (options.json && !options.list_interfaces)
+    if (options.json && !options.list_targets)
     {
-        throw BridgeUsageError("--json is for --list-interfaces: it writes the list as JSON");
+        throw BridgeUsageError("--json is for --list-targets: it writes the list as JSON");
     }
-    if (options.list_interfaces)
+    if (options.list_targets)
     {
         if (options.describe)
         {
-            throw BridgeUsageError("--describe and --list-interfaces exclude each other: give one of them");
+            throw BridgeUsageError("--describe and --list-targets exclude each other: give one of them");
         }
         return options;
     }
@@ -363,7 +356,7 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
     }
     if (options.participant.empty())
     {
-        throw BridgeUsageError("--" + std::string(named) + " must not be empty");
+        throw BridgeUsageError("--name must not be empty");
     }
     if (!options.backend)
     {
@@ -371,7 +364,7 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
     }
     if (options.interface_name.empty())
     {
-        throw BridgeUsageError("missing --interface: name the interface to bridge (run --list-interfaces to see them)");
+        throw BridgeUsageError("missing --interface: name the interface to bridge (run --list-targets to see them)");
     }
     const bool restricted = !filter.ether_types.empty() || !filter.silkit_macs.empty();
     if (options.all_frames && restricted)

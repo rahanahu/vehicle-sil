@@ -13,7 +13,7 @@
 // No SIL Kit.
 //
 // The messages of the LinkError these links throw name the options of
-// vehicle_sil_ethernet_bridge where an option is the fix (--tap-create, --list-interfaces).
+// vehicle_sil_ethernet_bridge where an option is the fix (--tap-create, --list-targets).
 #pragma once
 
 #include "vehicle_sil/eth_link/external_link.hpp"
@@ -46,7 +46,7 @@ struct InterfaceInfo
 /// The network interfaces of this computer, in the OS's order. Empty where has_os_links() is false.
 [[nodiscard]] std::vector<InterfaceInfo> list_interfaces();
 
-/// One line per interface, for --list-interfaces:
+/// One line per interface, for --list-targets:
 ///   "  --interface enp3s0  Ethernet, up, connected"
 ///   "  --interface lo      not Ethernet (link type 772), up"
 /// `notes`: by position, a text that ends the line ("; <note>"); an empty one or none adds nothing.

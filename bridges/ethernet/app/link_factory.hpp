@@ -18,7 +18,7 @@ namespace vehicle_sil::ethernet_bridge {
 /// is wrong and how to fix it if the backend cannot be used here.
 [[nodiscard]] std::unique_ptr<eth_link::ExternalLink> make_external_link(const BridgeOptions& options);
 
-/// What --list-interfaces prints for options.backend: the text, or with --json (options.json)
+/// What --list-targets prints for options.backend: the text, or with --json (options.json)
 /// the JSON of interface_list.hpp. Throws as make_external_link() does.
 [[nodiscard]] std::string interface_list(const BridgeOptions& options);
 

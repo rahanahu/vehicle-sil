@@ -28,7 +28,7 @@ ETHERNET_BRIDGE = f"vehicle_sil_ethernet_bridge{EXE}"
 # The SocketCAN bridge is built on Linux only (a CAN adapter or vcan of this computer); the archive of Windows has none.
 SOCKETCAN_BRIDGE = "vehicle_sil_socketcan_bridge"
 # The pcap libraries (Npcap's DLLs, libpcap): the bridge loads them at run time where they are installed, so that
-# it starts (--describe, --list-interfaces) without them; neither is in the archive.
+# it starts (--describe, --list-targets) without them; neither is in the archive.
 PCAP_LIBRARY = re.compile(r"^(wpcap\.dll|packet\.dll|libpcap\.so.*)$", re.IGNORECASE)
 LINE_CHARS = 300
 MAX_ERROR_LINES = 12

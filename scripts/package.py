@@ -28,7 +28,7 @@ Commands:
                          with objdump, and the MSYS2 license files of their packages
               portable   the staged launcher runs with a PATH of the system's directories only, is this version, and
                          its version --json lists control-server; the staged bridge answers --describe and
-                         --list-interfaces --json (a list, or the error library-missing where Npcap or libpcap is
+                         --list-targets --json (a list, or the error library-missing where Npcap or libpcap is
                          not installed) and links no pcap library (it loads Npcap or libpcap at run time). Linux:
                          the executables need only the C library (no libstdc++, no other .so); prints the newest
                          glibc symbol version they use. Windows: every DLL they load is in bin/ or Windows' own

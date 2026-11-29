@@ -18,7 +18,7 @@ roundtrip  every frame of the peer's matrix (11 and 29 bit identifiers, DLC 0..8
 link       the interface set down and up again: the link lines (link=down, link=up) and the warnings, and the bridge
            receives again afterwards. The interface removed: FAIL and exit code 1.
 refused    exit code 3 with the reason and the way to fix it: no such interface, an interface that is down, no
-           registry. --list-channels (text and JSON); a bridge that stops on SIGTERM ends with exit code 0.
+           registry. --list-targets (text and JSON); a bridge that stops on SIGTERM ends with exit code 0.
 shared     a second bridge on the same interface: both warn, the link lines say shared and the peers, the list
            says the interface is in use; when the second one ends, shared is 0 again.
 launch     vehicle_sil_launch run --connect J1939_CAN=vcan0 starts the bridge itself (found on PATH; the target has no
@@ -287,7 +287,7 @@ class World:
         return d
 
     def bridge_argv(self, interface: str, more: list[str], participant: str = PARTICIPANT, registry_uri: str = REGISTRY_URI) -> list[str]:
-        return [self.bridge_path, "--registry-uri", registry_uri, "--participant", participant, "--network", NETWORK,
+        return [self.bridge_path, "--registry-uri", registry_uri, "--name", participant, "--network", NETWORK,
                 "--interface", interface, *more]
 
     def bridge(self, interface: str, more: list[str] | None = None, participant: str = PARTICIPANT) -> Proc:
@@ -440,7 +440,7 @@ def refused(world: World) -> None:
     make("ip", "link", "add", "vcan0", "type", "vcan")
     make("ip", "link", "set", "vcan0", "up")
     make("ip", "link", "add", "vcan1", "type", "vcan")  # stays down
-    world.refused(world.bridge_argv("vcan7", []), "there is no CAN interface 'vcan7' on this computer; there are: vcan0 vcan1 (--list-channels tells more)")
+    world.refused(world.bridge_argv("vcan7", []), "there is no CAN interface 'vcan7' on this computer; there are: vcan0 vcan1 (--list-targets tells more)")
     world.refused(world.bridge_argv("vcan1", []), "interface vcan1 is down. Bring it up, then start again: sudo ip link set vcan1 up")
     nowhere = f"silkit://127.0.0.1:{REGISTRY_PORT + 1}"
     b = world.run(world.bridge_argv("vcan0", [], registry_uri=nowhere))
@@ -457,19 +457,19 @@ def refused(world: World) -> None:
           f"a missing --network is a usage error, the bridge joins no network by default:\n{n.text()}")
     say("refused: no interface, an interface down and no registry end with exit code 3 and the way to fix it")
 
-    text = subprocess.run([world.bridge_path, "--list-channels"], capture_output=True, text=True)
+    text = subprocess.run([world.bridge_path, "--list-targets"], capture_output=True, text=True)
     check(text.returncode == 0 and text.stdout == "CAN interfaces (--interface):\n  vcan0  virtual CAN, up\n  vcan1  virtual CAN, down\n",
-          f"--list-channels:\n{text.stdout}{text.stderr}")
-    listed = json.loads(subprocess.run([world.bridge_path, "--list-channels", "--json"], capture_output=True, text=True, check=True).stdout)
+          f"--list-targets:\n{text.stdout}{text.stderr}")
+    listed = json.loads(subprocess.run([world.bridge_path, "--list-targets", "--json"], capture_output=True, text=True, check=True).stdout)
     targets = {t["value"]: t for t in listed["targets"]}
     check(listed["vehicle_sil_targets"] == 1 and listed["tool"] == "vehicle_sil_socketcan_bridge" and listed["error"] is None
-          and list(targets) == ["vcan0", "vcan1"], f"--list-channels --json names the interfaces:\n{listed}")
+          and list(targets) == ["vcan0", "vcan1"], f"--list-targets --json names the interfaces:\n{listed}")
     check(targets["vcan0"]["can"] == {"kind": "vcan", "up": True, "bitrate": None, "state": None, "restart_ms": None}
           and targets["vcan1"]["can"]["up"] is False and targets["vcan1"]["usable"] is True
           and "down" in targets["vcan1"]["detail"] and targets["vcan0"]["in_use"] is False
           and targets["vcan0"]["in_use_by"] == [] and targets["vcan0"]["in_use_count"] == 0,
-          f"--list-channels --json: kind, up, bit rate, state; an interface that is down is usable:\n{targets}")
-    say("refused: --list-channels says the interfaces, also one that is down")
+          f"--list-targets --json: kind, up, bit rate, state; an interface that is down is usable:\n{targets}")
+    say("refused: --list-targets says the interfaces, also one that is down")
 
     b = world.bridge("vcan0")
     b.wait_for("Ctrl+C to stop")
@@ -488,10 +488,10 @@ def shared(world: World) -> None:
     second.wait_for(f"warning: CAN interface 'vcan0' is also used by another vehicle-sil bridge (process {first_pid})")
     first.wait_for(f"warning: CAN interface 'vcan0' is also used by another vehicle-sil bridge (process {second_pid})")
     first.wait_for(f"shared=1 peers={second_pid}")
-    listed = json.loads(subprocess.run([world.bridge_path, "--list-channels", "--json"], capture_output=True, text=True, check=True).stdout)
+    listed = json.loads(subprocess.run([world.bridge_path, "--list-targets", "--json"], capture_output=True, text=True, check=True).stdout)
     target = listed["targets"][0]
     check(target["in_use"] is True and sorted(target["in_use_by"]) == sorted([first_pid, second_pid]) and target["in_use_count"] == 2
-          and target["usable"] is True, f"--list-channels says the interface is in use by both bridges:\n{target}")
+          and target["usable"] is True, f"--list-targets says the interface is in use by both bridges:\n{target}")
     say("shared: both bridges warned, the link lines name the other, the list says in use")
 
     before = first.count()

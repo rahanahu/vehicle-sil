@@ -4,6 +4,7 @@
 // participants are connected, and stops it when virtual time reaches --stop-at-ms (or on
 // Ctrl+C / SIGTERM).
 #include "vehicle_sil/cli/args.hpp"
+#include "vehicle_sil/cli/utf8.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/core/simulation_watch.hpp"
 
@@ -18,6 +19,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -37,31 +40,52 @@ void log(const std::string& text)
     std::fflush(stdout);
 }
 
-void print_usage()
+void print_usage(FILE* out)
 {
     std::fputs("usage: vehicle_sil_sim_controller --registry-uri <uri> --required <name,name,...> [options]\n"
-               "  --participant <name>   participant name of the controller (SimulationController)\n"
+               "  --name <name>          participant name of the controller (SimulationController)\n"
                "  --stop-at-ms <ms>      stop when virtual time reaches this value (default: run until Ctrl+C)\n"
                "  --timeout-ms <ms>      wall-clock limit for start-up and, with --stop-at-ms, for the whole run (60000)\n"
+               "  --help, -h             show this help\n"
                "a required participant that leaves the running simulation in state Error fails it at once; one that\n"
                "leaves in another state fails it if the simulation has not ended 5 s later\n"
                "exit codes: 0 simulation shut down normally, 1 a participant failed or the run ended abnormally,\n"
                "            2 timeout, 3 setup failure, 4 usage\n",
-               stderr);
+               out);
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
+    const std::vector<std::string> raw = cli::utf8_arguments(argc, argv);
+    for (const auto& arg : raw)
+    {
+        if (arg == "--")
+        {
+            break;
+        }
+        if (arg == "--help" || arg == "-h")
+        {
+            print_usage(stdout);
+            return cli::kExitOk;
+        }
+    }
+
     SimulationControllerOptions options;
     std::chrono::milliseconds timeout{};
     try
     {
-        const cli::Args args(argc, argv);
+        static constexpr std::string_view kValueOptions[] = {
+            "registry-uri", "required", "name", "stop-at-ms", "timeout-ms"};
+        const cli::Args args(raw, kValueOptions, {});
+        if (!args.positionals().empty())
+        {
+            throw cli::UsageError("unexpected argument: " + args.positionals().front());
+        }
         options.registry_uri = args.required("registry-uri");
         options.required_participants = args.list("required");
-        options.participant_name = args.str("participant", options.participant_name);
+        options.participant_name = args.str("name", options.participant_name);
         if (const auto stopAt = args.optional_millis("stop-at-ms"))
         {
             options.stop_at = *stopAt;
@@ -71,7 +95,7 @@ int main(int argc, char** argv)
     catch (const cli::UsageError& e)
     {
         std::fprintf(stderr, "error: %s\n", e.what());
-        print_usage();
+        print_usage(stderr);
         return cli::kExitUsage;
     }
 
@@ -83,7 +107,7 @@ int main(int argc, char** argv)
     catch (const std::invalid_argument& e)
     {
         std::fprintf(stderr, "error: %s\n", e.what());
-        print_usage();
+        print_usage(stderr);
         return cli::kExitUsage;
     }
     catch (const std::exception& e)

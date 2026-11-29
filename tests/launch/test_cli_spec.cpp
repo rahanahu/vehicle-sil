@@ -93,7 +93,6 @@ TEST_CASE(cli_spec_scan_command_args_tracks_flags_values_and_positionals)
     {
         const CommandScan scan = scan_command_args(run_spec, {"--scenario", "scen.yaml", "--json", "sim.yaml"});
         CHECK(!scan.help);
-        CHECK(!scan.version);
         CHECK(scan.json);
         check_text(scan.file, "sim.yaml");
     }
@@ -122,18 +121,17 @@ TEST_CASE(cli_spec_scan_command_args_tracks_flags_values_and_positionals)
             scan_command_args(run_spec, {"--param", "rpm=650", "--connect", "CAN1=can0", "sim.yaml"});
         check_text(scan.file, "sim.yaml");
     }
-    // -- ends option scanning so --help, -h, --version, and --json after -- become positional file names.
+    // -- ends option scanning so --help, -h, and --json after -- become positional file names.
     {
         const CommandScan scan = scan_command_args(run_spec, {"--", "--help"});
         CHECK(!scan.help);
-        CHECK(!scan.version);
         CHECK(!scan.json);
         check_text(scan.file, "--help");
     }
     {
-        const CommandScan scan = scan_command_args(run_spec, {"-h", "--version"});
+        const CommandScan scan = scan_command_args(run_spec, {"-h", "--json"});
         CHECK(scan.help);
-        CHECK(scan.version);
+        CHECK(scan.json);
         CHECK(scan.file.empty());
     }
     // Multiple positionals: empty file unless allow_extra_positionals is true (test subcommand).
@@ -171,12 +169,12 @@ TEST_CASE(cli_spec_events_stall_timeout_and_version_args)
     CHECK(events_stall_timeout({"serve", "--events-stall-ms=", "sim.yaml"}) == default_timeout);
     CHECK(events_stall_timeout({"serve", "--", "--events-stall-ms", "5000"}) == default_timeout);
 
-    CHECK(scan_version_precheck({}) == VersionPrecheck::None);
-    CHECK(scan_version_precheck({"--json"}) == VersionPrecheck::None);
-    CHECK(scan_version_precheck({"--help"}) == VersionPrecheck::Help);
-    CHECK(scan_version_precheck({"-h"}) == VersionPrecheck::Help);
-    CHECK(scan_version_precheck({"--version"}) == VersionPrecheck::Version);
-    CHECK(scan_version_precheck({"--", "--help"}) == VersionPrecheck::None);
+    CHECK(!scan_version_help({}));
+    CHECK(!scan_version_help({"--json"}));
+    CHECK(scan_version_help({"--help"}));
+    CHECK(scan_version_help({"-h"}));
+    CHECK(!scan_version_help({"--version"}));
+    CHECK(!scan_version_help({"--", "--help"}));
 
     {
         const VersionArgs v = parse_version_args({});

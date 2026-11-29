@@ -224,7 +224,7 @@ DescribeOutcome interpret_describe(const ParticipantConfig& participant, const D
             {
                 // A bridge takes --describe and --name: exit code 4 is about the rest of its command.
                 hint = "the bridge refused its arguments (its standard error says why): fix the command; "
-                       "vehicle_sil_launch adds --name itself, so do not write --participant or --name in the command";
+                       "vehicle_sil_launch adds --name itself, so do not write --name in the command";
             }
             else
             {
@@ -346,17 +346,10 @@ std::vector<Finding> check_participants(const SimulationConfig& config, const st
     rules.not_counted = rules.unchecked ? " (participants with describe: false are not counted)" : "";
     for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
     {
-        rules.bridges_marked = rules.bridges_marked ||
-                               (config.participants[i].enabled && config.participants[i].role == ParticipantRole::Bridge);
-    }
-    for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
-    {
         const ParticipantConfig& p = config.participants[i];
         const bool known = results[i].status == ParticipantStatus::NotChecked ||
                            (results[i].status == ParticipantStatus::Described && results[i].ecu);
-        if (p.enabled && known &&
-            (rules.bridges_marked ? p.role == ParticipantRole::Bridge
-                                  : results[i].status == ParticipantStatus::NotChecked && !p.role_written))
+        if (p.enabled && known && p.role == ParticipantRole::Bridge)
         {
             rules.bridges.push_back(i);
         }

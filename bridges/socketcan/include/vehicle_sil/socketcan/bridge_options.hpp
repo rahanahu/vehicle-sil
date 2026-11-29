@@ -24,14 +24,14 @@ inline constexpr std::uint64_t kMaxStatisticsIntervalMs = 3'600'000;
 struct BridgeOptions
 {
     bool help = false;
-    bool list_channels = false;
-    /// --json (with --list-channels only): write the list as JSON.
+    bool list_targets = false;
+    /// --json (with --list-targets only): write the list as JSON.
     bool json = false;
     /// --describe: write the bridge's description and exit, without SocketCAN or SIL Kit.
     bool describe = false;
 
     std::string registry_uri;
-    /// --name, or --participant (the same option).
+    /// --name: SIL Kit participant name.
     std::string participant = "SocketCanBridge";
     std::chrono::milliseconds start_timeout = kDefaultStartTimeout;
     /// --stats-every-ms: print the statistics line while running, at this interval where it changed.

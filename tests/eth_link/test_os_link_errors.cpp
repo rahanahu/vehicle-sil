@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The message and the kind of each way a TAP device or a packet socket fails to open, word for
-// word, and the list --list-interfaces prints. Text only, so every platform runs it; the kernel's
+// word, and the list --list-targets prints. Text only, so every platform runs it; the kernel's
 // side is held by the tests ethernet_bridge.netns.* on Linux.
 #include "check_text.hpp"
 #include "test_harness.hpp"
@@ -27,9 +27,9 @@ TEST_CASE(os_link_error_no_packet_interface_names_the_interfaces_here)
     const auto error = no_packet_interface("eth9", kNames);
     CHECK(error.kind() == LinkErrorKind::NoSuchInterface);
     CHECK_TEXT(error.what(),
-               "no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-interfaces).");
+               "no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-targets).");
     CHECK_TEXT(no_packet_interface("eth9", {}).what(),
-               "no interface 'eth9' for --backend packet. Interfaces here: none (run --list-interfaces).");
+               "no interface 'eth9' for --backend packet. Interfaces here: none (run --list-targets).");
 }
 
 TEST_CASE(os_link_error_no_tap_device_tells_how_to_make_one)
@@ -47,7 +47,7 @@ TEST_CASE(os_link_error_bad_interface_name)
     const auto error = bad_interface_name("an-interface-name-too-long");
     CHECK(error.kind() == LinkErrorKind::NoSuchInterface);
     CHECK_TEXT(error.what(), "interface name 'an-interface-name-too-long' cannot be used: Linux interface names have 1 to 15 "
-                             "characters. Give the name as --list-interfaces prints it.");
+                             "characters. Give the name as --list-targets prints it.");
 }
 
 TEST_CASE(os_link_error_not_ethernet_names_the_link_type)
@@ -55,7 +55,7 @@ TEST_CASE(os_link_error_not_ethernet_names_the_link_type)
     const auto error = not_ethernet("lo", 772);
     CHECK(error.kind() == LinkErrorKind::NotEthernet);
     CHECK_TEXT(error.what(), "interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. "
-                             "Choose an Ethernet interface (run --list-interfaces).");
+                             "Choose an Ethernet interface (run --list-targets).");
 }
 
 TEST_CASE(os_link_error_packet_socket_without_the_capability)

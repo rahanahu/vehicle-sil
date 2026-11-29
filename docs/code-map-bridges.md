@@ -29,7 +29,7 @@ What the E2E tests check:
 
 - A round trip with an echo node (Virtual CAN, and physical CAN with a configured bit rate)
 - Loop prevention when transmit receipts come back
-- `--list-channels`, a channel that does not exist, argument errors
+- `--list-targets`, a channel that does not exist, argument errors
 - A registry that cannot be reached, a missing driver
 - The statistics line and exit code 0 after a stop request (skipped on Windows when there is no shared console)
 - The statistics line while running (`--stats-every-ms`) on a channel where nothing answers (`no-answers`)
@@ -138,7 +138,7 @@ In this entry, "external link" means a connection to an interface outside SIL Ki
 | `EthernetBridge` | `ethernet_bridge/ethernet_bridge.hpp` |
 | `parse_bridge_options()` | `ethernet_bridge/bridge_options.hpp` |
 | `format_start_line()`, `backend_unavailable()`, `PromiscuousHint`, `nothing_came_warning()` | `ethernet_bridge/bridge_app.hpp` |
-| The text and the JSON of `--list-interfaces` (`pcap_interfaces_json()` and others) | `ethernet_bridge/interface_list.hpp` |
+| The text and the JSON of `--list-targets` (`pcap_interfaces_json()` and others) | `ethernet_bridge/interface_list.hpp` |
 | Executable | `bridges/ethernet/app/main.cpp` |
 | Where external links are created | `app/link_factory.hpp`, `app/os_link_factory.cpp` |
 | Location of the pcap library, the default of `--backend`, the identity of the device mark | `app/pcap_library.hpp` |

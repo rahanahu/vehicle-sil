@@ -34,13 +34,13 @@ The launcher passes these. A bridge takes them whatever else it takes.
 | Argument | When | Meaning |
 |---|---|---|
 | `--network <name>` | `--connect` | The SIL Kit network the bridge joins. For a `role: bridge` participant the launcher does not add it: write it in `command`. |
-| `--name <name>` | `--describe` and run | The participant name. With `--connect` it is `bridge.<network>`; for a `role: bridge` participant it is the name in the file. `--participant <name>` is the same (give one of them). |
+| `--name <name>` | `--describe` and run | The participant name. With `--connect` it is `bridge.<network>`; for a `role: bridge` participant it is the name in the file. |
 | `--registry-uri <uri>` | Run | The SIL Kit registry. `--describe` and the lists do not need it. |
 | `--start-timeout-ms <ms>` | Run | How long `start()` waits for the participant to reach Running (1 to 10^12, default 15000). Past it, the bridge ends with exit code 3 and the line `FAIL setup: SIL Kit lifecycle of '<name>' did not reach Running within <ms> ms, state: <state>`. This is not the 15000 ms of "[Participant state while running](#participant-state-while-running)", which is fixed. |
 | `--stats-every-ms <ms>` | Run with `--connect` (1000) | Print the statistics line while running (100 to 3600000). See "[Statistics line](#statistics-line)". |
 | `--describe` | `check` | Write what the bridge is and exit. See "[`--describe`](#--describe)". |
-| `--list-interfaces --backend <backend> --json` | `connections`, Ethernet | The list of devices. `--backend` is optional by hand: without it the bridge takes the default of the OS (`packet` on Linux, `npcap` on Windows). The launcher always gives it. |
-| `--list-channels --json` | `connections`, CAN | The list of devices. |
+| `--list-targets --backend <backend> --json` | `connections`, Ethernet | The list of devices. `--backend` is optional by hand: without it the bridge takes the default of the OS (`packet` on Linux, `npcap` on Windows). The launcher always gives it. |
+| `--list-targets --json` | `connections`, CAN | The list of devices. |
 | The arguments of the device | `--connect` | Which device to open, for each bridge as in the table below. See the page of the bridge, and "[The arguments that the launcher gives the bridge](simulation-config.md#--connect)". |
 
 What `--connect` gives each bridge for the device, after `--network <name>`:
@@ -93,7 +93,7 @@ A bridge started by `--connect` must say its version: the launcher compares `veh
 
 ## Lists of devices
 
-`--list-interfaces` (Ethernet) and `--list-channels` (CAN) print the devices the bridge can open and exit. Without `--json` the text is for people and its layout may change. With `--json`, programs get one JSON object on stdout, in UTF-8, followed by a line break. `vehicle_sil_launch connections` reads these lists (see "[Where a network can be connected](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-run.md). With `--request <file>` or `--connect <network>=<target>` it also says whether the requested targets are in these lists and can be used.
+`--list-targets` prints the devices the bridge can open and exit. Without `--json` the text is for people and its layout may change. With `--json`, programs get one JSON object on stdout, in UTF-8, followed by a line break. `vehicle_sil_launch connections` reads these lists (see "[Where a network can be connected](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-run.md). With `--request <file>` or `--connect <network>=<target>` it also says whether the requested targets are in these lists and can be used.
 
 ```json
 {
@@ -148,7 +148,7 @@ When the list cannot be made, the bridge still writes the JSON, with no targets 
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Stopped by a stop request (Ctrl+C, Ctrl+Break, SIGTERM and, on Windows, closing the console window). Also 0 when `--list-*`, `--describe` or `--help` finishes. |
+| 0 | Stopped by a stop request (Ctrl+C, Ctrl+Break, SIGTERM and, on Windows, closing the console window). Also 0 when `--list-targets`, `--describe` or `--help` finishes. |
 | 1 | Failure while running. |
 | 3 | Failure during setup. |
 | 4 | Argument error. |
@@ -397,7 +397,7 @@ The network (`VehicleCAN`) must be in `networks`, with the `kind` that the bridg
 | `check` | `--describe --name MyBridge` |
 | `run` | `--name MyBridge --registry-uri <URI> --start-timeout-ms <ms>` |
 
-- Write `--network <name>` in `command`; the launcher does not add it. Do not write `--name`, `--participant` or `--registry-uri` there: the launcher adds them (`{registry_uri}` and `{name}` in this `command` are an error). The URI is the real one: a port 0 in the file's `registry_uri` has already been replaced by the port the run chose.
+- Write `--network <name>` in `command`; the launcher does not add it. Do not write `--name` or `--registry-uri` there: the launcher adds them (`{registry_uri}` and `{name}` in this `command` are an error). The URI is the real one: a port 0 in the file's `registry_uri` has already been replaced by the port the run chose.
 - `--start-timeout-ms` is `start_timeout_ms` + `stop_timeout_ms` + 10000 (at most 10^12), so that the bridge does not give up before the launcher does. `--stats-every-ms` is not added.
 - `check` runs `--describe`. An argument error (exit code 4) is reported as `describe-failed` with the bridge's message. `check` knows from the output which network the bridge carries (see "[Test participants and bridges (`role`)](simulation-config.md#test-participants-and-bridges-role)" in simulation-config.md). The bridge has no MAC address of its own, so it does not cause the note `ethernet-mac-unknown`.
 - `required: false`: the simulation does not wait for the bridge, and when the run ends, the launcher asks it to stop (above). For frames sent before the bridge joins, see "[Startup order](bridges.md#startup-order)" in bridges.md.

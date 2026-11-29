@@ -66,7 +66,6 @@ inline ParticipantConfig participant(const std::string& name, std::size_t line, 
 inline ParticipantConfig with_role(ParticipantConfig p, ParticipantRole role)
 {
     p.role = role;
-    p.role_written = true;
     return p;
 }
 

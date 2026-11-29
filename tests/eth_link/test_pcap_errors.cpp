@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The pcap link's messages, word for word, for both libraries (Npcap on Windows, libpcap on
-// Linux); how --interface chooses a device; the list --list-interfaces prints; and which
+// Linux); how --interface chooses a device; the list --list-targets prints; and which
 // functions the link asks a library for. Text and tables only, so every platform runs it.
 #include "check_text.hpp"
 #include "test_harness.hpp"
@@ -58,7 +58,7 @@ TEST_CASE(pcap_error_library_missing_tells_how_to_install_it)
     CHECK_TEXT(npcap.what(),
                "Npcap is not installed: cannot load C:\\Windows\\System32\\Npcap\\wpcap.dll (Windows error 126). Npcap is not "
                "part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free "
-               "edition), then run --list-interfaces.");
+               "edition), then run --list-targets.");
     const auto libpcap = pcap_library_missing(PcapFlavor::Libpcap, "libpcap.so.1 or libpcap.so.0.8",
                                               "libpcap.so.0.8: cannot open shared object file: No such file or directory");
     CHECK(libpcap.kind() == LinkErrorKind::LibraryMissing);
@@ -78,7 +78,7 @@ TEST_CASE(pcap_error_functions_missing_names_the_library_and_the_functions)
                "C:\\Windows\\System32\\Npcap\\wpcap.dll (WinPcap version 4.1.3) lacks the function pcap_set_immediate_mode, "
                "which the bridge needs: it is too old, or it is not Npcap. Install a current one. Npcap is not part of "
                "vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), "
-               "then run --list-interfaces.");
+               "then run --list-targets.");
     const std::vector<std::string> two = {"pcap_create", "pcap_activate"};
     CHECK_TEXT(pcap_functions_missing(PcapFlavor::Libpcap, "libpcap.so.0.8", "", two).what(),
                "libpcap.so.0.8 lacks the functions pcap_create, pcap_activate, which the bridge needs: it is too old, or it is "
@@ -93,14 +93,14 @@ TEST_CASE(pcap_error_no_interface_and_more_than_one)
     const auto none = pcap_no_interface(PcapFlavor::Npcap, "Ethernet 9", names);
     CHECK(none.kind() == LinkErrorKind::NoSuchInterface);
     CHECK_TEXT(none.what(), "no interface 'Ethernet 9' for --backend npcap. Interfaces Npcap offers here: \"Ethernet 2\", Ethernet "
-                            "(run --list-interfaces --backend npcap)." +
+                            "(run --list-targets --backend npcap)." +
                                 kNpcapNotOffered);
     // The physical adapter of a Hyper-V external switch is not offered (Npcap is not bound to it any
     // more), but the switch's own adapter is: the message names it.
     const std::vector<std::string> withSwitch = {"\"vEthernet (vsil-ext)\"", "Ethernet", "\\Device\\NPF_Loopback"};
     CHECK_TEXT(pcap_no_interface(PcapFlavor::Npcap, "Ethernet 2", withSwitch).what(),
                "no interface 'Ethernet 2' for --backend npcap. Interfaces Npcap offers here: \"vEthernet (vsil-ext)\", Ethernet, "
-               "\\Device\\NPF_Loopback (run --list-interfaces --backend npcap). Npcap does not offer an adapter that is "
+               "\\Device\\NPF_Loopback (run --list-targets --backend npcap). Npcap does not offer an adapter that is "
                "disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter "
                "of a Hyper-V external switch: give the switch's adapter, here probably \"vEthernet (vsil-ext)\", as "
                "--interface instead.");
@@ -116,7 +116,7 @@ TEST_CASE(pcap_error_no_interface_and_more_than_one)
     const std::string adminOnly =
         "). If Npcap was installed for administrators only, allow it in the elevation prompt (UAC) that Windows shows when the "
         "bridge starts, run the bridge from a console started as administrator, or install Npcap again without that limit. "
-        "Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-interfaces --backend npcap).";
+        "Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-targets --backend npcap).";
     CHECK_TEXT(pcap_no_interface(PcapFlavor::Npcap, "Ethernet 2", loopbackOnly).what(),
                "no interface 'Ethernet 2' for --backend npcap: Npcap offers no network adapter here (only "
                "\\Device\\NPF_Loopback" + adminOnly);
@@ -132,7 +132,7 @@ TEST_CASE(pcap_error_no_interface_and_more_than_one)
     const std::string prompt = "allow it in the elevation prompt (UAC)";
     CHECK(failLine.find(prompt) != std::string::npos && failLine.find(prompt) + prompt.size() <= 300);
     CHECK_TEXT(pcap_no_interface(PcapFlavor::Libpcap, "eth9", {}).what(),
-               "no interface 'eth9' for --backend pcap. Interfaces libpcap offers here: none (run --list-interfaces --backend "
+               "no interface 'eth9' for --backend pcap. Interfaces libpcap offers here: none (run --list-targets --backend "
                "pcap).");
     const std::vector<std::string> two = {kNpf, kNpfOther};
     const auto many = pcap_ambiguous_interface(PcapFlavor::Npcap, "Ethernet", two);
@@ -153,7 +153,7 @@ TEST_CASE(pcap_error_not_ethernet)
     const auto error = pcap_not_ethernet(PcapFlavor::Libpcap, "any", 113);
     CHECK(error.kind() == LinkErrorKind::NotEthernet);
     CHECK_TEXT(error.what(), "interface 'any' is not Ethernet (pcap link type 113): --backend pcap carries Ethernet frames only. "
-                             "Choose an Ethernet interface (run --list-interfaces --backend pcap).");
+                             "Choose an Ethernet interface (run --list-targets --backend pcap).");
 }
 
 TEST_CASE(pcap_error_open_failed_tells_the_fix_for_what_it_knows)
@@ -175,7 +175,7 @@ TEST_CASE(pcap_error_open_failed_tells_the_fix_for_what_it_knows)
     const auto gone = pcap_open_failed(PcapFlavor::Libpcap, "va", "pcap_activate", kPcapErrorNoSuchDevice, "va: No such device exists", "");
     CHECK(gone.kind() == LinkErrorKind::NoSuchInterface);
     CHECK_TEXT(gone.what(), "cannot open 'va' with libpcap (pcap_activate: result -5, va: No such device exists). Run "
-                            "--list-interfaces --backend pcap to see the interfaces.");
+                            "--list-targets --backend pcap to see the interfaces.");
     // Npcap's captures are opened by pcap_open(), which tells a failure as a text only
     // (pcap_open_refused()): a step after it has no advice by its result.
     const auto other = pcap_open_failed(PcapFlavor::Npcap, "Ethernet 2", "pcap_setnonblock", -1, "", "");
@@ -192,13 +192,13 @@ TEST_CASE(pcap_error_open_refused_by_npcap_tells_the_reason_and_what_to_look_at)
     CHECK(refused.kind() == LinkErrorKind::Other);
     CHECK_TEXT(refused.what(),
                "cannot open 'Ethernet 2' with Npcap (pcap_open: \\Device\\NPF_{4D36E972-E325-11CE-BFC1-08002BE10318}: failed to set "
-               "hardware filter). Run --list-interfaces --backend npcap to see whether Npcap still offers the adapter.");
+               "hardware filter). Run --list-targets --backend npcap to see whether Npcap still offers the adapter.");
     CHECK_TEXT(pcap_open_refused("Ethernet 2", "", false).what(),
-               "cannot open 'Ethernet 2' with Npcap (pcap_open gave no reason). Run --list-interfaces --backend npcap to see "
+               "cannot open 'Ethernet 2' with Npcap (pcap_open gave no reason). Run --list-targets --backend npcap to see "
                "whether Npcap still offers the adapter.");
     // Opened with --promiscuous: the one thing the caller asked for that an adapter may refuse.
     CHECK_TEXT(pcap_open_refused("Ethernet 2", "", true).what(),
-               "cannot open 'Ethernet 2' with Npcap (pcap_open gave no reason). Run --list-interfaces --backend npcap to see "
+               "cannot open 'Ethernet 2' with Npcap (pcap_open gave no reason). Run --list-targets --backend npcap to see "
                "whether Npcap still offers the adapter. The adapter may not accept promiscuous mode: try without --promiscuous.");
 }
 
@@ -237,20 +237,20 @@ TEST_CASE(pcap_device_is_chosen_by_pcap_name_connection_name_or_identifier)
     CHECK_EQ(choose_pcap_device(devices, "ETHERNET", PcapFlavor::Npcap), std::size_t{1});
     CHECK_TEXT(error_of([&] { (void)choose_pcap_device(devices, "ethernet 3", PcapFlavor::Npcap); }, LinkErrorKind::NoSuchInterface),
                "no interface 'ethernet 3' for --backend npcap. Interfaces Npcap offers here: \"Ethernet 2\", Ethernet, "
-               "\\Device\\NPF_Loopback (run --list-interfaces --backend npcap)." +
+               "\\Device\\NPF_Loopback (run --list-targets --backend npcap)." +
                    kNpcapNotOffered);
     // A pcap name is matched exactly: on Linux it is the interface's name, and Linux tells the case.
     CHECK_TEXT(error_of([&] { (void)choose_pcap_device(devices, "\\device\\npf_loopback", PcapFlavor::Npcap); },
                         LinkErrorKind::NoSuchInterface),
                "no interface '\\device\\npf_loopback' for --backend npcap. Interfaces Npcap offers here: \"Ethernet 2\", "
-               "Ethernet, \\Device\\NPF_Loopback (run --list-interfaces --backend npcap)." +
+               "Ethernet, \\Device\\NPF_Loopback (run --list-targets --backend npcap)." +
                    kNpcapNotOffered);
     // "Ethernet 2" bound to a Hyper-V external switch: Npcap offers the switch's adapter in its place.
     auto switched = devices;
     switched[0].connection = "vEthernet (vsil-ext)";
     CHECK_TEXT(error_of([&] { (void)choose_pcap_device(switched, "Ethernet 2", PcapFlavor::Npcap); }, LinkErrorKind::NoSuchInterface),
                "no interface 'Ethernet 2' for --backend npcap. Interfaces Npcap offers here: \"vEthernet (vsil-ext)\", Ethernet, "
-               "\\Device\\NPF_Loopback (run --list-interfaces --backend npcap). Npcap does not offer an adapter that is "
+               "\\Device\\NPF_Loopback (run --list-targets --backend npcap). Npcap does not offer an adapter that is "
                "disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter "
                "of a Hyper-V external switch: give the switch's adapter, here probably \"vEthernet (vsil-ext)\", as "
                "--interface instead.");
@@ -263,7 +263,7 @@ TEST_CASE(pcap_device_is_chosen_by_pcap_name_connection_name_or_identifier)
     CHECK(other_letter.starts_with("no interface '\xC3\xA4thernet' for --backend npcap."));
     CHECK_TEXT(error_of([&] { (void)choose_pcap_device(devices, "", PcapFlavor::Npcap); }, LinkErrorKind::NoSuchInterface),
                "no interface '' for --backend npcap. Interfaces Npcap offers here: \"Ethernet 2\", Ethernet, "
-               "\\Device\\NPF_Loopback (run --list-interfaces --backend npcap)." +
+               "\\Device\\NPF_Loopback (run --list-targets --backend npcap)." +
                    kNpcapNotOffered);
 }
 

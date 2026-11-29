@@ -228,7 +228,7 @@ TEST_CASE(pcap_library_that_is_not_there_is_library_missing)
 #ifdef _WIN32
     const std::string start = "Npcap is not installed: cannot load ";
     const std::string end = "Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the "
-                            "limits of the free edition), then run --list-interfaces.";
+                            "limits of the free edition), then run --list-targets.";
 #else
     const std::string start = "libpcap is not installed: cannot load " + nowhere + " (";
     const std::string end = "or use --backend packet, which needs no library.";
@@ -271,7 +271,7 @@ TEST_CASE(pcap_library_without_pcap_open_is_refused_as_npcap_and_taken_as_libpca
     const std::string wanted = "(fake pcap version 1.0 (TEST ONLY)) lacks the function pcap_open, which the bridge needs: it is too "
                                "old, or it is not Npcap. Install a current one. Npcap is not part of vehicle-sil: install it "
                                "yourself from https://npcap.com (see its licence for the limits of the free edition), then run "
-                               "--list-interfaces.";
+                               "--list-targets.";
     CHECK(message.find("vehicle_sil_fake_pcap_no_open") != std::string::npos);
     CHECK(message.size() >= wanted.size());
     if (message.size() >= wanted.size())
@@ -565,7 +565,7 @@ TEST_CASE(pcap_link_refuses_devices_it_cannot_open_and_says_why)
         {
             // pcap_open() tells a failure as a text only: the message passes it on, and says what to look at.
             CHECK_TEXT(start_error(fake, "fake-down", LinkErrorKind::Other),
-                       "cannot open 'fake-down' with Npcap (pcap_open: fake-down: That device is not up). Run --list-interfaces "
+                       "cannot open 'fake-down' with Npcap (pcap_open: fake-down: That device is not up). Run --list-targets "
                        "--backend npcap to see whether Npcap still offers the adapter.");
             CHECK_TEXT(start_error(fake, "fake-down", LinkErrorKind::Other, Promiscuous::On),
                        pcap_open_refused("fake-down", "fake-down: That device is not up", true).what());
