@@ -36,8 +36,7 @@
             ],
             "styles": ["src/theme.scss", "src/styles.css"],
             "outputPath": "dist",
-            "polyfills": ["@angular/localize/init"],
-            "allowedCommonJsDependencies": ["@vehicle-sil/gui-client/timeline"]
+            "polyfills": ["@angular/localize/init"]
           },
           "configurations": {
             "production": {

@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createTimelineElementClass } from '../src/element.ts';
+import { buildModel } from '../src/model.ts';
+import { readTimeline } from '../src/reader.ts';
+
+export const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const TIMELINE_DIR = path.resolve(TESTS_DIR, '..');
+export const REPO_ROOT = path.resolve(TIMELINE_DIR, '..', '..');
+export const REFERENCES = path.join(REPO_ROOT, 'tests', 'launch', 'timeline');
+export const FIXTURES = path.join(TESTS_DIR, 'fixtures');
+
+export function reference(name) {
+  return JSON.parse(fs.readFileSync(path.join(REFERENCES, `${name}.timeline.json`), 'utf8'));
+}
+
+export function fixture(name) {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, `${name}.timeline.json`), 'utf8'));
+}
+
+export function model(data) {
+  const read = readTimeline(data);
+  assert.equal(read.error, undefined, read.error);
+  return buildModel(read.timeline);
+}
+
+export const series = (t, v, extra) => ({
+  source: 'written',
+  t,
+  v,
+  base: null,
+  notAppliedFrom: null,
+  ...extra,
+});
+
+export function findNodes(root, pred, out = []) {
+  for (const ch of root.children || []) {
+    if (pred(ch)) out.push(ch);
+    findNodes(ch, pred, out);
+  }
+  return out;
+}
+
+/** Builds a minimal valid format-1 timeline object for dynamic-band and DOM tests. */
+export function makeDynamicTimeline(overrides) {
+  return {
+    vehicle_sil_timeline: 1,
+    vehicle_sil: '0.6.0',
+    stage: 'run',
+    file: 'simulation.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    scenario: {
+      file: 'scenarios/tracking.yaml',
+      name: 'dynamic tracking',
+      status: 'passed',
+      over_at_ms: 100,
+      recorded_to_ms: 100,
+      end_ms: null,
+    },
+    variables: [
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        unit: 'rpm',
+        min: 0,
+        max: 6000,
+        items: [],
+        ecu_step_ms: 10,
+        written: false,
+        watched: true,
+      },
+      {
+        name: 'Dashboard.speed',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        unit: 'rpm',
+        min: 0,
+        max: 6000,
+        items: [],
+        ecu_step_ms: 10,
+        written: false,
+        watched: true,
+      },
+    ],
+    steps: [],
+    series: [],
+    lines: [],
+    findings: [],
+    limits: { points_per_series: 10000, points_total: 100000, dropped: [] },
+    ...overrides,
+  };
+}
+
+export function makeSeries(variable, source, points, extra) {
+  return {
+    variable,
+    source,
+    encoding: source === 'sampled' ? 'changes' : 'all',
+    samples: source === 'sampled' ? points.length : null,
+    first_ms: source === 'sampled' && points.length ? points[0][0] : null,
+    last_ms: source === 'sampled' && points.length ? points[points.length - 1][0] : null,
+    not_applied_from: null,
+    columns: ['at_ms', 'value'],
+    points,
+    ...extra,
+  };
+}
+
+/**
+ * Installs a lightweight in-process mock DOM on globalThis, defines `VehicleSilTimelineElement` directly
+ * from `../src/element.ts`, runs `fn({ Element })`, and restores all globals in `finally`.
+ */
+export async function withMockDom(fn) {
+  const byTag = (root, pred, out = []) => {
+    for (const ch of root.children || []) {
+      if (pred(ch)) out.push(ch);
+      byTag(ch, pred, out);
+    }
+    return out;
+  };
+  class MockNode {
+    constructor(tag, ns = null) {
+      this.tagName = tag;
+      this.namespaceURI = ns;
+      this.children = [];
+      this.attrs = {};
+      this.dataset = {};
+      this._text = '';
+      this.hidden = false;
+      this.className = '';
+      this.clientWidth = 800;
+      this.parentElement = null;
+      this.style = { setProperty() {} };
+      this.classList = {
+        toggle: (cls, force) => {
+          const set = new Set((this.className || '').split(/\s+/).filter(Boolean));
+          if (force === undefined) {
+            if (set.has(cls)) set.delete(cls);
+            else set.add(cls);
+          } else if (force) set.add(cls);
+          else set.delete(cls);
+          this.className = [...set].join(' ');
+        },
+      };
+    }
+    get id() {
+      return this.attrs.id || '';
+    }
+    set id(v) {
+      this.attrs.id = v;
+    }
+    get textContent() {
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.children = [];
+      this._text = String(v);
+    }
+    set innerHTML(_v) {
+      throw new Error('innerHTML must never be used');
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k);
+    }
+    toggleAttribute(k, force) {
+      const has = this.hasAttribute(k);
+      const next = force === undefined ? !has : Boolean(force);
+      if (next) this.setAttribute(k, '');
+      else this.removeAttribute(k);
+      return next;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === 'string') {
+          const tnode = new MockNode('#text');
+          tnode._text = n;
+          this.children.push(tnode);
+        } else if (n) {
+          n.parentElement = this;
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this._text = '';
+      this.append(...nodes);
+    }
+    addEventListener(type, fnListener) {
+      if (!this._listeners) this._listeners = new Map();
+      let list = this._listeners.get(type);
+      if (!list) {
+        list = [];
+        this._listeners.set(type, list);
+      }
+      list.push(fnListener);
+    }
+    dispatchEvent(ev) {
+      const list = this._listeners?.get(ev.type) ?? [];
+      for (const fnListener of list) fnListener.call(this, ev);
+      return true;
+    }
+    getElementById(id) {
+      return byTag(this, (n) => n.attrs.id === id)[0] || null;
+    }
+    querySelectorAll(sel) {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        return byTag(this, (n) => {
+          const c = n.className || n.attrs.class || '';
+          return c.split(/\s+/).includes(cls);
+        });
+      }
+      if (sel.startsWith('[') && sel.endsWith(']')) {
+        const inner = sel.slice(1, -1);
+        const eq = inner.indexOf('=');
+        if (eq >= 0) {
+          const attr = inner.slice(0, eq);
+          const val = inner.slice(eq + 1).replace(/^['"]|['"]$/g, '');
+          return byTag(this, (n) => n.attrs[attr] === val);
+        }
+        return byTag(this, (n) => Object.prototype.hasOwnProperty.call(n.attrs, inner));
+      }
+      return byTag(this, (n) => n.tagName === sel);
+    }
+  }
+  class MockHTMLElement extends MockNode {
+    constructor() {
+      super('vehicle-sil-timeline');
+      this.isConnected = true;
+      this._shadow = new MockNode('#shadow');
+    }
+    attachShadow() {
+      return this._shadow;
+    }
+    dispatchEvent(ev) {
+      const list = this._listeners?.get(ev.type) ?? [];
+      for (const fnListener of list) fnListener.call(this, ev);
+      return true;
+    }
+  }
+  const registry = new Map();
+  const mockDocument = {
+    createElement: (tag) => new MockNode(tag),
+    createElementNS: (ns, tag) => new MockNode(tag, ns),
+    createTextNode: (tVal) => {
+      const n = new MockNode('#text');
+      n._text = String(tVal);
+      return n;
+    },
+  };
+  const overrides = {
+    HTMLElement: MockHTMLElement,
+    document: mockDocument,
+    navigator: { languages: ['en'], language: 'en' },
+    customElements: {
+      get: (name) => registry.get(name),
+      define: (name, cls) => registry.set(name, cls),
+    },
+    CustomEvent: class MockCustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+        this.bubbles = Boolean(init?.bubbles);
+        this.cancelable = Boolean(init?.cancelable);
+        this.defaultPrevented = false;
+      }
+      preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      }
+    },
+    ResizeObserver: class MockResizeObserver {
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const saved = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, {
+      value,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  try {
+    const Element = createTimelineElementClass(MockHTMLElement);
+    return await fn({ Element });
+  } finally {
+    for (const [key, desc] of saved) {
+      if (desc === undefined) delete globalThis[key];
+      else Object.defineProperty(globalThis, key, desc);
+    }
+  }
+}

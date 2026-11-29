@@ -1,0 +1,405 @@
+import { t } from './i18n.ts';
+import type { Translator } from './i18n.ts';
+import { KNOWN, compareTarget, isNum, isObject, knows } from './types.ts';
+import type {
+  BandSlice,
+  DiscreteBandSlice,
+  NumericBandSlice,
+  RawComparison,
+  RawStep,
+  RawVariable,
+  ResolvedComparison,
+  VariableModel,
+  WatchBand,
+} from './types.ts';
+
+export interface RhsSampleSegment {
+  from: number;
+  to: number;
+  value: number | boolean;
+  atEnd: boolean;
+}
+
+/**
+ * Zero-order-hold segments of a right-hand variable's sampled series within [from, to].
+ * Uses rhsVar.sampled exclusively (never written), skips unobserved intervals and gaps.sampled,
+ * and in "during" mode uses only samples with sample_ms >= from.
+ */
+export function rhsSampleSegments(
+  rhsVar: VariableModel | null | undefined,
+  from: number,
+  to: number,
+  mode: string,
+): RhsSampleSegment[] {
+  if (!rhsVar || !rhsVar.sampled || !rhsVar.sampled.t.length) return [];
+  const s = rhsVar.sampled;
+  const gap =
+    rhsVar.gaps && rhsVar.gaps.sampled && rhsVar.gaps.sampled.before > rhsVar.gaps.sampled.from
+      ? rhsVar.gaps.sampled
+      : null;
+  const n = s.t.length;
+  const instant = to === from;
+  const segs: RhsSampleSegment[] = [];
+  for (let i = 0; i < n; i++) {
+    const tStart = s.t[i];
+    const tNext = i + 1 < n ? s.t[i + 1] : null;
+    const val = s.v[i];
+    if (val === null || val === undefined) continue;
+    if (mode === 'during' && tStart < from) continue;
+    if (gap && tStart >= gap.from && tStart < gap.before) continue;
+    let rawEnd = tNext !== null ? tNext : Math.max(to, s.lastMs ?? tStart, tStart);
+    if (gap && tStart < gap.from && rawEnd > gap.from) rawEnd = gap.from;
+    if (instant) {
+      if (gap && from >= gap.from && from < gap.before) continue;
+      const active = tStart <= from && (tNext === null ? from <= rawEnd : from < rawEnd);
+      if (active) segs.push({ from, to, value: val, atEnd: true });
+    } else {
+      const coversTo =
+        !(gap && to >= gap.from && to < gap.before) &&
+        tStart <= to &&
+        (tNext === null ? to <= rawEnd : to < rawEnd);
+      const a = Math.max(tStart, from);
+      const b = Math.min(rawEnd, to);
+      if (b > a) segs.push({ from: a, to: b, value: val, atEnd: coversTo });
+      else if (tStart === to && coversTo) segs.push({ from: to, to, value: val, atEnd: true });
+    }
+  }
+  return segs;
+}
+
+type NumericIntersection = Omit<NumericBandSlice, 'from' | 'to'>;
+type DiscreteIntersection = Omit<DiscreteBandSlice, 'from' | 'to'>;
+
+/** Intersection of resolved numeric comparisons on a slice, or null when empty. */
+export function intersectNumeric(
+  resolved: ResolvedComparison[],
+  info?: RawVariable | null,
+): NumericIntersection | null {
+  let lo = -Infinity;
+  let loOpen = false;
+  let hi = Infinity;
+  let hiOpen = false;
+  let hasBound = false;
+  const excluded: number[] = [];
+  for (const r of resolved) {
+    if (!isNum(r.value)) return null;
+    if (r.op === 'ge') {
+      hasBound = true;
+      if (r.value > lo) {
+        lo = r.value;
+        loOpen = false;
+      }
+    } else if (r.op === 'gt') {
+      hasBound = true;
+      if (r.value > lo || (r.value === lo && !loOpen)) {
+        lo = r.value;
+        loOpen = true;
+      }
+    } else if (r.op === 'le') {
+      hasBound = true;
+      if (r.value < hi) {
+        hi = r.value;
+        hiOpen = false;
+      }
+    } else if (r.op === 'lt') {
+      hasBound = true;
+      if (r.value < hi || (r.value === hi && !hiOpen)) {
+        hi = r.value;
+        hiOpen = true;
+      }
+    } else if (r.op === 'eq') {
+      hasBound = true;
+      if (r.value > lo) {
+        lo = r.value;
+        loOpen = false;
+      }
+      if (r.value < hi) {
+        hi = r.value;
+        hiOpen = false;
+      }
+    } else if (r.op === 'near') {
+      if (!isNum(r.tolerance) || r.tolerance < 0) return null;
+      hasBound = true;
+      const nLo = r.value - r.tolerance;
+      const nHi = r.value + r.tolerance;
+      if (nLo > lo) {
+        lo = nLo;
+        loOpen = false;
+      }
+      if (nHi < hi) {
+        hi = nHi;
+        hiOpen = false;
+      }
+    } else if (r.op === 'ne') {
+      if (!excluded.includes(r.value)) excluded.push(r.value);
+    }
+  }
+  if (lo > hi) return null;
+  if (lo === hi && (loOpen || hiOpen || excluded.includes(lo))) return null;
+  if (info && info.type === 'integer' && (lo !== -Infinity || hi !== Infinity)) {
+    const intLo = lo === -Infinity ? -Infinity : loOpen ? Math.floor(lo) + 1 : Math.ceil(lo);
+    const intHi = hi === Infinity ? Infinity : hiOpen ? Math.ceil(hi) - 1 : Math.floor(hi);
+    if (intLo > intHi) return null;
+    if (intLo === intHi && excluded.includes(intLo)) return null;
+    if (
+      Number.isSafeInteger(intLo) &&
+      Number.isSafeInteger(intHi) &&
+      intHi - intLo < excluded.length
+    ) {
+      let allExcluded = true;
+      for (let k = intLo; k <= intHi; k++) {
+        if (!excluded.includes(k)) {
+          allExcluded = false;
+          break;
+        }
+      }
+      if (allExcluded) return null;
+    }
+  }
+  return { discrete: false, lo, loOpen, hi, hiOpen, hasBound, excluded, resolved };
+}
+
+/** Intersection of resolved discrete (bool/enum) comparisons on a slice, or null when empty. */
+export function intersectDiscrete(
+  resolved: ResolvedComparison[],
+  info?: RawVariable | null,
+): DiscreteIntersection | null {
+  let required: number | boolean | undefined;
+  const forbidden: (number | boolean)[] = [];
+  for (const r of resolved) {
+    if (r.value === null || r.value === undefined) return null;
+    if (r.op === 'eq') {
+      if (required !== undefined && required !== r.value) return null;
+      required = r.value;
+    } else if (r.op === 'ne') {
+      if (!forbidden.includes(r.value)) forbidden.push(r.value);
+    }
+  }
+  if (required !== undefined && forbidden.includes(required)) return null;
+  if (required === undefined) {
+    if (info && info.type === 'bool' && forbidden.includes(false) && forbidden.includes(true))
+      return null;
+    if (
+      info &&
+      info.type === 'enum' &&
+      Array.isArray(info.items) &&
+      info.items.length > 0 &&
+      info.items.every((item) => item && forbidden.includes(item.value))
+    )
+      return null;
+  }
+  return {
+    discrete: true,
+    value: required !== undefined ? required : null,
+    excluded: forbidden,
+    resolved,
+  };
+}
+
+export function sameSlice(a: BandSlice, b: BandSlice): boolean {
+  if (a.discrete !== b.discrete || a.to !== b.from) return false;
+  if (a.discrete && b.discrete) {
+    if (a.value !== b.value || a.excluded.length !== b.excluded.length) return false;
+    return a.excluded.every((x, i) => x === b.excluded[i]);
+  }
+  if (a.discrete || b.discrete) return false;
+  if (
+    a.lo !== b.lo ||
+    a.loOpen !== b.loOpen ||
+    a.hi !== b.hi ||
+    a.hiOpen !== b.hiOpen ||
+    a.hasBound !== b.hasBound ||
+    a.excluded.length !== b.excluded.length ||
+    a.resolved.length !== b.resolved.length
+  )
+    return false;
+  return (
+    a.excluded.every((x, i) => x === b.excluded[i]) &&
+    a.resolved.every(
+      (r, i) =>
+        r.op === b.resolved[i].op &&
+        r.value === b.resolved[i].value &&
+        r.tolerance === b.resolved[i].tolerance,
+    )
+  );
+}
+
+/**
+ * Resolves a band's comparisons into non-empty ZOH slices over [from, to], intersecting all comparisons
+ * in the condition at every elementary sub-interval.
+ */
+export function resolveBandSlices(
+  compare: readonly RawComparison[],
+  from: number,
+  to: number,
+  mode: string,
+  info: RawVariable | null | undefined,
+  byName: Map<string, VariableModel> | null | undefined,
+): BandSlice[] {
+  if (!compare.length) return [];
+  const discrete = Boolean(info && (info.type === 'bool' || info.type === 'enum'));
+  const sources = compare.map((c) => {
+    const target = compareTarget(c);
+    if (!target) return { c, segs: null };
+    return {
+      c,
+      segs: rhsSampleSegments(byName ? byName.get(target) : null, from, to, mode),
+    };
+  });
+  if (sources.some((src) => src.segs && src.segs.length === 0)) return [];
+
+  const intervals: [number, number][] = [];
+  if (to === from) {
+    intervals.push([from, to]);
+  } else {
+    const pts = new Set<number>([from, to]);
+    for (const src of sources) {
+      if (!src.segs) continue;
+      for (const seg of src.segs) {
+        pts.add(seg.from);
+        pts.add(seg.to);
+      }
+    }
+    const ts = [...pts].sort((a, b) => a - b);
+    for (let i = 0; i + 1 < ts.length; i++) {
+      if (ts[i + 1] > ts[i]) intervals.push([ts[i], ts[i + 1]]);
+    }
+    const hasTerminalPoint = sources.some(
+      (src) => src.segs && src.segs.some((sg) => sg.from === to && sg.to === to),
+    );
+    if (hasTerminalPoint) intervals.push([to, to]);
+  }
+
+  const slices: BandSlice[] = [];
+  for (const [a, b] of intervals) {
+    const resolved: ResolvedComparison[] = [];
+    let missing = false;
+    for (const src of sources) {
+      let val: number | boolean | null | undefined;
+      if (!src.segs) {
+        val = src.c.value;
+      } else {
+        const seg =
+          b > a
+            ? src.segs.find((sg) => sg.from <= a && sg.to >= b)
+            : src.segs.find((sg) => sg.atEnd && sg.from <= a && sg.to >= b);
+        if (!seg) {
+          missing = true;
+          break;
+        }
+        val = seg.value;
+      }
+      resolved.push({
+        op: src.c.op,
+        value: val,
+        tolerance: src.c.op === 'near' && isNum(src.c.tolerance) ? src.c.tolerance : null,
+      });
+    }
+    if (missing) continue;
+    const body = discrete ? intersectDiscrete(resolved, info) : intersectNumeric(resolved, info);
+    if (!body) continue;
+    const slice: BandSlice = { from: a, to: b, ...body };
+    const prev = slices[slices.length - 1];
+    if (prev && sameSlice(prev, slice)) prev.to = slice.to;
+    else slices.push(slice);
+  }
+  return slices;
+}
+
+/** Numeric y-position for a "once" band's timeout extension line, resolving dynamic compare[0] when value is null. */
+export function resolveLimitValue(
+  compare: readonly RawComparison[],
+  slices: readonly BandSlice[],
+): number | null {
+  const last = slices.length ? slices[slices.length - 1] : null;
+  if (last && !last.discrete) {
+    if (last.resolved.length && isNum(last.resolved[0].value)) return last.resolved[0].value;
+    const num = last.resolved.find((r) => isNum(r.value));
+    if (num && isNum(num.value)) return num.value;
+    if (isNum(last.lo) && isNum(last.hi)) return (last.lo + last.hi) / 2;
+    if (isNum(last.lo)) return last.lo;
+    if (isNum(last.hi)) return last.hi;
+  }
+  for (const c of compare) {
+    if (isNum(c.value)) return c.value;
+  }
+  return null;
+}
+
+/**
+ * The bands that conditions put on a variable's lane. A band covers the samples the condition looks at:
+ * at: the instant from_ms; always and during: from_ms to to_ms, but not past the failure of the step or the
+ * end of the record (`recordedTo`), since no sample was looked at after them; once: from_ms to the time it held
+ * (passed) or to the limit, with a thin line on to the limit. `until` is the end the scenario gave.
+ */
+export function watchBands(
+  step: RawStep,
+  variable: string,
+  recordedTo: number | null,
+  byName: Map<string, VariableModel> | null | undefined,
+  tr: Translator = t,
+): { bands: WatchBand[]; notes: string[] } {
+  const w = step.watch;
+  if (!isObject(w) || !Array.isArray(w.conditions) || !isNum(w.from_ms))
+    return { bands: [], notes: [] };
+  const bands: WatchBand[] = [];
+  const notes: string[] = [];
+  const failedConditions =
+    isObject(step.failed) && Array.isArray(step.failed.conditions)
+      ? step.failed.conditions.map((c) => c && c.condition)
+      : [];
+  const targetVar = byName ? byName.get(variable) : null;
+  w.conditions.forEach((c, index) => {
+    if (!isObject(c) || c.variable !== variable) return;
+    if (!knows(KNOWN.mode, w.mode)) {
+      notes.push(tr('band.unknownMode', { step: step.index, mode: w.mode }));
+      return;
+    }
+    const compare = Array.isArray(c.compare) ? c.compare.filter(isObject) : [];
+    const unknownOp = compare.find((x) => !knows(KNOWN.op, x.op));
+    if (unknownOp) {
+      notes.push(tr('band.unknownOp', { step: step.index, op: unknownOp.op }));
+      return;
+    }
+    const from = w.from_ms;
+    let to = isNum(w.to_ms) ? w.to_ms : from;
+    let limit: number | null = null;
+    const until = to;
+    if (w.mode === 'once') {
+      limit = isNum(w.to_ms) ? w.to_ms : null;
+      if (step.status === 'passed' && isNum(step.at_ms)) to = step.at_ms;
+      else if (step.status === 'failed' && isObject(step.failed) && isNum(step.failed.at_ms))
+        to = step.failed.at_ms;
+    } else if (w.mode === 'during' || w.mode === 'always') {
+      if (step.status === 'failed' && isObject(step.failed) && isNum(step.failed.at_ms))
+        to = Math.min(to, step.failed.at_ms);
+      if (isNum(recordedTo)) to = Math.min(to, recordedTo);
+    }
+    const bandTo = Math.max(to, from);
+    const dynamic = compare.some((x) => compareTarget(x) !== null);
+    const slices = resolveBandSlices(
+      compare,
+      from,
+      bandTo,
+      w.mode,
+      targetVar && targetVar.info,
+      byName,
+    );
+    bands.push({
+      step: step.index,
+      condition: index,
+      mode: w.mode,
+      from,
+      to: bandTo,
+      until: Math.max(until, from),
+      limit,
+      limitValue: resolveLimitValue(compare, slices),
+      compare,
+      dynamic,
+      slices,
+      status: knows(KNOWN.stepStatus, step.status) ? step.status : 'unknown',
+      failed: failedConditions.includes(index),
+    });
+  });
+  return { bands, notes };
+}

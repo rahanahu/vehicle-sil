@@ -26,6 +26,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildElements } from './build-elements.mjs';
+import { buildTimelineEsm } from '../timeline/build.mjs';
 
 const CLIENT = dirname(fileURLToPath(import.meta.url));
 const REPOSITORY = resolve(CLIENT, '../..');
@@ -400,6 +401,8 @@ function check(packageDir, checkDir, tsc) {
     // Without a DOM the element's file defines only its functions that need none.
     `await import('${NAME}/timeline');` +
     "if (typeof globalThis.VehicleSilTimeline?.readTimeline !== 'function') throw new Error('timeline: no VehicleSilTimeline');" +
+    `const tlMjs = (await import('node:fs')).readFileSync(${JSON.stringify(join('node_modules', ...NAME.split('/'), 'timeline', 'vehicle-sil-timeline.mjs'))}, 'utf8');` +
+    "if (/\\bmodule\\.exports\\b/.test(tlMjs)) throw new Error('timeline ESM bundle must not contain module.exports');" +
     // Type-only framework adapter entries resolve to a no-op ES module in Node and bundlers.
     `for (const sub of ['react', 'vue', 'svelte']) await import('${NAME}/' + sub);` +
     // The parts need a DOM, so Node does not load them: the main entry must not pull them in, and the parts must not
@@ -453,11 +456,8 @@ async function main() {
   mkdirSync(join(packageDir, 'timeline'));
   for (const name of ['vehicle-sil-timeline.js', 'vehicle-sil-timeline.d.ts'])
     cpSync(join(TIMELINE, name), join(packageDir, 'timeline', name));
-  // The same script as an ES module, for import: a bundler takes a file without export for CommonJS and warns.
-  writeFileSync(
-    join(packageDir, 'timeline', 'vehicle-sil-timeline.mjs'),
-    `${readFileSync(join(TIMELINE, 'vehicle-sil-timeline.js'), 'utf8')}\nexport {};\n`,
-  );
+  // Pure ES module bundle for @vehicle-sil/gui-client/timeline (no CommonJS / module.exports).
+  await buildTimelineEsm(join(packageDir, 'timeline', 'vehicle-sil-timeline.mjs'));
 
   const manifest = {
     name: NAME,

@@ -1,0 +1,934 @@
+import type { TimelineContext } from './context.ts';
+import { h, s } from './dom.ts';
+import {
+  renderCanFramesChrome,
+  renderCanFramesRows,
+  renderEcuEventsChrome,
+  renderEcuEventsRows,
+  syncCanFramesCursor,
+  syncEcuEventsCursor,
+} from './drawers.ts';
+import { callStackFrames, compareText, fmtMs, stepTitle } from './format.ts';
+import {
+  failureJumpView,
+  makeScale,
+  panView,
+  readoutText,
+  sameStartGroups,
+  stepFocusView,
+  stepViewFor,
+  valueAt,
+} from './layout.ts';
+import { renderHeader, renderParticipants, renderSummary, renderTables } from './summary-tables.ts';
+import { isNum, isObject, nonEmptyString, parseNumber } from './types.ts';
+import type {
+  RawStep,
+  TimelineModel,
+  TimelineView,
+  VehicleSilTimelineFocusOptions,
+} from './types.ts';
+import {
+  axisLane,
+  eventsLane,
+  lanesToDraw,
+  plotWidth,
+  renderHiddenVars,
+  stepLane,
+  variableLane,
+} from './waveform-svg.ts';
+
+/** The step of an index, or undefined. */
+export function stepOf(c: TimelineContext, index: number | null): RawStep | undefined {
+  return c.state.model ? c.state.model.steps.find((st) => st.index === index) : undefined;
+}
+
+/** Syncs selected row highlighting in the steps table. */
+export function syncStepSelection(c: TimelineContext): void {
+  for (const row of c.root.querySelectorAll('tr[data-step]')) {
+    const htmlRow = row as HTMLElement;
+    htmlRow.classList.toggle('selected', Number(htmlRow.dataset['step']) === c.state.step);
+  }
+}
+
+/** Renders one step's details body (heading, call stack, watch conditions or text). */
+export function renderStepBlock(
+  c: TimelineContext,
+  m: TimelineModel,
+  step: RawStep,
+  clickable: boolean,
+): HTMLElement[] {
+  const title = stepTitle(step, m.tl.scenario?.file ?? null, c.t);
+  const stepName = nonEmptyString(step.name);
+  const frames = callStackFrames(step.call_stack, m.tl.scenario?.file ?? null, c.t);
+  const timings = c.t('step.times', {
+    start: fmtMs(step.start_ms),
+    decided: fmtMs(step.at_ms),
+    end: fmtMs(step.end_ms),
+  });
+  const watch = step.watch;
+  const conditions = Array.isArray(watch?.conditions)
+    ? watch.conditions.filter((cond) => isObject(cond) && typeof cond.variable === 'string')
+    : [];
+  const modes: Record<string, string> = {
+    once: 'step.matchOnce',
+    at: 'step.matchAt',
+    always: 'step.matchThroughout',
+    during: 'step.matchThroughout',
+  };
+  const mode = watch && Object.hasOwn(modes, watch.mode) ? modes[watch.mode] : null;
+  const titleEl = clickable
+    ? h('button', {
+        type: 'button',
+        class: 'link',
+        onclick: () => focusStepImpl(c, step.index, { preserveZoom: true }),
+        text: title,
+      })
+    : h('strong', { text: title });
+  return [
+    h(
+      'div',
+      { class: clickable ? 'sim-item-head' : 'detail-heading' },
+      titleEl,
+      stepName ? h('span', { text: stepName }) : null,
+      h('span', { class: 'muted', text: timings }),
+    ),
+    frames.length
+      ? h(
+          'div',
+          { class: 'muted small', 'data-testid': 'step-call-stack' },
+          `${c.t('failure.calledFrom')} ${frames.join(' → ')}`,
+        )
+      : null,
+    conditions.length && watch
+      ? h(
+          'div',
+          {},
+          mode
+            ? h('div', {
+                text: c.t(mode, { from: fmtMs(watch.from_ms), to: fmtMs(watch.to_ms) }),
+              })
+            : null,
+          h(
+            'ul',
+            {},
+            conditions.map((cond) =>
+              h(
+                'li',
+                {},
+                h('code', { text: cond.variable }),
+                ` ${compareText(cond.compare, m.byName.get(cond.variable)?.info, c.t)}`,
+              ),
+            ),
+          ),
+        )
+      : h('div', { text: step.text ?? '' }),
+    step.message ? h('div', { class: 'message st-failed', text: step.message }) : null,
+  ].filter((el): el is HTMLDivElement => el !== null);
+}
+
+/** A readable description of the step (and all simultaneous sibling steps), kept outside the plot. */
+export function updateStepDetails(c: TimelineContext, preferred?: RawStep | null): void {
+  const m = c.state.model;
+  const panel = c.$('step-details');
+  if (!panel) return;
+  const step =
+    preferred ??
+    stepOf(c, c.state.step) ??
+    m?.failure?.step ??
+    m?.steps.find((st) => Array.isArray(st.watch?.conditions) && st.watch.conditions.length) ??
+    m?.steps[0];
+  panel.hidden = !step;
+  if (!step || !m) return;
+  const simGroups = m.simGroups ?? sameStartGroups(m.steps);
+  const siblings = isNum(step.start_ms) ? simGroups.get(step.start_ms) : null;
+  const sig = siblings
+    ? `sim:${step.start_ms}:${step.index}:${siblings.map((x) => x.index).join(',')}`
+    : String(step.index);
+  if (panel.dataset['step'] === sig) return;
+  panel.dataset['step'] = sig;
+  if (siblings && siblings.length >= 2) {
+    panel.replaceChildren(
+      h('div', {
+        class: 'sim-banner',
+        'data-testid': 'simultaneous-banner',
+        text: c.t('step.simultaneousHeading', {
+          at: fmtMs(step.start_ms),
+          count: siblings.length,
+        }),
+      }),
+      h(
+        'div',
+        { class: 'sim-list', 'data-testid': 'simultaneous-list' },
+        ...siblings.map((sib) =>
+          h(
+            'div',
+            {
+              class: `sim-item${sib.index === step.index ? ' selected' : ''}`,
+              'data-sim-step': sib.index,
+            },
+            ...renderStepBlock(c, m, sib, true),
+          ),
+        ),
+      ),
+    );
+    panel.scrollTop = 0;
+    return;
+  }
+  panel.replaceChildren(...renderStepBlock(c, m, step, false));
+  panel.scrollTop = 0;
+}
+
+export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): void {
+  const st = c.state;
+  const m = st.model;
+  const at = st.cursor;
+  const chart = c.$('chart');
+  if (!chart) return;
+  const cursorLine = c.$('cursor-line');
+  if (cursorLine) {
+    cursorLine.className = ['cursor-line', st.pinned ? 'pinned' : ''].filter(Boolean).join(' ');
+  }
+  const unpinBtn = c.$('unpin-cursor');
+  if (unpinBtn) unpinBtn.hidden = !st.pinned;
+  const clearRefBtn = c.$('clear-ref');
+  if (clearRefBtn) clearRefBtn.hidden = st.refCursor === null;
+
+  if (
+    m &&
+    st.view &&
+    st.refCursor !== null &&
+    st.refCursor >= st.view[0] &&
+    st.refCursor <= st.view[1]
+  ) {
+    const refScale = makeScale(st.view[0], st.view[1], st.width);
+    chart.setAttribute('data-ref', '');
+    chart.style.setProperty('--ref-x', `${refScale.x(st.refCursor)}px`);
+  } else {
+    chart.removeAttribute('data-ref');
+  }
+
+  if (!m || !st.view || at === null || at < st.view[0] || at > st.view[1]) {
+    chart.removeAttribute('data-hover');
+    chart.removeAttribute('data-cursor-side');
+    for (const { el } of st.readouts) el.title = el.textContent = '';
+    const time = c.$('cursor-time');
+    if (time) time.title = time.textContent = c.t('chart.virtualTime');
+    const steps = c.$('cursor-steps');
+    if (steps) steps.title = steps.textContent = '';
+    const evReadout = c.$('cursor-events');
+    if (evReadout) evReadout.title = evReadout.textContent = '';
+    updateStepDetails(c);
+    syncEcuEventsCursor(c);
+    syncCanFramesCursor(c);
+    return;
+  }
+  const scale = makeScale(st.view[0], st.view[1], st.width);
+  const x = scale.x(at);
+  const right = x < scale.width / 2;
+  chart.setAttribute('data-cursor-side', right ? 'right' : 'left');
+  chart.style.setProperty('--cursor-x', `${x}px`);
+  chart.style.setProperty('--cursor-room', `${(right ? scale.width - x : x) - 8}px`);
+  for (const { el, hoverValue, v } of st.readouts) {
+    const parts: string[] = [];
+    const end = m.recordedTo;
+    const w = valueAt(v.written, at, end, v.gaps.written);
+    const sv = valueAt(v.sampled, at, end, v.gaps.sampled);
+    if (w) parts.push(readoutText('sent', w, v.info, c.t));
+    if (sv) parts.push(readoutText('seen', sv, v.info, c.t));
+    const values = parts.join(' · ');
+    el.title = el.textContent = values;
+    hoverValue.textContent = values || '—';
+  }
+  const time = c.$('cursor-time');
+  const atText = fmtMs(Number(at.toPrecision(6)));
+  let timeText = st.pinned
+    ? c.t('chart.cursorPinned', { at: atText })
+    : c.t('chart.cursor', { at: atText });
+  if (st.refCursor !== null) {
+    const diff = Number((at - st.refCursor).toPrecision(6));
+    const sign = diff > 0 ? '+' : '';
+    timeText = c.t('chart.cursorDelta', { at: timeText, delta: `${sign}${fmtMs(diff)}` });
+  }
+  if (time) time.title = time.textContent = timeText;
+  const active = m.steps.filter((step) => {
+    if (!isNum(step.start_ms)) return false;
+    const e = [step.end_ms, step.at_ms]
+      .filter(isNum)
+      .reduce((a, b) => Math.max(a, b), step.start_ms);
+    return at >= step.start_ms && (at <= e || step.status === 'unfinished');
+  });
+  const steps = c.$('cursor-steps');
+  if (steps) {
+    steps.title = steps.textContent = active
+      .map((step) => `#${step.index} ${step.kind} (${c.statusWord(step.status)})`)
+      .join(', ');
+  }
+  const evReadout = c.$('cursor-events');
+  if (evReadout) {
+    const atEvents = m.events.filter((ev) => Math.abs(ev.atMs - at) < 1e-6);
+    evReadout.title = evReadout.textContent = atEvents
+      .map((ev) => `${ev.participant} [${ev.level}]: ${ev.text}`)
+      .join(' · ');
+  }
+  const inspected = hoveredStep ?? (hoveredStep === undefined ? stepOf(c, st.step) : null);
+  updateStepDetails(c, inspected ?? active.find((step) => isObject(step.watch)) ?? active[0]);
+  syncEcuEventsCursor(c);
+  syncCanFramesCursor(c);
+}
+
+/** Moves the cursor as the user does, and says so. */
+export function moveCursor(c: TimelineContext, at: number, hoveredStep?: RawStep | null): void {
+  const changed = at !== c.state.cursor;
+  c.state.cursor = at;
+  updateCursor(c, hoveredStep);
+  if (changed) c.emit('cursorchange', { cursor: at });
+}
+
+export function renderChart(c: TimelineContext): void {
+  const m = c.state.model;
+  if (!m || !c.state.view) return;
+  const width = plotWidth(c);
+  c.state.width = width;
+  const scale = makeScale(c.state.view[0], c.state.view[1], width);
+  c.state.readouts = [];
+  const chart = c.$('chart');
+  if (!chart) return;
+  chart.removeAttribute('data-hover');
+  chart.removeAttribute('data-pinned-hover');
+  const redraw = () => renderChart(c);
+  renderParticipants(c, m, redraw);
+  renderHiddenVars(c, redraw);
+  const children: HTMLElement[] = [axisLane(c, m, scale)];
+  const { inputs, others, groups, missing } = lanesToDraw(c, m);
+  // A name of the variables property that matches nothing is said, not dropped in silence.
+  const note = c.$('chart-note');
+  if (note) {
+    const names = [...m.inputs, ...m.others].map((v) => v.name);
+    note.hidden = missing.length === 0;
+    note.textContent = missing.length
+      ? c.t('chart.noMatch', {
+          names: missing.join(', '),
+          have: names.slice(0, 5).join(', ') + (names.length > 5 ? ', …' : ''),
+        })
+      : '';
+  }
+  if (inputs.length) {
+    if (groups) children.push(h('div', { class: 'group', text: c.t('chart.inputs') }));
+    children.push(...inputs.map((v) => variableLane(c, m, v, scale, redraw)));
+  }
+  if (others.length) {
+    if (groups) {
+      children.push(
+        h('div', {
+          class: 'group',
+          text: c.t(m.isManual ? 'chart.recorded' : 'chart.others'),
+        }),
+      );
+    }
+    children.push(...others.map((v) => variableLane(c, m, v, scale, redraw)));
+  }
+  // Shared-axis event lane sits BELOW the waveform lanes (and is omitted cleanly when steps is empty).
+  if (m.steps.length > 0) {
+    children.push(
+      stepLane(c, m, scale, {
+        onFocusCluster: (clusterAt, stepIndex) => focusClusterImpl(c, clusterAt, stepIndex),
+        onFocusStep: (stepIndex, opts) => focusStepImpl(c, stepIndex, opts),
+      }),
+    );
+  }
+  if (m.events.length > 0) {
+    children.push(
+      eventsLane(c, m, scale, (atMs, opts) => {
+        pinCursorImpl(c, atMs, opts);
+      }),
+    );
+  }
+  chart.replaceChildren(
+    ...children,
+    h('div', {
+      id: 'cursor-line',
+      class: `cursor-line${c.state.pinned ? ' pinned' : ''}`,
+      'aria-hidden': 'true',
+    }),
+    h('div', { class: 'hover-line', 'aria-hidden': 'true' }),
+    h('div', { class: 'ref-line', 'aria-hidden': 'true' }),
+  );
+  const detailsEl = c.$('step-details');
+  if (detailsEl) delete detailsEl.dataset['step'];
+  const rangeEl = c.$('range');
+  if (rangeEl) {
+    rangeEl.textContent = c.t('chart.showing', {
+      from: fmtMs(scale.t0),
+      to: fmtMs(scale.t1),
+      start: fmtMs(m.domain[0]),
+      end: fmtMs(m.domain[1]),
+    });
+  }
+  const showFailureBtn = c.$('show-failure');
+  if (showFailureBtn) showFailureBtn.hidden = !m.failure;
+  const atLeft = scale.t0 <= m.domain[0] + 1e-6;
+  const atRight = scale.t1 >= m.domain[1] - 1e-6;
+  const panLeftBtn = c.$<HTMLButtonElement>('pan-left');
+  if (panLeftBtn) panLeftBtn.disabled = atLeft;
+  const panRightBtn = c.$<HTMLButtonElement>('pan-right');
+  if (panRightBtn) panRightBtn.disabled = atRight;
+  updateCursor(c);
+}
+
+export function renderAll(c: TimelineContext): void {
+  const m = c.state.model;
+  if (!m) return;
+  const pin = (atMs: number, opts?: { eventIndex?: number | null; canIndex?: number | null }) => {
+    pinCursorImpl(c, atMs, opts);
+  };
+  renderHeader(c, m);
+  renderSummary(c, m);
+  renderParticipants(c, m, () => renderChart(c));
+  renderTables(c, m, (st, scroll) => showStep(c, st, scroll));
+  renderEcuEventsChrome(c, m, pin);
+  renderCanFramesChrome(c, m, pin);
+  renderChart(c);
+}
+
+/** Shows a part of the run (clamped to it). noDraw: only set it (the caller draws). */
+export function setView(c: TimelineContext, view: TimelineView, noDraw?: boolean): void {
+  const m = c.state.model;
+  if (!m) return;
+  const [d0, d1] = m.domain;
+  let [t0, t1] = view;
+  t0 = Math.max(d0, t0);
+  t1 = Math.min(d1, t1);
+  if (!(t1 > t0)) return;
+  const changed = !c.state.view || c.state.view[0] !== t0 || c.state.view[1] !== t1;
+  c.state.view = [t0, t1];
+  if (noDraw) return;
+  renderChart(c);
+  const pin = (atMs: number, opts?: { eventIndex?: number | null; canIndex?: number | null }) => {
+    pinCursorImpl(c, atMs, opts);
+  };
+  if (c.state.eventFilter.visibleOnly && m.events.length > 0) renderEcuEventsRows(c, pin);
+  if (c.state.canFilter.visibleOnly && m.canFrames.length > 0) renderCanFramesRows(c, pin);
+  if (changed) c.emit('viewchange', { from: t0, to: t1 });
+}
+
+/** Chooses a step (null: none): marks it on the chart and in the table, and shows it when it has a time. */
+export function showStep(
+  c: TimelineContext,
+  st: RawStep | null,
+  scroll?: boolean,
+  options?: { preserveZoom?: boolean },
+): void {
+  const changed = (st ? st.index : null) !== c.state.step;
+  c.state.step = st ? st.index : null;
+  syncStepSelection(c);
+  if (st && isNum(st.start_ms) && c.state.model) {
+    const next = options?.preserveZoom
+      ? stepFocusView(c.state.model, st, c.state.view, true)
+      : stepViewFor(c.state.model, st);
+    setView(c, next);
+  } else {
+    renderChart(c);
+  }
+  if (changed) c.emit('stepselect', { step: c.state.step });
+  if (scroll) c.$('chart')?.scrollIntoView({ block: 'nearest' });
+}
+
+/** Jumps to the failure timestamp, pinning cursor and selecting the failed step. */
+export function jumpToFailureImpl(
+  c: TimelineContext,
+  options?: VehicleSilTimelineFocusOptions,
+): boolean {
+  const m = c.state.model;
+  const f = m?.failure;
+  if (!m || !f) return false;
+  const next = failureJumpView(m, c.state.view, options ?? { preserveZoom: true });
+  const stepChanged = f.step.index !== c.state.step;
+  const targetAt = isNum(f.at) ? f.at : isNum(f.step.start_ms) ? f.step.start_ms : null;
+  const cursorChanged = targetAt !== null && targetAt !== c.state.cursor;
+  c.state.step = f.step.index;
+  c.state.selectedEventIndex = null;
+  c.state.selectedCanIndex = null;
+  if (targetAt !== null) {
+    c.state.cursor = targetAt;
+    c.state.pinned = true;
+    c.state.pinnedCursor = targetAt;
+  }
+  syncStepSelection(c);
+  setView(c, next);
+  if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
+  if (stepChanged) c.emit('stepselect', { step: c.state.step });
+  return true;
+}
+
+/** Focuses a step by index, pinning cursor to its virtual timestamp and optionally preserving zoom. */
+export function focusStepImpl(
+  c: TimelineContext,
+  index: number | null,
+  options?: VehicleSilTimelineFocusOptions,
+): boolean {
+  const m = c.state.model;
+  const st = stepOf(c, index);
+  if (!m || !st) return false;
+  const preserve = Boolean(options?.preserveZoom);
+  const targetAt =
+    st.status === 'failed'
+      ? isObject(st.failed) && isNum(st.failed.at_ms)
+        ? st.failed.at_ms
+        : isNum(st.at_ms)
+          ? st.at_ms
+          : (st.start_ms ?? null)
+      : isNum(st.start_ms)
+        ? st.start_ms
+        : isNum(st.at_ms)
+          ? st.at_ms
+          : null;
+  const stepChanged = st.index !== c.state.step;
+  const cursorChanged = targetAt !== null && targetAt !== c.state.cursor;
+  c.state.step = st.index;
+  c.state.selectedEventIndex = null;
+  c.state.selectedCanIndex = null;
+  if (targetAt !== null) {
+    c.state.cursor = targetAt;
+    c.state.pinned = true;
+    c.state.pinnedCursor = targetAt;
+  }
+  syncStepSelection(c);
+  if (isNum(st.start_ms)) setView(c, stepFocusView(m, st, c.state.view, preserve));
+  else renderChart(c);
+  if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
+  if (stepChanged) c.emit('stepselect', { step: c.state.step });
+  return true;
+}
+
+/** Focuses a simultaneous-timestamp cluster: pins cursor at the exact cluster virtual timestamp and lists all siblings. */
+export function focusClusterImpl(
+  c: TimelineContext,
+  clusterAt: number,
+  stepIndex: number,
+): boolean {
+  const m = c.state.model;
+  const st = stepOf(c, stepIndex);
+  if (!m || !st || !isNum(clusterAt) || !c.state.view) return false;
+  const stepChanged = st.index !== c.state.step;
+  const cursorChanged = clusterAt !== c.state.cursor;
+  c.state.step = st.index;
+  c.state.selectedEventIndex = null;
+  c.state.selectedCanIndex = null;
+  c.state.cursor = clusterAt;
+  c.state.pinned = true;
+  c.state.pinnedCursor = clusterAt;
+  syncStepSelection(c);
+  const [v0, v1] = c.state.view;
+  const span = v1 - v0;
+  const inView = clusterAt >= v0 + span * 0.02 && clusterAt <= v1 - span * 0.02;
+  if (inView) {
+    renderChart(c);
+  } else {
+    const [d0, d1] = m.domain;
+    let t0 = clusterAt - span * 0.5;
+    let t1 = t0 + span;
+    if (t0 < d0) {
+      t0 = d0;
+      t1 = Math.min(d1, d0 + span);
+    } else if (t1 > d1) {
+      t1 = d1;
+      t0 = Math.max(d0, d1 - span);
+    }
+    setView(c, [t0, Math.max(t1, t0 + 1e-9)]);
+  }
+  if (cursorChanged) c.emit('cursorchange', { cursor: c.state.cursor });
+  if (stepChanged) c.emit('stepselect', { step: c.state.step });
+  return true;
+}
+
+export interface PinCursorOptions {
+  eventIndex?: number | null;
+  canIndex?: number | null;
+  flushedView?: boolean;
+}
+
+/** Pins the cursor at `atMs` (clamped to domain), pans into view if outside the zoom window, and emits `cursorchange`. */
+export function pinCursorImpl(
+  c: TimelineContext,
+  atMs: number,
+  options?: PinCursorOptions,
+): boolean {
+  const m = c.state.model;
+  if (!m || !isNum(atMs) || !c.state.view) return false;
+  const [d0, d1] = m.domain;
+  const clamped = Math.min(d1, Math.max(d0, atMs));
+  const prevCursor = c.state.cursor;
+  const wasPinned = c.state.pinned;
+  c.state.cursor = clamped;
+  c.state.pinned = true;
+  c.state.pinnedCursor = clamped;
+  if (options && 'eventIndex' in options) {
+    c.state.selectedEventIndex = options.eventIndex ?? null;
+  } else {
+    c.state.selectedEventIndex = null;
+  }
+  if (options && 'canIndex' in options) {
+    c.state.selectedCanIndex = options.canIndex ?? null;
+  } else {
+    c.state.selectedCanIndex = null;
+  }
+  const [v0, v1] = c.state.view;
+  if (clamped < v0 || clamped > v1) {
+    const span = v1 - v0;
+    let t0 = clamped - span * 0.5;
+    let t1 = t0 + span;
+    if (t0 < d0) {
+      t0 = d0;
+      t1 = Math.min(d1, d0 + span);
+    } else if (t1 > d1) {
+      t1 = d1;
+      t0 = Math.max(d0, d1 - span);
+    }
+    setView(c, [t0, Math.max(t1, t0 + 1e-9)]);
+  } else if (options?.flushedView) {
+    renderChart(c);
+    const pin = (ms: number, opts?: { eventIndex?: number | null; canIndex?: number | null }) => {
+      pinCursorImpl(c, ms, opts);
+    };
+    if (c.state.eventFilter.visibleOnly && m.events.length > 0) renderEcuEventsRows(c, pin);
+    if (c.state.canFilter.visibleOnly && m.canFrames.length > 0) renderCanFramesRows(c, pin);
+    c.emit('viewchange', { from: v0, to: v1 });
+  } else {
+    updateCursor(c);
+  }
+  if (clamped !== prevCursor || !wasPinned) {
+    c.emit('cursorchange', { cursor: c.state.cursor });
+  }
+  return true;
+}
+
+/**
+ * Persistent pointer handler attached once to `#chart` (which renderChart never detaches),
+ * so Shift+drag panning keeps pointer capture smoothly across full redraws.
+ */
+export function attachChartPointer(c: TimelineContext): void {
+  const chart = c.$('chart');
+  if (!chart) return;
+  let down: number | null = null;
+  let downClientX = 0;
+  let downPlotLeft = 0;
+  let downStep: RawStep | null = null;
+  let downClusterAt: number | null = null;
+  let downEventAt: number | null = null;
+  let downShift = false;
+  let panOrigin: TimelineView | null = null;
+  let sel: SVGElement | null = null;
+  let activeSvg: SVGElement | null = null;
+  let activeHeight = 0;
+  let capturedId: number | null = null;
+
+  const plotOf = (target: EventTarget | null): Element | null => {
+    const el = target as Element | null;
+    return el && typeof el.closest === 'function' ? el.closest('.lane-plot') : null;
+  };
+  const xFromClient = (clientX: number, plotLeft: number) =>
+    Math.min(c.state.width, Math.max(0, clientX - plotLeft));
+  const clearDrag = () => {
+    chart.removeAttribute('data-panning');
+    if (capturedId !== null) {
+      try {
+        chart.releasePointerCapture(capturedId);
+      } catch {
+        // ignore if capture was already released
+      }
+    }
+    capturedId = null;
+    down = null;
+    downStep = null;
+    downClusterAt = null;
+    downEventAt = null;
+    downShift = false;
+    panOrigin = null;
+    activeSvg = null;
+    activeHeight = 0;
+    if (sel) sel.remove();
+    sel = null;
+  };
+
+  chart.addEventListener('pointerdown', (ev) => {
+    const e = ev as PointerEvent;
+    if (e.button !== 0 || !c.state.model || !c.state.view) return;
+    const plot = plotOf(e.target);
+    if (!plot) return;
+    const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
+    if (!svg) return;
+    chart.removeAttribute('data-hover');
+    chart.removeAttribute('data-pinned-hover');
+    const r = svg.getBoundingClientRect();
+    downPlotLeft = r.left;
+    downClientX = e.clientX;
+    down = xFromClient(e.clientX, downPlotLeft);
+    downShift = Boolean(e.shiftKey);
+    panOrigin = downShift ? [c.state.view[0], c.state.view[1]] : null;
+    activeSvg = svg;
+    activeHeight = Number(svg.getAttribute('height')) || r.height || 0;
+    if (downShift) chart.setAttribute('data-panning', '');
+    const targetEl = e.target as Element | null;
+    const clusterEl =
+      targetEl && typeof targetEl.closest === 'function'
+        ? (targetEl.closest('[data-cluster-at]') as HTMLElement | null)
+        : null;
+    downClusterAt = clusterEl ? parseNumber(clusterEl.dataset['clusterAt']) : null;
+    const eventEl =
+      targetEl && typeof targetEl.closest === 'function'
+        ? (targetEl.closest('[data-event-at]') as HTMLElement | null)
+        : null;
+    downEventAt = eventEl ? parseNumber(eventEl.dataset['eventAt']) : null;
+    const stepEl =
+      targetEl && typeof targetEl.closest === 'function'
+        ? (targetEl.closest('[data-step]') as HTMLElement | null)
+        : null;
+    downStep = stepEl ? (stepOf(c, Number(stepEl.dataset['step'])) ?? null) : null;
+    if (typeof chart.setPointerCapture === 'function') {
+      chart.setPointerCapture(e.pointerId);
+      capturedId = e.pointerId;
+    }
+  });
+
+  chart.addEventListener('pointermove', (ev) => {
+    const e = ev as PointerEvent;
+    if (!c.state.model || !c.state.view) return;
+    if (down !== null && downShift && panOrigin) {
+      const dx = e.clientX - downClientX;
+      if (Math.abs(dx) > 2) {
+        const span = panOrigin[1] - panOrigin[0];
+        const delta = -(dx / Math.max(1, c.state.width)) * span;
+        setView(c, panView(c.state.model.domain, panOrigin, delta));
+      }
+      return;
+    }
+    if (down !== null) {
+      const x = xFromClient(e.clientX, downPlotLeft);
+      if (!downShift && Math.abs(x - down) > 4 && activeSvg) {
+        if (!sel) sel = s('rect', { class: 'selection', y: 0, height: activeHeight }, activeSvg);
+        sel.setAttribute('x', String(Math.min(x, down)));
+        sel.setAttribute('width', String(Math.abs(x - down)));
+      }
+      return;
+    }
+    const plot = plotOf(e.target);
+    if (!plot) {
+      chart.removeAttribute('data-hover');
+      chart.removeAttribute('data-pinned-hover');
+      return;
+    }
+    const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
+    if (!svg) return;
+    const x = xFromClient(e.clientX, svg.getBoundingClientRect().left);
+    if (e.pointerType === 'mouse') {
+      if (c.state.pinned) {
+        chart.setAttribute('data-pinned-hover', '');
+        chart.style.setProperty('--hover-x', `${x}px`);
+        return;
+      }
+      chart.setAttribute('data-hover', '');
+    }
+    if (!c.state.pinned) {
+      const scale = makeScale(c.state.view[0], c.state.view[1], c.state.width);
+      const targetEl = e.target as Element | null;
+      const stepEl =
+        targetEl && typeof targetEl.closest === 'function'
+          ? (targetEl.closest('[data-step]') as HTMLElement | null)
+          : null;
+      moveCursor(
+        c,
+        scale.t(x),
+        stepEl ? (stepOf(c, Number(stepEl.dataset['step'])) ?? null) : null,
+      );
+    }
+  });
+
+  chart.addEventListener('pointerleave', () => {
+    chart.removeAttribute('data-hover');
+    chart.removeAttribute('data-pinned-hover');
+  });
+
+  chart.addEventListener('pointerup', (ev) => {
+    const e = ev as PointerEvent;
+    if (down === null || !c.state.model || !c.state.view) {
+      clearDrag();
+      return;
+    }
+    const x = xFromClient(e.clientX, downPlotLeft);
+    const dx = e.clientX - downClientX;
+    const dragged = Math.abs(dx) > 4;
+    const savedDown = down;
+    const savedShift = downShift;
+    const savedOrigin = panOrigin;
+    const savedStep = downStep;
+    const savedClusterAt = downClusterAt;
+    const savedEventAt = downEventAt;
+    clearDrag();
+
+    if (dragged) {
+      if (savedShift && savedOrigin) {
+        const span = savedOrigin[1] - savedOrigin[0];
+        const delta = -(dx / Math.max(1, c.state.width)) * span;
+        setView(c, panView(c.state.model.domain, savedOrigin, delta));
+      } else {
+        const scale = makeScale(c.state.view[0], c.state.view[1], c.state.width);
+        setView(c, [scale.t(Math.min(x, savedDown)), scale.t(Math.max(x, savedDown))]);
+      }
+      return;
+    }
+    const scale = makeScale(c.state.view[0], c.state.view[1], c.state.width);
+    const tVal = scale.t(x);
+    if (savedShift) {
+      if (c.state.refCursor !== null && Math.abs(scale.x(c.state.refCursor) - x) <= 6) {
+        c.state.refCursor = null;
+      } else {
+        c.state.refCursor = tVal;
+      }
+      updateCursor(c);
+    } else if (savedClusterAt !== null && savedStep) {
+      c.state.selectedEventIndex = null;
+      c.state.selectedCanIndex = null;
+      focusClusterImpl(c, savedClusterAt, savedStep.index);
+    } else if (savedEventAt !== null) {
+      const firstEv = c.state.model.events.find((evItem) => evItem.atMs === savedEventAt);
+      pinCursorImpl(c, savedEventAt, { eventIndex: firstEv ? firstEv.index : null });
+    } else if (savedStep) {
+      c.state.selectedEventIndex = null;
+      c.state.selectedCanIndex = null;
+      const targetAt =
+        savedStep.status === 'failed'
+          ? (savedStep.failed?.at_ms ?? savedStep.at_ms ?? savedStep.start_ms)
+          : (savedStep.start_ms ?? savedStep.at_ms);
+      if (isNum(targetAt)) {
+        c.state.pinned = true;
+        c.state.pinnedCursor = targetAt;
+        moveCursor(c, targetAt, savedStep);
+      } else {
+        syncEcuEventsCursor(c);
+        syncCanFramesCursor(c);
+      }
+      showStep(c, savedStep, false, { preserveZoom: true });
+    } else {
+      c.state.selectedEventIndex = null;
+      c.state.selectedCanIndex = null;
+      c.state.pinned = true;
+      c.state.pinnedCursor = tVal;
+      moveCursor(c, tVal);
+    }
+  });
+
+  chart.addEventListener('pointercancel', clearDrag);
+  chart.addEventListener('dblclick', (e) => {
+    if (c.state.model && plotOf(e.target)) setView(c, c.state.model.domain);
+  });
+}
+
+/** The buttons and keys of the chart. */
+export function attachControls(c: TimelineContext): void {
+  attachChartPointer(c);
+  c.$('show-failure')?.addEventListener('click', () =>
+    jumpToFailureImpl(c, { preserveZoom: true }),
+  );
+  c.$('show-all')?.addEventListener('click', () => {
+    if (c.state.model) setView(c, c.state.model.domain);
+  });
+  c.$('zoom-out')?.addEventListener('click', () => {
+    if (!c.state.view) return;
+    const [t0, t1] = c.state.view;
+    const half = t1 - t0;
+    setView(c, [t0 - half / 2, t1 + half / 2]);
+  });
+  c.$('pan-left')?.addEventListener('click', () => {
+    if (!c.state.model || !c.state.view) return;
+    const span = c.state.view[1] - c.state.view[0];
+    setView(c, panView(c.state.model.domain, c.state.view, -span * 0.25));
+  });
+  c.$('pan-right')?.addEventListener('click', () => {
+    if (!c.state.model || !c.state.view) return;
+    const span = c.state.view[1] - c.state.view[0];
+    setView(c, panView(c.state.model.domain, c.state.view, span * 0.25));
+  });
+  c.$('unpin-cursor')?.addEventListener('click', () => {
+    c.state.pinned = false;
+    c.state.pinnedCursor = null;
+    c.state.selectedEventIndex = null;
+    c.state.selectedCanIndex = null;
+    updateCursor(c);
+  });
+  c.$('clear-ref')?.addEventListener('click', () => {
+    c.state.refCursor = null;
+    updateCursor(c);
+  });
+  const chart = c.$('chart');
+  if (!chart) return;
+  chart.addEventListener(
+    'wheel',
+    (ev) => {
+      const e = ev as WheelEvent;
+      if (!c.state.model || !c.state.view) return;
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const [t0, t1] = c.state.view;
+      const plot =
+        typeof chart.querySelector === 'function' ? chart.querySelector('.lane-plot') : null;
+      let anchor = c.state.cursor ?? (t0 + t1) / 2;
+      if (plot && c.state.width > 0) {
+        const r = plot.getBoundingClientRect();
+        const px = Math.min(c.state.width, Math.max(0, e.clientX - r.left));
+        anchor = makeScale(t0, t1, c.state.width).t(px);
+      }
+      const k = e.deltaY > 0 ? 1.25 : 0.8;
+      const nextSpan = Math.max(1e-6, (t1 - t0) * k);
+      const ratio = (anchor - t0) / Math.max(1e-9, t1 - t0);
+      setView(c, [anchor - nextSpan * ratio, anchor + nextSpan * (1 - ratio)]);
+    },
+    { passive: false },
+  );
+  chart.addEventListener('keydown', (ev) => {
+    const e = ev as KeyboardEvent;
+    if (!c.state.model || !c.state.view) return;
+    if (e.key === 'Escape') {
+      if (c.state.pinned || c.state.refCursor !== null) {
+        e.preventDefault();
+        c.state.pinned = false;
+        c.state.pinnedCursor = null;
+        c.state.refCursor = null;
+        c.state.selectedEventIndex = null;
+        c.state.selectedCanIndex = null;
+        updateCursor(c);
+      }
+      return;
+    }
+    if (e.key === '+' || e.key === '=' || e.key === '-') {
+      // Zoom in or out around the cursor (or the middle of the view).
+      e.preventDefault();
+      const [t0, t1] = c.state.view;
+      const cur = c.state.cursor ?? (t0 + t1) / 2;
+      const k = e.key === '-' ? 2 : 0.5;
+      setView(c, [cur - (cur - t0) * k, cur + (t1 - cur) * k]);
+      return;
+    }
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    chart.removeAttribute('data-hover');
+    const stepT =
+      (c.state.model.timeStep ?? (c.state.view[1] - c.state.view[0]) / 100) * (e.shiftKey ? 10 : 1);
+    const curT = c.state.cursor ?? c.state.view[0];
+    const next = Math.min(
+      c.state.view[1],
+      Math.max(c.state.view[0], curT + (e.key === 'ArrowLeft' ? -stepT : stepT)),
+    );
+    c.state.selectedEventIndex = null;
+    c.state.selectedCanIndex = null;
+    if (c.state.pinned) c.state.pinnedCursor = next;
+    moveCursor(c, next);
+  });
+  let lastWidth = 0;
+  new ResizeObserver(() => {
+    const w = chart.clientWidth;
+    if (c.state.model && w !== lastWidth) {
+      lastWidth = w;
+      renderChart(c);
+    }
+  }).observe(chart);
+}

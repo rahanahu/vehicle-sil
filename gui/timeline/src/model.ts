@@ -1,0 +1,531 @@
+import { watchBands } from './bands.ts';
+import {
+  decodeJ1939Id,
+  formatCanDataHex,
+  formatCanIdHex,
+  groupEventsByTime,
+} from './events-can.ts';
+import { compareText, fmtValue, stepFile } from './format.ts';
+import { t } from './i18n.ts';
+import type { Translator } from './i18n.ts';
+import { sameStartGroups } from './layout.ts';
+import { gapOf, participantOf, readSeries } from './reader.ts';
+import { KNOWN, compareTarget, isNum, isObject, knows, nonEmptyString } from './types.ts';
+import type {
+  CanFrameModel,
+  EcuEventModel,
+  FailureConditionModel,
+  FailureModel,
+  FailureWriteModel,
+  IndexedLine,
+  RawTimeline,
+  RawVariable,
+  TimelineModel,
+  TimelineView,
+  VariableModel,
+  VehicleSilTimelineLoadDetail,
+} from './types.ts';
+
+/** The failure to lead the eye to: the failed step and what failed, in numbers and names. */
+export function failureOf(
+  tl: RawTimeline,
+  byName: Map<string, VariableModel>,
+  tr: Translator = t,
+): FailureModel | null {
+  const step = tl.steps.find((s) => s.status === 'failed');
+  if (!step) return null;
+  const f = isObject(step.failed) ? step.failed : null;
+  const conditions: FailureConditionModel[] = (f && Array.isArray(f.conditions) ? f.conditions : [])
+    .filter(isObject)
+    .map((c) => {
+      const wc =
+        isObject(step.watch) && Array.isArray(step.watch.conditions)
+          ? step.watch.conditions[c.condition]
+          : null;
+      const variable = isObject(wc) ? wc.variable : null;
+      const info = variable !== null ? byName.get(variable) : undefined;
+      const compared = (Array.isArray(c.compared) ? c.compared : [])
+        .filter((rhs) => isObject(rhs))
+        .map((rhs) => {
+          const rhsName = nonEmptyString(rhs.variable);
+          const rhsInfo = rhsName ? byName.get(rhsName) : null;
+          const rhsVal = rhs.value === undefined ? null : rhs.value;
+          return {
+            variable: rhsName,
+            value: rhsVal,
+            valueText: rhsVal === null ? null : fmtValue(rhsVal, rhsInfo && rhsInfo.info, true),
+            sampleMs: isNum(rhs.sample_ms) ? rhs.sample_ms : null,
+          };
+        });
+      const entry: FailureConditionModel = {
+        variable,
+        compare: isObject(wc) ? compareText(wc.compare, info && info.info, tr) : null,
+        value: c.value,
+        valueText:
+          c.value === null || c.value === undefined
+            ? null
+            : fmtValue(c.value, info && info.info, true),
+        sampleMs: isNum(c.sample_ms) ? c.sample_ms : null,
+        mode: isObject(step.watch) ? step.watch.mode : null,
+      };
+      if (compared.length) entry.compared = compared;
+      return entry;
+    });
+  const writes: (FailureWriteModel | null)[] = (f && Array.isArray(f.writes) ? f.writes : []).map(
+    (w, i) => {
+      if (!isObject(w)) return null;
+      const info = byName.get(w.variable);
+      const point = Number.isInteger(w.point) ? (w.point as number) : null;
+      return {
+        variable: w.variable,
+        at: isNum(w.at_ms) ? w.at_ms : null,
+        value: w.value,
+        valueText:
+          w.value === null || w.value === undefined
+            ? tr('write.notComputed')
+            : fmtValue(w.value, info && info.info, true),
+        point,
+        applied: w.applied === true ? true : w.applied === false ? false : null,
+        pointDropped:
+          point === null &&
+          isObject(tl.limits) &&
+          Array.isArray(tl.limits.dropped) &&
+          tl.limits.dropped.some(
+            (d) => isObject(d) && d.variable === w.variable && d.source === 'written',
+          ),
+        cause: f?.write === i,
+      };
+    },
+  );
+  const known = writes.filter((w): w is FailureWriteModel => w !== null);
+  const at = f && isNum(f.at_ms) ? f.at_ms : isNum(step.at_ms) ? step.at_ms : null;
+  return {
+    step,
+    file: stepFile(step, tl.scenario?.file ?? null),
+    name: nonEmptyString(step.name),
+    callStack: Array.isArray(step.call_stack) ? step.call_stack.filter(isObject) : [],
+    at,
+    code: (f && f.code) || step.code || null,
+    message: typeof step.message === 'string' ? step.message : null,
+    conditions,
+    writes: known,
+  };
+}
+
+/**
+ * Whether the file says that the point before not_applied_from of v's written series is in the ECU, so that the
+ * ECU kept that value after the writes it did not apply.
+ */
+export function appliedBefore(v: VariableModel, tl: RawTimeline): boolean {
+  const series = v.written;
+  if (!series) return false;
+  const naf = series.notAppliedFrom;
+  if (naf === null || naf < 1 || naf > series.t.length) return false;
+  const i = naf - 1;
+  if (series.applied && series.applied.get(i) === true) return true;
+  if (tl.scenario?.status === 'passed') return true;
+  if (series.dithered || v.lines.some((l) => l.kind === 'dither')) return false;
+  const tVal = series.t[i];
+  const of = v.lines.filter(
+    (l) =>
+      isNum(l.from_ms) &&
+      l.from_ms <= tVal &&
+      (l.to_ms === null || (isNum(l.to_ms) && tVal <= l.to_ms)),
+  );
+  return (
+    of.length > 0 &&
+    of.every((l) => {
+      const step = tl.steps.find((s) => isObject(s) && s.index === l.step);
+      return step !== undefined && step.status === 'passed';
+    })
+  );
+}
+
+/** Builds everything the page draws from a file that readTimeline() accepted. */
+export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
+  const sc = isObject(tl.scenario) ? tl.scenario : null;
+  const isManual = sc === null;
+  const recordedTo = isNum(tl.recorded_to_ms)
+    ? tl.recorded_to_ms
+    : sc && isNum(sc.recorded_to_ms)
+      ? sc.recorded_to_ms
+      : null;
+  const timeStep = isNum(tl.time_step_ms) && tl.time_step_ms > 0 ? tl.time_step_ms : null;
+  const vars: VariableModel[] = [];
+  const byName = new Map<string, VariableModel>();
+  const addVar = (info: RawVariable): VariableModel => {
+    const v: VariableModel = {
+      name: info.name,
+      participant:
+        typeof info.participant === 'string' ? info.participant : participantOf(info.name),
+      info,
+      written: null,
+      sampled: null,
+      notes: [],
+      bands: [],
+      lines: [],
+      marks: [],
+      gaps: {},
+      failing: false,
+    };
+    vars.push(v);
+    byName.set(v.name, v);
+    return v;
+  };
+  tl.variables.forEach(addVar);
+  const varOf = (name: string): VariableModel =>
+    byName.get(name) || addVar({ name, type: 'unknown', written: false, watched: false });
+
+  for (const s of tl.series) {
+    if (typeof s.variable !== 'string') continue;
+    const v = varOf(s.variable);
+    const read = readSeries(s, v.info.type, tr);
+    if (read.note !== undefined) {
+      v.notes.push(read.note);
+      continue;
+    }
+    if (read.series.source === 'written' && !v.written) v.written = read.series;
+    else if (read.series.source === 'sampled' && !v.sampled) v.sampled = read.series;
+    else continue;
+    v.notes.push(...read.notes);
+    const gap = gapOf(tl.limits, s.variable, s.source);
+    if (gap) v.gaps[s.source] = gap;
+  }
+  for (const v of vars) {
+    if (!knows(KNOWN.type, v.info.type) && (v.written || v.sampled)) {
+      v.notes.push(tr('variable.unknownType', { type: v.info.type }));
+    }
+  }
+
+  const lines: IndexedLine[] = (Array.isArray(tl.lines) ? tl.lines : [])
+    .map((line, index) => (isObject(line) ? { ...line, index } : null))
+    .filter((l): l is IndexedLine => l !== null);
+  for (const line of lines)
+    if (typeof line.variable === 'string') varOf(line.variable).lines.push(line);
+  // A dither lasts until the next dither line of the same variable.
+  for (const v of vars) {
+    const dithers = v.lines.filter((l) => l.kind === 'dither');
+    dithers.forEach((l, i) => {
+      l.until = i + 1 < dithers.length ? (dithers[i + 1].from_ms ?? null) : null;
+    });
+  }
+
+  for (const step of tl.steps) {
+    if (!isObject(step.watch) || !Array.isArray(step.watch.conditions)) continue;
+    const names = new Set(step.watch.conditions.filter(isObject).map((c) => c.variable));
+    for (const name of names) {
+      if (typeof name !== 'string') continue;
+      const v = varOf(name);
+      const { bands, notes } = watchBands(step, name, recordedTo, byName, tr);
+      v.bands.push(...bands);
+      v.notes.push(...notes);
+    }
+  }
+
+  const failure = failureOf(tl, byName, tr);
+  if (failure) {
+    for (const c of failure.conditions) {
+      if (typeof c.variable === 'string') {
+        const v = varOf(c.variable);
+        v.failing = true;
+        v.marks.push({
+          kind: 'condition',
+          at: c.sampleMs ?? failure.at,
+          value: c.value,
+          text: c.valueText,
+        });
+      }
+      if (Array.isArray(c.compared)) {
+        for (const rhs of c.compared) {
+          if (typeof rhs.variable !== 'string' || rhs.variable === '') continue;
+          const rv = varOf(rhs.variable);
+          rv.failing = true;
+          const at = rhs.sampleMs ?? failure.at;
+          const against = c.variable ?? '?';
+          const dup = rv.marks.some(
+            (mk) =>
+              mk.kind === 'compared' &&
+              mk.at === at &&
+              mk.value === rhs.value &&
+              mk.against === against,
+          );
+          if (!dup) {
+            rv.marks.push({
+              kind: 'compared',
+              at,
+              value: rhs.value,
+              text: rhs.valueText,
+              against,
+            });
+          }
+        }
+      }
+    }
+    for (const w of failure.writes) {
+      if (typeof w.variable !== 'string') continue;
+      const v = varOf(w.variable);
+      if (w.cause || w.applied !== true) v.failing = true;
+      if (v.written && w.point !== null) {
+        if (!v.written.applied) v.written.applied = new Map();
+        v.written.applied.set(w.point, w.applied);
+      }
+      v.marks.push({
+        kind: 'write',
+        at: w.at ?? failure.at,
+        value: w.value,
+        applied: w.applied,
+        sent: w.point !== null || w.pointDropped,
+        cause: w.cause,
+      });
+    }
+  }
+
+  for (const v of vars) if (v.written) v.written.beforeApplied = appliedBefore(v, tl);
+
+  // The time range of the whole run: the record, and the steps and lines that the run decided.
+  let end = recordedTo ?? 0;
+  for (const step of tl.steps) {
+    if (step.status === 'not_run') continue;
+    for (const tVal of [step.start_ms, step.at_ms, step.end_ms])
+      if (isNum(tVal)) end = Math.max(end, tVal);
+  }
+  for (const l of lines)
+    for (const tVal of [l.from_ms, l.to_ms]) if (isNum(tVal)) end = Math.max(end, tVal);
+  for (const v of vars) {
+    for (const s of [v.written, v.sampled])
+      if (s && s.t.length) end = Math.max(end, s.t[s.t.length - 1]);
+  }
+  const margin = Math.max(timeStep ?? 0, end * 0.04, end > 0 ? 0 : 10);
+  const domain: TimelineView = [0, end + margin];
+
+  const inputs = vars.filter((v) => v.info.written === true || (v.written && !v.info.watched));
+  const others = vars.filter((v) => !inputs.includes(v));
+  const findings = Array.isArray(tl.findings) ? tl.findings.filter((x) => isObject(x)) : [];
+  const dropped =
+    isObject(tl.limits) && Array.isArray(tl.limits.dropped)
+      ? tl.limits.dropped.filter((x) => isObject(x))
+      : [];
+  const rawEvents = Array.isArray(tl.events) ? tl.events : [];
+  const events: EcuEventModel[] = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ev = rawEvents[i];
+    if (!isObject(ev) || !isNum(ev.at_ms)) continue;
+    const level = nonEmptyString(ev.level) ?? 'info';
+    events.push({
+      index: events.length,
+      atMs: ev.at_ms,
+      participant: typeof ev.participant === 'string' ? ev.participant : '',
+      level,
+      text: typeof ev.text === 'string' ? ev.text : '',
+    });
+    end = Math.max(end, ev.at_ms);
+  }
+  const eventsDropped =
+    isObject(tl.limits) && Array.isArray(tl.limits.events_dropped)
+      ? tl.limits.events_dropped.filter(
+          (d) =>
+            isObject(d) &&
+            ((isNum(d.dropped) && d.dropped > 0) ||
+              (isNum(d.agent_dropped) && d.agent_dropped > 0)),
+        )
+      : [];
+  const rawCanFrames = Array.isArray(tl.can_frames) ? tl.can_frames : [];
+  const canFrames: CanFrameModel[] = [];
+  for (let i = 0; i < rawCanFrames.length; i++) {
+    const fr = rawCanFrames[i];
+    if (!isObject(fr) || !isNum(fr.at_ms) || !isNum(fr.id)) continue;
+    const id = Math.trunc(fr.id) >>> 0;
+    const extended = Boolean(fr.extended);
+    const dlc = isNum(fr.dlc) ? Math.trunc(fr.dlc) : 0;
+    const data = typeof fr.data === 'string' ? fr.data.toUpperCase() : '';
+    const rtr = fr.rtr === true;
+    const fd = fr.fd === true;
+    const j1939 = extended ? decodeJ1939Id(id) : null;
+    canFrames.push({
+      index: canFrames.length,
+      atMs: fr.at_ms,
+      network: typeof fr.network === 'string' ? fr.network : '',
+      id,
+      idHex: formatCanIdHex(id, extended),
+      extended,
+      dlc,
+      data,
+      dataSpaced: formatCanDataHex(data),
+      rtr,
+      fd,
+      j1939,
+    });
+    end = Math.max(end, fr.at_ms);
+  }
+  const canDropped =
+    isObject(tl.limits) && Array.isArray(tl.limits.can_dropped)
+      ? tl.limits.can_dropped.filter(
+          (d) =>
+            isObject(d) &&
+            ((isNum(d.dropped) && d.dropped > 0) ||
+              (isNum(d.untimed_dropped) && d.untimed_dropped > 0)),
+        )
+      : [];
+  const finalMargin = Math.max(timeStep ?? 0, end * 0.04, end > 0 ? 0 : 10);
+  const finalDomain: TimelineView = [0, end + finalMargin];
+  return {
+    tl,
+    isManual,
+    name: sc ? nonEmptyString(sc.name) : null,
+    caseName: sc ? nonEmptyString(sc.case) : null,
+    status: sc ? sc.status : null,
+    recordedTo,
+    overAt: sc && isNum(sc.over_at_ms) ? sc.over_at_ms : null,
+    timeStep,
+    steps: tl.steps,
+    simGroups: sameStartGroups(tl.steps),
+    lines,
+    vars,
+    byName,
+    inputs,
+    others,
+    failure,
+    findings,
+    dropped,
+    events,
+    eventGroups: groupEventsByTime(events),
+    eventsDropped,
+    canFrames,
+    canDropped,
+    late: findings.some((f) => f.code === 'control-link-late-values'),
+    domain: events.length > 0 || canFrames.length > 0 ? finalDomain : domain,
+  };
+}
+
+/** Whether a variable had any recorded value change in [at - windowMs, min(recordedTo, at + windowMs)] (or [at - windowMs, at] without a post-failure tail). */
+export function variableChangedNear(
+  v: VariableModel,
+  at: number | null,
+  windowMs: number,
+  recordedTo: number | null = null,
+): boolean {
+  if (!isNum(at)) return false;
+  const from = at - windowMs;
+  const to = isNum(recordedTo) && recordedTo > at ? Math.min(recordedTo, at + windowMs) : at;
+  for (const series of [v.written, v.sampled]) {
+    if (!series || !series.t.length) continue;
+    for (let i = 0; i < series.t.length; i++) {
+      const tVal = series.t[i];
+      if (tVal < from || tVal > to) continue;
+      if (i === 0 ? tVal > 0 : series.v[i] !== series.v[i - 1]) return true;
+    }
+  }
+  return false;
+}
+
+/** Builds the additive `load` event detail from a parsed model. */
+export function modelMetadata(
+  model: TimelineModel,
+  file?: string | null,
+): VehicleSilTimelineLoadDetail {
+  const f = model.failure;
+  const related = new Set<string>();
+  if (f) {
+    for (const c of f.conditions) {
+      if (typeof c.variable === 'string') related.add(c.variable);
+      if (Array.isArray(c.compared)) {
+        for (const rhs of c.compared) {
+          if (typeof rhs.variable === 'string') related.add(rhs.variable);
+        }
+      }
+    }
+    for (const w of f.writes) {
+      if (typeof w.variable === 'string') related.add(w.variable);
+    }
+    if (isObject(f.step?.watch) && Array.isArray(f.step.watch.conditions)) {
+      for (const wc of f.step.watch.conditions) {
+        if (!isObject(wc)) continue;
+        if (typeof wc.variable === 'string') related.add(wc.variable);
+        if (Array.isArray(wc.compare)) {
+          for (const cmp of wc.compare) {
+            const target = compareTarget(cmp);
+            if (target) related.add(target);
+          }
+        }
+      }
+    }
+    for (const l of model.lines) {
+      if (l.step === f.step.index && typeof l.variable === 'string') related.add(l.variable);
+    }
+    // Include signals written at the exact same virtual start timestamp as the failed step.
+    if (isNum(f.step.start_ms)) {
+      const simAt = f.step.start_ms;
+      const simStepIndices = new Set(
+        model.steps.filter((st) => st.start_ms === simAt).map((st) => st.index),
+      );
+      for (const l of model.lines) {
+        if (
+          l.step !== null &&
+          l.step !== undefined &&
+          simStepIndices.has(l.step) &&
+          typeof l.variable === 'string'
+        )
+          related.add(l.variable);
+      }
+      for (const v of model.vars) {
+        if (v.written && v.written.t.includes(simAt)) related.add(v.name);
+      }
+    }
+  }
+  const nearWindow = Math.max(150, (model.timeStep ?? 10) * 15);
+  return {
+    file: file ?? null,
+    manual: Boolean(model.isManual),
+    scenario: model.name ?? null,
+    status: model.status ?? 'manual',
+    start: model.domain[0],
+    end: model.domain[1],
+    recordedTo: model.recordedTo,
+    stepCount: model.steps.length,
+    eventCount: model.events.length,
+    canFrameCount: model.canFrames.length,
+    failure: f
+      ? {
+          step: f.step.index,
+          at: f.at,
+          name: f.name,
+          text: typeof f.step.text === 'string' ? f.step.text : '',
+          message: f.message,
+          conditions: f.conditions.map((c) => ({
+            variable: c.variable,
+            compare: c.compare,
+            valueText: c.valueText,
+            sampleMs: c.sampleMs,
+            compared: Array.isArray(c.compared)
+              ? c.compared.map((rhs) => ({
+                  variable: rhs.variable,
+                  valueText: rhs.valueText,
+                  sampleMs: rhs.sampleMs,
+                }))
+              : [],
+          })),
+          writes: f.writes.map((w) => ({
+            variable: w.variable,
+            at: w.at,
+            valueText: w.valueText,
+            applied: w.applied,
+            cause: w.cause,
+          })),
+        }
+      : null,
+    variables: model.vars.map((v) => ({
+      name: v.name,
+      participant: v.participant,
+      type: typeof v.info.type === 'string' ? v.info.type : 'unknown',
+      causality: typeof v.info.causality === 'string' ? v.info.causality : null,
+      unit: typeof v.info.unit === 'string' ? v.info.unit : '',
+      written: Boolean(v.info.written || v.written),
+      watched: Boolean(v.info.watched),
+      recorded: Boolean(v.info.recorded),
+      failing: v.failing,
+      relatedToFailure: v.failing || related.has(v.name),
+      changedNearFailure:
+        f && isNum(f.at) ? variableChangedNear(v, f.at, nearWindow, model.recordedTo) : false,
+    })),
+  };
+}
