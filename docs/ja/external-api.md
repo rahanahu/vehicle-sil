@@ -8,6 +8,8 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 
 プロトコル v5（`vehicle_sil_gui: 5`）では `POST /api/stop-session`、`POST /api/time`、`POST /api/write` のすべてで `instance` と `run_id` の両方を必須としています。
 
+`/api/*` へのすべての要求は `Authorization: Bearer <token>` を送ります。トークンは、`vehicle-sil-gui` が表示する URL（`--json` の `url`）の `#token=` の後の部分です。WebSocket では最初のメッセージ（`auth`）で送ります。`--no-auth` で起動したサーバーには、どちらも要りません。`POST` と WebSocket は `Origin`（サーバー自身の origin）も送ります。CI で `curl` を使う確認（`GET /api/dashboard`）は、[gui.md](gui.md#ダッシュボードのファイル) の「ダッシュボードのファイル」にあります。
+
 | リソース | パス | 内容 |
 |---|---|---|
 | プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v5（`vehicle_sil_gui: 5`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |

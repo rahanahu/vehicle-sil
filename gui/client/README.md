@@ -140,6 +140,8 @@ console.log(result.appliedAtMs, result.late);
 stop();
 ```
 
+The `view` passed to `subscribe()` is a `VariableView`: the value and its text, the unit and range, the time it was read, and whether (and why not) it can be written. It does not carry the rest of the variable's definition (`type`, `role`, `description`, the items of an `enum`): read those from `front.low.variables.state` (`peers[].variables[]`, each a `VariableInfo`).
+
 **Four-stage write API (`enqueue()` + `applied()` / `write()`)**:
 
 - **`enqueue(value, options?): Promise<QueuedWrite>`**: completes stages 1 + 2 — the GUI server validates the write, registers it in FIFO `seq` order, and waits on the launcher Control Server (`WAIT_FOR_QUEUED`) until the ECU has queued it (or settled it immediately). Rejects immediately with `ActionError` if refused or terminally failed (`invalid`, `busy`, `late`, `rejected`, `cancelled`, ...).
@@ -230,6 +232,8 @@ try {
   client.close();
 }
 ```
+
+How far to run: a write with `atMs` is applied in the first step of the ECU that starts at or after `atMs`, and `appliedAtMs` is the start time of that step. `runUntil(T)` pauses at `T` (rounded up to a multiple of the time step) after the steps that start at `T` have run. So run until at least the start of the step that applies the last write: `atMs` itself when the ECU has a step at that time, otherwise its next step (with a 20 ms step, `atMs: 250` is applied at 260). Here `runUntil(300)` covers both writes. With a target that is too early, `applied()` keeps waiting while the run is paused.
 
 ### 4. Record manual writes and replay with handover (`recording()` + `end_ms` + `after_scenario: 'pause'`)
 
@@ -361,6 +365,8 @@ if (controls) {
 ### Words and the next run
 
 `setReasonText(fn)` replaces English reason sentences (`fn(reason)` returns a string, or `null`/`undefined` to keep English; `setReasonText(null)` resets). Call it before inserting parts. Built-in part labels (such as `ready`, `writing…`, `(no scenario)`, `(no cases)`, `(choose a case)`, `fastest`, `behind real time`) are fixed English strings. `pageIntent` (`get()`, `subscribe(fn)`, `update(patch)`) stores the intent for the **next** run (never overwritten by the currently running session): `<vsil-scenario-select>` writes `scenario` and clears `case` when the scenario changes; `<vsil-case-select>` reads `scenario` and `variant` from `pageIntent`, checks the scenario to list its cases, and writes `case`; `<vsil-run-controls>` merges `{ ...pageIntent.get(), ...controls.intent }`.
+
+`<vsil-run-controls>` sends `speed` only when the intent has one, so without it the run goes at the launcher's default speed: as fast as possible (`fastest`). The standard GUI starts at real time (`1`) instead. To do the same, call `pageIntent.update({ speed: 1 })` before **Start** (or set `controls.intent = { speed: 1 }`); `<vsil-time-controls>` changes the speed once the run goes.
 
 ### Connecting a network outside with the parts
 

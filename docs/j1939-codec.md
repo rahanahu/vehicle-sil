@@ -383,6 +383,9 @@ struct EngineStatus
 | `decode(data)` | Returns empty if `data` is shorter than `kLength` or the selector value differs (extra bytes are ignored). |
 | State and memory | The type holds no state, and `encode` and `decode` allocate no memory. |
 | `Signal` and `EnumSignal` | Do not convert implicitly to numbers or enums, and do not accept numbers by assignment. |
+| Name of the enum type of a signal with `values` | The signal name in `PascalCase`: split at `_`, the first letter of each part made upper case and the rest kept as written (`state` gives `State`, `gear_state` gives `GearState`). The enumerators keep the names written in `values`. The type is declared inside the message type (`EngineStatus::State`). |
+| One enum type per signal | Each signal with `values` gets its own enum type, even when 2 signals have the same `values`. The types are distinct and do not convert into each other. |
+| An enum type name that clashes | The generator fails when the name equals another signal's name, another enum type, the message's name or a name of the generated type (see [Reserved names](#reserved-names)). Rename the signal. |
 
 ### Signal API (`vehicle_sil/j1939/codec.hpp`)
 

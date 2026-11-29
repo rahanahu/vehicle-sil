@@ -4,6 +4,8 @@
 
 This guide splits one simulation across 2 computers. One computer runs `vehicle_sil_launch` (the launcher), and an ECU started on the other computer joins that simulation. The later sections show how to use the Control API and the GUI from another computer.
 
+To connect a network to a real bus or an adapter of a computer, rather than to an ECU on another computer, use `connections` and `run --connect` (see "[Connecting a bus outside](../simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+
 > [!WARNING]
 > **SIL Kit has no authentication.** Anyone who can connect to the registry (the SIL Kit server that introduces the joining processes to each other) can join the simulation and write ECU variables. Use it on a closed network.
 
@@ -71,6 +73,7 @@ Do steps 1–4 in order. "Step 1" to "Step 4" are the parts of this guide; anywh
 |---|---|
 | Choose the port that the joining ECU listens on | [Listen on a fixed port](#listen-on-a-fixed-port) |
 | Run on Windows | [Differences on Windows](#differences-on-windows) |
+| Run on Windows and in WSL of the same computer | [Windows and WSL (NAT) on the same PC](#windows-and-wsl-nat-on-the-same-pc) |
 | Read and write values from Python on another computer | [Use the Control API from another computer](#use-the-control-api-from-another-computer) |
 | Open the screens in a browser on another computer | [Open the GUI in a browser on another computer](#open-the-gui-in-a-browser-on-another-computer) |
 
@@ -177,7 +180,7 @@ When `registry_uri` is `0.0.0.0`, the launcher lists the IPv4 addresses of this 
 | Address | How to choose |
 |---|---|
 | The first address | It is the address on the network with the default route, usually on the same LAN as the other computer. If there are other addresses, the launcher adds a note that the first one is this address. |
-| An address such as `172.x.x.x` | Addresses on the virtual networks of WSL, Docker and virtual machines are often unreachable from other computers. Choose the address on the same LAN as the other computer. |
+| An address such as `172.x.x.x` | Addresses on the virtual networks of WSL, Docker and virtual machines are often unreachable from other computers. Choose the address on the same LAN as the other computer. Between Windows and WSL on the same PC, the `172.x.x.x` address is the right one (see [Windows and WSL (NAT) on the same PC](#windows-and-wsl-nat-on-the-same-pc)). |
 
 ### Troubleshoot starting `run`
 
@@ -217,6 +220,20 @@ t=1000 ms engine speed 1200 rpm (10 messages)
 `engine speed 1200 rpm` shows that `Dashboard` receives the engine speed that `Engine` on the other computer sends over CAN.
 
 ### Troubleshoot joining
+
+To see whether the joining computer reaches the registry at all, check the TCP connection while the launcher of step 2 waits. In PowerShell on Windows:
+
+```powershell
+Test-NetConnection -ComputerName 192.0.2.10 -Port 8500
+```
+
+`TcpTestSucceeded : True` means that the port is reachable. In bash (Linux, WSL):
+
+```sh
+timeout 5 bash -c '</dev/tcp/192.0.2.10/8500' && echo reachable
+```
+
+`reachable` means that the port is reachable. `Connection refused` means that nothing listens there: the launcher is not running, or the address or port is wrong. If the line ends after 5 s without output, the connection gets no answer, usually because a firewall drops it (see [Firewall rules](#firewall-rules)). The check does not disturb the run.
 
 In each row, either `Dashboard` on the joining computer exits with exit code 3, or the launcher prints the symptom to stderr.
 
@@ -310,6 +327,17 @@ netsh advfirewall firewall add rule name="vehicle-sil launch" dir=in action=allo
 | The ECUs that the launcher starts (such as `Engine`) are not allowed | The simulation runs, but each join takes about 5 s longer. |
 
 Allowing the ECUs that the launcher starts is optional. Without it, a direct connection from the joining ECU gives up after about 5 s, and the launcher computer connects to the other computer instead. The same happens when the launcher computer is behind NAT and the other computer can reach only the forwarded port.
+
+## Windows and WSL (NAT) on the same PC
+
+Windows and a WSL 2 distribution on the same PC work like 2 computers. In WSL's default networking mode (NAT), WSL has its own address on a virtual network, usually `172.x.x.x`. Windows reaches it; other computers do not. Follow steps 1–4, with executables built for each side (Linux in WSL, `.exe` on Windows), and choose the address as follows:
+
+| Launcher | Address in `--registry-uri` of the joining ECU | Firewall |
+|---|---|---|
+| In WSL (ECU on Windows) | The `172.x.x.x` address that the launcher prints after `join at` | The tested setup needed no rule: the ECU on Windows connects out to WSL. |
+| On Windows (ECU in WSL) | The address of the Windows adapter `vEthernet (WSL)`, which the launcher lists among its addresses, not always first. In WSL, `ip route show default` prints it after `via`. | Windows Firewall filters connections from WSL. Allow `vehicle_sil_launch.exe` as in [Firewall rules](#firewall-rules). Without the rule, the TCP check in "[Troubleshoot joining](#troubleshoot-joining)" gets no answer. |
+
+Running the launcher in WSL is the simpler of the two. WSL's mirrored networking mode is not tested.
 
 ## Use the Control API from another computer
 
@@ -421,6 +449,8 @@ The `time:` line of the result shows any lateness.
 |---|---|
 | 2 Linux computers | 2 hosts made with network namespaces. The automated test `multi_host.two_hosts` covers this setup. |
 | Linux and Windows | Windows runs in a virtual machine behind NAT, so connections work in one direction only. Tested with the launcher on either side. |
+| Windows and WSL 2 (NAT) on the same PC | Tested with the launcher in WSL and the ECU on Windows. The launcher on Windows with an ECU in WSL is not tested with the firewall rule. |
+| WSL mirrored networking mode | Not tested |
 | GUI forwarding over SSH | The forwarding setup is tested; ssh itself is not. |
 | A LAN with 2 physical computers, Windows to Windows, VPN, networks across sites, 3 or more computers | Not tested |
 | Linux firewalls (firewalld and others) | Not tested |

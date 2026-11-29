@@ -4,7 +4,7 @@
 
 In this guide you copy the screen template (`gui_starter`), change the variable names in it to your ECU's so that it shows one ECU variable, and have the GUI server (`vehicle-sil-gui`) serve it. The screen is made of ready-made parts (`<vsil-slider>`, `<vsil-value>` and others), so you write HTML and no script; it needs no build. Each "Verify" section shows how to verify in a browser and, where that is possible, without one (with `curl`; in step 4 also with Node.js). The prerequisites below say what each way needs.
 
-Your own screen replaces the sample screens. To keep them and add a part for your ECU, write a custom panel instead; "Build your own screen" in [gui.md](../gui.md#build-your-own-screen) compares the ways, and the 3 layers of building one (parts only, a script of your own, a project with a framework).
+Your own screen replaces the sample screens. To have both on the same run while you build your screen, serve it from a development server (see "[Use a development server](../gui.md#use-a-development-server)" in gui.md). To keep them and add a part for your ECU, write a custom panel instead; "Build your own screen" in [gui.md](../gui.md#build-your-own-screen) compares the ways, and the 3 layers of building one (parts only, a script of your own, a project with a framework).
 
 ## Prerequisites
 
@@ -162,7 +162,7 @@ The parts of this page:
 | Element | What it shows or does |
 |---|---|
 | `<vsil-status>` | The connection, the run, the virtual time and the one problem to tell you now (such as a refused start) |
-| `<vsil-run-controls>` | **Start** and **Stop**. **Start** runs the file of the last run (at first, the configuration file that you gave the server at startup). |
+| `<vsil-run-controls>` | **Start** and **Stop**. **Start** runs the file of the last run (at first, the configuration file that you gave the server at startup). Unless the page chooses a speed, the run goes as fast as possible (see below). |
 | `<vsil-value variable="...">` | The value with its unit. When it is not a live value, a sentence says why (no run yet, paused, stale, the run has ended). |
 
 Attributes of `<vsil-value>` that this page does not use:
@@ -173,6 +173,8 @@ Attributes of `<vsil-value>` that this page does not use:
 | `no-unit` | Leave the unit out (`1200` instead of `1200 rpm`). |
 
 All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements); the template uses most of them (a slider, a button that writes a value, a lamp, time controls, and scenario/case controls such as `<vsil-scenario-select>`, `<vsil-case-select>`, and `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update `pageIntent` (`pageIntent.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`.
+
+`<vsil-run-controls>` sends a speed only when the page has chosen one, so its **Start** runs at the launcher's default speed: as fast as possible. The sample screens start at real time instead. To start at real time, call `pageIntent.update({ speed: 1 })` from a script of your own (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`), or set `speed` in the part's `intent` property. `<vsil-time-controls>` changes the speed of a run that has started.
 
 The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for styling the parts; see its README). The parts have no look of their own: the template's `style.css` shows how to style what they mark with `data-*` attributes.
 

@@ -14,10 +14,12 @@ The Control API is a gRPC API for controlling and monitoring a running simulatio
 | The order and rules of time commands | [Stdin commands and client commands](#stdin-commands-and-client-commands) |
 | TLS, tokens and roles | [Authentication](#authentication) |
 | Declaring variables in ECU code | [ECU variables](#ecu-variables) |
+| Sending events with a virtual time from ECU code | [Events from the ECU (`log()`)](#events-from-the-ecu-log) |
 | gRPC calls and the matching Python methods, CLI commands and roles | [List of calls](#list-of-calls) |
 | The Python client | [Python](#python) |
 | Running several simulations in one launcher (`Serve`, `RunHandle`) | [Run sequentially in one launcher (`Serve`, `RunHandle`)](#run-sequentially-in-one-launcher-serve-runhandle) |
 | Reading the time and values as of the same instant | [Read time and values together (`snapshot()`)](#read-time-and-values-together-snapshot) |
+| Stopping at the same virtual time in every run when a value meets a condition | [Wait for a condition in virtual time](#wait-for-a-condition-in-virtual-time) |
 | Using it from the command line | [CLI](#cli) |
 | Status codes and exceptions | [Errors](#errors) |
 | What it cannot do, and limits | [Limitations](#limitations) |
@@ -328,6 +330,29 @@ private:
 
 The types are bool, integer, real and enum (`vehicle_sil::control::Value` is `std::variant<bool, std::int64_t, double>`). Values are read and written on the ECU's step thread, so the model needs no locks.
 
+An enumerated variable takes only the values of its items, a `std::vector<vehicle_sil::control::EnumItem>`. Each `EnumItem` has a `name` (`std::string`) and a `value` (`std::int64_t`). The C++ type is an `enum` or an integer type other than `bool`.
+
+```cpp
+enum class Gear : std::int8_t { Park, Reverse, Neutral, Drive };
+
+class Body {
+public:
+    explicit Body(vehicle_sil::Ecu& ecu) {
+        ecu.input_enum("body.gear", &gear_, {{"park", 0}, {"reverse", 1}, {"neutral", 2}, {"drive", 3}});
+        ecu.output_enum("body.lamp", [this] { return lamp_; }, {{"off", 0}, {"on", 1}, {"blink", 2}});
+    }
+private:
+    Gear gear_ = Gear::Park;
+    std::uint8_t lamp_ = 0;
+};
+```
+
+| Enum rule | Details |
+|---|---|
+| Items | At least one. Names and values are unique, and each value fits the C++ type. Otherwise the declaration throws `std::invalid_argument`. |
+| Writing | Clients write the integer value. A value that is not one of the items is `invalid`. |
+| Reading | Clients read the integer value. In Python, `Variable.items` (from `peers()`) maps each name to its value, and `Values.text(name)` gives the name of the value read. |
+
 | C++ type | Variable type (`ValueType`) | `input()` / `output()` | `input_enum()` / `output_enum()` | Notes |
 |---|---|---|---|---|
 | `bool` | `bool` (`Bool`) | Supported | Compile error (`static_assert`) | — |
@@ -446,6 +471,30 @@ ecu.every(10ms, [this, &ecu](vehicle_sil::SimTime) {
 
 Over gRPC, `VariableInfo.availability` in `ListPeers` and in the `PeerInfo` of `Watch` declares it: `AVAILABILITY_UNSPECIFIED` for a variable that does not report, else the state it starts with. `Watch` with `availability = true` sends a `PeerAvailability` (the `availability` kind of `Update`) for each peer that has a variable that reports. It holds the state of every variable in the order of `schema`, and `AVAILABILITY_ACTIVE` for a variable that does not report. It comes after the `PeerInfo`, with the initial updates (before `initial_done`) and then when a state changes. A new incarnation starts again from the declared states; a `PeerInfo` sent again for the same incarnation (a reconnect, a change of its SIL Kit state) does not reset them, so keep the states until another incarnation comes, and drop a `PeerAvailability` of an incarnation that is not the peer's current one. A watch keeps only the latest state of each peer, so it can skip a change in between. `peers` narrows it as for the other kinds, and a watch that does not ask never receives it. The availability is information only: `Write`, `GetValues`, `GetSnapshot` and the values of `Watch` do not change with it. The Python client does not ask for it.
 
+### Events from the ECU (`log()`)
+
+`ecu.log(level, text)` (`Ecu::log(control::EventLevel, std::string_view)`) records an event stamped with the ECU's current step time. Call it from a step of the ECU (`on_step()`, `every()`, `at()`, a handler).
+
+```cpp
+ecu.every(100ms, [this, &ecu](vehicle_sil::SimTime) {
+    if (rpm_ > 6000.0) {
+        ecu.log(vehicle_sil::control::EventLevel::Warning, "engine speed above 6000 rpm");
+    }
+});
+```
+
+| `vehicle_sil::control::EventLevel` | gRPC `EventLevel` | Python `EventInfo.level` |
+|---|---|---|
+| `Info` | `EVENT_LEVEL_INFO` | `"info"` |
+| `Warning` | `EVENT_LEVEL_WARNING` | `"warning"` |
+| `Error` | `EVENT_LEVEL_ERROR` | `"error"` |
+
+| Topic | Details |
+|---|---|
+| Where events go | Over the Control link to the launcher. `Watch` sends them (Python: `watch()` yields `EventInfo` with `peer`, `time`, `level` and `text`), and `--record-events` records them in the timeline (see "Virtual-time ECU events (`events[]`)" in [simulation-run.md](simulation-run.md#virtual-time-ecu-events-events)). |
+| Queue | Up to `AgentOptions::max_events` events wait in the ECU; more are dropped and counted (see [Agent options](#agent-options-set_agent_options)). |
+| Standard output and standard error | Have wall-clock times only, and are not events. |
+
 ### How the connection is made
 
 | How the ECU is built | Connection to the Control Server |
@@ -484,6 +533,17 @@ The gRPC calls, the matching methods of the Python client (methods of `Control`;
 
 ## Python
 
+With the prebuilt tools archive (`vehicle-sil-tools-*`, for example in a project made from the template), the client package and its generated gRPC stubs are already in `<tools>/python`. Nothing needs to be installed or generated: set `PYTHONPATH` and run your script with uv (for what each argument does, see "Step 7: Read and write variables from Python" in [howto/first-ecu.md](howto/first-ecu.md#step-7-read-and-write-variables-from-python)).
+
+```sh
+T=tools/vehicle-sil-tools-<version>-linux-x86_64     # the tools directory
+PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
+    --with-requirements $T/python/requirements-control.txt python script.py
+PYTHONPATH=$T/python python -S script.py              # Launch and Serve only: no packages needed
+```
+
+From a repository checkout, install the packages and generate the stubs instead:
+
 ```sh
 uv sync                                         # installs vehicle-sil-control (editable), grpcio, grpcio-tools, protobuf into .venv
 source .venv/bin/activate                       # or put uv run in front of each command
@@ -493,10 +553,8 @@ python -m vehicle_sil_control.generate          # generates the stubs in python/
 | Topic | Details |
 |---|---|
 | Python version | 3.11 or later. |
-| Versions and dependencies | `python/pyproject.toml` (`dependencies = []`, `python -S` safe; shares pure Events v4 protocol constants and NDJSON command builders `protocol.py` and lazy gRPC helpers `grpc_helpers.py` with `gui/server`), `pyproject.toml` at the repository root (`uv sync`, or `uv sync --only-group control` for Control API packages only) and `uv.lock` (see "Python (uv)" in [build.md](build.md#python-uv)). |
+| Versions and dependencies | `python/pyproject.toml` (`dependencies = []`, `python -S` safe; shares pure Events v4 protocol constants and NDJSON command builders `protocol.py` and lazy gRPC helpers `grpc_helpers.py` with `gui/server`), `pyproject.toml` at the repository root (`uv sync`, or `uv sync --only-group control` for Control API packages only) and `uv.lock` (see "Python (uv)" in [build.md](build.md#python-uv)). In the prebuilt tools, `<tools>/python/requirements-control.txt` pins the packages that `Control` needs. |
 | Standard library only vs gRPC | `Launch`, `Serve`, `RunHandle`, `LaunchError`, `ServeError` and `control_address` use only the standard library (`python -S` safe) and import no gRPC modules. `Control`, `Control.for_current_run()`, `run.control()` and the CLI require `grpcio`, `protobuf` and generated stubs (`generate --out DIR` writes elsewhere; set `VEHICLE_SIL_CONTROL_STUBS=DIR` to load them). |
-| Prebuilt tools archive (`Control` / gRPC) | Pre-generated stubs are already included under `<tools>/python`. Run with `PYTHONPATH=<tools>/python uv run --no-project --no-build --python ">=3.11,<3.15" --with-requirements <tools>/python/requirements-control.txt python <script.py>`. |
-| Prebuilt tools archive (`Launch` / `Serve` only) | Zero extra dependencies: run with `PYTHONPATH=<tools>/python python -S <script.py>` (or any Python 3.11+). |
 | Outside `.venv` or without `uv sync` | Set `export PYTHONPATH=$PWD/python` before running `python -m vehicle_sil_control.generate` or your scripts, and install `pip install grpcio grpcio-tools protobuf`. |
 | Without uv (MSYS2 UCRT64) | Set `export PYTHONPATH=$PWD/python` and install with `pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools`. |
 
@@ -552,13 +610,15 @@ from vehicle_sil_control import Serve
 with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", control=True) as runner:
     prep = runner.prepare()
     with runner.start(start_paused=True, stop_at_ms=500) as run:
-        with run.control() as c:   # bound to run.id; an earlier Control raises ControlError ("run-changed")
+        with run.control() as c:   # bound to run.id: use it for this run only
             c.sim.wait_paused()
             c.sim.resume()
         print(run.wait()["result"])
     with runner.start(scenario="scenarios/smoke.yaml") as run2:
         print(run2.wait()["result"])
 ```
+
+Each run has a Control Server of its own. With the default `address="0"`, each run's server listens on a free port picked for that run (`run.address`), so a `Control` of an earlier run reaches no server: its calls raise `ControlError` with `code` `UNAVAILABLE`. Only when `Serve` is given a fixed `address` does such a `Control` reach the next run's server, which refuses it with the `reason` `run-changed` (see [The run a call is for](#the-run-a-call-is-for)). Either way, get a new `Control` from each run with `run.control()`.
 
 In `Serve(launcher, config, *, once=False, control=False, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, arguments=(), cwd=None, env=None, stdout=subprocess.PIPE, stderr=None, keep_logs=True, on_event=None, start_new_session=False, wait_ready=True, startup_timeout=30.0)`, `address`, `credentials`, `tls_cert`, `tls_key` and `audit_log` require `control=True`.
 
@@ -574,7 +634,7 @@ In `Serve(launcher, config, *, once=False, control=False, address="0", credentia
 
 | `RunHandle` member | Details |
 |---|---|
-| `id`, `run_id` | The opaque run ID assigned by the launcher. |
+| `id` | The opaque run ID assigned by the launcher. |
 | `address` | Where this run's Control Server listens (waits for this run's `control_server` event). |
 | `start_event`, `result_event`, `events`, `participant_pids`, `result`, `status`, `launcher_ends` | The `run_start` event, the `result` event once finished, events for this run, a `dict[str, int]` of participant name to PID from `participant`/`started` events of this run, the `result` dict and embedded settled `status` (`ExecutionStatus`), and whether the launcher ends with this run. |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | Waits for the first matching event of this run. |
@@ -608,6 +668,15 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 ```
 
 Times are virtual time in nanoseconds. Make them with `ms()` and `s()`. Pass `late="apply_next"` to `c.write(..., at=..., late="apply_next")` to apply in the next step if `at` has already passed (default `"reject"`). Pass `timeout=<seconds>` to `c.watch(..., timeout=5.0)` to bound a watch stream in wall-clock seconds (`None` waits indefinitely; expiry raises `ControlError` with code `DEADLINE_EXCEEDED`).
+
+`c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` wall-clock seconds for the operation `seq` (gRPC `WaitOperation`) and returns it:
+
+| `until` | Returns when | While the simulation is paused |
+|---|---|---|
+| `"done"` (the default) | Every target has a final status (`applied`, `late`, `rejected`, `cancelled`, `invalid`, `busy`, `unknown`). | Blocks for a write that a target has queued: the target decides it in a step, so only advancing time ends the wait. |
+| `"queued"` | No target is still `sent`: each has received the write (`queued`) or has another status. | Returns: receiving a write needs no step. |
+
+If `timeout` passes first, `wait()` raises `ControlError` with `code` `DEADLINE_EXCEEDED`. So while paused, wait with `until="queued"`, advance time, then wait for `done`.
 
 Reading values (`c.values()`, `c.snapshot()`, `c.watch()`) returns `Values` objects whose `.values` dict maps variable names to their Python values (`bool`, `int`, `float`). Call `vals.text(name)` to resolve an enum variable's integer value to its declared item name (returns `None` if `name` is absent, not an enum, or its integer has no matching item). Pass `builtin=False` to `c.values(peer, builtin=False)` or `c.snapshot(peers=(), builtin=False)` to filter to application-declared variables only (`not v.builtin`). Note that `builtin=False` is an application-declared variables filter (it also drops deterministic built-in variables such as `ecu.connected`, `peer.steps`, and `j1939.*`); when comparing runs for determinism, keep `builtin=True` and exclude only the two wall-clock monitoring variables (`peer.speed` and `peer.app_time_max_us`).
 
@@ -644,6 +713,7 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 | Several clients write the same variable for the same time | The order in which the server receives the writes decides which value remains. |
 
 - At the time at which the simulation is stopped, some peers have already run their step. A write for that time, or without `at`, can therefore be `late`, or the step that applies it can vary from run to run.
+- A peer decides whether a write is late in its next step, when it takes the write: if it has already run a step at or after `at`, the write is `late` with the default `late="reject"`, or applied in that next step with `late="apply_next"`. A write with an `at` at or before the paused time can be such a write, and its result comes only after time advances.
 - The exception is when the launcher's `--start-paused` holds the simulation before the first step (see [Write before the start](#write-before-the-start---start-paused) above).
 - If the connection drops before the response arrives, the write may still have been accepted. Sending the same write again makes a separate operation.
 
@@ -660,6 +730,7 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 - While the simulation is advancing, `paused` is false and `now` is the time before or during the advance. If the simulation is fast, it may already have reached the time and stopped.
 - Where a `step()` ends is in its response: `pause_target` while the simulation is advancing, and `now` once it has stopped there (`paused` is true). If stdin or another client sends a time command at the same moment, the response may already show that command's effect; the launcher's `command` event of each step has the time of that step (`at_ms`).
 - Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming, and `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
+- `sim.run_until(T)` with a `T` at or before the time at which the simulation is paused is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, such a `T` pauses it at its next controller step. (In the hold before the first step, `run_until(0)` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
 - When `TimeState.running` is false, `ended` is true if the simulation has ended, and false if it has not started yet.
 
 ### Peers and variable information (`peers()`, `watch()`)
@@ -714,8 +785,15 @@ A subscription to the simulation state returns `SimulationState`.
 | `ended` | Whether the simulation has ended. |
 | `error` | Why the server could not read the state. The state keeps its previous value. |
 
-- If a client is slow and the server cannot keep all intermediate states, the number of dropped states goes into `Update.dropped` of gRPC. Python's `watch()` does not return this number. Failures and the end remain in later states, so they are never lost.
+- If a client is slow and the server cannot keep all intermediate states, the number of dropped states goes into `Update.dropped` of gRPC. Python's `watch()` does not return this number. Failures and the end remain in later states, so dropping never loses them (but see "When the run aborts" below).
 - While the server cannot read the state, `peers()` also reports it with a `ControlWarning` on every call, including the second and later calls from the same place. Your warning filters decide whether the warning is shown, raised or ignored; the library does not change the filters.
+
+| Topic | Details |
+|---|---|
+| When to start the watch | Before the events you want to see, for example right after connecting and before you resume. A watch first sends the current state, then each change; it does not replay earlier states. |
+| Delay | The server reads the state about every 50 ms of wall-clock time, and a watch sends a change in its next round (at most about 100 ms later). A state can therefore show late, and a state that lasts shorter can be missed. |
+| When the run aborts | The launcher ends the participants and closes the server soon after (see [When the run ends](#when-the-run-ends)), so the stream can end before a state with the failure reaches it. |
+| Why the run ended | Read it from the result: `Launch.wait()` or `RunHandle.wait()` (`findings`, for example `participant-failed`; see "Run findings (`code`)" in [simulation-run.md](simulation-run.md#run-findings-code)). |
 
 ### Read time and values together (`snapshot()`)
 
@@ -770,6 +848,41 @@ Which peers `values` contains:
 | Role | `viewer` can call it. |
 | Names per call | Up to 1024. More gives `INVALID_ARGUMENT`. |
 | The response is larger than the limit of one message (4 MiB) | `RESOURCE_EXHAUSTED`. As the message says, split the peers over several calls. Nothing is guaranteed about how separate calls relate. |
+
+### Wait for a condition in virtual time
+
+To stop when a value meets a condition, and at the same virtual time in every run, advance in steps and read each paused time with `snapshot()`. A `watch()` at a set speed followed by `pause()` stops wherever the simulation is when the pause arrives, which depends on the computer.
+
+```python
+import time
+
+from vehicle_sil_control import ms
+
+
+def step_and_read(c, peer, duration):
+    """Advances by `duration`, then returns the paused time and the values of `peer` from its step at that time."""
+    c.sim.step(duration)
+    now = c.sim.wait_paused().now
+    while True:
+        values = c.snapshot([peer]).values.get(peer)
+        if values is not None and values.time >= now:   # the peer's step at `now` has sent its values
+            return now, values
+        time.sleep(0.001)                                # wall clock only: virtual time stands still
+
+
+c.sim.wait_paused()                                      # started with start_paused=True: stands at 0
+while True:
+    now, values = step_and_read(c, "Engine", ms(10))
+    if values.values["engine.speed"] >= 1000:
+        break
+print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")   # the same in every run
+```
+
+| Rule | Details |
+|---|---|
+| Why the inner loop | The values of a step that starts exactly at the paused time arrive while the simulation stands still, after `wait_paused()` may have returned (see the guarantees above). Waiting until `Values.time` reaches `now` makes every run evaluate the same sample. |
+| The step size | A multiple of the peer's step and of its `sample_period` (10 ms by default), starting from a time at which the peer samples. Otherwise the peer takes no sample at `now`, and the inner loop does not end. |
+| The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than the condition can take, or bound the loop. |
 
 ## CLI
 
@@ -827,7 +940,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Value subscriptions | Latest value only. A newer value that arrives before the client reads replaces the older one. |
 
 - When a run at a set speed falls behind, it keeps going at the set speed, shifted back by the lateness (see "How lateness is measured" in [internals/virtual-time.md](internals/virtual-time.md#how-lateness-is-measured)).
-- Read participant failures from the simulation state (`failed_participant` and `failure_reason` of `watch(simulation=True)`).
+- Read participant failures from the result of the run (`Launch.wait()`, `RunHandle.wait()`). While the run is open, the simulation state shows them too (`failed_participant` and `failure_reason` of `watch(simulation=True)`; see [Simulation state](#simulation-state-watchsimulationtrue)).
 - To record every raw CAN/J1939 frame without missing intermediate frames, use `spy::Scope::on_frame` or `ecu.can().on_frame()` in an `ecu_main` ECU (or `Peer::tap()` / `TapPort` when driving a `Peer` or `LocalBench` directly in-process; `TapPort` is not exposed on `Ecu`). Do not rely on SIL Kit `TraceSinks` for CAN: the bundled `PcapFile`/`PcapPipe` sinks are Ethernet-only and throw on CAN frames, and `Mdf4File` requires Vector's external `SilKitExtension_Mdf` extension, which is not bundled with vehicle-sil.
 
 | Limit (server default) | Value |

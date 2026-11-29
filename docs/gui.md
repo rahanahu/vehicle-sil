@@ -11,6 +11,7 @@
 | Look up the arguments, the exit codes and how the GUI stops | "[Arguments and exit codes](#arguments-and-exit-codes)", "[Stopping and exiting](#stopping-and-exiting)" |
 | See what the GUI protects against, and what it does not | "[Security](#security)" |
 | Describe the layout of the Variables screen in a file | "[Dashboard files](#dashboard-files)" |
+| Read the timeline of a run: controls, colours and `Δt` | "[Logic analyzer](#logic-analyzer)" |
 | Look up the rules that apply to your own screen | "[Reference for your own screen](#reference-for-your-own-screen)" |
 | Find all external API specs, OpenAPI/JSON Schemas, and examples | [External API and Schemas](external-api.md) |
 | Develop the GUI itself | "[Development](#development)" |
@@ -197,7 +198,7 @@ There are 3 ways to add your own code to the GUI. They differ in what stays of t
 | Your own screen (`--web`) | You replace the whole screen with one of your own. | Static files: HTML with the parts of the client library, a script if you need one, in any framework. | The whole page, opened from the GUI server's origin with the token in its URL. | They are replaced: the Run screen, time control and the Variables screen are gone unless your screen has them. | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | A tool without a screen | You drive tests or record from a program. | A program that uses the client library or the server API. | The URL that the server printed, with the token (pass it in an environment variable). | They stay, and the tool uses the same GUI server alongside them. | "[Use from tools without a screen](#use-from-tools-without-a-screen)" |
 
-- `--web` takes one directory, and the GUI server then serves it instead of the sample screens. A second GUI server starts a launcher of its own, so it cannot show the run of the first one.
+- `--web` takes one directory, and the GUI server then serves it instead of the sample screens. A second GUI server starts a launcher of its own, so it cannot show the run of the first one. To have the sample screens and your own screen on the same run, start one GUI server without `--web` and serve your screen from a development server with `--dev-origin` (see "[Use a development server](#use-a-development-server)").
 - Panels are a feature of the sample screens: your own screen served with `--web` does not get them automatically.
 - Your own screen opens from the same origin as the GUI server, so the server's security checks (token, `Host`, `Origin`, CSP) apply to it unchanged.
 
@@ -536,7 +537,7 @@ Select and run a scenario ([scenario.md](scenario.md); a file that sets ECU vari
 | Recorded signals | When the launcher supports `record-signals` (on a scenario run, or on a manual run when the launcher also supports `manual-timeline`), the **Recorded signals** disclosure in the **Configuration file** card lets you pick `<participant>.<variable>` signals from described participants (empty by default; never defaults to recording all signals) to record on the timeline without affecting scenario pass/fail verdicts. Selected signals are checked before the run (`record` in `api/check` and `api/run`) and preserved in `session.intent` for reruns. On manual runs with selected signals, stopping or completing the run writes a manual timeline (`scenario: null`) and opens it automatically in a full-width **Timeline** card without scenario steps or pass/fail verdicts. |
 | Record after failure | When a scenario is selected and the launcher supports `record-after-fail`, the **Record after failure (ms)** input in the **Configuration file** card lets you keep recording sampled signals for `1`–`600000` virtual ms after a normal scenario assertion or wait-timeout failure (empty/off by default; `record_after_fail_ms` in `api/check`, `api/run`, and `session.intent`). |
 | Virtual-time ECU events | When the launcher supports `record-events` (on a scenario run, or on a manual run when the launcher also supports `manual-timeline`), the **Record virtual-time ECU events** checkbox in the **Configuration file** card opts into recording bounded structured ECU control events (`Ecu::log()` / `control::Agent::log()`, including built-in bus disconnect/reconnect and J1939 address claim events) on the timeline (off by default; `record_events` in `api/check`, `api/run`, and `session.intent`). Raw child `stdout`/`stderr` pipes have only wall-clock arrival timestamps and are never placed on the virtual-time axis (they remain in the wall-clock **Log** card). |
-| Virtual-time CAN frames | When the launcher supports `record-can` (on a scenario run, or on a manual run when the launcher also supports `manual-timeline`), the **Record virtual-time CAN frames** checkbox in the **Configuration file** card opts into passively recording bounded virtual-timestamped CAN frames from configured `can` networks on the timeline (off by default; `record_can` in `api/check`, `api/run`, and `session.intent`). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with `timestamp < 0` (such as from unsynchronized senders before step 0) are dropped and counted per network in `limits.can_dropped[].untimed_dropped`. Once virtual time is running (`t >= 0`), SIL Kit stamps frames from unsynchronized/real-time senders or external bridges with the controller's current virtual step time before `AddFrameHandler` runs. |
+| Virtual-time CAN frames | When the launcher supports `record-can` (on a scenario run, or on a manual run when the launcher also supports `manual-timeline`), the **Record virtual-time CAN frames** checkbox in the **Configuration file** card opts into passively recording bounded virtual-timestamped CAN frames from configured `can` networks on the timeline (off by default; `record_can` in `api/check`, `api/run`, and `session.intent`). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with `timestamp < 0` (such as from unsynchronized senders before step 0) are dropped and counted per network in `limits.can_dropped[].untimed_dropped`. Once virtual time is running (`t >= 0`), SIL Kit stamps frames from unsynchronized/real-time senders or external bridges with the controller's current virtual step time before `AddFrameHandler` runs. A timeline keeps at most 10,000 frames per network and 20,000 in all. Beyond that, the oldest frames are dropped and the newest kept, so the end of the run (where a failure is) stays; `limits.can_dropped[]` and a notice in the **CAN frames** drawer say how many frames went and from which time (see "[Limits](simulation-run.md#limits)" in simulation-run.md). On a busy bus, a long run keeps only its last part: record only the runs that need the frames and keep them short, or, to capture every frame, record in an ECU with `spy::Scope::on_frame` (see "[Limitations](control-api.md#limitations)" in control-api.md). |
 
 - Scenario files elsewhere cannot be selected (see "[Security](#security)").
 - The step table advances with the launcher's `scenario_step` events. When the result arrives, it shows every step, including those that did not run. A screen opened during the run shows the same table.
@@ -561,6 +562,50 @@ When the launcher's `features` have `timeline`, the GUI server records the timel
 - The files are kept up to `--keep-runs` (default 4; failed runs are retained ahead of older passing ones) and removed when the server stops. To keep one permanently, fetch `api/timeline/<run_id>` with the token before it is evicted, or run the scenario with `vehicle_sil_launch run --scenario <scenario> --timeline <file>` yourself.
 - The server API is top-level `timeline_url` of the summary and `GET api/timeline/<run_id>` (see "Timeline of a scenario run (`api/timeline`)" in [gui/protocol/README.md](../gui/protocol/README.md#timeline-of-a-scenario-run-apitimeline)); in the library, `front.timelineUrl` and `session.timelineUrl`.
 - The **Scenario** card also has **Show the timeline here**, which spans the full content width once a timeline is available and renders `<vehicle-sil-timeline>` (`hide="header summary help tables toolbar"`; see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)"). When a scenario fails, it auto-expands with a single compact navigation bar, an above-the-fold failure summary strip, a zoom-preserving **Jump to failure** action, explicit pre-failure window presets (`-150 ms`, `-300 ms`, **Around failure** when a post-failure tail was recorded, **Whole run**), and a signal filter bar (search, **All** / **Related to failure** / **Changed near failure** / **Inputs** / **Outputs** presets, participant chips, inline hide `×`, and inline restore chips). When virtual-time ECU events were recorded, a compact severity tick strip (grouping simultaneous timestamps with `×N`) and a synchronized **ECU events** table (participant/level/text filters, **Visible range only** toggle, `Δt` column, and click-to-pin cursor correlation; plus a dropped-events notice when `limits.events_dropped` is non-empty) appear below the waveforms even in embedded mode. When virtual-time CAN frames were recorded, a synchronized **CAN frames** drawer (network dropdown, ID/PGN/hex search, **Visible range only** toggle, stateless 29-bit J1939 `P`/`PGN`/`SA→DA` decode, `Δt` column, 500-row initial pagination, nearest-frame cursor highlight, click-to-pin correlation, and a dropped/untimed-frame notice when `limits.can_dropped` is non-empty) also appears below the waveforms without adding SVG elements to the chart. Filtering and hiding signals only change display and never reset zoom, cursor, or selected event; switching to another run resets all selection, cursor, viewport, and filter state. Clicking **Show in timeline** on any step row opens and jumps to that step (preserving zoom when zoomed in).
+
+### Logic analyzer
+
+The timeline reads like a logic analyzer: one lane per variable over virtual time, with the scenario's steps, the ECU events and the CAN frames on the same axis. The controls below work on the timeline page, in the views on the Run screen (**Show the timeline here** of the **Scenario** card, and the **Timeline** card of a manual run that records), and in `<vehicle-sil-timeline>` on your own screen. The line above the chart lists the main ones.
+
+| Control | What it does |
+|---|---|
+| Hover over the chart | Moves the cursor. Each lane shows its values at that time (`sent` and `seen`). |
+| Click on the chart | Pins the cursor there. A click on the mark of a step focuses that step (the zoom stays); a click on an ECU event pins the cursor at the event. |
+| Shift+click | Puts the `Δt` reference at that time. A Shift+click on the reference removes it. |
+| Drag | Zooms in to the range you drag over. |
+| Shift+drag | Pans. |
+| Ctrl+wheel, Meta+wheel | Zooms in or out around the pointer. |
+| Double-click | Shows the whole run. |
+| `+` or `=`, `-` (chart focused) | Zooms in or out around the cursor. |
+| `←`, `→` (chart focused) | Moves the cursor by one time step of the file, or by 1 % of the view when the file has none (10 times as far with Shift). |
+| `Esc` (chart focused) | Unpins the cursor and removes the `Δt` reference. |
+| `×` at the head of a lane | Hides the lane. The chips after **Hidden (n):**, and **Restore all**, bring it back. |
+| **Y: Declared**, **Y: Fit** | Scales a number lane to the range the variable declares, or to its values. |
+| **Show the failure**, **Whole run**, **Zoom out**, ◀, ▶, **Unpin cursor**, **Clear Δt**, **Participants** | The toolbar of the timeline page and of the element (`hide="toolbar"` removes it). ◀ and ▶ move the view by a quarter of its span. **Show the failure** appears for a failed run and keeps the zoom; **Unpin cursor** and **Clear Δt** appear while there is something to clear. |
+| ◀, ▶, **Zoom out**, **Whole run**, **Unpin**, and on a failure **Jump to failure**, `-150 ms`, `-300 ms`, **Around failure** | The bar of the views on the Run screen, which hide the toolbar. They also have the filter bar of the signals: `/` puts the focus in its search, and `F` jumps to the failure. |
+| **Visible range only**, **Show all (N)** | In the **ECU events** and **CAN frames** tables: show only the rows in the view, and show every matching row (a table shows the first 500; changing a filter goes back to 500). A click on a row pins the cursor at its time. |
+
+| What you see | Meaning |
+|---|---|
+| Solid blue line (`sent`) | The values written to the variable (by the scenario) |
+| Thinner teal line (`seen`) | The values sampled from the ECU. On a bool or enum lane that has both, the legend says **sent (upper)** and **seen (lower)**. |
+| Red dashed, orange dotted, thick grey on a `sent` line | A written value that the ECU did not apply (**not applied**), one where that is not known (**not known**), and the value that the ECU kept (**kept in the ECU**) |
+| Shaded band on a lane | The values that a condition allows: green where it held, red where it did not, grey where that condition did not decide |
+| Bar in the lane of the steps | A step from its start to its end: green passed, red failed, orange dashed unfinished, grey not run or skipped |
+| Red dashed vertical line | The failure |
+| Grey at the right | After the end of the record (**unrecorded**) |
+| Orange with a dashed outline | Points dropped at the file's limits |
+| Line with a triangle at the top, dashed purple line | The pinned cursor, and the `Δt` reference |
+| Ticks of the ECU events | Blue info, orange warning, red error |
+
+These are the light colours; the dark ones are lighter shades of the same. To change them, see the custom properties in "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)".
+
+`Δt` is shown in two places:
+
+- At the head of the axis lane (`#cursor-time` in the element): **Virtual time** without a cursor, **Cursor** and the time while you hover, **Pinned** and the time once pinned. With a `Δt` reference, `(Δt ±d)` follows, where d is the cursor time minus the reference.
+- In the `Δt` column of the **ECU events** and **CAN frames** tables: the time of the row minus the `Δt` reference, else the pinned cursor, else the cursor under the pointer (`—` when there is none). To measure from one event to the others, Shift+click at its time and read the column.
+
+When the file dropped ECU events or CAN frames at its limits, the table says how many and from which time.
 
 ### Save your actions as a scenario
 
@@ -989,6 +1034,21 @@ Each item has exactly one of `variable`, `panel` and `auto`. Unknown keys, value
 - **Limits**: 256 KiB, 16 levels of nesting, 50000 values, 200 sections, 2000 items in total (use `auto` when you have more), 1024 characters per value. YAML aliases (`&name` and `*name`), tags (`!!python/...` and others) and a second document (`---`) are not allowed.
 - **Saving**: you cannot rearrange widgets on the screen and save the layout (edit the file instead).
 - The server API is `GET api/dashboard?file=<configuration file>` (see "Dashboard files" in [gui/protocol/README.md](../gui/protocol/README.md#dashboard-files)); in the library, `client.dashboard(file)`.
+- **Checking in CI**: `GET api/dashboard` answers 200 with `found` (whether the file exists), `path` (its name under the root) and `errors` (the YAML and shape errors, each with `line`, `column`, `at` and `message`), so a job can check a dashboard file without a browser. Like every API request, it needs `Authorization: Bearer <token>`, the token after `#token=` in the URL that the server printed (not with `--no-auth`). It does not check the variables against a run (the screen does that). For example, with the server started by `vehicle-sil-gui --no-browser --json simulation.yaml > gui.json &`:
+
+  ```sh
+  URL=$(python3 -c 'import json; print(json.loads(open("gui.json").readline())["url"])')
+  BASE="${URL%%/#*}"
+  (umask 077; printf 'Authorization: Bearer %s\n' "${URL##*#token=}" > token.header)
+  curl -sf -H @token.header "$BASE/api/dashboard?file=simulation.yaml" | python3 -c '
+  import json, sys
+  r = json.load(sys.stdin)
+  for e in r["errors"]:
+      print(r["path"], e["line"], e["column"], e["message"], sep=":")
+  sys.exit(0 if r["found"] and not r["errors"] else 1)'
+  ```
+
+  The last command exits with 1 when the file is missing or has errors, and prints each error as `<file>:<line>:<column>:<message>`. A `GET` needs no `Origin`. Wait until `gui.json` has its line before you read it, and stop the server afterwards with SIGTERM (see "[Start script in the prebuilt tools](#start-script-in-the-prebuilt-tools)").
 
 ### Custom panels
 
@@ -1178,6 +1238,7 @@ uv run vehicle-sil-gui --port 8765 --dev-origin http://127.0.0.1:5173 simulation
 The command above is the form for the repository. With the prebuilt tools, leave out `uv run`: `vehicle-sil-gui --port 8765 ...`.
 
 - The GUI server prints the URL through the development server (`http://127.0.0.1:5173/#token=...`) to stderr (`dev_url` with `--json`) and opens it in the browser.
+- The GUI server still serves its own screens at the URL on stdout (`url` with `--json`): the sample screens, or the screen of `--web`. So you can keep the sample screens open beside your screen under development, on the same run: paste that URL, with its `#token=...`, into another tab (a tab keeps the token per origin, so each page needs its own URL).
 - During local development where you restart the GUI server often, you can add `--no-auth` so the browser does not have to re-open a new `#token=...` URL on every restart (`127.0.0.1`, `Host`, `Origin`, no-CORS and `--root` checks still apply, but any local process on the machine can call the API; see "[Security](#security)").
 - If another program (including one of another user on the same computer) listens on the development server's port before the development server does, that page receives the token. Start the GUI server only after the development server has started listening with `strictPort`, and check that the page that opened is your own development server's.
 - Pages served by the development server do not get the GUI server's CSP. To catch CSP violations early without breaking Vite HMR, add a report-only header in `server.headers` of `vite.config.js`, and still do a final check built with `--web`:
@@ -1291,7 +1352,7 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 - The element works even under a CSP that allows no inline style (`style-src 'self'`; the GUI server's is less strict): its CSS is a constructable style sheet, not a `<style>` element.
 - While it loads `src`, the element has `aria-busy="true"` and dims the file shown before.
 
-Hover over the chart to see each signal's value at the same virtual time, or click the plot to pin the cursor (with `Shift+click` for a `Δt` reference marker, `Shift+drag` or the toolbar buttons to pan, `Ctrl+wheel` / `Meta+wheel` to zoom around the pointer, and `Esc` to unpin). When both are recorded, `sent` is the write and `seen` is the sampled value. A dash means no value is available at that time.
+Hover over the chart to see each signal's value at the same virtual time, or click the plot to pin the cursor. The mouse and keyboard controls, the colours and `Δt` are in "[Logic analyzer](#logic-analyzer)". When both are recorded, `sent` is the write and `seen` is the sampled value. A dash means no value is available at that time.
 
 The event lane sits below the variable waveforms on the same virtual-time axis (and is omitted when the timeline has no steps). Events that share the exact same virtual timestamp are marked with a simultaneous-event tie line and `×N` badge; the step details tray below the chart lists all sibling events at that timestamp with an explicit note that display order does not imply causal order. Each variable lane head has an inline hide (`×`) button that emits a cancelable `variablehide` event (or hides the lane locally with an inline restore strip when `variables` is not externally controlled) without resetting zoom, cursor, or step selection.
 
@@ -1432,6 +1493,7 @@ For full 5-framework setup examples (Vanilla TS, Angular, React 18/19, Vue 3, an
 - For a finite run, pass `--stop-at-ms` with the virtual stop time in milliseconds (an integer from 1 to 1000000000000). Without it, the run continues until stopped.
 
 - They run outside a browser, so they send the server's own origin as `Origin`.
+- A tool of your own sends the token, the part of the URL after `#token=`, as `Authorization: Bearer <token>` with every `api/` request, and in the first WebSocket message (`auth`); not when the server runs with `--no-auth`. A `GET` needs no `Origin`; a `POST` and the WebSocket do. A check of a dashboard file with `curl` in CI is in "[Dashboard files](#dashboard-files)".
 
 ### Read the launcher's results
 
@@ -1484,7 +1546,7 @@ The library does not enforce these rules for you. The sample screens follow them
 
 - **Held or momentary inputs**: the GUI server does not automatically reset variable values when a browser tab closes or a WebSocket disconnects (`POST api/write` is stateless HTTP, separate from `/ws`, so automatic server-side resets would overwrite other tabs or scripts and could fire late after a silent drop). Handle release according to your use case:
   1. **Held GUI controls (press-and-hold buttons, pedals)**: release on `blur` and `visibilitychange` with `front.variable(ref).write(0)` (or `front.low.variables.write(...)`). In `pagehide`, pass `{ keepalive: true }` (supported on both `front.variable(ref).write(value, { keepalive: true })` and `front.low.variables.write(writes, { keepalive: true })`) so `fetch()` keeps `Authorization` and `Origin` while the page unloads (`navigator.sendBeacon` fails with 401 when token authentication is enabled, and cross-origin `fetch` bypassing a dev proxy fails with 403). Limits: sudden network loss or a browser crash still leaves the last written value. Guarding against crashes requires an ECU-side watchdog (heartbeat variable), which means modifying the ECU, only works reliably near `x1` speed (browser wall-clock heartbeats false-trigger at `x4`/`max` and lag at `x0.1`), consumes operation history (256 server / 64 client) and recording capacity (`MAX_WRITES = 2000`), and requires multi-tab screens to send heartbeats only from the active tab.
-  2. **Deterministic virtual-time pulses (while paused)**: use high-level `front.variable(ref).enqueue(value, { atMs, late })` (or `front.low.variables.enqueue(...)` for multi-variable atomic writes). While paused, `await` `enqueue()` for both edges (`atMs: T` and `atMs: T + holdMs`), then advance with `front.time.runUntil(...)` or `front.time.step(...)`, and finally `await` each `queued.applied()`. Because `enqueue()` awaits the ECU queue barrier (`WAIT_FOR_QUEUED`) and the client's virtual-time-aware watchdog suspends while healthy and paused/holding (finite `timeoutMs`, never `Infinity`; pass `signal: AbortSignal.timeout(ms)` for a wall-clock cap), the pulse completes deterministically with zero `sleep()` calls and even if the browser disconnects after queuing. Do not use scheduled `atMs` pulses for live running buttons (`x1`/`x4`/`max`): `front.clock.sim_ms` lags by WebSocket batching (`batchMs`, default 100 ms) plus RTT, so `late: 'reject'` drops writes and `late: 'apply'` collapses both writes onto the same step (zero width).
+  2. **Deterministic virtual-time pulses (while paused)**: use high-level `front.variable(ref).enqueue(value, { atMs, late })` (or `front.low.variables.enqueue(...)` for multi-variable atomic writes). While paused, `await` `enqueue()` for both edges (`atMs: T` and `atMs: T + holdMs`), then advance with `front.time.runUntil(...)` or `front.time.step(...)` (to at least the start of the ECU step that applies the second edge; see Recipe 3 in [gui/client/README.md](../gui/client/README.md#3-deterministic-writes-while-paused-enqueue---step--rununtil---applied)), and finally `await` each `queued.applied()`. Because `enqueue()` awaits the ECU queue barrier (`WAIT_FOR_QUEUED`) and the client's virtual-time-aware watchdog suspends while healthy and paused/holding (finite `timeoutMs`, never `Infinity`; pass `signal: AbortSignal.timeout(ms)` for a wall-clock cap), the pulse completes deterministically with zero `sleep()` calls and even if the browser disconnects after queuing. Do not use scheduled `atMs` pulses for live running buttons (`x1`/`x4`/`max`): `front.clock.sim_ms` lags by WebSocket batching (`batchMs`, default 100 ms) plus RTT, so `late: 'reject'` drops writes and `late: 'apply'` collapses both writes onto the same step (zero width).
 - **Reconnect recovery**: the GUI server sends WebSocket heartbeats every 30 seconds (clients do not need to send their own ping, and a silent network drop can take up to about 30 seconds to detect). While reconnecting—including after the socket opens and before `hello` and `synced` arrive—`session.ready` stays `false`, `status.link` is not `online`, and `bind` keeps `block: 'disconnected'`. When `hello` and `synced` arrive, the client updates its variable state before marking `session.ready` `true` (and `status.link` `'online'`), so code reacting to reconnect immediately sees the current run's variables. On reconnect to the same running simulation, session sync (`session.ready` / `can_write`) unblocks writes immediately, while cached variable readings stay `stale` (`why: 'connection'`) until each variable receives its first post-reconnect `values` sample (runs that already ended report `ended`).
 - **Bus observation (`ecu.connected` vs `Spy`)**: setting an ECU's `ecu.connected` to `false` disconnects that participant from its buses while its steps keep running; it does not report what other ECUs actually transmit on the bus. To observe real bus traffic in the GUI, add a `Spy` participant (`Spy::watch<M>()`; see [j1939-guide.md](j1939-guide.md)): its variables (`count`, `last_ms`, `period_ms`, `size`, `invalid`, `spy.missed`, `stale`, `.state`) appear automatically on the dashboard. Remember that the GUI polls latest values rather than streaming every raw frame (see "[Live polling vs deterministic capture](#live-polling-vs-deterministic-capture)").
 

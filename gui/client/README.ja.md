@@ -140,6 +140,8 @@ console.log(result.appliedAtMs, result.late);
 stop();
 ```
 
+`subscribe()` に渡る `view` は `VariableView` です。値とその文字列、単位と範囲、読んだ時刻、書き込めるか（書き込めないならその理由）を持ちます。変数の定義の残り（`type`、`role`、`description`、`enum` の項目）は持たないので、それは `front.low.variables.state`（`peers[].variables[]`、それぞれ `VariableInfo`）から読みます。
+
 **4 段階書き込み API（`enqueue()` + `applied()` / `write()`）**:
 
 - **`enqueue(value, options?): Promise<QueuedWrite>`**: 段階 1 + 2 を完了します。GUI サーバーが検証・FIFO `seq` 発番し、ランチャー Control Server の `WAIT_FOR_QUEUED` で ECU キュー到達（または即時確定）を確認してから解決します。拒否または即時終端失敗（`invalid`、`busy`、`late`、`rejected`、`cancelled` 等）はその場で `ActionError` で reject します。
@@ -230,6 +232,8 @@ try {
   client.close();
 }
 ```
+
+どこまで進めるか: `atMs` を付けた書き込みは、ECU のステップのうち `atMs` 以降に始まる最初のものの中で入り、`appliedAtMs` はそのステップの始まりの時刻です。`runUntil(T)` は、`T` に始まるステップが動いた後に `T`（時間の刻みの倍数に切り上げ）で止まります。そのため、最後の書き込みを入れるステップの始まりまでは進めます。ECU にその時刻のステップがあれば `atMs` そのもの、なければその次のステップです（ステップが 20 ms なら、`atMs: 250` は 260 で入ります）。ここでは `runUntil(300)` が両方の書き込みを含みます。目標が早すぎると、`applied()` は一時停止の間ずっと待ちます。
 
 ### 4. 手動操作の記録を再生して手動へ引き継ぐ（`recording()` + `end_ms` + `after_scenario: 'pause'`）
 
@@ -361,6 +365,8 @@ if (controls) {
 ### 文言と次の実行
 
 `setReasonText(fn)` で英語の理由文を差し替えられます（`fn(reason)` が文字列を返すと置き換わり、`null`/`undefined` で英語のまま。`setReasonText(null)` で解除）。部品をページへ置く前に呼んでください。部品の自前の語（`ready`、`writing…`、`(no scenario)`、`(no cases)`、`(choose a case)`、`fastest`、`behind real time` 等）は英語固定です。`pageIntent`（`get()`、`subscribe(fn)`、`update(patch)`）は**次の**実行の意図を保持します（実行中のセッションで上書きされません）。`<vsil-scenario-select>` が `scenario` を書き（シナリオが変わると `case` を消去）、`<vsil-case-select>` は `pageIntent` の `scenario` と `variant` を読んでケース一覧を取得し `case` を書き込みます。`<vsil-run-controls>` は `{ ...pageIntent.get(), ...controls.intent }` で開始します。
+
+`<vsil-run-controls>` は、意図に `speed` があるときだけ送ります。ないと、実行はランチャーの既定の速さ、つまり最速（`fastest`）で進みます。標準の GUI は、これと違って等速（`1`）で始めます。同じにするには、「Start」の前に `pageIntent.update({ speed: 1 })` を呼びます（または `controls.intent = { speed: 1 }`）。実行が始まった後の速さは `<vsil-time-controls>` で変えます。
 
 ### 部品でネットワークを外につなぐ
 

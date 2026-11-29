@@ -14,6 +14,7 @@ This page shows, in C++, how to use the J1939 stack of vehicle-sil to create ECU
 | Respond to a Request | `Node::on_request` | [Respond to a Request](#respond-to-a-request) |
 | Send a Request and receive the response | `Requester` | [Send a Request and receive the response](#send-a-request-and-receive-the-response) |
 | Read the latest value and detect message loss | `Monitor` | [Monitor reception](#monitor-reception) |
+| Send the node's own DTCs (DM1) | `Diagnostics` | [Send the node's DTCs (DM1)](#send-the-nodes-dtcs-dm1) |
 | Read the DTCs of other nodes | `parse_dtc_list()` | [Read other nodes' DTCs (DM1, DM2)](#read-other-nodes-dtcs-dm1-dm2) |
 | Change the address of another node | `AddressCommander` | [Change another node's address](#change-another-nodes-address) |
 | Write periodic processing | `PeriodicSender`, `Ecu::every` and others | [Choose a periodic mechanism](#choose-a-periodic-mechanism) |
@@ -393,6 +394,33 @@ Here `accept` accepts only one type. Checks of sequence numbers or check values 
 ```cpp
 .accept = [](const j1939::Message& m) { return j1939::codec::decode<EngineStatus>(m).has_value(); }
 ```
+
+## Send the node's DTCs (DM1)
+
+A fragment (`node` is the node; `oil_pressure_low` is yours). `tests/j1939/test_j1939_diagnostics.cpp` tests `Diagnostics`.
+
+```cpp
+#include "vehicle_sil/j1939/diagnostics.hpp"   // CMake target vehicle_sil::j1939_diagnostics
+
+auto& diag = node.attach<j1939::Diagnostics>();                   // one per node
+const j1939::Dtc lowOil{0x7F0, 1, j1939::Lamp::AmberWarning};     // SPN, FMI, the lamp it turns on
+diag.set_active(lowOil, oil_pressure_low);                        // true if its state changed
+```
+
+You only say which DTCs are active; the part sends the messages.
+
+| Item | Behavior |
+|---|---|
+| Periodic DM1 | The active DTCs to all nodes once a second while the node owns its address, from when it gets it. Without active DTCs, a DM1 without DTCs. |
+| A DTC changes | `set_active()` that changes the state sends a DM1 at the next chance, at most once a second per DTC (a later change in that second shows in the next DM1). |
+| Requests | Requests for DM1 and DM2 are answered; DM3, DM11 and DM22 clear DTCs. `DiagnosticsOptions::on_clear` decides each clear (`Clear`, `Refuse`, or `Defer` and later `complete_clear()`). |
+| DM13 | While `BroadcastSuppression::of(node)` is suspended, no DM1 is broadcast; requests are still answered. |
+| Where to call `set_active()` | On the thread that steps the network, inside or outside a step. From other threads, through `Host::post()`. |
+| Errors | `std::invalid_argument` for an SPN above 19 bits or an FMI above 31; `std::length_error` when `DiagnosticsOptions::dtc_capacity` (default 32) DTCs are already known. |
+| Reading the state | `is_active()`, `is_previously_active()`, `occurrence_count()`, `statistics()`. |
+| Timers | 3 of the network (`Diagnostics::kTimers`), and those of `BroadcastSuppression` if the part attaches it (see [Timer slots](#timer-slots-timer_capacity)). |
+
+The data format and the rules in detail are in "Diagnostics (`Diagnostics`)" in [internals/j1939.md](internals/j1939.md#diagnostics-diagnostics). For a complete pair of ECUs built from parts, see [examples/j1939/ecu_pair](../examples/j1939/ecu_pair).
 
 ## Read other nodes' DTCs (DM1, DM2)
 

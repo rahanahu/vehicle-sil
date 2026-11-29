@@ -13,12 +13,23 @@
 | Python 3.9 以上（`get_tools.py` の実行） | ディストリビューションのパッケージまたは `uv` | MSYS2 の Python、単体 Python、または `uv run --no-project` |
 | Python 3.11 以上（GUI） | [uv](https://docs.astral.sh/uv/) があれば、足りない Python とパッケージを uv がインストールします。 | uv（`mingw-w64-ucrt-x86_64-uv` または Windows 版 `uv`）が必要です。 |
 
+Linux では、ディストリビューションのパッケージで必要なものを入れます。
+
+```sh
+sudo dnf install gcc-c++ cmake ninja-build git python3    # Fedora
+sudo apt install g++ cmake ninja-build git python3        # Debian, Ubuntu
+```
+
+Ubuntu 22.04 の `g++` は GCC 11 です。その場合は `g++-12` を入れ、`CXX=g++-12` を付けて configure します。
+
 Windows では MSYS2 の「UCRT64」シェルが CI 検証済み環境ですが、`PATH` にスタンドアロン MinGW-w64（UCRT64）GCC と CMake、Ninja、Git が通っていれば MSYS2 なしでもビルドできます（別系統の MinGW/GCC DLL が `PATH` の手前に混ざらないようにしてください）。MSVC（Visual Studio）はテンプレート ECU のビルドに対して公式に非対応です。MSYS2 UCRT64 で必要なものを入れるには次を実行します。
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
   mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
 ```
+
+`PATH` の先頭にある GCC を確かめるには、`gcc -dumpmachine` を実行します。64 ビットの MinGW-w64 GCC なら `x86_64-w64-mingw32` と表示します。UCRT 版と古い MSVCRT 版の表示は同じです。`echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` が `#define _UCRT` を表示するのは、UCRT 版のツールチェーンだけです。
 
 ビルド済みツール（`get_tools.py` の `VERSION`、`0.7.0`）と `CMakeLists.txt` の `GIT_TAG`（`v0.7.0`）は必ず同じリリースに合わせてください（異なると `check` が `version-mismatch` で失敗します）。Windows の GUI は、uv がダウンロードする Python（ビルド済み wheel 対応）で動きます。MSYS2 の Python には、GUI のパッケージをインストールできません。なお、ほかのコンパイラ（MSVC を含む）で作った外部の実行ファイルやツールも、SIL Kit や gRPC を介してプロセス境界越しに接続できます。
 
@@ -127,6 +138,37 @@ vehicle-sil-gui simulation.live.yaml
 
 `simulation.live.yaml` は、同じ 2 つの ECU と画面の配置の設定です。GUI で等速を選ぶと、停止するまで値を見ながら操作できます。
 
+WSL では、GUI サーバーは WSL の中の 127.0.0.1 で待ち受けます。WSL の localhost 転送により、Windows のブラウザからも同じアドレスで開けます。表示された `http://127.0.0.1:<port>/#token=...` を、`#token=` 以降も含めて Windows のブラウザで開きます。GUI サーバーを起動したシェルは開いたままにします。`nohup` を付けてバックグラウンドで起動しても、その WSL のセッションが終わると（たとえば、起動に使った `wsl.exe` が戻ると）サーバーも終了します。
+
+## Python から操作する
+
+ビルド済みツールの `python/` に、Python のクライアント `vehicle_sil_control` が gRPC のスタブ付きで入っています。インストールするパッケージはありません。このディレクトリを `PYTHONPATH` に入れ、`python/requirements-control.txt` で固定したパッケージを uv にインストールさせます。
+
+```sh
+T=tools/vehicle-sil-tools-0.7.0-linux-x86_64
+PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
+    --with-requirements $T/python/requirements-control.txt python your_script.py
+```
+
+Windows では `tools/vehicle-sil-tools-0.7.0-windows-x86_64` を使い、`--no-build` の後に `--managed-python` を付けて、uv 自身の Python を使わせます（MSYS2 の Python には、これらのパッケージをインストールできません）。コマンド プロンプトでの書き方は、ツールの `README.md` にあります。`Launch` と `Serve` だけなら標準ライブラリしか使わないので、`PYTHONPATH=$T/python python3 -S your_script.py` のようにパッケージなしで動きます。
+
+自分のモジュールも `PYTHONPATH` に入れるときは、Python が動く OS の区切り文字でディレクトリを区切ります。
+
+| Python | 区切り | 例 |
+|---|---|---|
+| Linux（WSL を含む） | `:` | `PYTHONPATH="$T/python:lib"` |
+| Windows（コマンド プロンプト、PowerShell、MSYS2 の bash、Git Bash のどれでも） | `;` | コマンド プロンプト: `set "PYTHONPATH=tools\vehicle-sil-tools-0.7.0-windows-x86_64\python;lib"`、bash: `PYTHONPATH="$T/python;lib"`（引用符で囲み、パスは `/c/...` ではなく相対パスか `C:/...` で書く） |
+
+パッケージをプロジェクトの仮想環境に入れておくこともできます（任意）。
+
+```sh
+uv venv .venv --python '>=3.11,<3.15'
+uv pip install --python .venv --no-build --require-hashes -r $T/python/requirements-control.txt
+PYTHONPATH=$T/python .venv/bin/python your_script.py    # Windows: .venv\Scripts\python
+```
+
+Windows では `uv venv` にも `--managed-python` を付けます。run の起動、最初のステップより前の書き込み、一時停止とステップ実行をするスクリプトの例は、vehicle-sil の [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.7.0/examples/launch_control) にあります。API は「[Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/ja/control-api.md#python)」にあります。
+
 ## 入っているファイル
 
 | ファイル | 内容 |
@@ -161,11 +203,11 @@ ECU を 1 つ追加する手順の全体は、ガイド「[最初の ECU を作�
 
 ## 1 つの実行ファイルで配布する
 
-ECU の実行ファイルを、ほかのファイル（`libSilKit.so`、`SilKit.dll`、MinGW の DLL）なしで人に渡したいときは、`VEHICLE_SIL_STATIC` を付けて configure し直します。
+ECU の実行ファイルを、ほかのファイル（`libSilKit.so`、`SilKit.dll`、MinGW の DLL）なしで人に渡したいときは、`VEHICLE_SIL_STATIC` を付けて configure し直します。ほかの PC にコピーする実行ファイル（たとえば、別のホストで `manual: true` として起動する ECU）は、Release の preset でビルドします。SIL Kit を静的にリンクした Debug の実行ファイルは、かなり大きくなります。どちらの preset も `bin/` にビルドします。
 
 ```sh
-cmake --preset linux -DVEHICLE_SIL_STATIC=ON      # Windows: cmake --preset windows -DVEHICLE_SIL_STATIC=ON
-cmake --build --preset linux                      # Windows: cmake --build --preset windows
+cmake --preset linux-release -DVEHICLE_SIL_STATIC=ON    # Windows: cmake --preset windows-release -DVEHICLE_SIL_STATIC=ON
+cmake --build --preset linux-release                    # Windows: cmake --build --preset windows-release
 ```
 
 SIL Kit と C++ のランタイムを、実行ファイルに静的にリンクします（Linux の glibc は共有ライブラリのままです）。Linux では、静的な libstdc++ が必要です（Fedora は `libstdc++-static`）。元に戻すときは、`-DVEHICLE_SIL_STATIC=OFF` で configure し直します。
