@@ -250,6 +250,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      "python/vehicle_sil_gui/web/index.html",
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
                      *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
+                     "python/vehicle_sil_control/py.typed",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
                      *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),

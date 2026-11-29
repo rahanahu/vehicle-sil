@@ -6,6 +6,7 @@
 Times are milliseconds of simulation time.
 """
 import argparse
+import math
 import os
 import sys
 
@@ -19,7 +20,19 @@ def _parse_value(text: str):
     try:
         return int(text, 0)
     except ValueError:
-        return float(text)
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite value: {text!r}") from None
+        return value
+
+
+def _parse_ms(value: float, label: str) -> int:
+    if not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        return ms(value)
+    except OverflowError:
+        raise ValueError(f"{label} is out of range, got {value!r}") from None
 
 
 def _fmt_ms(ns_value) -> str:
@@ -115,11 +128,19 @@ def main(argv=None) -> int:
             elif args.command == "set":
                 variables = {}
                 for a in args.assignments:
-                    name, _, text = a.partition("=")
-                    if not text:
+                    name, sep, text = a.partition("=")
+                    if not sep or not name or not text:
                         parser.error(f"expected NAME=VALUE, got {a}")
-                    variables[name] = _parse_value(text)
-                at = None if args.at_ms is None else ms(args.at_ms)
+                    try:
+                        variables[name] = _parse_value(text)
+                    except ValueError:
+                        print(
+                            f"error: invalid value {text!r} for {name}: expected a finite number or true/false "
+                            f"(enum values are written numerically; run `show {args.peer}` to list items)",
+                            file=sys.stderr,
+                        )
+                        return 2
+                at = None if args.at_ms is None else _parse_ms(args.at_ms, "--at-ms")
                 seq = c.write({args.peer: variables}, at=at, late="apply_next" if args.apply_late else "reject")
                 print(f"seq {seq}")
                 if args.wait != "none":
@@ -127,18 +148,29 @@ def main(argv=None) -> int:
             elif args.command == "time":
                 _print_time(c.sim.time())
             elif args.command == "pause":
-                c.sim.pause(None if args.at_ms is None else ms(args.at_ms))
+                c.sim.pause(None if args.at_ms is None else _parse_ms(args.at_ms, "--at-ms"))
                 _print_time(c.sim.wait_paused() if args.wait else c.sim.time())
             elif args.command == "resume":
                 _print_time(c.sim.resume())
             elif args.command == "step":
-                c.sim.step(ms(args.ms))
+                c.sim.step(_parse_ms(args.ms, "ms"))
                 _print_time(c.sim.wait_paused())
             elif args.command == "run-until":
-                c.sim.run_until(ms(args.ms))
+                c.sim.run_until(_parse_ms(args.ms, "ms"))
                 _print_time(c.sim.wait_paused())
             elif args.command == "speed":
-                _print_time(c.sim.set_speed(None if args.factor == "max" else float(args.factor)))
+                if args.factor == "max":
+                    factor = None
+                else:
+                    try:
+                        factor = float(args.factor)
+                    except ValueError:
+                        print(f"error: invalid speed {args.factor!r}: expected a number or 'max'", file=sys.stderr)
+                        return 2
+                    if not math.isfinite(factor):
+                        print(f"error: invalid speed {args.factor!r}: expected a finite number or 'max'", file=sys.stderr)
+                        return 2
+                _print_time(c.sim.set_speed(factor))
             elif args.command == "forget":
                 c.forget_peer(args.peer)
                 print(f"{args.peer} forgotten")
@@ -163,6 +195,9 @@ def main(argv=None) -> int:
                     n += 1
                     if args.count and n >= args.count:
                         break
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except ControlError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

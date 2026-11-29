@@ -2281,6 +2281,248 @@ class ServeUnitTest(unittest.TestCase):
             self.assertEqual(stopped_reasons, ["stopped from python -m vehicle_sil_control"])
             sys.modules.pop("vehicle_sil_control.__main__", None)
 
+    def test_package_dir_lists_public_api_without_importing_grpc(self) -> None:
+        import vehicle_sil_control as pkg
+
+        names = dir(pkg)
+        self.assertEqual(names, sorted(names))
+        self.assertTrue(set(pkg.__all__) <= set(names))
+        self.assertIn("Control", names)
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        code = (
+            "import sys, vehicle_sil_control as c; "
+            "names = dir(c); "
+            "assert names == sorted(names); "
+            "assert set(c.__all__) <= set(names); "
+            "assert 'Control' in names; "
+            "assert 'grpc' not in sys.modules; "
+            "assert 'vehicle_sil_control.client' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_wait_for_event_message_spacing_with_and_without_keys(self) -> None:
+        # 1. RunHandle.wait_for_event: ended run and timeout, both with and without keys.
+        def ended_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                run_id = f"0123456789abcdef-{cmd['id']}"
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 2, "run": run_id, "id": cmd["id"]})
+                if cmd["id"] == 1:
+                    proc.stdout.push_event({
+                        "event": "result",
+                        "seq": 11,
+                        "t_ms": 3,
+                        "run": run_id,
+                        "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": {"result": "passed"},
+                    })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 15,
+                    "t_ms": 5,
+                    "run": cmd["run"],
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped"},
+                })
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda cmd, **kw: _FakeProcess(cmd, ended_handler)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with runner.start() as r1:
+                    r1.wait()
+                    with self.assertRaises(ServeError) as no_keys_ended:
+                        r1.wait_for_event("control_server")
+                    msg = str(no_keys_ended.exception)
+                    self.assertIn(f"run {r1.id} wrote no control_server event: ", msg)
+                    self.assertNotIn(" : ", msg)
+                    self.assertNotIn("  ", msg)
+
+                    with self.assertRaises(ServeError) as with_keys_ended:
+                        r1.wait_for_event("phase", phase="running")
+                    msg2 = str(with_keys_ended.exception)
+                    self.assertIn(f"run {r1.id} wrote no phase event {{'phase': 'running'}}: ", msg2)
+
+                with runner.start() as r2:
+                    with self.assertRaises(ServeError) as no_keys_timeout:
+                        r2.wait_for_event("control_server", timeout=0.02)
+                    msg3 = str(no_keys_timeout.exception)
+                    self.assertIn(f"run {r2.id}: no control_server event within 0.02 s", msg3)
+                    self.assertNotIn("  ", msg3)
+
+                    with self.assertRaises(ServeError) as with_keys_timeout:
+                        r2.wait_for_event("phase", timeout=0.02, phase="running")
+                    msg4 = str(with_keys_timeout.exception)
+                    self.assertIn(f"run {r2.id}: no phase event {{'phase': 'running'}} within 0.02 s", msg4)
+
+        # 2. Launch.wait_for_event: ended run and timeout, both with and without keys.
+        def launch_ended_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-l1", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": "r-l1",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed"},
+                })
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda cmd, **kw: _FakeProcess(cmd, launch_ended_handler)):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                launch.wait()
+                with self.assertRaises(LaunchError) as l_no_keys:
+                    launch.wait_for_event("control_server")
+                lmsg = str(l_no_keys.exception)
+                self.assertIn("vehicle_sil_launch wrote no control_server event: ", lmsg)
+                self.assertNotIn(" : ", lmsg)
+                self.assertNotIn("  ", lmsg)
+
+                with self.assertRaises(LaunchError) as l_with_keys:
+                    launch.wait_for_event("phase", phase="running")
+                self.assertIn("vehicle_sil_launch wrote no phase event {'phase': 'running'}: ", str(l_with_keys.exception))
+
+        def launch_open_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-l2", "id": cmd["id"]})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": "r-l2",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "stopped"},
+                })
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda cmd, **kw: _FakeProcess(cmd, launch_open_handler)):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                with self.assertRaises(LaunchError) as l_to_no_keys:
+                    launch.wait_for_event("control_server", timeout=0.02)
+                ltmsg = str(l_to_no_keys.exception)
+                self.assertIn("no control_server event within 0.02 s", ltmsg)
+                self.assertNotIn("  ", ltmsg)
+
+                with self.assertRaises(LaunchError) as l_to_with_keys:
+                    launch.wait_for_event("phase", timeout=0.02, phase="running")
+                self.assertIn("no phase event {'phase': 'running'} within 0.02 s", str(l_to_with_keys.exception))
+
+    def test_cli_numeric_value_errors_exit_nonzero_without_traceback(self) -> None:
+        import importlib
+        import io
+
+        rpc_calls: list[tuple[str, Any]] = []
+
+        class _FakeSim:
+            def set_speed(self, factor: Any) -> Any:
+                rpc_calls.append(("set_speed", factor))
+                return types.SimpleNamespace(available=False)
+
+            def pause(self, at: Any) -> Any:
+                rpc_calls.append(("pause", at))
+                return types.SimpleNamespace(available=False)
+
+            def step(self, duration: Any) -> Any:
+                rpc_calls.append(("step", duration))
+                return types.SimpleNamespace(available=False)
+
+            def run_until(self, at: Any) -> Any:
+                rpc_calls.append(("run_until", at))
+                return types.SimpleNamespace(available=False)
+
+        class _FakeControl:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.sim = _FakeSim()
+
+            def __enter__(self) -> "_FakeControl":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                pass
+
+            def write(self, *args: Any, **kwargs: Any) -> int:
+                rpc_calls.append(("write", args))
+                return 1
+
+        fake_client = types.ModuleType("vehicle_sil_control.client")
+        fake_client.Control = _FakeControl  # type: ignore[attr-defined]
+        fake_client.ControlError = RuntimeError  # type: ignore[attr-defined]
+        fake_client.EventInfo = object  # type: ignore[attr-defined]
+        fake_client.Operation = object  # type: ignore[attr-defined]
+        fake_client.Peer = object  # type: ignore[attr-defined]
+        fake_client.Values = object  # type: ignore[attr-defined]
+        fake_client.ms = lambda x: int(round(x * 1_000_000))  # type: ignore[attr-defined]
+
+        with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}):
+            sys.modules.pop("vehicle_sil_control.__main__", None)
+            cli_mod = importlib.import_module("vehicle_sil_control.__main__")
+            try:
+                # 1. Invalid set values (enum name or non-finite float) give enum + `show <peer>` hint.
+                for bad_val in ("drive", "NaN", "inf", "-inf", "1e999"):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc = cli_mod.main(["set", "Engine", f"engine.mode={bad_val}"])
+                    self.assertNotEqual(rc, 0, bad_val)
+                    stderr_text = err_buf.getvalue()
+                    self.assertIn("error:", stderr_text)
+                    self.assertIn("engine.mode", stderr_text)
+                    self.assertIn("enum", stderr_text)
+                    self.assertIn("show Engine", stderr_text)
+                    self.assertNotIn("Traceback", stderr_text)
+
+                # 2. Invalid speed factor gives clean error without traceback.
+                for bad_speed in ("fast", "nan", "inf"):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc = cli_mod.main(["speed", bad_speed])
+                    self.assertNotEqual(rc, 0, bad_speed)
+                    stderr_text = err_buf.getvalue()
+                    self.assertIn("error:", stderr_text)
+                    self.assertIn("max", stderr_text)
+                    self.assertNotIn("Traceback", stderr_text)
+
+                # 3. Non-finite or overflowing millisecond arguments in step, run-until, pause, and set --at-ms.
+                for argv, expected_word in (
+                    (["step", "nan"], "finite"),
+                    (["step", "inf"], "finite"),
+                    (["step", "1e305"], "out of range"),
+                    (["run-until", "nan"], "finite"),
+                    (["pause", "--at-ms", "nan"], "finite"),
+                    (["set", "Engine", "engine.throttle=10", "--at-ms", "inf"], "finite"),
+                    (["set", "Engine", "engine.throttle=10", "--at-ms", "1e305"], "out of range"),
+                ):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc = cli_mod.main(argv)
+                    self.assertNotEqual(rc, 0, argv)
+                    stderr_text = err_buf.getvalue()
+                    self.assertIn("error:", stderr_text)
+                    self.assertIn(expected_word, stderr_text)
+                    self.assertNotIn("Traceback", stderr_text)
+
+                self.assertEqual(rpc_calls, [])
+            finally:
+                sys.modules.pop("vehicle_sil_control.__main__", None)
+
+    def test_launch_and_serve_public_methods_have_docstrings(self) -> None:
+        for cls in (Launch, Serve, RunHandle):
+            self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
+            for name, member in vars(cls).items():
+                if name.startswith("_"):
+                    continue
+                if isinstance(member, property):
+                    self.assertTrue(member.fget and member.fget.__doc__, f"{cls.__name__}.{name} missing docstring")
+                elif callable(member):
+                    self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
+
 
 if __name__ == "__main__":
     unittest.main()

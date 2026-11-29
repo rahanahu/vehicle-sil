@@ -30,3 +30,7 @@ def __getattr__(name):
 
         return getattr(client, name)
     raise AttributeError(name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

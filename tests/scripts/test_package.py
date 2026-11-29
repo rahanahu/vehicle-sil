@@ -1089,6 +1089,108 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         staged_sh = (stage_win / "bin" / "vehicle-sil-gui").read_text(encoding="ascii")
         self.assertIn('python -X utf8 -P -m vehicle_sil_gui "$@"', staged_sh)
 
+    def test_checksum_files_use_lf_even_on_windows(self) -> None:
+        orig_write_text = Path.write_text
+
+        def windows_newline_write_text(self_path: Path, data: str, encoding=None, errors=None, newline=None) -> int:
+            # Simulate CPython on Windows (os.name == "nt"): newline=None translates '\n' to '\r\n'.
+            if newline is None:
+                return orig_write_text(self_path, data.replace("\n", "\r\n"), encoding=encoding, errors=errors, newline="")
+            return orig_write_text(self_path, data, encoding=encoding, errors=errors, newline=newline)
+
+        version = pkg_version.project_version()
+        with mock.patch.object(Path, "write_text", windows_newline_write_text):
+            # Confirm the simulated Windows text-mode wrapper produces CRLF when newline is omitted.
+            probe = self.dir / "crlf-probe.txt"
+            probe.write_text("a\nb\n", encoding="ascii")
+            self.assertEqual(probe.read_bytes(), b"a\r\nb\r\n")
+
+            self._run_prebuilt_tools(windows=True)
+            dist_win = self.dir / "dist-win"
+            archive_name = f"vehicle-sil-tools-{version}-windows-x86_64.zip"
+            sha_path = dist_win / f"{archive_name}.sha256"
+            self.assertTrue(sha_path.is_file())
+            sha_raw = sha_path.read_bytes()
+            self.assertNotIn(b"\r\n", sha_raw)
+            self.assertNotIn(b"\r", sha_raw)
+            self.assertTrue(sha_raw.endswith(b"\n"))
+            expected_digest = pkg_common.sha256_of(dist_win / archive_name)
+            self.assertEqual(sha_raw, f"{expected_digest}  {archive_name}\n".encode("ascii"))
+
+            # Verify SHA256SUMS written by template_command also uses LF-only line endings.
+            out_dir = self.dir / "release-dist"
+            out_dir.mkdir()
+            linux_name = f"vehicle-sil-tools-{version}-linux-x86_64.tar.gz"
+            win_name = f"vehicle-sil-tools-{version}-windows-x86_64.zip"
+            client_name = pkg_common.client_package_path(version).name
+            (out_dir / linux_name).write_bytes(b"fake-linux-archive")
+            (out_dir / win_name).write_bytes(b"fake-win-archive")
+            (out_dir / client_name).write_bytes(b"fake-client-tgz")
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(pkg_version, "version_problems", return_value=[]),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = pkg_tools.template_command(argparse.Namespace(out=str(out_dir)))
+            self.assertEqual(rc, 0, stdout.getvalue())
+            sums_path = out_dir / "SHA256SUMS"
+            self.assertTrue(sums_path.is_file())
+            sums_raw = sums_path.read_bytes()
+            self.assertNotIn(b"\r\n", sums_raw)
+            self.assertNotIn(b"\r", sums_raw)
+            self.assertTrue(sums_raw.endswith(b"\n"))
+            lines = sums_raw.decode("ascii").splitlines()
+            self.assertEqual(len(lines), 4)
+            for line in lines:
+                digest, fname = line.split("  ", 1)
+                self.assertEqual(digest, pkg_common.sha256_of(out_dir / fname))
+
+    def test_py_typed_preserved_in_copy_tree_staging_and_wheel(self) -> None:
+        import os
+        import shutil
+        import zipfile
+
+        src_pkg = ROOT / "python" / "vehicle_sil_control"
+        self.assertTrue((src_pkg / "py.typed").is_file())
+
+        copied = self.dir / "copied-control"
+        pkg_common.copy_tree(src_pkg, copied)
+        self.assertTrue((copied / "py.typed").is_file())
+
+        stage, _ = self._run_prebuilt_tools(windows=False)
+        self.assertTrue((stage / "python" / "vehicle_sil_control" / "py.typed").is_file())
+        self.assertIn('"python/vehicle_sil_control/py.typed"', read_package_sources())
+
+        uv = shutil.which("uv")
+        if uv is not None:
+            wheel_out = self.dir / "wheel-out"
+            empty_cache = self.dir / "empty-uv-cache"
+            empty_cache.mkdir()
+            env = dict(os.environ, UV_CACHE_DIR=str(empty_cache))
+            proc = subprocess.run(
+                [
+                    uv,
+                    "build",
+                    "--wheel",
+                    "--package",
+                    "vehicle-sil-control",
+                    "--python",
+                    sys.executable,
+                    "--out-dir",
+                    str(wheel_out),
+                    "--offline",
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            wheels = list(wheel_out.glob("vehicle_sil_control-*.whl"))
+            self.assertEqual(len(wheels), 1, wheels)
+            with zipfile.ZipFile(wheels[0]) as zf:
+                self.assertIn("vehicle_sil_control/py.typed", zf.namelist())
+
 
 class PackageVerifyChecksTest(unittest.TestCase):
     def setUp(self) -> None:

@@ -72,17 +72,25 @@ class ControlError(Exception):
         self.reason = reason
 
 
-def _error(e: grpc.RpcError) -> ControlError:
+def _error(e: grpc.RpcError, *, run: Optional[str] = None) -> ControlError:
     reason = trailing_reason(e) or ""
     details = e.details() or ""
     if reason == REASON_RUN_REQUIRED:
         hint = "hint: bind Control to a run with Control.for_current_run(address) or Control(address, run=<run_id>)"
+        details = f"{details}\n{hint}" if details else hint
+    elif run is not None and e.code() == grpc.StatusCode.UNAVAILABLE:
+        hint = (
+            f"hint: the control server for run {run!r} is gone "
+            "(the run ended; with Serve each run has its own server); "
+            "create a new Control for the next run"
+        )
         details = f"{details}\n{hint}" if details else hint
     return ControlError(e.code(), details, reason)
 
 
 @dataclasses.dataclass(frozen=True)
 class Variable:
+    """Metadata of one variable in a peer's schema."""
     name: str
     type: str  # "bool", "integer", "real", "enum"
     causality: str  # "input", "output", "parameter"
@@ -100,11 +108,13 @@ class Variable:
 
     @property
     def writable(self) -> bool:
+        """Whether a client may write to this variable (`causality != "output"`)."""
         return self.causality != "output"
 
 
 @dataclasses.dataclass(frozen=True)
 class Peer:
+    """A simulation participant known to the control server."""
     participant: str
     incarnation: str
     connected: bool
@@ -138,16 +148,19 @@ class Target:
 
 @dataclasses.dataclass(frozen=True)
 class Operation:
+    """Status of a write operation across its target peers."""
     seq: int
     targets: List[Target]
     done: bool
 
     def target(self, peer: str) -> Target:
+        """Return the `Target` result for `peer` (raises `StopIteration` if absent)."""
         return next(t for t in self.targets if t.peer == peer)
 
 
 @dataclasses.dataclass(frozen=True)
 class TimeState:
+    """Current state of the simulation clock."""
     available: bool
     now: int  # ns
     paused: bool
@@ -171,6 +184,7 @@ class SimulationState:
 
 @dataclasses.dataclass(frozen=True)
 class Values:
+    """One sample of a peer's variable values."""
     peer: str
     incarnation: str
     time: int  # ns: the start of the ECU step at whose end the values were read
@@ -216,6 +230,7 @@ class Snapshot:
 
 @dataclasses.dataclass(frozen=True)
 class EventInfo:
+    """An event logged by a peer (such as `Ecu::log`)."""
     peer: str
     time: int
     level: str
@@ -333,6 +348,7 @@ class _Simulation:
         self._c = control
 
     def time(self) -> TimeState:
+        """Return the current `TimeState` of the simulation."""
         return _time(self._c._call(self._c._stub.GetTime, pb.GetTimeRequest()))
 
     def pause(self, at: Optional[int] = None) -> TimeState:
@@ -444,6 +460,7 @@ class Control:
         self.close()
 
     def close(self) -> None:
+        """Close the underlying gRPC channel."""
         self._channel.close()
 
     def _check_release(self, timeout: Optional[float] = None) -> None:
@@ -475,7 +492,7 @@ class Control:
             try:
                 reply = self._stub.Ping(pb.PingRequest(), timeout=ping_timeout)
             except grpc.RpcError as e:
-                raise _error(e) from None
+                raise _error(e, run=self.run) from None
             if reply.vehicle_sil != __version__:
                 raise ControlError(grpc.StatusCode.FAILED_PRECONDITION,
                                    f"the control server is vehicle-sil {reply.vehicle_sil}; this vehicle_sil_control is "
@@ -489,9 +506,10 @@ class Control:
         try:
             return method(request, timeout=timeout or self._timeout)
         except grpc.RpcError as e:
-            raise _error(e) from None
+            raise _error(e, run=self.run) from None
 
     def ping(self, text: str = "") -> str:
+        """Ping the server (echoing `text`) and return its `server_version` string."""
         return self._call(self._stub.Ping, pb.PingRequest(text=text)).server_version
 
     def current_run(self) -> str:
@@ -509,6 +527,7 @@ class Control:
         return [_peer(p) for p in reply.peers]
 
     def peer(self, name: str) -> Peer:
+        """Return the `Peer` named `name`, or raise `ControlError` (`NOT_FOUND`)."""
         for p in self.peers():
             if p.participant == name:
                 return p
@@ -583,6 +602,7 @@ class Control:
         return self._call(self._stub.Write, request).seq
 
     def operation(self, seq: int) -> Operation:
+        """Return the current `Operation` state for write sequence number `seq`."""
         return _operation(self._call(self._stub.GetOperation, pb.GetOperationRequest(seq=seq)))
 
     def forget_peer(self, peer: str) -> None:
@@ -658,6 +678,6 @@ class Control:
                     yield ("initial_done",)
         except grpc.RpcError as e:
             if e.code() != grpc.StatusCode.CANCELLED:
-                raise _error(e) from None
+                raise _error(e, run=self.run) from None
         finally:
             stream.cancel()

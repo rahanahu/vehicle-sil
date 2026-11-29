@@ -347,6 +347,51 @@ class ConversionTest(unittest.TestCase):
         unlisted = Values("Body", "inc1", ms(10), 2, {"cabin.lamp": 99}, _enums={"cabin.lamp": {0: "off", 2: "high"}})
         self.assertIsNone(unlisted.text("cabin.lamp"))
 
+    def test_public_client_methods_have_docstrings(self):
+        from vehicle_sil_control import client
+
+        for cls in (
+            Control,
+            client._Simulation,
+            client.Variable,
+            client.Peer,
+            client.Target,
+            client.Operation,
+            client.TimeState,
+            client.SimulationState,
+            client.Values,
+            client.Snapshot,
+            client.EventInfo,
+        ):
+            self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
+            for name, member in vars(cls).items():
+                if name.startswith("_"):
+                    continue
+                if isinstance(member, property):
+                    self.assertTrue(member.fget and member.fget.__doc__, f"{cls.__name__}.{name} missing docstring")
+                elif isinstance(member, (classmethod, staticmethod)):
+                    self.assertTrue(member.__func__.__doc__, f"{cls.__name__}.{name} missing docstring")
+                elif callable(member):
+                    self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
+
+    def test_cli_numeric_value_error_subprocess(self):
+        env = dict(os.environ)
+        for args, expected in (
+            (["set", "Engine", "engine.mode=drive"], "show Engine"),
+            (["speed", "fast"], "'max'"),
+        ):
+            out = subprocess.run(
+                [sys.executable, "-m", "vehicle_sil_control", "--server", "127.0.0.1:1", *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(out.returncode, 0, (args, out.stdout, out.stderr))
+            self.assertIn("error:", out.stderr)
+            self.assertIn(expected, out.stderr)
+            self.assertNotIn("Traceback", out.stderr)
+
 
 def ping_server(test, release):
     """A gRPC server on a free local port whose ControlService answers Ping alone (with `release` as
@@ -494,6 +539,72 @@ class RunBindingTest(unittest.TestCase):
     def test_an_empty_run_is_refused(self):
         with self.assertRaises(ValueError):
             Control("127.0.0.1:1", run="")
+
+    def test_unavailable_hint_for_run_bound_and_unbound_control(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(text=request.text, server_version="vehicle-sil control v1",
+                                    vehicle_sil=vehicle_sil_control.__version__, run="4f2a-9")
+
+            def GetTime(self, request, context):
+                return pb.TimeState(available=True, paused=True)
+
+            def Watch(self, request, context):
+                yield pb.Update(initial_done=True)
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        address = f"127.0.0.1:{port}"
+        try:
+            bound = Control(address, run="4f2a-9", timeout=2.0)
+            unbound = Control(address, timeout=2.0)
+            self.addCleanup(bound.close)
+            self.addCleanup(unbound.close)
+            # Establish release check while the server is alive.
+            self.assertTrue(bound.sim.time().paused)
+            self.assertTrue(unbound.sim.time().paused)
+        finally:
+            server.stop(0).wait()
+
+        # After the run's server stops: run-bound Control gets UNAVAILABLE with the hint (call, watch, and fresh).
+        with self.assertRaises(ControlError) as bound_err:
+            bound.sim.time()
+        self.assertEqual(bound_err.exception.code, grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(bound_err.exception.reason, "")
+        self.assertIn("4f2a-9", str(bound_err.exception))
+        self.assertIn("Serve", str(bound_err.exception))
+        self.assertIn("new Control", str(bound_err.exception))
+
+        with self.assertRaises(ControlError) as watch_err:
+            list(bound.watch(timeout=2.0))
+        self.assertEqual(watch_err.exception.code, grpc.StatusCode.UNAVAILABLE)
+        self.assertIn("new Control", str(watch_err.exception))
+
+        with Control(address, run="4f2a-9", timeout=2.0) as fresh_bound:
+            with self.assertRaises(ControlError) as fresh_err:
+                fresh_bound.ping()
+        self.assertEqual(fresh_err.exception.code, grpc.StatusCode.UNAVAILABLE)
+        self.assertIn("4f2a-9", str(fresh_err.exception))
+        self.assertIn("new Control", str(fresh_err.exception))
+
+        # Unbound Control gets UNAVAILABLE without the run-bound hint.
+        with self.assertRaises(ControlError) as unbound_err:
+            unbound.sim.time()
+        self.assertEqual(unbound_err.exception.code, grpc.StatusCode.UNAVAILABLE)
+        self.assertNotIn("new Control", str(unbound_err.exception))
+
+        with Control(address, timeout=2.0) as fresh_unbound:
+            with self.assertRaises(ControlError) as fresh_unbound_err:
+                fresh_unbound.ping()
+        self.assertEqual(fresh_unbound_err.exception.code, grpc.StatusCode.UNAVAILABLE)
+        self.assertNotIn("new Control", str(fresh_unbound_err.exception))
 
 
 def mock_values_server(

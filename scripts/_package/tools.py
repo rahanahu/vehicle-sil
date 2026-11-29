@@ -342,7 +342,7 @@ def tools_command(args: argparse.Namespace) -> int:
             with tarfile.open(path, "w:gz") as t:
                 t.add(stage, arcname=top, filter=normal)
         digest = common.sha256_of(path)
-        (out / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n", encoding="ascii")
+        (out / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n", encoding="ascii", newline="\n")
         s.notes.append(f"{path.relative_to(common.ROOT) if path.is_relative_to(common.ROOT) else path}, "
                        f"{path.stat().st_size / 1e6:.1f} MB, sha256 {digest[:12]}...")
 
@@ -402,7 +402,7 @@ def template_command(args: argparse.Namespace) -> int:
             for f in sorted((Path(tmp) / top).rglob("*")):
                 z.write(f, f.relative_to(tmp).as_posix())
     sums[path.name] = common.sha256_of(path)
-    (out / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sorted(sums.items())), encoding="ascii")
+    (out / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sorted(sums.items())), encoding="ascii", newline="\n")
     print(f"package: ok {path} and {out / 'SHA256SUMS'} ({len(sums)} files)")
     return 0
 
