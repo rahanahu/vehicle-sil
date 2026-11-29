@@ -1365,3 +1365,295 @@ TEST_CASE(execution_runtime_single_run_contaminated_exit_code_precedence)
         CHECK(finished->status.launcher_state == LauncherState::Contaminated);
     }
 }
+
+TEST_CASE(execution_runtime_single_run_untargeted_commands_refused_not_running_across_lifecycle)
+{
+    Command pause_cmd;
+    pause_cmd.name = "pause";
+    pause_cmd.id = 1;
+
+    Command speed_cmd;
+    speed_cmd.name = "speed";
+    speed_cmd.speed = 5.0;
+    speed_cmd.id = 2;
+
+    Command stop_cmd;
+    stop_cmd.name = "stop";
+    stop_cmd.id = 3;
+
+    // (a) Before any run starts (!active_run_id_ && !last_run_id_):
+    // untargeted commands return "not-running", wrong-ID commands return kRunChanged,
+    // neither marks LauncherEnd, and a subsequent start_run() succeeds.
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        ExecutionRuntimeOptions opts;
+        opts.instance = "aabbccddeeff0031";
+        opts.base.host.config = "sim.yaml";
+        opts.single_run = true;
+        opts.run = [](const RunRequest&, const RunObservers&, const RunLent& lent) {
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        const ExecutionStatus init = rt.status();
+        CHECK(!init.active_run_id.has_value());
+        CHECK(!init.last_run_id.has_value());
+
+        const CommandReply r_pause = rt.send_time_command("", pause_cmd, "stdin");
+        CHECK(!r_pause.accepted);
+        CHECK(r_pause.reason == "not-running");
+        CHECK(!r_pause.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply r_stop_via_time = rt.send_time_command("", stop_cmd, "stdin");
+        CHECK(!r_stop_via_time.accepted);
+        CHECK(r_stop_via_time.reason == "not-running");
+        CHECK(!r_stop_via_time.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply r_stop = rt.stop_run("", StopMode::Graceful, "stdin", 4);
+        CHECK(!r_stop.accepted);
+        CHECK(r_stop.reason == "not-running");
+        CHECK(!r_stop.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply r_explicit_pause = rt.send_time_command("other-1", pause_cmd, "stdin");
+        CHECK(!r_explicit_pause.accepted);
+        CHECK(r_explicit_pause.reason == serve_reason::kRunChanged);
+        CHECK(r_explicit_pause.run_id == std::optional<std::string>("other-1"));
+        CHECK(!end.requested());
+
+        const CommandReply r_explicit_stop = rt.stop_run("other-1", StopMode::Graceful, "stdin", 5);
+        CHECK(!r_explicit_stop.accepted);
+        CHECK(r_explicit_stop.reason == serve_reason::kRunChanged);
+        CHECK(r_explicit_stop.run_id == std::optional<std::string>("other-1"));
+        CHECK(!end.requested());
+
+        const auto refusals = sink.refusals();
+        CHECK_EQ(refusals.size(), std::size_t{5});
+        CHECK(refusals[0].reason == "not-running" && !refusals[0].asked_run.has_value());
+        CHECK(refusals[1].reason == "not-running" && !refusals[1].asked_run.has_value());
+        CHECK(refusals[2].reason == "not-running" && !refusals[2].asked_run.has_value());
+        CHECK(refusals[3].reason == serve_reason::kRunChanged && refusals[3].asked_run == std::optional<std::string>("other-1"));
+        CHECK(refusals[4].reason == serve_reason::kRunChanged && refusals[4].asked_run == std::optional<std::string>("other-1"));
+
+        // Launcher stayed alive (status not ending) and can still run its single run cleanly.
+        const ExecutionStatus still_alive = rt.status();
+        CHECK(still_alive.launcher_state == LauncherState::Unprepared);
+        CHECK(still_alive.launcher_allowed.run.ok);
+
+        auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+        const CommandReply started = rt.start_run(RunSubmission{});
+        CHECK(started.accepted);
+        const ExecutionEnd ended = loop_future.get();
+        CHECK_EQ(ended.code, 0);
+        CHECK(!ended.at_once);
+    }
+
+    // (b) During Step 1 teardown (active_run_id_ set, current_ == nullptr, !last_run_id_):
+    // explicit run_id returns kRunChanged without marking LauncherEnd; untargeted time commands
+    // return "not-running" without marking LauncherEnd; untargeted stop marks LauncherEnd and
+    // returns "not-running".
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        ExecutionRuntimeOptions opts;
+        opts.instance = "aabbccddeeff0032";
+        opts.base.host.config = "sim.yaml";
+        opts.single_run = true;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_step1_teardown = false;
+        bool release_step1_teardown = false;
+
+        opts.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
+            lent.controls->set_phase(Phase::Ended);
+            RunReport report = passed_report();
+            // Custom deleter executes deterministically during Step 1 teardown
+            // (report.ended_control_server.reset()), after current_ = nullptr and before Step 2.
+            report.ended_control_server = std::shared_ptr<void>(new int(0), [&](int* ptr) {
+                delete ptr;
+                {
+                    const std::lock_guard lock(mu);
+                    in_step1_teardown = true;
+                }
+                cv.notify_all();
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return release_step1_teardown; });
+            });
+            return report;
+        };
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+        struct ReleaseGuard
+        {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& released;
+            ~ReleaseGuard()
+            {
+                {
+                    const std::lock_guard lock(mu);
+                    released = true;
+                }
+                cv.notify_all();
+            }
+        } release_guard{mu, cv, release_step1_teardown};
+
+        const CommandReply started = rt.start_run(RunSubmission{});
+        CHECK(started.accepted);
+        const std::string run_id = *started.run_id;
+
+        {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return in_step1_teardown; });
+        }
+
+        // Confirm we are inside Step 1 teardown: current_ is cleared (no run_state),
+        // while Step 2 has not yet moved active_run_id_ to last_run_id_.
+        const ExecutionStatus mid = rt.status();
+        CHECK(mid.active_run_id == std::optional<std::string>(run_id));
+        CHECK(!mid.last_run_id.has_value());
+        CHECK(!mid.run_state.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply mid_wrong_stop = rt.stop_run("wrong-id", StopMode::Graceful, "stdin", 10);
+        CHECK(!mid_wrong_stop.accepted);
+        CHECK(mid_wrong_stop.reason == serve_reason::kRunChanged);
+        CHECK(mid_wrong_stop.run_id == std::optional<std::string>("wrong-id"));
+        CHECK(!end.requested());
+
+        const CommandReply mid_explicit_stop = rt.stop_run(run_id, StopMode::Graceful, "stdin", 4);
+        CHECK(!mid_explicit_stop.accepted);
+        CHECK(mid_explicit_stop.reason == serve_reason::kRunChanged);
+        CHECK(mid_explicit_stop.run_id == std::optional<std::string>(run_id));
+        CHECK(!end.requested());
+
+        const CommandReply mid_explicit_pause = rt.send_time_command(run_id, pause_cmd, "stdin");
+        CHECK(!mid_explicit_pause.accepted);
+        CHECK(mid_explicit_pause.reason == serve_reason::kRunChanged);
+        CHECK(mid_explicit_pause.run_id == std::optional<std::string>(run_id));
+        CHECK(!end.requested());
+
+        const CommandReply mid_pause = rt.send_time_command("", pause_cmd, "stdin");
+        CHECK(!mid_pause.accepted);
+        CHECK(mid_pause.reason == "not-running");
+        CHECK(!mid_pause.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply mid_speed = rt.send_time_command("", speed_cmd, "stdin");
+        CHECK(!mid_speed.accepted);
+        CHECK(mid_speed.reason == "not-running");
+        CHECK(!mid_speed.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply mid_stop = rt.stop_run("", StopMode::Graceful, "stdin", 3);
+        CHECK(!mid_stop.accepted);
+        CHECK(mid_stop.reason == "not-running");
+        CHECK(!mid_stop.run_id.has_value());
+        CHECK(end.requested());
+        CHECK_EQ(end.count(), 1);
+        CHECK_EQ(end.source(), stop_source::kStopCommand);
+
+        {
+            const std::lock_guard lock(mu);
+            release_step1_teardown = true;
+        }
+        cv.notify_all();
+
+        const ExecutionEnd ended = loop_future.get();
+        CHECK_EQ(ended.code, 0);
+        CHECK(!ended.at_once);
+    }
+
+    // (c) After run finishes (last_run_id_ set, !active_run_id_):
+    // wrong-ID stop returns kRunChanged without marking LauncherEnd; untargeted stop marks
+    // LauncherEnd and returns "not-running".
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        ExecutionRuntimeOptions opts;
+        opts.instance = "aabbccddeeff0034";
+        opts.base.host.config = "sim.yaml";
+        opts.single_run = true;
+        opts.run = [](const RunRequest&, const RunObservers&, const RunLent& lent) {
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+        const CommandReply started = rt.start_run(RunSubmission{});
+        CHECK(started.accepted);
+        const std::string run_id = *started.run_id;
+
+        const ExecutionEnd ended = loop_future.get();
+        CHECK_EQ(ended.code, 0);
+        CHECK(!ended.at_once);
+
+        const ExecutionStatus after = rt.status();
+        CHECK(!after.active_run_id.has_value());
+        CHECK(after.last_run_id == std::optional<std::string>(run_id));
+        CHECK(after.launcher_state == LauncherState::Ending);
+        CHECK(!end.requested());
+
+        const CommandReply after_wrong_stop = rt.stop_run("wrong-id", StopMode::Graceful, "stdin", 11);
+        CHECK(!after_wrong_stop.accepted);
+        CHECK(after_wrong_stop.reason == serve_reason::kRunChanged);
+        CHECK(after_wrong_stop.run_id == std::optional<std::string>("wrong-id"));
+        CHECK(!end.requested());
+
+        const CommandReply after_explicit_stop = rt.stop_run(run_id, StopMode::Graceful, "stdin", 6);
+        CHECK(!after_explicit_stop.accepted);
+        CHECK(after_explicit_stop.reason == serve_reason::kRunChanged);
+        CHECK(after_explicit_stop.run_id == std::optional<std::string>(run_id));
+        CHECK(!end.requested());
+
+        const CommandReply after_explicit_pause = rt.send_time_command(run_id, pause_cmd, "stdin");
+        CHECK(!after_explicit_pause.accepted);
+        CHECK(after_explicit_pause.reason == serve_reason::kRunChanged);
+        CHECK(after_explicit_pause.run_id == std::optional<std::string>(run_id));
+        CHECK(!end.requested());
+
+        const CommandReply after_pause = rt.send_time_command("", pause_cmd, "stdin");
+        CHECK(!after_pause.accepted);
+        CHECK(after_pause.reason == "not-running");
+        CHECK(!after_pause.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply after_stop = rt.stop_run("", StopMode::Graceful, "stdin", 5);
+        CHECK(!after_stop.accepted);
+        CHECK(after_stop.reason == "not-running");
+        CHECK(!after_stop.run_id.has_value());
+        CHECK(end.requested());
+        CHECK_EQ(end.count(), 1);
+        CHECK_EQ(end.source(), stop_source::kStopCommand);
+    }
+
+    // Non-single_run empty run_id still returns kRunRequired without marking LauncherEnd.
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        ExecutionRuntimeOptions opts;
+        opts.instance = "aabbccddeeff0033";
+        opts.base.host.config = "sim.yaml";
+        opts.single_run = false;
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        const CommandReply r_pause = rt.send_time_command("", pause_cmd, "stdin");
+        CHECK(!r_pause.accepted);
+        CHECK(r_pause.reason == serve_reason::kRunRequired);
+        CHECK(!r_pause.run_id.has_value());
+        CHECK(!end.requested());
+
+        const CommandReply r_stop = rt.stop_run("", StopMode::Graceful, "stdin", 7);
+        CHECK(!r_stop.accepted);
+        CHECK(r_stop.reason == serve_reason::kRunRequired);
+        CHECK(!r_stop.run_id.has_value());
+        CHECK(!end.requested());
+    }
+}
