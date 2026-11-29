@@ -6,7 +6,7 @@
 //
 // docs/gui.md ("Putting a timeline on your own screen") says what each attribute, property and event does.
 
-/** Words of the element that a page adds or changes: { <language>: { <key of messages.js>: text } }. */
+/** Words of the element that a page adds or changes: { <language>: { <key of src/messages.ts>: text } }. */
 export type VehicleSilTimelineMessages = Record<
   string,
   Record<string, string | ((args: Record<string, unknown>) => string)>

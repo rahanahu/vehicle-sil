@@ -24,8 +24,7 @@
               "styles": { "minify": true, "inlineCritical": false },
               "fonts": false
             },
-            "outputHashing": "all",
-            "allowedCommonJsDependencies": ["@vehicle-sil/gui-client/timeline"]
+            "outputHashing": "all"
           }
         }
       }
