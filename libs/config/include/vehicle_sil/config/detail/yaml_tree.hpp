@@ -210,7 +210,12 @@ private:
         const std::size_t max_len = std::max<std::size_t>(256, col_no + 80);
         if (line.size() > max_len)
         {
-            return std::string(line.substr(0, max_len)) + "...";
+            std::size_t cut = max_len;
+            while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U)
+            {
+                --cut;
+            }
+            return std::string(line.substr(0, cut)) + "...";
         }
         return std::string(line);
     }

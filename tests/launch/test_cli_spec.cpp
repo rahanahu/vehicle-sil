@@ -291,6 +291,7 @@ TEST_CASE(cli_spec_rejects_run_only_options_on_test_with_clear_guidance)
     // Malformed valid test option before a run-only option defers to cli::Args in left-to-right order.
     CHECK(!find_test_run_only_option_error({"--variant", "--timeline", "out.json", "sim.yaml"}).has_value());
     CHECK(!find_test_run_only_option_error({"--json=bad", "--timeline", "out.json", "sim.yaml"}).has_value());
+    CHECK(!find_test_run_only_option_error({"--strict", "--strict", "--timeline", "out.json", "sim.yaml"}).has_value());
     // Value of a valid test option is not misread as a flag.
     CHECK(!find_test_run_only_option_error({"--param", "x=1", "sim.yaml"}).has_value());
 }

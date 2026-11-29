@@ -2202,11 +2202,29 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
     CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
           std::string::npos);
 
-    // Lines longer than 80 characters are NOT truncated before the error column.
+    // Lines longer than 80 characters are NOT truncated before the error column, and UTF-8 stays intact.
     const std::string long_line =
         "    command: [very_long_executable_name_for_testing_columns_past_eighty_characters, --arg={bad}]";
     const ConfigRead long_err = read_config(with_participants("  - name: A\n" + long_line + "\n"));
     CHECK(!long_err.config.has_value());
     CHECK_EQ(long_err.findings.size(), std::size_t{1});
     CHECK(long_err.findings[0].detail.find("--arg={bad}]") != std::string::npos);
+
+    const std::string utf8_80 =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    params: { x: 1\n  - " +
+        std::string(75, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86: 2000\n";
+    const ConfigRead utf8_err = read_config(utf8_80);
+    CHECK(!utf8_err.config.has_value());
+    CHECK_EQ(utf8_err.findings.size(), std::size_t{1});
+    CHECK(utf8_err.findings[0].detail.find("\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86: 2000") != std::string::npos);
+
+    // Extreme single-line truncation (>256 bytes past column) backs off to a UTF-8 codepoint boundary.
+    const std::string utf8_cap =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    command: [a, --x={y}, \"" +
+        std::string(230, 'b') + "\xE3\x81\x82" + std::string(40, 'c') + "\"]\n";
+    const ConfigRead cap_err = read_config(utf8_cap);
+    CHECK(!cap_err.config.has_value());
+    CHECK_EQ(cap_err.findings.size(), std::size_t{1});
+    CHECK(vehicle_sil::detail::is_utf8(cap_err.findings[0].detail));
+    CHECK(cap_err.findings[0].detail.find("...") != std::string::npos);
 }

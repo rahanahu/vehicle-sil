@@ -698,13 +698,16 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
 std::optional<std::string> find_test_run_only_option_error(const std::vector<std::string>& rest)
 {
     const CommandSpec spec = command_spec(Subcommand::Test);
-    const auto takes_value = [&spec](std::string_view key) {
-        return std::find(spec.value_options.begin(), spec.value_options.end(), key) != spec.value_options.end() ||
-               std::find(spec.repeatable.begin(), spec.repeatable.end(), key) != spec.repeatable.end();
+    const auto is_repeatable = [&spec](std::string_view key) {
+        return std::find(spec.repeatable.begin(), spec.repeatable.end(), key) != spec.repeatable.end();
+    };
+    const auto is_value = [&spec](std::string_view key) {
+        return std::find(spec.value_options.begin(), spec.value_options.end(), key) != spec.value_options.end();
     };
     const auto is_flag = [&spec](std::string_view key) {
         return std::find(spec.flags.begin(), spec.flags.end(), key) != spec.flags.end();
     };
+    std::vector<std::string_view> seen_single;
     for (std::size_t i = 0; i < rest.size(); ++i)
     {
         const std::string& arg = rest[i];
@@ -724,21 +727,31 @@ std::optional<std::string> find_test_run_only_option_error(const std::vector<std
         const std::size_t eq = body.find('=');
         const bool has_eq = eq != std::string_view::npos;
         const std::string_view key = has_eq ? body.substr(0, eq) : body;
-        if (takes_value(key))
+        const bool repeatable = is_repeatable(key);
+        const bool value = is_value(key);
+        const bool flag = is_flag(key);
+        if (repeatable || value || flag)
         {
-            if (!has_eq)
+            if (!repeatable)
             {
-                if (i + 1 >= rest.size() || rest[i + 1].substr(0, 2) == "--")
+                if (std::find(seen_single.begin(), seen_single.end(), key) != seen_single.end())
                 {
                     return std::nullopt;
                 }
-                ++i;
+                seen_single.push_back(key);
             }
-            continue;
-        }
-        if (is_flag(key))
-        {
-            if (has_eq)
+            if (repeatable || value)
+            {
+                if (!has_eq)
+                {
+                    if (i + 1 >= rest.size() || rest[i + 1].substr(0, 2) == "--")
+                    {
+                        return std::nullopt;
+                    }
+                    ++i;
+                }
+            }
+            else if (has_eq)
             {
                 const std::string_view val = body.substr(eq + 1);
                 if (val != "true" && val != "false")
