@@ -32,7 +32,7 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 
 | `event` | When | Other keys |
 |---|---|---|
-| `hello` | First line | `vehicle_sil_events`, `vehicle_sil`, `pid`, `file`, `arguments` |
+| `hello` | First line | `vehicle_sil_events`, `vehicle_sil`, `pid`, `file`, `arguments`, `launcher` |
 | `phase` | The phase changes | `phase` |
 | `check` | The check has finished | `check` |
 | `control_server` | The Control Server of `--control` starts listening (before `registry`) | `address`, `tls`, `credentials` |
@@ -41,14 +41,14 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `control_link` | Right after the simulation starts (before `phase` `running`), once per participant | `name`, `state`, `variables`, `version` |
 | `log` | A participant or `vehicle_sil_launch` writes a line | `source`, `line` |
 | `log_dropped` | In place of `log` events that could not be written because the reader is slow | `count`, `sources` |
-| `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
+| `outside` | With `connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
-| `scenario_step` | A step of the `--scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result |
+| `scenario_step` | A step of the `scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result |
 | `time` | Virtual time advances, the simulation pauses at another time, or the run is late | `sim_ms`, `actual_speed`, `late_steps`, `max_late_ms`, `slipped_ms`, `late_ms` |
 | `state` | Where the run stands, or what it accepts, has changed | `rev`, `phase`, `paused`, `paused_at_ms`, `holding`, `speed`, `pacing`, `stop`, `scenario`, `handed_over`, `scenario_over_at_ms`, `allowed`, `outside` |
 | `command` | A command arrives | `command`, `source`, `accepted`, `message`, `reason`, `ms`, `at_ms`, `id` |
 | `heartbeat` | Nothing was written for 1 second | None (only the 3 common keys) |
-| `result` | Last line | `result` |
+| `result` | End of a run's window (or startup error; last line when `launcher_ends` is `true`) | `launcher_ends`, `status` (omitted on startup error), `result` |
 
 ### Keys by event
 
@@ -56,11 +56,12 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 
 | Key | Value |
 |---|---|
-| `vehicle_sil_events` | Version of the event format (currently 4; see [Resident launcher (`serve`)](#resident-launcher-serve) for `launcher`, `status`, `run_start`, `prepare`, and per-run `run` keys) |
+| `vehicle_sil_events` | Version of the event format (currently 4) |
 | `vehicle_sil` | vehicle-sil version |
 | `pid` | Process ID of `vehicle_sil_launch` |
 | `file` | The configuration file (as given in the arguments; `null` if unknown) |
 | `arguments` | Array of the arguments received |
+| `launcher` | 16-hex-digit launcher instance ID (see [Resident launcher (`serve`)](#resident-launcher-serve) for `status`, `run_start`, `prepare`, and per-run `run` keys) |
 
 Values of `phase` in the `phase` event:
 
@@ -142,7 +143,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | `at_ms` | Only for an accepted `step`, an accepted `run_until` and an accepted `pause` with a time. For `step`: the virtual time at which the simulation pauses after the step, known when the step is accepted (see "Stdin commands" for where a step counts from). For the other two: the virtual time asked for, rounded up to a multiple of the time step. It is the time at which the simulation pauses, except when that time has already passed (see "Stdin commands") |
 | `id` | The `id` of the stdin line, unchanged (`null` if the line had none, and for the other sources) |
 
-`command` is written when a command arrives on stdin (`--stdin-commands`) and when a Control Server client calls a time operation or a stop (`--control`). `pause` with a time comes only from clients.
+`command` is written when a command arrives on stdin (in `serve [--once]`, which always reads stdin) and when a Control Server client calls a time operation or a stop (`--control`). `pause` with a time comes only from clients.
 
 A program that sends a command and waits for its answer puts a number of its own into `id` and waits for the `command` event with that `id`. Without `id`, a `command` event of the same name can be the answer to a line that another program sent.
 
@@ -156,23 +157,23 @@ Unlike every other event, `state` is not history. Only the latest one matters: w
 |---|---|
 | `rev` | Counts the states the launcher made: 1, 2, 3, ... (a gap means that states were replaced before they were written; nothing is lost) |
 | `phase` | The current phase (the values of the `phase` event) |
-| `paused` | Whether the simulation is paused. Before the simulation starts: whether it will pause at time 0 (`--start-paused`, a `pause`). `false` once the simulation has ended |
+| `paused` | Whether the simulation is paused. Before the simulation starts: whether it will pause at time 0 (`start_paused` / `--start-paused`, a `pause`). `false` once the simulation has ended |
 | `paused_at_ms` | The virtual time (milliseconds) at which the simulation is paused. `null` while `paused` is `false`, and while `paused` is `true` but the simulation has not come to a stand yet (see below) |
-| `holding` | Whether the run waits before the step at time 0 (`--control` with `--start-paused`; see "Write before the start (`--start-paused`)" in [control-api.md](control-api.md#write-before-the-start---start-paused)) |
+| `holding` | Whether the run waits before the step at time 0 (`--control` with `start_paused` / `--start-paused`; see "Write before the start (`--start-paused`)" in [control-api.md](control-api.md#write-before-the-start---start-paused)) |
 | `speed` | The speed set: a number or `"max"`. `null` while it is not known yet (before the launcher has set up the simulation, unless a `speed` command has arrived) |
 | `pacing` | Whether the run keeps the speed set: `"not-paced"`, `"on-time"` or `"late"` (see below) |
 | `stop` | The stop requests: `requests` is 0, 1 (stopping in order) or 2 (not waiting for the participants); `by` is who asked first (the values of `interrupted_by` in the result; `null` if nobody) |
-| `scenario` | Whether the run plays a scenario (`--scenario`) |
+| `scenario` | Whether the run plays a scenario (`scenario` / `--scenario`) |
 | `handed_over` | Whether a scenario run passed and handed over to manual control (`after_scenario: "pause"`) |
 | `scenario_over_at_ms` | Virtual time (ms) at which the scenario handed over (`null` before handover or without handover) |
 | `allowed` | For each operation, whether the run accepts it now (see below) |
-| `outside` | One element for each network connected to a real bus (`--connect`), in the order of the bridges; an empty array without `--connect` (see below) |
+| `outside` | One element for each network connected to a real bus (`connect` / `--connect`), in the order of the bridges; an empty array without connected networks (see below) |
 
 `outside[]` (see "The state of the link and the bus" in [simulation-run.md](simulation-run.md#the-state-of-the-link-and-the-bus)):
 
 | Key | Value |
 |---|---|
-| `network`, `target`, `participant` | The network, what `--connect` gave for it, and the name of its bridge (`bridge.<network>`) |
+| `network`, `target`, `participant` | The network, the target from `connect` (`--connect`), and the name of its bridge (`bridge.<network>`) |
 | `link` | `"up"`, `"down"` or `"unknown"` as the bridge's link line says; `null` before it has said |
 | `bus` | `"active"`, `"passive"`, `"bus-off"` or `"unknown"`; `null` for a bridge that has no bus state (Ethernet), or before it has said |
 | `nothing_received` | `true` when the bridge sent frames to the bus and none came from a device there for 10 s since the first frame (the condition of the note `connect-nothing-received`) |
@@ -217,7 +218,7 @@ How late the run is, and how fast it actually goes, are `late_ms`, `slipped_ms` 
 
 `pause`, `resume`, `step`, `run_until`, `speed` and `stop` are answered as for a stdin command. `write` (writing a variable) exists only for Control Server clients, so it is answered as for a client. In a run without a Control Server (no `--control`) nothing can send a write, so `write` has `ok` `false` with the reason `no-control-server` for the whole run. A client's time call gets the same answer as the stdin command, also during a scenario; `write` is refused while the scenario is running (`scenario-running`), and unlocks (`ok: true`) only if the scenario passes with `after_scenario: "pause"` (`handed_over: true`).
 
-In a run that is connected outside the simulation and keeps real time (`--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `--time-policy free` they have `ok` `true` and the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
+In a run that is connected outside the simulation and keeps real time (`time_policy: "realtime"` / `--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `time_policy: "free"` (`--time-policy free`) they have `ok` `true` and the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
 
 When `state` is written:
 
@@ -273,7 +274,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 | `not-running` | The simulation has ended, or did not start |
 | `scenario-running` | The run plays a scenario: a client cannot write variables until a successful `after_scenario: "pause"` handover (`handed_over: true`; it can move time, as stdin can) |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
-| `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `outside-real-time` | The run is connected outside the simulation (`connect` / `--connect`, or an enabled `role: bridge` participant) and keeps real time (`time_policy: "realtime"` / `--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `time_policy: "free"` / `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |
 | `missing-argument` | A client's `run_until` without a time (on stdin it is `invalid-argument`) |
 | `not-a-time-command` | The name is not a time command |
@@ -309,7 +310,7 @@ The `code` of `caution` in `allowed` of `state`. Codes can be added; the meaning
 | `not_started` | `message` | The reason |
 | `started` | `pid` | ID of the process |
 | `started` | `command` | Array of the executable that was started and its arguments |
-| `started` | `log` | The `--log-dir` file (`null` if none) |
+| `started` | `log` | The `--log-dir` file (`null` if none; `<dir>/<run ID>/<name>.log` in multi-run `serve`, `<dir>/<name>.log` in `serve --once`) |
 | `manual` | `command` | Array of the executable to start and its arguments (`[]` if `command` was omitted) |
 | `manual` | `working_directory` | The directory to start it in (`null` if `command` was omitted or the executable was not found locally) |
 | `manual` | `command_line` | The same command as one line that you can paste into this OS's shell (the same line that is written to stderr; `null` if `command` was omitted) |
@@ -339,7 +340,7 @@ The first line is `hello` and the last line is `result`. Nothing is written afte
 | `participant` with `disabled` | Right after `check` and before `starting`, in configuration file order |
 | `control_server` | Once only, after `phase` `starting` and before `registry` |
 | `participant` with `manual` | Where `started` would be, in configuration file order |
-| `participant` of a bridge of `--connect` (`bridge.<network>`) | Its `started` and `joined` come before the `started` of any participant of the file (see "Connecting a bus outside" in [simulation-run.md](simulation-run.md#connecting-a-bus-outside---connect)) |
+| `participant` of a bridge of `connect` (`bridge.<network>`) | Its `started` and `joined` come before the `started` of any participant of the file (see "Connecting a bus outside" in [simulation-run.md](simulation-run.md#connecting-a-bus-outside---connect)) |
 | `log` of a participant | After that participant's `started` |
 | `outside` | After the `started` of that network's bridge, and before `result` (see [Counts of a connected network (`outside`)](#counts-of-a-connected-network-outside)) |
 | `participant` with `joined` | Only for participants that join through the SIL Kit lifecycle |
@@ -386,12 +387,12 @@ For a participant that failed during the simulation, `participant-failed` includ
 Every run that has written `phase` `checking` ends the same way, whether the simulation ran, could not be set up, or the run did not get past the check. A reader needs no special handling for each case:
 
 1. A `state` whose `allowed` takes no time command any more (`pause`, `resume`, `step`, `run_until` and `speed` have `ok: false` and the reason `not-running`).
-2. For each time command that was still waiting for the configuration (see [When time commands are accepted](#when-time-commands-are-accepted)), a `command` with `accepted: false` and the reason `not-running`, in the order the commands arrived. Commands wait only until the launcher has made a configuration of the file, so these refusals come when it could not: the file cannot be read (`result` `"unreadable"`), cannot be read as a configuration (a syntax error, not UTF-8 text, an empty file and the like: `"check_failed"`), or the arguments do not fit it (a name of `--disable`, `--enable` or `--manual` that it does not have, `--variant` missing or unknown, overrides that conflict: `"usage"`).
+2. For each time command that was still waiting for the configuration (see [When time commands are accepted](#when-time-commands-are-accepted)), a `command` with `accepted: false` and the reason `not-running`, in the order the commands arrived. Commands wait only until the launcher has made a configuration of the file, so these refusals come when it could not: the file cannot be read (`result` `"unreadable"`), cannot be read as a configuration (a syntax error, not UTF-8 text, an empty file and the like: `"check_failed"`), or the run request does not fit it (a name of `disable`, `enable` or `manual` that it does not have, `variant` missing or unknown, overrides that conflict: `"usage"`).
 3. Only if the registry and the controller were set up: the findings decided at that point, `phase` `stopping` and the end of the participants. A run whose check passed but that ends before that writes the findings that say why and goes on with step 4, without `stopping`: a stop before the start (there is no `starting` either; `"interrupted"`), log or timeline files that cannot be opened, a control server that cannot be started, a registry or a controller that cannot be set up (`"setup_failed"`). So does a run that an internal error of the launcher ends (the finding `internal`).
 4. `phase` `ended`, then the last `state` (`phase` `ended`, still taking no time command).
 5. `result`.
 
-The `state` of step 1 is not written when the one of step 4 replaces it before the reader has read it (see [The `state` event](#the-state-event)). A command that arrives while the run ends is answered before step 4 or after its `state`, never between `phase` `ended` and the last `state`. A time command after step 1 is refused with `not-running`; a `stop` on stdin is still accepted (see [What `accepted` means](#what-accepted-means-and-the-result-of-a-stopped-run)). A run that is refused before its check (a usage error on the command line, or in the values of `--control`) reads no command and writes no `phase` and no `state`: only `hello` and `result`.
+The `state` of step 1 is not written when the one of step 4 replaces it before the reader has read it (see [The `state` event](#the-state-event)). A command that arrives while the run ends is answered before step 4 or after its `state`, never between `phase` `ended` and the last `state`. A time command after step 1 is refused with `not-running`; a `stop` on stdin is still accepted (see [What `accepted` means](#what-accepted-means-and-the-result-of-a-stopped-run)). For runs refused before their check: a `run` stdin line with bad syntax/types (such as non-string `"request"`, non-object `"intent"`, or both given) emits only a launcher-level `command` refusal (`"invalid-argument"`) with no `run_start` or `result`; a `request`/`intent` file, JSON, or validation error opens the run (`run_start`) and writes `phase` (`"ended"`), `state` (`"ended"`), and `result` (no `checking`/`check`); pre-check host errors (such as `--control` listen/TLS/credential/audit values) write `run_start` and `result` with no `phase` or `check`; and a `serve` startup usage error writes only `hello` and `result`.
 
 ### Events when the run does not start
 
@@ -399,21 +400,25 @@ The `state` of step 1 is not written when the one of step 4 replaces it before t
 
 | Case | Events | `result` of `result` | Exit code |
 |---|---|---|---|
-| Usage error (unknown option, no configuration file given, a value of `--control` that is wrong, and so on) | `hello`, `result` | `"usage"` | 4 |
-| Usage error found by reading the configuration file | `hello`, `phase` (`checking`), `check`, `phase` (`ended`), `result` | `"usage"` | 4 |
-| The configuration file cannot be read | The same 5 | `"unreadable"` | 3 |
-| The check found errors | The same 5 | `"check_failed"` | 1 |
+| Startup usage error (unknown option, no configuration file given, `--control-credentials` without `--control`, `VEHICLE_SIL_TRACE` without `--once`, and so on) | `hello`, `result` | `"usage"` | 4 |
+| `run` command `request`/`intent` file, JSON, or validation error (accepted as a `run` command) | `hello`, `phase` (`ended`), `result` (between `run_start` and `result`, with `state`; no `checking`/`check`) | `"usage"` | 4 (`--once`); multi-run `serve` stays running |
+| Pre-check host error in `--control` listen/TLS/credential/audit values or `--control-metrics` collision | `hello`, `result` (after `run_start`; no `phase`/`check`) | `"usage"` | 4 (`--once`); multi-run `serve` stays running |
+| Usage error found by reading the configuration file | `hello`, `phase` (`checking`), `check`, `phase` (`ended`), `result` | `"usage"` | 4 (`--once`); multi-run `serve` stays running |
+| The configuration file cannot be read | The same 5 | `"unreadable"` | 3 (`--once`); multi-run `serve` stays running |
+| The check found errors | The same 5 | `"check_failed"` | 1 (`--once`); multi-run `serve` stays running |
 | No stdout (started with stdout closed) | Nothing can be written (an error is written to stderr). | | 4 |
+
+A `run` stdin line with invalid top-level fields (for example, non-string `"request"` or `"timeline"`, non-object `"intent"`, or both `"request"` and `"intent"`) is rejected when parsed: it emits a launcher-level `command` event (`"accepted": false`, `"reason": "invalid-argument"`) and does not start a run (`run_start`/`result`).
 
 Time commands sent before the configuration was made are refused before `phase` (`ended`) when the file cannot be read, on a usage error found by reading it, and when the check fails because the file cannot be read as a configuration (step 2 of [How a run ends](#how-a-run-ends)).
 
 These usage errors are found by reading the configuration file:
 
-- A name given to `--disable`, `--enable` or `--manual` is not in the configuration file.
-- The configuration file has variants, and `--variant` is not given.
-- The name given to `--variant` is not in the configuration file.
+- A name given to `disable`, `enable` or `manual` (`--disable`, `--enable`, `--manual` on `run`/`check`) is not in the configuration file.
+- The configuration file has variants, and `variant` (`--variant`) is not given.
+- The name given to `variant` (`--variant`) is not in the configuration file.
 
-Passing `--events` on `run` or on any other command (`check`, `version`, `serve`, no command) writes no events. It is a usage error: the error goes to stderr and the exit code is 4.
+Passing `--events` on `run`, `check`, `test`, `connections`, `version`, or with no command writes no events (the error goes to stderr, and JSON output is written if `--json` is supported and passed; exit code is 4). On `serve`, `--events` is an unknown option: `serve` starts its stream and writes `hello` and a `"usage"` `result` event to stdout, writes the error to stderr, and exits with code 4.
 
 ### `log` lines
 
@@ -430,17 +435,17 @@ The `--log-dir` files get the original bytes, before replacement. They contain e
 
 ### Counts of a connected network (`outside`)
 
-With `--connect`, `run` reads the counts of each bridge from its statistics lines (see "Counting the frames to and from the bus" in [simulation-run.md](simulation-run.md#counting-the-frames-to-and-from-the-bus)) and writes them as `outside` events.
+With `connect` (`connect` in a request/`intent`, or `run --connect`), the launcher reads the counts of each bridge from its statistics lines (see "Counting the frames to and from the bus" in [simulation-run.md](simulation-run.md#counting-the-frames-to-and-from-the-bus)) and writes them as `outside` events.
 
 | Key | Value |
 |---|---|
-| `network` | The network that `--connect` connected |
+| `network` | The network connected by `connect` (`--connect`) |
 | `to_outside` | The frames that the bridge sent to the bus so far (an integer) |
 | `from_outside` | The frames that came from a device on the bus so far (an integer) |
 
 - An `outside` is written when the counts of a network differ from those of its last `outside`, at most once a second for each network. While the simulation runs, counts that change within the second are written when the second has passed; before it runs and while the participants end, they are written with the next counts that differ, or at the end.
 - The last `outside` of a network has the counts of that network in the result's `outside[]`. It comes before `result`, and it can come after the bridge's `ended` and after `phase` `stopping`.
-- No `outside` is written for a network whose bridge wrote no statistics line that `run` could read (its counts in the result are `null`).
+- No `outside` is written for a network whose bridge wrote no statistics line that the launcher could read (its counts in the result are `null`).
 - Unlike `log`, `outside` is not dropped when the reader is slow.
 - The statistics lines that give the counts are not `log` events while the bridge runs (the `--log-dir` file of the bridge has them). The last one read is written once, as a `log` event of the bridge, after the last `outside` of that network and before `result`.
 
@@ -473,11 +478,11 @@ How "no progress for 30 seconds" is measured:
 
 - The count starts when a write starts to wait (when the pipe is full), not when the reader stops reading. In a run that writes little (only `heartbeat`, for example), the pipe takes a long time to fill. Stopping reading does not always stop the run after 30 seconds.
 - `vehicle_sil_launch` writes in units of up to 4096 bytes and counts progress each time one unit fits. A reader that reads about 4096 bytes within 30 seconds counts as reading (with a pipe set not to block, 1 byte is enough).
-- Change the 30 seconds with `--events-stall-ms <ms>` (1000 or more). Make it longer for a reader that may stop in a debugger. The same applies when the output goes to a terminal: if you keep the output paused, the run stops.
+- Change the 30 seconds with `--events-stall-ms <ms>` (1000 to 86400000). Make it longer for a reader that may stop in a debugger. The same applies when the output goes to a terminal: if you keep the output paused, the run stops.
 
-When the simulation ends, `vehicle_sil_launch` waits until it has written `result`. It waits at most 30 seconds (the value of `--events-stall-ms`), even if the reader is reading. With many waiting events and a slow reader, the reader may not receive `result`. The launcher stops waiting when 2 or more stop requests have arrived while writing has made no progress for 0.5 seconds (or at the first request, if there was no request before).
+When a run ends, `vehicle_sil_launch` waits until it has written `result`. It waits at most 30 seconds (the value of `--events-stall-ms`), even if the reader is reading. With many waiting events and a slow reader, the reader may not receive `result`. The launcher stops waiting when 2 or more stop requests have arrived while writing has made no progress for 0.5 seconds (or at the first request, if there was no request before).
 
-If `result` cannot be written, the exit code is 3 and stderr gets `error: cannot write the result to the standard output (<reason>)`. This also holds for a run that a `stop` command stopped (its exit code would have been 0 or 5, or 1 with errors): whoever waits for the result did not get it. Only an interrupted run (a signal, the end of stdin, a closed stdout) exits with 130 and does not write this line.
+In `serve --once`, if `result` cannot be written, the exit code is 3 and stderr gets `error: cannot write the result to the standard output (<reason>)`. This also holds for a run that a `stop` command stopped (its exit code would have been 0 or 5, or 1 with errors): whoever waits for the result did not get it. Only an interrupted run (a signal, the end of stdin, a closed stdout) exits with 130 and does not write this line. In multi-run `serve`, if stdout closes before or while writing `result` (and the run was not contaminated), the launcher exits with 130.
 
 ### When the reader goes away
 
@@ -486,23 +491,23 @@ The launcher notices that the reader of stdout has gone (the pipe has closed) th
 | Action | Details |
 |---|---|
 | Close the event output | Nothing more is written, including `result` (a line being written can be cut off). |
-| Treat it as a stop request | The same as the first Ctrl+C. |
-| Write one line with the reason to stderr | `vehicle_sil_launch: cannot write the events (<reason>): stopping the run` |
+| Treat it as a stop request | Marks launcher shutdown and stops the active run (same as the first Ctrl+C). |
+| Write one line with the reason to stderr | `vehicle_sil_launch: cannot write the events (<reason>): the launcher ends` |
 | Result and exit code | `interrupted_by` in the result is `"output closed"` and the exit code is 130 (the launcher does not end on SIGPIPE). |
 
-- If a stop request has already arrived, this does nothing as a stop request (it does not count as a second one). The stderr line then ends with `no more events are written`.
-- If the output closes while the launcher waits to write `result`, stderr gets the `error: cannot write the result ...` line above instead of this line.
+- If a stop request has already arrived on the active run, this does not count as a second stop request for the run (it still marks the launcher as ending).
+- In `serve --once` (or on a startup usage/internal error), if the output closes while the launcher waits to write `result`, stderr gets `error: cannot write the result ...` (when exiting with 3) instead of this line. In multi-run `serve`, when `"launcher_ends": true` seals the stream on a run's final `result`, `on_closed` is suppressed and neither stderr line is written there.
 - If nobody reads stderr either, nobody sees this line (`vehicle_sil_launch` still ends).
 
 The behavior is the same when stdout is a pipe set not to block on writes (`O_NONBLOCK` and similar). A full pipe is not treated as closed; the launcher waits until it has room.
 
 ### Reader requirements
 
-- Keep reading stdout. The `result` line ends the output.
+- Keep reading stdout. For `serve --once`, the `result` line ends the output; for multi-run `serve`, keep reading until EOF (`result` with `"launcher_ends": true` or stream end).
 - Drop a last line that does not end with a line break (`vehicle_sil_launch` was killed, or the output closed).
 - Ignore unknown `event` values and unknown keys.
 - Also read stderr (you can discard it).
-- A program that starts `vehicle_sil_launch` and reads it to the end (the GUI, a CI script) also passes `--stdin-commands`.
+- Do NOT pass `--stdin-commands` to `serve [--once]` (`serve` always reads stdin commands and rejects `--stdin-commands` as a usage error). Pass `--stdin-commands` only when running `vehicle_sil_launch run` without events and needing stdin commands or EOF shutdown.
 
 | What you see | Meaning |
 |---|---|
@@ -515,7 +520,7 @@ If no `result` arrives, use the exit code of the process.
 
 With `serve [--once]`, stderr gets only the notices of `vehicle_sil_launch` itself (usage errors, events can no longer be written, the result cannot be written, unexpected failures). Participant lines and progress lines do not go there. Anything a library inside `vehicle_sil_launch` writes to stdout goes to stderr (it never mixes with the event lines).
 
-With `--stdin-commands`, stdin closes when the program that started the launcher stops or ends, so `vehicle_sil_launch` stops in order right away, whatever the state of stdout.
+With `serve [--once]` (or `run --stdin-commands`), stdin closes when the program that started the launcher stops or ends, so `vehicle_sil_launch` stops in order right away, whatever the state of stdout.
 
 ### Other rules
 
@@ -526,7 +531,7 @@ With `--stdin-commands`, stdin closes when the program that started the launcher
 
 ### Example
 
-All lines of a short run. `--disable Dashboard` leaves only Engine, so the output order is fixed. Times, process IDs, the registry port, the example directory, the version and the pace of time differ from run to run, so they appear as `<t_ms>`, `<pid>`, `<port>`, `<dir>`, `<version>`, `<wall_ms>` and `<actual_speed>`. On Windows, the executable names end in `.exe`.
+All lines of a short run started by `vehicle_sil_launch serve --once simulation.yaml` with `{"command":"run","intent":{"disable":["Dashboard"],"stop_at_ms":1000}}` sent on stdin. Disabling `Dashboard` leaves only `Engine`, so the output order is fixed. Times, process IDs, the registry port, the launcher instance ID, the example directory, the version and the pace of time differ from run to run, so they appear as `<t_ms>`, `<pid>`, `<port>`, `<launcher>`, `<dir>`, `<version>`, `<wall_ms>` and `<actual_speed>`. On Windows, the executable names end in `.exe`.
 
 <!-- vehicle_sil_launch serve --once simulation.yaml -->
 ```text
@@ -594,7 +599,7 @@ With `run`, the launcher reads stdin only when `--stdin-commands` is passed (wit
 | Anything else | This covers a line that is not a JSON object, has no `command`, has an unknown command, has an `id` that is not an integer from 0 to 2^53, or is longer than 64 KiB. |
 | Anything else | Under `serve [--once]`, a `command` event (`accepted: false`, the `message` and the `reason`) is written; under `run --stdin-commands`, one line goes to stderr. |
 
-Other keys of the object are ignored; a `pause` with an `at_ms` is a plain `pause` (to pause at a time, use `run_until`). The `state` event answers a `run_until` as for stdin even in a run without `--stdin-commands`. Commands are accepted and carried out even when nobody reads the events.
+Other keys of the object are ignored; a `pause` with an `at_ms` is a plain `pause` (to pause at a time, use `run_until`). `state` answers `run_until` in `allowed` with the same rules whether commands arrive on stdin or from a Control Server client. Commands are accepted and carried out even when nobody reads the events.
 
 ### When time commands are accepted
 
@@ -614,7 +619,7 @@ The reason for not accepting goes into `message` (a sentence) and `reason` (a co
 
 A pause leaves `phase` at `running`. The `paused` of `state` reports the pause.
 
-Whether a run keeps real time (`--connect`, a `role: bridge` participant, `--time-policy`) is known only once the launcher has read the configuration file, so a time command that arrives earlier is not decided when it arrives:
+Whether a run keeps real time (`connect` / `--connect`, a `role: bridge` participant, `time_policy` / `--time-policy`) is known only once the launcher has read the configuration file, so a time command that arrives earlier is not decided when it arrives:
 
 - It waits. Its `command` event is written when the file has been read, with the answer of that moment. The commands that waited are answered in the order in which they arrived, before any command that arrives later, so the order of the `command` events is still the order in which the commands took effect.
 - `stop` does not wait: it is accepted at once, whatever waits.
@@ -773,15 +778,15 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `state` | The event `state`: where the run stands and what it accepts now (see [The `state` event](#the-state-event)) |
 | `time-policy` | `--time-policy` of `check`, `run` and `test`: a run that is connected outside the simulation keeps real time unless `free` is chosen (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `stdin-run-until` | `run_until` on stdin (see [Stdin commands](#stdin-commands-run---stdin-commands)) |
-| `request` | `--request <file>` of `check` and `run`: what to run, from a request file (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)) |
+| `request` | `--request <file>` of `check`, `run`, `test`, and `connections`: what to run or verify, from a request file (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)) |
 | `scenario-samples` | The top-level key `samples` of a scenario, and a sample of every ECU step for the ECUs whose values a scenario reads (see "How often the ECUs send their values" in [scenario.md](scenario.md#how-often-the-ecus-send-their-values-samples)) |
-| `run-stop-at` | Supports per-run `stop_at_ms` and `late_tolerance_ms`. |
+| `run-stop-at` | Supports per-run `stop_at_ms` (`--stop-at-ms` or request/`intent`) and `late_tolerance_ms` (request/`intent` only). |
 | `serve` | `vehicle_sil_launch serve`: sequential runs in one launcher process with per-run IDs and event windows (see [Resident launcher](#resident-launcher-serve)) |
 | `check-file-only` | `check --file-only --json`: validates only the configuration text without running executables and emits `file_sha256` and `hot_eligibility` (see [JSON (`--json`)](simulation-check.md#json---json)) |
 | `serve-prepare` | `serve` commands `prepare`, `status`, `stop.force`, and inline `run.intent` (see [Resident launcher](#resident-launcher-serve)) |
 | `control-metrics` | `run --control-metrics <file>`: writes cumulative Control Hub SIL Kit transport counters to a JSON file (`vehicle_sil_control_metrics: 1`, see "Recording Control Hub transport metrics (`--control-metrics`)" in [simulation-run.md](simulation-run.md#recording-control-hub-transport-metrics---control-metrics)) |
 | `scenario-end-ms` | Top-level `end_ms` in scenario files and `end_ms` in scenario JSON outputs (see [scenario.md](scenario.md)) |
-| `scenario-handover` | `after_scenario: "pause"` in run requests: pauses at scenario pass for manual handover with dynamic write unlock (`handed_over` and `scenario_over_at_ms` in `state`) |
+| `scenario-handover` | `--after-scenario stop|pause` (on `check` and `run`) and `after_scenario` in run requests / `serve` `intent`: pauses at scenario pass for manual handover with dynamic write unlock (`handed_over` and `scenario_over_at_ms` in `state`) |
 | `scenario-cases` | Named scenario `cases:`, `--case` / request `"case"`, `case_details` and preserved multi-case `check --json` usage metadata, and inline `serve` `intent.cli_params` |
 | `scenario-templates` | Reusable scenario templates (`vehicle_sil_scenario_template: 1`), `call_stack` provenance, and template parameter metadata (`param_meta` and `missing_params`) |
 | `scenario-variable-compare` | Runtime variable-to-variable comparisons (`{ variable: <participant>.<variable> }`) in scenario conditions (see [scenario.md](scenario.md#conditions)) |
@@ -820,7 +825,7 @@ Each name indicates that the following are present:
 | `scenario-samples` | `samples` of a scenario, `--sample-every-step` passed to executables, and the findings `scenario-samples-*` and `scenario-not-observed` |
 | `control-server` | The event `control_server`, `"control_server"` as the `source` of `command` and its `at_ms`, `--control-credentials`, `--control-tls-cert`, `--control-tls-key`, `--control-audit-log`, `"control server stop"` as `interrupted_by`, and pausing before the step at time 0 with `--start-paused` |
 | `scenario-end-ms` | Top-level `end_ms` in scenario files, and `end_ms` in `check --json`, `run --json`, and `--timeline` |
-| `scenario-handover` | `after_scenario` (`"stop"` \| `"pause"`) in run requests, `handed_over` and `scenario_over_at_ms` in the `state` event, and dynamic write unlock on handover |
+| `scenario-handover` | `--after-scenario stop|pause` on `check` and `run`, `after_scenario` (`"stop"` \| `"pause"`) in run requests and `serve` `intent`, `handed_over` and `scenario_over_at_ms` in the `state` event, and dynamic write unlock on handover |
 | `scenario-cases` | `cases:` in scenarios, `--case` and `"case"` in request files / `serve` `intent`, `scenario.case` (`null` when unselected/unknown), `cases`, `case_details`, and inline `intent.cli_params` |
 | `scenario-templates` | Scenario templates (`- template:`), `steps[].file` / `call_stack`, `scenario.param_meta`, `scenario.missing_params`, and template-derived `type` / `values` / `description` on `scenario.params[]` |
 | `scenario-variable-compare` | `{ variable: ... }` in `expect` and `wait_until`, `variable` in `watch.conditions[].compare[]` and `compared` in `failed.conditions[]` of `--timeline`, and two-variable failure messages |
@@ -836,7 +841,7 @@ The example above is the output of a build without the Control Server. A build w
 
 ## Resident launcher (`serve`)
 
-`vehicle_sil_launch serve [--once] <file>` writes one continuous NDJSON stream on stdout for the life of the launcher (`vehicle_sil_events` version 4 in `hello`). `seq` increases by 1 from 0 across the whole stream without gaps, and `t_ms` never decreases. With `--once`, the launcher runs a single run and ends after writing its `result` (`"launcher_ends": true`).
+`vehicle_sil_launch serve [options] [--] <file>` writes one continuous NDJSON stream on stdout for the life of the launcher (`vehicle_sil_events` version 4 in `hello`). `seq` increases by 1 from 0 across the whole stream without gaps, and `t_ms` never decreases. Host options on `serve` include `--once`, `--events-stall-ms`, `--external-registry`, `--log-dir`, `--timeout-ms`, `--describe-timeout-ms`, `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, and `--control` (with `--control-credentials`, `--control-tls-cert`, `--control-tls-key`, `--control-audit-log`); per-run intent belongs in each `run` command's `"request"` file or inline `"intent"` object. With `--once`, the launcher executes a single `run` command and ends after writing its `result` (`"launcher_ends": true`).
 
 ### Launcher and run IDs
 
@@ -849,13 +854,13 @@ The example above is the output of a build without the Control Server. A build w
 | `hello` | Launcher (once, first) | `"vehicle_sil_events": 4`, `"vehicle_sil"`, `"pid"`, `"file"`, `"arguments"`, and `"launcher": "<instance>"` |
 | `status` | Launcher (no `run`) | Emitted on launcher state transitions (`unprepared`, `cold_only`, `preparing`, `ready`, `running`, `ending`, `contaminated`) and in reply to `{"command":"status"}`: `"id"`, `"instance"`, `"status_rev"`, `"launcher_state"`, `"config"`, `"eligibility"`, `"launcher_allowed"`, `"active_run_id"`, `"last_run_id"`, and `"run_state"` |
 | `run_start` | Run (`"run": "<ID>"`) | Opens a run's window; `"id"` echoes the `run` command's `"id"` (`null` if omitted) |
-| Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `outside`, `finding`, `scenario_step`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
+| Run events | Run (`"run": "<ID>"`) | Every per-run event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `outside`, `finding`, `scenario_step`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
 | `result` | Run (`"run": "<ID>"`) | Closes the run's window; carries `"launcher_ends": <bool>`, `"status": {...}` (settled `ExecutionStatus`), and `"result": {...}`. No event with that `"run"` is written after its `result` |
 | `command` | Launcher (no `run`) | Refusal by the launcher itself (`accepted: false`): adds `"asked_run"` (`null` if the command named no run) |
 | `prepare` | Launcher (no `run`) | Reply to `{"command":"prepare"}`: `"id"`, `"accepted"`, `"reason"`, `"message"`, `"status"` (`ExecutionStatus`), `"metadata"` (`participants`, `networks`, `variants`, `file_sha256`; `null` when `!accepted`), and `"findings"` |
 | `heartbeat` | Launcher or Run | Emitted while idle (no `run`) as well as during a run (with `"run"`) |
 
-If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without `--once`), it writes `hello` followed by a launcher-level `result` (no `run`, `"launcher_ends": true`) as its final line.
+If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without `--once`), it writes `hello` followed by a launcher-level `result` (no `"run"`, no `"status"`, `"launcher_ends": true`) as its final line (unless stdout is closed, in which case nothing can be written and it exits with 4).
 
 ### Stdin commands in `serve`
 
@@ -867,10 +872,10 @@ If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without 
 {"command":"stop","run":"0123456789abcdef-1","force":false,"id":5}
 ```
 
-- `prepare`: verifies the bound `<file>` with `--file-only` semantics (optional `"variant"`, `"disable"`, `"enable"`, `"manual"` arrays; rejects `"config"`) and replies with a `prepare` event containing `status`, `metadata`, `file_sha256`, and `findings`. Refused (`accepted: false`) with `"busy"`, `"launcher-ending"`, or `"contaminated"` when a run is active or ending.
+- `prepare`: verifies the bound `<file>` with `--file-only` semantics (optional `"variant"` string and `"disable"`, `"enable"`, `"manual"` string arrays; invalid arguments including `"config"` emit a launcher-level `command` refusal with `"invalid-argument"`) and replies with a `prepare` event containing `status`, `metadata`, `file_sha256`, and `findings`. Refused (`accepted: false`) with `"busy"`, `"launcher-ending"`, or `"contaminated"` when a run is active, ending, or contaminated.
 - `status`: replies with a `status` event holding the current launcher and active run state (`run_state` is `null` when no run is active).
-- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. Refused with `"busy"` while a run or prepare is active, or `"launcher-ending"` once the launcher is ending.
-- `stop`, `pause`, `resume`, `step`, `run_until`, `speed`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Launcher-level commands (`run`, `prepare`, `status`) ignore `"run"` if omitted or a valid string.
+- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, accepting all `schema/run-request.schema.json` fields with `"vehicle_sil_run_request"` optional — including `"case"`, `"after_scenario"`, `"record"`, `"record_after_fail_ms"`, `"record_events"`, `"record_can"` — plus inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. Refused with `"busy"` while a run or `prepare` is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, or `"not-prepared"` / the `eligibility.reason` (such as `"fixed-registry"` or `"manual-participants"`) when `cold_only`.
+- `stop`, `pause`, `resume`, `step`, `run_until`, `speed`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Launcher-level commands (`run`, `prepare`, `status`) ignore `"run"` if omitted or a non-empty string.
 - Closing stdin (EOF) ends the launcher (exit code 0 when idle; stops the active run and exits with 130 when a run is in progress).
 
 ## See also

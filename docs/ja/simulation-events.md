@@ -32,7 +32,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 | `event` | いつ | ほかのキー |
 |---|---|---|
-| `hello` | 最初の行 | `vehicle_sil_events`、`vehicle_sil`、`pid`、`file`、`arguments` |
+| `hello` | 最初の行 | `vehicle_sil_events`、`vehicle_sil`、`pid`、`file`、`arguments`、`launcher` |
 | `phase` | 段階が変わったとき | `phase` |
 | `check` | 照合が終わったとき | `check` |
 | `control_server` | `--control` の Control Server が待ち受けを始めたとき（`registry` の前） | `address`、`tls`、`credentials` |
@@ -41,14 +41,14 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `control_link` | シミュレーションが始まった直後（`phase` の `running` の前）に、participant ごとに 1 回 | `name`、`state`、`variables`、`version` |
 | `log` | participant か `vehicle_sil_launch` が 1 行書いたとき | `source`、`line` |
 | `log_dropped` | 読む側が遅くて `log` を書けなかったとき、その場所に | `count`、`sources` |
-| `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
+| `outside` | `connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
-| `scenario_step` | `--scenario` の手順が始まったとき、決まったとき | 結果の `scenario.steps[]` の 1 つと同じキー |
+| `scenario_step` | `scenario` の手順が始まったとき、決まったとき | 結果の `scenario.steps[]` の 1 つと同じキー |
 | `time` | 仮想時間が進んだとき、別の時刻で一時停止したとき、遅れているとき | `sim_ms`、`actual_speed`、`late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` |
 | `state` | 実行の状態か、受け付ける操作が変わったとき | `rev`、`phase`、`paused`、`paused_at_ms`、`holding`、`speed`、`pacing`、`stop`、`scenario`、`handed_over`、`scenario_over_at_ms`、`allowed`、`outside` |
 | `command` | コマンドを受けたとき | `command`、`source`、`accepted`、`message`、`reason`、`ms`、`at_ms`、`id` |
 | `heartbeat` | 1 秒のあいだ何も書かなかったとき | なし（3 つのキーだけ） |
-| `result` | 最後の行 | `result` |
+| `result` | 実行の窓の終わり（または起動エラー時。`launcher_ends` が `true` のときは最後の行） | `launcher_ends`、`status`（起動エラー時は省略）、`result` |
 
 ### イベントごとのキー
 
@@ -56,11 +56,12 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 | キー | 値 |
 |---|---|
-| `vehicle_sil_events` | イベントの形式のバージョン（今は 4。`launcher`、`status`、`run_start`、`prepare` および実行ごとの `run` キーは [常駐ランチャー（`serve`）](#常駐ランチャーserve) を参照） |
+| `vehicle_sil_events` | イベントの形式のバージョン（今は 4） |
 | `vehicle_sil` | vehicle-sil のバージョン |
 | `pid` | `vehicle_sil_launch` のプロセス ID |
 | `file` | 設定ファイル（引数に書いたとおり。わからなければ `null`） |
 | `arguments` | 受け取った引数の配列 |
+| `launcher` | 16 桁の 16 進数のランチャーインスタンス ID（`status`、`run_start`、`prepare` および実行ごとの `run` キーは [常駐ランチャー（`serve`）](#常駐ランチャーserve) を参照） |
 
 `phase` の `phase`:
 
@@ -142,7 +143,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `at_ms` | 受け付けた `step`、`run_until` と、時刻つきの `pause` にだけあります。`step` では、その step の後に止まる仮想時刻で、受け付けた時点で決まります（どこから数えるかは「標準入力のコマンド」を見てください）。ほかの 2 つでは、頼んだ仮想時刻（タイムステップの倍数に切り上げたもの）。その時刻がすでに過ぎている場合を除き、止まる時刻です（「標準入力のコマンド」を見てください） |
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
 
-`command` を書くのは、標準入力からコマンドを受けたとき（`--stdin-commands`）と、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。
+`command` を書くのは、標準入力からコマンドを受けたとき（常に標準入力を読む `serve [--once]` の実行中）と、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -156,23 +157,23 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 |---|---|
 | `rev` | ランチャーが作った状態の番号: 1、2、3、…（飛んでいれば、書かれる前に置き換えられた状態があります。失われるものはありません） |
 | `phase` | いまの段階（`phase` のイベントの値） |
-| `paused` | シミュレーションが一時停止しているか。始まる前は、時刻 0 で止まることになっているか（`--start-paused`、`pause`）。シミュレーションが終わった後は `false` |
+| `paused` | シミュレーションが一時停止しているか。始まる前は、時刻 0 で止まることになっているか（`start_paused` / `--start-paused`、`pause`）。シミュレーションが終わった後は `false` |
 | `paused_at_ms` | 一時停止している仮想時刻（ミリ秒）。`paused` が `false` の間と、`paused` が `true` でもまだ止まっていない間（下の説明）は `null` |
-| `holding` | 時刻 0 のステップの前で待っているか（`--control` と `--start-paused`。[control-api.md](control-api.md) の「始まる前に書く」） |
+| `holding` | 時刻 0 のステップの前で待っているか（`--control` と `start_paused` / `--start-paused`。[control-api.md](control-api.md) の「始まる前に書く」） |
 | `speed` | 指定の速度: 数か `"max"`。まだ分からない間は `null`（ランチャーがシミュレーションを準備する前。`speed` のコマンドが来ていれば、その値） |
 | `pacing` | 指定の速度を保てているか: `"not-paced"`、`"on-time"`、`"late"`（下の表） |
 | `stop` | 停止の要求: `requests` は 0、1（順に止めている）、2（参加者を待たない）。`by` は最初に求めたもの（結果の `interrupted_by` の値。なければ `null`） |
-| `scenario` | シナリオを再生する実行か（`--scenario`） |
+| `scenario` | シナリオを再生する実行か（`scenario` / `--scenario`） |
 | `handed_over` | シナリオが成功して手動制御へ引き継いだか（`after_scenario: "pause"`） |
 | `scenario_over_at_ms` | シナリオが引き継いだ仮想時刻（ミリ秒。引き継ぎ前や引き継ぎなしでは `null`） |
 | `allowed` | 操作ごとに、いま受け付けるか（下の表） |
-| `outside` | 実物のバスにつないだネットワーク（`--connect`）ごとに 1 つの要素です（ブリッジの順）。`--connect` がなければ空の配列です（下記） |
+| `outside` | 実物のバスにつないだネットワーク（`connect` / `--connect`）ごとに 1 つの要素です（ブリッジの順）。接続されたネットワークがなければ空の配列です（下記） |
 
 `outside[]`（[simulation-run.md](simulation-run.md#リンクとバスの状態) の「リンクとバスの状態」）:
 
 | キー | 値 |
 |---|---|
-| `network`、`target`、`participant` | ネットワーク、`--connect` が渡したもの、そのブリッジの名前（`bridge.<network>`） |
+| `network`、`target`、`participant` | ネットワーク、`connect`（`--connect`）が渡したもの、そのブリッジの名前（`bridge.<network>`） |
 | `link` | ブリッジの link の行が言う `"up"`、`"down"`、`"unknown"`。まだ言っていなければ `null` |
 | `bus` | `"active"`、`"passive"`、`"bus-off"`、`"unknown"`。バスの状態を持たないブリッジ（Ethernet）や、まだ言っていないときは `null` |
 | `nothing_received` | ブリッジがバスへフレームを送り、最初のフレームから 10 秒、そこの機器から何も来ていないとき `true`（注記 `connect-nothing-received` と同じ条件） |
@@ -217,7 +218,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` はシナリオの実行中は拒否され（`scenario-running`）、`after_scenario: "pause"` でシナリオが成功して引き継いだとき（`handed_over: true`）だけ許可（`ok: true`）になります。
 
-シミュレーションの外につながっていて実時間を保つ実行（`--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`--time-policy free` では、`ok` は `true` で、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
+シミュレーションの外につながっていて実時間を保つ実行（`time_policy: "realtime"` / `--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`time_policy: "free"`（`--time-policy free`）では、`ok` は `true` で、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
 
 `state` を書くとき:
 
@@ -273,7 +274,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `not-running` | シミュレーションが終わった、または始まりませんでした |
 | `scenario-running` | シナリオを再生する実行です。`after_scenario: "pause"` で引き継ぎに成功する（`handed_over: true`）まで、クライアントは変数を書けません（時間は、標準入力と同じく動かせます） |
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
-| `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」） |
+| `outside-real-time` | 実行がシミュレーションの外につながっていて（`connect` / `--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`time_policy: "realtime"` / `--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`time_policy: "free"` / `--time-policy free` で実行を始めます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
 | `missing-argument` | クライアントの `run_until` に時刻がありません（標準入力では `invalid-argument`） |
 | `not-a-time-command` | 時間のコマンドの名前ではありません |
@@ -309,7 +310,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `not_started` | `message` | 理由 |
 | `started` | `pid` | そのプロセスの ID |
 | `started` | `command` | 起動した実行ファイルと引数の配列 |
-| `started` | `log` | `--log-dir` のファイル（なければ `null`） |
+| `started` | `log` | `--log-dir` のファイル（なければ `null`。複数回実行の `serve` では `<dir>/<run ID>/<name>.log`、`serve --once` では `<dir>/<name>.log`） |
 | `manual` | `command` | 起動する実行ファイルと引数の配列（`command` を省略した場合は `[]`） |
 | `manual` | `working_directory` | 起動するディレクトリ（`command` を省略したか、実行ファイルがローカルに見つからない場合は `null`） |
 | `manual` | `command_line` | 同じものを、この OS のシェルに貼れる 1 行にしたもの（標準エラーに書く行と同じ。`command` を省略した場合は `null`） |
@@ -339,7 +340,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `participant` の `disabled` | `check` の直後、`starting` の前に、設定ファイルの順 |
 | `control_server` | `phase` の `starting` の後、`registry` より前に 1 回だけ |
 | `participant` の `manual` | `started` と同じ所に、設定ファイルの順 |
-| `--connect` のブリッジ（`bridge.<network>`）の `participant` | その `started` と `joined` は、ファイルのどの participant の `started` よりも前（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ」） |
+| `connect` のブリッジ（`bridge.<network>`）の `participant` | その `started` と `joined` は、ファイルのどの participant の `started` よりも前（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ」） |
 | participant の `log` | その participant の `started` より後 |
 | `outside` | そのネットワークのブリッジの `started` より後、`result` より前（[つないだネットワークの数（`outside`）](#つないだネットワークの数outside)） |
 | `participant` の `joined` | SIL Kit のライフサイクルで参加する participant だけ |
@@ -386,12 +387,12 @@ participant の `log` の終わりの側には、保証がありません。part
 `phase` の `checking` を書いた実行は、シミュレーションが動いたか、準備できなかったか、照合で止まったかによらず、同じ形で終わります。読む側は、場合ごとに扱いを分ける必要はありません。
 
 1. 時間のコマンドをもう受け付けない `state`（`allowed` の `pause`、`resume`、`step`、`run_until`、`speed` が `ok: false` で、理由が `not-running`）。
-2. 構成を待っていた時間のコマンド（[時間のコマンドを受け付ける条件](#時間のコマンドを受け付ける条件)）ごとに、`accepted: false` で理由が `not-running` の `command`。届いた順に書きます。コマンドが待つのは、ランチャーがファイルから構成を作るまでです。そのため、この断りは構成を作れなかったときに出ます: ファイルが読めない（`result` が `"unreadable"`）、構成として読めない（構文の誤り、UTF-8 でない、空のファイルなど。`"check_failed"`）、引数がファイルに合わない（`--disable`、`--enable`、`--manual` の名前がない、`--variant` がない・知らない名前、上書きどうしの矛盾。`"usage"`）。
+2. 構成を待っていた時間のコマンド（[時間のコマンドを受け付ける条件](#時間のコマンドを受け付ける条件)）ごとに、`accepted: false` で理由が `not-running` の `command`。届いた順に書きます。コマンドが待つのは、ランチャーがファイルから構成を作るまでです。そのため、この断りは構成を作れなかったときに出ます: ファイルが読めない（`result` が `"unreadable"`）、構成として読めない（構文の誤り、UTF-8 でない、空のファイルなど。`"check_failed"`）、実行要求がファイルに合わない（`disable`、`enable`、`manual` の名前がない、`variant` がない・知らない名前、上書きどうしの矛盾。`"usage"`）。
 3. レジストリとコントローラーを準備できたときだけ: その時点で決まった指摘、`phase` の `stopping`、参加者の終了。照合は通ったが、その前に終わった実行は、理由を言う指摘を書いて、`stopping` なしに 4 に進みます: 始まる前に止めた（`starting` もありません。`"interrupted"`）、ログやタイムラインのファイルを開けない、Control Server を始められない、レジストリやコントローラーを準備できない（`"setup_failed"`）。ランチャー自身の内部エラーで終わった実行も同じです（指摘 `internal`）。
 4. `phase` の `ended`。続いて最後の `state`（`phase` が `ended` で、時間のコマンドは受け付けないまま）。
 5. `result`。
 
-1 の `state` は、読む側が読む前に 4 の `state` に置き換わると書かれません（[`state` のイベント](#state-のイベント)）。実行が終わる間に届いたコマンドは、4 の前か、4 の `state` の後に答えます。`phase` の `ended` と最後の `state` の間には入りません。1 より後の時間のコマンドは `not-running` で断ります。標準入力の `stop` は受け付けます（[`accepted` の意味](#accepted-の意味と止めた実行の結果)）。照合の前に断った実行（コマンドラインの引数のエラー、`--control` の値のエラー）は、コマンドを読まず、`phase` も `state` も書きません。`hello` と `result` だけです。
+1 の `state` は、読む側が読む前に 4 の `state` に置き換わると書かれません（[`state` のイベント](#state-のイベント)）。実行が終わる間に届いたコマンドは、4 の前か、4 の `state` の後に答えます。`phase` の `ended` と最後の `state` の間には入りません。1 より後の時間のコマンドは `not-running` で断ります。標準入力の `stop` は受け付けます（[`accepted` の意味](#accepted-の意味と止めた実行の結果)）。照合の前に断られる場合: `run` 行の構文・型エラー（文字列でない `"request"`、オブジェクトでない `"intent"`、両方指定など）は `run_start` や `result` を出さずランチャー直下の `command` 拒否（`"invalid-argument"`）だけを書き、`request`/`intent` のファイル読込・JSON・検証エラーは `run_start` の後に `phase`（`ended`）、`state`（`ended`）、`result` を書きます（`checking`/`check` なし）。`--control` の値などの照合前ホストエラーは `phase` や `check` なしで `run_start` と `result` だけを書き、`serve` 起動時の引数エラーは `hello` と `result` だけを書きます。
 
 ### 実行に進まないときのイベント
 
@@ -399,21 +400,25 @@ participant の `log` の終わりの側には、保証がありません。part
 
 | 場合 | イベント | `result` の `result` | 終了コード |
 |---|---|---|---|
-| 引数のエラー（知らないオプション、設定ファイルの指定がない、`--control` の値が誤り、など） | `hello`、`result` | `"usage"` | 4 |
-| 設定ファイルを読んでわかる引数のエラー | `hello`、`phase`（`checking`）、`check`、`phase`（`ended`）、`result` | `"usage"` | 4 |
-| 設定ファイルを読めない | 同じ 5 つ | `"unreadable"` | 3 |
-| 照合でエラーが見つかった | 同じ 5 つ | `"check_failed"` | 1 |
+| 起動時の引数のエラー（知らないオプション、設定ファイルの指定がない、`--control` なしの `--control-credentials`、`--once` なしの `VEHICLE_SIL_TRACE` など） | `hello`、`result` | `"usage"` | 4 |
+| `run` コマンドの `request`/`intent` ファイル読込・JSON・検証エラー（`run` コマンドとして受理されたもの） | `hello`、`phase`（`ended`）、`result`（`run_start` と `result` の間に `state` 付き。`checking`/`check` なし） | `"usage"` | 4（`--once` 時。複数回実行の `serve` は継続） |
+| `--control` の接続先/TLS/認証情報/監査ログの値、または `--control-metrics` 衝突などの照合前ホストエラー | `hello`、`result`（`run_start` の後。`phase`/`check` なし） | `"usage"` | 4（`--once` 時。複数回実行の `serve` は継続） |
+| 設定ファイルを読んでわかる引数のエラー | `hello`、`phase`（`checking`）、`check`、`phase`（`ended`）、`result` | `"usage"` | 4（`--once` 時。複数回実行の `serve` は継続） |
+| 設定ファイルを読めない | 同じ 5 つ | `"unreadable"` | 3（`--once` 時。複数回実行の `serve` は継続） |
+| 照合でエラーが見つかった | 同じ 5 つ | `"check_failed"` | 1（`--once` 時。複数回実行の `serve` は継続） |
 | 標準出力がない（閉じた状態で起動された） | 何も書けません（標準エラーにエラーを書きます）。 | | 4 |
+
+`run` の標準入力行のトップレベル項目が不正なとき（たとえば文字列でない `"request"` や `"timeline"`、オブジェクトでない `"intent"`、`"request"` と `"intent"` の両方指定）は構文解析時に拒否され、ランチャー直下の `command` イベント（`"accepted": false`、`"reason": "invalid-argument"`）を出して Run（`run_start`/`result`）は始まりません。
 
 構成ができる前に送った時間のコマンドは、ファイルが読めないとき、ファイルを読んでわかる引数のエラーのとき、ファイルが構成として読めずに照合が失敗したときに、`phase`（`ended`）の前に断ります（[実行の終わり方](#実行の終わり方)の 2）。
 
 設定ファイルを読んでわかる引数のエラーは、次のものです。
 
-- `--disable`、`--enable`、`--manual` の名前が設定ファイルにない。
-- 機種を書いた設定ファイルに `--variant` がない。
-- `--variant` の名前が設定ファイルにない。
+- `disable`、`enable`、`manual`（`run`/`check` では `--disable`、`--enable`、`--manual`）の名前が設定ファイルにない。
+- 機種を書いた設定ファイルに `variant`（`--variant`）がない。
+- `variant`（`--variant`）の名前が設定ファイルにない。
 
-`run` やほかのコマンド（`check`、`version`、`serve`、コマンドなし）に `--events` を付けたときは、イベントを書きません。引数のエラーとして標準エラーに書き、終了コードは 4 です。
+`run`、`check`、`test`、`connections`、`version`、またはコマンドなしで `--events` を付けたときは、イベントを書きません（標準エラーにエラーを書き、`--json` に対応していて指定されていれば JSON を出力して、終了コード 4 で終わります）。`serve` に `--events` を付けたときは、知らないオプションとして扱われるため、`serve` がストリームを開始して標準出力に `hello` と `"usage"` の `result` イベントを書き、標準エラーにもエラーを書いて終了コード 4 で終わります。
 
 ### `log` の行
 
@@ -430,17 +435,17 @@ participant の `log` の終わりの側には、保証がありません。part
 
 ### つないだネットワークの数（`outside`）
 
-`--connect` のある実行で、`run` は各ブリッジの数を統計の行から読み（[simulation-run.md](simulation-run.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」）、`outside` イベントに書きます。
+`connect`（要求ファイル / `intent` の `connect`、または `run --connect`）のある実行で、ランチャーは各ブリッジの数を統計の行から読み（[simulation-run.md](simulation-run.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」）、`outside` イベントに書きます。
 
 | キー | 値 |
 |---|---|
-| `network` | `--connect` がつないだネットワーク |
+| `network` | `connect`（`--connect`）がつないだネットワーク |
 | `to_outside` | ブリッジがここまでにバスへ送ったフレームの数（整数） |
 | `from_outside` | ここまでにバスの機器から来たフレームの数（整数） |
 
 - ネットワークの数が、そのネットワークの前の `outside` と違うときに書きます。ネットワークごとに 1 秒に 1 回までです。シミュレーションが走っている間は、1 秒の間に変わった数を、1 秒たったときに書きます。走る前と、participant を終わらせている間は、次に違う数が来たときか、終わりに書きます。
 - ネットワークの最後の `outside` は、結果の `outside[]` のそのネットワークの数と同じです。`result` より前に来ます。ブリッジの `ended` や `phase` の `stopping` より後に来ることがあります。
-- ブリッジが、`run` の読める統計の行を 1 つも書かなかったネットワークには、`outside` を書きません（結果の数は `null`）。
+- ブリッジが、ランチャーの読める統計の行を 1 つも書かなかったネットワークには、`outside` を書きません（結果の数は `null`）。
 - `outside` は、`log` と違い、読む側が遅くても落としません。
 - 数のもとの統計の行は、ブリッジが動いている間は `log` イベントにしません（ブリッジの `--log-dir` のファイルにはあります）。最後に読んだ 1 行は、そのネットワークの最後の `outside` の後、`result` の前に、ブリッジの `log` イベントとして 1 回だけ書きます。
 
@@ -473,11 +478,11 @@ participant の `log` の終わりの側には、保証がありません。part
 
 - 数え始めるのは、読む側が読むのをやめたときではなく、書き込みが待ち始めたとき（パイプがいっぱいになったとき）です。書く量が少ない実行（`heartbeat` だけ、など）では、パイプがいっぱいになるまでに長くかかります。読むのをやめて 30 秒で必ず止まるわけではありません。
 - `vehicle_sil_launch` は 4096 バイトまでの単位で書き、その単位が 1 つ入りきると「進んだ」と数えます。読む側は、30 秒のうちにおよそ 4096 バイトを読めば、読んでいると見なされます（待たない設定のパイプでは 1 バイトで足ります）。
-- 30 秒は `--events-stall-ms <ms>` で変えられます（1000 以上。デバッガーで止めることがある読む側は、長くします）。端末に書いているときも同じです（出力を止めたままにすると、実行が止まります）。
+- 30 秒は `--events-stall-ms <ms>` で変えられます（1000 以上 86400000 以下。デバッガーで止めることがある読む側は、長くします）。端末に書いているときも同じです（出力を止めたままにすると、実行が止まります）。
 
-シミュレーションが終わると、`vehicle_sil_launch` は `result` を書き終えるまで待ちます。待つのは、読む側が読んでいても長くて 30 秒（`--events-stall-ms` の値）です。待っているイベントが多く、読む側が遅いと、読む側が `result` を受け取れないことがあります。書き込みが 0.5 秒進まない間に、止める要求が 2 回以上になったとき（それまで要求がなければ 1 回目が来たとき）は、そこで待つのをやめます。
+実行が終わると、`vehicle_sil_launch` は `result` を書き終えるまで待ちます。待つのは、読む側が読んでいても長くて 30 秒（`--events-stall-ms` の値）です。待っているイベントが多く、読む側が遅いと、読む側が `result` を受け取れないことがあります。書き込みが 0.5 秒進まない間に、止める要求が 2 回以上になったとき（それまで要求がなければ 1 回目が来たとき）は、そこで待つのをやめます。
 
-`result` を書けなかったときの終了コードは 3 で、標準エラーに `error: cannot write the result to the standard output (<理由>)` と書きます。`stop` コマンドで止めた実行（書けていれば 0 か 5、エラーがあれば 1）でも同じです。結果を待つ側が、結果を受け取っていないためです。中断された実行（シグナル、標準入力の終わり、閉じた標準出力）だけは、130 で終わり、この行は書きません。
+`serve --once` で `result` を書けなかったときの終了コードは 3 で、標準エラーに `error: cannot write the result to the standard output (<理由>)` と書きます。`stop` コマンドで止めた実行（書けていれば 0 か 5、エラーがあれば 1）でも同じです。結果を待つ側が、結果を受け取っていないためです。中断された実行（シグナル、標準入力の終わり、閉じた標準出力）だけは、130 で終わり、この行は書きません。複数回実行の `serve` で `result` の前や書き込み中に標準出力が閉じたとき（かつ汚染されていないとき）の終了コードは 130 です。
 
 ### 読む側がいなくなったとき
 
@@ -486,23 +491,23 @@ participant の `log` の終わりの側には、保証がありません。part
 | すること | 内容 |
 |---|---|
 | イベントの出力を閉じる | その後は、`result` を含めて何も書きません（書きかけの行が途中で切れることがあります）。 |
-| 止める要求として扱う | 1 回目の Ctrl+C と同じです。 |
-| 標準エラーに理由を 1 行書く | `vehicle_sil_launch: cannot write the events (<理由>): stopping the run` |
+| 止める要求として扱う | ランチャー終了を要求し、実行中の Run を止めます（1 回目の Ctrl+C と同じ）。 |
+| 標準エラーに理由を 1 行書く | `vehicle_sil_launch: cannot write the events (<理由>): the launcher ends` |
 | 結果と終了コード | 結果の `interrupted_by` は `"output closed"`、終了コードは 130 です（SIGPIPE で終わりません）。 |
 
-- すでに止める要求を受けていれば、止める要求としては何もしません（2 回目に数えません）。このとき、標準エラーの行の終わりは `no more events are written` です。
-- `result` を書くのを待っている間に閉じたときは、この行ではなく、上の `error: cannot write the result ...` の行です。
+- 実行中の Run がすでに止める要求を受けていれば、その Run の 2 回目の停止要求には数えません（ランチャー終了の要求は行われます）。
+- `serve --once`（または起動時の引数・内部エラー時）で `result` を書くのを待っている間に閉じたときは、この行ではなく、上の `error: cannot write the result ...` の行（終了コード 3 時）を書きます。複数回実行の `serve` で Run の最終 `result`（`"launcher_ends": true`）によりストリームが閉じられた場合は、`on_closed` は抑止され、どちらの標準エラー行も書かれません。
 - 標準エラーも読まれていないと、この行は読まれません（`vehicle_sil_launch` は、それでも終わります）。
 
 標準出力が、書き込みで待たない設定（`O_NONBLOCK` など）のパイプでも同じように動きます。いっぱいのときは、閉じたとは扱わず、空くのを待ちます。
 
 ### 読む側が守ること
 
-- 標準出力を読み続けます。`result` の行が来たら、出力は終わりです。
+- 標準出力を読み続けます。`serve --once` では `result` の行で出力が終わり、複数回実行の `serve` では EOF（`"launcher_ends": true` の `result` またはストリームの終端）まで読み続けます。
 - 改行で終わらない最後の行は捨てます（`vehicle_sil_launch` が強制終了された、出力が閉じた）。
 - 知らない `event` と知らないキーは無視します。
 - 標準エラーも読みます（読み捨ててもかまいません）。
-- `vehicle_sil_launch` を起動して終わりまで読むプログラム（GUI、CI のスクリプト）は、`--stdin-commands` も付けます。
+- `serve [--once]` には `--stdin-commands` を付けないでください（`serve` は常に標準入力のコマンドを読み、`--stdin-commands` は引数エラーになります）。`--stdin-commands` はイベントなしで `vehicle_sil_launch run` を動かし、標準入力からのコマンドや EOF による停止を使いたいときだけ付けます。
 
 | 見えたこと | 意味 |
 |---|---|
@@ -515,7 +520,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 `serve [--once]` のとき、標準エラーに書くのは `vehicle_sil_launch` 自身の通知（引数のエラー、イベントを書けなくなった、結果を書けない、想定外の失敗）だけで、participant の行も経過も書きません。`vehicle_sil_launch` の中のライブラリが標準出力に書いたものは、標準エラーに行きます（イベントの行に混ざりません）。
 
-`--stdin-commands` を付けておくと、起動したプログラムが止まるか終わったときに標準入力が閉じるので、`vehicle_sil_launch` は標準出力の状態によらず、すぐに順に止まります。
+`serve [--once]`（または `run --stdin-commands`）では、起動したプログラムが止まるか終わったときに標準入力が閉じるので、`vehicle_sil_launch` は標準出力の状態によらず、すぐに順に止まります。
 
 ### そのほかのルール
 
@@ -526,7 +531,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 ### 例
 
-短い実行の全行です（`--disable Dashboard` で、出力の順が決まる Engine だけにしています）。時刻、プロセス ID、registry のポート、例のディレクトリ、バージョン、時間の進み方は、実行ごとに違うので `<t_ms>`、`<pid>`、`<port>`、`<dir>`、`<version>`、`<wall_ms>`、`<actual_speed>` にしています（Windows では、実行ファイルの名前に `.exe` が付きます）。
+`vehicle_sil_launch serve --once simulation.yaml` を起動し、標準入力から `{"command":"run","intent":{"disable":["Dashboard"],"stop_at_ms":1000}}` を送った短い実行の全行です（`Dashboard` を無効にして、出力の順が決まる `Engine` だけにしています）。時刻、プロセス ID、registry のポート、ランチャーインスタンス ID、例のディレクトリ、バージョン、時間の進み方は、実行ごとに違うので `<t_ms>`、`<pid>`、`<port>`、`<launcher>`、`<dir>`、`<version>`、`<wall_ms>`、`<actual_speed>` にしています（Windows では、実行ファイルの名前に `.exe` が付きます）。
 
 <!-- vehicle_sil_launch serve --once simulation.yaml -->
 ```text
@@ -594,7 +599,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |
 
-オブジェクトのほかのキーは無視します。`at_ms` を付けた `pause` は、時刻なしの `pause` として扱います（時刻で止めるには `run_until` を使います）。`--stdin-commands` のない実行でも、`state` のイベントは `run_until` を標準入力の答えとして示します。イベントを読む側が読んでいなくても、コマンドは受け付けて実行します。
+オブジェクトのほかのキーは無視します。`at_ms` を付けた `pause` は、時刻なしの `pause` として扱います（時刻で止めるには `run_until` を使います）。`state` は、コマンドが標準入力から来ても Control Server のクライアントから来ても、同じ規則で `allowed` の `run_until` に答えます。イベントを読む側が読んでいなくても、コマンドは受け付けて実行します。
 
 ### 時間のコマンドを受け付ける条件
 
@@ -614,7 +619,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 一時停止しても、`phase` は `running` のままです。一時停止は `state` の `paused` で通知します。
 
-実行が実時間を保つかどうか（`--connect`、`role: bridge` の participant、`--time-policy`）は、ランチャーが構成ファイルを読むまで分かりません。それより前に届いた時間のコマンドは、届いたときには決めません。
+実行が実時間を保つかどうか（`connect` / `--connect`、`role: bridge` の participant、`time_policy` / `--time-policy`）は、ランチャーが構成ファイルを読むまで分かりません。それより前に届いた時間のコマンドは、届いたときには決めません。
 
 - 待たせます。`command` イベントは、ファイルを読んだ後に、そのときの答えで書きます。待たせたコマンドには、届いた順に、後から届くどのコマンドよりも先に答えます。`command` イベントの順は、コマンドが効いた順のままです。
 - `stop` は待たせません。待っているものがあっても、すぐ受け付けます。
@@ -773,15 +778,15 @@ participant の `log` の終わりの側には、保証がありません。part
 | `state` | イベント `state`: 実行がいまどこにいるかと、いま受け付ける操作（[`state` のイベント](#state-のイベント)） |
 | `time-policy` | `check`、`run`、`test` の `--time-policy`。シミュレーションの外につながる実行は、`free` を選ばなければ実時間を保ちます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
 | `stdin-run-until` | 標準入力の `run_until`（[標準入力のコマンド](#標準入力のコマンドrun---stdin-commands)を見てください） |
-| `request` | `check` と `run` の `--request <file>`。何を走らせるかを要求ファイルから読みます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」） |
+| `request` | `check`、`run`、`test`、`connections` の `--request <file>`。何を走らせるか・確かめるかを要求ファイルから読みます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」） |
 | `scenario-samples` | シナリオの最上位のキー `samples` と、シナリオが値を読む ECU のステップごとのサンプル（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」） |
-| `run-stop-at` | Run 単位の `stop_at_ms` と `late_tolerance_ms` に対応。 |
+| `run-stop-at` | Run 単位の `stop_at_ms`（`--stop-at-ms` または要求ファイル / `intent`）と `late_tolerance_ms`（要求ファイル / `intent` のみ）に対応。 |
 | `serve` | `vehicle_sil_launch serve`: 1 つのランチャープロセスで Run ID とイベント窓を分離して順次実行する（[常駐ランチャー](#常駐ランチャーserve)） |
 | `check-file-only` | `check --file-only --json`: 実行ファイルを起動せず設定テキストのみ検証し、`file_sha256` と `hot_eligibility` を出力する（[JSON（`--json`）](simulation-check.md#json--json)） |
 | `serve-prepare` | `serve` の `prepare`、`status`、`stop.force`、インライン `run.intent` コマンド（[常駐ランチャー](#常駐ランチャーserve)） |
 | `control-metrics` | `run --control-metrics <file>`: Control Hub の SIL Kit トランスポートの累計カウンターを JSON ファイルに書く（`vehicle_sil_control_metrics: 1`、[simulation-run.md](simulation-run.md#control-hub-トランスポートのメトリクスを記録する--control-metrics) の「Control Hub トランスポートのメトリクスを記録する（`--control-metrics`）」） |
 | `scenario-end-ms` | シナリオのトップレベル `end_ms` キーとシナリオ JSON 出力の `end_ms`（[scenario.md](scenario.md)） |
-| `scenario-handover` | 実行要求の `after_scenario: "pause"`：シナリオ成功時に一時停止して手動制御へ引き継ぎ、書き込みを動的に許可する（`state` の `handed_over` と `scenario_over_at_ms`） |
+| `scenario-handover` | `--after-scenario stop|pause`（`check`・`run`）および実行要求 / `serve` `intent` の `after_scenario`：シナリオ成功時に一時停止して手動制御へ引き継ぎ、書き込みを動的に許可する（`state` の `handed_over` と `scenario_over_at_ms`） |
 | `scenario-cases` | シナリオの名前付き `cases:`、`--case`・要求ファイルの `"case"`、`case_details` と複数ケース `check --json` の `usage` メタデータ保持、`serve` インライン `intent.cli_params` |
 | `scenario-templates` | 再利用可能なシナリオテンプレート（`vehicle_sil_scenario_template: 1`）、`call_stack` 出典情報、テンプレート由来のパラメーターメタデータ（`param_meta` と `missing_params`） |
 | `scenario-variable-compare` | シナリオ条件での実行時の変数間比較（`{ variable: <participant>.<変数> }`、[scenario.md](scenario.md#条件) の「条件」） |
@@ -820,7 +825,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `scenario-samples` | シナリオの `samples`、実行ファイルに渡す `--sample-every-step`、指摘 `scenario-samples-*` と `scenario-not-observed` |
 | `control-server` | イベント `control_server`、`command` の `source` の `"control_server"` と `at_ms`、`--control-credentials`、`--control-tls-cert`、`--control-tls-key`、`--control-audit-log`、`interrupted_by` の `"control server stop"`、`--start-paused` で時刻 0 のステップの前に止まること |
 | `scenario-end-ms` | シナリオファイルの最上位 `end_ms`、および `check --json`・`run --json`・`--timeline` の `end_ms` |
-| `scenario-handover` | 実行要求の `after_scenario`（`"stop"` \| `"pause"`）、`state` イベントの `handed_over` と `scenario_over_at_ms`、引き継ぎ時の動的な書き込み解放 |
+| `scenario-handover` | `check`・`run` の `--after-scenario stop|pause`、実行要求と `serve` `intent` の `after_scenario`（`"stop"` \| `"pause"`）、`state` イベントの `handed_over` と `scenario_over_at_ms`、引き継ぎ時の動的な書き込み解放 |
 | `scenario-cases` | シナリオの `cases:`、`--case` および要求ファイル・`serve` `intent` の `"case"`、`scenario.case`（未選択・不明時は `null`）、`cases`、`case_details`、インライン `intent.cli_params` |
 | `scenario-templates` | シナリオテンプレート（`- template:`）、`steps[].file`・`call_stack`、`scenario.param_meta`、`scenario.missing_params`、`scenario.params[]` のテンプレート由来 `type`・`values`・`description` |
 | `scenario-variable-compare` | `expect` と `wait_until` の `{ variable: ... }`、`--timeline` の `watch.conditions[].compare[]` の `variable` と `failed.conditions[]` の `compared`、両辺の値と時刻を示す失敗メッセージ |
@@ -836,7 +841,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 ## 常駐ランチャー（`serve`）
 
-`vehicle_sil_launch serve [--once] <file>` は、ランチャーの寿命を通じて 1 本の NDJSON ストリームを標準出力に書きます（`hello` の `vehicle_sil_events` は 4）。`seq` はストリーム全体で 0 から欠けなく 1 ずつ増え、`t_ms` は後戻りしません。`--once` を付けると 1 回だけ実行し、`result`（`"launcher_ends": true`）を書いた後に終了します。
+`vehicle_sil_launch serve [options] [--] <file>` は、ランチャーの寿命を通じて 1 本の NDJSON ストリームを標準出力に書きます（`hello` の `vehicle_sil_events` は 4）。`seq` はストリーム全体で 0 から欠けなく 1 ずつ増え、`t_ms` は後戻りしません。`serve` のホストオプションには `--once`、`--events-stall-ms`、`--external-registry`、`--log-dir`、`--timeout-ms`、`--describe-timeout-ms`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--control`（および `--control-credentials`、`--control-tls-cert`、`--control-tls-key`、`--control-audit-log`）があり、Run ごとの指定は各 `run` コマンドの `"request"` ファイルかインライン `"intent"` オブジェクトに書きます。`--once` を付けると `run` コマンドを 1 回だけ実行し、`result`（`"launcher_ends": true`）を書いた後に終了します。
 
 ### ランチャー ID と Run ID
 
@@ -849,13 +854,13 @@ participant の `log` の終わりの側には、保証がありません。part
 | `hello` | ランチャー（先頭 1 回） | `"vehicle_sil_events": 4`、`"vehicle_sil"`、`"pid"`、`"file"`、`"arguments"`、`"launcher": "<instance>"` |
 | `status` | ランチャー（`run` なし） | ランチャー状態遷移時（`unprepared`、`cold_only`、`preparing`、`ready`、`running`、`ending`、`contaminated`）および `{"command":"status"}` への応答: `"id"`、`"instance"`、`"status_rev"`、`"launcher_state"`、`"config"`、`"eligibility"`、`"launcher_allowed"`、`"active_run_id"`、`"last_run_id"`、`"run_state"` |
 | `run_start` | 実行（`"run": "<ID>"`） | 実行のイベント窓を開く。`"id"` に `run` コマンドの `"id"` を返す（省略時は `null`） |
-| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`outside`、`finding`、`scenario_step`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
+| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべての実行イベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`outside`、`finding`、`scenario_step`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
 | `result` | 実行（`"run": "<ID>"`） | 実行のイベント窓を閉じる。`"launcher_ends": <bool>`、`"status": {...}`（確定後の `ExecutionStatus`）、`"result": {...}` を持つ。この後に同じ `"run"` のイベントは出ない |
 | `command` | ランチャー（`run` なし） | ランチャー直下の拒否（`accepted: false`）。`"asked_run"`（指定がなければ `null`）を追加 |
 | `prepare` | ランチャー（`run` なし） | `{"command":"prepare"}` への応答: `"id"`、`"accepted"`、`"reason"`、`"message"`、`"status"`（`ExecutionStatus`）、`"metadata"`（`participants`、`networks`、`variants`、`file_sha256`。`!accepted` 時は `null`）、`"findings"` |
 | `heartbeat` | ランチャーまたは実行 | 待機中（`run` なし）も実行中（`"run"` 付き）も出力 |
 
-起動時の使い方の誤り（`--once` なしの `VEHICLE_SIL_TRACE` 設定時を含む）では、`hello` の後にランチャー直下の `result`（`run` なし、`"launcher_ends": true`）を最終行として終了します。
+起動時の使い方の誤り（`--once` なしの `VEHICLE_SIL_TRACE` 設定時を含む）では、`hello` の後にランチャー直下の `result`（`run` なし、`status` なし、`"launcher_ends": true`）を最終行として終了します（標準出力が閉じている場合は何も書けず終了コード 4 になります）。
 
 ### `serve` の標準入力コマンド
 
@@ -867,10 +872,10 @@ participant の `log` の終わりの側には、保証がありません。part
 {"command":"stop","run":"0123456789abcdef-1","force":false,"id":5}
 ```
 
-- `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"`、`"disable"`、`"enable"`、`"manual"` 配列を指定可能。`"config"` は拒否）、`status`、`metadata`、`file_sha256`、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
+- `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の文字列 `"variant"` および文字列配列 `"disable"`、`"enable"`、`"manual"` を指定可能。`"config"` を含む不正な引数はランチャー直下の `command` イベントで `"invalid-argument"` として拒否）、`status`、`metadata`、`file_sha256`、`findings` を含む `prepare` イベントを返します。実行中、終了処理中、汚染状態では `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
-- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"` で拒否します。
-- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。ランチャー直下のコマンド（`run`、`prepare`、`status`）は `"run"` を省略するか妥当な文字列であれば無視します。
+- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`schema/run-request.schema.json` の全フィールド — `"case"`、`"after_scenario"`、`"record"`、`"record_after_fail_ms"`、`"record_events"`、`"record_can"` など — に加えて、`--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` を指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、`cold_only` 時は `"not-prepared"` または `eligibility.reason`（`"fixed-registry"`、`"manual-participants"` など）で拒否します。
+- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。ランチャー直下のコマンド（`run`、`prepare`、`status`）は `"run"` を省略するか空でない文字列であれば無視します。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。
 
 ## 関連するドキュメント
