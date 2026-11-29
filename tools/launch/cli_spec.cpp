@@ -726,14 +726,26 @@ std::optional<std::string> find_test_run_only_option_error(const std::vector<std
         const std::string_view key = has_eq ? body.substr(0, eq) : body;
         if (takes_value(key))
         {
-            if (!has_eq && i + 1 < rest.size() && rest[i + 1].substr(0, 2) != "--")
+            if (!has_eq)
             {
+                if (i + 1 >= rest.size() || rest[i + 1].substr(0, 2) == "--")
+                {
+                    return std::nullopt;
+                }
                 ++i;
             }
             continue;
         }
         if (is_flag(key))
         {
+            if (has_eq)
+            {
+                const std::string_view val = body.substr(eq + 1);
+                if (val != "true" && val != "false")
+                {
+                    return std::nullopt;
+                }
+            }
             continue;
         }
         return test_run_only_option_error(key);

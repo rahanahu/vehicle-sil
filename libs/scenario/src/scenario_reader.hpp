@@ -341,7 +341,8 @@ public:
             {
                 scenario_dir_prefix_.pop_back();
             }
-            if (scenario_dir_prefix_.empty() && !context_.scenario_file.empty() && context_.scenario_file.front() == '/')
+            if (scenario_dir_prefix_.empty() && !context_.scenario_file.empty() &&
+                (context_.scenario_file.front() == '/' || context_.scenario_file.front() == '\\'))
             {
                 scenario_dir_prefix_ = "/";
             }

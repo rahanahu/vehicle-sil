@@ -1237,10 +1237,11 @@ TEST_CASE(scenario_template_shown_paths_use_consistent_forward_slashes)
         CHECK(r.scenario.has_value());
         check_text(r.scenario->steps[0].file, "C:/templates/init.yaml");
     }
-    // POSIX root scenario path preserves leading '/'.
+    // POSIX root and Windows drive-root-relative scenario paths preserve leading '/'.
+    for (const std::string& rootPath : {std::string("/main.yaml"), std::string("\\main.yaml")})
     {
         ScenarioContext ctx;
-        ctx.scenario_file = "/main.yaml";
+        ctx.scenario_file = rootPath;
         ctx.read_template = reader;
         const ScenarioRead r = read_scenario(scen, catalog(), ctx);
         CHECK(r.scenario.has_value());

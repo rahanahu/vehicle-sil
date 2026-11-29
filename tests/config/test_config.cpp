@@ -2201,4 +2201,12 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
     CHECK(r.findings[0].message.find("parse error") != std::string::npos);
     CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
           std::string::npos);
+
+    // Lines longer than 80 characters are NOT truncated before the error column.
+    const std::string long_line =
+        "    command: [very_long_executable_name_for_testing_columns_past_eighty_characters, --arg={bad}]";
+    const ConfigRead long_err = read_config(with_participants("  - name: A\n" + long_line + "\n"));
+    CHECK(!long_err.config.has_value());
+    CHECK_EQ(long_err.findings.size(), std::size_t{1});
+    CHECK(long_err.findings[0].detail.find("--arg={bad}]") != std::string::npos);
 }

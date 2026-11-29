@@ -179,7 +179,7 @@ public:
     [[nodiscard]] std::size_t line(ryml::id_type node) const { return parser_->location(tree_, node).line + 1; }
 
 private:
-    static std::string extract_source_line(std::string_view source, std::size_t line_no)
+    static std::string extract_source_line(std::string_view source, std::size_t line_no, std::size_t col_no)
     {
         if (line_no == 0 || source.empty())
         {
@@ -207,9 +207,10 @@ private:
         {
             line.remove_suffix(1);
         }
-        if (line.size() >= 80)
+        const std::size_t max_len = std::max<std::size_t>(256, col_no + 80);
+        if (line.size() > max_len)
         {
-            return std::string(line.substr(0, 80)) + "...";
+            return std::string(line.substr(0, max_len)) + "...";
         }
         return std::string(line);
     }
@@ -219,7 +220,7 @@ private:
         std::string source_line;
         if (const auto* source = static_cast<const std::string_view*>(user_data); source != nullptr)
         {
-            source_line = extract_source_line(*source, location.line);
+            source_line = extract_source_line(*source, location.line, location.col);
         }
         // The parser counts the lines of its errors from 1 (those of the nodes from 0).
         throw YamlSyntaxError(std::string(message, length), location.line, std::move(source_line));
