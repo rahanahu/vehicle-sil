@@ -12,6 +12,9 @@ add_library(vehicle_sil_config STATIC
   src/check_networks.cpp
   src/check_report.cpp
   src/check_rules.cpp
+  src/check_rules_j1939.cpp
+  src/check_rules_network.cpp
+  src/check_rules_participant.cpp
   src/compare_commands.cpp
   src/config.cpp
   src/config_j1939.cpp
