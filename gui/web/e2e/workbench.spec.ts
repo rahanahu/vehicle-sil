@@ -1,10 +1,10 @@
 import { expect, test, type WebSocketRoute } from '@playwright/test';
-import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { CONFIGS, launchGuiServer, REPLAY_LAUNCHER, REPOSITORY } from './support/gui-server';
-import { RUN_TIMEOUT } from './support/run-page';
+import { protocolExample, RUN_TIMEOUT } from './support/run-page';
 
 const features = [
   'events',
@@ -745,9 +745,8 @@ test('workbench shows the active stop time and restores the next run input', asy
     const draft = page.getByRole('textbox', { name: 'Stop at (ms)' });
     await draft.fill('4321');
     const summary = (state: string) =>
-      JSON.parse(
-        readFileSync(join(REPOSITORY, `gui/protocol/examples/session-${state}.json`), 'utf8'),
-      ).response.session;
+      (protocolExample(`session-${state}`) as { response: { session: Record<string, unknown> } })
+        .response.session;
     const running = summary('running');
     const send = (session: object) => socket!.send(JSON.stringify({ type: 'session', session }));
 
@@ -792,9 +791,11 @@ test('workbench shows the overall failure when the scenario passed', async ({ pa
     await expect.poll(() => Boolean(socket)).toBe(true);
     // The server's initial hello replaces a session sent before the replay is complete.
     await expect(page.getByRole('status').filter({ hasText: /^Ready$/ })).toBeVisible();
-    const example = JSON.parse(
-      readFileSync(join(REPOSITORY, 'gui/protocol/examples/session-ended.json'), 'utf8'),
-    );
+    const example = protocolExample('session-ended') as {
+      response: {
+        session: { id: string; result: Record<string, unknown>; [key: string]: unknown };
+      };
+    };
     const session = example.response.session;
     session.id = '1000';
     session.result = {
@@ -1221,11 +1222,11 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     await expect.poll(() => Boolean(socket)).toBe(true);
     await expect(page.getByRole('status').filter({ hasText: /^Ready$/ })).toBeVisible();
 
-    const runningSession = JSON.parse(
-      readFileSync(join(REPOSITORY, 'gui/protocol/examples/session-running.json'), 'utf8'),
+    const runningSession = (
+      protocolExample('session-running') as { response: { session: Record<string, unknown> } }
     ).response.session;
-    const endedSession = JSON.parse(
-      readFileSync(join(REPOSITORY, 'gui/protocol/examples/session-ended.json'), 'utf8'),
+    const endedSession = (
+      protocolExample('session-ended') as { response: { session: Record<string, unknown> } }
     ).response.session;
 
     const ok = { ok: true, reason: null, message: null, caution: null };

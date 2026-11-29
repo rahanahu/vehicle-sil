@@ -6,12 +6,15 @@ Steps, in order:
   sync    uv sync --locked (fails when uv.lock does not match the pyproject.toml files)
   server  uv run pytest gui/server/tests: the GUI server against the stand-in launcher
           (gui/server/tests/stub_launcher.py) (API, WebSocket, security,
-          stopping, and the comparison of gui/protocol/examples); JUnit XML in build/logs/<tag>-server.xml
+          stopping, and live protocol contract validation; on full runs, atomically exports the 60 normalized
+          JSON captures into build/gui-protocol/examples/); JUnit XML in build/logs/<tag>-server.xml
   web     scripts/verify-web.py --json: npm ci, format, lint, unit tests, build and e2e of gui/web and gui/client; its steps
           are listed under this one, with their logs
   contract exports OpenAPI 3.1 and WebSocket/CLI JSON Schemas into build/gui-protocol/ via
-           `python -m vehicle_sil_gui.openapi --write` and runs `npm --prefix gui/web run test:protocol-contract`
-           to verify gui/client builders and readers against the generated schemas; not with --skip-web or -k
+           `python -m vehicle_sil_gui.openapi --write` (and exports build/gui-protocol/examples/ via
+           `test_protocol_examples.py` when the server step did not run) and runs
+           `npm --prefix gui/web run test:protocol-contract` to verify gui/client builders, readers, and TS
+           fixtures against the generated schemas and real Python captures; not with --skip-web or -k
   example the example clients in examples/gui_client (Node 22 or later) against the GUI server and the stand-in
           launcher: run.mjs (plain JavaScript, no library) and run-with-library.mjs (the bundled client library from
           the web step): a run that passes, runs that fail, a refused token; and variables.mjs (the library again:
@@ -91,6 +94,8 @@ class Step:
     name: str
     command: list[str]
     before: list[list[str]] = field(default_factory=list)
+    env_overrides: dict[str, str] = field(default_factory=dict)
+    clean_dirs: list[Path] = field(default_factory=list)
     ok: bool = True
     code: int = 0
     seconds: float = 0.0
@@ -152,8 +157,12 @@ stop_group = verify_common.stop_group
 def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = None) -> None:
     step.log = rel(log)
     start = time.monotonic()
-    if junit is not None:
-        env = {**env, "VEHICLE_SIL_PLAYWRIGHT_JUNIT": str(junit)}
+    if step.env_overrides or junit is not None:
+        env = {**env, **step.env_overrides}
+        if junit is not None:
+            env["VEHICLE_SIL_PLAYWRIGHT_JUNIT"] = str(junit)
+    for directory in step.clean_dirs:
+        shutil.rmtree(directory, ignore_errors=True)
     group = verify_common.process_group_kwargs()
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         commands = [*step.before, step.command]
@@ -307,21 +316,31 @@ def main() -> int:
               f"--junitxml={junit}"]
     if args.keyword:
         pytest += ["-k", args.keyword]
+    protocol_out = ROOT / "build" / "gui-protocol"
+    examples_out = protocol_out / "examples"
+    default_workers = min(os.cpu_count() or 1, 4)
+    effective_workers = args.workers if args.workers is not None else default_workers
     if args.workers is not None:
         if args.workers > 1:
             pytest += ["-n", str(args.workers)]
     elif not server_only:
-        pytest += ["-n", str(min(os.cpu_count() or 1, 4))]
+        pytest += ["-n", str(default_workers)]
     steps = [] if args.no_sync else [Step("sync", [uv, "sync", "--locked"])]
     skipped_server = "--skip-server" if args.skip_server else None
-    if skipped_server is None:
-        steps.append(Step("server", pytest))
     server_only_reason = (
         "-k / targets (only server tests)" if args.keyword and args.targets
         else "targets (only server tests)" if args.targets
         else "-k (only server tests)"
     )
     skipped_web = "--skip-web" if args.skip_web else (server_only_reason if server_only else None)
+    server_exports_examples = skipped_server is None and skipped_web is None
+    if skipped_server is None:
+        steps.append(Step(
+            "server",
+            pytest,
+            env_overrides={"VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": str(examples_out)} if server_exports_examples else {},
+            clean_dirs=[examples_out] if server_exports_examples else [],
+        ))
     skipped_example = "--skip-web" if args.skip_web else (server_only_reason if server_only else None)
     if skipped_example is None:
         if shutil.which("node") is None:
@@ -335,11 +354,25 @@ def main() -> int:
         web += ["--skip-install"] * args.skip_install + ["--skip-e2e"] * args.skip_e2e + ["--e2e-dev"] * args.e2e_dev
         web += ["--no-wait"] if args.no_wait else ["--wait-limit", f"{args.wait_limit:g}"]
         steps.append(Step("web", web))
-        protocol_out = str(ROOT / "build" / "gui-protocol")
+        contract_before = [
+            [uv, "run", uv_run_flag, "python", "-m", "vehicle_sil_gui.openapi", "--write", "--out", str(protocol_out)],
+        ]
+        contract_env = {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)}
+        contract_clean: list[Path] = []
+        if not server_exports_examples:
+            export_cmd = [uv, "run", uv_run_flag, "pytest"]
+            if effective_workers > 1:
+                export_cmd += ["-n", str(effective_workers)]
+            export_cmd += ["gui/server/tests/test_protocol_examples.py", "-q"]
+            contract_before.append(export_cmd)
+            contract_env["VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES"] = str(examples_out)
+            contract_clean.append(examples_out)
         steps.append(Step(
             "contract",
             [npm, "--prefix", "gui/web", "run", "test:protocol-contract"],
-            before=[[uv, "run", uv_run_flag, "python", "-m", "vehicle_sil_gui.openapi", "--write", "--out", protocol_out]],
+            before=contract_before,
+            env_overrides=contract_env,
+            clean_dirs=contract_clean,
         ))
     if skipped_example is None:  # after web: it uses the library bundled there
         steps.append(Step("example", [uv, "run", uv_run_flag, "pytest", example_tests, "-q", "-rs"]))
@@ -369,6 +402,8 @@ def main() -> int:
     }
     env.pop("VEHICLE_SIL_GUI_LAUNCHER", None)
     env.pop("VEHICLE_SIL_PLAYWRIGHT_JUNIT", None)
+    env.pop("VEHICLE_SIL_PROTOCOL_DIR", None)
+    env.pop("VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES", None)
     if launcher is not None:
         env["VEHICLE_SIL_GUI_LAUNCHER"] = str(Path(launcher).resolve())
     env.pop("VIRTUAL_ENV", None)

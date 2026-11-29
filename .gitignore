@@ -8,6 +8,7 @@ __pycache__/
 /template/schema/
 /gui/protocol/openapi.yaml
 /gui/protocol/schemas/
+/gui/protocol/examples/
 /gui/timeline/src/styles.ts
 /gui/timeline/vehicle-sil-timeline.js
 

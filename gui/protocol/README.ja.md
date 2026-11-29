@@ -910,14 +910,14 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 - 1 回の呼び出しで、間隔の来た watch の participant をまとめて読みます。レスポンスの上限に入らず分けたときだけ、1 回の読み取りで複数の呼び出しを同時に出します。
 - Control Server が、接続してから 10 秒たっても今の状態を送らなければ、再接続します。
 
-## `examples/` の JSON
+## 通信例の JSON 生成
 
-`examples/` の JSON は、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）および契約バリデーター（`gui/server/tests/fake_runtime.py`）とやりとりして生成・照合し、あわせてオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）でも検証します。`build/gui-protocol/` への書き出しとバイト一致の決定論確認には `uv run python -m vehicle_sil_gui.openapi --write` と `--check` を使います。
+上の表で参照している 60 件の HTTP・WebSocket 通信例 JSON は Git には追跡せず、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）、契約バリデーター（`gui/server/tests/fake_runtime.py`）、Pydantic 型モデル、およびオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）に対して実行時に生成・検証します。
 
-- ファイルに残すのは、形ごとに 1〜2 個と、ドキュメントや画面とライブラリのテストが読むものです。同じ形のほかの場合（ほかのエラーのコード、ほかの終わり方の実行）は、テストの中で、エラーのコードややりとりの終わり方を確認します。
-- テストが作らないファイルが `examples/` に残っていてもテストは失敗します。
-- 形を変えたら `UPDATE_PROTOCOL_EXAMPLES=1 scripts/verify-gui.py --skip-web` で書き直し、ライブラリの型と読み取り（`gui/client/src/protocol/`）と、その単体テスト（同じファイルを読む）を合わせます。
-- プロセス ID、時刻、インスタンス、この PC のパス、実行ごとに変わる数は、決まった値に置き換えてあります（`t_ms` は `seq × 10`、`"<instance>-<n>"` 形式の実行 ID は保存済み JSON 例では `"<n>"` に正規化しています）。
+- スキーマの `build/gui-protocol/` への書き出しには `uv run python -m vehicle_sil_gui.openapi --write`（決定論の確認には `--check`）を使います。
+- 60 件の正規化済み JSON 例を `build/gui-protocol/examples/` へ書き出すには `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` を実行します。
+- `scripts/verify-gui.py` は両方の書き出しを行い、60 件の実サーバー出力と TypeScript フィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）をクライアントライブラリのパーサー（`gui/client/src/protocol/`）と生成スキーマに対して `npm --prefix gui/web run test:protocol-contract` で突き合わせます。
+- プロセス ID、時刻、インスタンス、この PC のパス、実行ごとに変わる数は、決まった値に置き換えてあります（`t_ms` は `seq × 10`、`"<instance>-<n>"` 形式の実行 ID は書き出し JSON 例では `"<n>"` に正規化しています）。
 
 ## 関連するドキュメント
 

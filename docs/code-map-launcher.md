@@ -573,7 +573,7 @@ Documentation to update:
 - The `run` output examples in `simulation-run.md`, `scenario.md`, `simulation-config.md`, `simulation-events.md`, `howto/first-ecu.md` and `howto/scenario-tests.md` (the blocks that `launch_run.docs`, `launch_run.scenario` and others compare)
 - `run-traffic` in `features`
 - "[Samples the launcher receives (`RunSamples`)](internals/control.md#samples-the-launcher-receives-runsamples)" in [internals/control.md](internals/control.md)
-- The GUI's stub launcher (`gui/server/tests/stub_launcher.py`), in-process runtime harness (`gui/server/tests/fake_runtime.py`) and `gui/protocol/examples/`
+- The GUI's stub launcher (`gui/server/tests/stub_launcher.py`), in-process runtime harness (`gui/server/tests/fake_runtime.py`), and protocol test fixtures (`gui/server/tests/test_protocol_examples.py`, `gui/client/src/testing/protocol-fixtures.ts`)
 
 Rules:
 

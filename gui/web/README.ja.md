@@ -133,7 +133,7 @@ e2e のテストは、GUI サーバーを自分で起動し、終わったら止
 | `e2e/`                                   | Playwright のテスト（下の「`e2e/`」）                                                                                                |
 
 - `src/main.ts` が言語を決めて翻訳を読み込み、それから `src/start.ts`（アプリ）を読み込みます。
-- `src/app/testing/` の画面は、レイアウトの e2e が使います。ナビゲーションには表示しません。単体テスト用のヘルパー（偽の WebSocket と HTTP、`gui/protocol/examples/` を読む関数）は、`@vehicle-sil/gui-client/testing` にあります。
+- `src/app/testing/` の画面は、レイアウトの e2e が使います。ナビゲーションには表示しません。単体テスト用のヘルパー（偽の WebSocket と HTTP、インメモリのプロトコルフィクスチャと例の読み込み関数）は、`@vehicle-sil/gui-client/testing` にあります。
 
 ### `core/`
 
@@ -406,12 +406,12 @@ effect(() => localStorage.setItem('selected', this.selected() ?? '')); // 外へ
 
 ### サーバーとの間の型
 
-- サーバーとの間でやりとりする形は、クライアントのライブラリの `gui/client/src/protocol/` にだけ、型と読み取り関数（`read*`）で書く。ランチャーが決める形は `launcher.ts`、サーバーが決める形は `server.ts` に置く。画面は `@vehicle-sil/gui-client` から import する。形のリファレンスは `gui/protocol/`（README と `examples/`）。
+- サーバーとの間でやりとりする形は、クライアントのライブラリの `gui/client/src/protocol/` にだけ、型と読み取り関数（`read*`）で書く。ランチャーが決める形は `launcher.ts`、サーバーが決める形は `server.ts` に置く。画面は `@vehicle-sil/gui-client` から import する。形のリファレンスは `gui/protocol/README.ja.md` と `build/gui-protocol/` に生成されるスキーマ。
 - 届いた JSON は、読み取り関数を通してから使う（ライブラリが HTTP のレスポンスと WebSocket の通知を読む）。知らないフィールド、知らない通知とイベントは無視して通す。
 - セッションの要約とランチャーのイベントは、部分ごとに読む。ランチャーから来る部分やサーバーが上限で縮めた部分が読めなくても、全体を捨てない。
 - 読めない部分は既定の値（`null`、空）にして、その名前を `unreadable` に入れ、帯に「一部を表示できません」と表示する。
 - 全体を読めないとするのは、要約の芯（`id`、`state`、`launcher`、`stop`）かイベントの芯（`seq`、`event`）が読めないときだけ（`hello` と `session` なら、再接続して受け直す）。
-- ライブラリの `protocol.spec.ts` が、`gui/protocol/examples/` のすべての例を読ませる。例が変わったら、型と読み取り関数を合わせる。`protocol/launcher.spec.ts` は、ランチャーのオブジェクトのキーのうち読み取り関数が返さないものを一覧にしている。ランチャーがキーを足すと、そのキーを読むか一覧に足すまで落ちる。
+- ライブラリの `protocol.spec.ts` が 60 件の共通プロトコルフィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）を読ませ、`protocol-contract.spec.ts` がフィクスチャと 60 件の Python 実サーバー出力の両方を生成スキーマと突き合わせる。形が変わったら、型・読み取り関数・フィクスチャを合わせる。`protocol/launcher.spec.ts`（および `testing/launcher-reach.ts`）は、ランチャーのオブジェクトのキーのうち読み取り関数が返さないものを一覧にしている。ランチャーがキーを足すと、そのキーを読むか一覧に足すまで落ちる。
 
 ### テストの書き方
 
@@ -421,7 +421,7 @@ effect(() => localStorage.setItem('selected', this.selected() ?? '')); // 外へ
 - `Layout` は signal を持つ偽物に差し替え、幅の区分を試験が決める（本物は画面の幅に従う）。
 - `resource` は `TestBed.tick()` でリクエストを出させ、`HttpTestingController` で `flush` してから `whenStable()`（レスポンスを返していないリクエストがあると `whenStable()` が終わらない）。
 - WebSocket は `FakeWebSockets`（`@vehicle-sil/gui-client/testing`）で差し替える（`{ provide: SOCKET_FACTORY, useValue: fake.factory }`）。HTTP は、ラッパーが `HttpClient` で送るので `HttpTestingController` で返す。時間は Vitest の偽の時計。
-- サーバーの通知は、作らずに `gui/protocol/examples/` の例を流す（`webSocketExamples`、`httpExamples`）。
+- サーバーの通知は、手書きせず共通プロトコルフィクスチャを流す（`webSocketExamples`、`httpExamples`）。
 - 接続、セッションのコピー、時間と実行の操作のルールは、ライブラリのテスト（`gui/client/src/*.spec.ts`。Angular なし）で確認する。ラッパーのテストは、signal に変換されること、トークン、画面の言葉だけを見る。
 - 「何かが起きないこと」を、決まった時間待ってから確認しない（遅いマシンで見落とす）。その時間が過ぎたとわかる後の出来事（後のイベント、サーバーの要約の `last_seq` や `stop`）を待ってから確認する。
 

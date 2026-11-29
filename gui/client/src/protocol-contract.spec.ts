@@ -1,8 +1,56 @@
 import { createClient } from './client';
-import { HttpRequest, HttpTransport } from './http';
-import { readServerMessage } from './protocol';
+import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
+import {
+  readAppInfo,
+  readCheckResponse,
+  readConfigList,
+  readConfigText,
+  readConnections,
+  readDashboardResponse,
+  readPrepareResponse,
+  readRecording,
+  readRunResponse,
+  readSavedConfig,
+  readScenarioList,
+  readServerMessage,
+  readSessionResponse,
+  readTimeResponse,
+  readWriteResponse,
+} from './protocol';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { httpExamples, protocolSchemas, webSocketExamples } from './testing/protocol-examples';
+import {
+  PASSED_THROUGH,
+  RECORDS,
+  UNKNOWN_EVENTS,
+  analyzeLauncherReach,
+} from './testing/launcher-reach';
+import {
+  httpExamples,
+  protocolDirExists,
+  protocolExamples,
+  protocolSchemas,
+  webSocketExamples,
+} from './testing/protocol-examples';
+import { PROTOCOL_EXAMPLE_NAMES } from './testing/protocol-fixtures';
+
+const HTTP_READERS: Record<string, (value: unknown) => unknown> = {
+  'GET api/app': readAppInfo,
+  'GET api/configs': readConfigList,
+  'GET api/config': readConfigText,
+  'POST api/check': readCheckResponse,
+  'POST api/describe': readCheckResponse,
+  'POST api/config': readSavedConfig,
+  'POST api/connections': readConnections,
+  'POST api/prepare': readPrepareResponse,
+  'POST api/run': readRunResponse,
+  'POST api/stop-session': readRunResponse,
+  'POST api/time': readTimeResponse,
+  'GET api/session': readSessionResponse,
+  'POST api/write': readWriteResponse,
+  'GET api/dashboard': readDashboardResponse,
+  'GET api/scenarios': readScenarioList,
+  'GET api/recording': readRecording,
+};
 
 type JsonSchema = Record<string, unknown>;
 
@@ -28,6 +76,30 @@ function resolveSchemaRef(root: JsonSchema, ref: string): JsonSchema {
     throw new Error(`dangling ref: ${ref}`);
   }
   return current as JsonSchema;
+}
+
+function matchesJsonType(kind: string, value: unknown): boolean {
+  if (kind === 'null') return value === null;
+  if (kind === 'boolean') return typeof value === 'boolean';
+  if (kind === 'string') return typeof value === 'string';
+  if (kind === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (kind === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (kind === 'array') return Array.isArray(value);
+  if (kind === 'object')
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return true;
+}
+
+function stableJsonKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJsonKey).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const obj = value as Record<string, unknown>;
+    const entries = Object.keys(obj)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJsonKey(obj[k])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
 function validateAgainstSchema(
@@ -86,21 +158,11 @@ function validateAgainstSchema(
 
   const kind = schema['type'];
   if (typeof kind === 'string') {
-    if (kind === 'null' && value !== null) return [`${path}: expected null`];
-    if (kind === 'boolean' && typeof value !== 'boolean') return [`${path}: expected boolean`];
-    if (kind === 'string' && typeof value !== 'string') return [`${path}: expected string`];
-    if (kind === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) {
-      return [`${path}: expected integer`];
-    }
-    if (kind === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) {
-      return [`${path}: expected finite number`];
-    }
-    if (kind === 'array' && !Array.isArray(value)) return [`${path}: expected array`];
-    if (
-      kind === 'object' &&
-      (typeof value !== 'object' || value === null || Array.isArray(value))
-    ) {
-      return [`${path}: expected object`];
+    if (!matchesJsonType(kind, value)) return [`${path}: expected ${kind}`];
+  } else if (Array.isArray(kind)) {
+    const allowed = kind.filter((entry): entry is string => typeof entry === 'string');
+    if (allowed.length > 0 && !allowed.some((entry) => matchesJsonType(entry, value))) {
+      return [`${path}: expected one of ${JSON.stringify(allowed)}`];
     }
   }
 
@@ -120,14 +182,64 @@ function validateAgainstSchema(
     if (typeof schema['maximum'] === 'number' && value > schema['maximum']) {
       return [`${path}: ${value} > ${schema['maximum']}`];
     }
+    if (typeof schema['exclusiveMinimum'] === 'number' && value <= schema['exclusiveMinimum']) {
+      return [`${path}: ${value} <= ${schema['exclusiveMinimum']}`];
+    }
+    if (typeof schema['exclusiveMaximum'] === 'number' && value >= schema['exclusiveMaximum']) {
+      return [`${path}: ${value} >= ${schema['exclusiveMaximum']}`];
+    }
   }
 
-  if (Array.isArray(value) && typeof schema['items'] === 'object' && schema['items'] !== null) {
+  if (Array.isArray(value)) {
     const errors: string[] = [];
-    for (const [i, item] of value.entries()) {
-      errors.push(
-        ...validateAgainstSchema(root, schema['items'] as JsonSchema, item, `${path}[${i}]`),
-      );
+    if (typeof schema['minItems'] === 'number' && value.length < schema['minItems']) {
+      errors.push(`${path}: length ${value.length} < minItems ${schema['minItems']}`);
+    }
+    if (typeof schema['maxItems'] === 'number' && value.length > schema['maxItems']) {
+      errors.push(`${path}: length ${value.length} > maxItems ${schema['maxItems']}`);
+    }
+    if (schema['uniqueItems'] === true) {
+      const seen = new Set<string>();
+      for (const [i, item] of value.entries()) {
+        const key = stableJsonKey(item);
+        if (seen.has(key)) errors.push(`${path}[${i}]: duplicate item`);
+        seen.add(key);
+      }
+    }
+    const itemsSchema = schema['items'];
+    if (Array.isArray(itemsSchema)) {
+      const tupleSchemas = itemsSchema as JsonSchema[];
+      const tupleLimit = Math.min(value.length, tupleSchemas.length);
+      for (let i = 0; i < tupleLimit; i++) {
+        errors.push(...validateAgainstSchema(root, tupleSchemas[i], value[i], `${path}[${i}]`));
+      }
+      if (value.length > tupleSchemas.length) {
+        const extraSchema = schema['additionalItems'];
+        if (extraSchema === false) {
+          for (let i = tupleSchemas.length; i < value.length; i++) {
+            errors.push(`${path}[${i}]: unexpected additional tuple item`);
+          }
+        } else if (typeof extraSchema === 'object' && extraSchema !== null) {
+          for (let i = tupleSchemas.length; i < value.length; i++) {
+            errors.push(
+              ...validateAgainstSchema(root, extraSchema as JsonSchema, value[i], `${path}[${i}]`),
+            );
+          }
+        }
+      }
+    } else if (typeof itemsSchema === 'object' && itemsSchema !== null) {
+      for (const [i, item] of value.entries()) {
+        errors.push(
+          ...validateAgainstSchema(root, itemsSchema as JsonSchema, item, `${path}[${i}]`),
+        );
+      }
+    }
+    if (Array.isArray(schema['prefixItems'])) {
+      const prefixSchemas = schema['prefixItems'] as JsonSchema[];
+      const prefixLimit = Math.min(value.length, prefixSchemas.length);
+      for (let i = 0; i < prefixLimit; i++) {
+        errors.push(...validateAgainstSchema(root, prefixSchemas[i], value[i], `${path}[${i}]`));
+      }
     }
     return errors;
   }
@@ -531,5 +643,200 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(readServerMessage(runtimeFrame)).toMatchObject({ type: 'runtime' });
     exampleTypes.add('runtime');
     expect([...exampleTypes].sort()).toEqual(schemaTypes);
+  });
+
+  it('decodes all 60 real Python-exported examples and checks launcher-event reachability', async () => {
+    const dir = `${protocolDir()}/examples`;
+    expect(
+      await protocolDirExists(dir),
+      `missing Python-exported examples directory ${dir}: run pytest gui/server/tests/test_protocol_examples.py with VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=${dir}`,
+    ).toBe(true);
+
+    const exportedMap = await protocolExamples(dir);
+    expect([...exportedMap.keys()].sort()).toEqual([...PROTOCOL_EXAMPLE_NAMES].sort());
+
+    const exportedHttp = await httpExamples(dir);
+    const exportedWs = await webSocketExamples(dir);
+    expect(exportedHttp.length + exportedWs.length).toBe(PROTOCOL_EXAMPLE_NAMES.length);
+    expect(exportedHttp.length).toBe(37);
+    expect(exportedWs.length).toBe(23);
+
+    for (const example of exportedHttp) {
+      const key = `${example.request.method} ${example.request.path.split('?')[0]}`;
+      if (example.status >= 400) {
+        const error = HttpError.from(example.status, '', example.response);
+        const message = (example.response as { error: { message: string } }).error.message;
+        expect(errorMessage(error), example.name).toBe(message);
+        continue;
+      }
+      if (key.startsWith('GET api/timeline/')) {
+        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(1);
+        continue;
+      }
+      const read = HTTP_READERS[key];
+      expect(read, `${example.name}: no reader for ${key}`).toBeDefined();
+      const parsed = read(example.response);
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'unreadable' in parsed &&
+        Array.isArray((parsed as { unreadable?: unknown }).unreadable)
+      ) {
+        expect((parsed as { unreadable: string[] }).unreadable, example.name).toEqual([]);
+      }
+    }
+
+    const allowUnreadable = new Set(['ws-loose-fields', 'ws-kept-limit']);
+    for (const example of exportedWs) {
+      expect(example.server.length, example.name).toBeGreaterThan(0);
+      for (const [i, message] of example.server.entries()) {
+        const read = readServerMessage(message);
+        const raw = message as { type: string; event?: { event: string } };
+        if (raw.type === 'event' && raw.event?.event === 'mystery') {
+          expect(read, `${example.name} server[${i}]`).toBeNull();
+        } else {
+          expect(read?.type, `${example.name} server[${i}]`).toBe(raw.type);
+          if (!allowUnreadable.has(example.name)) {
+            if (read?.type === 'event') {
+              expect(read.event.unreadable ?? [], `${example.name} server[${i}]`).toEqual([]);
+            } else if ((read?.type === 'hello' || read?.type === 'session') && read.session) {
+              expect(read.session.unreadable, `${example.name} server[${i}]`).toEqual([]);
+            }
+          }
+        }
+      }
+    }
+
+    const reach = analyzeLauncherReach(exportedHttp, exportedWs);
+    for (const kind of [
+      'check result',
+      'run result',
+      'finding',
+      'event check',
+      'event result',
+      'event scenario_step',
+    ]) {
+      expect(reach.kinds, `real exported examples have no whole ${kind}`).toContain(kind);
+    }
+    expect([...reach.notRaw].filter((key) => !RECORDS.includes(key)).sort()).toEqual([]);
+    expect([...reach.lost].sort()).toEqual([]);
+    expect(
+      [...reach.untyped].filter((key) => !PASSED_THROUGH.includes(key)).sort(),
+      'real Python-exported examples contain an untyped launcher key missing from PASSED_THROUGH',
+    ).toEqual([]);
+    expect([...reach.unknownEvents].sort()).toEqual(Object.keys(UNKNOWN_EVENTS).sort());
+  });
+
+  it('validates all 60 in-memory TypeScript fixtures against Python-generated OpenAPI 3.1 and WS schemas', async () => {
+    const {
+      openapi,
+      wsServer,
+      wsClient,
+      wsCommandEvent,
+      timeline: timelineSchema,
+    } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const components = openapi['components'] as { schemas: Record<string, JsonSchema> };
+    const errorSchema = components.schemas['ErrorResponse'];
+
+    const tsHttp = await httpExamples();
+    const tsWs = await webSocketExamples();
+    expect(tsHttp.length).toBe(37);
+    expect(tsWs.length).toBe(23);
+
+    const openApiRoute = (rawPath: string): string => {
+      const clean = `/${rawPath.split('?')[0].replace(/^\/+/, '')}`;
+      return clean.startsWith('/api/timeline/') ? '/api/timeline/{run_id}' : clean;
+    };
+
+    for (const example of tsHttp) {
+      const method = example.request.method.toLowerCase();
+      const route = openApiRoute(example.request.path);
+      const op = paths[route]?.[method];
+      expect(
+        op,
+        `${example.name}: missing OpenAPI op ${method.toUpperCase()} ${route}`,
+      ).toBeDefined();
+      const responses = op['responses'] as Record<string, JsonSchema>;
+      expect(
+        String(example.status) in responses,
+        `${example.name}: status ${example.status} missing from ${method.toUpperCase()} ${route}`,
+      ).toBe(true);
+
+      const reqBody = example.request.body;
+      const reqSchema = (
+        op['requestBody'] as
+          { content?: { 'application/json'?: { schema: JsonSchema } } } | undefined
+      )?.content?.['application/json']?.schema;
+
+      if (example.status >= 400) {
+        expect(
+          validateAgainstSchema(openapi, errorSchema, example.response, `${example.name}.response`),
+          `${example.name} error response`,
+        ).toEqual([]);
+        if (reqSchema && reqBody !== undefined && ![400, 413, 415].includes(example.status)) {
+          expect(
+            validateAgainstSchema(openapi, reqSchema, reqBody, `${example.name}.request`),
+            `${example.name} error request`,
+          ).toEqual([]);
+        }
+        continue;
+      }
+
+      if (reqSchema && reqBody !== undefined) {
+        expect(
+          validateAgainstSchema(openapi, reqSchema, reqBody, `${example.name}.request`),
+          `${example.name} request`,
+        ).toEqual([]);
+      }
+      if (route === '/api/timeline/{run_id}') {
+        expect(
+          validateAgainstSchema(
+            timelineSchema,
+            timelineSchema,
+            example.response,
+            `${example.name}.response`,
+          ),
+          `${example.name} timeline response`,
+        ).toEqual([]);
+      } else {
+        const respSchema = (
+          responses['200']['content'] as { 'application/json': { schema: JsonSchema } }
+        )['application/json'].schema;
+        expect(
+          validateAgainstSchema(openapi, respSchema, example.response, `${example.name}.response`),
+          `${example.name} response`,
+        ).toEqual([]);
+      }
+    }
+
+    for (const example of tsWs) {
+      for (const [i, cmsg] of example.client.entries()) {
+        expect(
+          validateAgainstSchema(wsClient, wsClient, cmsg, `${example.name}.client[${i}]`),
+          `${example.name}.client[${i}]`,
+        ).toEqual([]);
+      }
+
+      for (const [i, smsg] of example.server.entries()) {
+        const raw = smsg as { type: string; event?: { event?: string } };
+        if (example.name === 'ws-loose-fields' && raw.type === 'event') continue;
+        expect(
+          validateAgainstSchema(wsServer, wsServer, smsg, `${example.name}.server[${i}]`),
+          `${example.name}.server[${i}]`,
+        ).toEqual([]);
+        if (raw.type === 'event' && raw.event?.event === 'command') {
+          expect(
+            validateAgainstSchema(
+              wsCommandEvent,
+              wsCommandEvent,
+              smsg,
+              `${example.name}.server[${i}]`,
+            ),
+            `${example.name}.server[${i}] command event`,
+          ).toEqual([]);
+        }
+      }
+    }
   });
 });

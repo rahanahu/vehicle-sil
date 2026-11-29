@@ -1,10 +1,11 @@
-"""gui/protocol/examples: real conversations with the server and the stand-in launcher, compared with the files.
-Of each shape one or two are kept as files (and those that the docs and the other tests read); the others are
-checked by what they show (SHOWN).
+"""Live protocol conversations with the GUI server and the stand-in launcher, validated against
+in-memory OpenAPI 3.1, Draft 2020-12 JSON Schemas, Events v4, Pydantic typed models, and explicit
+semantic assertions.
 
 The values that change from run to run (process IDs, times, the instance, the paths of this computer, counts
-that depend on timing) are replaced with fixed ones before the comparison. UPDATE_PROTOCOL_EXAMPLES=1 writes the
-files instead. Every file in the directory must be one that these tests write (EXAMPLES below).
+that depend on timing) are replaced with fixed ones before validation and optional export. Setting
+`VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=<dir>` atomically writes the 60 canonical normalized JSON files into
+`<dir>` (safe under pytest-xdist `-n 4`) for cross-layer TypeScript contract checks.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 from pathlib import Path
 
 import jsonschema
@@ -27,7 +29,7 @@ from referencing.jsonschema import DRAFT202012
 from conftest import (CONFIGS, CONTROL_FEATURES, REPLAY, REPOSITORY, Client, gui_server, is_ended, is_state, is_synced, manual_pages,
                       run_async, until_async)
 from fake_runtime import _validate_run_state, _validate_status_members, validate_events_v4_event
-from vehicle_sil_gui import __version__
+from vehicle_sil_gui import __version__, contracts as C
 from vehicle_sil_gui.contracts import ErrorCode, HTTP_ERROR_CODES
 from vehicle_sil_gui.launcher import REQUIRED_FEATURES
 from vehicle_sil_gui.openapi import (ERROR_DESCRIPTIONS, TARGETS as OPENAPI_TARGETS,
@@ -35,10 +37,8 @@ from vehicle_sil_gui.openapi import (ERROR_DESCRIPTIONS, TARGETS as OPENAPI_TARG
                                      render_all as render_openapi_all, write_all as write_openapi_all)
 from vehicle_sil_gui.server import route_specs
 
-PROTOCOL_DIR = Path(__file__).resolve().parents[2] / "protocol"
-DIRECTORY = PROTOCOL_DIR / "examples"
 TIMELINE_SCHEMA_PATH = REPOSITORY / "schema" / "timeline.schema.json"
-UPDATE = os.environ.get("UPDATE_PROTOCOL_EXAMPLES") == "1"
+EXPORT_ENV = "VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES"
 POSIX = sys.platform != "win32"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-(?:rc|beta|alpha)\.\d+)?$")
 
@@ -227,18 +227,23 @@ _STREAM_SEQ_TYPES = frozenset({
 
 _NO_STREAM_SEQ_TYPES = frozenset({"values", "dropped", "resync"})
 
-_EXACT_HTTP_EXAMPLES = frozenset({
-    "configs", "prepare", "recording", "run", "run-connect", "stop", "stop-force", "stop-ended",
-    "time", "timeline", "write", "config", "save-config", "scenarios", "dashboard", "dashboard-errors",
-    "error-already-running", "error-commands-changed", "error-config-unreadable",
-    "error-not-writable", "error-scenario-not-listed", "error-session-changed",
-    "error-target-not-listed",
-})
+EXPORTED_EXAMPLES = frozenset(EXAMPLES - set(SHOWN))
 
-_EXACT_STRIP_STREAM_SEQ_WS = frozenset({
-    "error-invalid-watch", "ws-availability", "ws-resync", "ws-slow-client",
-    "ws-unauthorized", "ws-variables-failed",
-})
+
+@lru_cache(maxsize=1)
+def _pydantic_route_models() -> tuple[dict[tuple[str, str], type], dict[tuple[str, str], object]]:
+    specs = route_specs()
+    resp_models = {
+        (spec.method, spec.path): spec.response_model
+        for spec in specs
+        if spec.response_model is not None
+    }
+    req_models = {
+        (spec.method, spec.path): spec.request_model
+        for spec in specs
+        if spec.request_model is not None
+    }
+    return resp_models, req_models
 
 
 @lru_cache(maxsize=1)
@@ -430,240 +435,506 @@ def _validate_protocol_v4_example(name: str, example: dict, *, is_live: bool = F
             _validate_run_state({k: v for k, v in ls.items() if k != "seq"}, envelope=False)
 
 
-def _compare_check_payload(name: str, live: dict, saved: dict) -> None:
-    assert live.get("vehicle_sil_check") == 1 == saved.get("vehicle_sil_check"), (name, live)
-    for field in ("file", "result", "strict", "errors"):
-        assert live.get(field) == saved.get(field), (name, field, live.get(field), saved.get(field))
-    assert type(live.get("warnings")) is int and live["warnings"] >= 0, (name, live)
-    assert type(live.get("notes")) is int and live["notes"] >= 0, (name, live)
-    assert live.get("time_lock") == saved.get("time_lock"), (name, live.get("time_lock"), saved.get("time_lock"))
-    if saved.get("scenario") is None:
-        assert live.get("scenario") is None, (name, live.get("scenario"))
-    else:
-        assert isinstance(live.get("scenario"), dict), (name, live.get("scenario"))
-        for key in ("file", "steps"):
-            assert live["scenario"].get(key) == saved["scenario"].get(key), (name, key, live["scenario"], saved["scenario"])
-    assert isinstance(live.get("participants"), list), (name, live)
-    live_parts = [(p["name"], p["enabled"], p["manual"], p["required"], p["describe"]) for p in live["participants"]]
-    saved_parts = [(p["name"], p["enabled"], p["manual"], p["required"], p["describe"]) for p in saved["participants"]]
-    assert live_parts == saved_parts, (name, live_parts, saved_parts)
-    for lp, sp in zip(live["participants"], saved["participants"]):
-        if sp.get("variables") is None:
-            assert lp.get("variables") is None, (name, lp["name"], lp.get("variables"))
+def _validate_pydantic_models(name: str, example: dict) -> None:
+    """Validates HTTP request/response and WS client/server payloads against Pydantic typed models."""
+    from pydantic import ValidationError
+
+    if "server" in example:
+        for idx, cmsg in enumerate(example.get("client", [])):
+            if name in ("error-invalid-watch", "ws-variables") and cmsg.get("type") == "watch" and cmsg.get("period_ms") == 5:
+                with pytest.raises(ValidationError):
+                    C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(cmsg)
+            else:
+                C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(cmsg)
+        for idx, msg in enumerate(example["server"]):
+            C.WS_SERVER_MESSAGE_ADAPTER.validate_python(msg)
+            if name != "ws-loose-fields" and msg.get("type") == "event" and msg["event"].get("event") == "command":
+                C.WsCommandEventMessage.model_validate(msg)
+        return
+    if "request" not in example:
+        return
+    resp_models, req_models = _pydantic_route_models()
+    req = example["request"]
+    method = req["method"].upper()
+    route_path = _openapi_route_path(req["path"])
+    route = (method, route_path)
+    status = example["status"]
+    resp = example["response"]
+    if status >= 400 and isinstance(resp, dict) and "error" in resp:
+        C.ErrorResponse.model_validate(resp)
+        return
+    if status == 200:
+        if route == ("GET", "/api/timeline/{run_id}"):
+            _assert_schema(_contract_validators()["Timeline"], resp, f"{name} timeline model check")
         else:
-            assert isinstance(lp.get("variables"), list), (name, lp["name"], lp.get("variables"))
-            lvars = [(v["name"], v["type"], v["causality"], v["builtin"]) for v in lp["variables"]]
-            svars = [(v["name"], v["type"], v["causality"], v["builtin"]) for v in sp["variables"]]
-            assert lvars == svars, (name, lp["name"], lvars, svars)
-    def _net_key(net: dict) -> tuple:
-        out = net.get("outside")
-        return (net["name"], net["kind"], None if out is None else out.get("target"))
-
-    live_nets = [_net_key(n) for n in live["networks"]]
-    saved_nets = [_net_key(n) for n in saved["networks"]]
-    assert live_nets == saved_nets, (name, live_nets, saved_nets)
-    live_err_codes = [(f["severity"], f["code"]) for f in live["findings"] if f["severity"] == "error"]
-    saved_err_codes = [(f["severity"], f["code"]) for f in saved["findings"] if f["severity"] == "error"]
-    assert live_err_codes == saved_err_codes, (name, live_err_codes, saved_err_codes)
-    for f in live["findings"]:
-        assert {"severity", "code", "message"} <= set(f.keys()), (name, f)
+            resp_models[route].model_validate(resp)
+        if "body" in req and isinstance(req["body"], dict):
+            if route == ("POST", "/api/time"):
+                C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(req["body"])
+            elif route == ("POST", "/api/check"):
+                req_model = C.CheckTextRequest if "text" in req["body"] else C.CheckFileRequest
+                req_model.model_validate(req["body"])
+            elif route in req_models:
+                req_models[route].model_validate(req["body"])
 
 
-def _compare_session_summary(name: str, live: dict, saved: dict) -> None:
-    for field in ("id", "file", "disable", "manual", "start_paused", "state", "stop", "phase"):
-        assert live[field] == saved[field], (name, field, live[field], saved[field])
-    assert live["launcher"]["running"] == saved["launcher"]["running"], (name, live["launcher"], saved["launcher"])
-    if saved["result"] is None:
-        assert live["result"] is None, (name, live["result"])
-    else:
-        assert isinstance(live["result"], dict), (name, live["result"])
-        for field in ("result", "ok", "interrupted_by"):
-            assert live["result"].get(field) == saved["result"].get(field), (name, field, live["result"], saved["result"])
-    if saved["scenario"] is None:
-        assert live["scenario"] is None, (name, live["scenario"])
-    else:
-        assert isinstance(live["scenario"], dict), (name, live["scenario"])
-        for field in ("file", "status", "timeline_url"):
-            assert live["scenario"].get(field) == saved["scenario"].get(field), (name, field, live["scenario"], saved["scenario"])
-    assert {p["name"]: p["state"] for p in live["participants"]} == {
-        p["name"]: p["state"] for p in saved["participants"]
-    }, (name, live["participants"], saved["participants"])
-    assert {p["code"] for p in live["problems"]} == {p["code"] for p in saved["problems"]}, (
-        name, live["problems"], saved["problems"],
+def _assert_http_error(
+    status: int, code: str, *, detail_keys: set[str] | None = None,
+    detail_is_none: bool = False, error_finding_codes: set[str] | None = None,
+):
+    def check(example: dict) -> None:
+        assert example["status"] == status, example
+        err = example["response"]["error"]
+        assert err["code"] == code, example
+        assert isinstance(err["message"], str) and err["message"], example
+        for page, table in ERROR_TABLES.items():
+            assert table.get(code) == status, f"{page} says {code} is {table.get(code)}"
+        detail = err.get("detail")
+        if detail_is_none:
+            assert detail is None, example
+        if detail_keys is not None:
+            assert isinstance(detail, dict) and detail_keys <= set(detail.keys()), example
+        if error_finding_codes is not None:
+            got = {f["code"] for f in detail["findings"] if f["severity"] == "error"}
+            assert error_finding_codes <= got, (got, error_finding_codes)
+    return check
+
+
+def _assert_check(
+    file: str, result: str, exit_code: int, *,
+    parts: list[tuple[str, bool, bool]] | None = None,
+    has_scenario: bool = False,
+    connect_target: tuple[str, str] | None = None,
+    require_engine_vars: bool = False,
+    min_errors: int = 0,
+):
+    def check(example: dict) -> None:
+        assert example["status"] == 200, example
+        resp = example["response"]
+        assert (resp["file"], resp["exit_code"]) == (file, exit_code), resp
+        chk = resp["check"]
+        assert (chk["vehicle_sil_check"], chk["file"], chk["result"]) == (1, file, result), chk
+        assert chk["errors"] >= min_errors, chk
+        if parts is not None:
+            assert [(p["name"], p["enabled"], p["manual"]) for p in chk["participants"]] == parts, chk["participants"]
+        if has_scenario:
+            assert isinstance(chk.get("scenario"), dict) and chk["scenario"]["steps"] >= 1, chk
+        else:
+            assert chk.get("scenario") is None, chk
+        if connect_target is not None:
+            net_name, target = connect_target
+            net = next(n for n in chk["networks"] if n["name"] == net_name)
+            assert net["outside"] is not None and net["outside"].get("target") == target, net
+            assert chk.get("time_lock") is not None, chk
+        if require_engine_vars:
+            eng = next(p for p in chk["participants"] if p["name"] == "Engine")
+            var_names = {v["name"] for v in eng["variables"]}
+            assert {"ecu.connected", "engine.demand", "engine.speed", "engine.mode"} <= var_names, var_names
+    return check
+
+
+def _assert_app(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert resp["vehicle_sil_gui"] == 4 and resp["instance"] == "0123456789abcdef"
+    assert resp["root"] == "/path/to/root" and resp["initial_file"] is None
+    launcher = resp["launcher"]
+    assert launcher["usable"] is True and launcher["problems"] == []
+    ver = launcher["version"]
+    assert ver["vehicle_sil_launch"] == 1 and ver["formats"]["events"] == 4
+    assert set(REQUIRED_FEATURES) <= set(ver["features"])
+    assert resp["variables"]["available"] is False and isinstance(resp["variables"]["reason"], str)
+    assert resp["limits"]["log_lines_per_source"] == 2000
+
+
+def _assert_configs(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert resp["root"] == "/path/to/root" and resp["truncated"] is False
+    paths = {entry["path"] for entry in resp["files"]}
+    assert {"simulation.yaml", "forever.yaml", "check-error.yaml"} <= paths
+
+
+def _assert_config(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert resp["file"] == "simulation.yaml"
+    assert "vehicle_sil_simulation: 2" in resp["text"]
+    assert re.fullmatch(r"[0-9a-f]{64}", resp["stamp"])
+
+
+def _assert_save_config(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert resp["file"] == "simulation.yaml" and re.fullmatch(r"[0-9a-f]{64}", resp["stamp"])
+    assert resp["stamp"] != example["request"]["body"]["stamp"]
+
+
+def _assert_connections(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert (resp["file"], resp["network"], resp["exit_code"]) == ("connect.yaml", "ETH_EXT", 0)
+    conn = resp["connections"]
+    assert (conn["vehicle_sil_connections"], conn["file"], conn["result"]) == (1, "connect.yaml", "listed")
+    assert len(conn["networks"]) >= 1
+    assert any(t["usable"] for n in conn["networks"] for t in n["list"]["targets"])
+
+
+def _assert_dashboard(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert (resp["file"], resp["path"], resp["found"], resp["errors"]) == (
+        "simulation.yaml", "simulation.dashboard.yaml", True, [],
     )
+    assert isinstance(resp["dashboard"], dict) and resp["dashboard"]["sections"]
 
 
-def _compare_http_response(name: str, live: dict, saved: dict) -> None:
-    assert set(live.keys()) == set(saved.keys()), (name, live, saved)
-    if name in _EXACT_HTTP_EXAMPLES:
-        assert live == saved, (name, live, saved)
-        return
-    if name == "app":
-        for key in saved:
-            if key != "launcher":
-                assert live[key] == saved[key], (name, key, live[key], saved[key])
-        assert set(live["launcher"].keys()) == set(saved["launcher"].keys()), (name, live["launcher"])
-        for key in ("path", "usable", "problems"):
-            assert live["launcher"][key] == saved["launcher"][key], (name, key)
-        lv, sv = live["launcher"]["version"], saved["launcher"]["version"]
-        assert set(lv.keys()) == set(sv.keys()), (name, lv, sv)
-        assert lv["vehicle_sil_launch"] == sv["vehicle_sil_launch"], (name, lv)
-        assert lv["vehicle_sil"] == sv["vehicle_sil"], (name, lv)
-        assert lv["formats"] == sv["formats"], (name, lv["formats"], sv["formats"])
-        assert isinstance(lv["features"], list) and set(REQUIRED_FEATURES) <= set(lv["features"]), (name, lv["features"])
-        return
-    if "error" in saved:
-        err, serr = live["error"], saved["error"]
-        assert set(err.keys()) == set(serr.keys()), (name, err, serr)
-        assert err["code"] == serr["code"], (name, err, serr)
-        assert isinstance(err["message"], str) and err["message"], (name, err)
-        if isinstance(serr.get("detail"), dict):
-            assert isinstance(err.get("detail"), dict), (name, err)
-            assert set(err["detail"].keys()) == set(serr["detail"].keys()), (name, err["detail"], serr["detail"])
-            if "result" in serr["detail"]:
-                assert err["detail"]["result"] == serr["detail"]["result"], (name, err["detail"])
-            if "findings" in serr["detail"]:
-                assert [(f["severity"], f["code"]) for f in err["detail"]["findings"] if f["severity"] == "error"] == [
-                    (f["severity"], f["code"]) for f in serr["detail"]["findings"] if f["severity"] == "error"
-                ], (name, err["detail"]["findings"], serr["detail"]["findings"])
+def _assert_dashboard_errors(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert (resp["file"], resp["path"], resp["found"], resp["dashboard"]) == (
+        "bench.yaml", "bench.dashboard.yaml", True, None,
+    )
+    assert len(resp["errors"]) >= 2
+
+
+def _assert_scenarios(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert (resp["file"], resp["directory"], resp["found"], resp["truncated"]) == (
+        "simulation.yaml", "scenarios", True, False,
+    )
+    assert {s["path"] for s in resp["scenarios"]} >= {"scenarios/fails.yaml", "scenarios/throttle.yaml"}
+
+
+def _assert_recording(example: dict) -> None:
+    assert example["status"] == 200
+    rec = example["response"]["recording"]
+    assert rec["available"] is True and rec["writes"] >= 1 and "engine.demand" in rec["yaml"]
+
+
+def _assert_timeline(example: dict) -> None:
+    assert example["status"] == 200
+    resp = example["response"]
+    assert (resp["vehicle_sil_timeline"], resp["file"], resp["stage"]) == (1, "simulation.yaml", "run")
+    assert resp["scenario"]["file"] == "scenarios/fails.yaml" and resp["scenario"]["status"] == "failed"
+    assert len(resp["steps"]) == 3 and len(resp["variables"]) >= 2
+
+
+def _assert_session_http(state: str, file: str, *, allowed_start: bool, result: str | None = None):
+    def check(example: dict) -> None:
+        assert example["status"] == 200
+        resp = example["response"]
+        assert resp["instance"] == "0123456789abcdef"
+        assert resp["allowed"]["start"]["ok"] is allowed_start
+        s = resp["session"]
+        assert (s["state"], s["file"], s["launcher"]["running"]) == (state, file, state == "running")
+        if result is None:
+            assert s["result"] is None
         else:
-            assert err.get("detail") == serr.get("detail"), (name, err, serr)
-        return
-    if "check" in saved:
-        for key in saved:
-            if key != "check":
-                assert live[key] == saved[key], (name, key, live[key], saved[key])
-        _compare_check_payload(name, live["check"], saved["check"])
-        return
-    if "connections" in saved:
-        for key in saved:
-            if key != "connections":
-                assert live[key] == saved[key], (name, key, live[key], saved[key])
-        lc, sc = live["connections"], saved["connections"]
-        assert set(lc.keys()) == set(sc.keys()), (name, lc, sc)
-        for field in ("vehicle_sil_connections", "vehicle_sil", "file", "result"):
-            assert lc[field] == sc[field], (name, field, lc[field], sc[field])
-        assert [(n["name"], n["kind"], n["backend"]) for n in lc["networks"]] == [
-            (n["name"], n["kind"], n["backend"]) for n in sc["networks"]
-        ], (name, lc["networks"], sc["networks"])
-        target_keys = {"value", "label", "detail", "usable", "reason", "in_use", "in_use_by", "in_use_count"}
-        for conn in (lc, sc):
-            for net in conn["networks"]:
-                assert isinstance(net.get("list"), dict) and isinstance(net["list"].get("targets"), list), (name, net)
-                for tgt in net["list"]["targets"]:
-                    assert target_keys <= set(tgt.keys()), (name, tgt)
-                    assert isinstance(tgt["usable"], bool) and isinstance(tgt["in_use"], bool), (name, tgt)
-                    assert isinstance(tgt["in_use_by"], list) and type(tgt["in_use_count"]) is int, (name, tgt)
-        return
-    if "session" in saved:
-        assert live["instance"] == saved["instance"], (name, live["instance"], saved["instance"])
-        assert live["allowed"] == saved["allowed"], (name, live["allowed"], saved["allowed"])
-        _compare_session_summary(name, live["session"], saved["session"])
-        return
-    raise AssertionError(f"{name}: unhandled non-exact HTTP example")
+            assert s["result"]["result"] == result
+    return check
 
 
-def _strip_stream_seq(messages: list[dict]) -> list[dict]:
-    return [{k: v for k, v in m.items() if k != "stream_seq"} for m in messages]
+def _assert_run_ack(expected_file: str, *, expect_connect: bool = False):
+    def check(example: dict) -> None:
+        assert example["status"] == 200
+        assert example["request"]["body"]["file"] == expected_file
+        if expect_connect:
+            assert example["request"]["body"].get("connect") == {"ETH_EXT": "fake0"}
+        assert example["response"] == {"instance": "0123456789abcdef", "run_id": "1"}
+    return check
 
 
-def _compare_ws_example(name: str, live: dict, saved: dict) -> None:
-    assert live["client"] == saved["client"], (name, live["client"], saved["client"])
-    live_srv, saved_srv = live["server"], saved["server"]
-    live_types = {m["type"] for m in live_srv}
-    saved_types = {m["type"] for m in saved_srv}
-    assert saved_types <= live_types, (name, "missing message types", sorted(saved_types - live_types))
-    extra_types = live_types - saved_types
-    assert extra_types <= {"runtime"}, (name, "unexpected extra message types", sorted(extra_types))
+def _assert_stop_ack(expected_force: bool):
+    def check(example: dict) -> None:
+        assert example["status"] == 200
+        assert example["request"]["body"]["force"] is expected_force
+        assert example["response"] == {"instance": "0123456789abcdef", "run_id": "1"}
+    return check
 
-    if name in _EXACT_STRIP_STREAM_SEQ_WS:
-        assert [m["type"] for m in live_srv] == [m["type"] for m in saved_srv], (name, live_srv, saved_srv)
-        assert _strip_stream_seq(live_srv) == _strip_stream_seq(saved_srv), (name, live_srv, saved_srv)
-        return
 
-    if [m["type"] for m in saved_srv[:2]] == ["hello", "synced"]:
-        assert [m["type"] for m in live_srv[:2]] == ["hello", "synced"], (name, [m["type"] for m in live_srv[:4]])
+def _ws_events(example: dict) -> list[dict]:
+    return [m["event"] for m in example["server"] if m["type"] == "event"]
 
-    if name in ("ws-dropped", "ws-kept-limit"):
-        assert [m["type"] for m in live_srv] == [m["type"] for m in saved_srv], (name, live_srv, saved_srv)
-    if name == "ws-replay":
-        assert live_srv[0]["type"] == "hello" and live_srv[-1]["type"] == "synced", (name, live_srv)
-        assert all(m["type"] == "event" for m in live_srv[1:-1]), (name, live_srv)
-    if name == "ws-allowed":
-        assert [m["allowed"] for m in live_srv if m["type"] == "allowed"] == [
-            m["allowed"] for m in saved_srv if m["type"] == "allowed"
-        ], (name, live_srv, saved_srv)
 
-    if "session" in saved_types:
-        live_last = [m["session"] for m in live_srv if m["type"] == "session"][-1]
-        saved_last = [m["session"] for m in saved_srv if m["type"] == "session"][-1]
-        _compare_session_summary(name, live_last, saved_last)
-    elif saved_srv[0]["type"] == "hello" and saved_srv[0]["session"] is not None:
-        assert live_srv[0]["session"] is not None, (name, live_srv[0])
-        _compare_session_summary(name, live_srv[0]["session"], saved_srv[0]["session"])
+def _assert_ws_pass(example: dict) -> None:
+    srv = example["server"]
+    assert [m["type"] for m in srv[:2]] == ["hello", "synced"] and srv[0]["session"] is None
+    ended("passed", states=["ended", "ended", "ended"])(example)
+    ev_kinds = {e["event"] for e in _ws_events(example)}
+    assert {"run_start", "check", "registry", "participant", "control_link", "phase", "state", "time", "log", "result"} <= ev_kinds
+    s = last_session(example)
+    assert s["result"]["ok"] is True and s["result"]["end"] == "completed" and len(s["result"]["participants"]) == 3
 
-    if "event" in saved_types:
-        live_ev_kinds = {m["event"]["event"] for m in live_srv if m["type"] == "event"}
-        saved_ev_kinds = {m["event"]["event"] for m in saved_srv if m["type"] == "event"}
-        # Events v4 replaces per-run `hello` with `run_start`.
-        expected_from_saved = saved_ev_kinds - {"hello"}
-        if name == "ws-time":
-            expected_from_saved = expected_from_saved - {"finding"}
-        assert expected_from_saved <= live_ev_kinds, (name, sorted(expected_from_saved - live_ev_kinds))
-        assert live_ev_kinds <= saved_ev_kinds | {"run_start"}, (name, sorted(live_ev_kinds - saved_ev_kinds))
 
-    if "variables" in saved_types:
-        live_vars = [m["variables"] for m in live_srv if m["type"] == "variables"]
-        saved_vars = [m["variables"] for m in saved_srv if m["type"] == "variables"]
-        assert [v["state"] for v in live_vars] == [v["state"] for v in saved_vars], (name, live_vars, saved_vars)
-    if "values" in saved_types:
-        def _val_sig(m: dict) -> tuple:
-            return (
-                m["id"], m["watch_id"], m["sim_ms"], m["paused"],
-                {p: sorted(d["values"].keys()) for p, d in m["peers"].items()},
-            )
+def _assert_ws_scenario(example: dict) -> None:
+    ended("failed", states=["ended", "ended", "ended"])(example)
+    steps = [e for e in _ws_events(example) if e["event"] == "scenario_step"]
+    assert [(st["index"], st["status"]) for st in steps] == [(1, "running"), (1, "passed"), (2, "running"), (2, "failed")]
+    assert steps[-1]["code"] == "scenario-failed"
+    s = last_session(example)
+    assert s["scenario"]["file"] == "scenarios/fails.yaml" and s["scenario"]["status"] == "failed"
+    assert s["scenario"]["step_count"] == 3 and s["scenario"]["timeline_url"] == "api/timeline/1"
 
-        assert [_val_sig(m) for m in live_srv if m["type"] == "values"] == [
-            _val_sig(m) for m in saved_srv if m["type"] == "values"
-        ], (name, live_srv, saved_srv)
-    if "operation" in saved_types:
-        live_ops = [
-            (m["seq"], m["state"], m["done"], {p: d["state"] for p, d in m["peers"].items()})
-            for m in live_srv if m["type"] == "operation"
-        ]
-        saved_ops = [
-            (m["seq"], m["state"], m["done"], {p: d["state"] for p, d in m["peers"].items()})
-            for m in saved_srv if m["type"] == "operation"
-        ]
-        assert live_ops == saved_ops, (name, live_ops, saved_ops)
-    if "error" in saved_types:
-        assert [m["code"] for m in live_srv if m["type"] == "error"] == [
-            m["code"] for m in saved_srv if m["type"] == "error"
-        ], (name, live_srv, saved_srv)
+
+def _assert_ws_manual(example: dict) -> None:
+    ended("passed", states=["ended", "joined"])(example)
+    manual_evs = [e for e in _ws_events(example) if e["event"] == "participant" and e.get("state") == "manual"]
+    assert manual_evs and {"command", "working_directory", "command_line"} <= set(manual_evs[0])
+
+
+def _assert_ws_time(example: dict) -> None:
+    ended("stopped", "stop command", states=["ended", "ended", "disabled"])(example)
+    cmds = [e for e in _ws_events(example) if e["event"] == "command"]
+    assert any(c["command"] == "step" and c["accepted"] is True and c.get("ms") == 25 for c in cmds)
+    assert sum(1 for c in cmds if c["accepted"] is False and c.get("reason") == "not-paused") == 1
+    states = [e for e in _ws_events(example) if e["event"] == "state"]
+    assert any(st["speed"] == "max" and st["paused"] is True for st in states)
+    assert any(st["speed"] == 1 and st["paused"] is False for st in states)
+    s = last_session(example)
+    assert s["result"]["timing"]["speed"] == 1 and s["result"]["timing"]["time_step_ms"] == 5
+
+
+def _assert_ws_late(example: dict) -> None:
+    ended("stopped", "stop command", states=["ended", "ended"])(example)
+    evs = _ws_events(example)
+    assert any(e["event"] == "time" and e.get("late_ms") == 200 and e.get("slipped_ms") == 200 for e in evs)
+    assert any(e["event"] == "time" and e.get("late_steps") == 1 and e.get("max_late_ms") == 200 for e in evs)
+    assert any(e["event"] == "finding" and e.get("code") == "behind-real-time" for e in evs)
+    assert last_session(example)["result"]["timing"] is not None
+
+
+def _assert_ws_control_trouble(example: dict) -> None:
+    ended("passed", states=["ended", "ended", "ended", "ended"])(example)
+    links = [(e["name"], e["state"], e.get("version")) for e in _ws_events(example) if e["event"] == "control_link"]
+    assert links == [
+        ("Engine", "no_hello", None),
+        ("Dashboard", "version_mismatch", 1),
+        ("Gauge", "not_offered", None),
+        ("Logger", "none", None),
+    ]
+    s = last_session(example)
+    assert [p["control_link"]["state"] for p in s["participants"]] == ["no_hello", "version_mismatch", "not_offered", "none"]
+    assert [p["control_link"]["state"] for p in s["result"]["participants"]] == ["no_hello", "version_mismatch", "not_offered", "none"]
+
+
+def _assert_ws_launcher_crash(example: dict) -> None:
+    s = last_session(example)
+    assert (s["state"], s["launcher"]["running"], s["result"]) == ("ended", False, None)
+    assert [p["state"] for p in s["participants"]] == ["joined", "joined", "started"]
+    assert {p["code"] for p in s["problems"]} == {"launcher-stderr", "no-result"}
+    err_codes = [m["code"] for m in example["server"] if m["type"] == "error"]
+    assert "launcher-stderr" in err_codes and "no-result" in err_codes
+
+
+def _assert_ws_bad_lines(example: dict) -> None:
+    ended("passed", problems={"launcher-output": 2, "seq-gap": 1}, states=["ended", "ended", "ended"])(example)
+    assert any(e["event"] == "mystery" for e in _ws_events(example))
+
+
+def _assert_ws_log_dropped(example: dict) -> None:
+    ended("passed", states=["ended", "ended", "ended"])(example)
+    dropped_evs = [e for e in _ws_events(example) if e["event"] == "log_dropped"]
+    assert dropped_evs and dropped_evs[0]["count"] > 0
+    assert any(info["dropped"] > 0 for info in last_session(example)["log"].values())
+
+
+def _assert_ws_large_fields(example: dict) -> None:
+    ended("passed", problems={"kept-limit": 1}, states=["ended", "ended", "ended"])(example)
+    eng = next(p for p in last_session(example)["participants"] if p["name"] == "Engine")
+    assert eng["omitted_fields"] == ["command"]
+
+
+def _assert_ws_loose_fields(example: dict) -> None:
+    ended("passed", states=["ended", "ended", "ended"])(example)
+    evs = _ws_events(example)
+    assert any(e["event"] == "finding" and e.get("severity") == "note" and "code" not in e for e in evs)
+    assert any(e["event"] == "participant" and e.get("signal") == 9 and e.get("message") == 123 for e in evs)
+    assert any(e["event"] == "log" and "t_ms" not in e for e in evs)
+    assert any(e["event"] == "registry" and e.get("uri") is None for e in evs)
+
+
+def _assert_ws_variables(example: dict) -> None:
+    ended("stopped", "stop command", states=["ended", "ended", "disabled"])(example)
+    srv = example["server"]
+    var_states = [m["variables"]["state"] for m in srv if m["type"] == "variables"]
+    assert var_states[:2] == ["connecting", "ready"] and var_states[-1] == "ended"
+    vals = [m for m in srv if m["type"] == "values"]
+    assert any(m["sim_ms"] == 200 and m["paused"] is True and m["peers"]["Engine"]["values"]["engine.demand"] == 40 for m in vals)
+    ops = [(m["seq"], m["state"], m["done"]) for m in srv if m["type"] == "operation"]
+    assert ops == [(1, "queued", False), (1, "applied", True)]
+    assert [m["code"] for m in srv if m["type"] == "error"] == ["invalid-watch"]
+
+
+def _assert_ws_variables_failed(example: dict) -> None:
+    srv = example["server"]
+    assert [m["type"] for m in srv] == ["variables", "variables", "variables"]
+    assert [m["variables"]["state"] for m in srv] == ["connecting", "connecting", "failed"]
+    assert "cannot be reached" in (srv[1]["variables"]["reason"] or "")
+    assert "cannot be reached" in (srv[2]["variables"]["reason"] or "")
+
+
+def _assert_ws_availability(example: dict) -> None:
+    srv = example["server"]
+    assert [m["type"] for m in srv] == ["variables", "variables", "availability", "operation", "operation", "variables"]
+    assert srv[2]["peers"]["Engine"] == {"engine.demand": "inactive", "engine.speed": "active"}
+    assert (srv[3]["state"], srv[4]["state"], srv[4]["done"]) == ("queued", "applied", True)
+
+
+def _assert_ws_allowed(example: dict) -> None:
+    srv = [m for m in example["server"] if m["type"] != "runtime"]
+    assert [m["type"] for m in srv] == ["hello", "synced", "allowed", "allowed"]
+    assert srv[0]["allowed"]["start"]["ok"] is True
+    assert srv[2]["allowed"]["start"] == {"ok": False, "reason": "starting", "message": srv[2]["allowed"]["start"]["message"]}
+    assert srv[3]["allowed"]["start"]["ok"] is True
+
+
+def _assert_ws_replay(example: dict) -> None:
+    srv = example["server"]
+    assert srv[0]["type"] == "hello" and srv[-1]["type"] == "synced"
+    assert srv[0]["session"]["state"] == "ended" and srv[0]["session"]["result"]["result"] == "passed"
+    assert srv[0]["replay"] == {"after_stream_seq": None}
+    assert len(srv) > 2 and all(m["type"] == "event" and m["event"]["event"] == "log" for m in srv[1:-1])
+
+
+def _assert_ws_dropped(example: dict) -> None:
+    srv = example["server"]
+    assert [m["type"] for m in srv] == ["hello", "dropped", "event", "synced"]
+    assert srv[0]["replay"] == {"after_stream_seq": 20}
+    assert srv[1]["reason"] == "not-kept" and srv[1]["log"]
+    assert srv[2]["event"]["event"] == "log"
+
+
+def _assert_ws_kept_limit(example: dict) -> None:
+    srv = example["server"]
+    assert [m["type"] for m in srv] == ["hello", "synced"]
+    s = srv[0]["session"]
+    assert s["state"] == "ended" and s["findings_omitted"] > 0
+    assert "participants" not in s["result"] and s["result"]["result"] == "passed"
+    assert {p["detail"]["what"] for p in s["problems"] if p["code"] == "kept-limit"} >= {"findings", "result"}
+
+
+def _assert_ws_resync(example: dict) -> None:
+    srv = example["server"]
+    assert len(srv) == 1 and srv[0]["type"] == "resync" and srv[0]["reason"] == "slow-client"
+
+
+def _assert_ws_slow_client(example: dict) -> None:
+    srv = example["server"]
+    assert len(srv) == 1 and srv[0]["type"] == "dropped"
+    assert srv[0]["reason"] == "slow-client" and srv[0]["log"] == {"Engine": 1000} and srv[0]["events"] == 0
+
+
+def _assert_ws_unauthorized(example: dict) -> None:
+    assert example["client"] == [{"type": "auth", "token": "wrong"}]
+    srv = example["server"]
+    assert len(srv) == 1 and srv[0]["type"] == "error" and srv[0]["code"] == "unauthorized"
+
+
+def _assert_ws_invalid_watch(example: dict) -> None:
+    assert len(example["client"]) == 1 and example["client"][0]["type"] == "watch"
+    srv = example["server"]
+    assert len(srv) == 1 and srv[0]["type"] == "error" and srv[0]["code"] == "invalid-watch"
+    assert "stream_seq" not in srv[0]
+
+
+SEMANTIC_CHECKS = {
+    # 37 HTTP scenarios
+    "app": _assert_app,
+    "configs": _assert_configs,
+    "prepare": lambda e: e["status"] == 200 and e["response"] == {"instance": "0123456789abcdef"},
+    "timeline": _assert_timeline,
+    "session-running": _assert_session_http("running", "ignore-stop.yaml", allowed_start=False),
+    "session-ended": _assert_session_http("ended", "simulation.yaml", allowed_start=True, result="passed"),
+    "check-passed": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, False), ("Logger", True, False)], require_engine_vars=True),
+    "check-disabled": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", False, False), ("Logger", True, False)]),
+    "check-failed": _assert_check("check-error.yaml", "failed", 1, parts=[("Engine", True, False), ("Dashboard", True, False), ("Logger", True, False)], min_errors=1),
+    "check-manual": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, True), ("Logger", True, False)]),
+    "check-scenario": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, False), ("Logger", True, False)], has_scenario=True),
+    "check-connect": _assert_check("connect.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, False)], connect_target=("ETH_EXT", "fake0")),
+    "check-text": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, False), ("Logger", True, False)], require_engine_vars=True),
+    "describe": _assert_check("simulation.yaml", "passed", 0, parts=[("Engine", True, False), ("Dashboard", True, False), ("Logger", True, False)]),
+    "config": _assert_config,
+    "save-config": _assert_save_config,
+    "connections": _assert_connections,
+    "scenarios": _assert_scenarios,
+    "dashboard": _assert_dashboard,
+    "dashboard-errors": _assert_dashboard_errors,
+    "recording": _assert_recording,
+    "run": _assert_run_ack("ignore-stop.yaml"),
+    "run-connect": _assert_run_ack("connect.yaml", expect_connect=True),
+    "stop": _assert_stop_ack(False),
+    "stop-force": _assert_stop_ack(True),
+    "stop-ended": _assert_stop_ack(False),
+    "time": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "command": {"command": "step", "ms": 25}},
+    "write": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "operation": 1},
+    "error-already-running": _assert_http_error(409, "already-running", detail_is_none=True),
+    "error-check-failed": _assert_http_error(422, "check-failed", detail_keys={"result", "findings"}),
+    "error-commands-changed": _assert_http_error(403, "commands-changed", detail_keys={"result", "commands", "findings"}),
+    "error-config-unreadable": _assert_http_error(422, "config-unreadable", detail_is_none=True),
+    "error-not-writable": _assert_http_error(400, "not-writable", detail_keys={"peer", "name"}),
+    "error-scenario-not-listed": _assert_http_error(400, "scenario-not-listed", detail_is_none=True),
+    "error-scenario-running": _assert_http_error(409, "scenario-running", detail_is_none=True),
+    "error-session-changed": _assert_http_error(409, "session-changed", detail_is_none=True),
+    "error-target-not-listed": _assert_http_error(400, "target-not-listed", detail_keys={"network", "target"}),
+    # 23 WS scenarios
+    "ws-pass": _assert_ws_pass,
+    "ws-scenario": _assert_ws_scenario,
+    "ws-manual": _assert_ws_manual,
+    "ws-time": _assert_ws_time,
+    "ws-late": _assert_ws_late,
+    "ws-control-trouble": _assert_ws_control_trouble,
+    "ws-participant-crash": ended("failed", states=["ended", "failed", "ended"]),
+    "ws-launcher-crash": _assert_ws_launcher_crash,
+    "ws-bad-lines": _assert_ws_bad_lines,
+    "ws-log-dropped": _assert_ws_log_dropped,
+    "ws-large-fields": _assert_ws_large_fields,
+    "ws-loose-fields": _assert_ws_loose_fields,
+    "ws-variables": _assert_ws_variables,
+    "ws-variables-failed": _assert_ws_variables_failed,
+    "ws-availability": _assert_ws_availability,
+    "ws-allowed": _assert_ws_allowed,
+    "ws-replay": _assert_ws_replay,
+    "ws-dropped": _assert_ws_dropped,
+    "ws-kept-limit": _assert_ws_kept_limit,
+    "ws-resync": _assert_ws_resync,
+    "ws-slow-client": _assert_ws_slow_client,
+    "ws-unauthorized": _assert_ws_unauthorized,
+    "error-invalid-watch": _assert_ws_invalid_watch,
+}
+
+
+def _atomic_export(export_dir: Path, name: str, example: dict) -> None:
+    export_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(example, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=export_dir, prefix=f".{name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_name, export_dir / f"{name}.json")
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def check_example(name: str, example: dict, gui, paths: dict[str, str] | None = None) -> None:
     assert name in EXAMPLES, f"{name}: add it to EXAMPLES"
     example = Normalizer(gui, paths)(example)
     _validate_protocol_v4_example(name, example, is_live=True)
+    _validate_pydantic_models(name, example)
     if name in SHOWN:
         shown(name, example)
         return
-    path = DIRECTORY / f"{name}.json"
-    text = json.dumps(example, indent=2, ensure_ascii=False) + "\n"
-    if UPDATE:
-        DIRECTORY.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8", newline="\n")
-        return
-    assert path.is_file(), f"{path} is missing: run the tests with UPDATE_PROTOCOL_EXAMPLES=1"
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    _validate_protocol_v4_example(name, saved)
-    if "request" in example:
-        assert example["request"] == saved["request"], (name, example["request"], saved["request"])
-        assert example["status"] == saved["status"], (name, example["status"], saved["status"])
-        _compare_http_response(name, example["response"], saved["response"])
-    elif "server" in example:
-        _compare_ws_example(name, example, saved)
+    assert name in SEMANTIC_CHECKS, f"{name}: add semantic assertion to SEMANTIC_CHECKS"
+    assert SEMANTIC_CHECKS[name](example) is not False, f"{name}: {json.dumps(example)[:2000]}"
+    export_raw = os.environ.get(EXPORT_ENV, "").strip()
+    if export_raw:
+        _atomic_export(Path(export_raw), name, example)
 
 
 def http(description: str, method: str, path: str, body, status: int, response: dict) -> dict:
@@ -678,13 +949,11 @@ def ws(description: str, client: list[dict], server: list[dict]) -> dict:
             "server": server}
 
 
-def test_no_example_is_left_over() -> None:
-    present = {p.stem for p in DIRECTORY.glob("*.json")}
-    assert present <= EXAMPLES - set(SHOWN), \
-        f"files that no test writes (remove them): {sorted(present - (EXAMPLES - set(SHOWN)))}"
-    assert present == EXAMPLES - set(SHOWN), \
-        f"examples that are missing (UPDATE_PROTOCOL_EXAMPLES=1): {sorted(EXAMPLES - set(SHOWN) - present)}"
-    assert not [p.name for p in DIRECTORY.iterdir() if p.suffix != ".json"]
+def test_exported_examples_inventory() -> None:
+    assert len(EXPORTED_EXAMPLES) == 60
+    assert EXPORTED_EXAMPLES.isdisjoint(SHOWN)
+    assert EXPORTED_EXAMPLES | set(SHOWN) == EXAMPLES
+    assert set(SEMANTIC_CHECKS) == EXPORTED_EXAMPLES
 
 
 # ---------------------------------------------------------------- HTTP
@@ -693,7 +962,7 @@ def test_no_example_is_left_over() -> None:
 def test_dashboard_examples(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
-    example = DIRECTORY.parents[2] / "examples" / "ecu_main"
+    example = REPOSITORY / "examples" / "ecu_main"
     for name in ("simulation.yaml", "forever.yaml"):
         shutil.copy(CONFIGS / name, root / name)
     shutil.copy(CONFIGS / "simulation.yaml", root / "bench.yaml")
@@ -1530,11 +1799,78 @@ def test_ws_unauthorized_example(tmp_path: Path) -> None:
         run_async(talk, gui)
 
 
+def _sample_allowed() -> dict:
+    ok = {"ok": True, "reason": None, "message": None}
+    return {"start": ok, "stop": {"ok": False, "reason": "not-running", "message": "not running"},
+            "force": {"ok": False, "reason": "not-running", "message": "not running"},
+            "save": {**ok, "caution": None}}
+
+
+def _sample_launcher_state() -> dict:
+    ok = {"ok": True, "reason": None, "message": None, "caution": None}
+    return {
+        "rev": 1, "seq": 5, "phase": "running", "paused": False, "paused_at_ms": None, "holding": False,
+        "speed": 1, "pacing": "on-time", "stop": {"requests": 0, "by": None}, "scenario": False,
+        "handed_over": False, "scenario_over_at_ms": None, "outside": [],
+        "allowed": {
+            "pause": ok, "resume": {**ok, "ok": False, "reason": "not-paused", "message": "not paused"},
+            "step": {**ok, "ok": False, "reason": "not-paused", "message": "not paused", "min_ms": 1, "max_ms": 10**12},
+            "run_until": {**ok, "ok": False, "reason": "not-paused", "message": "not paused"},
+            "speed": {**ok, "min": 1e-6, "max": 1000000.0},
+            "stop": ok, "write": ok,
+        },
+    }
+
+
+def _sample_ended_session(*, with_scenario: bool = False) -> dict:
+    scenario = None
+    if with_scenario:
+        scenario = {
+            "file": "scenarios/fails.yaml", "name": "speed too high", "step_count": 1, "steps_omitted": 0,
+            "status": "failed", "over_at_ms": 100, "handed_over": False, "timeline_url": "api/timeline/1",
+            "steps": [{"index": 1, "line": 5, "kind": "set", "text": "set Engine.engine.demand = 50",
+                       "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None}],
+        }
+    return {
+        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "disable": [], "manual": [], "speed": 1,
+        "start_paused": False, "started_at": "2026-01-01T00:00:00.000Z", "ended_at": "2026-01-01T00:00:01.000Z",
+        "state": "ended",
+        "launcher": {"pid": 10001, "running": False, "exit_code": 0, "signal": None, "silent_s": None,
+                     "mode": "cold", "process_alive": False},
+        "stop": "none", "phase": "ended", "last_seq": 10, "last_t_ms": 100,
+        "time": {"event": "time", "seq": 9, "t_ms": 90, "sim_ms": 1000, "actual_speed": None,
+                 "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "late_ms": 0},
+        "check": {"vehicle_sil_check": 1, "vehicle_sil": "<version>", "file": "simulation.yaml", "result": "passed",
+                  "strict": False, "errors": 0, "warnings": 0, "notes": 0, "stop_at_ms": 1000, "time_step_ms": 5,
+                  "participants": [], "networks": [], "findings": [], "scenario": None},
+        "registry": {"event": "registry", "seq": 2, "t_ms": 20, "uri": "silkit://127.0.0.1:8501"},
+        "participants": [], "participants_omitted": 0, "findings": [], "findings_omitted": 0,
+        "result": {"vehicle_sil_run": 2, "vehicle_sil": "<version>", "result": "passed", "end": "completed",
+                   "ok": True, "message": "ok", "errors": 0, "warnings": 0, "notes": 0, "simulation": "ended",
+                   "interrupted_by": None, "timing": None, "participants": [], "findings": [], "check": None,
+                   "scenario": None},
+        "log": {}, "problems": [], "problems_omitted": 0, "scenario": scenario,
+        "last_command": None, "launcher_state": _sample_launcher_state(), "allowed": _sample_allowed(),
+    }
+
+
 def test_protocol_v4_validators_catch_drift() -> None:
     """Negative tests ensuring Protocol v4 validators detect unknown/missing types, bad order, and nested drift."""
     import copy
 
-    allowed_ex = json.loads((DIRECTORY / "ws-allowed.json").read_text(encoding="utf-8"))
+    allowed = _sample_allowed()
+    starting_allowed = {**allowed, "start": {"ok": False, "reason": "starting", "message": "starting"}}
+    allowed_ex = {
+        "client": [{"type": "auth", "token": "<token>"}],
+        "server": [
+            {"type": "hello", "vehicle_sil_gui": 4, "version": "<version>", "instance": "0123456789abcdef",
+             "stream_seq": 0, "session": None, "allowed": allowed, "replay": None,
+             "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
+            {"type": "synced", "stream_seq": 0, "run_id": None, "last_seq": None},
+            {"type": "allowed", "stream_seq": 1, "run_id": None, "allowed": starting_allowed},
+            {"type": "allowed", "stream_seq": 2, "run_id": None, "allowed": allowed},
+        ],
+    }
     _validate_protocol_v4_example("ws-allowed", allowed_ex)
 
     # Unknown message type
@@ -1549,47 +1885,34 @@ def test_protocol_v4_validators_catch_drift() -> None:
     with pytest.raises(AssertionError):
         _validate_protocol_v4_example("ws-allowed", bad_seq)
 
-    # Missing required message type compared to saved example
-    missing_type = copy.deepcopy(allowed_ex)
-    missing_type["server"] = [m for m in missing_type["server"] if m["type"] != "allowed"]
-    with pytest.raises(AssertionError):
-        _compare_ws_example("ws-allowed", missing_type, allowed_ex)
-
-    # Unexpected extra message type (non-runtime)
-    extra_type = copy.deepcopy(allowed_ex)
-    extra_type["server"].append({"type": "resync", "reason": "x", "message": "y"})
-    with pytest.raises(AssertionError):
-        _compare_ws_example("ws-allowed", extra_type, allowed_ex)
-
     # Corrupted nested allowed.save.caution
     bad_nested = copy.deepcopy(allowed_ex)
     del bad_nested["server"][0]["allowed"]["save"]["caution"]
     with pytest.raises(AssertionError):
         _validate_protocol_v4_example("ws-allowed", bad_nested)
 
-    # HTTP app.json nested launcher.version.formats drift
-    app_ex = json.loads((DIRECTORY / "app.json").read_text(encoding="utf-8"))
-    bad_app = copy.deepcopy(app_ex["response"])
-    bad_app["launcher"]["version"]["formats"]["run_request"] = 1
-    with pytest.raises(AssertionError):
-        _compare_http_response("app", bad_app, app_ex["response"])
-
-    # HTTP connections.json self-validation passes (tolerates backend-specific keys) and catches sibling key drift
-    conn_ex = json.loads((DIRECTORY / "connections.json").read_text(encoding="utf-8"))
-    _compare_http_response("connections", conn_ex["response"], conn_ex["response"])
-    bad_conn = copy.deepcopy(conn_ex["response"])
-    bad_conn["network"] = "OTHER"
-    with pytest.raises(AssertionError):
-        _compare_http_response("connections", bad_conn, conn_ex["response"])
-
-    # ws-allowed detects altered allowed payload values
+    # ws-allowed semantic check catches altered allowed payload values
     bad_allowed = copy.deepcopy(allowed_ex)
     bad_allowed["server"][2]["allowed"]["start"]["ok"] = True
     with pytest.raises(AssertionError):
-        _compare_ws_example("ws-allowed", bad_allowed, allowed_ex)
+        _assert_ws_allowed(bad_allowed)
 
     # in-replay error stream_seq monotonicity
-    replay_ex = json.loads((DIRECTORY / "ws-replay.json").read_text(encoding="utf-8"))
+    ended_sess = _sample_ended_session()
+    replay_ex = {
+        "client": [{"type": "auth", "token": "<token>"}],
+        "server": [
+            {"type": "hello", "vehicle_sil_gui": 4, "version": "<version>", "instance": "0123456789abcdef",
+             "stream_seq": 10, "session": {**ended_sess, "variables": {"state": "ended", "reason": None, "peers": [],
+             "peers_omitted": 0, "variables_omitted": 0, "operations": [], "operations_from_seq": 0,
+             "operations_open_omitted": 0}}, "allowed": allowed, "replay": {"after_stream_seq": None},
+             "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
+            {"type": "event", "stream_seq": 5, "run_id": "1",
+             "event": {"event": "log", "seq": 5, "t_ms": 50, "source": "Engine", "line": "hi"}},
+            {"type": "synced", "stream_seq": 10, "run_id": "1", "last_seq": 10},
+        ],
+    }
+    _validate_protocol_v4_example("ws-replay", replay_ex)
     bad_replay = copy.deepcopy(replay_ex)
     bad_replay["server"].insert(2, {
         "type": "error", "stream_seq": bad_replay["server"][1]["stream_seq"],
@@ -1599,10 +1922,15 @@ def test_protocol_v4_validators_catch_drift() -> None:
         _validate_protocol_v4_example("ws-replay", bad_replay)
 
     # session.launcher_state missing nested caution is rejected
-    pass_ex = json.loads((DIRECTORY / "ws-pass.json").read_text(encoding="utf-8"))
+    pass_ex = {
+        "client": [{"type": "auth", "token": "<token>"}],
+        "server": [
+            {"type": "session", "stream_seq": 10, "session": copy.deepcopy(ended_sess)},
+        ],
+    }
+    _validate_protocol_v4_example("ws-pass", pass_ex)
     bad_pass = copy.deepcopy(pass_ex)
-    sess_with_ls = next(m["session"] for m in bad_pass["server"] if m["type"] == "session" and m["session"]["launcher_state"])
-    del sess_with_ls["launcher_state"]["allowed"]["pause"]["caution"]
+    del bad_pass["server"][0]["session"]["launcher_state"]["allowed"]["pause"]["caution"]
     with pytest.raises(AssertionError):
         _validate_protocol_v4_example("ws-pass", bad_pass)
 
@@ -1852,8 +2180,7 @@ def test_protocol_contract_schemas_catch_drift() -> None:
             ws_srv_v.validate(bad_ev_frame)
 
     import copy
-    sc_ex = json.loads((DIRECTORY / "ws-scenario.json").read_text(encoding="utf-8"))
-    end_sess = copy.deepcopy([m for m in sc_ex["server"] if m["type"] == "session"][-1])
+    end_sess = {"type": "session", "stream_seq": 20, "session": _sample_ended_session(with_scenario=True)}
     # Sub-millisecond float scenario timings are accepted by both WS and HTTP session schemas
     end_sess["session"]["scenario"]["over_at_ms"] = 12.5
     end_sess["session"]["scenario"]["steps"][0]["start_ms"] = 0.5

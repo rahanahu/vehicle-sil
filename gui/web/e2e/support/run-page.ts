@@ -1,14 +1,12 @@
 // 実行の画面を操る手順（e2e/run.spec.ts と、本物のランチャーで動かす e2e/real/ が使う）。
 import { Locator, Page, expect } from '@playwright/test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { REPOSITORY, guiToken } from './gui-server';
+import { buildProtocolExample } from '@vehicle-sil/gui-client/testing';
+import { guiToken } from './gui-server';
 import { scaled } from './timeouts';
 
-/** gui/protocol/examples/ の例（名前は拡張子なし）。偽の通知を差し込む試験が、形を作らずに使う。 */
+/** プロトコルの例（名前は拡張子なし）。偽の通知を差し込む試験が、形を作らずに使う。 */
 export function protocolExample(name: string): unknown {
-  const path = resolve(REPOSITORY, 'gui/protocol/examples', `${name}.json`);
-  return JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  return buildProtocolExample(name);
 }
 
 /** ランチャーの 1 回の実行の上限（流し直すランチャーは、録った時間を縮めて流す。本物の例の ECU はもっと速い）。 */

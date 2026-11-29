@@ -26,7 +26,7 @@ The front door (`connect()` / `createFront()`) is built directly on `createClien
 | `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
 | `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
 | `types/frameworks/svelte.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
-| `src/testing/index.ts` (repository only) | `@vehicle-sil/gui-client/testing` | Test helpers (`FakeWebSockets`, `FakeHttp`, `gui/protocol/examples/` loaders, `sessionViewFrom`) |
+| `src/testing/index.ts` (repository only) | `@vehicle-sil/gui-client/testing` | Test helpers (`FakeWebSockets`, `FakeHttp`, protocol fixture/example loaders, `sessionViewFrom`) |
 | `src/internal.ts` (repository only) | `@vehicle-sil/gui-client/internal` | **No compatibility guarantee.** Internal classes and parsers; do not use them in apps |
 
 - `testing` and `internal` are not included in the published npm package.
@@ -586,7 +586,7 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 
 The browser tests of the parts need Playwright's Chromium (`npx playwright install --only-shell chromium` in `gui/web`; `scripts/doctor.py` says whether it starts). They run headless; to watch them, run `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` in `gui/web`.
 
-The unit tests feed the examples in `gui/protocol/examples/` instead of building server notifications by hand (`testing/protocol-examples.ts`).
+The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.ts` via `testing/protocol-examples.ts`) instead of building server notifications by hand, and `protocol-contract.spec.ts` cross-checks both those fixtures and the 60 real Python-exported examples against the generated schemas.
 
 ## See also
 

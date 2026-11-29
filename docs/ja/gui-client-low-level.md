@@ -26,7 +26,7 @@
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
 | `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
-| `src/testing/index.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/testing` | テスト用ヘルパー（`FakeWebSockets`、`FakeHttp`、`gui/protocol/examples/` の読み込み、`sessionViewFrom`） |
+| `src/testing/index.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/testing` | テスト用ヘルパー（`FakeWebSockets`、`FakeHttp`、プロトコルフィクスチャ / 例の読み込み、`sessionViewFrom`） |
 | `src/internal.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/internal` | **互換の保証外**。内部のクラスとパーサー。アプリでは使わない |
 
 - `testing` と `internal` は公開 npm パッケージに含まれません。
@@ -586,7 +586,7 @@ throttle.close();
 
 部品の試験には Playwright の Chromium が要ります（`gui/web` で `npx playwright install --only-shell chromium`。起動できるかは `scripts/doctor.py` が答えます）。ヘッドレスで動きます。画面で見るには、`gui/web` で `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` を実行します。
 
-単体テストは、サーバーの通知を作らずに `gui/protocol/examples/` の例を流します（`testing/protocol-examples.ts`）。
+単体テストは、サーバーの通知を手書きせず共通のプロトコルフィクスチャ（`testing/protocol-examples.ts` 経由の `testing/protocol-fixtures.ts`）を流し、`protocol-contract.spec.ts` がフィクスチャと 60 件の Python 実サーバー出力の両方を生成スキーマに対して突き合わせます。
 
 ## 関連するドキュメント
 

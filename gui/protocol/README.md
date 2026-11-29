@@ -910,14 +910,14 @@ Required fields kept even beyond 4 KiB. If these alone exceed 4 KiB, the item is
 - One call reads the participants of all watches whose period has come. Only when a response would not fit the limit and is split does one read issue several calls at once.
 - If the Control Server has not sent its current state 10 seconds after connecting, the server reconnects.
 
-## JSON in `examples/`
+## Generated wire examples
 
-The JSON files in `examples/` are produced and checked by `gui/server/tests/test_protocol_examples.py` against the Events v4 stand-in launcher (`gui/server/tests/stub_launcher.py`, `serve [--once]`) and the contract validator (`gui/server/tests/fake_runtime.py`), alongside the offline-generated `openapi.yaml` and Draft 2020-12 schemas (`schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, `schemas/ws-command-event.schema.json`, and `schemas/cli-json.schema.json`). Export them to `build/gui-protocol/` and verify byte-for-byte determinism offline with `uv run python -m vehicle_sil_gui.openapi --write` and `--check`.
+The 60 canonical HTTP and WebSocket JSON examples referenced in the tables above are not tracked in Git; they are generated and verified live by `gui/server/tests/test_protocol_examples.py` against the Events v4 stand-in launcher (`gui/server/tests/stub_launcher.py`, `serve [--once]`), the contract validator (`gui/server/tests/fake_runtime.py`), Pydantic typed models, and the offline-generated `openapi.yaml` and Draft 2020-12 schemas (`schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, `schemas/ws-command-event.schema.json`, and `schemas/cli-json.schema.json`).
 
-- The files kept are 1–2 per shape, plus those that the documentation and the tests of the screens and the library read. Other cases of the same shape (other error codes, runs that end differently) are checked inside the test, by their error code or how the exchange ends.
-- The test also fails if `examples/` holds a file that the test does not produce.
-- When you change a shape, rewrite the files with `UPDATE_PROTOCOL_EXAMPLES=1 scripts/verify-gui.py --skip-web`, and update the library's types and parsers (`gui/client/src/protocol/`) and their unit tests (which read the same files) to match.
-- Process IDs, times, instances, paths of this computer, and numbers that change with each run are replaced with fixed values (`t_ms` is `seq × 10`, and `"<instance>-<n>"` run IDs are normalized to `"<n>"` in the captured example JSONs).
+- Export the schemas to `build/gui-protocol/` offline with `uv run python -m vehicle_sil_gui.openapi --write` (and check determinism with `--check`).
+- Export the 60 normalized JSON conversation captures to `build/gui-protocol/examples/` with `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py`.
+- `scripts/verify-gui.py` runs both exports and cross-checks all 60 real Python captures and the TypeScript fixtures (`gui/client/src/testing/protocol-fixtures.ts`) against the client library parsers (`gui/client/src/protocol/`) and generated schemas via `npm --prefix gui/web run test:protocol-contract`.
+- Process IDs, times, instances, paths of this computer, and numbers that change with each run are replaced with fixed values (`t_ms` is `seq × 10`, and `"<instance>-<n>"` run IDs are normalized to `"<n>"` in the exported JSON captures).
 
 ## See also
 
