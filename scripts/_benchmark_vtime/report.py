@@ -4,16 +4,18 @@
 from __future__ import annotations
 
 import math
+import os
 import statistics
 from pathlib import Path
 from typing import Any
 
-from . import ModuleContext, default_runtime
+import verify_common
+
+from . import cases
 from .cases import CaseSpec, VerificationError
 
 
-def _percentile(sorted_vals: list[float], p: float, *, ctx: ModuleContext | None = None) -> float:
-    _ = ctx
+def _percentile(sorted_vals: list[float], p: float) -> float:
     if len(sorted_vals) == 1:
         return sorted_vals[0]
     k = (len(sorted_vals) - 1) * p
@@ -28,9 +30,7 @@ def summarize_triple(
     values: list[float],
     *,
     as_int: bool = False,
-    ctx: ModuleContext | None = None,
 ) -> dict[str, int | float]:
-    _ = ctx
     med = statistics.median(values)
     lo = min(values)
     hi = max(values)
@@ -39,11 +39,10 @@ def summarize_triple(
     return {"median": round(float(med), 3), "min": round(float(lo), 3), "max": round(float(hi), 3)}
 
 
-def summarize_with_iqr(values: list[float], *, ctx: ModuleContext | None = None) -> dict[str, float]:
-    rt = ctx or default_runtime()
+def summarize_with_iqr(values: list[float]) -> dict[str, float]:
     ordered = sorted(float(v) for v in values)
-    q1 = rt._percentile(ordered, 0.25)
-    q3 = rt._percentile(ordered, 0.75)
+    q1 = _percentile(ordered, 0.25)
+    q3 = _percentile(ordered, 0.75)
     return {
         "median": round(float(statistics.median(ordered)), 3),
         "min": round(ordered[0], 3),
@@ -52,27 +51,25 @@ def summarize_with_iqr(values: list[float], *, ctx: ModuleContext | None = None)
     }
 
 
-def summarize_optional_cpu(records: list[dict[str, Any]], *, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    rt = ctx or default_runtime()
+def summarize_optional_cpu(records: list[dict[str, Any]]) -> dict[str, Any]:
     if all(r["status"] == "available" and r["total_ms"] is not None for r in records):
         vals = [float(r["total_ms"]) for r in records]
-        return {"status": "available", **rt.summarize_triple(vals)}
+        return {"status": "available", **summarize_triple(vals)}
     return {"status": "unavailable", "median": None, "min": None, "max": None}
 
 
-def summarize_control_metrics(records: list[dict[str, Any]], *, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    rt = ctx or default_runtime()
+def summarize_control_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     if all(r["status"] == "available" and r["counters"] is not None for r in records):
         return {
             "status": "available",
             "scope": "cumulative_hub_transport_lifetime",
-            "handler_time_ns": rt.summarize_triple([r["counters"]["handler_time_ns"] for r in records], as_int=True),
-            "max_handler_time_ns": rt.summarize_triple(
+            "handler_time_ns": summarize_triple([r["counters"]["handler_time_ns"] for r in records], as_int=True),
+            "max_handler_time_ns": summarize_triple(
                 [r["counters"]["max_handler_time_ns"] for r in records], as_int=True
             ),
-            "messages": rt.summarize_triple([r["counters"]["messages"] for r in records], as_int=True),
-            "bytes": rt.summarize_triple([r["counters"]["bytes"] for r in records], as_int=True),
-            "handler_calls": rt.summarize_triple([r["counters"]["handler_calls"] for r in records], as_int=True),
+            "messages": summarize_triple([r["counters"]["messages"] for r in records], as_int=True),
+            "bytes": summarize_triple([r["counters"]["bytes"] for r in records], as_int=True),
+            "handler_calls": summarize_triple([r["counters"]["handler_calls"] for r in records], as_int=True),
         }
     status = "not_requested" if all(r["status"] == "not_requested" for r in records) else "unavailable"
     return {
@@ -94,11 +91,8 @@ def build_case_report(
     warmup_records: list[dict[str, Any]],
     measured_records: list[dict[str, Any]],
     last_ecu_summaries: dict[str, dict[str, Any]],
-    *,
-    ctx: ModuleContext | None = None,
 ) -> dict[str, Any]:
     """Assemble one case report and assert cross-iteration bit-exact determinism."""
-    rt = ctx or default_runtime()
     all_records = [*warmup_records, *measured_records]
     if not measured_records:
         raise VerificationError(f"{case.case_id}: no measured iterations recorded")
@@ -160,17 +154,17 @@ def build_case_report(
         "workload": {
             "speed": "max",
             "time_step_ms_configured": None,
-            "time_step_ms_resolved": rt.case_time_step_ms(case),
+            "time_step_ms_resolved": cases.case_time_step_ms(case),
             "warmup_sim_ms": warmup_ms,
             "measure_sim_ms": measure_ms,
             "tail_sim_ms": tail_ms,
             "stop_at_ms": stop_at_ms,
             "declared_vars_per_ecu": case.declared_vars,
-            "wire_vars_per_ecu": case.declared_vars + rt.BUILTIN_PEER_VARS,
+            "wire_vars_per_ecu": case.declared_vars + cases.BUILTIN_PEER_VARS,
             "step_work": case.step_work,
             "scenario": "deterministic_probe" if case.with_scenario else None,
             "communication_load": {
-                "can_network": rt.CAN_NETWORK_NAME,
+                "can_network": cases.CAN_NETWORK_NAME,
                 "can_simulation_mode": "silkit_trivial",
                 "network_simulator": None,
                 "can_tx_frames_per_sim_s": round(can_tx_per_s, 3),
@@ -193,11 +187,11 @@ def build_case_report(
         "iterations": measured_records,
         "summary": {
             "iteration_count": len(measured_records),
-            "steady_state_wall_ms": rt.summarize_with_iqr(wall_vals),
-            "virtual_to_realtime_ratio": rt.summarize_triple(ratio_vals),
-            "ecu_steady_state_cpu_ms": rt.summarize_optional_cpu(ecu_cpu_recs),
-            "launcher_tree_cpu_ms": rt.summarize_optional_cpu(tree_cpu_recs),
-            "control_transport_metrics": rt.summarize_control_metrics(cm_recs),
+            "steady_state_wall_ms": summarize_with_iqr(wall_vals),
+            "virtual_to_realtime_ratio": summarize_triple(ratio_vals),
+            "ecu_steady_state_cpu_ms": summarize_optional_cpu(ecu_cpu_recs),
+            "launcher_tree_cpu_ms": summarize_optional_cpu(tree_cpu_recs),
+            "control_transport_metrics": summarize_control_metrics(cm_recs),
             "determinism": {
                 "all_iterations_identical": True,
                 "output_sha256": ref_out,
@@ -207,8 +201,7 @@ def build_case_report(
     }
 
 
-def _print_summary(report: dict[str, Any], out_path: Path, *, ctx: ModuleContext | None = None) -> None:
-    rt = ctx or default_runtime()
+def _print_summary(report: dict[str, Any], out_path: Path) -> None:
     build = report["provenance"]["build"]
     launch_flags = build["targets"]["vehicle_sil_launch"]
     print(
@@ -234,14 +227,13 @@ def _print_summary(report: dict[str, Any], out_path: Path, *, ctx: ModuleContext
             f"{ratio['median']:.1f}x RT), ecu_cpu={ecu_cpu_str}, control_metrics={cm_str}, "
             f"sha256={s['determinism']['output_sha256'][:12]}.. [verified]"
         )
-    print(f"  report: {rt.verify_common.rel(out_path.resolve(), rt.ROOT)}")
+    print(f"  report: {verify_common.rel(out_path.resolve(), cases.ROOT)}")
 
 
-def schema_ref_for_output(out_path: Path, *, ctx: ModuleContext | None = None) -> str:
-    rt = ctx or default_runtime()
-    schema_target = rt.ROOT / "schema" / "benchmark-report.schema.json"
+def schema_ref_for_output(out_path: Path) -> str:
+    schema_target = cases.ROOT / "schema" / "benchmark-report.schema.json"
     try:
-        return rt.Path(rt.os.path.relpath(schema_target, out_path.parent)).as_posix()
+        return Path(os.path.relpath(schema_target, out_path.parent)).as_posix()
     except ValueError:
         return schema_target.as_posix()
 

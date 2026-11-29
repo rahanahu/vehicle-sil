@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from . import ModuleContext, default_runtime
+from . import cases
 
 _COMPILER_BASENAME_RE = re.compile(
     r"^(?:[a-z0-9][a-z0-9_+.-]*-)?"
@@ -20,8 +21,7 @@ _COMPILER_BASENAME_RE = re.compile(
 _CCACHE_VALUE_FLAGS = frozenset({"-o", "--set-config", "--config-path"})
 
 
-def _empty_target_flags(*, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    _ = ctx
+def _empty_target_flags() -> dict[str, Any]:
     return {
         "compiler_id": None,
         "compiler_version": None,
@@ -34,8 +34,7 @@ def _empty_target_flags(*, ctx: ModuleContext | None = None) -> dict[str, Any]:
     }
 
 
-def _strip_matching_quotes(tok: str, *, ctx: ModuleContext | None = None) -> str:
-    _ = ctx
+def _strip_matching_quotes(tok: str) -> str:
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
         return tok[1:-1]
     return tok
@@ -45,10 +44,8 @@ def _split_windows_cmd_tokens(
     cmd: str,
     *,
     reject_shell_ops: bool = False,
-    ctx: ModuleContext | None = None,
 ) -> list[str]:
     """Split a Windows command line / response file honoring mid-token quotes and \\\" escapes."""
-    _ = ctx
     tokens: list[str] = []
     buf: list[str] = []
     in_quote = False
@@ -95,16 +92,14 @@ def _split_windows_cmd_tokens(
     return tokens
 
 
-def _split_cmd_tokens(cmd: str, windows: bool, *, ctx: ModuleContext | None = None) -> list[str]:
-    rt = ctx or default_runtime()
+def _split_cmd_tokens(cmd: str, windows: bool) -> list[str]:
     if windows:
-        return rt._split_windows_cmd_tokens(cmd)
+        return _split_windows_cmd_tokens(cmd)
     return shlex.split(cmd, posix=True)
 
 
-def _validate_posix_shell_command(cmd: str, *, ctx: ModuleContext | None = None) -> None:
+def _validate_posix_shell_command(cmd: str) -> None:
     """Reject unquoted shell operators/newlines and unescaped POSIX expansions before quote stripping."""
-    _ = ctx
     in_single = False
     in_double = False
     i = 0
@@ -156,17 +151,15 @@ def _validate_posix_shell_command(cmd: str, *, ctx: ModuleContext | None = None)
         raise ValueError("No closing quotation")
 
 
-def _split_cc_command(cmd: str, windows: bool, *, ctx: ModuleContext | None = None) -> list[str]:
+def _split_cc_command(cmd: str, windows: bool) -> list[str]:
     """Split a compile_commands.json command string, failing closed on shell operators/expansions."""
-    rt = ctx or default_runtime()
     if windows:
-        return rt._split_windows_cmd_tokens(cmd, reject_shell_ops=True)
-    rt._validate_posix_shell_command(cmd)
+        return _split_windows_cmd_tokens(cmd, reject_shell_ops=True)
+    _validate_posix_shell_command(cmd)
     return shlex.split(cmd, posix=True)
 
 
-def _is_existing_dir(path: Path | None, *, ctx: ModuleContext | None = None) -> bool:
-    _ = ctx
+def _is_existing_dir(path: Path | None) -> bool:
     if path is None:
         return False
     try:
@@ -180,38 +173,36 @@ def _resolve_path_in_dir(
     path_str: str,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> Path | None:
-    rt = ctx or default_runtime()
     if not path_str or "\x00" in path_str:
         return None
     if windows:
         win_p = PureWindowsPath(path_str)
         if win_p.is_absolute():
-            return rt.Path(path_str)
+            return Path(path_str)
         if win_p.drive:
             return None
         if path_str.startswith("\\"):
-            if rt.os.name == "nt" and rt._is_existing_dir(base_dir):
+            if os.name == "nt" and _is_existing_dir(base_dir):
                 assert base_dir is not None
                 return base_dir / path_str
             return None
         if path_str.startswith("/"):
-            if rt.os.name == "nt":
-                if rt._is_existing_dir(base_dir):
+            if os.name == "nt":
+                if _is_existing_dir(base_dir):
                     assert base_dir is not None
                     return base_dir / path_str
                 return None
-            return rt.Path(path_str)
-        if not rt._is_existing_dir(base_dir):
+            return Path(path_str)
+        if not _is_existing_dir(base_dir):
             return None
         assert base_dir is not None
-        rel = path_str.replace("\\", "/") if rt.os.name != "nt" else path_str
+        rel = path_str.replace("\\", "/") if os.name != "nt" else path_str
         return base_dir / rel
-    p = rt.Path(path_str)
+    p = Path(path_str)
     if PurePosixPath(path_str).is_absolute() or p.is_absolute():
         return p
-    if not rt._is_existing_dir(base_dir):
+    if not _is_existing_dir(base_dir):
         return None
     assert base_dir is not None
     return base_dir / p
@@ -221,27 +212,24 @@ def _validate_entry_dir(
     raw_dir: Any,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> Path | None:
-    rt = ctx or default_runtime()
     if not isinstance(raw_dir, str):
         return None
     if not raw_dir.strip() or "\x00" in raw_dir:
         return None
     if windows:
         if PureWindowsPath(raw_dir).is_absolute():
-            return rt.Path(raw_dir)
-        if rt.os.name != "nt" and rt.Path(raw_dir).is_absolute():
-            return rt.Path(raw_dir)
+            return Path(raw_dir)
+        if os.name != "nt" and Path(raw_dir).is_absolute():
+            return Path(raw_dir)
         return None
-    p = rt.Path(raw_dir)
+    p = Path(raw_dir)
     if not (PurePosixPath(raw_dir).is_absolute() or p.is_absolute()):
         return None
     return p
 
 
-def _read_response_file_text(rsp_path: Path, *, ctx: ModuleContext | None = None) -> str:
-    _ = ctx
+def _read_response_file_text(rsp_path: Path) -> str:
     raw = rsp_path.read_bytes()
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw.decode("utf-16")
@@ -256,14 +244,11 @@ def _uses_windows_rsp_quoting(
     compiler_path: str | None,
     compiler_id: str | None,
     windows: bool,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> bool:
-    rt = ctx or default_runtime()
     if not windows:
         return False
     if compiler_path:
-        base = rt._strip_matching_quotes(compiler_path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+        base = _strip_matching_quotes(compiler_path).replace("\\", "/").rsplit("/", 1)[-1].lower()
         if base.endswith(".exe"):
             base = base[:-4]
         if base in ("cl", "clang-cl") or base.endswith(("-cl", "_cl")):
@@ -281,13 +266,11 @@ def _is_literal_at_argument(
     base_dir: Path | None,
     *,
     windows: bool = False,
-    ctx: ModuleContext | None = None,
 ) -> bool:
-    rt = ctx or default_runtime()
     if prev_tok == "-Xlinker" and tok.startswith(("@loader_path", "@executable_path", "@rpath")):
         return True
-    lit_str = rt._strip_matching_quotes(tok)
-    lit_path = rt._resolve_path_in_dir(base_dir, lit_str, windows=windows)
+    lit_str = _strip_matching_quotes(tok)
+    lit_path = _resolve_path_in_dir(base_dir, lit_str, windows=windows)
     if lit_path is None:
         return False
     try:
@@ -303,9 +286,7 @@ def _expand_response_files(
     depth: int = 0,
     *,
     rsp_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> tuple[list[str], list[str]]:
-    rt = ctx or default_runtime()
     use_win_rsp = windows if rsp_windows is None else rsp_windows
     if depth >= 4:
         unreadable = [tok for tok in tokens if tok.startswith("@") and len(tok) > 1]
@@ -315,14 +296,14 @@ def _expand_response_files(
     prev_tok: str | None = None
     for tok in tokens:
         if tok.startswith("@") and len(tok) > 1:
-            rsp_str = rt._strip_matching_quotes(tok[1:])
-            rsp_path = rt._resolve_path_in_dir(base_dir, rsp_str, windows=windows)
+            rsp_str = _strip_matching_quotes(tok[1:])
+            rsp_path = _resolve_path_in_dir(base_dir, rsp_str, windows=windows)
             if rsp_path is not None:
                 try:
                     if rsp_path.is_file():
-                        rsp_text = rt._read_response_file_text(rsp_path)
-                        rsp_tokens = rt._split_cmd_tokens(rsp_text, use_win_rsp)
-                        nested_out, nested_unreadable = rt._expand_response_files(
+                        rsp_text = _read_response_file_text(rsp_path)
+                        rsp_tokens = _split_cmd_tokens(rsp_text, use_win_rsp)
+                        nested_out, nested_unreadable = _expand_response_files(
                             rsp_tokens, base_dir, windows, depth + 1, rsp_windows=use_win_rsp
                         )
                         out.extend(nested_out)
@@ -334,7 +315,7 @@ def _expand_response_files(
                     out.append(tok)
                     prev_tok = tok
                     continue
-            if rt._is_literal_at_argument(tok, prev_tok, rsp_path, base_dir, windows=windows):
+            if _is_literal_at_argument(tok, prev_tok, rsp_path, base_dir, windows=windows):
                 out.append(tok)
                 prev_tok = tok
                 continue
@@ -344,9 +325,8 @@ def _expand_response_files(
     return out, unreadable
 
 
-def parse_flag_tokens(tokens: list[str], *, ctx: ModuleContext | None = None) -> dict[str, Any]:
+def parse_flag_tokens(tokens: list[str]) -> dict[str, Any]:
     """Extract optimization, codegen/define, sanitizer, and NDEBUG facts from compiler tokens."""
-    _ = ctx
     opt_flags: list[str] = []
     codegen: list[str] = []
     active_sanitizers: list[tuple[str, str]] = []
@@ -391,9 +371,7 @@ def _is_plausible_compiler_token(
     tok: str,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> bool:
-    _ = ctx
     if not tok or tok != tok.strip() or "\x00" in tok:
         return False
     if tok[0] in ('"', "'") or tok[-1] in ('"', "'"):
@@ -422,9 +400,7 @@ def _resolve_compiler_path(
     effective_dir: Path | None,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> str | None:
-    rt = ctx or default_runtime()
     if not compiler_path or "\x00" in compiler_path:
         return None
     has_sep = "/" in compiler_path or (windows and "\\" in compiler_path)
@@ -434,9 +410,9 @@ def _resolve_compiler_path(
     if windows:
         if PureWindowsPath(compiler_path).is_absolute():
             return compiler_path
-    elif PurePosixPath(compiler_path).is_absolute() or rt.Path(compiler_path).is_absolute():
+    elif PurePosixPath(compiler_path).is_absolute() or Path(compiler_path).is_absolute():
         return compiler_path
-    resolved = rt._resolve_path_in_dir(effective_dir, compiler_path, windows=windows)
+    resolved = _resolve_path_in_dir(effective_dir, compiler_path, windows=windows)
     if resolved is None:
         return None
     return str(resolved)
@@ -446,17 +422,14 @@ def _compiler_identity_key(
     compiler_path: str,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> PurePosixPath | PureWindowsPath:
-    _ = ctx
     if windows:
         return PureWindowsPath(compiler_path)
     return PurePosixPath(compiler_path)
 
 
-def _parse_env_args(tokens: list[str], i: int, *, ctx: ModuleContext | None = None) -> tuple[int, str | None] | None:
+def _parse_env_args(tokens: list[str], i: int) -> tuple[int, str | None] | None:
     """Parse simple unambiguous env options and assignments; fail closed on anything else."""
-    _ = ctx
     chdir_target: str | None = None
     while i < len(tokens):
         tok = tokens[i]
@@ -501,9 +474,8 @@ def _parse_env_args(tokens: list[str], i: int, *, ctx: ModuleContext | None = No
     return i, chdir_target
 
 
-def _parse_cmake_env_args(tokens: list[str], i: int, *, ctx: ModuleContext | None = None) -> int | None:
+def _parse_cmake_env_args(tokens: list[str], i: int) -> int | None:
     """Parse `cmake -E env` options and assignments; return next_index or None."""
-    _ = ctx
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--":
@@ -532,10 +504,8 @@ def _resolve_compiler_invocation(
     base_dir: Path | None,
     *,
     windows: bool,
-    ctx: ModuleContext | None = None,
 ) -> tuple[str | None, int, Path | None]:
     """Peel known compiler wrappers, track effective working directory, and validate compiler token."""
-    rt = ctx or default_runtime()
     if not tokens or any("\x00" in tok for tok in tokens):
         return None, len(tokens), None
     effective_dir = base_dir
@@ -549,7 +519,7 @@ def _resolve_compiler_invocation(
             if i + 2 < len(tokens) and tokens[i + 1] == "-E":
                 subcmd = tokens[i + 2].lower()
                 if subcmd == "env":
-                    next_i = rt._parse_cmake_env_args(tokens, i + 3)
+                    next_i = _parse_cmake_env_args(tokens, i + 3)
                     if next_i is None:
                         return None, len(tokens), None
                     i = next_i
@@ -557,7 +527,7 @@ def _resolve_compiler_invocation(
                 if subcmd == "chdir":
                     if i + 4 >= len(tokens):
                         return None, len(tokens), None
-                    new_dir = rt._resolve_path_in_dir(effective_dir, tokens[i + 3], windows=windows)
+                    new_dir = _resolve_path_in_dir(effective_dir, tokens[i + 3], windows=windows)
                     if new_dir is None:
                         return None, len(tokens), None
                     effective_dir = new_dir
@@ -565,18 +535,18 @@ def _resolve_compiler_invocation(
                     continue
             return None, len(tokens), None
         if base == "env":
-            parsed_env = rt._parse_env_args(tokens, i + 1)
+            parsed_env = _parse_env_args(tokens, i + 1)
             if parsed_env is None:
                 return None, len(tokens), None
             next_i, chdir_target = parsed_env
             if chdir_target is not None:
-                new_dir = rt._resolve_path_in_dir(effective_dir, chdir_target, windows=windows)
+                new_dir = _resolve_path_in_dir(effective_dir, chdir_target, windows=windows)
                 if new_dir is None:
                     return None, len(tokens), None
                 effective_dir = new_dir
             i = next_i
             continue
-        if base in rt.COMPILER_WRAPPERS:
+        if base in cases.COMPILER_WRAPPERS:
             i += 1
             if base == "ccache":
                 while i < len(tokens):
@@ -606,11 +576,11 @@ def _resolve_compiler_invocation(
                 elif i < len(tokens) and tokens[i].startswith("-"):
                     return None, len(tokens), None
             continue
-        if not rt._is_plausible_compiler_token(tok, windows=windows):
+        if not _is_plausible_compiler_token(tok, windows=windows):
             return None, len(tokens), None
         if i + 1 >= len(tokens):
             return None, len(tokens), None
-        resolved_compiler = rt._resolve_compiler_path(tok, effective_dir, windows=windows)
+        resolved_compiler = _resolve_compiler_path(tok, effective_dir, windows=windows)
         if resolved_compiler is None:
             return None, len(tokens), None
         return resolved_compiler, i + 1, effective_dir
@@ -620,17 +590,14 @@ def _resolve_compiler_invocation(
 def _compiler_banner(
     compiler_path: str | None,
     cache: dict[str, str | None],
-    *,
-    ctx: ModuleContext | None = None,
 ) -> str | None:
-    rt = ctx or default_runtime()
     if not compiler_path:
         return None
     if compiler_path in cache:
         return cache[compiler_path]
     banner: str | None = None
     try:
-        proc = rt.subprocess.run(
+        proc = subprocess.run(
             [compiler_path, "--version"],
             capture_output=True,
             text=True,
@@ -653,10 +620,7 @@ def _compiler_banner(
 
 def _read_cmake_cxx_compiler_info(
     build_dir: Path,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> tuple[str | None, str | None]:
-    _ = ctx
     compiler_id: str | None = None
     compiler_version: str | None = None
     cmake_files = build_dir / "CMakeFiles"

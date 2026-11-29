@@ -302,48 +302,51 @@ def test_schemas(tmp: Path) -> None:
 
     # What the tools archive must hold (package.py verify looks for these) covers every schema staged for the
     # template, so that none of a project's copies stays at the old version.
-    package = package_module()
-    template = set(package.TEMPLATE_SCHEMAS)
-    packaged = set(re.findall(r'"schema/([a-z_-]+\.schema\.json)"', PACKAGE.read_text(encoding="utf-8")))
+    pkg_common, pkg_tools, _ = package_modules()
+    template = set(pkg_common.TEMPLATE_SCHEMAS)
+    packaged = {Path(rel).name for rel in pkg_common.ARCHIVE_SCHEMAS}
     check(template and template <= packaged,
           f"every schema of TEMPLATE_SCHEMAS is in the tools archive's schema/ (only in the template: "
-          f"{sorted(template - packaged)}): add it to the tools archive in scripts/package.py (tools and verify)")
+          f"{sorted(template - packaged)}): add it to ARCHIVE_SCHEMAS in scripts/_package/common.py")
     staged = tmp / "staged-template"
-    package.copy_template(staged)
+    pkg_tools.copy_template(staged)
     staged_names = {p.name for p in (staged / "schema").iterdir()} if (staged / "schema").is_dir() else set()
     check(staged_names == template,
           f"copy_template() stages exactly TEMPLATE_SCHEMAS ({sorted(staged_names)} != {sorted(template)})")
-    for name, source in package.TEMPLATE_SCHEMAS.items():
+    for name, source in pkg_common.TEMPLATE_SCHEMAS.items():
         check((staged / "schema" / name).read_bytes() == source.read_bytes(),
               f"copy_template() schema/{name} matches canonical source {source}")
 
 
-def package_module():
-    """scripts/package.py as a module."""
-    spec = importlib.util.spec_from_file_location("package", PACKAGE)
-    package = importlib.util.module_from_spec(spec)
-    # package.py imports the modules next to it (as a script, its directory is on the path).
-    sys.path.insert(0, str(PACKAGE.parent))
+def package_modules():
+    """scripts/_package/{common,tools,version} modules."""
+    scripts_dir = str(PACKAGE.parent)
+    added = scripts_dir not in sys.path
+    if added:
+        sys.path.insert(0, scripts_dir)
     try:
-        spec.loader.exec_module(package)
+        from _package import common as pkg_common
+        from _package import tools as pkg_tools
+        from _package import version as pkg_version
     finally:
-        sys.path.remove(str(PACKAGE.parent))
-    return package
+        if added and scripts_dir in sys.path:
+            sys.path.remove(scripts_dir)
+    return pkg_common, pkg_tools, pkg_version
 
 
 def test_timeline_page() -> None:
     """The tools archive has the files of the timeline page that the packaged GUI server looks for."""
-    package = package_module()
+    pkg_common, _, _ = package_modules()
     spec = importlib.util.spec_from_file_location(
         "timelines", ROOT / "gui" / "server" / "src" / "vehicle_sil_gui" / "timelines.py")
     timelines = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(timelines)
     served = {name for name, _ in timelines.PAGE_FILES.values()}
-    check(set(package.TIMELINE_PAGE) == served,
-          f"package.py's TIMELINE_PAGE {sorted(package.TIMELINE_PAGE)} is what the GUI server serves "
-          f"({sorted(served)}): add the page's files to TIMELINE_PAGE in scripts/package.py")
+    check(set(pkg_common.TIMELINE_PAGE) == served,
+          f"package's TIMELINE_PAGE {sorted(pkg_common.TIMELINE_PAGE)} is what the GUI server serves "
+          f"({sorted(served)}): add the page's files to TIMELINE_PAGE in scripts/_package/common.py")
     built_only = {"vehicle-sil-timeline.js"}
-    missing = [name for name in package.TIMELINE_PAGE if name not in built_only and not (ROOT / "gui" / "timeline" / name).is_file()]
+    missing = [name for name in pkg_common.TIMELINE_PAGE if name not in built_only and not (ROOT / "gui" / "timeline" / name).is_file()]
     check(not missing, f"gui/timeline has every source file of TIMELINE_PAGE (missing: {missing})")
     check((ROOT / "gui" / "timeline" / "build.mjs").is_file(), "gui/timeline/build.mjs builds vehicle-sil-timeline.js")
 
@@ -359,7 +362,9 @@ def test_version() -> None:
 def test_prerelease(tmp: Path) -> None:
     """The full version of CMakeLists.txt (project VERSION and VEHICLE_SIL_VERSION_PRERELEASE), and the versions that
     the template's README names: 0.2.0-rc.1 is one version, not also 0.2.0."""
-    package = package_module()
+    from unittest import mock
+
+    pkg_common, _, pkg_version = package_modules()
     project = "project(\n  vehicle_sil\n  VERSION 0.2.0\n  LANGUAGES C CXX)\n"
     cases = [  # (CMakeLists.txt, the full version, or what the refusal says)
         (project + 'set(VEHICLE_SIL_VERSION_PRERELEASE "rc.1")\n', "0.2.0-rc.1"),
@@ -370,22 +375,18 @@ def test_prerelease(tmp: Path) -> None:
         (project + 'set(VEHICLE_SIL_VERSION_PRERELEASE "rc.01")\n', 'is "rc.01": write rc.<n>'),  # SemVer
         (project, 'no set(VEHICLE_SIL_VERSION_PRERELEASE "...")'),
     ]
-    root = package.ROOT
-    package.ROOT = tmp
-    try:
+    with mock.patch.object(pkg_common, "ROOT", tmp):
         for text, want in cases:
             (tmp / "CMakeLists.txt").write_text(text, encoding="utf-8")
             try:
-                got = package.project_version()
-            except package.Usage as e:
+                got = pkg_version.project_version()
+            except pkg_common.Usage as e:
                 got = f"refused: {e}"
             if want.startswith(("0", "1")):
                 check(got == want, f"project_version of {text.splitlines()[-1]!r}: {want} ({got})")
             else:
                 check(got.startswith("refused") and want in got,
                       f"project_version of {text.splitlines()[-1]!r}: refused with {want!r} ({got})")
-    finally:
-        package.ROOT = root
     # Each place that names the version is checked: another version there is a problem that names the file.
     # Root pyproject.toml (vehicle-sil-dev) is development-only and excluded from version checks.
     places = ["gui/server/pyproject.toml", "python/pyproject.toml",
@@ -397,22 +398,19 @@ def test_prerelease(tmp: Path) -> None:
     for name in ["CMakeLists.txt", "CHANGELOG.md", "pyproject.toml", *places]:
         (copy / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, copy / name)
-    package.ROOT = copy
-    try:
+    with mock.patch.object(pkg_common, "ROOT", copy):
         root_py_text = (copy / "pyproject.toml").read_text(encoding="utf-8")
         (copy / "pyproject.toml").write_text(root_py_text.replace('version = "0.0.0"', 'version = "9.8.7"'), encoding="utf-8")
-        root_py_got = [x for x in package.version_problems(VERSION) if not x.startswith("CHANGELOG.md")]
+        root_py_got = [x for x in pkg_version.version_problems(VERSION) if not x.startswith("CHANGELOG.md")]
         (copy / "pyproject.toml").write_text(root_py_text, encoding="utf-8")
         check(root_py_got == [], f"version_problems ignores root pyproject.toml ({root_py_got})")
         for name in places:
             text = (copy / name).read_text(encoding="utf-8")
             (copy / name).write_text(text.replace(VERSION, "9.8.7"), encoding="utf-8")
-            got = [x for x in package.version_problems(VERSION) if not x.startswith("CHANGELOG.md")]
+            got = [x for x in pkg_version.version_problems(VERSION) if not x.startswith("CHANGELOG.md")]
             (copy / name).write_text(text, encoding="utf-8")
             check(len(got) == 1 and name.split("/")[-1] in got[0] and "9.8.7" in got[0],
                   f"version_problems: 9.8.7 in {name} is a problem that names it ({got})")
-    finally:
-        package.ROOT = root
 
     # The release workflow's check of the tag (version --expect) with a pre-release version: every place names
     # 0.2.0-rc.1, and the heading has the date of the tagged commit.
@@ -428,24 +426,21 @@ def test_prerelease(tmp: Path) -> None:
         (dated, "v0.2.0-rc.2", 1, "the tag is v0.2.0-rc.2"),
         (dated.replace("2026-02-03", "Unreleased"), "v0.2.0-rc.1", 1, 'write the release date in its place'),
     ]
-    package.ROOT = rc
-    try:
+    with mock.patch.object(pkg_common, "ROOT", rc):
         for changelog, tag, code, want in tags:
             (rc / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                got = package.version_command(argparse.Namespace(expect=tag))
+                got = pkg_version.version_command(argparse.Namespace(expect=tag))
             check(got == code and want in out.getvalue() + err.getvalue(),
                   f"version --expect {tag} ({changelog.splitlines()[2]!r}): exit code {code}, says {want!r} "
                   f"({got}: {out.getvalue()} {err.getvalue()})")
-    finally:
-        package.ROOT = root
 
     text = ("Download `vehicle-sil-template-0.2.0-rc.1.zip`, extract it to `tools/vehicle-sil-tools-0.2.0-rc.1-<OS>/`; "
             "see https://example.invalid/blob/v0.2.0-rc.1/docs. It is 0.2.0-rc.1.")
-    check(package.text_versions(text) == {"0.2.0-rc.1"},
-          f"a README that names 0.2.0-rc.1 names no other version ({package.text_versions(text)})")
-    check(package.text_versions("from 0.1.0 to 0.2.0-rc.2 and 0.2.0, in v0.2.0.zip") == {"0.1.0", "0.2.0-rc.2", "0.2.0"},
+    check(pkg_version.text_versions(text) == {"0.2.0-rc.1"},
+          f"a README that names 0.2.0-rc.1 names no other version ({pkg_version.text_versions(text)})")
+    check(pkg_version.text_versions("from 0.1.0 to 0.2.0-rc.2 and 0.2.0, in v0.2.0.zip") == {"0.1.0", "0.2.0-rc.2", "0.2.0"},
           "the other versions that a README names are found, with and without a pre-release part")
 
 
@@ -467,7 +462,7 @@ def test_prerelease_flag() -> None:
 
 def test_changelog() -> None:
     """The CHANGELOG.md heading of a version (Keep a Changelog), and the release notes that release.yml cuts."""
-    package = package_module()
+    _, _, pkg_version = package_modules()
     head = "# Changelog\n\nIntro.\n\n"
     body = "The first version.\n\n### Added\n\n#### Launcher\n\n- a\n\n### Fixed\n\n- b\n"
     older = "\n## [0.0.9] - 2026-01-02\n\n### Added\n\n- old\n"
@@ -485,18 +480,18 @@ def test_changelog() -> None:
         (head, False, 'no heading "## [0.1.0] - Unreleased"'),
     ]
     for text, release, want in cases:
-        got = package.changelog_problems(text, "0.1.0", release)
+        got = pkg_version.changelog_problems(text, "0.1.0", release)
         first = text.splitlines()[4] if len(text.splitlines()) > 4 else "(no heading)"
         if want is None:
             check(got == [], f"changelog {first!r} (release {release}): accepted ({got})")
         else:
             check(len(got) == 1 and want in got[0], f"changelog {first!r} (release {release}): refused with {want!r} ({got})")
     pre = head + "## [0.2.0-rc.1] - Unreleased\n\n" + body + "\n## [0.2.0] - 2026-02-03\n\n- later\n"
-    check(package.changelog_problems(pre, "0.2.0-rc.1") == [], "changelog: the heading of a pre-release is accepted")
-    check(any('no heading "## [0.2.0] - Unreleased"' in x for x in package.changelog_problems(
+    check(pkg_version.changelog_problems(pre, "0.2.0-rc.1") == [], "changelog: the heading of a pre-release is accepted")
+    check(any('no heading "## [0.2.0] - Unreleased"' in x for x in pkg_version.changelog_problems(
               head + "## [0.2.0-rc.1] - Unreleased\n\n" + body, "0.2.0")),
           "changelog: the heading of 0.2.0-rc.1 is not that of 0.2.0")
-    check(package.changelog_problems((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), VERSION) == [],
+    check(pkg_version.changelog_problems((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), VERSION) == [],
           "CHANGELOG.md has the heading of the version")
 
     # The release notes: the awk program of release.yml on a made-up CHANGELOG.md.

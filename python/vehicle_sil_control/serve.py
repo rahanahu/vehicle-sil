@@ -22,7 +22,6 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -33,10 +32,13 @@ from .protocol import (
     MAX_COMMAND_ID,
     MAX_COMMAND_LINE,
     REASON_TRACE_ENABLED,
-    REQUEST_VERSION,
     encode_ndjson,
+    serve_prepare_command,
+    serve_run_command,
+    stop_command_line,
     validate_name_sequence,
     validate_record_after_fail_ms,
+    write_request_file,
 )
 
 if TYPE_CHECKING:
@@ -96,10 +98,6 @@ class RunHandle:
 
     @property
     def id(self) -> str:
-        return self._id
-
-    @property
-    def run_id(self) -> str:
         return self._id
 
     @property
@@ -180,14 +178,12 @@ class RunHandle:
         with self._serve._changed:
             if self._result_event is not None or self._serve._ended:
                 return
-        payload: Dict[str, Any] = {"command": "stop", "run": self._id}
-        if force is not None:
-            payload["force"] = force
-        if id is not None:
-            payload["id"] = id
-        line_bytes = _encode_ndjson(payload)
         try:
-            self._serve._write_line(line_bytes)
+            wire = stop_command_line(self._id, force=force, command_id=id)
+        except (TypeError, ValueError) as exc:
+            raise ServeError(f"invalid command payload: {exc}") from exc
+        try:
+            self._serve._write_wire(wire)
         except ServeError:
             pass
 
@@ -602,8 +598,7 @@ class Serve:
             self._pending[cmd_id] = slot
             return slot
 
-    def _write_line(self, line_bytes: bytes) -> None:
-        wire = line_bytes + b"\n"
+    def _write_wire(self, wire: bytes) -> None:
         write_exc: Optional[Exception] = None
         with self._write_lock:
             if self._process.stdin is None or self._process.stdin.closed:
@@ -619,6 +614,9 @@ class Serve:
             with self._changed:
                 suffix = self._exit_context_locked() if not self._closed else ""
             raise ServeError(f"cannot write command to vehicle_sil_launch serve: {write_exc}{suffix}") from write_exc
+
+    def _write_line(self, line_bytes: bytes) -> None:
+        self._write_wire(line_bytes + b"\n")
 
     def _unlink_temp(self, path: Optional[str]) -> None:
         if path is None:
@@ -651,22 +649,22 @@ class Serve:
         with self._changed:
             cmd_id = self._next_command_id() if id is None else id
 
-        payload: Dict[str, Any] = {"command": "prepare", "id": cmd_id}
-        if variant is not None:
-            payload["variant"] = variant
-        if disable_list:
-            payload["disable"] = disable_list
-        if enable_list:
-            payload["enable"] = enable_list
-        if manual_list:
-            payload["manual"] = manual_list
-        line_bytes = _encode_ndjson(payload)
-        if len(line_bytes) > MAX_COMMAND_LINE:
+        try:
+            wire = serve_prepare_command(
+                variant=variant,
+                disable=disable_list,
+                enable=enable_list,
+                manual=manual_list,
+                command_id=cmd_id,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ServeError(f"invalid command payload: {exc}") from exc
+        if len(wire) - 1 > MAX_COMMAND_LINE:
             raise ServeError("prepare command exceeds 64 KiB line limit", reason="invalid-command")
 
         slot = self._register_pending(cmd_id, "prepare")
         try:
-            self._write_line(line_bytes)
+            self._write_wire(wire)
             deadline = time.monotonic() + timeout
             with self._changed:
                 while True:
@@ -849,41 +847,42 @@ class Serve:
         with self._changed:
             cmd_id = self._next_command_id() if id is None else id
 
-        base_payload: Dict[str, Any] = {"command": "run", "id": cmd_id}
-        if timeline is not None:
-            base_payload["timeline"] = os.fspath(timeline)
-
         temp_request_path: Optional[str] = None
         if has_request:
-            line_bytes = _encode_ndjson({**base_payload, "request": os.fspath(request)})
-            if len(line_bytes) > MAX_COMMAND_LINE:
+            try:
+                wire = serve_run_command(request=request, timeline=timeline, command_id=cmd_id)
+            except (TypeError, ValueError) as exc:
+                raise ServeError(f"invalid command payload: {exc}") from exc
+            if len(wire) - 1 > MAX_COMMAND_LINE:
                 raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
         elif intent_dict is not None:
-            line_bytes = _encode_ndjson({**base_payload, "intent": intent_dict})
-            if len(line_bytes) > MAX_COMMAND_LINE:
+            try:
+                wire = serve_run_command(timeline=timeline, command_id=cmd_id, intent=intent_dict)
+            except (TypeError, ValueError) as exc:
+                raise ServeError(f"invalid command payload: {exc}") from exc
+            if len(wire) - 1 > MAX_COMMAND_LINE:
                 if "cli_params" in intent_dict:
                     raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
-                if "vehicle_sil_run_request" in intent_dict:
-                    file_payload = dict(intent_dict)
-                else:
-                    file_payload = {"vehicle_sil_run_request": REQUEST_VERSION, **intent_dict}
-                file_bytes = _encode_ndjson(file_payload)
-                fd, temp_request_path = tempfile.mkstemp(prefix="vehicle-sil-serve-request-", suffix=".json")
                 try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(file_bytes)
-                except BaseException:
-                    self._unlink_temp(temp_request_path)
-                    raise
+                    temp_request_path = str(write_request_file(intent_dict, prefix="vehicle-sil-serve-request-"))
+                except (TypeError, ValueError) as exc:
+                    raise ServeError(f"invalid command payload: {exc}") from exc
                 with self._changed:
                     self._temp_files.add(temp_request_path)
-                line_bytes = _encode_ndjson({**base_payload, "request": temp_request_path})
-                if len(line_bytes) > MAX_COMMAND_LINE:
+                try:
+                    wire = serve_run_command(request=temp_request_path, timeline=timeline, command_id=cmd_id)
+                except (TypeError, ValueError) as exc:
+                    self._unlink_temp(temp_request_path)
+                    raise ServeError(f"invalid command payload: {exc}") from exc
+                if len(wire) - 1 > MAX_COMMAND_LINE:
                     self._unlink_temp(temp_request_path)
                     raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
         else:
-            line_bytes = _encode_ndjson(base_payload)
-            if len(line_bytes) > MAX_COMMAND_LINE:
+            try:
+                wire = serve_run_command(timeline=timeline, command_id=cmd_id)
+            except (TypeError, ValueError) as exc:
+                raise ServeError(f"invalid command payload: {exc}") from exc
+            if len(wire) - 1 > MAX_COMMAND_LINE:
                 raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
 
         try:
@@ -895,7 +894,7 @@ class Serve:
         temp_to_delete: Optional[str] = None
         try:
             try:
-                self._write_line(line_bytes)
+                self._write_wire(wire)
             except BaseException:
                 temp_to_delete = temp_request_path
                 temp_request_path = None

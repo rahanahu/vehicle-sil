@@ -38,7 +38,6 @@ EXIT_INTERRUPTED: int = 130
 REASON_RUN_REQUIRED: str = "run-required"
 REASON_RUN_CHANGED: str = "run-changed"
 REASON_BUSY: str = "busy"
-REASON_LAUNCHER_ENDING: str = "launcher-ending"
 REASON_NOT_PREPARED: str = "not-prepared"
 REASON_CONTAMINATED: str = "contaminated"
 REASON_TRACE_ENABLED: str = "trace-enabled"
@@ -115,7 +114,7 @@ def stop_command_line(
         payload["force"] = force
     if command_id is not None:
         payload["id"] = command_id
-    return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+    return encode_ndjson(payload) + b"\n"
 
 
 def serve_run_payload(
@@ -130,11 +129,11 @@ def serve_run_payload(
     if command_id is not None:
         payload["id"] = command_id
     if request is not None:
-        payload["request"] = str(request)
+        payload["request"] = os.fspath(request)
     if intent is not None:
         payload["intent"] = dict(intent)
     if timeline is not None:
-        payload["timeline"] = str(timeline)
+        payload["timeline"] = os.fspath(timeline)
     return payload
 
 
@@ -147,7 +146,7 @@ def serve_run_command(
 ) -> bytes:
     """Builds the NDJSON `run` command written to `vehicle_sil_launch serve` stdin."""
     payload = serve_run_payload(request, timeline, command_id, intent=intent)
-    return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+    return encode_ndjson(payload) + b"\n"
 
 
 def serve_prepare_command(
@@ -170,15 +169,15 @@ def serve_prepare_command(
         payload["manual"] = list(manual)
     if command_id is not None:
         payload["id"] = command_id
-    return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+    return encode_ndjson(payload) + b"\n"
 
 
-def request_text(intent: dict) -> str:
+def request_text(intent: Mapping[str, Any]) -> str:
     """The text of the request file for a validated run intent."""
-    return json.dumps({REQUEST_VERSION_KEY: 1, **intent}, ensure_ascii=False, indent=2) + "\n"
+    return json.dumps({REQUEST_VERSION_KEY: REQUEST_VERSION, **intent}, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
 
 
-def write_request_file(intent: dict, *, prefix: str = "vehicle-sil-gui-request-") -> Path:
+def write_request_file(intent: Mapping[str, Any], *, prefix: str = "vehicle-sil-gui-request-") -> Path:
     """A new request file for this run or check, readable by this user only."""
     try:
         data = request_text(intent).encode("utf-8")

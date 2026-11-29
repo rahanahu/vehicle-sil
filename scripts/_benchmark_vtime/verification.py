@@ -8,12 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import ModuleContext, default_runtime
+from . import cases
 from .cases import CaseSpec, TraceEvent, VerificationError
 
 
-def parse_comm_tsv(path: Path, *, ctx: ModuleContext | None = None) -> list[TraceEvent]:
-    _ = ctx
+def parse_comm_tsv(path: Path) -> list[TraceEvent]:
     events: list[TraceEvent] = []
     if not path.is_file():
         raise VerificationError(f"missing communication trace file: {path}")
@@ -41,8 +40,7 @@ def parse_comm_tsv(path: Path, *, ctx: ModuleContext | None = None) -> list[Trac
     return events
 
 
-def _require_int(obj: dict[str, Any], key: str, context: str, *, ctx: ModuleContext | None = None) -> int:
-    _ = ctx
+def _require_int(obj: dict[str, Any], key: str, context: str) -> int:
     if key not in obj:
         raise VerificationError(f"{context}: missing required integer key {key!r}")
     val = obj[key]
@@ -51,8 +49,7 @@ def _require_int(obj: dict[str, Any], key: str, context: str, *, ctx: ModuleCont
     return val
 
 
-def _payload_u64_le(payload_hex: str, context: str, *, ctx: ModuleContext | None = None) -> int:
-    _ = ctx
+def _payload_u64_le(payload_hex: str, context: str) -> int:
     try:
         raw = bytes.fromhex(payload_hex)
     except ValueError as exc:
@@ -66,11 +63,8 @@ def verify_iteration_traces(
     measure_ms: int,
     ecu_summaries: dict[str, dict[str, Any]],
     ecu_traces: dict[str, list[TraceEvent]],
-    *,
-    ctx: ModuleContext | None = None,
 ) -> dict[str, Any]:
     """Verify exact window completeness, zero drops, causal CAN TX/RX delivery, and compute digests."""
-    rt = ctx or default_runtime()
     measure_end_ms = warmup_ms + measure_ms
     ecu_by_name = {e.name: e for e in case.ecus}
 
@@ -102,14 +96,14 @@ def verify_iteration_traces(
             raise VerificationError(
                 f"{ecu_ctx}: window_steps={summary.get('window_steps')}, expected {expected_steps}"
             )
-        sub_ms = rt._require_int(summary, "sub_ms_rx_timestamps", ecu_ctx)
+        sub_ms = _require_int(summary, "sub_ms_rx_timestamps", ecu_ctx)
         if sub_ms != 0:
             raise VerificationError(f"{ecu_ctx}: non-integer-ms CAN RX timestamps detected (sub_ms_rx_timestamps={sub_ms})")
         can_stats = summary.get("can_stats")
         if not isinstance(can_stats, dict):
             raise VerificationError(f"{ecu_ctx}: missing required can_stats object")
         for stat_key in ("receive_overflows", "sends_rejected", "frames_dropped", "port_receive_overflows"):
-            val = rt._require_int(can_stats, stat_key, f"{ecu_ctx}.can_stats")
+            val = _require_int(can_stats, stat_key, f"{ecu_ctx}.can_stats")
             if val != 0:
                 raise VerificationError(f"{ecu_ctx}: non-zero CAN drop counter {stat_key}={val}")
 
@@ -138,7 +132,7 @@ def verify_iteration_traces(
                 f"{ecu_ctx}: TX count {len(tx_events)} != expected {len(expected_tx_times)}"
             )
 
-        expected_id = rt.CAN_BASE_ID + ecu.ecu_id
+        expected_id = cases.CAN_BASE_ID + ecu.ecu_id
         for idx, (ev, (exp_t, exp_f)) in enumerate(zip(tx_events, expected_tx_times, strict=True)):
             if ev.tx_ms >= measure_end_ms:
                 raise VerificationError(f"{ecu_ctx}: TX at tx_ms={ev.tx_ms} >= W+M ({measure_end_ms})")
@@ -170,7 +164,7 @@ def verify_iteration_traces(
                 f"{ecu_ctx}: summary TX counts ({summary.get('tx_total')}, {summary.get('tx_in_window')}) "
                 f"!= trace counts ({len(tx_events)}, {exp_tx_in_win})"
             )
-        frames_sent = rt._require_int(summary["can_stats"], "frames_sent", f"{ecu_ctx}.can_stats")
+        frames_sent = _require_int(summary["can_stats"], "frames_sent", f"{ecu_ctx}.can_stats")
         if frames_sent != len(tx_events):
             raise VerificationError(
                 f"{ecu_ctx}: can_stats.frames_sent={frames_sent} != tx_total={len(tx_events)}"
@@ -204,7 +198,7 @@ def verify_iteration_traces(
 
         # Match tools/bench_ecu/main.cpp canonical order: (rx_ms, tx_ms, id, payload_u64_le).
         expected_rx.sort(
-            key=lambda item: (item[0], item[1], item[2], rt._payload_u64_le(item[4], ecu_ctx))
+            key=lambda item: (item[0], item[1], item[2], _payload_u64_le(item[4], ecu_ctx))
         )
         # Preserve actual_rx order without re-sorting so trace reordering is caught!
         actual_rx_tuples = [
@@ -230,7 +224,7 @@ def verify_iteration_traces(
                 f"{ecu_ctx}: summary RX counts ({summary.get('rx_total')}, {summary.get('rx_in_window')}) "
                 f"!= trace counts ({len(actual_rx)}, {exp_rx_in_win})"
             )
-        frames_received = rt._require_int(summary["can_stats"], "frames_received", f"{ecu_ctx}.can_stats")
+        frames_received = _require_int(summary["can_stats"], "frames_received", f"{ecu_ctx}.can_stats")
         if frames_received != len(actual_rx):
             raise VerificationError(
                 f"{ecu_ctx}: can_stats.frames_received={frames_received} != rx_total={len(actual_rx)}"
@@ -269,10 +263,7 @@ def verify_iteration_traces(
 def parse_and_validate_control_metrics(
     path: Path,
     require_available: bool,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> dict[str, Any]:
-    rt = ctx or default_runtime()
     if not path.is_file():
         raise VerificationError(f"control metrics file missing: {path}")
     try:
@@ -289,7 +280,7 @@ def parse_and_validate_control_metrics(
     status = raw.get("status")
     if status == "unavailable":
         reason = raw.get("unavailable_reason")
-        if reason not in rt.ISSUE1_UNAVAILABLE_REASONS:
+        if reason not in cases.ISSUE1_UNAVAILABLE_REASONS:
             raise VerificationError(f"unknown control metrics unavailable_reason: {reason!r}")
         if raw.get("counters") is not None:
             raise VerificationError("unavailable control metrics must have counters == null")
@@ -378,10 +369,7 @@ def parse_and_validate_control_metrics(
 
 def launcher_supports_control_metrics(
     version_info: dict[str, Any],
-    *,
-    ctx: ModuleContext | None = None,
 ) -> bool:
-    _ = ctx
     features = version_info.get("features", [])
     formats = version_info.get("formats", {})
     return (
@@ -397,11 +385,8 @@ def validate_launcher_report(
     run_report: dict[str, Any],
     expected_stop_at_ms: int,
     expected_time_step_ms: int,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> tuple[int, int]:
     """Validate vehicle_sil_launch run --json invariants. Returns (launcher_run_wall_ms, paused_ms)."""
-    rt = ctx or default_runtime()
     if run_report.get("result") != "passed":
         raise VerificationError(
             f"{case.case_id}: launcher result={run_report.get('result')!r}, findings={run_report.get('findings')}"
@@ -422,10 +407,10 @@ def validate_launcher_report(
         raise VerificationError(
             f"{case.case_id}: timing.time_step_ms={timing.get('time_step_ms')}, expected {expected_time_step_ms}"
         )
-    paused_ms = rt._require_int(timing, "paused_ms", f"{case.case_id}.timing")
+    paused_ms = _require_int(timing, "paused_ms", f"{case.case_id}.timing")
     if paused_ms != 0:
         raise VerificationError(f"{case.case_id}: measurement boundary violated: timing.paused_ms={paused_ms} != 0")
-    paced_steps = rt._require_int(timing, "paced_steps", f"{case.case_id}.timing")
+    paced_steps = _require_int(timing, "paced_steps", f"{case.case_id}.timing")
     if paced_steps != 0:
         raise VerificationError(f"{case.case_id}: measurement boundary violated: timing.paced_steps={paced_steps} != 0")
 
@@ -453,13 +438,13 @@ def validate_launcher_report(
             raise VerificationError(f"{case.case_id}/{ecu.name}: missing control_link object")
         if cl.get("state") != "connected":
             raise VerificationError(f"{case.case_id}/{ecu.name}: control_link.state={cl.get('state')!r} != 'connected'")
-        late_msgs = rt._require_int(cl, "late_messages", f"{case.case_id}/{ecu.name}.control_link")
+        late_msgs = _require_int(cl, "late_messages", f"{case.case_id}/{ecu.name}.control_link")
         if late_msgs != 0:
             raise VerificationError(
                 f"{case.case_id}/{ecu.name}: control_link.late_messages={late_msgs} != 0"
             )
 
-    wall_ms = rt._require_int(timing, "wall_ms", f"{case.case_id}.timing")
+    wall_ms = _require_int(timing, "wall_ms", f"{case.case_id}.timing")
     return max(0, wall_ms - paused_ms), paused_ms
 
 

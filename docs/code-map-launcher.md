@@ -255,7 +255,7 @@ The configuration file and scenario schemas are for completion and checking in e
 
 | Where the copies are | Details |
 |---|---|
-| `schema/` in the template archive | Staged automatically by `copy_template()` in `scripts/package.py` (`TEMPLATE_SCHEMAS`: configuration, scenario, scenario template, request file and dashboard schemas; no duplicate copies are tracked under `template/schema/`) |
+| `schema/` in the template archive | Staged automatically by `copy_template()` in `scripts/_package/tools.py` (`TEMPLATE_SCHEMAS` in `scripts/_package/common.py`: configuration, scenario, scenario template, request file and dashboard schemas; no duplicate copies are tracked under `template/schema/`) |
 | `schema/` in the tools archive | The same schemas, `timeline.schema.json`, and `control-metrics.schema.json` (`template/get_tools.py` copies all of them to the project's `schema/`) |
 | Build directory | Copied at configure time when the examples are built (top-level `CMakeLists.txt`) |
 
@@ -270,7 +270,7 @@ What `test_schemas.py` checks:
 - Passing and failing samples are run through both the schemas and `check`
 - The keys of each mapping, the network kinds and the step kinds are the same as those that the launcher's error messages list
 - The keys are in the tables of the documentation
-- `template/schema/` holds no tracked copies and `scripts/package.py`'s `TEMPLATE_SCHEMAS` covers every template YAML modeline target from its canonical source
+- `template/schema/` holds no tracked copies and `TEMPLATE_SCHEMAS` in `scripts/_package/common.py` covers every template YAML modeline target from its canonical source
 - Line 1 of the example and template YAML files points to a schema
 - A schema copy exists where line 1 of an example copied to the build directory points
 - The reference timeline files (`tests/launch/timeline/`), the fixtures of the timeline page (`gui/timeline/tests/fixtures/`) and the timeline file of an example run pass the timeline schema, and malformed files fail it

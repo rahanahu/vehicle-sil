@@ -27,11 +27,9 @@ Before each heavy step (unit tests, e2e) it waits while a C++ build or test run 
 Windows VM (qemu-system-x86*) runs on this machine, because the browser tests are timing-sensitive and so are
 the C++ tests (scripts/busy_machine.py). It gives up after --wait-limit minutes and goes on with a warning.
 
-While working on one area or on end-to-end tests, --only, --skip-checks, --skip-build, --e2e-spec, --e2e-grep and
---e2e-repeat narrow a run (--only runs only the named steps in canonical order; --skip-checks leaves out format,
-lint, unit tests, i18n and package, keeping build, bundle and e2e; --skip-build also leaves out build, bundle and
-package when gui/web/dist/browser already exists; --e2e-spec, --e2e-grep and --e2e-repeat are passed to Playwright).
---i18n-only runs only the i18n step; --i18n-update rewrites the
+While working on one area or on end-to-end tests, --only, --e2e-spec, --e2e-grep and
+--e2e-repeat narrow a run (--only runs only the named steps in canonical order; --e2e-spec, --e2e-grep and
+--e2e-repeat are passed to Playwright). --only i18n runs only the i18n step; --i18n-update rewrites the
 translation files to match the extraction (new messages get "target": null, obsolete ones are dropped and
 printed) and stops; the i18n step fails until each null is translated. --allow-untranslated lets the i18n step
 pass with messages not translated yet, for work in progress on one's own machine (CI does not pass it).
@@ -418,11 +416,10 @@ def main() -> int:
         "  scripts/verify-web.py --only e2e --e2e-spec e2e/app.spec.ts\n"
         "  scripts/verify-web.py --tag web-ci     # logs as build/logs/web-ci-*.log\n"
         "  scripts/verify-web.py --no-wait        # do not wait for ninja, ninja-build, ctest or the VM\n"
-        "  scripts/verify-web.py --skip-install --skip-checks --skip-build --e2e-spec e2e/app.spec.ts\n"
-        "  scripts/verify-web.py --skip-install --skip-checks --e2e-grep 'double click' --e2e-repeat 5\n"
-        "  scripts/verify-web.py --i18n-only      # only compare the messages with the translation files\n"
+        "  scripts/verify-web.py --only build,bundle,e2e --e2e-grep 'double click' --e2e-repeat 5\n"
+        "  scripts/verify-web.py --only i18n      # only compare the messages with the translation files\n"
         "  scripts/verify-web.py --i18n-update    # add new messages to the files as not translated yet\n"
-        "  scripts/verify-web.py --i18n-only --allow-untranslated   # work in progress: let null targets pass\n"
+        "  scripts/verify-web.py --only i18n --allow-untranslated   # work in progress: let null targets pass\n"
         "  scripts/verify-web.py --summarize-junit build/logs/web-e2e.junit.xml",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -444,18 +441,11 @@ def main() -> int:
                         help="do not wait while ninja, ninja-build, ctest or the Windows VM (qemu-system-x86*) runs")
     parser.add_argument("--wait-limit", type=float, default=DEFAULT_LIMIT_S / 60, metavar="MIN",
                         help="stop waiting for them after MIN minutes and go on with a warning (default: %(default)g)")
-    parser.add_argument("--skip-checks", action="store_true",
-                        help="do not run format, lint, unit tests (gui/web, gui/client, gui/timeline), i18n or package "
-                        "(build, bundle and e2e still run)")
-    parser.add_argument("--skip-build", action="store_true",
-                        help="do not run build, bundle or package (reuse existing gui/web/dist/browser for e2e)")
     parser.add_argument("--workbench", action="store_true", help="build the alternate GUI and run its browser test")
     parser.add_argument("--e2e-spec", action="append", metavar="PATH",
                         help="run only this Playwright spec file (repeatable, e.g. e2e/app.spec.ts)")
     parser.add_argument("--e2e-grep", metavar="PATTERN", help="run only the e2e tests whose title matches PATTERN")
     parser.add_argument("--e2e-repeat", type=int, default=1, metavar="N", help="run each e2e test N times")
-    parser.add_argument("--i18n-only", action="store_true",
-                        help="run only the i18n step (extraction and comparison with the translation files)")
     parser.add_argument("--i18n-update", action="store_true",
                         help="rewrite the translation files to match the extraction (new messages get "
                         "\"target\": null, obsolete ones are dropped) and stop; needs node_modules")
@@ -483,11 +473,8 @@ def main() -> int:
     if args.only:
         conflicts = [flag for flag, active in (
             ("--skip-install", args.skip_install),
-            ("--skip-checks", args.skip_checks),
             ("--skip-e2e", args.skip_e2e),
-            ("--skip-build", args.skip_build),
             ("--e2e-dev", args.e2e_dev),
-            ("--i18n-only", args.i18n_only),
             ("--i18n-update", args.i18n_update),
             ("--workbench", args.workbench),
         ) if active]
@@ -515,7 +502,7 @@ def main() -> int:
         if "install" not in only_steps and not (WEB / "node_modules").is_dir():
             die_usage("gui/web/node_modules is missing; run npm ci in gui/web (or include install in --only)")
         if "e2e" in only_steps and "build" not in only_steps and not (WEB / "dist" / "browser").is_dir():
-            die_usage("gui/web/dist/browser is missing; include build in --only or omit --skip-build")
+            die_usage("gui/web/dist/browser is missing; include build in --only")
         step_cmds = {
             "install": [npm, "ci", "--no-fund", "--no-audit"],
             "format": [npm, "run", "format:check"],
@@ -533,46 +520,38 @@ def main() -> int:
         }
         steps = [Step(name, step_cmds[name]) for name in only_steps]
     else:
-        i18n_alone = args.i18n_only or args.i18n_update
-        if args.workbench and i18n_alone:
-            die_usage("--workbench cannot be used with the i18n-only options")
-        if args.skip_build and (args.workbench or i18n_alone):
-            die_usage("--skip-build cannot be used with --workbench or the i18n-only options")
-        if not i18n_alone and not args.skip_e2e and shutil.which("uv") is None:
+        if args.workbench and args.i18n_update:
+            die_usage("--workbench cannot be used with --i18n-update")
+        if not args.i18n_update and not args.skip_e2e and shutil.which("uv") is None:
             die_usage("uv is not on PATH; the e2e tests start the GUI server with uv (or pass --skip-e2e)")
-        if (args.skip_install or i18n_alone) and not (WEB / "node_modules").is_dir():
+        if (args.skip_install or args.i18n_update) and not (WEB / "node_modules").is_dir():
             die_usage("gui/web/node_modules is missing; run npm ci in gui/web (or verify-web.py without --skip-install)")
-        if args.skip_build and not args.skip_e2e and not (WEB / "dist" / "browser").is_dir():
-            die_usage("gui/web/dist/browser is missing; include build in --only or omit --skip-build")
 
         steps = []
-        if args.i18n_only:
-            steps.append(Step("i18n", [npm, "run", "i18n:extract"]))
-        elif args.i18n_update:
-            pass
-        elif not args.skip_install:
-            steps.append(Step("install", [npm, "ci", "--no-fund", "--no-audit"]))
-        if args.workbench:
+        if not args.i18n_update:
             if not args.skip_install:
-                steps.append(Step("install-workbench", [npm, "--prefix", "workbench", "ci", "--no-fund", "--no-audit"]))
-            steps.append(Step("build", [npm, "run", "build:workbench"]))
-        if not i18n_alone and not args.workbench and not args.skip_checks:
-            steps += [Step("format", [npm, "run", "format:check"]), Step("lint", [npm, "run", "lint"]),
-                      Step("test", [npm, "test"]), Step("client", [npm, "run", "test:client"]),
-                      Step("timeline", [npm, "run", "test:timeline"]), Step("i18n", [npm, "run", "i18n:extract"])]
-        if not i18n_alone and not args.workbench and not args.skip_build:
-            steps += [Step("build", [npm, "run", "build"]), Step("bundle", [npm, "run", "build:client"])]
-            if not args.skip_checks:
+                steps.append(Step("install", [npm, "ci", "--no-fund", "--no-audit"]))
+            if args.workbench:
+                if not args.skip_install:
+                    steps.append(Step("install-workbench", [npm, "--prefix", "workbench", "ci", "--no-fund", "--no-audit"]))
+                steps.append(Step("build", [npm, "run", "build:workbench"]))
+            else:
                 steps += [
+                    Step("format", [npm, "run", "format:check"]),
+                    Step("lint", [npm, "run", "lint"]),
+                    Step("test", [npm, "test"]),
+                    Step("client", [npm, "run", "test:client"]),
+                    Step("timeline", [npm, "run", "test:timeline"]),
+                    Step("i18n", [npm, "run", "i18n:extract"]),
+                    Step("build", [npm, "run", "build"]),
+                    Step("bundle", [npm, "run", "build:client"]),
                     Step("package", [npm, "run", "pack:client"]),
                     Step("consumers", [npm, "run", "verify:consumers"]),
                 ]
-        if not i18n_alone and not args.skip_e2e:
-            steps += [Step("e2e", [npm, "run", "e2e", *extra])]
-            if args.e2e_dev:
-                steps += [Step("e2e-dev", [npm, "run", "e2e:dev", *extra])]
-        if not steps and not args.i18n_update:
-            die_usage("nothing to run: every step was skipped")
+            if not args.skip_e2e:
+                steps += [Step("e2e", [npm, "run", "e2e", *extra])]
+                if args.e2e_dev:
+                    steps += [Step("e2e-dev", [npm, "run", "e2e:dev", *extra])]
 
     env = {**os.environ, "CI": "1", "NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
     if args.workbench:

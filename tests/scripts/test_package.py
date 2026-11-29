@@ -22,25 +22,21 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts" / "package.py"
 PACKAGE_DIR = ROOT / "scripts" / "_package"
 
+if str(PACKAGE.parent) not in sys.path:
+    sys.path.insert(0, str(PACKAGE.parent))
+
+from _package import common as pkg_common  # noqa: E402
+from _package import deps as pkg_deps  # noqa: E402
+from _package import templates as pkg_templates  # noqa: E402
+from _package import tools as pkg_tools  # noqa: E402
+from _package import verify as pkg_verify  # noqa: E402
+from _package import version as pkg_version  # noqa: E402
+
 
 def read_package_sources() -> str:
     """Read scripts/package.py and all internal scripts/_package/*.py modules."""
     paths = [PACKAGE, *sorted(PACKAGE_DIR.glob("*.py"))]
     return "\n".join(path.read_text(encoding="utf-8") for path in paths)
-
-
-def load_package_module():
-    spec = importlib.util.spec_from_file_location("vehicle_sil_test_package", PACKAGE)
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(PACKAGE.parent))
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.path.remove(str(PACKAGE.parent))
-    return module
-
-
-package_mod = load_package_module()
 
 
 class PackageWindowsExportTest(unittest.TestCase):
@@ -101,12 +97,12 @@ class PackageWindowsExportTest(unittest.TestCase):
 
         fake_run = self._make_fake_run(license_files={posix_license: src_license})
         with (
-            mock.patch.object(package_mod, "LOG_DIR", self.log_dir),
-            mock.patch.object(package_mod.Step, "run", fake_run),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common.Step, "run", fake_run),
         ):
-            step = package_mod.Step("test", "msys2")
+            step = pkg_common.Step("test", "msys2")
             try:
-                package_mod.stage_msys2_licenses(step, into, [dll_path], allow_missing=False)
+                pkg_deps.stage_msys2_licenses(step, into, [dll_path], allow_missing=False)
             finally:
                 step.close()
 
@@ -123,23 +119,23 @@ class PackageWindowsExportTest(unittest.TestCase):
     def test_stage_msys2_licenses_missing_license_flag(self) -> None:
         fake_run = self._make_fake_run(empty_licenses=True)
         with (
-            mock.patch.object(package_mod, "LOG_DIR", self.log_dir),
-            mock.patch.object(package_mod.Step, "run", fake_run),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common.Step, "run", fake_run),
         ):
             into_fail = self.dir / "missing-fail" / "licenses" / "msys2"
-            step_fail = package_mod.Step("test", "missing-fail")
+            step_fail = pkg_common.Step("test", "missing-fail")
             try:
-                with self.assertRaises(package_mod.StepFailed) as ctx:
-                    package_mod.stage_msys2_licenses(step_fail, into_fail, [], allow_missing=False)
+                with self.assertRaises(pkg_common.StepFailed) as ctx:
+                    pkg_deps.stage_msys2_licenses(step_fail, into_fail, [], allow_missing=False)
             finally:
                 step_fail.close()
             self.assertIn("mingw-w64-ucrt-x86_64-gcc-libs", str(ctx.exception))
             self.assertIn("--allow-missing-licenses", str(ctx.exception))
 
             into_ok = self.dir / "missing-ok" / "licenses" / "msys2"
-            step_ok = package_mod.Step("test", "missing-ok")
+            step_ok = pkg_common.Step("test", "missing-ok")
             try:
-                package_mod.stage_msys2_licenses(step_ok, into_ok, [], allow_missing=True)
+                pkg_deps.stage_msys2_licenses(step_ok, into_ok, [], allow_missing=True)
             finally:
                 step_ok.close()
             packages_txt = (into_ok / "PACKAGES.txt").read_text(encoding="utf-8")
@@ -164,7 +160,7 @@ class PackageWindowsExportTest(unittest.TestCase):
         bridge.write_bytes(b"MZ-bridge")
 
         grpc_src = build / "_deps" / "grpc-src"
-        for rel in package_mod.GRPC_LICENSES:
+        for rel in pkg_deps.GRPC_LICENSES:
             target = grpc_src / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(f"license text for {rel}\n", encoding="utf-8")
@@ -203,17 +199,17 @@ class PackageWindowsExportTest(unittest.TestCase):
 
         stdout = io.StringIO()
         with (
-            mock.patch.object(package_mod, "WINDOWS", True),
-            mock.patch.object(package_mod, "PLATFORM", "windows-x86_64"),
-            mock.patch.object(package_mod, "EXE", ".exe"),
-            mock.patch.object(package_mod, "LAUNCHER", "vehicle_sil_launch.exe"),
-            mock.patch.object(package_mod, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge.exe"),
-            mock.patch.object(package_mod, "LOG_DIR", self.log_dir),
-            mock.patch.object(package_mod, "need", fake_need),
-            mock.patch.object(package_mod.Step, "run", fake_run),
+            mock.patch.object(pkg_common, "WINDOWS", True),
+            mock.patch.object(pkg_common, "PLATFORM", "windows-x86_64"),
+            mock.patch.object(pkg_common, "EXE", ".exe"),
+            mock.patch.object(pkg_common, "LAUNCHER", "vehicle_sil_launch.exe"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", "vehicle_sil_ethernet_bridge.exe"),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common, "need", fake_need),
+            mock.patch.object(pkg_common.Step, "run", fake_run),
             contextlib.redirect_stdout(stdout),
         ):
-            rc = package_mod.tools_command(args)
+            rc = pkg_tools.tools_command(args)
 
         self.assertEqual(rc, 0, stdout.getvalue())
         self.assertTrue((build_only / "bin" / "vehicle_sil_launch.exe").is_file())
@@ -226,7 +222,7 @@ class PackageWindowsExportTest(unittest.TestCase):
             ),
             "MinGW-w64 license\n",
         )
-        for rel in package_mod.GRPC_LICENSES:
+        for rel in pkg_deps.GRPC_LICENSES:
             self.assertTrue((build_only / "licenses" / "grpc" / rel).is_file(), f"missing grpc license {rel}")
         self.assertTrue((self.log_dir / "test-win-export-export.log").is_file())
 
@@ -272,34 +268,34 @@ class PackageVersionSyncTest(unittest.TestCase):
         (tree / "CMakeLists.txt").write_text(text, encoding="utf-8", newline="\n")
 
     def test_pep440_version_conversions_and_rejection(self) -> None:
-        self.assertEqual(package_mod.pep440_version("0.4.0"), "0.4.0")
-        self.assertEqual(package_mod.pep440_version("0.4.0-rc.1"), "0.4.0rc1")
-        self.assertEqual(package_mod.pep440_version("0.4.0-rc.10"), "0.4.0rc10")
-        self.assertEqual(package_mod.pep440_version("1.2.3-beta.2"), "1.2.3b2")
-        self.assertEqual(package_mod.pep440_version("1.2.3-alpha.0"), "1.2.3a0")
+        self.assertEqual(pkg_version.pep440_version("0.4.0"), "0.4.0")
+        self.assertEqual(pkg_version.pep440_version("0.4.0-rc.1"), "0.4.0rc1")
+        self.assertEqual(pkg_version.pep440_version("0.4.0-rc.10"), "0.4.0rc10")
+        self.assertEqual(pkg_version.pep440_version("1.2.3-beta.2"), "1.2.3b2")
+        self.assertEqual(pkg_version.pep440_version("1.2.3-alpha.0"), "1.2.3a0")
         with self.assertRaises(ValueError):
-            package_mod.pep440_version("0.4.0-rc.01")
+            pkg_version.pep440_version("0.4.0-rc.01")
 
     def test_uv_lock_problems_checks_workspace_packages_without_uv(self) -> None:
         tree = self.dir / "lock-only"
         tree.mkdir()
-        with mock.patch.object(package_mod, "ROOT", tree):
-            self.assertEqual(package_mod.uv_lock_problems("0.4.0-rc.1"), [])
+        with mock.patch.object(pkg_common, "ROOT", tree):
+            self.assertEqual(pkg_version.uv_lock_problems("0.4.0-rc.1"), [])
             (tree / "uv.lock").write_text(
                 'version = 1\n\n[[package]]\nname = "vehicle-sil-dev"\nversion = "0.0.0"\n\n'
                 '[[package]]\nname = "vehicle-sil-gui"\nversion = "0.4.0rc1"\n\n'
                 '[[package]]\nname = "vehicle-sil-control"\nversion = "0.4.0rc1"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(package_mod.uv_lock_problems("0.4.0-rc.1"), [])
-            self.assertEqual(len(package_mod.uv_lock_problems("0.4.0")), 2)
+            self.assertEqual(pkg_version.uv_lock_problems("0.4.0-rc.1"), [])
+            self.assertEqual(len(pkg_version.uv_lock_problems("0.4.0")), 2)
 
             (tree / "uv.lock").write_text(
                 'version = 1\n\n[[package]]\nname = "vehicle-sil-dev"\nversion = "0.0.0"\n\n'
                 '[[package]]\nname = "vehicle-sil-control"\nversion = "0.4.0"\n',
                 encoding="utf-8",
             )
-            problems = package_mod.uv_lock_problems("0.4.0")
+            problems = pkg_version.uv_lock_problems("0.4.0")
             self.assertEqual(len(problems), 1)
             self.assertIn("vehicle-sil-gui", problems[0])
 
@@ -310,11 +306,11 @@ class PackageVersionSyncTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
+            mock.patch.object(pkg_common, "ROOT", tree),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=True))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=True))
 
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("9.8.7-rc.1", out.getvalue())
@@ -345,8 +341,8 @@ class PackageVersionSyncTest(unittest.TestCase):
             self.assertEqual(Path(cmd[0]).name, "uv")
             self.assertEqual(cmd[1:], ["lock", "--check", "--offline"])
             self.assertEqual(Path(cwd), tree)
-            ver = package_mod.project_version()
-            pep = package_mod.pep440_version(ver)
+            ver = pkg_version.project_version()
+            pep = pkg_version.pep440_version(ver)
             lock_data = tomllib.loads((tree / "uv.lock").read_text(encoding="utf-8"))
             pkgs = {p["name"]: p["version"] for p in lock_data["package"]}
             self.assertEqual(pkgs["vehicle-sil-dev"], "0.0.0")
@@ -365,20 +361,20 @@ class PackageVersionSyncTest(unittest.TestCase):
             self._set_cmake_version(tree, base, pre)
             out, err = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(package_mod, "ROOT", tree),
-                mock.patch.object(package_mod.shutil, "which", return_value="/usr/bin/uv"),
-                mock.patch.object(package_mod.subprocess, "run", side_effect=fake_uv_run) as run_mock,
+                mock.patch.object(pkg_common, "ROOT", tree),
+                mock.patch.object(pkg_version.shutil, "which", return_value="/usr/bin/uv"),
+                mock.patch.object(pkg_version.subprocess, "run", side_effect=fake_uv_run) as run_mock,
                 contextlib.redirect_stdout(out),
                 contextlib.redirect_stderr(err),
             ):
-                rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+                rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
                 self.assertEqual(rc, 0, err.getvalue())
                 self.assertEqual(run_mock.call_count, 1)
                 self.assertEqual((tree / "CHANGELOG.md").read_text(encoding="utf-8"), changelog_before)
                 self.assertEqual((tree / "pyproject.toml").read_bytes(), root_pyproject_before)
                 self.assertIn("warning: CHANGELOG.md", err.getvalue())
 
-                non_changelog = [p for p in package_mod.version_problems(expected_ver) if not p.startswith("CHANGELOG.md")]
+                non_changelog = [p for p in pkg_version.version_problems(expected_ver) if not p.startswith("CHANGELOG.md")]
                 self.assertEqual(non_changelog, [])
                 self.assertIn(
                     f'set(VEHICLE_SIL_GIT_TAG "v{expected_ver}"',
@@ -389,7 +385,7 @@ class PackageVersionSyncTest(unittest.TestCase):
                 after_first = {rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")}
                 out2, err2 = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
-                    rc2 = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+                    rc2 = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
                 self.assertEqual(rc2, 0, err2.getvalue())
                 self.assertEqual(run_mock.call_count, 1)
                 self.assertIn("already in sync", out2.getvalue())
@@ -402,10 +398,10 @@ class PackageVersionSyncTest(unittest.TestCase):
                 encoding="utf-8",
                 newline="\n",
             )
-            with mock.patch.object(package_mod, "ROOT", tree):
+            with mock.patch.object(pkg_common, "ROOT", tree):
                 out3, err3 = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
-                    rc3 = package_mod.version_command(argparse.Namespace(check=True))
+                    rc3 = pkg_version.version_command(argparse.Namespace(check=True))
                 self.assertEqual(rc3, 0, err3.getvalue())
                 self.assertEqual(out3.getvalue().strip(), expected_ver)
 
@@ -417,19 +413,19 @@ class PackageVersionSyncTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
-            mock.patch.object(package_mod.shutil, "which", return_value=None),
+            mock.patch.object(pkg_common, "ROOT", tree),
+            mock.patch.object(pkg_version.shutil, "which", return_value=None),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            dry_rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=True))
+            dry_rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=True))
             self.assertEqual(dry_rc, 0, err.getvalue())
             self.assertIn("would update uv.lock", out.getvalue())
             for rel, content in before.items():
                 self.assertEqual((tree / rel).read_bytes(), content, f"{rel} changed during --dry-run")
 
-            with self.assertRaises(package_mod.Usage) as ctx:
-                package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            with self.assertRaises(pkg_common.Usage) as ctx:
+                pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
             self.assertIn("uv not found", str(ctx.exception))
 
         for rel, content in before.items():
@@ -447,13 +443,13 @@ class PackageVersionSyncTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
-            mock.patch.object(package_mod.shutil, "which", return_value="/usr/bin/uv"),
-            mock.patch.object(package_mod.subprocess, "run", side_effect=failing_uv),
+            mock.patch.object(pkg_common, "ROOT", tree),
+            mock.patch.object(pkg_version.shutil, "which", return_value="/usr/bin/uv"),
+            mock.patch.object(pkg_version.subprocess, "run", side_effect=failing_uv),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
 
         self.assertEqual(rc, 1)
         self.assertIn("uv lock --check --offline failed: simulated offline failure", err.getvalue())
@@ -482,13 +478,13 @@ class PackageVersionSyncTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
-            mock.patch.object(package_mod.shutil, "which", return_value="/usr/bin/uv"),
-            mock.patch.object(package_mod.subprocess, "run", side_effect=corrupting_uv),
+            mock.patch.object(pkg_common, "ROOT", tree),
+            mock.patch.object(pkg_version.shutil, "which", return_value="/usr/bin/uv"),
+            mock.patch.object(pkg_version.subprocess, "run", side_effect=corrupting_uv),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
 
         self.assertEqual(rc, 1)
         self.assertIn("uv.lock", err.getvalue())
@@ -514,14 +510,14 @@ class PackageVersionSyncTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
-            mock.patch.object(package_mod.shutil, "which", return_value="/usr/bin/uv"),
-            mock.patch.object(package_mod.subprocess, "run", side_effect=failing_uv),
+            mock.patch.object(pkg_common, "ROOT", tree),
+            mock.patch.object(pkg_version.shutil, "which", return_value="/usr/bin/uv"),
+            mock.patch.object(pkg_version.subprocess, "run", side_effect=failing_uv),
             mock.patch.object(Path, "write_bytes", guarded_write_bytes),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
 
         self.assertEqual(rc, 1)
         stderr_text = err.getvalue()
@@ -533,12 +529,12 @@ class PackageVersionSyncTest(unittest.TestCase):
             self.assertEqual((tree / rel).read_bytes(), content, f"{rel} was not restored after {fail_rel} failed")
 
     def test_version_flag_validation_and_cli_exit_code_2(self) -> None:
-        with self.assertRaises(package_mod.Usage):
-            package_mod.version_command(argparse.Namespace(dry_run=True))
-        with self.assertRaises(package_mod.Usage):
-            package_mod.version_command(argparse.Namespace(sync=True, expect="v1.0.0"))
-        with self.assertRaises(package_mod.Usage):
-            package_mod.version_command(argparse.Namespace(sync=True, check=True))
+        with self.assertRaises(pkg_common.Usage):
+            pkg_version.version_command(argparse.Namespace(dry_run=True))
+        with self.assertRaises(pkg_common.Usage):
+            pkg_version.version_command(argparse.Namespace(sync=True, expect="v1.0.0"))
+        with self.assertRaises(pkg_common.Usage):
+            pkg_version.version_command(argparse.Namespace(sync=True, check=True))
 
         for bad_args in (["--dry-run"], ["--sync", "--expect", "v1.0.0"], ["--sync", "--check"]):
             p = subprocess.run([sys.executable, str(PACKAGE), "version", *bad_args], capture_output=True, text=True)
@@ -569,7 +565,7 @@ class PackageVersionSyncTest(unittest.TestCase):
             'name = "vehicle-sil-gui"\r\n'
             'version = "0.6.0" # gui comment\r\n'
         )
-        updated, errs = package_mod._sync_uv_lock_text(sample, "0.7.0-rc.1")
+        updated, errs = pkg_version._sync_uv_lock_text(sample, "0.7.0-rc.1")
         self.assertEqual(errs, [])
         expected = sample.replace('version = "0.6.0"', 'version = "0.7.0rc1"')
         self.assertEqual(updated, expected)
@@ -596,7 +592,7 @@ class PackageVersionSyncTest(unittest.TestCase):
                 '[[package]]\nname = "vehicle-sil-gui"\nversion = "0.6.0"\n',
             ),
         ):
-            out_text, bad_errs = package_mod._sync_uv_lock_text(bad_text, "0.7.0-rc.1")
+            out_text, bad_errs = pkg_version._sync_uv_lock_text(bad_text, "0.7.0-rc.1")
             self.assertTrue(bad_errs, f"expected error for {label}")
             self.assertEqual(out_text, bad_text)
 
@@ -606,11 +602,11 @@ class PackageVersionSyncTest(unittest.TestCase):
         (tree / "uv.lock").write_bytes(b"\xff\xfe\xfd")
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(package_mod, "ROOT", tree),
+            mock.patch.object(pkg_common, "ROOT", tree),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
         self.assertEqual(rc, 1)
         self.assertIn("uv.lock could not be parsed", err.getvalue())
         self.assertEqual((tree / "gui" / "server" / "pyproject.toml").read_bytes(), before_gui)
@@ -646,11 +642,11 @@ class PackageVersionSyncTest(unittest.TestCase):
                 self._set_cmake_version(tree, base, pre)
                 out, err = io.StringIO(), io.StringIO()
                 with (
-                    mock.patch.object(package_mod, "ROOT", tree),
+                    mock.patch.object(pkg_common, "ROOT", tree),
                     contextlib.redirect_stdout(out),
                     contextlib.redirect_stderr(err),
                 ):
-                    rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+                    rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
                     self.assertEqual(rc, 0, err.getvalue())
                     self.assertEqual((tree / "pyproject.toml").read_bytes(), root_pyproject_before)
 
@@ -675,7 +671,7 @@ class PackageVersionSyncTest(unittest.TestCase):
                     snapshot = {rel: (tree / rel).read_bytes() for rel in (*self.VERSION_FILES, "uv.lock")}
                     out2, err2 = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
-                        rc2 = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+                        rc2 = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
                     self.assertEqual(rc2, 0, err2.getvalue())
                     self.assertIn("already in sync", out2.getvalue())
                     self.assertEqual(
@@ -691,7 +687,7 @@ class PackageVersionSyncTest(unittest.TestCase):
                     )
                     out3, err3 = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
-                        rc3 = package_mod.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
+                        rc3 = pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
                     self.assertEqual(rc3, 0, err3.getvalue())
 
                     # Mutating root pyproject.toml does not fail version checks.
@@ -700,13 +696,13 @@ class PackageVersionSyncTest(unittest.TestCase):
                         encoding="utf-8",
                         newline="\n",
                     )
-                    self.assertEqual(package_mod.version_problems(expected_ver, release=True), [])
+                    self.assertEqual(pkg_version.version_problems(expected_ver, release=True), [])
                     (tree / "pyproject.toml").write_bytes(root_pyproject_before)
 
                     # Intentional mismatches fail and identify the mismatch.
                     out4, err4 = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out4), contextlib.redirect_stderr(err4):
-                        rc4 = package_mod.version_command(argparse.Namespace(expect="v9.9.9"))
+                        rc4 = pkg_version.version_command(argparse.Namespace(expect="v9.9.9"))
                     self.assertEqual(rc4, 1)
                     self.assertIn("v9.9.9", err4.getvalue())
 
@@ -721,7 +717,7 @@ class PackageVersionSyncTest(unittest.TestCase):
                     (tree / "uv.lock").write_text(drifted_lock, encoding="utf-8", newline="\n")
                     out5, err5 = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out5), contextlib.redirect_stderr(err5):
-                        rc5 = package_mod.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
+                        rc5 = pkg_version.version_command(argparse.Namespace(expect=f"v{expected_ver}"))
                     self.assertEqual(rc5, 1)
                     self.assertIn("uv.lock", err5.getvalue())
                     (tree / "uv.lock").write_text(saved_lock, encoding="utf-8", newline="\n")
@@ -750,11 +746,11 @@ class PackageVersionSyncTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.dict(os.environ, {"UV_CACHE_DIR": str(empty_cache)}),
-            mock.patch.object(package_mod, "ROOT", tree),
+            mock.patch.object(pkg_common, "ROOT", tree),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = package_mod.version_command(argparse.Namespace(sync=True, dry_run=False))
+            rc = pkg_version.version_command(argparse.Namespace(sync=True, dry_run=False))
 
         self.assertEqual(rc, 1)
         self.assertIn("uv lock --check --offline failed", err.getvalue())
@@ -764,19 +760,19 @@ class PackageVersionSyncTest(unittest.TestCase):
     def test_uv_lock_problems_handles_invalid_utf8_and_non_list_package(self) -> None:
         tree = self.dir / "bad-lock"
         tree.mkdir()
-        with mock.patch.object(package_mod, "ROOT", tree):
+        with mock.patch.object(pkg_common, "ROOT", tree):
             (tree / "uv.lock").write_bytes(b"\xff\xfe\xfd")
-            problems_utf8 = package_mod.uv_lock_problems("0.6.0")
+            problems_utf8 = pkg_version.uv_lock_problems("0.6.0")
             self.assertEqual(len(problems_utf8), 1)
             self.assertIn("uv.lock could not be parsed", problems_utf8[0])
 
             (tree / "uv.lock").write_text("package = 123\n", encoding="utf-8")
-            problems_type = package_mod.uv_lock_problems("0.6.0")
+            problems_type = pkg_version.uv_lock_problems("0.6.0")
             self.assertEqual(problems_type, ["uv.lock has non-list 'package' section"])
 
     def test_expect_empty_string_is_rejected(self) -> None:
-        with self.assertRaises(package_mod.Usage):
-            package_mod.version_command(argparse.Namespace(sync=True, expect=""))
+        with self.assertRaises(pkg_common.Usage):
+            pkg_version.version_command(argparse.Namespace(sync=True, expect=""))
         p = subprocess.run(
             [sys.executable, str(PACKAGE), "version", "--expect", ""],
             capture_output=True,
@@ -796,12 +792,12 @@ class PackageVersionSyncTest(unittest.TestCase):
                 targets = ast.literal_eval(node.value)
                 break
         self.assertIsNotNone(targets, "TARGETS constant not found in openapi.py")
-        self.assertEqual(set(package_mod.PROTOCOL_SPECS), set(targets))
-        self.assertIn("| `protocol/` |", package_mod.README)
+        self.assertEqual(set(pkg_common.PROTOCOL_SPECS), set(targets))
+        self.assertIn("| `protocol/` |", pkg_templates.README)
         source = read_package_sources()
         self.assertIn('"vehicle_sil_gui.openapi"', source)
         self.assertIn('stage / "protocol" / rel', source)
-        self.assertIn('f"protocol/{rel}" for rel in rt.PROTOCOL_SPECS', source)
+        self.assertIn('f"protocol/{rel}" for rel in common.PROTOCOL_SPECS', source)
 
 
 class ControlOnlyRequirementsTest(unittest.TestCase):
@@ -867,7 +863,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertEqual(extracted["extra-only"], "2.0.0")
 
     def _run_prebuilt_tools(self, *, windows: bool) -> tuple[Path, list[list[str]]]:
-        version = package_mod.project_version()
+        version = pkg_version.project_version()
         suffix = "win" if windows else "linux"
         exe = ".exe" if windows else ""
         platform = "windows-x86_64" if windows else "linux-x86_64"
@@ -882,7 +878,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             (prebuilt / "licenses" / "msys2").mkdir(parents=True)
             (prebuilt / "licenses" / "msys2" / "PACKAGES.txt").write_text("gcc-libs\n", encoding="utf-8")
         (prebuilt / "compiler.txt").write_text("GNU\n", encoding="ascii")
-        for rel in package_mod.GRPC_LICENSES:
+        for rel in pkg_deps.GRPC_LICENSES:
             p = prebuilt / "licenses" / "grpc" / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f"license {rel}\n", encoding="utf-8")
@@ -924,7 +920,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                 out_idx = cmd.index("--out") + 1
                 if "vehicle_sil_gui.openapi" in cmd:
                     proto_out = Path(cmd[out_idx])
-                    for rel in package_mod.PROTOCOL_SPECS:
+                    for rel in pkg_common.PROTOCOL_SPECS:
                         dst = proto_out / rel
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         dst.write_text(f"# generated {rel}\n", encoding="utf-8")
@@ -964,21 +960,21 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
 
         stdout = io.StringIO()
         with (
-            mock.patch.object(package_mod, "WINDOWS", windows),
-            mock.patch.object(package_mod, "PLATFORM", platform),
-            mock.patch.object(package_mod, "EXE", exe),
-            mock.patch.object(package_mod, "LAUNCHER", f"vehicle_sil_launch{exe}"),
-            mock.patch.object(package_mod, "ETHERNET_BRIDGE", f"vehicle_sil_ethernet_bridge{exe}"),
-            mock.patch.object(package_mod, "LOG_DIR", self.log_dir),
-            mock.patch.object(package_mod, "need", lambda tool, why: f"/usr/bin/{tool}"),
-            mock.patch.object(package_mod, "check_bridge_alone", lambda s, b, v: "eth ok"),
-            mock.patch.object(package_mod, "check_socketcan_bridge_alone", lambda s, b, v: "can ok"),
-            mock.patch.object(package_mod, "stage_licenses", lambda *a, **kw: None),
-            mock.patch.object(package_mod.Step, "run", fake_run),
+            mock.patch.object(pkg_common, "WINDOWS", windows),
+            mock.patch.object(pkg_common, "PLATFORM", platform),
+            mock.patch.object(pkg_common, "EXE", exe),
+            mock.patch.object(pkg_common, "LAUNCHER", f"vehicle_sil_launch{exe}"),
+            mock.patch.object(pkg_common, "ETHERNET_BRIDGE", f"vehicle_sil_ethernet_bridge{exe}"),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_common, "need", lambda tool, why: f"/usr/bin/{tool}"),
+            mock.patch.object(pkg_verify, "check_bridge_alone", lambda s, b, v: "eth ok"),
+            mock.patch.object(pkg_verify, "check_socketcan_bridge_alone", lambda s, b, v: "can ok"),
+            mock.patch.object(pkg_deps, "stage_licenses", lambda *a, **kw: None),
+            mock.patch.object(pkg_common.Step, "run", fake_run),
             contextlib.redirect_stdout(stdout),
         ):
-            top, _ = package_mod.names(version)
-            rc = package_mod.tools_command(args)
+            top, _ = pkg_common.names(version)
+            rc = pkg_tools.tools_command(args)
 
         self.assertEqual(rc, 0, stdout.getvalue())
         return build / "stage" / top, recorded
@@ -1008,7 +1004,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         readme = (stage / "README.md").read_text(encoding="utf-8")
         self.assertIn("requirements-control.txt", readme)
         self.assertIn("PYTHONPATH=<tools>/python uv run --no-project --no-build", readme)
-        self.assertIn(f"--python '{package_mod.python_versions()}'", readme)
+        self.assertIn(f"--python '{pkg_common.python_versions()}'", readme)
         self.assertIn("PYTHONPATH=<tools>/python python3 -S your_launcher_script.py", readme)
         self.assertNotIn('set "PYTHONPATH=', readme)
         self.assertIn("Launch", readme)
@@ -1022,7 +1018,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         )
         self.assertNotIn(
             "control-metrics.schema.json",
-            package_mod.TEMPLATE_SCHEMAS,
+            pkg_common.TEMPLATE_SCHEMAS,
             "control-metrics.schema.json is a launcher output schema and must not be in TEMPLATE_SCHEMAS",
         )
         # Generated protocol specs and built timeline bundle are staged cleanly from build outputs.
@@ -1030,7 +1026,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             any("vehicle_sil_gui.openapi" in cmd and "--write" in cmd and "--out" in cmd for cmd in recorded),
             recorded,
         )
-        for rel in package_mod.PROTOCOL_SPECS:
+        for rel in pkg_common.PROTOCOL_SPECS:
             self.assertTrue((stage / "protocol" / rel).is_file(), f"missing staged protocol/{rel}")
         for staged_tl in (
             stage / "python" / "vehicle_sil_gui" / "timeline" / "vehicle-sil-timeline.js",
@@ -1040,18 +1036,18 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
 
         # copy_template() stages all 5 canonical schemas without tracked template/schema/ copies.
         staged_tpl = self.dir / "copied-template"
-        package_mod.copy_template(staged_tpl)
+        pkg_tools.copy_template(staged_tpl)
         self.assertEqual(
             {p.name for p in (staged_tpl / "schema").iterdir()},
-            set(package_mod.TEMPLATE_SCHEMAS),
+            set(pkg_common.TEMPLATE_SCHEMAS),
         )
-        for name, src in package_mod.TEMPLATE_SCHEMAS.items():
+        for name, src in pkg_common.TEMPLATE_SCHEMAS.items():
             self.assertEqual((staged_tpl / "schema" / name).read_bytes(), src.read_bytes())
 
     def test_tools_prebuilt_windows_renders_cmd_python_commands(self) -> None:
         stage, _ = self._run_prebuilt_tools(windows=True)
         readme = (stage / "README.md").read_text(encoding="utf-8")
-        py_ver = package_mod.python_versions()
+        py_ver = pkg_common.python_versions()
         self.assertIn('set "PYTHONPATH=<tools>\\python"', readme)
         self.assertIn(
             f'uv run --no-project --no-build --managed-python --python "{py_ver}" '
@@ -1073,18 +1069,18 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
 
     def test_gui_wrappers_enable_utf8_mode_and_clear_cmd_errorlevel(self) -> None:
-        self.assertTrue(package_mod.SH_WRAPPER.isascii())
-        self.assertTrue(package_mod.CMD_WRAPPER.isascii())
-        self.assertIn('python -X utf8 -P -m vehicle_sil_gui "$@"', package_mod.SH_WRAPPER)
-        self.assertIn('"$python" -X utf8 -P -c \'import aiohttp, pydantic, yaml\'', package_mod.SH_WRAPPER)
-        self.assertIn('exec "$python" -X utf8 -P -m vehicle_sil_gui "$@"', package_mod.SH_WRAPPER)
+        self.assertTrue(pkg_templates.SH_WRAPPER.isascii())
+        self.assertTrue(pkg_templates.CMD_WRAPPER.isascii())
+        self.assertIn('python -X utf8 -P -m vehicle_sil_gui "$@"', pkg_templates.SH_WRAPPER)
+        self.assertIn('"$python" -X utf8 -P -c \'import aiohttp, pydantic, yaml\'', pkg_templates.SH_WRAPPER)
+        self.assertIn('exec "$python" -X utf8 -P -m vehicle_sil_gui "$@"', pkg_templates.SH_WRAPPER)
 
-        cmd_lines = package_mod.CMD_WRAPPER.splitlines()
+        cmd_lines = pkg_templates.CMD_WRAPPER.splitlines()
         setlocal_idx = cmd_lines.index("setlocal")
         self.assertEqual(cmd_lines[setlocal_idx + 1], 'set "ERRORLEVEL="')
-        self.assertIn("python -X utf8 -P -m vehicle_sil_gui %*", package_mod.CMD_WRAPPER)
-        self.assertIn('"%VEHICLE_SIL_PYTHON%" -X utf8 -P -c "import aiohttp, pydantic, yaml"', package_mod.CMD_WRAPPER)
-        self.assertIn('"%VEHICLE_SIL_PYTHON%" -X utf8 -P -m vehicle_sil_gui %*', package_mod.CMD_WRAPPER)
+        self.assertIn("python -X utf8 -P -m vehicle_sil_gui %*", pkg_templates.CMD_WRAPPER)
+        self.assertIn('"%VEHICLE_SIL_PYTHON%" -X utf8 -P -c "import aiohttp, pydantic, yaml"', pkg_templates.CMD_WRAPPER)
+        self.assertIn('"%VEHICLE_SIL_PYTHON%" -X utf8 -P -m vehicle_sil_gui %*', pkg_templates.CMD_WRAPPER)
 
         stage_win, _ = self._run_prebuilt_tools(windows=True)
         staged_cmd = (stage_win / "bin" / "vehicle-sil-gui.cmd").read_bytes()
@@ -1122,7 +1118,7 @@ class PackageVerifyChecksTest(unittest.TestCase):
         for ver in ("0.7.0-rc.1", "0.7.0"):
             valid = self.dir / f"vehicle-sil-gui-client-{ver}.tgz"
             self._make_tgz(valid, {"package/package.json": json.dumps({"name": "@vehicle-sil/gui-client", "version": ver}).encode()})
-            package_mod.check_client_package_manifest(valid, ver)
+            pkg_verify.check_client_package_manifest(valid, ver)
 
         bad_cases: list[tuple[str, bytes | None, str | None]] = [
             ("missing_manifest", None, None),
@@ -1142,8 +1138,8 @@ class PackageVerifyChecksTest(unittest.TestCase):
                 tgz = self.dir / f"{label}.tgz"
                 entries = {"package/package.json": payload} if payload is not None else {}
                 self._make_tgz(tgz, entries, dir_member=dir_member)
-                with self.assertRaises(package_mod.StepFailed):
-                    package_mod.check_client_package_manifest(tgz, "0.7.0-rc.1")
+                with self.assertRaises(pkg_common.StepFailed):
+                    pkg_verify.check_client_package_manifest(tgz, "0.7.0-rc.1")
 
         # Truncated and corrupt gzip payloads also raise StepFailed rather than EOFError/zlib.error.
         valid_tgz = self.dir / "valid-src.tgz"
@@ -1154,13 +1150,13 @@ class PackageVerifyChecksTest(unittest.TestCase):
         raw = valid_tgz.read_bytes()
         truncated = self.dir / "truncated.tgz"
         truncated.write_bytes(raw[: max(10, len(raw) // 2)])
-        with self.assertRaises(package_mod.StepFailed):
-            package_mod.check_client_package_manifest(truncated, "0.7.0-rc.1")
+        with self.assertRaises(pkg_common.StepFailed):
+            pkg_verify.check_client_package_manifest(truncated, "0.7.0-rc.1")
 
         corrupt = self.dir / "corrupt.tgz"
         corrupt.write_bytes(b"not a gzip file")
-        with self.assertRaises(package_mod.StepFailed):
-            package_mod.check_client_package_manifest(corrupt, "0.7.0-rc.1")
+        with self.assertRaises(pkg_common.StepFailed):
+            pkg_verify.check_client_package_manifest(corrupt, "0.7.0-rc.1")
 
     def test_verify_gui_checks_api_app_version_and_json_errors(self) -> None:
         import http.server
@@ -1225,13 +1221,13 @@ class PackageVerifyChecksTest(unittest.TestCase):
                 return 0
 
         with (
-            mock.patch.object(package_mod, "LOG_DIR", self.log_dir),
-            mock.patch.object(package_mod.subprocess, "Popen", side_effect=lambda *a, **kw: FakeProc()),
+            mock.patch.object(pkg_common, "LOG_DIR", self.log_dir),
+            mock.patch.object(pkg_verify.subprocess, "Popen", side_effect=lambda *a, **kw: FakeProc()),
         ):
             # Happy path with --web
-            step_ok = package_mod.Step("test", "gui-ok")
+            step_ok = pkg_common.Step("test", "gui-ok")
             try:
-                package_mod.verify_gui(step_ok, tools, project, ["vehicle-sil-gui"], "0.7.0-rc.1", web=starter)
+                pkg_verify.verify_gui(step_ok, tools, project, ["vehicle-sil-gui"], "0.7.0-rc.1", web=starter)
             finally:
                 step_ok.close()
 
@@ -1246,10 +1242,10 @@ class PackageVerifyChecksTest(unittest.TestCase):
                 response_holder["app"] = (200, payload)
                 for web_arg in (starter, None):
                     with self.subTest(label=label, web=web_arg is not None):
-                        step_bad = package_mod.Step("test", f"gui-{label}")
+                        step_bad = pkg_common.Step("test", f"gui-{label}")
                         try:
-                            with self.assertRaises(package_mod.StepFailed):
-                                package_mod.verify_gui(
+                            with self.assertRaises(pkg_common.StepFailed):
+                                pkg_verify.verify_gui(
                                     step_bad, tools, project, ["vehicle-sil-gui"], "0.7.0-rc.1", web=web_arg
                                 )
                         finally:
@@ -1314,30 +1310,14 @@ class PackageModularizationTest(unittest.TestCase):
         help_targets = [cmd[1] for cmd in ran_cmds if len(cmd) == 3 and cmd[2] == "--help"]
         self.assertEqual(help_targets, ["scripts/package.py"])
 
-    def test_multiple_facade_loads_isolate_root_overrides(self) -> None:
-        mod_a = load_package_module()
-        mod_b = load_package_module()
-        fake_root = self.dir / "fake-root"
-        fake_root.mkdir()
-        (fake_root / "CMakeLists.txt").write_text(
-            'project(vehicle_sil VERSION 8.7.6 LANGUAGES C CXX)\nset(VEHICLE_SIL_VERSION_PRERELEASE "rc.2")\n',
-            encoding="utf-8",
-        )
-        mod_a.ROOT = fake_root
-        self.assertEqual(mod_a.project_version(), "8.7.6-rc.2")
-        self.assertNotEqual(mod_b.project_version(), "8.7.6-rc.2")
+    def test_direct_submodule_imports_have_no_proxy_context_layer(self) -> None:
+        import _package
 
-    def test_direct_submodule_default_runtime_works(self) -> None:
-        sys.path.insert(0, str(PACKAGE.parent))
-        try:
-            from _package import common as pkg_common
-            from _package import deps as pkg_deps
-            from _package import version as pkg_version
-        finally:
-            sys.path.remove(str(PACKAGE.parent))
+        self.assertFalse(hasattr(_package, "ModuleContext"))
+        self.assertFalse(hasattr(_package, "bind_context"))
+        self.assertFalse(hasattr(_package, "default_runtime"))
         self.assertEqual(pkg_version.pep440_version("0.7.0-rc.1"), "0.7.0rc1")
         self.assertTrue(pkg_deps.windows_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"))
-        self.assertEqual(pkg_version.project_version(), package_mod.project_version())
         self.assertEqual(pkg_common.names("0.7.0")[0], f"vehicle-sil-tools-0.7.0-{pkg_common.PLATFORM}")
 
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from datetime import date
 from pathlib import Path
 
-from . import ModuleContext, default_runtime
+from . import common
 from .common import Step, StepFailed, Usage
 
 # The pre-release part of a version: SemVer's form, which PEP 440 also takes in pyproject.toml (rc.1 is rc1 there).
@@ -25,10 +27,9 @@ _LOCK_NAME_RE = re.compile(r'^(\s*name\s*=\s*)"([^"]*)"(\s*(?:#.*)?)$')
 _LOCK_VERSION_RE = re.compile(r'^(\s*version\s*=\s*)"([^"]*)"(\s*(?:#.*)?)$')
 
 
-def project_version(*, ctx: ModuleContext | None = None) -> str:
+def project_version() -> str:
     """The full version: project(vehicle_sil VERSION x.y.z) and VEHICLE_SIL_VERSION_PRERELEASE of CMakeLists.txt."""
-    rt = ctx or default_runtime()
-    text = (rt.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    text = (common.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     m = re.search(r"project\(\s*vehicle_sil\s+VERSION\s+(\d+\.\d+\.\d+)", text)
     if not m:
         raise Usage("CMakeLists.txt has no project(vehicle_sil VERSION x.y.z): the version comes from there")
@@ -44,15 +45,13 @@ def project_version(*, ctx: ModuleContext | None = None) -> str:
     return f"{m.group(1)}-{pre.group(1)}"
 
 
-def text_versions(text: str, *, ctx: ModuleContext | None = None) -> set[str]:
+def text_versions(text: str) -> set[str]:
     """The versions that a text names (x.y.z, with a pre-release part when it has one)."""
-    _ = ctx
     return set(VERSION_IN_TEXT.findall(text))
 
 
-def pep440_version(version: str, *, ctx: ModuleContext | None = None) -> str:
+def pep440_version(version: str) -> str:
     """Convert a SemVer version (x.y.z or x.y.z-(rc|beta|alpha).<n>) to PEP 440 for uv.lock."""
-    _ = ctx
     m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(rc|beta|alpha)\.(0|[1-9][0-9]*))?", version)
     if not m:
         raise ValueError(f"unsupported version format for PEP 440 conversion: {version!r}")
@@ -62,13 +61,12 @@ def pep440_version(version: str, *, ctx: ModuleContext | None = None) -> str:
     return f"{m.group(1)}{short}{m.group(3)}"
 
 
-def uv_lock_problems(version: str, *, ctx: ModuleContext | None = None) -> list[str]:
+def uv_lock_problems(version: str) -> list[str]:
     """Check uv.lock workspace package versions when uv.lock exists (stdlib tomllib only, no uv invocation)."""
-    rt = ctx or default_runtime()
-    lock_path = rt.ROOT / "uv.lock"
+    lock_path = common.ROOT / "uv.lock"
     if not lock_path.is_file():
         return []
-    want = rt.pep440_version(version)
+    want = pep440_version(version)
     try:
         data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
@@ -94,9 +92,8 @@ def uv_lock_problems(version: str, *, ctx: ModuleContext | None = None) -> list[
     return problems
 
 
-def _sync_uv_lock_text(text: str, version: str, *, ctx: ModuleContext | None = None) -> tuple[str, list[str]]:
+def _sync_uv_lock_text(text: str, version: str) -> tuple[str, list[str]]:
     """Update only WORKSPACE_LOCK_PACKAGES version lines in uv.lock, preserving formatting and pins."""
-    rt = ctx or default_runtime()
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -164,7 +161,7 @@ def _sync_uv_lock_text(text: str, version: str, *, ctx: ModuleContext | None = N
     if errors:
         return text, errors
 
-    want = rt.pep440_version(version)
+    want = pep440_version(version)
     for pkg in WORKSPACE_LOCK_PACKAGES:
         idx, prefix, suffix, eol = found[pkg][0][0]
         lines[idx] = f'{prefix}"{want}"{suffix}{eol}'
@@ -177,10 +174,9 @@ def _sync_uv_lock_text(text: str, version: str, *, ctx: ModuleContext | None = N
     return new_text, []
 
 
-def changelog_problems(text: str, version: str, release: bool = False, *, ctx: ModuleContext | None = None) -> list[str]:
+def changelog_problems(text: str, version: str, release: bool = False) -> list[str]:
     """What is wrong with the heading of `version` in CHANGELOG.md (Keep a Changelog: "## [0.1.0] - 2026-01-31", or
     "## [0.1.0] - Unreleased" before the release). `release`: the tag is being made, so the heading needs the date."""
-    _ = ctx
     v = re.escape(version)
     want = f"\"## [{version}] - Unreleased\" (\"## [{version}] - YYYY-MM-DD\" in the tagged commit)"
     m = re.search(rf"(?m)^## \[{v}\] - (Unreleased|\d{{4}}-\d{{2}}-\d{{2}})[ \t]*$", text)
@@ -202,9 +198,8 @@ def changelog_problems(text: str, version: str, release: bool = False, *, ctx: M
     return []
 
 
-def version_problems(version: str, release: bool = False, *, ctx: ModuleContext | None = None) -> list[str]:
+def version_problems(version: str, release: bool = False) -> list[str]:
     """Where the version disagrees with CMakeLists.txt, and what to change. `release`: for the tag being made."""
-    rt = ctx or default_runtime()
     checks = [
         ("gui/server/pyproject.toml", r'(?m)^version = "([^"]*)"', "{}"),
         ("python/pyproject.toml", r'(?m)^version = "([^"]*)"', "{}"),
@@ -216,28 +211,27 @@ def version_problems(version: str, release: bool = False, *, ctx: ModuleContext 
     ]
     problems = []
     for name, pattern, form in checks:
-        path = rt.ROOT / name
+        path = common.ROOT / name
         m = re.search(pattern, path.read_text(encoding="utf-8")) if path.is_file() else None
         want = form.format(version)
         if not m:
             problems.append(f"{name}: no version found (expected {want})")
         elif m.group(1) != want:
             problems.append(f"{name} says {m.group(1)}, CMakeLists.txt says {version}: make it {want}")
-    for readme in sorted((rt.ROOT / "template").glob("README*.md")):  # English and Japanese
-        others = sorted(rt.text_versions(readme.read_text(encoding="utf-8")) - {version})
+    for readme in sorted((common.ROOT / "template").glob("README*.md")):  # English and Japanese
+        others = sorted(text_versions(readme.read_text(encoding="utf-8")) - {version})
         if others:
             problems.append(f"template/{readme.name} names version {', '.join(others)}, CMakeLists.txt says {version}: "
                             f"make it {version}")
-    problems += rt.uv_lock_problems(version)
-    changelog = rt.ROOT / "CHANGELOG.md"
+    problems += uv_lock_problems(version)
+    changelog = common.ROOT / "CHANGELOG.md"
     text = changelog.read_text(encoding="utf-8") if changelog.is_file() else ""
-    problems += rt.changelog_problems(text, version, release)
+    problems += changelog_problems(text, version, release)
     return problems
 
 
-def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | None = None) -> int:
+def sync_versions(version: str, dry_run: bool = False) -> int:
     """Sync derived version files and uv.lock from CMakeLists.txt; never modifies CHANGELOG.md."""
-    rt = ctx or default_runtime()
     targets = [
         ("gui/server/pyproject.toml", r'(?m)^(version = )"[^"]*"', '"{}"'),
         ("python/pyproject.toml", r'(?m)^(version = )"[^"]*"', '"{}"'),
@@ -250,7 +244,7 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
     updates: list[tuple[str, str]] = []
     errors: list[str] = []
     for rel, pattern, form in targets:
-        path = rt.ROOT / rel
+        path = common.ROOT / rel
         if not path.is_file():
             errors.append(f"{rel}: file not found")
             continue
@@ -263,20 +257,20 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
         if new_text != text:
             updates.append((rel, new_text))
 
-    readmes = sorted((rt.ROOT / "template").glob("README*.md"))
+    readmes = sorted((common.ROOT / "template").glob("README*.md"))
     if not readmes:
         errors.append("template/README*.md: no README files found")
     for readme in readmes:
         rel = f"template/{readme.name}"
         text = readme.read_text(encoding="utf-8")
-        if not rt.text_versions(text):
+        if not text_versions(text):
             errors.append(f"{rel}: no version found")
             continue
         new_text = VERSION_IN_TEXT.sub(lambda _: version, text)
         if new_text != text:
             updates.append((rel, new_text))
 
-    lock_path = rt.ROOT / "uv.lock"
+    lock_path = common.ROOT / "uv.lock"
     lock_raw = b""
     lock_changed = False
     new_lock_bytes: bytes | None = None
@@ -287,7 +281,7 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
         except (OSError, UnicodeDecodeError) as e:
             errors.append(f"uv.lock could not be parsed: {e}")
         else:
-            updated_lock_text, lock_errors = rt._sync_uv_lock_text(lock_text, version)
+            updated_lock_text, lock_errors = _sync_uv_lock_text(lock_text, version)
             if lock_errors:
                 errors.extend(lock_errors)
             elif updated_lock_text != lock_text:
@@ -318,10 +312,10 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
     else:
         uv: str | None = None
         if need_uv_check:
-            uv = rt.shutil.which("uv")
+            uv = shutil.which("uv")
             if not uv:
                 raise Usage("uv not found: install uv to verify uv.lock")
-        snapshots: list[tuple[Path, bytes]] = [(rt.ROOT / rel, (rt.ROOT / rel).read_bytes()) for rel, _ in updates]
+        snapshots: list[tuple[Path, bytes]] = [(common.ROOT / rel, (common.ROOT / rel).read_bytes()) for rel, _ in updates]
         if lock_changed or need_uv_check:
             snapshots.append((lock_path, lock_raw))
 
@@ -334,13 +328,13 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
 
         try:
             for rel, new_text in updates:
-                (rt.ROOT / rel).write_text(new_text, encoding="utf-8", newline="\n")
+                (common.ROOT / rel).write_text(new_text, encoding="utf-8", newline="\n")
             if lock_changed:
                 assert new_lock_bytes is not None
                 lock_path.write_bytes(new_lock_bytes)
             if need_uv_check:
                 assert uv is not None
-                p = rt.subprocess.run([uv, "lock", "--check", "--offline"], cwd=rt.ROOT, capture_output=True, text=True)
+                p = subprocess.run([uv, "lock", "--check", "--offline"], cwd=common.ROOT, capture_output=True, text=True)
                 if p.returncode != 0:
                     rollback()
                     msg = (p.stderr or p.stdout or f"exit code {p.returncode}").strip()
@@ -349,7 +343,7 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
                         file=sys.stderr,
                     )
                     return 1
-            remaining = [p for p in rt.version_problems(version) if not p.startswith("CHANGELOG.md")]
+            remaining = [p for p in version_problems(version) if not p.startswith("CHANGELOG.md")]
             if remaining:
                 rollback()
                 for p in remaining:
@@ -369,17 +363,16 @@ def sync_versions(version: str, dry_run: bool = False, *, ctx: ModuleContext | N
             elif need_uv_check:
                 print("verified uv.lock")
 
-    changelog = rt.ROOT / "CHANGELOG.md"
+    changelog = common.ROOT / "CHANGELOG.md"
     changelog_text = changelog.read_text(encoding="utf-8") if changelog.is_file() else ""
-    for p in rt.changelog_problems(changelog_text, version, release=False):
+    for p in changelog_problems(changelog_text, version, release=False):
         print(f"warning: {p} (CHANGELOG.md is not modified by --sync)", file=sys.stderr)
     return 0
 
 
-def check_version(step: Step, *, ctx: ModuleContext | None = None) -> str:
-    rt = ctx or default_runtime()
-    version = rt.project_version()
-    problems = rt.version_problems(version)
+def check_version(step: Step) -> str:
+    version = project_version()
+    problems = version_problems(version)
     for p in problems:
         step.write(f"error: {p}")
     if problems:
@@ -388,8 +381,7 @@ def check_version(step: Step, *, ctx: ModuleContext | None = None) -> str:
     return version
 
 
-def version_command(args: argparse.Namespace, *, ctx: ModuleContext | None = None) -> int:
-    rt = ctx or default_runtime()
+def version_command(args: argparse.Namespace) -> int:
     sync = getattr(args, "sync", False)
     dry_run = getattr(args, "dry_run", False)
     check = getattr(args, "check", False)
@@ -398,10 +390,10 @@ def version_command(args: argparse.Namespace, *, ctx: ModuleContext | None = Non
         raise Usage("--dry-run requires --sync")
     if sync and (expect is not None or check):
         raise Usage("--sync cannot be combined with --expect or --check")
-    version = rt.project_version()
+    version = project_version()
     if sync:
-        return rt.sync_versions(version, dry_run=dry_run)
-    problems = rt.version_problems(version, release=expect is not None)
+        return sync_versions(version, dry_run=dry_run)
+    problems = version_problems(version, release=expect is not None)
     if expect is not None and expect != f"v{version}":
         problems.append(f"the tag is {expect}, the version {version}: tag v{version}, or change the version "
                         "(CMakeLists.txt and the places this command checks)")

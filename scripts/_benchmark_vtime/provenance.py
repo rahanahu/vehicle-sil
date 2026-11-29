@@ -6,13 +6,18 @@ from __future__ import annotations
 import hashlib
 import json
 import ntpath
+import os
 import platform
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from . import ModuleContext, default_runtime
+import verify_common
+
+from . import cases, compile_flags
 
 _GIT_DISCOVERY_ENV_VARS = frozenset({
     "GIT_DIR",
@@ -32,8 +37,7 @@ _GIT_DISCOVERY_ENV_VARS = frozenset({
 _MSYS_DRIVE_PATH_RE = re.compile(r"^(?:/cygdrive)?/([A-Za-z])(/.*|$)", re.IGNORECASE)
 
 
-def parse_cmake_cache(cache_path: Path, *, ctx: ModuleContext | None = None) -> dict[str, str]:
-    _ = ctx
+def parse_cmake_cache(cache_path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not cache_path.is_file():
         return values
@@ -47,8 +51,7 @@ def parse_cmake_cache(cache_path: Path, *, ctx: ModuleContext | None = None) -> 
     return values
 
 
-def _cache_bool(cache: dict[str, str], key: str, *, ctx: ModuleContext | None = None) -> bool | None:
-    _ = ctx
+def _cache_bool(cache: dict[str, str], key: str) -> bool | None:
     if key not in cache:
         return None
     val = cache[key].strip().upper()
@@ -59,8 +62,7 @@ def _cache_bool(cache: dict[str, str], key: str, *, ctx: ModuleContext | None = 
     return None
 
 
-def _is_path_within(path: Path, parent: Path, *, ctx: ModuleContext | None = None) -> bool:
-    _ = ctx
+def _is_path_within(path: Path, parent: Path) -> bool:
     try:
         return path.resolve().is_relative_to(parent.resolve())
     except OSError:
@@ -80,9 +82,7 @@ def _compute_flags_warning(
     unreadable_rsp_targets: dict[str, list[str]] | None = None,
     malformed_cc_targets: list[str] | None = None,
     extra_warnings: list[str] | None = None,
-    ctx: ModuleContext | None = None,
 ) -> str | None:
-    rt = ctx or default_runtime()
     warnings: list[str] = list(extra_warnings) if extra_warnings else []
     malformed_list = list(malformed_cc_targets) if malformed_cc_targets else []
     malformed_set = set(malformed_list)
@@ -101,9 +101,9 @@ def _compute_flags_warning(
         )
         warnings.append(f"unreadable response file(s) in compile_commands.json for {details}")
     if build_dir is not None:
-        if launcher_path is not None and not rt._is_path_within(launcher_path, build_dir):
+        if launcher_path is not None and not _is_path_within(launcher_path, build_dir):
             warnings.append(f"--launcher ({launcher_path}) resolves outside build_dir ({build_dir})")
-        if bench_ecu_path is not None and not rt._is_path_within(bench_ecu_path, build_dir):
+        if bench_ecu_path is not None and not _is_path_within(bench_ecu_path, build_dir):
             warnings.append(f"--bench-ecu ({bench_ecu_path}) resolves outside build_dir ({build_dir})")
     if (
         cmake_build_type
@@ -190,11 +190,9 @@ def extract_build_provenance(
     is_windows: bool | None = None,
     launcher_path: Path | None = None,
     bench_ecu_path: Path | None = None,
-    ctx: ModuleContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract compiler and effective optimization flags from compile_commands.json or CMakeCache.txt."""
-    rt = ctx or default_runtime()
-    windows = (rt.os.name == "nt") if is_windows is None else is_windows
+    windows = (os.name == "nt") if is_windows is None else is_windows
     cache_vals: dict[str, str] = {}
     cmake_build_type: str | None = None
     compiler_id_cmake: str | None = None
@@ -202,12 +200,12 @@ def extract_build_provenance(
     banner_cache: dict[str, str | None] = {}
 
     if build_dir is not None and build_dir.is_dir():
-        cache_vals = rt.parse_cmake_cache(build_dir / "CMakeCache.txt")
+        cache_vals = parse_cmake_cache(build_dir / "CMakeCache.txt")
         bt = cache_vals.get("CMAKE_BUILD_TYPE", "").strip()
         cmake_build_type = bt or None
-        compiler_id_cmake, compiler_ver_cmake = rt._read_cmake_cxx_compiler_info(build_dir)
+        compiler_id_cmake, compiler_ver_cmake = compile_flags._read_cmake_cxx_compiler_info(build_dir)
 
-    targets: dict[str, dict[str, Any]] = {name: rt._empty_target_flags() for name in rt.TARGET_TU_SUFFIXES}
+    targets: dict[str, dict[str, Any]] = {name: compile_flags._empty_target_flags() for name in cases.TARGET_TU_SUFFIXES}
     flags_source = "unavailable"
     ambiguous_targets: list[str] = []
     unreadable_rsp_targets: dict[str, list[str]] = {}
@@ -228,10 +226,10 @@ def extract_build_provenance(
             block_cache_fallback = True
         else:
             matched_entries: dict[str, list[tuple[PurePosixPath | PureWindowsPath, dict[str, Any]]]] = {
-                name: [] for name in rt.TARGET_TU_SUFFIXES
+                name: [] for name in cases.TARGET_TU_SUFFIXES
             }
             unreadable_rsps_by_target: dict[str, list[str]] = {
-                name: [] for name in rt.TARGET_TU_SUFFIXES
+                name: [] for name in cases.TARGET_TU_SUFFIXES
             }
             malformed_by_target: set[str] = set()
             has_invalid_file_entry = False
@@ -241,9 +239,9 @@ def extract_build_provenance(
                     has_invalid_file_entry = True
                     continue
                 file_str = file_raw.replace("\\", "/")
-                for target_name, suffix in rt.TARGET_TU_SUFFIXES.items():
+                for target_name, suffix in cases.TARGET_TU_SUFFIXES.items():
                     if file_str.endswith("/" + suffix) or file_str == suffix:
-                        entry_dir = rt._validate_entry_dir(entry.get("directory"), windows=windows)
+                        entry_dir = compile_flags._validate_entry_dir(entry.get("directory"), windows=windows)
                         if entry_dir is None:
                             malformed_by_target.add(target_name)
                             continue
@@ -257,7 +255,7 @@ def extract_build_provenance(
                                 malformed_by_target.add(target_name)
                                 continue
                             tokens = (
-                                [rt._strip_matching_quotes(x) for x in raw_args]
+                                [compile_flags._strip_matching_quotes(x) for x in raw_args]
                                 if windows
                                 else list(raw_args)
                             )
@@ -267,41 +265,41 @@ def extract_build_provenance(
                                 malformed_by_target.add(target_name)
                                 continue
                             try:
-                                tokens = rt._split_cc_command(raw_cmd, windows)
+                                tokens = compile_flags._split_cc_command(raw_cmd, windows)
                             except ValueError:
                                 malformed_by_target.add(target_name)
                                 continue
                         else:
                             malformed_by_target.add(target_name)
                             continue
-                        compiler_path, arg_start, effective_dir = rt._resolve_compiler_invocation(
+                        compiler_path, arg_start, effective_dir = compile_flags._resolve_compiler_invocation(
                             tokens, entry_dir, windows=windows
                         )
                         if compiler_path is None or effective_dir is None:
                             malformed_by_target.add(target_name)
                             continue
-                        rsp_win = rt._uses_windows_rsp_quoting(compiler_path, compiler_id_cmake, windows)
-                        expanded_args, unreadable_rsps = rt._expand_response_files(
+                        rsp_win = compile_flags._uses_windows_rsp_quoting(compiler_path, compiler_id_cmake, windows)
+                        expanded_args, unreadable_rsps = compile_flags._expand_response_files(
                             tokens[arg_start:], effective_dir, windows, rsp_windows=rsp_win
                         )
                         for ref in unreadable_rsps:
                             if ref not in unreadable_rsps_by_target[target_name]:
                                 unreadable_rsps_by_target[target_name].append(ref)
-                        parsed = rt.parse_flag_tokens(expanded_args)
+                        parsed = compile_flags.parse_flag_tokens(expanded_args)
                         entry_flags = {
                             "compiler_id": compiler_id_cmake,
                             "compiler_version": compiler_ver_cmake,
-                            "compiler_banner": rt._compiler_banner(compiler_path, banner_cache),
+                            "compiler_banner": compile_flags._compiler_banner(compiler_path, banner_cache),
                             **parsed,
                         }
                         matched_entries[target_name].append(
-                            (rt._compiler_identity_key(compiler_path, windows=windows), entry_flags)
+                            (compile_flags._compiler_identity_key(compiler_path, windows=windows), entry_flags)
                         )
             if has_invalid_file_entry:
                 extra_warnings.append("malformed entry in compile_commands.json (missing or non-string file)")
                 block_cache_fallback = True
             unambiguous_any = False
-            for target_name in rt.TARGET_TU_SUFFIXES:
+            for target_name in cases.TARGET_TU_SUFFIXES:
                 target_matches = matched_entries[target_name]
                 if target_name in malformed_by_target:
                     malformed_cc_targets.append(target_name)
@@ -346,12 +344,12 @@ def extract_build_provenance(
         combined = f"{base_flags} {type_flags}".strip()
         compiler_path = cache_vals.get("CMAKE_CXX_COMPILER") or None
         try:
-            tokens = rt._split_cmd_tokens(combined, windows) if combined else []
+            tokens = compile_flags._split_cmd_tokens(combined, windows) if combined else []
         except ValueError:
             extra_warnings.append("malformed CMAKE_CXX_FLAGS in CMakeCache.txt")
         else:
-            rsp_win = rt._uses_windows_rsp_quoting(compiler_path, compiler_id_cmake, windows)
-            expanded_tokens, cache_unreadable = rt._expand_response_files(
+            rsp_win = compile_flags._uses_windows_rsp_quoting(compiler_path, compiler_id_cmake, windows)
+            expanded_tokens, cache_unreadable = compile_flags._expand_response_files(
                 tokens, build_dir, windows, rsp_windows=rsp_win
             )
             if cache_unreadable:
@@ -369,9 +367,9 @@ def extract_build_provenance(
                     tok = f"-fsanitize={san}"
                     if tok not in expanded_tokens:
                         expanded_tokens.append(tok)
-                parsed = rt.parse_flag_tokens(expanded_tokens)
-                banner = rt._compiler_banner(compiler_path, banner_cache)
-                for target_name in rt.TARGET_TU_SUFFIXES:
+                parsed = compile_flags.parse_flag_tokens(expanded_tokens)
+                banner = compile_flags._compiler_banner(compiler_path, banner_cache)
+                for target_name in cases.TARGET_TU_SUFFIXES:
                     targets[target_name] = {
                         "compiler_id": compiler_id_cmake,
                         "compiler_version": compiler_ver_cmake,
@@ -381,9 +379,9 @@ def extract_build_provenance(
 
     build_dir_str: str | None = None
     if build_dir is not None:
-        build_dir_str = rt.verify_common.rel(build_dir.resolve(), rt.ROOT)
+        build_dir_str = verify_common.rel(build_dir.resolve(), cases.ROOT)
 
-    warning = rt._compute_flags_warning(
+    warning = _compute_flags_warning(
         cmake_build_type,
         flags_source,
         targets,
@@ -409,18 +407,16 @@ def extract_build_provenance(
     )
 
 
-def _sanitized_git_env(*, ctx: ModuleContext | None = None) -> dict[str, str]:
-    rt = ctx or default_runtime()
-    return {k: v for k, v in rt.os.environ.items() if k.upper() not in _GIT_DISCOVERY_ENV_VARS}
+def _sanitized_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() not in _GIT_DISCOVERY_ENV_VARS}
 
 
-def _git_output(args: list[str], cwd: Path | None = None, *, ctx: ModuleContext | None = None) -> str | None:
-    rt = ctx or default_runtime()
+def _git_output(args: list[str], cwd: Path | None = None) -> str | None:
     try:
-        proc = rt.subprocess.run(
+        proc = subprocess.run(
             ["git", *args],
-            cwd=rt.ROOT if cwd is None else cwd,
-            env=rt._sanitized_git_env(),
+            cwd=cases.ROOT if cwd is None else cwd,
+            env=_sanitized_git_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -435,8 +431,7 @@ def _git_output(args: list[str], cwd: Path | None = None, *, ctx: ModuleContext 
     return None
 
 
-def _msys_to_windows_path(raw: str, *, ctx: ModuleContext | None = None) -> str:
-    _ = ctx
+def _msys_to_windows_path(raw: str) -> str:
     m = _MSYS_DRIVE_PATH_RE.match(raw)
     if not m:
         return raw
@@ -444,13 +439,12 @@ def _msys_to_windows_path(raw: str, *, ctx: ModuleContext | None = None) -> str:
     return f"{drive.upper()}:{rest or '/'}"
 
 
-def _cygpath_to_windows(raw: str, *, ctx: ModuleContext | None = None) -> str | None:
-    rt = ctx or default_runtime()
-    cygpath = rt.shutil.which("cygpath")
+def _cygpath_to_windows(raw: str) -> str | None:
+    cygpath = shutil.which("cygpath")
     if not cygpath:
         return None
     try:
-        proc = rt.subprocess.run(
+        proc = subprocess.run(
             [cygpath, "-w", raw],
             capture_output=True,
             text=True,
@@ -473,23 +467,21 @@ def _normalize_git_path(
     cwd: Path,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> Path | PureWindowsPath:
     """Normalize a path printed by git (handling MSYS2 /c/..., /tmp/..., /home/... paths on Windows)."""
-    rt = ctx or default_runtime()
-    windows = (rt.os.name == "nt") if is_windows is None else is_windows
+    windows = (os.name == "nt") if is_windows is None else is_windows
     text = raw
     if windows and raw.startswith("/") and not raw.startswith("//"):
-        converted = rt._cygpath_to_windows(raw)
-        text = converted if converted is not None else rt._msys_to_windows_path(raw)
+        converted = _cygpath_to_windows(raw)
+        text = converted if converted is not None else _msys_to_windows_path(raw)
         if text.startswith("/") and not text.startswith("//"):
             raise ValueError(f"unmapped POSIX git path on Windows: {raw}")
-    if windows and rt.sys.platform != "win32":
+    if windows and sys.platform != "win32":
         win_path = PureWindowsPath(text)
         if not win_path.is_absolute():
             win_path = PureWindowsPath(str(cwd)) / win_path
         return PureWindowsPath(ntpath.normpath(str(win_path)))
-    path = rt.Path(text)
+    path = Path(text)
     if not path.is_absolute():
         path = cwd / path
     return path.resolve()
@@ -499,15 +491,13 @@ def _path_compare_key(
     path: Path | PureWindowsPath,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> str:
-    rt = ctx or default_runtime()
-    windows = (rt.os.name == "nt") if is_windows is None else is_windows
+    windows = (os.name == "nt") if is_windows is None else is_windows
     if windows:
-        if rt.sys.platform == "win32":
-            return rt.os.path.normcase(str(rt.Path(path).resolve()))
+        if sys.platform == "win32":
+            return os.path.normcase(str(Path(path).resolve()))
         return ntpath.normcase(ntpath.normpath(str(path)))
-    return str(rt.Path(path).resolve())
+    return str(Path(path).resolve())
 
 
 def _same_path(
@@ -515,19 +505,17 @@ def _same_path(
     b: Path | PureWindowsPath | None,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> bool:
-    rt = ctx or default_runtime()
     if a is None or b is None:
         return False
-    windows = (rt.os.name == "nt") if is_windows is None else is_windows
-    if not (windows and rt.sys.platform != "win32"):
+    windows = (os.name == "nt") if is_windows is None else is_windows
+    if not (windows and sys.platform != "win32"):
         try:
-            if rt.os.path.samefile(a, b):
+            if os.path.samefile(a, b):
                 return True
         except OSError:
             pass
-    return rt._path_compare_key(a, is_windows=is_windows) == rt._path_compare_key(b, is_windows=is_windows)
+    return _path_compare_key(a, is_windows=is_windows) == _path_compare_key(b, is_windows=is_windows)
 
 
 def _resolved_git_path(
@@ -535,14 +523,12 @@ def _resolved_git_path(
     rev_parse_flag: str,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> Path | PureWindowsPath | None:
-    rt = ctx or default_runtime()
-    raw = rt._git_output(["rev-parse", rev_parse_flag], cwd=cwd)
+    raw = _git_output(["rev-parse", rev_parse_flag], cwd=cwd)
     if not raw:
         return None
     try:
-        return rt._normalize_git_path(raw, cwd, is_windows=is_windows)
+        return _normalize_git_path(raw, cwd, is_windows=is_windows)
     except (OSError, ValueError):
         return None
 
@@ -551,20 +537,16 @@ def _resolved_git_dir(
     cwd: Path,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> Path | PureWindowsPath | None:
-    rt = ctx or default_runtime()
-    return rt._resolved_git_path(cwd, "--git-dir", is_windows=is_windows)
+    return _resolved_git_path(cwd, "--git-dir", is_windows=is_windows)
 
 
 def _resolved_git_common_dir(
     cwd: Path,
     *,
     is_windows: bool | None = None,
-    ctx: ModuleContext | None = None,
 ) -> Path | PureWindowsPath | None:
-    rt = ctx or default_runtime()
-    return rt._resolved_git_path(cwd, "--git-common-dir", is_windows=is_windows)
+    return _resolved_git_path(cwd, "--git-common-dir", is_windows=is_windows)
 
 
 def _collect_repo_and_dependency_provenance(
@@ -572,18 +554,16 @@ def _collect_repo_and_dependency_provenance(
     cache_vals: dict[str, str],
     *,
     root: Path | None = None,
-    ctx: ModuleContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    rt = ctx or default_runtime()
-    repo_root = rt.ROOT if root is None else root
-    git_commit = rt._git_output(["rev-parse", "HEAD"], cwd=repo_root)
+    repo_root = cases.ROOT if root is None else root
+    git_commit = _git_output(["rev-parse", "HEAD"], cwd=repo_root)
     git_dirty: bool | None = None
     if git_commit is not None:
         try:
-            proc = rt.subprocess.run(
+            proc = subprocess.run(
                 ["git", "diff", "--quiet", "HEAD"],
                 cwd=repo_root,
-                env=rt._sanitized_git_env(),
+                env=_sanitized_git_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -605,11 +585,11 @@ def _collect_repo_and_dependency_provenance(
     silkit_commit: str | None = None
     silkit_tag: str | None = None
     if (silkit_dir / ".git").exists():
-        show_prefix = rt._git_output(["rev-parse", "--show-prefix"], cwd=silkit_dir)
-        silkit_git_dir = rt._resolved_git_dir(silkit_dir)
-        parent_git_dir = rt._resolved_git_dir(repo_root)
-        silkit_common_dir = rt._resolved_git_common_dir(silkit_dir)
-        parent_common_dir = rt._resolved_git_common_dir(repo_root)
+        show_prefix = _git_output(["rev-parse", "--show-prefix"], cwd=silkit_dir)
+        silkit_git_dir = _resolved_git_dir(silkit_dir)
+        parent_git_dir = _resolved_git_dir(repo_root)
+        silkit_common_dir = _resolved_git_common_dir(silkit_dir)
+        parent_common_dir = _resolved_git_common_dir(repo_root)
         parent_is_git = git_commit is not None or (repo_root / ".git").exists()
         parent_dirs_ok = not parent_is_git or (
             parent_git_dir is not None and parent_common_dir is not None
@@ -622,15 +602,15 @@ def _collect_repo_and_dependency_provenance(
         ):
             try:
                 is_own_repo = (
-                    not rt._same_path(silkit_dir, repo_root)
-                    and not rt._same_path(silkit_git_dir, parent_git_dir)
-                    and not rt._same_path(silkit_common_dir, parent_common_dir)
+                    not _same_path(silkit_dir, repo_root)
+                    and not _same_path(silkit_git_dir, parent_git_dir)
+                    and not _same_path(silkit_common_dir, parent_common_dir)
                 )
             except OSError:
                 is_own_repo = False
             if is_own_repo:
-                silkit_commit = rt._git_output(["rev-parse", "HEAD"], cwd=silkit_dir)
-                silkit_tag = rt._git_output(["describe", "--tags", "--exact-match"], cwd=silkit_dir)
+                silkit_commit = _git_output(["rev-parse", "HEAD"], cwd=silkit_dir)
+                silkit_tag = _git_output(["describe", "--tags", "--exact-match"], cwd=silkit_dir)
 
     patches: list[dict[str, str]] = []
     patch_dir = repo_root / "patches" / "sil-kit"
@@ -644,18 +624,17 @@ def _collect_repo_and_dependency_provenance(
             "submodule_commit": silkit_commit,
             "tag": silkit_tag,
             "patches": patches,
-            "static_linked": rt._cache_bool(cache_vals, "VEHICLE_SIL_STATIC"),
+            "static_linked": _cache_bool(cache_vals, "VEHICLE_SIL_STATIC"),
         },
         "control_server_built": "control-server" in features,
     }
     return repo_info, deps_info
 
 
-def _collect_host_provenance(*, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    rt = ctx or default_runtime()
+def _collect_host_provenance() -> dict[str, Any]:
     cpu_model: str | None = None
-    if rt.sys.platform.startswith("linux"):
-        cpuinfo = rt.Path("/proc/cpuinfo")
+    if sys.platform.startswith("linux"):
+        cpuinfo = Path("/proc/cpuinfo")
         if cpuinfo.is_file():
             for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.lower().startswith("model name"):
@@ -664,9 +643,9 @@ def _collect_host_provenance(*, ctx: ModuleContext | None = None) -> dict[str, A
                     if val:
                         cpu_model = val
                         break
-    elif rt.sys.platform == "darwin":
+    elif sys.platform == "darwin":
         try:
-            proc = rt.subprocess.run(
+            proc = subprocess.run(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
                 capture_output=True,
                 text=True,
@@ -685,17 +664,16 @@ def _collect_host_provenance(*, ctx: ModuleContext | None = None) -> dict[str, A
         "os_release": platform.release(),
         "arch": platform.machine(),
         "cpu_model": cpu_model,
-        "cpu_logical_count": rt.os.cpu_count(),
+        "cpu_logical_count": os.cpu_count(),
         "python_version": platform.python_version(),
     }
 
 
-def _os_load1(*, ctx: ModuleContext | None = None) -> float | None:
-    rt = ctx or default_runtime()
-    if rt.os.name == "nt" or not hasattr(rt.os, "getloadavg"):
+def _os_load1() -> float | None:
+    if os.name == "nt" or not hasattr(os, "getloadavg"):
         return None
     try:
-        return round(float(rt.os.getloadavg()[0]), 3)
+        return round(float(os.getloadavg()[0]), 3)
     except OSError:
         return None
 

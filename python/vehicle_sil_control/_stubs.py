@@ -7,17 +7,15 @@ _generated directory (python -m vehicle_sil_control.generate makes it).
 """
 import os
 import pathlib
-import sys
 
-_STUBS = pathlib.Path(os.environ.get("VEHICLE_SIL_CONTROL_STUBS", pathlib.Path(__file__).parent / "_generated"))
-if not (_STUBS / "vehicle_sil" / "control" / "v1" / "control_pb2.py").exists():
+from .grpc_helpers import PROTO, STUBS_VARIABLE, import_stubs
+
+_STUBS = pathlib.Path(os.environ.get(STUBS_VARIABLE) or pathlib.Path(__file__).parent / "_generated")
+if not (_STUBS / PROTO.with_name("control_pb2.py")).is_file():
     raise ImportError(
         f"the Control API stubs are missing in {_STUBS}: run `python -m vehicle_sil_control.generate` "
-        "(needs grpcio-tools) or set VEHICLE_SIL_CONTROL_STUBS")
-if str(_STUBS) not in sys.path:
-    sys.path.insert(0, str(_STUBS))
+        f"(needs grpcio-tools) or set {STUBS_VARIABLE}")
 
-from vehicle_sil.control.v1 import control_pb2 as pb  # noqa: E402
-from vehicle_sil.control.v1 import control_pb2_grpc as rpc  # noqa: E402
+pb, rpc = import_stubs(_STUBS, made=False, error_cls=ImportError)
 
 __all__ = ["pb", "rpc"]

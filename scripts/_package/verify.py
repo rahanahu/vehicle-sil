@@ -21,19 +21,18 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-from . import ModuleContext, default_runtime
+from . import common, tools as pkg_tools, version as pkg_version
 from .common import Step, StepFailed, Usage
 
 
-def check_bridge_alone(s: Step, bridge: Path, version: str, *, ctx: ModuleContext | None = None) -> str:
+def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the Ethernet bridge as a user's computer does, with a PATH of the system's directories only and maybe
     without Npcap or libpcap: what vehicle_sil_launch check --connect and connections ask it (--describe,
     --list-interfaces --json). Opens no adapter. Returns a note for the summary."""
-    rt = ctx or default_runtime()
-    env = dict(os.environ, PATH=rt.minimal_path())
+    env = dict(os.environ, PATH=common.minimal_path())
     # The arguments vehicle_sil_launch check --connect ETH=<interface> gives it (the interface is not opened).
-    described = rt.run_json(s, [bridge, "--network", "ETH", "--interface", "vsil-verify0", "--all-frames", "--describe",
-                                "--name", "bridge.ETH"], env)
+    described = common.run_json(s, [bridge, "--network", "ETH", "--interface", "vsil-verify0", "--all-frames", "--describe",
+                                    "--name", "bridge.ETH"], env)
     networks = described.get("networks") or [{}]
     if (described.get("vehicle_sil") != version or described.get("name") != "bridge.ETH"
             or networks[0].get("name") != "ETH" or networks[0].get("kind") != "ethernet"):
@@ -42,9 +41,9 @@ def check_bridge_alone(s: Step, bridge: Path, version: str, *, ctx: ModuleContex
     found = []
     # The default backend (npcap on Windows, packet on Linux), and on Linux pcap too: a list, or, where the pcap
     # library is not installed, the error library-missing in the JSON with exit code 3.
-    for backend in [None] + ([] if rt.WINDOWS else ["pcap"]):
+    for backend in [None] + ([] if common.WINDOWS else ["pcap"]):
         command = [bridge, "--list-interfaces", "--json"] + (["--backend", backend] if backend else [])
-        listed = rt.run_json(s, command, env, codes=(0, 3))
+        listed = common.run_json(s, command, env, codes=(0, 3))
         error = listed.get("error")
         if listed.get("tool") != "vehicle_sil_ethernet_bridge" or (
                 error is not None and error.get("code") != "library-missing"):
@@ -56,28 +55,26 @@ def check_bridge_alone(s: Step, bridge: Path, version: str, *, ctx: ModuleContex
     return f"{bridge.name} --describe and --list-interfaces --json ({', '.join(found)})"
 
 
-def check_socketcan_bridge_alone(s: Step, bridge: Path, version: str, *, ctx: ModuleContext | None = None) -> str:
+def check_socketcan_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the SocketCAN bridge as a user's computer does, with a PATH of the system's directories only: --describe
     and --list-channels --json, which open no interface. Returns a note for the summary."""
-    rt = ctx or default_runtime()
-    env = dict(os.environ, PATH=rt.minimal_path())
-    described = rt.run_json(s, [bridge, "--network", "CAN", "--interface", "vsil-verify0", "--describe",
-                                "--name", "bridge.CAN"], env)
+    env = dict(os.environ, PATH=common.minimal_path())
+    described = common.run_json(s, [bridge, "--network", "CAN", "--interface", "vsil-verify0", "--describe",
+                                    "--name", "bridge.CAN"], env)
     networks = described.get("networks") or [{}]
     if (described.get("vehicle_sil") != version or described.get("name") != "bridge.CAN"
             or networks[0].get("name") != "CAN" or networks[0].get("kind") != "can"):
         raise StepFailed(f"{bridge.name} --describe does not describe bridge.CAN on the CAN network CAN of "
                          f"vehicle-sil {version}: {described}")
-    listed = rt.run_json(s, [bridge, "--list-channels", "--json"], env)
+    listed = common.run_json(s, [bridge, "--list-channels", "--json"], env)
     if listed.get("tool") != "vehicle_sil_socketcan_bridge" or listed.get("error") is not None:
         raise StepFailed(f"{bridge.name} --list-channels --json answers no list: {json.dumps(listed)[:300]}")
     count = len(listed.get("targets") or [])
     return f"{bridge.name} --describe and --list-channels --json ({count} CAN interface{'' if count == 1 else 's'})"
 
 
-def check_client_package_manifest(client_pkg: Path, version: str, *, ctx: ModuleContext | None = None) -> None:
+def check_client_package_manifest(client_pkg: Path, version: str) -> None:
     """Verify the staged npm client tarball's package/package.json name and version."""
-    _ = ctx
     try:
         with tarfile.open(client_pkg, "r:gz") as tar:
             member = tar.extractfile("package/package.json")
@@ -98,12 +95,11 @@ def check_client_package_manifest(client_pkg: Path, version: str, *, ctx: Module
         )
 
 
-def stop(p: subprocess.Popen, *, ctx: ModuleContext | None = None) -> None:
-    rt = ctx or default_runtime()
+def stop(p: subprocess.Popen) -> None:
     if p.poll() is not None:
         return
-    if rt.WINDOWS:
-        rt.subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    if common.WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
         try:
             os.killpg(p.pid, signal.SIGTERM)
@@ -112,23 +108,21 @@ def stop(p: subprocess.Popen, *, ctx: ModuleContext | None = None) -> None:
     try:
         p.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        if not rt.WINDOWS:
+        if not common.WINDOWS:
             os.killpg(p.pid, signal.SIGKILL)
         p.wait()
 
 
-def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None,
-               *, ctx: ModuleContext | None = None) -> None:
+def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None) -> None:
     """Starts the archive's vehicle-sil-gui (entry: how to start it) on the project and asks it what a screen would
     ask first. With web: started with --web web (a screen of one's own); asks for its page, its client library and
     api/app."""
-    rt = ctx or default_runtime()
     command = entry + ["--json", "--no-browser", *(["--web", str(web)] if web else []), "simulation.yaml"]
     s.write(f"$ {' '.join(command)}   (in {project})")
-    flags = getattr(rt.subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    p = rt.subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                            start_new_session=not rt.WINDOWS, creationflags=flags)
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    p = subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         start_new_session=not common.WINDOWS, creationflags=flags)
     lines: queue.Queue = queue.Queue()
 
     def read() -> None:
@@ -201,7 +195,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
             raise StepFailed(f"the GUI server says version {app.get('version')!r}, expected {version!r}: {app}")
         launcher = app.get("launcher", {})
         if not launcher.get("usable") or Path(launcher.get("path", "")).resolve() != (
-                tools / "bin" / f"vehicle_sil_launch{rt.EXE}").resolve():
+                tools / "bin" / f"vehicle_sil_launch{common.EXE}").resolve():
             raise StepFailed(f"the GUI server does not use the archive's launcher: {launcher}")
         if not app.get("variables", {}).get("available"):
             raise StepFailed(f"the GUI server cannot read the variables: {app.get('variables')}")
@@ -218,7 +212,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 raise StepFailed(f"the GUI server does not serve the archive's timeline/{name}")
         # The client library and the parts, without the token: the files of the archive (a screen without a build
         # loads them from vsil/)
-        for name in rt.CLIENT_BUNDLES:
+        for name in common.CLIENT_BUNDLES:
             if get(f"vsil/{name}", token=False) != (tools / "python" / "vehicle_sil_gui" / "client" / name).read_bytes():
                 raise StepFailed(f"the GUI server does not serve the archive's vsil/{name}")
         checked = get_json_object("api/check", {"file": "simulation.yaml"})
@@ -227,60 +221,59 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
         s.notes.append(f"{Path(entry[-1]).name}: launcher usable, variables available, screen, timeline page "
                        "and vsil/ files served, check passed")
     finally:
-        rt.stop(p)
+        stop(p)
 
 
-def verify_command(args: argparse.Namespace, *, ctx: ModuleContext | None = None) -> int:
-    rt = ctx or default_runtime()
+def verify_command(args: argparse.Namespace) -> int:
     archive = Path(args.archive).resolve()
     if not archive.is_file():
         raise Usage(f"{archive}: no such file (make it with scripts/package.py tools)")
-    rt.need("cmake", "the template's build")
-    rt.need("uv", "the GUI server's Python packages")
-    version = rt.project_version()
-    top, name = rt.names(version)
+    common.need("cmake", "the template's build")
+    common.need("uv", "the GUI server's Python packages")
+    version = pkg_version.project_version()
+    top, name = common.names(version)
     if archive.name != name:
-        raise Usage(f"{archive.name} is not the tools archive of vehicle-sil {version} for {rt.PLATFORM} ({name})")
+        raise Usage(f"{archive.name} is not the tools archive of vehicle-sil {version} for {common.PLATFORM} ({name})")
     work = Path(tempfile.mkdtemp(prefix="vehicle-sil-verify-"))
     project = work / "project"
     tools = project / "tools" / top
-    preset = "windows" if rt.WINDOWS else "linux"
-    launch = tools / "bin" / rt.LAUNCHER
+    preset = "windows" if common.WINDOWS else "linux"
+    launch = tools / "bin" / common.LAUNCHER
     print(f"package: verify {archive.name} in {work}", flush=True)
 
     def unpack(s: Step) -> None:
-        rt.copy_template(project)
-        s.run([sys.executable, "-I", project / "get_tools.py", "--archive", archive, "--sha256", rt.sha256_of(archive)],
+        pkg_tools.copy_template(project)
+        s.run([sys.executable, "-I", project / "get_tools.py", "--archive", archive, "--sha256", common.sha256_of(archive)],
               cwd=project)
-        for path in ["VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", f"bin/{rt.LAUNCHER}", f"bin/{rt.ETHERNET_BRIDGE}",
+        for path in ["VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", f"bin/{common.LAUNCHER}", f"bin/{common.ETHERNET_BRIDGE}",
                      "bin/vehicle-sil-gui", "python/requirements.txt", "python/requirements-control.txt",
                      "python/vehicle_sil_gui/web/index.html",
-                     *(f"python/vehicle_sil_gui/timeline/{name}" for name in rt.TIMELINE_PAGE),
-                     *(f"python/vehicle_sil_gui/client/{name}" for name in rt.CLIENT_BUNDLES),
+                     *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
+                     *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
-                     *(f"client/{name}" for name in rt.CLIENT_BUNDLES), f"client/{rt.client_package_path(version).name}",
-                     *(f"client/{name}" for name in rt.TIMELINE_ELEMENT),
+                     *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
+                     *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
                      "gui_starter/index.html", "gui_starter/main.js",
-                     *rt.ARCHIVE_SCHEMAS,
-                     *(f"protocol/{rel}" for rel in rt.PROTOCOL_SPECS)] + (
-                ["bin/vehicle-sil-gui.cmd"] if rt.WINDOWS else [f"bin/{rt.SOCKETCAN_BRIDGE}"]):
+                     *common.ARCHIVE_SCHEMAS,
+                     *(f"protocol/{rel}" for rel in common.PROTOCOL_SPECS)] + (
+                ["bin/vehicle-sil-gui.cmd"] if common.WINDOWS else [f"bin/{common.SOCKETCAN_BRIDGE}"]):
             if not (tools / path).is_file():
                 raise StepFailed(f"the archive has no {top}/{path}")
-        rt.check_client_package_manifest(tools / "client" / rt.client_package_path(version).name, version)
+        check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
 
     def alone(s: Step) -> None:
-        env = dict(os.environ, PATH=rt.minimal_path())
+        env = dict(os.environ, PATH=common.minimal_path())
         p = s.run([launch, "version", "--json"], env=env, capture=True)
         info = json.loads(p.stdout)
         if info.get("vehicle_sil") != version or "control-server" not in info.get("features", []):
             raise StepFailed(f"the archive's launcher is not vehicle-sil {version} with its control server: {info}")
         s.notes.append(f"PATH={env['PATH']}")
-        s.notes.append(rt.check_bridge_alone(s, tools / "bin" / rt.ETHERNET_BRIDGE, version))
-        if not rt.WINDOWS:
-            s.notes.append(rt.check_socketcan_bridge_alone(s, tools / "bin" / rt.SOCKETCAN_BRIDGE, version))
+        s.notes.append(check_bridge_alone(s, tools / "bin" / common.ETHERNET_BRIDGE, version))
+        if not common.WINDOWS:
+            s.notes.append(check_socketcan_bridge_alone(s, tools / "bin" / common.SOCKETCAN_BRIDGE, version))
 
     def build(s: Step) -> None:
-        s.run(["cmake", "--preset", preset, f"-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL={rt.ROOT}"] + (args.cmake_arg or []),
+        s.run(["cmake", "--preset", preset, f"-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL={common.ROOT}"] + (args.cmake_arg or []),
               cwd=project)
         s.run(["cmake", "--build", "--preset", preset], cwd=project)
 
@@ -343,7 +336,7 @@ def verify_command(args: argparse.Namespace, *, ctx: ModuleContext | None = None
         if n != 1:
             raise StepFailed("the template's simulation.yaml has no line `networks:` to add the network ETH under")
         (project / "connect.yaml").write_text(added, encoding="utf-8")
-        path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and not (Path(d) / rt.ETHERNET_BRIDGE).is_file()]
+        path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and not (Path(d) / common.ETHERNET_BRIDGE).is_file()]
         p = s.run([launch, "check", "--json", "--connect", "ETH=vsil-verify0", "connect.yaml"], cwd=project,
                   env=dict(os.environ, PATH=os.pathsep.join(path)), check=False, capture=True, timeout=300)
         try:
@@ -355,10 +348,10 @@ def verify_command(args: argparse.Namespace, *, ctx: ModuleContext | None = None
         if errors:
             raise StepFailed("check --connect ETH=... with the archive's launcher: " + "; ".join(errors)[:600])
         outside = next((n.get("outside") for n in result.get("networks", []) if n.get("name") == "ETH"), None) or {}
-        expected = (tools / "bin" / rt.ETHERNET_BRIDGE).resolve()
+        expected = (tools / "bin" / common.ETHERNET_BRIDGE).resolve()
         if not outside.get("tool_path") or Path(outside["tool_path"]).resolve() != expected or not outside.get("command"):
             raise StepFailed(f"check --connect does not take the bridge next to the launcher ({expected}): {outside}")
-        s.notes.append(f"check --connect ETH=...: {rt.ETHERNET_BRIDGE} found next to the launcher, its --describe passed")
+        s.notes.append(f"check --connect ETH=...: {common.ETHERNET_BRIDGE} found next to the launcher, its --describe passed")
 
     def control(s: Step) -> None:
         # Launch/Serve need only the Python standard library (`python -S`, no third-party packages).
@@ -381,24 +374,24 @@ def verify_command(args: argparse.Namespace, *, ctx: ModuleContext | None = None
         # The launcher's control server through gRPC, with the archive's Python client and control-only requirements:
         # its release check, one write before the start, a step, a read
         # (examples/launch_control/write_before_start.py on the template's ECUs).
-        s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *rt.UV_MANAGED, "--python", rt.python_versions(),
+        s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", tools / "python" / "requirements-control.txt", "python", "-P",
-               rt.ROOT / "examples" / "launch_control" / "write_before_start.py", "--launch", launch, "simulation.yaml"],
+               common.ROOT / "examples" / "launch_control" / "write_before_start.py", "--launch", launch, "simulation.yaml"],
               cwd=project, env=env, timeout=600)
         s.notes.append("stdlib-only python -S ok; run --control (requirements-control.txt): written before the start, stepped, read back")
 
     def gui(s: Step) -> None:
-        rt.verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if rt.WINDOWS else
-                      ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version)
+        verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
+                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version)
         # A screen of one's own: the archive's starter, served with --web.
-        rt.verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if rt.WINDOWS else
-                      ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter")
-        if rt.WINDOWS:  # the sh entry, as the MSYS2 UCRT64 shell starts it
-            rt.verify_gui(s, tools, project, [rt.need("bash", "the sh entry in MSYS2"), str(tools / "bin" / "vehicle-sil-gui")],
-                          version)
+        verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
+                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter")
+        if common.WINDOWS:  # the sh entry, as the MSYS2 UCRT64 shell starts it
+            verify_gui(s, tools, project, [common.need("bash", "the sh entry in MSYS2"), str(tools / "bin" / "vehicle-sil-gui")],
+                       version)
 
-    ok = rt.run_steps(args.tag, [("unpack", unpack), ("alone", alone), ("build", build), ("simulate", simulate),
-                                 ("connect", connect), ("control", control), ("gui", gui)])
+    ok = common.run_steps(args.tag, [("unpack", unpack), ("alone", alone), ("build", build), ("simulate", simulate),
+                                     ("connect", connect), ("control", control), ("gui", gui)])
     if ok and not args.keep:
         shutil.rmtree(work, ignore_errors=True)
     elif not ok:

@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from . import ModuleContext, default_runtime
+import busy_machine
+import verify_common
+
+from . import cases, provenance, verification
 from .cases import CaseSpec, TraceEvent, UsageError, VerificationError
 
 
-def _exe_name(stem: str, *, ctx: ModuleContext | None = None) -> str:
-    rt = ctx or default_runtime()
-    return f"{stem}.exe" if rt.os.name == "nt" else stem
+def _exe_name(stem: str) -> str:
+    return f"{stem}.exe" if os.name == "nt" else stem
 
 
 def resolve_binaries(
@@ -23,32 +27,29 @@ def resolve_binaries(
     build_dir_arg: str | None,
     launcher_arg: str | None,
     bench_ecu_arg: str | None,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> tuple[Path | None, Path, Path]:
-    rt = ctx or default_runtime()
     if preset and build_dir_arg:
         raise UsageError("give either --preset or --build-dir, not both")
     build_dir: Path | None = None
     if preset:
-        build_dir = rt.ROOT / "build" / preset
+        build_dir = cases.ROOT / "build" / preset
     elif build_dir_arg:
-        build_dir = rt.Path(build_dir_arg)
+        build_dir = Path(build_dir_arg)
         if not build_dir.is_absolute():
-            build_dir = (rt.Path.cwd() / build_dir).resolve()
+            build_dir = (Path.cwd() / build_dir).resolve()
     elif not (launcher_arg and bench_ecu_arg):
-        default_preset = "windows-mingw-release" if rt.os.name == "nt" else "linux-gcc-release"
-        build_dir = rt.ROOT / "build" / default_preset
+        default_preset = "windows-mingw-release" if os.name == "nt" else "linux-gcc-release"
+        build_dir = cases.ROOT / "build" / default_preset
 
     launcher_path = (
-        rt.Path(launcher_arg).resolve()
+        Path(launcher_arg).resolve()
         if launcher_arg
-        else (build_dir / "tools" / "launch" / rt._exe_name("vehicle_sil_launch"))  # type: ignore[operator]
+        else (build_dir / "tools" / "launch" / _exe_name("vehicle_sil_launch"))  # type: ignore[operator]
     )
     bench_ecu_path = (
-        rt.Path(bench_ecu_arg).resolve()
+        Path(bench_ecu_arg).resolve()
         if bench_ecu_arg
-        else (build_dir / "tools" / "bench_ecu" / rt._exe_name("vehicle_sil_bench_ecu"))  # type: ignore[operator]
+        else (build_dir / "tools" / "bench_ecu" / _exe_name("vehicle_sil_bench_ecu"))  # type: ignore[operator]
     )
 
     if not launcher_path.is_file():
@@ -65,10 +66,9 @@ def resolve_binaries(
     return build_dir, launcher_path, bench_ecu_path
 
 
-def probe_launcher_version(launcher_path: Path, *, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    rt = ctx or default_runtime()
+def probe_launcher_version(launcher_path: Path) -> dict[str, Any]:
     try:
-        proc = rt.subprocess.run(
+        proc = subprocess.run(
             [str(launcher_path), "version", "--json"],
             capture_output=True,
             text=True,
@@ -90,10 +90,9 @@ def probe_launcher_version(launcher_path: Path, *, ctx: ModuleContext | None = N
     return data
 
 
-def probe_bench_ecu_build_info(bench_ecu_path: Path, *, ctx: ModuleContext | None = None) -> dict[str, Any] | None:
-    rt = ctx or default_runtime()
+def probe_bench_ecu_build_info(bench_ecu_path: Path) -> dict[str, Any] | None:
     try:
-        proc = rt.subprocess.run(
+        proc = subprocess.run(
             [str(bench_ecu_path), "--bench-build-info"],
             capture_output=True,
             text=True,
@@ -111,11 +110,10 @@ def probe_bench_ecu_build_info(bench_ecu_path: Path, *, ctx: ModuleContext | Non
     return None
 
 
-def _popen_group_kwargs(*, ctx: ModuleContext | None = None) -> dict[str, Any]:
-    rt = ctx or default_runtime()
-    if rt.os.name == "nt" and not hasattr(rt.subprocess, "CREATE_NEW_PROCESS_GROUP"):
+def _popen_group_kwargs() -> dict[str, Any]:
+    if os.name == "nt" and not hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         return {}
-    return rt.verify_common.process_group_kwargs()
+    return verify_common.process_group_kwargs()
 
 
 def run_launcher_with_rusage(
@@ -123,40 +121,37 @@ def run_launcher_with_rusage(
     cwd: Path,
     stdout_path: Path,
     stderr_path: Path,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> tuple[int, float, dict[str, Any]]:
     """Run vehicle_sil_launch, redirecting output to files and reaping directly with os.wait4 on POSIX.
 
     Returns (returncode, total_process_wall_ms, launcher_tree_total_dict).
     Never substitutes 0 when os.wait4 is unavailable (e.g. Windows): returns status="unavailable" and nulls.
     """
-    rt = ctx or default_runtime()
     with (
         open(stdout_path, "wb") as out_f,
         open(stderr_path, "wb") as err_f,
     ):
         t0 = time.monotonic_ns()
-        proc = rt.subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=out_f,
             stderr=err_f,
-            **rt._popen_group_kwargs(),
+            **_popen_group_kwargs(),
         )
         try:
-            if rt.os.name != "nt" and hasattr(rt.os, "wait4"):
+            if os.name != "nt" and hasattr(os, "wait4"):
                 try:
-                    _, status, ru = rt.os.wait4(proc.pid, 0)
+                    _, status, ru = os.wait4(proc.pid, 0)
                     wall_ms = (time.monotonic_ns() - t0) / 1e6
-                    returncode = rt.os.waitstatus_to_exitcode(status)
+                    returncode = os.waitstatus_to_exitcode(status)
                     proc.returncode = returncode
                     user_ms = round(max(0.0, float(ru.ru_utime) * 1000.0), 3)
                     sys_ms = round(max(0.0, float(ru.ru_stime) * 1000.0), 3)
                     total_ms = round(user_ms + sys_ms, 3)
                     raw_rss = int(ru.ru_maxrss)
-                    max_rss_kb = raw_rss // 1024 if rt.sys.platform == "darwin" else raw_rss
+                    max_rss_kb = raw_rss // 1024 if sys.platform == "darwin" else raw_rss
                     tree_cpu: dict[str, Any] = {
                         "status": "available",
                         "reason": None,
@@ -200,7 +195,7 @@ def run_launcher_with_rusage(
                 }
                 return returncode, wall_ms, tree_cpu
         except BaseException:
-            rt.verify_common.stop_group(proc)
+            verify_common.stop_group(proc)
             raise
 
 
@@ -219,16 +214,14 @@ def run_single_iteration(
     launcher_has_control_metrics: bool,
     wait_quiet: bool,
     wait_limit_s: float,
-    ctx: ModuleContext | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    rt = ctx or default_runtime()
     iter_dir.mkdir(parents=True, exist_ok=True)
     ecu_out_dir = iter_dir / "ecu_out"
     ecu_out_dir.mkdir(parents=True, exist_ok=True)
 
     stop_at_ms = warmup_ms + measure_ms + tail_ms
-    expected_time_step_ms = rt.case_time_step_ms(case)
-    sim_path, scenario_path = rt.write_case_files(
+    expected_time_step_ms = cases.case_time_step_ms(case)
+    sim_path, scenario_path = cases.write_case_files(
         iter_dir, case, bench_ecu_path, warmup_ms, measure_ms, tail_ms, ecu_out_dir
     )
 
@@ -252,18 +245,18 @@ def run_single_iteration(
     waited_s = 0.0
     if wait_quiet:
         t_wait = time.monotonic()
-        rt.busy_machine.wait_until_quiet("benchmark-vtime", limit_s=wait_limit_s)
+        busy_machine.wait_until_quiet("benchmark-vtime", limit_s=wait_limit_s)
         waited_s = round(time.monotonic() - t_wait, 3)
 
-    others_before = rt.busy_machine.busy_processes()
-    load1_before = rt._os_load1()
+    others_before = busy_machine.busy_processes()
+    load1_before = provenance._os_load1()
 
     stdout_path = iter_dir / "launcher.stdout.json"
     stderr_path = iter_dir / "launcher.stderr.log"
-    rc, total_process_wall_ms, launcher_tree_cpu = rt.run_launcher_with_rusage(cmd, iter_dir, stdout_path, stderr_path)
+    rc, total_process_wall_ms, launcher_tree_cpu = run_launcher_with_rusage(cmd, iter_dir, stdout_path, stderr_path)
 
-    others_after = rt.busy_machine.busy_processes()
-    load1_after = rt._os_load1()
+    others_after = busy_machine.busy_processes()
+    load1_after = provenance._os_load1()
 
     if rc != 0:
         stderr_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-1500:]
@@ -278,7 +271,7 @@ def run_single_iteration(
     except (OSError, json.JSONDecodeError) as exc:
         raise VerificationError(f"{case.case_id} ({phase} #{index}): invalid launcher JSON output: {exc}") from exc
 
-    launcher_run_wall_ms, paused_ms = rt.validate_launcher_report(
+    launcher_run_wall_ms, paused_ms = verification.validate_launcher_report(
         case, run_report, stop_at_ms, expected_time_step_ms
     )
 
@@ -295,9 +288,9 @@ def run_single_iteration(
         if not isinstance(parsed_summary, dict):
             raise VerificationError(f"{case.case_id}/{ecu.name}: summary JSON {sum_path} must be an object")
         ecu_summaries[ecu.name] = parsed_summary
-        ecu_traces[ecu.name] = rt.parse_comm_tsv(ecu_out_dir / f"ecu_{ecu.name}.comm.tsv")
+        ecu_traces[ecu.name] = verification.parse_comm_tsv(ecu_out_dir / f"ecu_{ecu.name}.comm.tsv")
 
-    trace_result = rt.verify_iteration_traces(case, warmup_ms, measure_ms, ecu_summaries, ecu_traces)
+    trace_result = verification.verify_iteration_traces(case, warmup_ms, measure_ms, ecu_summaries, ecu_traces)
 
     # Cross-ECU steady-state wall time: max(t_end_i) - min(t_start_i).
     starts = [int(ecu_summaries[e.name]["steady_start_ns"]) for e in case.ecus]
@@ -379,7 +372,7 @@ def run_single_iteration(
             "counters": None,
         }
     else:
-        cm_record = rt.parse_and_validate_control_metrics(
+        cm_record = verification.parse_and_validate_control_metrics(
             cm_path, require_available=(control_metrics_mode == "on")
         )
 
