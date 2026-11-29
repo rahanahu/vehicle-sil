@@ -1,7 +1,5 @@
 # External control (Control API)
 
-[日本語](../ja/internals/control.md)
-
 This page states the guarantees and limits of the Control API: when writes are applied, ordering, limits and threads. It covers the Control Agent, the Hub, the transport over SIL Kit, the Control Server, the launcher's Control Server and scenarios. For how to use the API, see [control-api.md](../control-api.md).
 
 | Section | Contents |
@@ -415,7 +413,7 @@ The rules (types, ranges, conflicts) live in one place, `MappedSchema::make()`, 
 
 - The members of `VariableMapping`
 - `MappedSchema::make()` and the conversion
-- The configuration file reader (`kVariableMapKeys` and `read_variable()` in `libs/config/src/config.cpp`)
+- The configuration file reader (`kVariableMapKeys` and `read_variable()` in `libs/config/src/config_variables.cpp`)
 - `variable_map` in `check --json` (`check_format.cpp`)
 
 ### Retained operations

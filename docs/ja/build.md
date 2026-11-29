@@ -208,7 +208,7 @@ Vector XL の CAN のブリッジはアーカイブに入っていません。Ve
 | `verify` | アーカイブを、利用者の手順で確認します。 |
 | `template` | テンプレートのアーカイブを作ります。 |
 
-引数は `scripts/package.py --help` で表示します。タグ `v<version>` を push すると、GitHub Actions が両方の OS でアーカイブを作って確認し、リリースの下書きに添付します。下書きを公開すると、GitHub Actions がそのクライアントのライブラリのパッケージを npm のレジストリに公開します（[code-map-build.md](code-map-build.md) の「npm へのクライアントのライブラリの公開」）。
+引数は `scripts/package.py --help` で表示します。タグ `v<version>` を push すると、GitHub Actions が両方の OS でアーカイブを作って確認し、リリースの下書きに添付します。下書きを公開すると、GitHub Actions がそのクライアントのライブラリのパッケージを npm のレジストリに公開します（[code-map-build.md](../code-map-build.md#publish-the-client-library-to-npm) の「Publish the client library to npm」）。
 
 ## 外部プロジェクトから使う（FetchContent）
 
@@ -339,6 +339,6 @@ Windows で `VEHICLE_SIL_STATIC=ON` のときは、コピーするランタイ�
 
 - 最初に試すコマンド → README の「[クイックスタート](../../README.ja.md#クイックスタート)」
 - 検証のスクリプト → [AGENTS.md](../../AGENTS.md)
-- テストのラベルと実行方法 → [code-map.md](code-map.md)
+- テストのラベルと実行方法 → [code-map.md](../code-map.md)
 - ECU の書き方 → [j1939-guide.md](j1939-guide.md)
 - SIL Kit の固定、パッチ、gRPC、Python の探し方 → [dependencies.md](dependencies.md)

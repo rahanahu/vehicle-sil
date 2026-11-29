@@ -723,7 +723,7 @@ line  step                                                             result  a
 
 | 知りたいこと | 読む所 |
 |---|---|
-| 切断している間に ECU の中で動き続けるもの | [internals/execution.md](../internals/execution.md) の「バスからの切断（`ecu.connected`）」 |
+| 切断している間に ECU の中で動き続けるもの | [internals/execution.md](../../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「Disconnecting from the bus (`ecu.connected`)」 |
 | 切断したときと戻したときの J1939 の動作 | [j1939-guide.md](../j1939-guide.md) の「ECU をバスから切断する（`ecu.connected`）」 |
 
 ### `ecu.connected` と `LocalBench` の故障注入の使い分け

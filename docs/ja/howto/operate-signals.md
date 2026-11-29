@@ -438,7 +438,7 @@ expect(done.target("Engine").status == "applied" and done.target("Engine").appli
 - ECU が受信した書き込みでは、`c.wait(seq)` は、値が反映される時刻まで時間が進まないと戻りません。一時停止している間に呼ぶと、タイムアウト（既定 30 秒）で `ControlError` になります。
 - `write()` は、自動では送信し直しません。レスポンスを受信する前に接続が切れた書き込みは、受け付けられているかもしれません。
 
-`status` の値ごとの定義は、[internals/control.md](../internals/control.md) の「Control Agent」と「Control Server の中核」にあります。
+`status` の値ごとの定義は、[internals/control.md](../../internals/control.md) の「Control Agent (`vehicle_sil::control`)」と「Control Server core (`vehicle_sil::control::Hub`)」にあります。
 
 ## 値の変化を待つ
 

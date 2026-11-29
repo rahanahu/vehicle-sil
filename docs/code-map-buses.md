@@ -1,7 +1,5 @@
 # CAN, Ethernet and LIN buses
 
-[日本語](ja/code-map-buses.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [internals/can.md](internals/can.md) / [internals/ethernet.md](internals/ethernet.md) / [internals/lin.md](internals/lin.md)

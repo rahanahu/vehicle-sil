@@ -745,7 +745,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 
 #### 監視用の変数
 
-ECU が宣言したのではない変数は、ECU ごとに、アプリの変数の後の畳んだセクション（「<ECU> の監視」）にまとめます。対象は、vehicle-sil が付ける変数と、ECU の実行ファイルが自分で追加する監視用の変数（`peer.steps` などの `peer.` と、J1939 の統計の `j1939.<network>.`。[internals/control.md](internals/control.md) の「Control Agent」の「Peer の監視」）です。
+ECU が宣言したのではない変数は、ECU ごとに、アプリの変数の後の畳んだセクション（「<ECU> の監視」）にまとめます。対象は、vehicle-sil が付ける変数と、ECU の実行ファイルが自分で追加する監視用の変数（`peer.steps` などの `peer.` と、J1939 の統計の `j1939.<network>.`。[internals/control.md](../internals/control.md#peer-monitoring) の「Control Agent」の「Peer monitoring」）です。
 
 - 畳んでいる間はコンポーネントを作らず、値も受信しません。
 - 名前の絞り込みは畳んだセクションの中も探し、一致したコンポーネントを開いて表示します。
@@ -753,7 +753,7 @@ ECU が宣言したのではない変数は、ECU ごとに、アプリの変数
 
 #### バスへの接続（`ecu.connected`）
 
-どの ECU にもある入力 `ecu.connected` は、ECU の見出しの「バスにつなぐ」のスイッチになります（スクリーンリーダーが読む名前は「<ECU> をバスにつなぐ」）。false の間、ECU はすべてのバスから切断され、ステップは動き続けます（[internals/execution.md](internals/execution.md) の「`Ecu` クラス」の「バスからの切断」）。
+どの ECU にもある入力 `ecu.connected` は、ECU の見出しの「バスにつなぐ」のスイッチになります（スクリーンリーダーが読む名前は「<ECU> をバスにつなぐ」）。false の間、ECU はすべてのバスから切断され、ステップは動き続けます（[internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus (`ecu.connected`)」）。
 
 - 切断されている間は、そのセクションの横に線を引き、スイッチの横に記号（⚠）と文で通知します。
 - ダッシュボードのファイルでは、`auto:` で並べたセクションの見出しに付きます（1 つのセクションに 1 つ。2 つ目の ECU の分はスイッチのコンポーネントとして並びます）。
@@ -1538,7 +1538,7 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 | 時間の軸のページと要素 `gui/timeline` の単体テスト、`vehicle-sil-timeline.js` が元のファイルから作ったものと同じか | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`gui/timeline/src/` や `timeline.css` を変えたら、`gui/web` で `npm run bundle:timeline` を実行します |
 | 画面のテンプレート `examples/gui_starter` を `--web` で配信してブラウザで動かす | e2e の `starter.spec.ts` |
 
-サーバーのテストは、起きるはずのことを `conftest.py` の `wait_until` と `Socket.until` で待ちます。ほかに待ちの上限を書くときは `scaled(seconds)` を通します。どれにも環境変数 `VEHICLE_SIL_TEST_TIMEOUT_SCALE` の倍率が掛かります（ルールは [code-map-testing.md](code-map-testing.md#待ち時間と倍率) の「テストの名前と実行方法」の「待ち時間と倍率」）。
+サーバーのテストは、起きるはずのことを `conftest.py` の `wait_until` と `Socket.until` で待ちます。ほかに待ちの上限を書くときは `scaled(seconds)` を通します。どれにも環境変数 `VEHICLE_SIL_TEST_TIMEOUT_SCALE` の倍率が掛かります（ルールは [code-map-testing.md](../code-map-testing.md#timeouts-and-the-scale-factor) の「Test names and how to run tests」の「Timeouts and the scale factor」）。
 
 ### スタブランチャーとプロセス内のランタイムハーネス
 

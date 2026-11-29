@@ -248,7 +248,7 @@ int main(int argc, char** argv)
 | 分野 | 制限 | 補足、代わりの方法 |
 |---|---|---|
 | CAN | クラシック CAN（8 バイト以下）だけです。 | RTR、CAN FD、CAN XL のフレームは、受信時に破棄して件数を数えます。 |
-| J1939 | ETP（1785 バイトを超えるメッセージ）はありません。 | ほかの制限と、規格との一致を確認していない点は [docs/internals/j1939.md](docs/ja/internals/j1939.md) の「J1939 の既知の制限」と各節にあります。 |
+| J1939 | ETP（1785 バイトを超えるメッセージ）はありません。 | ほかの制限と、規格との一致を確認していない点は [docs/internals/j1939.md](docs/internals/j1939.md#known-j1939-limitations) の「Known J1939 limitations」と各節にあります。 |
 | LIN | 仮想時間だけで動きます。 | 実時間の `Peer` では `std::logic_error` になります。 |
 | LIN | LIN の dynamic response など、SIL Kit の experimental API を使っています。 | — |
 | LIN | SIL Kit で動かす Slave は、応答するフレームのスロット長より短いステップ幅で動かす必要があります。 | ステップ幅は、設定ファイルの `step_ms` で指定します。 |
@@ -268,7 +268,7 @@ int main(int argc, char** argv)
 
 ## 開発に参加する
 
-vehicle-sil 自体を開発するときは、先に [AGENTS.md](AGENTS.md) を読みます。ドキュメントの管理、コミットメッセージ、検証用スクリプトのルールがあります。ソースコードの構成は [docs/code-map.md](docs/ja/code-map.md) にあります。
+vehicle-sil 自体を開発するときは、先に [AGENTS.md](AGENTS.md) を読みます。ドキュメントの管理、コミットメッセージ、検証用スクリプトのルールがあります。ソースコードの構成は [docs/code-map.md](docs/code-map.md) にあります。
 
 ## ライセンス
 

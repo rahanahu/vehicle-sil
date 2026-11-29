@@ -1,7 +1,5 @@
 # Participant foundation (`vehicle_sil::core`)
 
-[日本語](../ja/internals/core.md)
-
 `ParticipantRuntime` owns the SIL Kit participant and its lifecycle. This page describes the guarantees of its public API, ownership and shutdown order, threads and queues, time in real-time mode and the SIL Kit configuration defaults. For how virtual time advances and for the time gate, see [virtual-time.md](virtual-time.md).
 
 | Section | Contents |

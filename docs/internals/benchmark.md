@@ -1,7 +1,5 @@
 # Coordinated virtual-time benchmark suite
 
-[日本語](../ja/internals/benchmark.md)
-
 The benchmark suite (`scripts/benchmark-vtime.py` and `vehicle_sil_bench_ecu` under `tools/bench_ecu/`) reproducibly measures coordinated SIL Kit multi-process virtual-time execution without external proprietary binaries or physical hardware. It verifies bit-exact deterministic state digests and timestamped CAN TX/RX causal traces on every run, records actual compiler and optimization flags from build metadata, reports explicitly scoped process CPU, and writes a schema-validated JSON report (`schema/benchmark-report.schema.json`).
 
 This suite is an internal development and evaluation tool. `vehicle_sil_bench_ecu` is gated by `VEHICLE_SIL_BUILD_BENCHMARKS` (default `ON` for top-level builds, `OFF` for FetchContent consumers) and is excluded from release archives (`scripts/package.py`).

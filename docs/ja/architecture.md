@@ -32,7 +32,7 @@ flowchart LR
 | 接続 | やり取りするもの | 詳しいドキュメント |
 |---|---|---|
 | ECU と SIL Kit | バス（CAN、LIN、イーサネット）と仮想時間の同期を、SIL Kit が運びます。 | — |
-| ECU の変数とランチャー | ECU の変数（Control Agent）を、SIL Kit の publish/subscribe でランチャーの Hub に送信します。 | [internals/control.md](internals/control.md) |
+| ECU の変数とランチャー | ECU の変数（Control Agent）を、SIL Kit の publish/subscribe でランチャーの Hub に送信します。 | [internals/control.md](../internals/control.md) |
 | Python、CLI とランチャー | 外からの操作を、ランチャーの Control Server（`run --control` または `serve --control`）が Control API（gRPC）で受信します。 | [control-api.md](control-api.md) |
 | GUI サーバーとランチャー | 別のプロセスの GUI サーバー（`gui/server`）が、ランチャーを起動し、Control API のクライアントとしてブラウザの画面に中継します。 | [gui.md](gui.md) |
 | Vector XL CAN Bridge と実機の CAN | ブリッジが、実時間で接続します。 | [bridges.md](bridges.md) |
@@ -127,37 +127,37 @@ vehicle-sil/
 - **基盤**: 利用者向けの層の下にある部品（`vehicle_sil::local`、`vehicle_sil::peer`、`vehicle_sil::core`、`vehicle_sil::can`、`vehicle_sil::lin`、`vehicle_sil::eth`、`vehicle_sil::step` など）です。直接使うこともできます（`LocalBench` など）が、上の層の必要に合わせて変わります。
 - **テスト用と内部用**: `vehicle_sil::testkit` はテスト・サンプル向けであり、内部用のライブラリ（`vehicle_sil::launch`、`vehicle_sil::runner`、`vehicle_sil::config`、`vehicle_sil::scenario`、`vehicle_sil::process` など）は公開 API ではなく予告なく変わります。
 
-各ターゲットがリンクするもの（依存の向き）は、[code-map.md](code-map.md#観点から探す) から、領域ごとの依存の向きの図へたどれます。
+各ターゲットがリンクするもの（依存の向き）は、[code-map.md](../code-map.md#find-by-kind-of-information) から、領域ごとの依存の向きの図へたどれます。
 
 | ターゲット | 区分 | 内容 | 主な型と機能 | 詳しいドキュメント |
 |---|---|---|---|---|
 | `vehicle_sil::sim_base`（ヘッダーのみ） | 基盤 | 仮想時間の基本の型と関数、シミュレーションのスナップショット型、registry の URI がループバックのアドレスかの判定で、SIL Kit なしで使います。 | `SimTime`、`SimDuration`、`StepInbox`、`periodic()`、`once_at()`、`is_loopback_registry_uri()`、`TimeView`、`LeftParticipant`、`ControllerSnapshot` | — |
-| `vehicle_sil::trace`（内部用） | — | プロファイリングのトレースです。ステップと書き込みの記録をスレッドごとのリングに持ち、`VEHICLE_SIL_TRACE` にディレクトリーがあれば、プロセスごとに Chrome Trace Event の JSON で書きます。無効のとき、記録 1 つの費用は atomic の読みと分岐です。標準ライブラリーだけを使います。 | `trace::Span`、`trace::instant()`、`trace::flow_out()`、`trace::flow_in()`、`trace::flush()`。要約は `scripts/trace-report.py` | [internals/trace.md](internals/trace.md) |
-| `vehicle_sil::core` | 基盤 | SIL Kit の participant、lifecycle、他参加者の状態、仮想時間のステップを RAII で管理し、プロトコルに依存しません。 | `vehicle_sil::ParticipantRuntime`、`SimulationController`（仮想時間のシミュレーションの開始と停止、一時停止、ステップ実行、速度）、`TickScheduler`、`RealTimePacer`、`vehicle_sil::bind_host()`（`step::Host` を participant のステップにつなぐ）、`sim_base` の型（`SimTime`、`StepInbox`） | [internals/core.md](internals/core.md) |
-| `vehicle_sil::step` | 基盤 | 1 つの参加者のプロトコル処理をステップで実行する仕組みで、バスの種類にも SIL Kit にも依存しません。 | `Member`（ステップの参加者）、`Host`（`Member` を段の順に実行する）、`StepDriver`（仮想時間）、`RealTimeDriver`（実時間）、時計（`SteadyRealTimeClock`、テスト用の `ManualRealTimeClock`）、`TimeDomain`（時間の領域） | [internals/can.md](internals/can.md) のホストと駆動の節 |
-| `vehicle_sil::lin` | 基盤 | LIN の Master と Slave、バスへのインターフェース、プロセス内の仮想 LIN バスで、仮想時間で使い、SIL Kit にも J1939 にも依存しません（ふつうは `Ecu::lin_master()` と `Ecu::lin_slave()` から使います）。 | `vehicle_sil::lin::LinMaster`（スケジュールテーブル、Master が送るフレーム、マスターリクエスト、go-to-sleep と wakeup）、`vehicle_sil::lin::LinSlave`（ステップで設定した値で応答、スレーブレスポンス、Master のフレームの受信、休止と起床）、`LinPort`、`VirtualLinBus`、`LinScheduleTable`、`validate_schedule()` | [internals/lin.md](internals/lin.md) |
+| `vehicle_sil::trace`（内部用） | — | プロファイリングのトレースです。ステップと書き込みの記録をスレッドごとのリングに持ち、`VEHICLE_SIL_TRACE` にディレクトリーがあれば、プロセスごとに Chrome Trace Event の JSON で書きます。無効のとき、記録 1 つの費用は atomic の読みと分岐です。標準ライブラリーだけを使います。 | `trace::Span`、`trace::instant()`、`trace::flow_out()`、`trace::flow_in()`、`trace::flush()`。要約は `scripts/trace-report.py` | [internals/trace.md](../internals/trace.md) |
+| `vehicle_sil::core` | 基盤 | SIL Kit の participant、lifecycle、他参加者の状態、仮想時間のステップを RAII で管理し、プロトコルに依存しません。 | `vehicle_sil::ParticipantRuntime`、`SimulationController`（仮想時間のシミュレーションの開始と停止、一時停止、ステップ実行、速度）、`TickScheduler`、`RealTimePacer`、`vehicle_sil::bind_host()`（`step::Host` を participant のステップにつなぐ）、`sim_base` の型（`SimTime`、`StepInbox`） | [internals/core.md](../internals/core.md) |
+| `vehicle_sil::step` | 基盤 | 1 つの参加者のプロトコル処理をステップで実行する仕組みで、バスの種類にも SIL Kit にも依存しません。 | `Member`（ステップの参加者）、`Host`（`Member` を段の順に実行する）、`StepDriver`（仮想時間）、`RealTimeDriver`（実時間）、時計（`SteadyRealTimeClock`、テスト用の `ManualRealTimeClock`）、`TimeDomain`（時間の領域） | [internals/can.md](../internals/can.md) のホストと駆動の節 |
+| `vehicle_sil::lin` | 基盤 | LIN の Master と Slave、バスへのインターフェース、プロセス内の仮想 LIN バスで、仮想時間で使い、SIL Kit にも J1939 にも依存しません（ふつうは `Ecu::lin_master()` と `Ecu::lin_slave()` から使います）。 | `vehicle_sil::lin::LinMaster`（スケジュールテーブル、Master が送るフレーム、マスターリクエスト、go-to-sleep と wakeup）、`vehicle_sil::lin::LinSlave`（ステップで設定した値で応答、スレーブレスポンス、Master のフレームの受信、休止と起床）、`LinPort`、`VirtualLinBus`、`LinScheduleTable`、`validate_schedule()` | [internals/lin.md](../internals/lin.md) |
 | `vehicle_sil::lin_silkit` | 基盤 | `vehicle_sil::lin` のポートの SIL Kit 実装で、`Peer` が使います。 | `vehicle_sil::lin::SilKitLinPort` | — |
-| `vehicle_sil::can` | 基盤 | バックエンドに依存しない CAN の基盤（J1939 スタックの下の層）で、SIL Kit に依存しません。 | `vehicle_sil::can::Frame`、`Port`（ポートの仕様）、`Steppable`、`Host`（複数のプロトコル処理をステップで実行する。`step::Host` の上で、`StepDriver`、`RealTimeDriver`、時計は `vehicle_sil::step` のものを同じ名前で使える）、テスト用の仮想バス（調停と送信時間の模擬、故障注入、ECU 単位の通信断を選べる）、`VirtualCanBus`、`CanBusModel`、`TapPort`（生フレームを読み取り専用で観測する） | [internals/can.md](internals/can.md) |
+| `vehicle_sil::can` | 基盤 | バックエンドに依存しない CAN の基盤（J1939 スタックの下の層）で、SIL Kit に依存しません。 | `vehicle_sil::can::Frame`、`Port`（ポートの仕様）、`Steppable`、`Host`（複数のプロトコル処理をステップで実行する。`step::Host` の上で、`StepDriver`、`RealTimeDriver`、時計は `vehicle_sil::step` のものを同じ名前で使える）、テスト用の仮想バス（調停と送信時間の模擬、故障注入、ECU 単位の通信断を選べる）、`VirtualCanBus`、`CanBusModel`、`TapPort`（生フレームを読み取り専用で観測する） | [internals/can.md](../internals/can.md) |
 | `vehicle_sil::can_silkit` | 基盤 | `vehicle_sil::can` のポートの SIL Kit 実装（仮想時間と、時刻同期なしの実時間）です。 | `vehicle_sil::can::SilKitCanPort`、`vehicle_sil::can::bind_host`（`core` の `bind_host()` の別名） | — |
-| `vehicle_sil::can_netsim` | 基盤 | 簡易 CAN Network Simulator で、SIL Kit の Network Simulator API を使い、CAN の調停、送信時間、バスの占有を仮想時間で模擬します。 | `CanBusSimulator`、Vector SIL Kit Network Simulator と共用の設定ファイルの読み込み | [internals/can.md](internals/can.md) |
-| `vehicle_sil::eth` | 基盤 | 生のイーサネットのフレーム（宛先から payload の終わりまで。FCS なし）の基盤で、EtherType と payload は解釈せず、SIL Kit に依存しません。 | フレームと MAC アドレスの型、ポートの仕様、`Channel`（アプリケーションがステップの中で送受信する `step::Member`。同じ時刻のフレームを送信元のアドレスで並べる）、`VirtualEthernetBus`（ハブとして振る舞うプロセス内の仮想ネットワーク） | [internals/ethernet.md](internals/ethernet.md) |
+| `vehicle_sil::can_netsim` | 基盤 | 簡易 CAN Network Simulator で、SIL Kit の Network Simulator API を使い、CAN の調停、送信時間、バスの占有を仮想時間で模擬します。 | `CanBusSimulator`、Vector SIL Kit Network Simulator と共用の設定ファイルの読み込み | [internals/can.md](../internals/can.md) |
+| `vehicle_sil::eth` | 基盤 | 生のイーサネットのフレーム（宛先から payload の終わりまで。FCS なし）の基盤で、EtherType と payload は解釈せず、SIL Kit に依存しません。 | フレームと MAC アドレスの型、ポートの仕様、`Channel`（アプリケーションがステップの中で送受信する `step::Member`。同じ時刻のフレームを送信元のアドレスで並べる）、`VirtualEthernetBus`（ハブとして振る舞うプロセス内の仮想ネットワーク） | [internals/ethernet.md](../internals/ethernet.md) |
 | `vehicle_sil::eth_silkit` | 基盤 | `vehicle_sil::eth` のポートの SIL Kit 実装（仮想時間）です。 | `vehicle_sil::eth::SilKitEthPort` | — |
-| `vehicle_sil::j1939` | 利用者向け | J1939 スタック（名前空間 `vehicle_sil::j1939`、ヘッダー `vehicle_sil/j1939/`）で、SIL Kit に依存しません。 | 単一フレームの送受信、Request、Acknowledgement、NAME と Address Claim（要求、競合、Cannot Claim、任意アドレスの選択、アドレス表、アドレス違反、Commanded Address の処理、状態の通知）、トランスポートプロトコル（BAM、RTS/CTS）、コンポーネントを作るツールキット（`Subscription`、`Timer`、`Node::attach`）、読み取り専用の観測（`Observer`）、`vehicle_sil::j1939::Network`、`Node`、`Pgn`、`Identifier` | [internals/j1939.md](internals/j1939.md) |
-| `vehicle_sil::j1939_broadcast_suppression`、`vehicle_sil::j1939_diagnostics` | 利用者向け | `vehicle_sil::j1939` の公開 API とツールキットだけで作ったプロトコルのコンポーネントです。 | DM13 によるブロードキャストの抑制、DTC と DM1/DM2/DM3/DM11/DM22、識別情報（ソフトウェア ID、ECU ID、製品 ID、診断プロトコル ID）、`BroadcastSuppression`、`Diagnostics`、`Identification` | [internals/j1939.md](internals/j1939.md) |
-| `vehicle_sil::j1939_periodic_sender`、`vehicle_sil::j1939_requester`、`vehicle_sil::j1939_monitor`、`vehicle_sil::j1939_address_commander`、`vehicle_sil::j1939_exchange` | 利用者向け | ECU アプリ向けのコンポーネントで、同じく公開 API とツールキットだけで作ります。 | `PeriodicSender`（PG の周期送信）、`Requester`（Request の送信と、応答・ACK・時間切れの報告）、`Monitor`（受信の最新値と途絶）、`AddressCommander`（Commanded Address の送信）、`Exchange`（独自プロトコルのコマンドと応答。例は [examples/j1939/param_service](../../examples/j1939/param_service)） | 使い方は [j1939-guide.md](j1939-guide.md)、内部は [internals/j1939.md](internals/j1939.md) |
-| `vehicle_sil::j1939_codec`（ヘッダーのみ） | 利用者向け | J1939 の型付きメッセージで、YAML で定義した PG と信号から `vehicle_sil_add_j1939_codec()` がビルドのときに C++ の型を生成し、ビット操作を書かずに信号を値として送受信できます。 | 定義できるもの（位置、符号、スケーリング、範囲、列挙、Proprietary A/B、名前を付けた特別な値とそのプロファイル、埋め値）、`codec.hpp`、`PeriodicSender`、`codec_node.hpp` | 使い方は [j1939-codec.md](j1939-codec.md)、内部は [internals/j1939.md](internals/j1939.md) |
-| `vehicle_sil::ecu` | 利用者向け | ECU のアプリケーションを組み立てるクラス `vehicle_sil::Ecu` で、`Peer` と `LocalBench` の ECU が実装するので、`Ecu&` を受け取るクラスは仮想バスでも SIL Kit でも同じコードで動きます（SIL Kit に依存しません）。 | J1939 の `Network`、生の CAN チャネル（J1939 でないプロトコル用の `can::RawChannel`）、LIN の Master と Slave（`lin_master()`、`lin_slave()`）、生のイーサネットのフレームのチャネル（`ethernet()`。`eth::Channel`）、外から読み書きする変数（`input`、`output`、ECU の Control Agent `agent()`）、ステップごとの処理（`on_step`、`every`、ある時刻に 1 回の `at`）、ECU が持つオブジェクト（`emplace`）、ECU の構成を表す JSON（`describe()`。`--describe` の出力）、`EcuDescription`、`to_json()`、`detail::OwnedObjects`、`detail::EcuAgent` | [internals/execution.md](internals/execution.md)、[ecu-executable.md](ecu-executable.md) |
-| `vehicle_sil::local` | 基盤 | SIL Kit なしでプロセス内の仮想バス（CAN、LIN、イーサネット）に ECU を載せ、呼んだスレッドで仮想時間で進める `vehicle_sil::LocalBench` で、`Simulation` のローカルの実行もこれを使います。 | `LocalBench`（仮想バスの上の ECU（`Ecu`）とその `Network` を名前で組み立てる） | [internals/execution.md](internals/execution.md) |
-| `vehicle_sil::testkit` | テスト用 | `LocalBench` の上の J1939 のテストのツールです。 | イベントと生フレームの記録（`J1939Events`、`FrameLog`）、故障注入の関数（`faults`）、`testkit::LocalCan`（`LocalBench` の別名） | [internals/execution.md](internals/execution.md) |
-| `vehicle_sil::peer` | 基盤 | 1 つの SIL Kit participant とそのノードをまとめて作り、仮想時間か実時間で動かす `vehicle_sil::Peer` で、`Ecu` を実装します。 | J1939 の `Network`（SIL Kit の CAN か外部のポート）、生の CAN、LIN の Master/Slave、イーサネットのチャネル（SIL Kit の Ethernet。仮想時間だけ）、Control Agent（J1939 の通信状態の監視の出力を含む）、`start_together()` | [internals/execution.md](internals/execution.md) |
-| `vehicle_sil::simulation` | 利用者向け | ECU をプロセス内の仮想バスか SIL Kit の participant として仮想時間で動かして失敗を例外で報告する `vehicle_sil::Simulation` と、ECU のクラスを 1 つの実行ファイルにする `ecu_main()` です。 | 動かす場所はコンストラクターで選ぶ（SIL Kit では、registry をプロセス内に立てられる）、`ecu_main()` の引数はどの ECU も同じ（`--describe`、`--registry-uri`、`--local`）、`SilKitOptions`、`SimulationError`、`EcuMainOptions` | 入門は [examples/getting_started](../../examples/getting_started)、[ecu-executable.md](ecu-executable.md)、[internals/execution.md](internals/execution.md) |
+| `vehicle_sil::j1939` | 利用者向け | J1939 スタック（名前空間 `vehicle_sil::j1939`、ヘッダー `vehicle_sil/j1939/`）で、SIL Kit に依存しません。 | 単一フレームの送受信、Request、Acknowledgement、NAME と Address Claim（要求、競合、Cannot Claim、任意アドレスの選択、アドレス表、アドレス違反、Commanded Address の処理、状態の通知）、トランスポートプロトコル（BAM、RTS/CTS）、コンポーネントを作るツールキット（`Subscription`、`Timer`、`Node::attach`）、読み取り専用の観測（`Observer`）、`vehicle_sil::j1939::Network`、`Node`、`Pgn`、`Identifier` | [internals/j1939.md](../internals/j1939.md) |
+| `vehicle_sil::j1939_broadcast_suppression`、`vehicle_sil::j1939_diagnostics` | 利用者向け | `vehicle_sil::j1939` の公開 API とツールキットだけで作ったプロトコルのコンポーネントです。 | DM13 によるブロードキャストの抑制、DTC と DM1/DM2/DM3/DM11/DM22、識別情報（ソフトウェア ID、ECU ID、製品 ID、診断プロトコル ID）、`BroadcastSuppression`、`Diagnostics`、`Identification` | [internals/j1939.md](../internals/j1939.md) |
+| `vehicle_sil::j1939_periodic_sender`、`vehicle_sil::j1939_requester`、`vehicle_sil::j1939_monitor`、`vehicle_sil::j1939_address_commander`、`vehicle_sil::j1939_exchange` | 利用者向け | ECU アプリ向けのコンポーネントで、同じく公開 API とツールキットだけで作ります。 | `PeriodicSender`（PG の周期送信）、`Requester`（Request の送信と、応答・ACK・時間切れの報告）、`Monitor`（受信の最新値と途絶）、`AddressCommander`（Commanded Address の送信）、`Exchange`（独自プロトコルのコマンドと応答。例は [examples/j1939/param_service](../../examples/j1939/param_service)） | 使い方は [j1939-guide.md](j1939-guide.md)、内部は [internals/j1939.md](../internals/j1939.md) |
+| `vehicle_sil::j1939_codec`（ヘッダーのみ） | 利用者向け | J1939 の型付きメッセージで、YAML で定義した PG と信号から `vehicle_sil_add_j1939_codec()` がビルドのときに C++ の型を生成し、ビット操作を書かずに信号を値として送受信できます。 | 定義できるもの（位置、符号、スケーリング、範囲、列挙、Proprietary A/B、名前を付けた特別な値とそのプロファイル、埋め値）、`codec.hpp`、`PeriodicSender`、`codec_node.hpp` | 使い方は [j1939-codec.md](j1939-codec.md)、内部は [internals/j1939.md](../internals/j1939.md) |
+| `vehicle_sil::ecu` | 利用者向け | ECU のアプリケーションを組み立てるクラス `vehicle_sil::Ecu` で、`Peer` と `LocalBench` の ECU が実装するので、`Ecu&` を受け取るクラスは仮想バスでも SIL Kit でも同じコードで動きます（SIL Kit に依存しません）。 | J1939 の `Network`、生の CAN チャネル（J1939 でないプロトコル用の `can::RawChannel`）、LIN の Master と Slave（`lin_master()`、`lin_slave()`）、生のイーサネットのフレームのチャネル（`ethernet()`。`eth::Channel`）、外から読み書きする変数（`input`、`output`、ECU の Control Agent `agent()`）、ステップごとの処理（`on_step`、`every`、ある時刻に 1 回の `at`）、ECU が持つオブジェクト（`emplace`）、ECU の構成を表す JSON（`describe()`。`--describe` の出力）、`EcuDescription`、`to_json()`、`detail::OwnedObjects`、`detail::EcuAgent` | [internals/execution.md](../internals/execution.md)、[ecu-executable.md](ecu-executable.md) |
+| `vehicle_sil::local` | 基盤 | SIL Kit なしでプロセス内の仮想バス（CAN、LIN、イーサネット）に ECU を載せ、呼んだスレッドで仮想時間で進める `vehicle_sil::LocalBench` で、`Simulation` のローカルの実行もこれを使います。 | `LocalBench`（仮想バスの上の ECU（`Ecu`）とその `Network` を名前で組み立てる） | [internals/execution.md](../internals/execution.md) |
+| `vehicle_sil::testkit` | テスト用 | `LocalBench` の上の J1939 のテストのツールです。 | イベントと生フレームの記録（`J1939Events`、`FrameLog`）、故障注入の関数（`faults`）、`testkit::LocalCan`（`LocalBench` の別名） | [internals/execution.md](../internals/execution.md) |
+| `vehicle_sil::peer` | 基盤 | 1 つの SIL Kit participant とそのノードをまとめて作り、仮想時間か実時間で動かす `vehicle_sil::Peer` で、`Ecu` を実装します。 | J1939 の `Network`（SIL Kit の CAN か外部のポート）、生の CAN、LIN の Master/Slave、イーサネットのチャネル（SIL Kit の Ethernet。仮想時間だけ）、Control Agent（J1939 の通信状態の監視の出力を含む）、`start_together()` | [internals/execution.md](../internals/execution.md) |
+| `vehicle_sil::simulation` | 利用者向け | ECU をプロセス内の仮想バスか SIL Kit の participant として仮想時間で動かして失敗を例外で報告する `vehicle_sil::Simulation` と、ECU のクラスを 1 つの実行ファイルにする `ecu_main()` です。 | 動かす場所はコンストラクターで選ぶ（SIL Kit では、registry をプロセス内に立てられる）、`ecu_main()` の引数はどの ECU も同じ（`--describe`、`--registry-uri`、`--local`）、`SilKitOptions`、`SimulationError`、`EcuMainOptions` | 入門は [examples/getting_started](../../examples/getting_started)、[ecu-executable.md](ecu-executable.md)、[internals/execution.md](../internals/execution.md) |
 | `vehicle_sil::spy` | 利用者向け | 受信だけをする participant が、J1939 で聞いたことを ECU の変数に書く `vehicle_sil::spy::Spy` です。`vehicle_sil::j1939` と `vehicle_sil::ecu` の公開 API だけで作り、SIL Kit に依存しません。 | `Network` に `j1939::Listener` を作り（借りることもできる）、利用者が書く見張りのクラスに `spy::Scope`（変数の前置き、ハンドラーの登録と解除、ステップの時刻）を渡す。聞きこぼしの数も変数に書く | [j1939-guide.md](j1939-guide.md) の「受信だけをする participant」 |
 | `vehicle_sil_sim_controller`（実行ファイル） | — | system controller の CLI です。 | — | — |
 | `vehicle_sil::process`（内部用） | — | 子プロセスを起動して管理します（下の段落）。 | `ChildProcess`（出力をログファイルへ）、`run_captured()`（標準出力と標準エラーを別々に取り込み、時間切れで止める）、`Process`（標準出力と標準エラーを行ごとに渡す。作業ディレクトリ、止める要求、起動したプロセスとそのグループ（Windows ではジョブ）の全部のプロセスの終了） | — |
 | `vehicle_sil::launch`（内部用。SIL Kit をサブモジュールからビルドしたとき） | — | 設定ファイルの読み込み、照合、シミュレーション全体の実行をするランチャーの本体です。 | `--describe` の JSON の読み込み、照合のルール（プロセスを起動しない関数）、実行（registry と `SimulationController` をプロセスの中に持ち、participant を子プロセスで動かす。実行の判定はプロセスを起動しない関数）、人向けと JSON の出力 | [simulation-config.md](simulation-config.md) |
 | `vehicle_sil_launch`（実行ファイル） | — | `vehicle_sil_launch check`、`vehicle_sil_launch run`、`vehicle_sil_launch serve`（`serve --once`）で、`-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON` のビルドでは `run --control` と `serve --control` の Control Server も持ちます。 | — | [simulation-config.md](simulation-config.md)、[simulation-check.md](simulation-check.md)、[simulation-run.md](simulation-run.md) |
-| `vehicle_sil::control` | 利用者向け | ECU の Control Agent と、Control Server の中核の `Hub` です。 | `vehicle_sil::control::Agent`（型・範囲・単位つきの変数の公開、外からの書き込みを仮想時刻を指定してステップの中で反映、固定容量のキュー。ECU が持って動かし、`Ecu::input()`、`output()` で変数を宣言する）、`Hub`、`wire` | [internals/control.md](internals/control.md) |
-| `vehicle_sil::control_silkit` | 利用者向け | Control Agent と `Hub` の間を SIL Kit の publish/subscribe で運ぶ層で、`ecu_main()` で作った ECU と `vehicle_sil_launch run` が使い、gRPC は不要です。 | `vehicle_sil::control_silkit::AgentTransport`、`HubTransport` | [internals/control.md](internals/control.md) |
+| `vehicle_sil::control` | 利用者向け | ECU の Control Agent と、Control Server の中核の `Hub` です。 | `vehicle_sil::control::Agent`（型・範囲・単位つきの変数の公開、外からの書き込みを仮想時刻を指定してステップの中で反映、固定容量のキュー。ECU が持って動かし、`Ecu::input()`、`output()` で変数を宣言する）、`Hub`、`wire` | [internals/control.md](../internals/control.md) |
+| `vehicle_sil::control_silkit` | 利用者向け | Control Agent と `Hub` の間を SIL Kit の publish/subscribe で運ぶ層で、`ecu_main()` で作った ECU と `vehicle_sil_launch run` が使い、gRPC は不要です。 | `vehicle_sil::control_silkit::AgentTransport`、`HubTransport` | [internals/control.md](../internals/control.md) |
 | `vehicle_sil::control_proto`（`VEHICLE_SIL_BUILD_CONTROL_SERVER` のとき） | — | `control.proto` から生成したコード（`control_grpc` の内部）です。 | — | — |
 | `vehicle_sil::control_grpc`（同上） | 利用者向け | Control API（gRPC）の Server（クライアント向け。ECU の Agent は SIL Kit の `vehicle_sil::control_silkit` で接続します）で、`vehicle_sil_launch run --control` と `serve --control` が使います。 | `vehicle_sil::control_grpc::ControlServer`、`time_control_of()`、認証（TLS、トークン、役割） | [control-api.md](control-api.md) |
 | `vehicle_sil::bridge_runtime`（内部用） | — | ブリッジの実行ファイルが準備の後に呼ぶ `vehicle_sil::bridge_runtime::run_bridge()` で、プラットフォームに依存しません。 | 止める要求の受け方（シグナル、Windows のコンソールを閉じたとき）、監視のループ（participant の状態の判定、外の側の失敗、警告、監視の行）、止める順（統計を SIL Kit の participant の停止より先に出す）、終了コード、`BridgeHooks`（ブリッジごとの部分を渡す） | [bridges.md](bridges.md) |
@@ -182,15 +182,15 @@ vehicle-sil/
 | `vehicle_sil::StepInbox` | SIL Kit のスレッドで受信したメッセージをステップの境界までため、決まった順序で渡します。 |
 | `vehicle_sil::TickScheduler` | 1 つの participant の中で、固定周期のタスク（既存 ECU の `tick()` など）をステップから呼びます。 |
 | `vehicle_sil::RealTimePacer` | 仮想時間を壁時計に一定の比率で結合するための待ち時間を計算します。 |
-| `vehicle_sil::Ecu` | ECU のアプリケーションを組み立てるクラス（J1939 の `Network`、生の CAN、LIN の Master と Slave、ステップごとの処理、ECU が持つオブジェクト）で、`Peer` と `LocalBench` の ECU が実装します（[internals/execution.md](internals/execution.md)）。 |
-| `vehicle_sil::Simulation` | `Ecu` を仮想バスか SIL Kit の仮想時間で動かし、失敗を `SimulationError` で報告します（[internals/execution.md](internals/execution.md)）。 |
-| `vehicle_sil::Peer` | 1 つの participant と、その J1939 の `Network`、LIN の Master と Slave、ステップごとのアプリの処理を組み立てて動かし、正しい順序で片付けるもので、`Ecu` を実装します（[internals/execution.md](internals/execution.md)）。 |
+| `vehicle_sil::Ecu` | ECU のアプリケーションを組み立てるクラス（J1939 の `Network`、生の CAN、LIN の Master と Slave、ステップごとの処理、ECU が持つオブジェクト）で、`Peer` と `LocalBench` の ECU が実装します（[internals/execution.md](../internals/execution.md)）。 |
+| `vehicle_sil::Simulation` | `Ecu` を仮想バスか SIL Kit の仮想時間で動かし、失敗を `SimulationError` で報告します（[internals/execution.md](../internals/execution.md)）。 |
+| `vehicle_sil::Peer` | 1 つの participant と、その J1939 の `Network`、LIN の Master と Slave、ステップごとのアプリの処理を組み立てて動かし、正しい順序で片付けるもので、`Ecu` を実装します（[internals/execution.md](../internals/execution.md)）。 |
 | `vehicle_sil::lin::LinMaster` | LIN のスケジュールテーブルを仮想時間で実行してヘッダーごとの結果（応答の衝突は Error）を返し、Master が送るフレーム、診断のマスターリクエスト、go-to-sleep コマンド、wakeup パルスを送信します。 |
 | `vehicle_sil::lin::LinSlave` | ステップで設定された値で Master のヘッダーに応答し（診断のスレーブレスポンスは 1 回だけ）、Master が送るフレームを受信し、休止と起床の状態を管理します。 |
 | `vehicle_sil::lin::LinPort` | LIN のノードがバスにアクセスする唯一のインターフェースで、実装は `VirtualLinBus` のエンドポイントと `SilKitLinPort` です。 |
 | `vehicle_sil::lin::VirtualLinBus` | プロセス内の LIN バスで、送信した側の呼び出しの中で同期に配信し、`LocalBench` が LIN のネットワーク名ごとに 1 つ作ります。 |
 
-`ParticipantRuntime` の保証、所有と終了の順序、スレッドとキューは [internals/core.md](internals/core.md) にあります。
+`ParticipantRuntime` の保証、所有と終了の順序、スレッドとキューは [internals/core.md](../internals/core.md) にあります。
 
 ## 設計のルール
 
@@ -217,7 +217,7 @@ LIN はホストに載せません。いまの 1 ステップの順序は「ア�
 
 - 実時間（壁時計）とシミュレーション時間（SIL Kit の仮想時刻）を、型と名前で区別します（`SimTime`）。
 - 時間管理は `core` に置き、J1939 や LIN の内部には埋め込みません。
-- 一時停止とステップ実行は `SimulationController` の時間ゲートで行い、Control API はこれを操作します（[internals/virtual-time.md](internals/virtual-time.md) の「一時停止、ステップ実行、速度（時間ゲート）」）。
+- 一時停止とステップ実行は `SimulationController` の時間ゲートで行い、Control API はこれを操作します（[internals/virtual-time.md](../internals/virtual-time.md#pause-step-and-speed-time-gate) の「Pause, step and speed (time gate)」）。
 
 受信ハンドラから反応的に送信したメッセージは、SIL Kit の到着保証の対象外です。新しいプロトコルを仮想時間に載せるときは、送信をステップの中で行うか、LIN と同じように到着の上限を示してから使います。
 
@@ -225,7 +225,7 @@ LIN はホストに載せません。いまの 1 ステップの順序は「ア�
 
 - 実行モード（仮想時間か実時間か。`PeerOptions::virtual_time`）と、バスとの接続（SIL Kit のポートか、利用者が渡すポート。Vector XL の `ExternalPortAdapter` など）は、別々に選びます。
 - 実時間でも、SIL Kit の中だけで動かせます（J1939 の最小ピア `examples/j1939/sender`）。
-- 仮想時間を壁時計に合わせるのは、ピアの `VirtualTimeOptions::real_time_factor` か、時間ゲートの速度です（[internals/virtual-time.md](internals/virtual-time.md) の「実時間との結合」）。
+- 仮想時間を壁時計に合わせるのは、ピアの `VirtualTimeOptions::real_time_factor` か、時間ゲートの速度です（[internals/virtual-time.md](../internals/virtual-time.md#coupling-to-real-time) の「Coupling to real time」）。
 - 物理 CAN と Vector Virtual CAN は実時間で動かし、仮想時間のシミュレーションには参加させません（[bridges.md](bridges.md) の「物理 CAN と仮想時間」）。
 
 ### `libs/launch` の層
@@ -280,11 +280,11 @@ flowchart TB
 - ライブラリの名前空間は、ライブラリと同じ名前です。`vehicle_sil::config`、`vehicle_sil::scenario`、`vehicle_sil::runner`、`vehicle_sil::launch` です（シナリオのファイルの読み手が自分用に持つ部分は `vehicle_sil::scenario::reader`）。型の名前で、どの層のものかが分かります。上の層は、下の層が宣言したものを名前空間つきで書きます（`config::SimulationConfig`）。ヘッダーに `using namespace` は書きません。試験の .cpp は、試す単位の行を 1 行足してよいです。引数の型で見つかる関数（`operator==`、`to_string()`）は、名前空間なしで呼びます。
 - 構成の照合（`config/check.hpp` の `CheckReport`）はシナリオを知りません。シナリオが構成に依存し、逆はありません。`check --scenario` が読んだものは `ScenarioCheck`（`scenario/scenario_check.hpp`）で、`check_file()` は `CheckReport` にシナリオを足した `Checked`（`launch/checked.hpp`）で返します。CheckReport に写すとシナリオが落ちるので、受けるときは `Checked` で受けます。試験 `launch.config_files_do_not_reach_the_scenario` が `connections.hpp` を、`launch.request_boundary` が要求を、シナリオから守ります。
 - 例外が 1 つ残っています。`connect.cpp` の `bridge_working_directory()` が、相対のディレクトリを絶対にします。
-- `probe/` の外に、計算機を調べる処理を足さないでください。そこに置き、結果を渡します。各部分のファイルは [code-map-launcher.md](code-map-launcher.md) にあります。
+- `probe/` の外に、計算機を調べる処理を足さないでください。そこに置き、結果を渡します。各部分のファイルは [code-map-launcher.md](../code-map-launcher.md) にあります。
 
 ### 実行を計画し、観察し、閉じる形
 
-各部分の詳細は [code-map-launcher.md](code-map-launcher.md) にあります。この節は形と守る約束だけを書きます。
+各部分の詳細は [code-map-launcher.md](../code-map-launcher.md) にあります。この節は形と守る約束だけを書きます。
 
 - 実行は 2 段です。`Runner::prepare()` は中断を確かめ、ログとタイムラインを開き、実行の Hub を返します（続けられないときは何も返しません）。2 段の間に `run_file()` が、その Hub の上で Control Server を始めます（`ControlEndpoint::start()`。実行が持つときだけ）。registry より先に待ち受けるためです。`Runner::run()` は registry から終わりまでを行います。
 - Hub と SIL Kit の部品（registry、controller、transport）は実行が作り、1 つの接続として、作った順の逆（transport、controller、registry）に閉じます。Control Server は Hub を借りるだけです（`std::shared_ptr` を持ち、SIL Kit の部品は持ちません）。そのため、期限で放置された閉じるスレッドが触るのは接続だけで、`Runner` はほかの実行と同じように破棄できます。
@@ -322,21 +322,21 @@ vehicle-sil を変更するときや、仕様と制限を確認するときに�
 
 | ドキュメント | 内容 |
 |---|---|
-| [internals/core.md](internals/core.md) | `ParticipantRuntime` の保証、所有と終了の順序、スレッドとキュー、実時間モードの時刻 |
-| [internals/can.md](internals/can.md) | CAN の共通基盤: ポート、イベント、`Steppable`、ホスト、ドライバー、仮想バス、`TapPort`、SIL Kit のポート、バスのタイミング、簡易 CAN Network Simulator |
-| [internals/j1939.md](internals/j1939.md) | J1939 スタック: エンジン、Address Claim、トランスポートプロトコル、ツールキット、プロトコルのコンポーネント、型付きメッセージ、`Observer`、資源の上限、既知の制限 |
-| [internals/lin.md](internals/lin.md) | LIN の Master と Slave、スケジュール、診断フレーム、休止と起床、ポートと仮想 LIN バス |
-| [internals/ethernet.md](internals/ethernet.md) | イーサネットの基盤: フレーム、ポート、チャネル（受信の順、時間、上限、フィルター）、仮想ネットワーク、SIL Kit のポート（時刻同期していない送信元）、未確認の値 |
-| [internals/execution.md](internals/execution.md) | `Ecu`、`Simulation`、`Peer`、`LocalBench` とテストキット（1 ステップの順序、所有と破棄、バスからの切断） |
-| [internals/virtual-time.md](internals/virtual-time.md) | 共通仮想時間: 進み方、実時間との結合、時間ゲート（一時停止、ステップ実行、速度、遅れ）、受信の順序、固定周期 `tick()` の統合 |
-| [internals/control.md](internals/control.md) | Control API の内部: Control Agent、Hub、SIL Kit の上のトランスポート、Control Server、ランチャーの Control Server、シナリオ |
-| [internals/trace.md](internals/trace.md) | プロファイリングのトレース: 取り方、`scripts/trace-report.py` の要約の読み方、記録、時計とほかの道具、費用 |
+| [internals/core.md](../internals/core.md) | `ParticipantRuntime` の保証、所有と終了の順序、スレッドとキュー、実時間モードの時刻 |
+| [internals/can.md](../internals/can.md) | CAN の共通基盤: ポート、イベント、`Steppable`、ホスト、ドライバー、仮想バス、`TapPort`、SIL Kit のポート、バスのタイミング、簡易 CAN Network Simulator |
+| [internals/j1939.md](../internals/j1939.md) | J1939 スタック: エンジン、Address Claim、トランスポートプロトコル、ツールキット、プロトコルのコンポーネント、型付きメッセージ、`Observer`、資源の上限、既知の制限 |
+| [internals/lin.md](../internals/lin.md) | LIN の Master と Slave、スケジュール、診断フレーム、休止と起床、ポートと仮想 LIN バス |
+| [internals/ethernet.md](../internals/ethernet.md) | イーサネットの基盤: フレーム、ポート、チャネル（受信の順、時間、上限、フィルター）、仮想ネットワーク、SIL Kit のポート（時刻同期していない送信元）、未確認の値 |
+| [internals/execution.md](../internals/execution.md) | `Ecu`、`Simulation`、`Peer`、`LocalBench` とテストキット（1 ステップの順序、所有と破棄、バスからの切断） |
+| [internals/virtual-time.md](../internals/virtual-time.md) | 共通仮想時間: 進み方、実時間との結合、時間ゲート（一時停止、ステップ実行、速度、遅れ）、受信の順序、固定周期 `tick()` の統合 |
+| [internals/control.md](../internals/control.md) | Control API の内部: Control Agent、Hub、SIL Kit の上のトランスポート、Control Server、ランチャーの Control Server、シナリオ |
+| [internals/trace.md](../internals/trace.md) | プロファイリングのトレース: 取り方、`scripts/trace-report.py` の要約の読み方、記録、時計とほかの道具、費用 |
 | [bridge-contract.md](bridge-contract.md) | ランチャーとすべてのブリッジの取り決め: 引数、`--describe`、デバイスの一覧、終了コード、ブリッジが出す行、デバイスの印、自作のブリッジ |
 | [bridges.md](bridges.md) | Vector XL CAN Bridge: 最初の接続、転送の仕様、バスの監視、スレッド、検証の範囲 |
 | [ethernet-bridge.md](ethernet-bridge.md) | イーサネットのブリッジ: 最初の接続、バックエンド（`tap`、`packet`、`pcap`、`npcap`）と権限、外部のインターフェース、転送、フィルター、ループの防止、統計と監視の行、引数、確認した範囲 |
 
 ## 関連するドキュメント
 
-- どこに何があるか → [code-map.md](code-map.md)
+- どこに何があるか → [code-map.md](../code-map.md)
 - SIL Kit の固定、パッチ、上流の挙動、gRPC → [dependencies.md](dependencies.md)
 - ビルドと、自分の CMake プロジェクトからの取り込み → [build.md](build.md)

@@ -110,7 +110,7 @@ passed: 0 errors, 0 warnings, 0 notes
 
 ### ECU をバスから切断する
 
-`<participant>.ecu.connected` に `false` を書くと、その ECU は、動いたまま、すべてのバスから切断されます。送信したフレームはバスに出ず、バスのフレームも受信しません。`true` を書くと戻ります（[internals/execution.md](internals/execution.md) の「`Ecu` クラス」の「バスからの切断」）。通信の相手がいなくなったことを、ほかの ECU が正しく検出するかをテストできます。
+`<participant>.ecu.connected` に `false` を書くと、その ECU は、動いたまま、すべてのバスから切断されます。送信したフレームはバスに出ず、バスのフレームも受信しません。`true` を書くと戻ります（[internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus (`ecu.connected`)」）。通信の相手がいなくなったことを、ほかの ECU が正しく検出するかをテストできます。
 
 [examples/ecu_main/scenarios/engine_disconnect.yaml](../../examples/ecu_main/scenarios/engine_disconnect.yaml) は、300 ms に Engine を切断し、Dashboard が回転数の途絶を検出することを確認します（`dashboard.engine_lost`。回転数を 300 ms 受信しなければ true）。続けて Engine を戻し、回復することを確認します。
 

@@ -1,7 +1,5 @@
 # ECU, Peer, local execution and Simulation
 
-[日本語](ja/code-map-execution.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [internals/execution.md](internals/execution.md) / [internals/virtual-time.md](internals/virtual-time.md) / [ecu-executable.md](ecu-executable.md)
@@ -291,7 +289,7 @@ Where to change:
 
 Code to update (`libs/ecu/include/vehicle_sil/ecu/executable.hpp`; the launcher and `ecu_main` share it):
 
-- `ecu_executable::kLauncherArguments` (the arguments that cannot be written in `command` of the configuration file; `--map-network` comes from `network_names` and `--j1939-node` from `j1939_nodes`, and the message is in `check_arguments()` of `config.cpp`)
+- `ecu_executable::kLauncherArguments` (the arguments that cannot be written in `command` of the configuration file; `--map-network` comes from `network_names` and `--j1939-node` from `j1939_nodes`, and the message is in `check_arguments()` of `libs/config/src/config_participants.cpp`)
 - Exit codes, `kMaxMillis`
 
 Documentation to update:

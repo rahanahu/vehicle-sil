@@ -244,9 +244,9 @@ nothing has come from a device on XL 'Virtual Channel 1' in the 10 s since the b
 - Vector XL CAN Bridge は、autonomous lifecycle を使い、実時間で動きます。仮想時間のシミュレーションには参加させません。
 - プロトコルスタックを XL のチャネルに直接載せる場合（`ExternalPortAdapter`）も実時間だけです。時刻同期で動かすホストに登録すると、構成エラーになります。
 
-仮想時間の ECU と同じネットワークにブリッジを置くと、ECU はブリッジが転送したフレームを、受信した時点の自分のステップの時刻で受け取ります。シミュレーションが始まる前に受信したものは時刻 0 です。どのステップで受け取るかは壁時計しだいなので、結果は決定的ではありません（[internals/can.md](internals/can.md) の「SIL Kit のポート」）。
+仮想時間の ECU と同じネットワークにブリッジを置くと、ECU はブリッジが転送したフレームを、受信した時点の自分のステップの時刻で受け取ります。シミュレーションが始まる前に受信したものは時刻 0 です。どのステップで受け取るかは壁時計しだいなので、結果は決定的ではありません（[internals/can.md](../internals/can.md#sil-kit-port-silkitcanport) の「SIL Kit port (`SilKitCanPort`)」）。
 
-ブリッジ越しでは、時刻だけでなく順も崩れます。1 つのステップの間に届いたフレームは全部同じ時刻になり、J1939 の `Network` は同じ時刻のフレームを送り元ごとに識別子の小さい順で並べるので、実機のバスでの前後とは違う順で扱われることがあります。実機どうしの転送を `j1939::Listener` や `TransferSniffer` で聞くと、最後のパケットより先に「受け取った」（EndOfMsgACK）が来る、次の告知が前の「受け取った」より先に来る、といったことが起きます。前者は時刻が進むまで待って決めるので拾えますが、後者は両方を聞きこぼします。聞く participant のステップ幅を短くし、聞きこぼしの統計（`incomplete`、`replaced`）を変数に出して確認します（[internals/j1939.md](internals/j1939.md) の「ほかの participant が言ったことを聞く（`Listener`）」）。
+ブリッジ越しでは、時刻だけでなく順も崩れます。1 つのステップの間に届いたフレームは全部同じ時刻になり、J1939 の `Network` は同じ時刻のフレームを送り元ごとに識別子の小さい順で並べるので、実機のバスでの前後とは違う順で扱われることがあります。実機どうしの転送を `j1939::Listener` や `TransferSniffer` で聞くと、最後のパケットより先に「受け取った」（EndOfMsgACK）が来る、次の告知が前の「受け取った」より先に来る、といったことが起きます。前者は時刻が進むまで待って決めるので拾えますが、後者は両方を聞きこぼします。聞く participant のステップ幅を短くし、聞きこぼしの統計（`incomplete`、`replaced`）を変数に出して確認します（[internals/j1939.md](../internals/j1939.md#hearing-what-other-participants-say-listener) の「Hearing what other participants say (`Listener`)」）。
 
 ## 転送の仕様
 
@@ -432,7 +432,7 @@ XL Driver Library が見つかれば、`vxlapi64.dll` を実行ファイルの�
 | `vehicle_sil::vector_xl::XlCanPort` | XL のチャネル 1 つを開き（`xlOpenPort`）、送信（`xlCanTransmit`）と受信スレッド（`xlReceive` と通知イベント）を担う |
 | `vehicle_sil::can_bridge::ExternalPortAdapter`（ターゲット `vehicle_sil::can_external`） | `ExternalCanPort` を CAN の共通基盤のポート（`RealTime`）にする。プロトコルスタックを XL のチャネルに直接載せるときに使う。プラットフォームに依存しない。CAN ブリッジはリンクしない |
 
-ソースの場所とテストは、[code-map-bridges.md](code-map-bridges.md#vector-xl-can-bridge) の「Vector XL CAN Bridge」にあります。
+ソースの場所とテストは、[code-map-bridges.md](../code-map-bridges.md#vector-xl-can-bridge) の「Vector XL CAN Bridge」にあります。
 
 ## 検証の範囲
 

@@ -1,7 +1,5 @@
 # Execution and test foundation
 
-[日本語](../ja/internals/execution.md)
-
 This page specifies the following classes and the guarantees their implementations keep: `Ecu`, which builds an ECU application; `Peer`, the participant that runs J1939 and LIN nodes; `LocalBench` and the test tools, which run on in-process virtual buses; and `Simulation`, which chooses between them and runs them.
 
 | Section | Contents |

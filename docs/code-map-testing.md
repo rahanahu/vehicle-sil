@@ -1,7 +1,5 @@
 # Test development
 
-[日本語](ja/code-map-testing.md)
-
 Common test rules and documentation checks. Find area-specific tests from [code-map.md](code-map.md).
 
 Related specifications and change areas: [build.md](build.md)

@@ -1,7 +1,5 @@
 # Control API, gRPC and launcher Control Server
 
-[日本語](ja/code-map-control.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [internals/control.md](internals/control.md) / [control-api.md](control-api.md) / [Launcher, process, configuration and run](code-map-launcher.md) / [Scenarios, timelines and batch runs](code-map-scenario.md) / [Browser GUI, protocol, client and screen examples](code-map-gui.md) / [ECU, Peer, local execution and Simulation](code-map-execution.md)
@@ -166,7 +164,7 @@ Where to change:
 
 | What | Location |
 |---|---|
-| The code that reads it | `read_variables()` in `libs/config/src/config.cpp` |
+| The code that reads it | `read_variables()` in `libs/config/src/config_variables.cpp` |
 | Rules and conversion | `MappedSchema` in `libs/control/src/variable_map.cpp` |
 | Where the conversion is applied | `control::Hub` (`set_variable_map()`) |
 | Where it is passed to the Hub | `RunControl::shared_hub()` in `libs/runner/src/run_control.cpp` |
