@@ -20,7 +20,7 @@ pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake min
   mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
 ```
 
-Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.6.0`) and `GIT_TAG` in `CMakeLists.txt` (`v0.6.0`) on the same release, or `check` will fail with `version-mismatch`. On Windows, the GUI runs on a Python that uv downloads (with prebuilt wheels). The GUI packages cannot be installed into the Python of MSYS2. External executables or tools built with other compilers (including MSVC) can still connect across process boundaries via SIL Kit or gRPC.
+Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.7.0`) and `GIT_TAG` in `CMakeLists.txt` (`v0.7.0`) on the same release, or `check` will fail with `version-mismatch`. On Windows, the GUI runs on a Python that uv downloads (with prebuilt wheels). The GUI packages cannot be installed into the Python of MSYS2. External executables or tools built with other compilers (including MSVC) can still connect across process boundaries via SIL Kit or gRPC.
 
 On WSL, place the project on the WSL Linux filesystem (such as under `~/`) rather than `/mnt/<drive>` (9p builds are much slower), and do not share one working tree or `node_modules` between Windows and WSL.
 
@@ -37,7 +37,7 @@ Run every command in the directory where you extracted the template (the one tha
 
 ## Step 1: Extract the template
 
-Download `vehicle-sil-template-0.6.0.zip` from the [releases page](https://github.com/rahanahu/vehicle-sil/releases) of vehicle-sil, extract it, and rename the directory to the name of your project. To manage it with Git, run `git init` there (`.gitignore` excludes `build/`, `bin/` and `tools/`).
+Download `vehicle-sil-template-0.7.0.zip` from the [releases page](https://github.com/rahanahu/vehicle-sil/releases) of vehicle-sil, extract it, and rename the directory to the name of your project. To manage it with Git, run `git init` there (`.gitignore` excludes `build/`, `bin/` and `tools/`).
 
 The template and the tools exist only for released versions. A copy of `template/` from the vehicle-sil repository is the same, but its `get_tools.py` does not contain the SHA-256 of the tools (pass it with `--sha256` in step 2).
 
@@ -47,7 +47,7 @@ The template and the tools exist only for released versions. A copy of `template
 python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 # Or with uv without MSYS2 Python: uv run --no-project python get_tools.py
 # Git Bash on Windows (adjust path printed by get_tools.py):
-#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.6.0-windows-x86_64\bin'):$PATH"
+#   export PATH="$(cygpath -u '...\tools\vehicle-sil-tools-0.7.0-windows-x86_64\bin'):$PATH"
 # then run the PATH line that it prints (from Command Prompt or PowerShell, the line named after your shell)
 ```
 
@@ -57,7 +57,7 @@ python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
 |---|---|
 | 1 | Downloads the tools archive for your OS from the releases page. |
 | 2 | Checks the SHA-256 of the archive. |
-| 3 | Extracts it to `tools/vehicle-sil-tools-0.6.0-<OS>/`. |
+| 3 | Extracts it to `tools/vehicle-sil-tools-0.7.0-<OS>/`. |
 | 4 | Copies the JSON Schemas in the tools to `schema/`. |
 | 5 | Prints the command that adds `bin` to `PATH`. |
 
@@ -74,7 +74,7 @@ If `vehicle_sil_launch version` prints the version, the tools are in `PATH`. The
 | Symptom | Cause | Fix |
 |---|---|---|
 | Prints `may not be published yet` and stops | The version of this README is not released yet. | If you have the tools archive of that version as a file (for example from a colleague), run `python3 get_tools.py --archive <file>`. Otherwise clone and build the vehicle-sil repository ("Build from the repository" in the vehicle-sil README) and use the `vehicle_sil_launch` of that build. |
-| The download fails | Your computer cannot reach the releases page. | Download `vehicle-sil-tools-0.6.0-linux-x86_64.tar.gz` (on Windows, `-windows-x86_64.zip`) in a browser, then run `python3 get_tools.py --archive <downloaded file>`. It still checks the SHA-256. |
+| The download fails | Your computer cannot reach the releases page. | Download `vehicle-sil-tools-0.7.0-linux-x86_64.tar.gz` (on Windows, `-windows-x86_64.zip`) in a browser, then run `python3 get_tools.py --archive <downloaded file>`. It still checks the SHA-256. |
 | Prints `this copy of the template has no SHA-256` and stops | You copied `template/` from the repository, so it has no SHA-256. | Pass the value from `SHA256SUMS` on the releases page with `--sha256`. |
 
 To extract the tools by hand instead of with `get_tools.py`, check the archive against `SHA256SUMS` on the releases page before you extract it, then add its `bin` to `PATH`.
@@ -105,7 +105,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 | `run` | The `ended` column is `exit code 0` for both ECUs. |
 | `run --scenario` | Every entry in the `result` column is `ok`, and the exit code is 0. |
 
-Step 1 of the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/howto/first-ecu.md)" shows the full output of `check` and `run`.
+Step 1 of the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/howto/first-ecu.md)" shows the full output of `check` and `run`.
 
 ### Troubleshoot the build and run
 
@@ -155,9 +155,9 @@ Do not edit the files in `schema/` by hand: `get_tools.py` overwrites them with 
 | Add an ECU | Add the 4 lines from `add_executable` to `vehicle_sil_copy_runtime_dlls` to `CMakeLists.txt`, and add the ECU to `participants` in `simulation.yaml`. |
 | Rename the network (`J1939_CAN`) | Use the same name in the ECU code and in `networks` of `simulation.yaml`. |
 
-The Manufacturer Code 0x7F0 is a placeholder. You can link optional helper targets alongside `vehicle_sil::simulation` in `CMakeLists.txt` (such as `vehicle_sil::j1939_periodic_sender`, `vehicle_sil::j1939_monitor`, or `vehicle_sil::spy`; see [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/build.md#use-from-another-project-fetchcontent)).
+The Manufacturer Code 0x7F0 is a placeholder. You can link optional helper targets alongside `vehicle_sil::simulation` in `CMakeLists.txt` (such as `vehicle_sil::j1939_periodic_sender`, `vehicle_sil::j1939_monitor`, or `vehicle_sil::spy`; see [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/build.md#use-from-another-project-fetchcontent)).
 
-For the complete procedure to add an ECU, see the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/howto/first-ecu.md)".
+For the complete procedure to add an ECU, see the guide "[Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/howto/first-ecu.md)".
 
 ## Distribute a single executable
 
@@ -170,7 +170,7 @@ cmake --build --preset linux                      # Windows: cmake --build --pre
 
 SIL Kit and the C++ runtime are then linked statically into the executable (glibc on Linux stays a shared library). On Linux, this needs a static libstdc++ (`libstdc++-static` on Fedora). To switch back, reconfigure with `-DVEHICLE_SIL_STATIC=OFF`.
 
-When you give the executable to someone, ship the license notices of what it contains with it. For the list, see "License notices to ship with the executable" in [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/build.md) of vehicle-sil. The tools contain files ready to ship in `licenses/sil-kit/` (and, on Windows, `licenses/msys2/`).
+When you give the executable to someone, ship the license notices of what it contains with it. For the list, see "License notices to ship with the executable" in [docs/build.md](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/build.md) of vehicle-sil. The tools contain files ready to ship in `licenses/sil-kit/` (and, on Windows, `licenses/msys2/`).
 
 ## Upgrade vehicle-sil
 
@@ -187,9 +187,9 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 
 ## What to read next
 
-- Add an ECU and read and write its variables from Python: [Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/howto/first-ecu.md) (also covers J1939 communication and starting an ECU from a debugger)
-- Write J1939 nodes: [Writing J1939 nodes](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/j1939-guide.md), [J1939 typed messages](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/j1939-codec.md)
-- Look up the configuration file and the commands: [Configuration file](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/simulation-config.md), [Checks](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/simulation-check.md), [Running](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/simulation-run.md), [Scenarios](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/scenario.md), [Browser GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.6.0/docs/gui.md)
+- Add an ECU and read and write its variables from Python: [Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/howto/first-ecu.md) (also covers J1939 communication and starting an ECU from a debugger)
+- Write J1939 nodes: [Writing J1939 nodes](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/j1939-guide.md), [J1939 typed messages](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/j1939-codec.md)
+- Look up the configuration file and the commands: [Configuration file](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/simulation-config.md), [Checks](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/simulation-check.md), [Running](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/simulation-run.md), [Scenarios](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/scenario.md), [Browser GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/gui.md)
 
 ## License
 
