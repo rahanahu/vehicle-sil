@@ -101,9 +101,9 @@ TEST_CASE(the_scenarios_of_a_directory_come_in_the_order_of_their_names)
              d + "/notes.txt\n" + d + "/C.JSON\n" + d + "/a.yml\n" + d + "/b.yaml\n" + d + "/b.yaml\n");
     check_text(shown(list_scenarios({d + "/none.yaml", d + "/empty", d + "/b.yaml"})),
              d + "/b.yaml\n"
-             "E usage: --scenarios " + d + "/none.yaml: there is no such file or directory: check the path (it is relative to "
+             "E usage: " + d + "/none.yaml: there is no such file or directory: check the path (it is relative to "
              "the current directory, as the configuration file is)\n"
-             "E usage: --scenarios " + d + "/empty: the directory has no scenario file (a file directly in it whose name ends "
+             "E usage: " + d + "/empty: the directory has no scenario file (a file directly in it whose name ends "
              "in .yaml, .yml or .json; subdirectories are not searched): name the directory that holds the scenarios, or the "
              "files themselves\n");
 }
@@ -708,7 +708,7 @@ TEST_CASE(a_test_that_left_runs_out_or_ran_nothing_does_not_just_pass)
     const std::string leftMessage =
         "2 of 4 runs were not run: the launcher's connection to the simulation did not close after the run of scenario b.yaml "
         "(variant small), and the launcher ends its process rather than start another simulation in it. Run the test again for "
-        "the runs that are 'not run' (--variant and --scenarios choose them), and see that run's warning "
+        "the runs that are 'not run' (--variant and the scenario arguments choose them), and see that run's warning "
         "connection-not-closed";
     check_text(format_test_text(left),
              "variant  scenario  result\n"
@@ -1428,5 +1428,126 @@ TEST_CASE(batch_failure_reason_uses_structured_call_stack_with_paren_filename)
         CHECK_EQ(nestRep.runs.size(), std::size_t{1});
         CHECK(nestRep.runs[0].reason.find("templates/outer_missing (v1).yaml:3:") != std::string::npos);
         CHECK(nestRep.runs[0].reason.find("(called from test_nested_missing (cold).yaml:3)") != std::string::npos);
+    }
+}
+
+TEST_CASE(test_file_validates_config_first_expands_default_scenarios_and_distinguishes_param_sources)
+{
+    const auto dir = fresh_dir("batch-pos-req");
+    std::filesystem::create_directories(dir / "scenarios");
+    std::filesystem::create_directories(dir / "sub" / "scenarios");
+    write(dir / "sim.yaml", kConfig);
+    write(dir / "sub" / "sim.yaml", kConfig);
+    write(dir / "scenarios" / "a.yaml", kPlain);
+    write(dir / "sub" / "scenarios" / "b.yaml", kPlain);
+
+    // 1. Directory passed as <config> exits 4 (usage), not 3 (unreadable).
+    {
+        TestOptions opts;
+        const TestReport rep = test_in(dir, "scenarios", opts);
+        CHECK(rep.result() == TestResult::Usage && rep.exit_code() == 4);
+        CHECK(!rep.findings.empty() && rep.findings.front().message.find("this is a directory, not a configuration file") != std::string::npos);
+    }
+
+    // 2. Unreadable <config> exits 3 even when no scenarios dir exists next to it.
+    {
+        std::filesystem::create_directories(dir / "empty_cfg");
+        TestOptions opts;
+        const TestReport rep = test_in(dir / "empty_cfg", "missing.yaml", opts);
+        CHECK(rep.result() == TestResult::Unreadable && rep.exit_code() == 3);
+    }
+
+    // 3. Omitting scenario targets expands <config_dir>/scenarios (both cwd and subdirectory config).
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        const TestReport rootRep = test_in(dir, "sim.yaml", opts);
+        CHECK(rootRep.scenarios == std::vector<std::string>{"scenarios/a.yaml"});
+        const TestReport subRep = test_in(dir, "sub/sim.yaml", opts);
+        CHECK(subRep.scenarios == std::vector<std::string>{"sub/scenarios/b.yaml"});
+    }
+
+    // 4. Missing default <config_dir>/scenarios exits 4 with clear message; non-directory file named scenarios exits 4.
+    {
+        std::filesystem::create_directories(dir / "no_scn");
+        write(dir / "no_scn" / "sim.yaml", kConfig);
+        TestOptions opts;
+        const TestReport missingDir = test_in(dir / "no_scn", "sim.yaml", opts);
+        CHECK(missingDir.result() == TestResult::Usage && missingDir.exit_code() == 4);
+        CHECK(!missingDir.findings.empty() &&
+              missingDir.findings.front().message.find("default scenarios directory does not exist") != std::string::npos);
+        write(dir / "no_scn" / "scenarios", "not a dir\n");
+        const TestReport notDir = test_in(dir / "no_scn", "sim.yaml", opts);
+        CHECK(notDir.result() == TestResult::Usage && notDir.exit_code() == 4);
+        CHECK(!notDir.findings.empty() &&
+              notDir.findings.front().message.find("default scenarios path is not a directory") != std::string::npos);
+    }
+
+    // 5. Unused --request params emit request-params-unused Note (not usage error); unused CLI --param remains exit 4.
+    {
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.request_file = "bench.json";
+        opts.request.origin.file = "bench.json";
+        opts.request.origin.fields = {"params"};
+        opts.request.intent.params = {ParamValue{"fill", "2", false, ParamSource::RequestFile},
+                                      ParamValue{"unused_from_req", "9", false, ParamSource::RequestFile}};
+        const TestReport rep = test_in(dir, "sim.yaml", opts);
+        CHECK(!rep.usage && rep.exit_code() == 1); // missing/engine check fails, not usage error
+        CHECK(rep.unused_request_params == std::vector<std::string>{"unused_from_req"});
+        const std::vector<Finding> rem = rep.remarks();
+        CHECK(rem.size() == 1 && rem.front().severity == Severity::Note && rem.front().code == "request-params-unused");
+        CHECK(format_test_text(rep).find("params unused_from_req in bench.json is not used") != std::string::npos);
+        CHECK(format_test_json(rep).find("\"code\": \"request-params-unused\"") != std::string::npos);
+
+        // Adding an unused CLI --param alongside request params still fails with exit 4 (usage).
+        opts.request.intent.params.push_back(ParamValue{"bad_cli", "1", false, ParamSource::CommandLine, 0, true});
+        const TestReport cliBad = test_in(dir, "sim.yaml", opts);
+        CHECK(cliBad.result() == TestResult::Usage && cliBad.exit_code() == 4);
+        CHECK(!cliBad.findings.empty() && cliBad.findings.front().message.find("--param bad_cli=1:") != std::string::npos);
+    }
+
+    // 6. run_alone() emits --strict=false and --time-policy realtime when overriding --request,
+    //    and omits redundant --speed / --strict / --time-policy / --param / --disable when inherited from --request.
+    {
+        const auto extract = [](const TestReport& rep) -> std::string {
+            const std::string text = format_test_text(rep);
+            const std::string begin = "to see a failed run in full, run it alone: ";
+            const auto from = text.find(begin);
+            CHECK(from != std::string::npos);
+            return from == std::string::npos ? std::string{} : text.substr(from + begin.size(), text.find('\n', from) - from - begin.size());
+        };
+        TestOptions opts;
+        opts.variants = {"small"};
+        opts.request_file = "bench.json";
+        opts.request.origin.file = "bench.json";
+        opts.request.origin.fields = {"speed", "params"};
+        opts.request.intent.speed = 2.0;
+        opts.request.intent.strict = false;
+        opts.request.intent.time_policy = TimePolicy::Realtime;
+        opts.request.intent.params = {ParamValue{"fill", "3", false, ParamSource::RequestFile}};
+        opts.cli_strict = false;
+        opts.cli_time_policy = TimePolicy::Realtime;
+        const TestReport overridden = test_in(dir, "sim.yaml", opts);
+        const std::string cmd = extract(overridden);
+        CHECK(cmd.find("--speed") == std::string::npos);
+        CHECK(cmd.find("--time-policy realtime") != std::string::npos);
+        CHECK(cmd.find("--strict=false") != std::string::npos);
+        CHECK(cmd.find("--request bench.json") != std::string::npos);
+        CHECK(cmd.find("--param") == std::string::npos);
+
+        // Inherited strict: true and time_policy: "free" from --request without CLI override omit redundant flags.
+        TestOptions inherited = opts;
+        inherited.cli_strict.reset();
+        inherited.cli_time_policy.reset();
+        inherited.request.intent.strict = true;
+        inherited.request.intent.time_policy = TimePolicy::Free;
+        inherited.request.origin.fields = {"speed", "strict", "time_policy", "params"};
+        const TestReport inhRep = test_in(dir, "sim.yaml", inherited);
+        const std::string inhCmd = extract(inhRep);
+        CHECK(inhCmd.find("--speed") == std::string::npos);
+        CHECK(inhCmd.find("--strict") == std::string::npos);
+        CHECK(inhCmd.find("--time-policy") == std::string::npos);
+        CHECK(inhCmd.find("--request bench.json") != std::string::npos);
     }
 }

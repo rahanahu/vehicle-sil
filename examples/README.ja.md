@@ -104,7 +104,7 @@ ECU ごとに実行ファイルを作り、それらを SIL Kit の 1 つのシ�
 
 ガイド [シナリオでテストを書く](../docs/ja/howto/scenario-tests.md) で書くファイルの完成形を見るときに読みます。[ecu_main](ecu_main) の 2 つの ECU に対する 4 つのシナリオ（値の設定と確認、応答の時間、`ramp` と `wave` の間の確認、パラメーターと `only`）と、機種を 2 つ追加した設定ファイルです。
 
-ビルドするものはありません。`build/<preset>/examples/ecu_main/` にコピーして、`vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/` で実行できます（シナリオの先頭のコメントの分、出力の行番号はガイドとずれます）。CTest の `launch_run.scenario_guide` が、ファイル、出力、終了コードをガイドと照合します。
+ビルドするものはありません。`build/<preset>/examples/ecu_main/` にコピーして、`vehicle_sil_launch test simulation.variants.yaml my_tests/` で実行できます（シナリオの先頭のコメントの分、出力の行番号はガイドとずれます）。CTest の `launch_run.scenario_guide` が、ファイル、出力、終了コードをガイドと照合します。
 
 ### ethernet
 

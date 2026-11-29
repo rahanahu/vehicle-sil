@@ -24,7 +24,7 @@ configure_file(scenarios/throttle_dither.yaml scenarios/throttle_dither.yaml COP
 # Parameterized step template and scenario calling it (--scenario scenarios/throttle_template.yaml).
 configure_file(scenarios/templates/throttle_check.yaml scenarios/templates/throttle_check.yaml COPYONLY)
 configure_file(scenarios/throttle_template.yaml scenarios/throttle_template.yaml COPYONLY)
-# Named cases calling the same template (--scenarios scenarios/throttle_cases.yaml).
+# Named cases calling the same template (vehicle_sil_launch test simulation.yaml scenarios/throttle_cases.yaml).
 configure_file(scenarios/throttle_cases.yaml scenarios/throttle_cases.yaml COPYONLY)
 # Runtime variable-to-variable comparisons across the two ECUs (--scenario scenarios/speed_tracking.yaml).
 configure_file(scenarios/speed_tracking.yaml scenarios/speed_tracking.yaml COPYONLY)

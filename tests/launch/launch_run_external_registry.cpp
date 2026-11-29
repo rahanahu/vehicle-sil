@@ -196,7 +196,7 @@ void external_registry(const Options& o)
                    "  - wait_until: { Dashboard.dashboard.engine_speed: { ge: 900 } }\n"
                    "    timeout_ms: 500\n");
         const Captured test_out =
-            launch(o, {"test", "--external-registry", ext_uri, "--json", "simulation.yaml", "--scenarios", "scenarios"}, ex);
+            launch(o, {"test", "--external-registry", ext_uri, "--json", "simulation.yaml", "scenarios"}, ex);
         expect_code(test_out, 0, "test with --external-registry");
         require(contains(test_out.standard_output, "\"result\": \"passed\"") &&
                     contains(test_out.standard_output, "\"passed\": 2"),
@@ -215,7 +215,7 @@ void external_registry(const Options& o)
                    "    expect: { Engine.engine.speed: { ge: 99999 } }\n");
         const Captured failed_test = launch(
             o,
-            {"test", "--external-registry", ext_uri, "simulation.yaml", "--scenarios", "scenarios/fail_ext.yaml"},
+            {"test", "--external-registry", ext_uri, "simulation.yaml", "scenarios/fail_ext.yaml"},
             ex);
         expect_code(failed_test, 1, "failing test with --external-registry");
         const std::string test_uri = extract_stderr_registry_uri(lf(failed_test.standard_error));

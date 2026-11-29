@@ -226,12 +226,12 @@
 | `test_file()` | 組ごとに `run_file()` を呼ぶ（`--case` はファイル順でケースを絞り込む） |
 | `format_test_text()` | 1 組だけを実行し直すコマンドに並べる引数は `TestArguments` で、ケース実行時は `--case` を付ける |
 | `format_test_json()` | `kTestFormat` |
-| `TestReport::remarks()` | `test` 全体の指摘 `test-nothing-run`、`test-runs-left`、`test-speed-set` |
+| `TestReport::remarks()` | `test` 全体の指摘 `test-nothing-run`、`test-runs-left`、`test-speed-set`、`request-params-unused` |
 | `TestReport::result()` | 結果と終了コード |
 | `ScenarioCheck::not_for_variant`（`scenario/scenario_check.hpp`） | `only` に合わない組を `skipped` にする |
 | `CheckOptions::params_for_many` | `--param` の検査を緩める |
 | `CheckOptions::file_only` | 設定ファイルだけ読む |
-| `tools/launch/main.cpp` の `test()` と `spread_scenarios()` | 引数 |
+| `tools/launch/main.cpp` の `test()` | 引数（位置引数 `<config> [<scenario-or-dir>...]` と `--request`） |
 
 `test_file()` は、`run_file()` の前に設定ファイルを読み、機種を確認し、どのシナリオにもない `--param` と、有効で manual の participant を拒否します。
 

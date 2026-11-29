@@ -186,16 +186,16 @@ launch(4 run simulation.variants.yaml --scenario my_tests/dashboard_speed.yaml)
 launch(4 run simulation.yaml --scenario my_tests/throttle_up.yaml --param x=1)
 
 # 7: every scenario of the directory with every variant.
-launch(0 test simulation.variants.yaml --scenarios my_tests/)
-output_is("scenario guide: test simulation.variants.yaml --scenarios my_tests/")
-launch(1 test simulation.variants.yaml --scenarios my_tests/ --param speed=3000)
-output_is("scenario guide: test simulation.variants.yaml --scenarios my_tests/ --param speed=3000")
+launch(0 test simulation.variants.yaml my_tests/)
+output_is("scenario guide: test simulation.variants.yaml my_tests/")
+launch(1 test simulation.variants.yaml my_tests/ --param speed=3000)
+output_is("scenario guide: test simulation.variants.yaml my_tests/ --param speed=3000")
 
 # 8: the exit codes of the guide's table that the steps above have not shown, and the JSON: every key
 # of the guide's excerpt has the value the launcher writes (of runs, the first one).
 launch(3 run no-such-file.yaml)
 launch(4 run simulation.yaml --scenario my_tests/throttle_up.yaml --start-paused)
-launch(1 test simulation.variants.yaml --scenarios my_tests/ --param speed=3000 --json)
+launch(1 test simulation.variants.yaml my_tests/ --param speed=3000 --json)
 block_after(expected "scenario guide: test --json, an excerpt")
 function(same_member)
   string(JSON value GET "${expected}" ${ARGN})

@@ -579,7 +579,7 @@ void timeline(const Options& o)
                  {"run", "simulation.yaml", "--scenario", "fail_slow.yaml", "--record-after-fail-ms", "abc"},
                  {"run", "simulation.yaml", "--record-after-fail-ms", "300"},
                  {"check", "simulation.yaml", "--record-after-fail-ms", "300"},
-                 {"test", "simulation.yaml", "--record-after-fail-ms", "300", "--scenarios", "fail_slow.yaml"},
+                 {"test", "simulation.yaml", "--record-after-fail-ms", "300", "fail_slow.yaml"},
                  {"serve", "simulation.yaml", "--record-after-fail-ms", "300"},
                  {"connections", "simulation.yaml", "--record-after-fail-ms", "300"}})
         {
@@ -1046,7 +1046,7 @@ void timeline(const Options& o)
             rawOpts.timeout = scaled_timeout(30s);
             rawOpts.working_directory = exDir;
             for (const std::vector<std::string>& badArgs : std::vector<std::vector<std::string>>{
-                     {"test", "simulation.yaml", "--record-events", "--scenarios", "scenarios/engine_disconnect.yaml"},
+                     {"test", "simulation.yaml", "--record-events", "scenarios/engine_disconnect.yaml"},
                      {"serve", "simulation.yaml", "--record-events"},
                      {"connections", "simulation.yaml", "--record-events"}})
             {
@@ -1274,7 +1274,7 @@ void timeline(const Options& o)
             rawOpts.timeout = scaled_timeout(30s);
             rawOpts.working_directory = exDir;
             for (const std::vector<std::string>& badArgs : std::vector<std::vector<std::string>>{
-                     {"test", "simulation.yaml", "--record-can", "--scenarios", "scenarios/engine_disconnect.yaml"},
+                     {"test", "simulation.yaml", "--record-can", "scenarios/engine_disconnect.yaml"},
                      {"serve", "simulation.yaml", "--record-can"},
                      {"connections", "simulation.yaml", "--record-can"},
                      {"run", "simulation.yaml", "--record-can", "--record-can"}})

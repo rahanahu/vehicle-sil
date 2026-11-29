@@ -556,14 +556,14 @@ error: my_tests/dashboard_speed.yaml:3: the scenario is only for the variant ful
 `test` は、設定ファイルの機種ごとに、ディレクトリのシナリオを 1 つずつ実行して、全部の結果を 1 つの表にします。
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/
+vehicle_sil_launch test simulation.variants.yaml my_tests/
 ```
 
 ### 確認
 
 標準出力は次のとおりで、終了コードは 0 です。
 
-<!-- scenario guide: test simulation.variants.yaml --scenarios my_tests/ -->
+<!-- scenario guide: test simulation.variants.yaml my_tests/ -->
 ```text
 variant      scenario                       result
 full         my_tests/dashboard_speed.yaml  passed
@@ -587,10 +587,10 @@ passed: 8 runs, 7 passed, 0 failed, 1 skipped
 失敗する組があると、終了コードは 1 になります。パラメーターの `speed` を、達しない値に替えて確認します。
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/ --param speed=3000
+vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000
 ```
 
-<!-- scenario guide: test simulation.variants.yaml --scenarios my_tests/ --param speed=3000 -->
+<!-- scenario guide: test simulation.variants.yaml my_tests/ --param speed=3000 -->
 ```text
 variant      scenario                       result
 full         my_tests/dashboard_speed.yaml  FAILED   line 7: expect Dashboard.dashboard.engine_speed near 3000 (tolerance 50) (within 600 ms): not true at any time within 600 ms (from 0 ms to 600 ms): at the end Dashboard.dashboard.engine_speed near 3000 (tolerance 50), but it was 1800 (its sample of 600 ms)
@@ -612,11 +612,11 @@ FAILED: 8 runs, 6 passed, 1 failed, 1 skipped
 | したいこと | 書き方 |
 |---|---|
 | 1 つの機種だけを実行する | `--variant full` を付けます。 |
-| ファイルを選んで実行する | `--scenarios` の後に、ファイルを並べます。 |
+| ファイルを選んで実行する | 設定ファイルの後ろに、ファイルを並べます。 |
 | 最初の失敗で止める | `--fail-fast` を付けます。 |
-| 機種のない設定ファイルで実行する | `test simulation.yaml --scenarios scenarios/` のように、同じ書き方です。 |
+| 機種のない設定ファイルで実行する | `test simulation.yaml scenarios/` のように、同じ書き方です（省略時は `<config_dir>/scenarios`）。 |
 
-`test --scenarios <dir>` が拾うのは `<dir>` 直下の `.yaml`・`.yml`・`.json` ファイルだけです（サブディレクトリへ再帰しないため、`templates/` などは除外され、下位フォルダのファイルは直接指定します）。`test` の詳細なルールは、[simulation-run.md](../simulation-run.md) の「シナリオをまとめて実行する（`vehicle_sil_launch test`）」にあります。
+`test <config> <dir>` が拾うのは `<dir>` 直下の `.yaml`・`.yml`・`.json` ファイルだけです（サブディレクトリへ再帰しないため、`templates/` などは除外され、下位フォルダのファイルは直接指定します）。`test` の詳細なルールは、[simulation-run.md](../simulation-run.md) の「シナリオをまとめて実行する（`vehicle_sil_launch test`）」にあります。
 
 ## 手順 8: CI で実行する
 
@@ -634,7 +634,7 @@ FAILED: 8 runs, 6 passed, 1 failed, 1 skipped
 失敗の内容をプログラムで読むときは、`--json` を付けます。結果が、1 つの JSON として標準出力に書かれます。
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/ --param speed=3000 --json > result.json
+vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000 --json > result.json
 ```
 
 ### 確認
