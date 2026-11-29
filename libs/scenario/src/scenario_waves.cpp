@@ -14,9 +14,15 @@ constexpr std::int64_t kSmoothSteps = 8;
 constexpr double kSameValue = 1e-9;
 constexpr std::int64_t kMaxBounces = 1'000'000;
 
+struct WaveScalar : private config::detail::YamlReader
+{
+public:
+    using YamlReader::read_number;
+};
+
 } // namespace
 
-std::string Reader::span_text(SimDuration d)
+std::string span_text(SimDuration d)
 {
     const std::int64_t ns = d.count();
     return (ns % 1'000'000 == 0 ? std::to_string(ns / 1'000'000) : number_text(static_cast<double>(ns) / 1e6)) + " ms";
@@ -260,7 +266,7 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
             what + " has a period of " + span_text(period) + ", but " + takes_inputs(variable) +
                 ": with fewer than two values per period the ECU sees a slower shape or a constant, not this one. " + longer +
-                as_it_is_,
+                input_flow_.as_it_is,
             owner_of(variable));
         return true;
     }
@@ -284,7 +290,7 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
                 add(config::Severity::Warning, "scenario-wave-undersampled", line,
                     what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) + ": at each of those times " +
                         shape + " is at " + (std::fabs(low) <= kSameValue ? "its middle" : "the same value") +
-                        ", so the ECU sees a constant, not " + shape + ". " + longer + as_it_is_,
+                        ", so the ECU sees a constant, not " + shape + ". " + longer + input_flow_.as_it_is,
                     owner_of(variable));
                 return true;
             }
@@ -293,7 +299,7 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
             what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) + ": the ECU sees " +
                 rounded_text(static_cast<double>(period.count()) / static_cast<double>(step->count())) +
                 " values per period, so it can miss the highest and the lowest. A period of " +
-                span_text(kSmoothSteps * *step) + " or more gives it " + std::to_string(kSmoothSteps) + as_it_is_,
+                span_text(kSmoothSteps * *step) + " or more gives it " + std::to_string(kSmoothSteps) + input_flow_.as_it_is,
             owner_of(variable));
     }
     return false;
@@ -313,7 +319,7 @@ void Reader::check_square(std::size_t variable, const std::string& what, std::si
         add(config::Severity::Warning, "scenario-wave-duty", line,
             what + " has a period of " + span_text(periodic.period) + ", which is not a multiple of " + step_of(variable) +
                 ": the ECU sees high and low times that change from period to period. Make the period a multiple of " +
-                span_text(SimDuration{step}) + as_it_is_,
+                span_text(SimDuration{step}) + input_flow_.as_it_is,
             owner_of(variable));
         return;
     }
@@ -328,7 +334,7 @@ void Reader::check_square(std::size_t variable, const std::string& what, std::si
                 number_text(duty) + " %), but " + takes_inputs(variable) + ": the ECU sees it high for " +
                 span_text(SimDuration{seen}) + " of each period (" +
                 rounded_text(100.0 * static_cast<double>(seen) / static_cast<double>(period)) +
-                " %). Make the high time (period x duty / 100) a multiple of " + span_text(SimDuration{step}) + as_it_is_,
+                " %). Make the high time (period x duty / 100) a multiple of " + span_text(SimDuration{step}) + input_flow_.as_it_is,
             owner_of(variable));
     }
 }
@@ -340,12 +346,12 @@ void Reader::check_span(std::size_t variable, const std::string& what, std::size
     if (step && span < *step)
     {
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
-            what + " " + is + " " + step_of(variable) + ": " + sees + ". " + make + as_it_is_, owner_of(variable));
+            what + " " + is + " " + step_of(variable) + ": " + sees + ". " + make + input_flow_.as_it_is, owner_of(variable));
     }
 }
 
-Reader::Seen Reader::seen_between(SimDuration step, const std::optional<std::int64_t>& time, SimDuration from, SimDuration to, SimDuration length,
-                                  SimDuration& written, SimDuration& ends)
+Seen seen_between(SimDuration step, const std::optional<std::int64_t>& time, SimDuration from, SimDuration to,
+                  SimDuration length, SimDuration& written, SimDuration& ends)
 {
     const std::int64_t s = step.count();
     const std::int64_t first = (from.count() + s - 1) / s * s; // the first regular write at or after `from`
@@ -399,7 +405,7 @@ void Reader::check_pulse(std::size_t variable, const std::string& what, std::siz
     }
     add(config::Severity::Warning, "scenario-wave-undersampled", line,
         what + " is " + span_text(width) + " wide, shorter than " + step_of(variable) + ": " + sees + ". Make width_ms " +
-            whole_ms(*step) + " or more" + as_it_is_,
+            whole_ms(*step) + " or more" + input_flow_.as_it_is,
         owner_of(variable));
 }
 
@@ -1093,7 +1099,7 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
             what + " goes up to " + number_text(top_hz) + " Hz (a period of " + rounded_text(period / 1e6) + " ms), but " +
                 takes_inputs(variable) + ": above " + hz_at(2) +
                 " Hz (two steps per period) the ECU sees a slower shape, not the sweep. Keep from_hz and to_hz at " + hz_at(2) +
-                " or less" + as_it_is_,
+                " or less" + input_flow_.as_it_is,
             owner_of(variable));
     }
     else if (steps < static_cast<double>(kSmoothSteps))
@@ -1102,7 +1108,7 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
             what + " goes up to " + number_text(top_hz) + " Hz (a period of " + rounded_text(period / 1e6) + " ms), and " +
                 takes_inputs(variable) + ": at that frequency the ECU sees " + rounded_text(steps) +
                 " values per period, so it can miss the highest and the lowest. Up to " + hz_at(kSmoothSteps) + " Hz it gets " +
-                std::to_string(kSmoothSteps) + " or more" + as_it_is_,
+                std::to_string(kSmoothSteps) + " or more" + input_flow_.as_it_is,
             owner_of(variable));
     }
 }
@@ -1260,10 +1266,10 @@ const CsvFile& Reader::csv(const std::string& path)
     return cache_.files.emplace(path, std::move(file)).first->second;
 }
 
-std::optional<std::int64_t> Reader::cell_ms(const std::string& cell, bool seconds, double& ms)
+std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, double& ms)
 {
     double read = 0;
-    if (!read_number(cell, read))
+    if (!WaveScalar::read_number(cell, read))
     {
         ms = std::nan("");
         return std::nullopt;

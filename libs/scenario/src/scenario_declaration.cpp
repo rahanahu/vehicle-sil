@@ -390,6 +390,257 @@ ParsedDeclaration DeclarationReader::read_header()
     return out;
 }
 
+CaseSelection resolve_case_selection(const ParsedDeclaration& decl, const ScenarioContext& context, ScenarioRead& out)
+{
+    CaseSelection result;
+    if (decl.cases_node != ryml::NONE)
+    {
+        if (decl.cases.empty() || (decl.cases_incomplete && !context.case_name && context.params_for_many))
+        {
+            result.skip_reading = true;
+            out.params_incomplete = true;
+            return result;
+        }
+        if (!context.case_name)
+        {
+            out.usage_errors.push_back(config::Finding{
+                config::Severity::Error, "usage",
+                "the scenario defines cases, and a check or a run is of one of them: give --case <name> with one of " +
+                    config::detail::join(out.cases) + " (none of them is the default)",
+                0, "", ""});
+            result.skip_reading = true;
+            out.params_incomplete = true;
+            return result;
+        }
+        const auto it = std::find_if(decl.cases.begin(), decl.cases.end(),
+                                     [&context](const CaseDef& c) { return c.name == *context.case_name; });
+        if (it == decl.cases.end())
+        {
+            const std::string guess = config::detail::closest(*context.case_name, out.cases);
+            const std::string caseRef = context.case_request_file.empty()
+                                            ? "--case " + *context.case_name
+                                            : "case " + *context.case_name + " in " + context.case_request_file;
+            out.usage_errors.push_back(config::Finding{
+                config::Severity::Error, "usage",
+                caseRef + ": the scenario has no case with this name" +
+                    (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its cases are " +
+                    config::detail::join(out.cases) +
+                    (decl.has_top_level_errors
+                         ? "; the file has errors too, which a check with one of these cases reports"
+                         : ""),
+                0, "", ""});
+            result.skip_reading = true;
+            out.params_incomplete = true;
+            return result;
+        }
+        out.case_name = it->name;
+        result.chosen_case = &*it;
+        return result;
+    }
+    if (context.case_name && !decl.has_top_level_errors)
+    {
+        const std::string caseRef = context.case_request_file.empty()
+                                        ? "--case " + *context.case_name
+                                        : "case " + *context.case_name + " in " + context.case_request_file;
+        const std::string leaveOut = context.case_request_file.empty()
+                                         ? "leave --case out"
+                                         : "remove case from " + context.case_request_file;
+        out.usage_errors.push_back(config::Finding{
+            config::Severity::Error, "usage",
+            caseRef + ": the scenario has no cases: " + leaveOut + ", or add cases to the scenario",
+            0, "", ""});
+        result.skip_reading = true;
+        out.params_incomplete = true;
+    }
+    return result;
+}
+
+void resolve_only_and_case(const config::detail::YamlDocument& doc, const ParsedDeclaration& decl,
+                           const CaseDef* chosen_case, const ScenarioContext& context, ScenarioRead& out)
+{
+    const auto variant_error = [&out](std::size_t line, std::string message) {
+        out.findings.push_back(config::Finding{config::Severity::Error, "scenario-variant", std::move(message), line, "", ""});
+    };
+    std::optional<std::vector<std::string>> scenarioOnly;
+    const std::size_t scenarioOnlyLine = decl.only_node != ryml::NONE ? doc.line(decl.only_node) : 0;
+    if (decl.only_node != ryml::NONE)
+    {
+        scenarioOnly = DeclarationReader(doc, out.findings).read_only_list(decl.only_node, "");
+    }
+    out.case_details.clear();
+    out.case_details.reserve(decl.cases.size());
+    for (const CaseDef& c : decl.cases)
+    {
+        ScenarioCaseDetail detail;
+        detail.name = c.name;
+        if (scenarioOnly && c.only)
+        {
+            std::vector<std::string> inter;
+            for (const std::string& v : *scenarioOnly)
+            {
+                if (std::find(c.only->begin(), c.only->end(), v) != c.only->end())
+                {
+                    inter.push_back(v);
+                }
+            }
+            detail.only = std::move(inter);
+        }
+        else if (c.only)
+        {
+            detail.only = c.only;
+        }
+        else if (scenarioOnly)
+        {
+            detail.only = scenarioOnly;
+        }
+        out.case_details.push_back(std::move(detail));
+    }
+    const bool hasCaseOnly = chosen_case != nullptr && chosen_case->only.has_value();
+    if (!scenarioOnly && !hasCaseOnly)
+    {
+        // Still validate other cases' raw `only` against `context.variants` below if any case defines `only`.
+        bool anyOtherOnly = false;
+        for (const CaseDef& c : decl.cases)
+        {
+            if (c.only)
+            {
+                anyOtherOnly = true;
+                break;
+            }
+        }
+        if (!anyOtherOnly)
+        {
+            return;
+        }
+    }
+    if (context.variants.empty())
+    {
+        if (scenarioOnly)
+        {
+            out.only = scenarioOnly;
+            variant_error(scenarioOnlyLine,
+                          "only names " + config::detail::join(*scenarioOnly) +
+                              ", but the configuration defines no variants: remove only, or add variants to the "
+                              "configuration (docs/simulation-config.md)");
+        }
+        for (const CaseDef& c : decl.cases)
+        {
+            if (c.only)
+            {
+                if (!out.only && chosen_case == &c)
+                {
+                    out.only = c.only;
+                }
+                variant_error(c.only_line,
+                              "case '" + c.name + "': only names " + config::detail::join(*c.only) +
+                                  ", but the configuration defines no variants: remove only, or add variants to the "
+                                  "configuration (docs/simulation-config.md)");
+            }
+        }
+        return;
+    }
+    if (scenarioOnly)
+    {
+        for (const std::string& name : *scenarioOnly)
+        {
+            if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
+            {
+                const std::string guess = config::detail::closest(name, context.variants);
+                variant_error(scenarioOnlyLine,
+                              "only names the variant '" + name + "', which the configuration does not define" +
+                                  (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
+                                  config::detail::join(context.variants));
+            }
+        }
+    }
+    for (const CaseDef& c : decl.cases)
+    {
+        if (c.only)
+        {
+            for (const std::string& name : *c.only)
+            {
+                if (std::find(context.variants.begin(), context.variants.end(), name) == context.variants.end())
+                {
+                    const std::string guess = config::detail::closest(name, context.variants);
+                    variant_error(c.only_line,
+                                  "case '" + c.name + "': only names the variant '" + name +
+                                      "', which the configuration does not define" +
+                                      (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
+                                      config::detail::join(context.variants));
+                }
+            }
+        }
+    }
+    std::optional<std::vector<std::string>> effectiveOnly;
+    std::size_t effectiveLine = scenarioOnlyLine;
+    if (scenarioOnly && hasCaseOnly)
+    {
+        std::vector<std::string> inter;
+        for (const std::string& v : *scenarioOnly)
+        {
+            if (std::find(chosen_case->only->begin(), chosen_case->only->end(), v) != chosen_case->only->end())
+            {
+                inter.push_back(v);
+            }
+        }
+        if (inter.empty())
+        {
+            out.only = std::vector<std::string>{};
+            variant_error(chosen_case->only_line,
+                          "case '" + chosen_case->name + "': its only (" + config::detail::join(*chosen_case->only) +
+                              ") and the scenario's only (" + config::detail::join(*scenarioOnly) +
+                              ") have no variant in common: add a shared variant or widen one of them");
+            // out.not_for_variant remains false per Contract 4 so test.cpp fails loudly rather than skipping.
+            return;
+        }
+        effectiveOnly = std::move(inter);
+        effectiveLine = chosen_case->only_line;
+    }
+    else if (hasCaseOnly)
+    {
+        effectiveOnly = chosen_case->only;
+        effectiveLine = chosen_case->only_line;
+    }
+    else if (scenarioOnly)
+    {
+        effectiveOnly = scenarioOnly;
+        effectiveLine = scenarioOnlyLine;
+    }
+    if (!effectiveOnly)
+    {
+        return;
+    }
+    out.only = effectiveOnly;
+    if (!context.variant.empty() &&
+        std::find(effectiveOnly->begin(), effectiveOnly->end(), context.variant) == effectiveOnly->end())
+    {
+        std::vector<std::string> options;
+        for (const std::string& name : *effectiveOnly)
+        {
+            options.push_back("--variant " + name);
+        }
+        if (hasCaseOnly)
+        {
+            variant_error(effectiveLine,
+                          (scenarioOnly ? "case '" + chosen_case->name + "' with the scenario's only"
+                                        : "case '" + chosen_case->name + "'") +
+                              " is only for the variant" + std::string(effectiveOnly->size() == 1 ? " " : "s ") +
+                              config::detail::join(*effectiveOnly) + " (its only), not for " + context.variant +
+                              ": run it with " + config::detail::or_list(options) + ", or add " + context.variant +
+                              " to only");
+        }
+        else
+        {
+            variant_error(effectiveLine,
+                          "the scenario is only for the variant" + std::string(effectiveOnly->size() == 1 ? " " : "s ") +
+                              config::detail::join(*effectiveOnly) + " (its only), not for " + context.variant +
+                              ": run it with " + config::detail::or_list(options) + ", or add " + context.variant +
+                              " to only");
+        }
+        out.not_for_variant = true;
+    }
+}
+
 } // namespace vehicle_sil::scenario::reader
 
 namespace vehicle_sil::scenario {

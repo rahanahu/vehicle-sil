@@ -8,20 +8,20 @@ namespace vehicle_sil::scenario::reader {
 
 void Reader::note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays)
 {
-    state.bases.push_back(Base{variable, value, current_file(), line, stays});
+    state.bases.push_back(InputBase{variable, value, current_file(), line, stays});
 }
 
 void Reader::note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time)
 {
     const std::size_t index = scenario_.steps.size(); // (it is pushed after this)
-    for (const Base& base : state.bases)
+    for (const InputBase& base : state.bases)
     {
-        flow_.push_back(Flow{index, base, std::nullopt});
+        input_flow_.flow.push_back(InputFlowEntry{index, base, std::nullopt});
     }
-    for (const Dither& dither : state.dithers)
+    for (const DitherRecord& dither : state.dithers)
     {
-        flow_.push_back(Flow{index, std::nullopt, dithers_.size()});
-        dithers_.push_back(dither);
+        input_flow_.flow.push_back(InputFlowEntry{index, std::nullopt, input_flow_.dithers.size()});
+        input_flow_.dithers.push_back(dither);
     }
     const auto put = [&](std::size_t variable, const std::optional<std::int64_t>& length, const std::string& text,
                          const ScenarioShapeText* shape) {
@@ -37,24 +37,24 @@ void Reader::note_lines(const ScenarioStep& step, const StepReadState& state, co
             line.to_ms = *time + *length;
         }
         line.time_source = time ? ScenarioLineText::TimeSource::Text : ScenarioLineText::TimeSource::AfterWait;
-        line.after_wait_file = time ? std::string{} : wait_file_;
-        line.after_wait = time ? 0 : wait_line_;
+        line.after_wait_file = time ? std::string{} : timeline_.wait_file;
+        line.after_wait = time ? 0 : timeline_.wait_line;
         line.text = text;
         if (shape != nullptr && !shape->type.empty())
         {
             line.shape = *shape;
         }
-        line_variables_.push_back(variable);
-        lines_.push_back(std::move(line));
+        input_flow_.line_variables.push_back(variable);
+        input_flow_.lines.push_back(std::move(line));
     };
     for (const ScenarioWrite& w : step.writes)
     {
-        placed_.insert(w.variable);
+        input_flow_.placed.insert(w.variable);
         put(w.variable, 0, w.text, nullptr);
     }
     for (const ScenarioMotion& m : step.motions)
     {
-        placed_.insert(m.variable);
+        input_flow_.placed.insert(m.variable);
         put(m.variable, m.length_ms, m.text, &m.described);
     }
     for (const ScenarioOverlay& o : step.overlays)
@@ -81,19 +81,19 @@ void Reader::check_dithers()
     // run come one after the other, also after one that waits): per input the dither that is
     // on it now, and the value the last step left it at. A value is under the dither that is
     // on when its step comes; a dither that a step puts is on the value the input was left at.
-    std::vector<std::vector<Base>> under(dithers_.size());
+    std::vector<std::vector<InputBase>> under(input_flow_.dithers.size());
     std::map<std::size_t, std::size_t> on;                    // per variable: its dither
-    std::map<std::size_t, Base> left;                         // per variable: where the last step left it
+    std::map<std::size_t, InputBase> left;                    // per variable: where the last step left it
     std::map<std::size_t, std::size_t> valued;                // per variable: the step that put values on it last
-    for (std::size_t i = 0; i < declared_; ++i)
+    for (std::size_t i = 0; i < input_flow_.declared; ++i)
     {
-        on[dithers_[i].variable] = i;
+        on[input_flow_.dithers[i].variable] = i;
     }
-    for (const Flow& flow : flow_)
+    for (const InputFlowEntry& flow : input_flow_.flow)
     {
         if (flow.value)
         {
-            const Base& base = *flow.value;
+            const InputBase& base = *flow.value;
             if (const auto at = valued.find(base.variable); at == valued.end() || at->second != flow.step)
             {
                 valued[base.variable] = flow.step;
@@ -110,7 +110,7 @@ void Reader::check_dithers()
         }
         else
         {
-            const Dither& dither = dithers_[*flow.dither];
+            const DitherRecord& dither = input_flow_.dithers[*flow.dither];
             if (dither.off)
             {
                 on.erase(dither.variable);
@@ -123,20 +123,20 @@ void Reader::check_dithers()
             }
         }
     }
-    for (std::size_t i = 0; i < dithers_.size(); ++i)
+    for (std::size_t i = 0; i < input_flow_.dithers.size(); ++i)
     {
-        const Dither& dither = dithers_[i];
+        const DitherRecord& dither = input_flow_.dithers[i];
         if (dither.off)
         {
             continue;
         }
         const ScenarioVariable& var = scenario_.variables[dither.variable];
         const std::string range = range_text(*info_of(dither.variable));
-        std::vector<const Base*> outside;
-        for (const Base& base : under[i])
+        std::vector<const InputBase*> outside;
+        for (const InputBase& base : under[i])
         {
             const bool said = std::any_of(outside.begin(), outside.end(),
-                                          [&base](const Base* b) { return b->value == base.value && b->file == base.file && b->line == base.line; });
+                                          [&base](const InputBase* b) { return b->value == base.value && b->file == base.file && b->line == base.line; });
             if (!said && reaches_outside(base.value, dither.reach, dither.variable))
             {
                 outside.push_back(&base);
@@ -145,7 +145,7 @@ void Reader::check_dithers()
         if (!outside.empty())
         {
             // One finding per dither, with every value it may leave the range on.
-            const Base& first = *outside.front();
+            const InputBase& first = *outside.front();
             std::string others;
             if (outside.size() > 1)
             {
@@ -188,14 +188,14 @@ void Reader::check_dithers()
                        ". This is an estimate from the text (the dither that is on when the step comes, not the times): if it is "
                        "right, the run fails at the write that is outside. Lower the amplitude, keep the values of " + var.text +
                        " further from the ends of its range, or take the dither off before them (dither: { " + var.text + ": none })",
-                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack), dither.call_stack);
+                   owner_of(dither.variable), {}, format_call_stack_text(dither.call_stack), dither.call_stack);
         }
         if (var.type == control::ValueType::Integer && dither.swing && *dither.swing < 0.5 && !dither.quiet)
         {
             // What to do about it must not be what the finding above warns of: not "0.5 or
             // more" where a value under the dither is so near an end that 0.5 leaves the range.
             const auto end = std::find_if(under[i].begin(), under[i].end(),
-                                          [&](const Base& base) { return reaches_outside(base.value, 0.5, dither.variable); });
+                                          [&](const InputBase& base) { return reaches_outside(base.value, 0.5, dither.variable); });
             add_at(config::Severity::Warning, "scenario-wave-undersampled", dither.file, dither.line,
                    "the " + dither.shape + " dither of " + var.text + " has an amplitude of " + number_text(*dither.swing) + ", but " +
                        var.text +
@@ -206,12 +206,12 @@ void Reader::check_dithers()
                                                     loc_text(end->file, end->line) + " it would leave the range (" + range +
                                                     "): keep that value further from the end of the range first, or remove the dither") +
                        dither.as_it_is,
-                   owner_of(dither.variable), {}, format_call_stack(dither.call_stack), dither.call_stack);
+                   owner_of(dither.variable), {}, format_call_stack_text(dither.call_stack), dither.call_stack);
         }
     }
     for (const ScenarioOverlay& input : scenario_.inputs)
     {
-        if (placed_.count(input.variable) == 0)
+        if (input_flow_.placed.count(input.variable) == 0)
         {
             const std::string& name = scenario_.variables[input.variable].text;
             add_at(config::Severity::Warning, "scenario-dither-unused", input.file, input.line,
@@ -232,19 +232,19 @@ void Reader::check_dithers()
     // as it was, and its JSON has the lists empty. It has the inputs that a dither is ever put on or taken off: what is under
     // the dithers, not every write of the scenario.
     std::set<std::size_t> listed;
-    for (const Dither& dither : dithers_)
+    for (const DitherRecord& dither : input_flow_.dithers)
     {
         listed.insert(dither.variable);
     }
-    if (!scenario_.inputs.empty() || !listed.empty() || inputs_written_)
+    if (!scenario_.inputs.empty() || !listed.empty() || input_flow_.inputs_written)
     {
         scenario_.has_dither = true;
         std::vector<ScenarioLineText> all = scenario_inputs_text(scenario_);
-        for (std::size_t i = 0; i < lines_.size(); ++i)
+        for (std::size_t i = 0; i < input_flow_.lines.size(); ++i)
         {
-            if (listed.count(line_variables_[i]) > 0)
+            if (listed.count(input_flow_.line_variables[i]) > 0)
             {
-                all.push_back(std::move(lines_[i]));
+                all.push_back(std::move(input_flow_.lines[i]));
             }
         }
         scenario_.lines = std::move(all);
@@ -306,9 +306,9 @@ void Reader::read_inputs(ryml::id_type node)
             }
             continue;
         }
-        const char* prevAsItIs = as_it_is_;
-        as_it_is_ = kAsItIsInput;
-        ScopeGuard restoreAsItIs([this, prevAsItIs]() { as_it_is_ = prevAsItIs; });
+        const char* prevAsItIs = input_flow_.as_it_is;
+        input_flow_.as_it_is = kAsItIsInput;
+        ScopeGuard restoreAsItIs([this, prevAsItIs]() { input_flow_.as_it_is = prevAsItIs; });
         // (Known by the entry's line, also if its dither is on a line below.)
         auto overlay = read_overlay(parts->at("dither"), *v, quiet, false, doc().line(child), nullptr);
         if (overlay)
@@ -347,7 +347,7 @@ void Reader::read_dither(ryml::id_type node, ScenarioStep& step, StepReadState& 
 }
 
 std::optional<ScenarioOverlay> Reader::read_overlay(ryml::id_type node, std::size_t v, bool quiet, bool in_step, std::size_t shown,
-                                                    std::vector<Dither>* step_dithers)
+                                                    std::vector<DitherRecord>* step_dithers)
 {
     const std::size_t line = doc().line(node);
     const ScenarioVariable& var = scenario_.variables[v];
@@ -377,7 +377,8 @@ std::optional<ScenarioOverlay> Reader::read_overlay(ryml::id_type node, std::siz
         {
             if (step_dithers != nullptr)
             {
-                step_dithers->push_back(Dither{v, current_file(), shown, 0.0, false, std::nullopt, true, true, as_it_is_, {}, active_templates_});
+                step_dithers->push_back(DitherRecord{v, current_file(), shown, 0.0, false, std::nullopt, true, true,
+                                                     input_flow_.as_it_is, {}, scopes_.active_templates});
             }
             out.text = name + " none";
             return good ? std::optional<ScenarioOverlay>(std::move(out)) : std::nullopt;
@@ -481,7 +482,8 @@ std::optional<ScenarioOverlay> Reader::read_overlay(ryml::id_type node, std::siz
     out.described.type = shape;
     // How far from the value under it the dither goes: its amplitude, or for a gaussian noise
     // (whose amplitude is the standard deviation) three times that, which nearly every value is within.
-    Dither noted{v, current_file(), shown, swing.value_or(0.0), !swing.has_value(), swing, quiet, false, as_it_is_, shape, active_templates_};
+    DitherRecord noted{v, current_file(), shown, swing.value_or(0.0), !swing.has_value(), swing, quiet, false,
+                       input_flow_.as_it_is, shape, scopes_.active_templates};
     if (!swing)
     {
         for (const auto& [key, value] : out.described.values)
@@ -500,7 +502,7 @@ std::optional<ScenarioOverlay> Reader::read_overlay(ryml::id_type node, std::siz
     }
     else
     {
-        dithers_.push_back(noted);
+        input_flow_.dithers.push_back(noted);
     }
     return out;
 }
