@@ -690,9 +690,10 @@ std::vector<NetworkConnections> connections_of(const config::SimulationConfig& c
 
 namespace {
 
-RequestedTarget requested_bad(const config::ConnectRequest& request, std::string code, std::string reason)
+RequestedTarget requested_bad(const config::ConnectRequest& request, bool from_request_file, std::string code,
+                              std::string reason)
 {
-    return RequestedTarget{request.network, request.target, false, std::move(code), std::move(reason)};
+    return RequestedTarget{request.network, request.target, false, std::move(code), std::move(reason), from_request_file};
 }
 
 /// The part of a target that names the device, for comparing two targets of one backend.
@@ -709,13 +710,15 @@ std::string device_name(NetworkKind kind, std::string_view selector, config::Os 
     return out;
 }
 
-RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const config::ConnectRequest& request, config::Os os)
+RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const config::ConnectRequest& request,
+                          config::Os os, bool from_request_file)
 {
-    const std::string what = request.network + "=" + request.target;
+    const std::string fix_source =
+        from_request_file ? std::string("fix the request file") : "fix --connect " + request.network;
     const NetworkConnections& first = entries.front();
     if (!first.kind)
     {
-        return requested_bad(request, "list-failed",
+        return requested_bad(request, from_request_file, "list-failed",
                              "the kind of " + request.network +
                                  " in the configuration file has an error, so nothing was listed for it: fix the file "
                                  "(vehicle_sil_launch check says what is wrong)");
@@ -723,13 +726,18 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
     const NetworkKind kind = *first.kind;
     if (const std::optional<std::string> none = config::no_bridge_here(kind, {}, os); none && config::listed_backends(kind, os).empty())
     {
-        return requested_bad(request, "target-bad",
-                             "no target can be connected for " + request.network + " (" + *none +
-                                 "): take it out of the request file, or give none");
+        return requested_bad(request, from_request_file, "target-bad",
+                             "no target can be connected for " + request.network + " (" + *none + "): " +
+                                 (from_request_file
+                                      ? std::string("take it out of the request file, or give none")
+                                      : "leave --connect " + request.network + " out, or give " + request.network + "=none"));
     }
     if (const std::optional<std::string> problem = config::target_problem(kind, request.target, os))
     {
-        return requested_bad(request, "target-bad", *problem + ": fix the target of " + request.network + " in the request file");
+        return requested_bad(request, from_request_file, "target-bad",
+                             *problem + ": " +
+                                 (from_request_file ? "fix the target of " + request.network + " in the request file"
+                                                    : "fix --connect " + request.network));
     }
     const config::ConnectTarget wanted = config::read_connect_target(kind, request.target, os);
     const NetworkConnections* entry = nullptr;
@@ -747,14 +755,15 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
     }
     if (entry == nullptr)
     {
-        return requested_bad(request, "target-not-listed",
+        return requested_bad(request, from_request_file, "target-not-listed",
                              std::string(wanted.backend) + " is not a backend that is listed for " + request.network +
-                                 " on this computer (listed: " + listed + "): choose a target of one of them from the list, or fix the request file");
+                                 " on this computer (listed: " + listed + "): choose a target of one of them from the list, or " +
+                                 fix_source);
     }
     const TargetList& list = *entry->list;
     if (!list.error_code.empty())
     {
-        return requested_bad(request, "list-failed",
+        return requested_bad(request, from_request_file, "list-failed",
                              entry->tool + " could not list its targets (" + list.error_code + "): " + list.error_message +
                                  ": fix that first, then ask again");
     }
@@ -768,22 +777,23 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
         }
         if (target.usable)
         {
-            return RequestedTarget{request.network, request.target, true, {}, {}};
+            return RequestedTarget{request.network, request.target, true, {}, {}, from_request_file};
         }
-        return requested_bad(request, "target-unusable",
+        return requested_bad(request, from_request_file, "target-unusable",
                              request.target + " is listed for " + request.network + " but cannot be used (" +
                                  (target.reason.empty() ? std::string("the bridge cannot use it") : target.reason) +
-                                 "): choose a usable target from the list, or fix the request file");
+                                 "): choose a usable target from the list, or " + fix_source);
     }
-    return requested_bad(request, "target-not-listed",
+    return requested_bad(request, from_request_file, "target-not-listed",
                          request.target + " is not in the list of " + entry->tool + " (" + entry->backend + ") for " +
-                             request.network + ": choose a target from the list, or fix the request file");
+                             request.network + ": choose a target from the list, or " + fix_source);
 }
 
 } // namespace
 
 std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnections>& listed,
-                                             std::span<const config::ConnectRequest> requests, config::Os os)
+                                             std::span<const config::ConnectRequest> requests, config::Os os,
+                                             const config::RequestOrigin& origin)
 {
     std::vector<RequestedTarget> out;
     for (const config::ConnectRequest& request : requests)
@@ -797,10 +807,95 @@ std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnection
                      [&](const NetworkConnections& n) { return n.name == request.network; });
         if (!entries.empty())
         {
-            out.push_back(check_one(entries, request, os));
+            const bool from_file =
+                std::find(origin.connected.begin(), origin.connected.end(), request.network) != origin.connected.end();
+            out.push_back(check_one(entries, request, os, from_file));
         }
     }
     return out;
+}
+
+ConnectionsReport list_connections_for(const config::SimulationConfig& config, const std::string& shown_as,
+                                       const ConnectionsOptions& options, const config::ConnectTools& tools,
+                                       std::vector<config::Finding> read_errors)
+{
+    ConnectionsReport report;
+    report.file = shown_as;
+    report.readable = true;
+    if (options.network)
+    {
+        if (std::optional<config::Finding> unknown = unknown_network(config, *options.network))
+        {
+            report.usage = true;
+            report.findings.push_back(std::move(*unknown));
+            return report;
+        }
+    }
+    const bool has_request = options.request.has_value() || !options.connect.empty();
+    std::vector<config::ConnectRequest> requested;
+    std::vector<std::string> only;
+    config::RequestOrigin origin;
+    if (has_request)
+    {
+        std::vector<std::string> from_file;
+        const std::vector<config::ConnectRequest> merged = merge_connect(
+            options.connect,
+            options.request ? std::span<const config::ConnectRequest>(options.request->intent.connect)
+                            : std::span<const config::ConnectRequest>{},
+            &from_file);
+        if (options.request)
+        {
+            origin.file = options.request->shown;
+            origin.connected = std::move(from_file);
+        }
+        config::ConfigConnect counted = config::connect_for_config(config, merged, origin);
+        for (config::Finding& note : counted.notes)
+        {
+            report.findings.push_back(std::move(note));
+        }
+        // Validate explicit CLI --connect networks before stripping kNoTarget ("none") and before
+        // --network filtering so unknown networks always fail with connect-network (exit 1).
+        for (config::ConnectRequest& r : counted.connect)
+        {
+            if (std::optional<config::Finding> unknown = config::unknown_connect_network(config, r))
+            {
+                report.findings.push_back(std::move(*unknown));
+                continue;
+            }
+            if (r.target == config::kNoTarget)
+            {
+                continue;
+            }
+            only.push_back(r.network);
+            requested.push_back(std::move(r));
+        }
+        if (options.network)
+        {
+            const bool asked = std::find(only.begin(), only.end(), *options.network) != only.end();
+            only = {*options.network};
+            if (!asked)
+            {
+                requested.clear(); // a network the request does not connect: its list, nothing to check
+            }
+        }
+    }
+    report.per_network = connections_of(config, options.network, tools, has_request ? &only : nullptr);
+    if (has_request)
+    {
+        std::erase_if(requested, [&](const config::ConnectRequest& r) { return options.network && r.network != *options.network; });
+        report.request = ConnectionsRequest{options.request ? options.request->shown : std::string{},
+                                            check_requested(report.per_network, requested, tools.os, origin)};
+    }
+    // The file's errors, as check reports them: a network with an error may be missing above.
+    for (config::Finding& finding : read_errors)
+    {
+        if (finding.severity == config::Severity::Error)
+        {
+            report.findings.push_back(std::move(finding));
+        }
+    }
+    config::sort_findings(report.findings);
+    return report;
 }
 
 ConnectionsReport list_connections(const std::filesystem::path& path, const std::string& shown_as,
@@ -821,63 +916,8 @@ ConnectionsReport list_connections(const std::filesystem::path& path, const std:
         report.findings = std::move(read.findings);
         return report;
     }
-    report.readable = true;
-    if (options.network)
-    {
-        if (std::optional<config::Finding> unknown = unknown_network(*read.config, *options.network))
-        {
-            report.usage = true;
-            report.findings.push_back(std::move(*unknown));
-            return report;
-        }
-    }
     const config::ConnectTools tools = bridge_tools(options.tool_directory, options.list_timeout);
-    std::vector<config::ConnectRequest> requested;
-    std::vector<std::string> only;
-    if (options.request)
-    {
-        // Only the file's own "connect" counts (no --connect here), cut to this configuration.
-        std::vector<std::string> from_file;
-        const std::vector<config::ConnectRequest> merged = merge_connect({}, options.request->intent.connect, &from_file);
-        config::RequestOrigin origin;
-        origin.file = options.request->shown;
-        origin.connected = std::move(from_file);
-        config::ConfigConnect counted = config::connect_for_config(*read.config, merged, origin);
-        requested = std::move(counted.connect);
-        for (config::Finding& note : counted.notes)
-        {
-            report.findings.push_back(std::move(note));
-        }
-        // The bridges of the networks the file connects only: no other bridge is started.
-        for (const config::ConnectRequest& r : requested)
-        {
-            only.push_back(r.network);
-        }
-        if (options.network)
-        {
-            const bool asked = std::find(only.begin(), only.end(), *options.network) != only.end();
-            only = {*options.network};
-            if (!asked)
-            {
-                requested.clear(); // a network the file does not connect: its list, nothing to check
-            }
-        }
-    }
-    report.per_network = connections_of(*read.config, options.network, tools, options.request ? &only : nullptr);
-    if (options.request)
-    {
-        std::erase_if(requested, [&](const config::ConnectRequest& r) { return options.network && r.network != *options.network; });
-        report.request = ConnectionsRequest{options.request->shown, check_requested(report.per_network, requested)};
-    }
-    // The file's errors, as check reports them: a network with an error may be missing above.
-    for (config::Finding& finding : read.findings)
-    {
-        if (finding.severity == config::Severity::Error)
-        {
-            report.findings.push_back(std::move(finding));
-        }
-    }
-    return report;
+    return list_connections_for(*read.config, shown_as, options, tools, std::move(read.findings));
 }
 
 bool ConnectionsReport::incomplete() const
@@ -945,12 +985,14 @@ std::string quoted_for_sh(std::string_view word)
 
 namespace {
 
-/// The line under a network's heading that says whether the request file's target can be used.
+/// The line under a network's heading that says whether the requested target can be used.
 std::string requested_line(const ConnectionsRequest& request, const RequestedTarget& target)
 {
     const std::string argument = target.network + "=" + target.target;
     const std::string connect = "--connect " + quoted_for_shells(argument).value_or(quoted_for_sh(argument));
-    std::string out = "  requested in " + shown(request.file) + ": " + connect + "  ";
+    std::string out = (target.from_request_file && !request.file.empty())
+                          ? "  requested in " + shown(request.file) + ": " + connect + "  "
+                          : "  requested: " + connect + "  ";
     out += target.usable ? "usable\n" : "not usable: " + shown(target.reason) + " [" + target.code + "]\n";
     return out;
 }
@@ -964,10 +1006,14 @@ std::string format_connections_text(const ConnectionsReport& report)
         return detail::findings_text(report.file, report.findings) + (report.usage ? "" : "cannot read " + report.file + "\n");
     }
     std::string out =
-        report.file + (report.per_network.empty()
-                           ? std::string(report.request ? ": the request file connects no network of the file, so there is nothing to list\n"
-                                                        : ": the file has no networks, so there is nothing to connect\n")
-                           : std::string(": where each network can be connected on this computer\n"));
+        report.file +
+        (report.per_network.empty()
+             ? std::string(report.request
+                               ? (report.request->file.empty()
+                                      ? ": --connect connects no network of the file, so there is nothing to list\n"
+                                      : ": the request connects no network of the file, so there is nothing to list\n")
+                               : ": the file has no networks, so there is nothing to connect\n")
+             : std::string(": where each network can be connected on this computer\n"));
     std::vector<std::string> told;
     // The request's line goes once, under the first heading of its network.
     const auto request_line = [&](const std::string& name) {
@@ -1011,9 +1057,11 @@ std::string format_connections_text(const ConnectionsReport& report)
     }
     if (!report.findings.empty())
     {
-        // The file's errors: what check says of it too (and the notes about the request file).
+        // The file's errors, explicit --connect unknown-network errors, and request-file notes.
         out += "\n" + detail::findings_text(report.file, report.findings);
-        if (std::any_of(report.findings.begin(), report.findings.end(), [](const config::Finding& f) { return f.severity == config::Severity::Error; }))
+        if (std::any_of(report.findings.begin(), report.findings.end(), [](const config::Finding& f) {
+                return f.severity == config::Severity::Error && f.code != "connect-network";
+            }))
         {
             out += "the file has errors: the list above has the networks that could be read\n";
         }
@@ -1045,7 +1093,7 @@ std::string format_connections_json(const ConnectionsReport& report)
     if (report.request)
     {
         w.begin_object("request");
-        w.string("file", report.request->file);
+        optional_text("file", report.request->file);
         w.begin_array("connect");
         for (const RequestedTarget& target : report.request->connect)
         {

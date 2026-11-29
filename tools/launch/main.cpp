@@ -382,22 +382,24 @@ constexpr const char* kTestHelp =
     "Docs: docs/simulation-run.md, docs/scenario.md\n";
 
 constexpr const char* kConnectionsHelp =
-    "Usage: vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>\n"
-    "       vehicle_sil_launch connections <file> [--json] [--network <name>] [--request <file>]\n"
+    "Usage: vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>\n"
+    "       vehicle_sil_launch connections <file> [--json] [--network <name>] [--request <file>] [--connect <network>=<target>]...\n"
     "\n"
     "List real-bus targets available on this computer for each CAN and Ethernet network of <file>\n"
-    "as copy-pasteable --connect arguments (connects to nothing). With --request, checks whether\n"
-    "each target in the request file's \"connect\" mapping is listed and usable here.\n"
+    "as copy-pasteable --connect arguments (connects to nothing). With --request and/or --connect,\n"
+    "checks whether each requested target is listed and usable here (CLI --connect overrides --request\n"
+    "per network; <network>=none clears a network without starting its bridge).\n"
     "\n"
     "Options:\n"
     "  --json[=true|false]                 Write the target lists as JSON to stdout\n"
     "  --network <name>                    List only the network <name>\n"
     "  --request <file>                    Check usability of targets in <file>'s \"connect\" mapping\n"
+    "  --connect <network>=<target>        Check usability of <target> for <network> ('none' clears --request; repeatable)\n"
     "  --help, -h                          Show this help\n"
     "  --version                           Show vehicle_sil_launch version\n"
     "  --                                  End of options (<file> follows, even if it starts with '-')\n"
     "\n"
-    "Exit codes: 0 listed, 1 bridge list failed / config errors / --request target unusable, 3 unreadable file, 4 usage error\n"
+    "Exit codes: 0 listed, 1 bridge list failed / config errors / target unusable / unknown --connect network, 3 unreadable file, 4 usage error\n"
     "Docs: docs/simulation-run.md, docs/simulation-config.md\n";
 
 constexpr const char* kVersionHelp =
@@ -480,6 +482,7 @@ CommandSpec command_spec(Subcommand subcommand)
 
     static constexpr std::string_view kConnectionsValues[] = {"network", "request"};
     static constexpr std::string_view kConnectionsFlags[] = {"json"};
+    static constexpr std::string_view kConnectionsRepeatable[] = {"connect"};
 
     switch (subcommand)
     {
@@ -492,7 +495,7 @@ CommandSpec command_spec(Subcommand subcommand)
     case Subcommand::Test:
         return {kTestValues, kTestFlags, kTestRepeatable};
     case Subcommand::Connections:
-        return {kConnectionsValues, kConnectionsFlags, {}};
+        return {kConnectionsValues, kConnectionsFlags, kConnectionsRepeatable};
     case Subcommand::Version:
     case Subcommand::None:
         return {{}, {}, {}};
@@ -1465,6 +1468,32 @@ void read_after_scenario(const cli::Args& args, launch::RunIntent& intent)
     }
 }
 
+/// Parses repeatable `--connect <network>=<target>` options and rejects malformed or duplicate networks.
+std::vector<config::ConnectRequest> read_connect_arguments(const cli::Args& args)
+{
+    std::vector<config::ConnectRequest> out;
+    for (const std::string& given : args.all("connect"))
+    {
+        std::optional<config::ConnectRequest> connect = config::parse_connect(given);
+        if (!connect)
+        {
+            throw cli::UsageError("--connect " + given +
+                                  ": write --connect <network>=<target>, the network as the file names it, e.g. --connect "
+                                  "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
+        }
+        for (const config::ConnectRequest& before : out)
+        {
+            if (before.network == connect->network)
+            {
+                throw cli::UsageError("--connect " + connect->network + " is given twice (" + before.target + " and " +
+                                      connect->target + "): connect each network once");
+            }
+        }
+        out.push_back(std::move(*connect));
+    }
+    return out;
+}
+
 /// What check, run and test share: the configuration file and the arguments that say what to run.
 launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand command, const RequestArgument& asked = {})
 {
@@ -1568,25 +1597,7 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
         intent.scenario_case = args.str("case", "");
     }
     require_valid(request, command, asked);
-    for (const std::string& given : args.all("connect"))
-    {
-        std::optional<config::ConnectRequest> connect = config::parse_connect(given);
-        if (!connect)
-        {
-            throw cli::UsageError("--connect " + given +
-                                  ": write --connect <network>=<target>, the network as the file names it, e.g. --connect "
-                                  "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
-        }
-        for (const config::ConnectRequest& before : intent.connect)
-        {
-            if (before.network == connect->network)
-            {
-                throw cli::UsageError("--connect " + connect->network + " is given twice (" + before.target + " and " +
-                                      connect->target + "): connect each network once");
-            }
-        }
-        intent.connect.push_back(std::move(*connect));
-    }
+    intent.connect = read_connect_arguments(args);
     if (!intent.connect.empty())
     {
         host.tool_directory = process::current_executable().parent_path();
@@ -1658,7 +1669,7 @@ int check(const cli::Args& args)
     return write_or_fail(args.flag("json") ? launch::format_json(report) : launch::format_text(report), launch::check_exit_code(report));
 }
 
-/// `connections [--json] [--network <name>] <file>`.
+/// `connections [--json] [--network <name>] [--request <file>] [--connect <network>=<target>]... <file>`.
 int connections(const cli::Args& args)
 {
     const auto& positionals = args.positionals();
@@ -1677,6 +1688,7 @@ int connections(const cli::Args& args)
             throw cli::UsageError("--network needs the name of a network of the file");
         }
     }
+    options.connect = read_connect_arguments(args);
     options.tool_directory = process::current_executable().parent_path();
     options.request = read_request_argument(args).file;
     const std::string& file = positionals[0];

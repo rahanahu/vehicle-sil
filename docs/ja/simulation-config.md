@@ -913,7 +913,7 @@ vehicle_sil_launch test [--json[=true|false]] [--strict[=true|false]] [--fail-fa
                         [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                         [--disable <name>]... [--enable <name>]...
                         <file> --scenarios <directory or files>...
-vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--] <file>
+vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 vehicle_sil_launch version [--json[=true|false]]
 ```
 
@@ -961,7 +961,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--log-dir <dir>` | `run` だけ | participant ごとの出力のファイルを置くディレクトリです。 |
 | `--timeout-ms <ms>` | `run` と `test`（1 組ごと） | シミュレーションの開始から終わりまでの実時間の上限です（1 以上の整数。既定は上限なし）。 |
 | `--describe-timeout-ms <ms>` | | 1 つの実行ファイルの `--describe` を待つ時間です（1 以上の整数。既定は 10000）。 |
-| `--connect <network>=<target>` | `check` と `run` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。 |
+| `--connect <network>=<target>` | `check`、`run`、`connections` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。`connections` では `<target>` がこの PC の一覧にあり使えるかを確かめます（ネットワークごとに `--request` を上書きし、`none` はブリッジを起動せず接続を外します）。 |
 | `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
 | `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は `stop_at_ms` と `late_tolerance_ms` のみ受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
@@ -1041,7 +1041,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | 1 | `run` では、照合のエラー（何も起動しない）か、実行のエラー（participant が失敗した、そろわなかった、止めても終わらなかったなど）です。 |
 | 1 | `test` では、失敗した組が 1 つ以上ある、中断されていないのに実行しなかった組がある、`--strict` で実行した組が 1 つもない、のどれかです。 |
 | 1 | `--scenario` のシナリオのファイルがないときは、`check` でも `run` でも 1 です（設定ファイルがないときの 3 とは違います）。 |
-| 1 | `connections` では、この PC にあるブリッジが一覧を作れなかったか、ファイルに誤りがあるか、`--request` で要求ファイルの先が使えません（ないブリッジは誤りではありません）。 |
+| 1 | `connections` では、この PC にあるブリッジが一覧を作れなかったか、ファイルに誤りがあるか、明示した `--connect` が不明なネットワークを指している（`connect-network`）か、`--request` や `--connect` で要求した先が使えません（ないブリッジは誤りではありません）。 |
 | 1 | `check --write-descriptions` では、ファイルを書けないときも 1 です（エラー `descriptions-write`）。 |
 | 3 | 設定ファイルがない、文法のエラー、知らない形式のバージョンなどです。 |
 | 3 | `run` で registry や controller を用意できないときも 3 です。 |

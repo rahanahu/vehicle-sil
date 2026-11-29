@@ -478,14 +478,15 @@ If two networks of this run have different `--connect` values (so the check does
 ### Where a network can be connected (`vehicle_sil_launch connections`)
 
 ```text
-vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>
+vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 ```
 
 `connections` lists, for each `can` and `ethernet` network of the file, where it can be connected on this computer. It asks the network's bridge for its list (`vehicle_sil_ethernet_bridge --list-interfaces --backend <backend> --json`, `vehicle_sil_socketcan_bridge --list-channels --json`, `vehicle_sil_vector_xl_bridge --list-channels --json`) and looks for the bridge as `--connect` does: next to `vehicle_sil_launch`, then in the absolute directories of `PATH`. It connects to nothing: it starts neither SIL Kit nor a participant, and the bridges open no adapter and no channel. It lists each network once for each backend of this OS that it can list (on Linux an Ethernet network twice, `packet` and `tap`; a CAN network `socketcan`; on Windows `npcap` and `xl`), and each bridge is asked once for a backend, also for two networks of its kind. A target of the default backend is written without a prefix, a target of another backend with it, so the `--connect` line can be copied as it is.
 
 - `--network <name>` lists that network only. A name that the file does not have is a usage error.
 - The file is read without a variant, because every variant has the networks of the file. `--variant` is a usage error.
-- `--request <file>` checks a [request file](#request-files---request) of a test bench against this computer, before a run: for each network that its `connect` gives a target (not `none`) it says whether that target is there and can be used. Only those networks are listed, so no other bridge is started (and no Npcap check is made for a network that the request does not use). `--network` lists that network alone; if the request does not connect it, nothing is checked for it. `connections` reads only `connect` of the file; the other keys are read for their form and not used, and `--connect` is not taken (the file is the only request). A network of the file's `connect` that the configuration lacks is left out with the note `connect-network-unused`, as for `check --request`. A request file that cannot be read is a usage error (exit code 4), with the same message as for `check --request`.
+- `--connect <network>=<target>` (repeatable; `--connect=<network>=<target>` is also accepted) checks whether `<target>` is listed and usable on this computer for `<network>`, using the same syntax as `check` and `run`. Only the connected networks are listed, so no other bridge is started. `--connect` can be combined with `--request` and `--network`: CLI `--connect` overrides `--request` per network, and `<network>=none` on a known network clears that network's connection (overriding `--request`) without starting its bridge. An explicit `--connect` naming a network that the configuration does not have — including `<unknown>=none`, and even when excluded by `--network` — fails with the `connect-network` error (exit code 1).
+- `--request <file>` checks a [request file](#request-files---request) of a test bench against this computer, before a run: for each network that its `connect` gives a target (not `none`, and not overridden by `--connect`) it says whether that target is there and can be used. Only the effective connected networks are listed, so no other bridge is started (and no Npcap check is made for a network that is not connected). `--network` lists that network alone; if neither `--request` nor `--connect` connects it, nothing is checked for it. `connections` reads only `connect` of the file; the other keys are read for their form and not used. A network of the file's `connect` that the configuration lacks is left out with the note `connect-network-unused`, as for `check --request`. A request file that cannot be read is a usage error (exit code 4), with the same message as for `check --request`.
 - Errors in the file do not stop the list: the networks that could be read are listed, and the file's errors follow, as `check` reports them (exit code 1).
 - The launcher starts each bridge in the bridge's own directory, as for `--connect` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md).
 
@@ -511,8 +512,10 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `note: ...` | What the bridge adds (Npcap that offers no network adapter), or a target quoted for sh only (below). |
 | `cannot list: <message> [<code>]` | The list could not be made (see the codes below). |
 | `nothing listed: ...` | The bridge lists nothing on this computer. |
-| `requested in <file>: --connect <network>=<target>  usable` | With `--request`: the target of the request file is in the list and can be used. It is compared by backend and name, so `packet:enp3s0` and `enp3s0` are one target. |
-| `requested in <file>: ...  not usable: <reason> [<code>]` | With `--request`: the target cannot be used here. The reason says what to do: choose a target from the list, or fix the request file. The codes are below. |
+| `requested in <file>: --connect <network>=<target>  usable` | With `--request`: the target from the request file is in the list and can be used. It is compared by backend and name, so `packet:enp3s0` and `enp3s0` are one target. |
+| `requested in <file>: ...  not usable: <reason> [<code>]` | With `--request`: the target from the request file cannot be used here. The reason says what to do: choose a target from the list, or fix the request file. The codes are below. |
+| `requested: --connect <network>=<target>  usable` | With `--connect`: the CLI target is in the list and can be used. |
+| `requested: ...  not usable: <reason> [<code>]` | With `--connect`: the CLI target cannot be used here. The reason says what to do: choose a target from the list, or fix `--connect <network>`. The codes are below. |
 | `<network> (<kind>): SIL Kit only (<why>)` | There is no bridge for the network: none for LIN. |
 | `<network>: its kind in the file has an error` | `check` says what is wrong. |
 
@@ -602,8 +605,8 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `vehicle_sil_connections` | The version of this form (1). |
 | `vehicle_sil` | The vehicle-sil version. |
 | `file` | The file as given. |
-| `result` | `listed`: every bridge that is on this computer made its list (a bridge that is not, `tool-missing`, is part of the answer). `failed`: a bridge that is there could not make its list, the file has errors (also a network's kind), or a target of the request file cannot be used. `unreadable`: the file cannot be read. `usage`: the command line is wrong. |
-| `request` | Only with `--request`. `file`: the request file as given. `connect[]`: one entry for each network that the file connects (not `none`) and that is listed: `network`, `target` as written, `usable` (boolean), and for a target that cannot be used its `code` and `reason` (`null` if usable). |
+| `result` | `listed`: every bridge that is on this computer made its list (a bridge that is not, `tool-missing`, is part of the answer). `failed`: a bridge that is there could not make its list, the file has errors (also a network's kind), an explicit `--connect` names an unknown network (`connect-network`), or a requested target cannot be used. `unreadable`: the file cannot be read. `usage`: the command line is wrong. |
+| `request` | Only with `--request` or `--connect`. `file`: the request file as given, or `null` when `--request` is not used. `connect[]`: one entry for each effective connected network (not `none`) that is listed: `network`, `target` as written, `usable` (boolean), and for a target that cannot be used its `code` and `reason` (`null` if usable). |
 | `networks[]` | The networks in the order of the file; with `--network`, that one. A network has one entry for each backend that is listed on this computer, one after the other (on Linux an Ethernet network has `packet` and `tap`). |
 | `networks[].name` | The network's name. |
 | `networks[].kind` | `can`, `ethernet` or `lin`; `null` if its kind in the file has an error. |
@@ -611,7 +614,7 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `networks[].backend` | The backend of the entry (`npcap`, `packet`, `tap`, `xl`, `socketcan`); `null` where `tool` is `null`. |
 | `networks[].tool_path` | Where the launcher found it; `null` if it did not, or there is no bridge. |
 | `networks[].list` | The bridge's list as the bridge wrote it, every key passed on: the form of "[Lists of devices](bridge-contract.md#lists-of-devices)". For a bridge that gives no list, a list of the same form that the launcher makes (below). `null` where `tool` is `null`. |
-| `findings` | Why the file cannot be read, the usage error, or the errors of the file, as in `check --json`; otherwise empty. |
+| `findings` | Why the file cannot be read, the usage error, explicit `--connect` unknown-network errors (`connect-network`), unused request-file network notes (`connect-network-unused`), or the errors of the file, as in `check --json`; otherwise empty. |
 
 `value` of a target with `usable: true` is what `--connect <network>=<value>` takes (a program passes it as one argument, without a shell): the name that the bridge lists, with `<backend>:` before it where `--connect` needs it (a backend that is not the default of this OS, a name that is `none` or begins with a backend's word). The launcher writes it in `value` in place of the bridge's own text. the launcher sets `usable: false` and the `reason` of a target that `--connect` does not take (the `cannot be used` and `cannot be connected` lines above), so the text and the JSON say the same. When the launcher cannot get a list from the bridge, it makes one with no targets and the error. The bridge's own codes (`library-missing`, `permission-denied`, `backend-unavailable`, `driver-missing`, `failed`) come in the bridge's list.
 
@@ -622,7 +625,7 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `tool-timeout` | The bridge did not end within 30 seconds. |
 | `tool-bad-output` | The bridge wrote no list that the launcher reads (a bridge of another vehicle-sil), or nested deeper than 64 levels. The message quotes the line of its stderr that says why. |
 
-The `code` of a target of the request file that cannot be used (`request.connect[].code`):
+The `code` of a requested target (`--request` or `--connect`) that cannot be used (`request.connect[].code`):
 
 | `code` | When |
 |---|---|
@@ -634,7 +637,7 @@ The `code` of a target of the request file that cannot be used (`request.connect
 | Exit code | Case |
 |---|---|
 | 0 | Every bridge that is on this computer made its list. A bridge that is not there (`tool-missing`) and a network without a bridge here (LIN, CAN elsewhere than on Windows) are part of the answer. |
-| 1 | A bridge that is there could not make its list (`tool-cannot-start`, `tool-timeout`, `tool-bad-output`, or the bridge's own error), the file has errors, or with `--request` a target of the request file cannot be used. |
+| 1 | A bridge that is there could not make its list (`tool-cannot-start`, `tool-timeout`, `tool-bad-output`, or the bridge's own error), the file has errors, an explicit `--connect` names an unknown network (`connect-network`), or with `--request` / `--connect` a requested target cannot be used. |
 | 3 | The file cannot be read. |
 | 4 | Usage error, also a request file that cannot be read. |
 
