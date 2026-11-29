@@ -300,7 +300,6 @@ const readReplay: Reader<Replay> = (value, path) => {
 /** dropped: how much was not sent to this screen. */
 export interface Dropped {
   type: 'dropped';
-  stream_seq?: number;
   run_id: string | null;
   /**
    * not-kept: the server no longer holds it (before the resend); slow-client: the screen read too slowly and the server
@@ -420,7 +419,6 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
     case 'dropped':
       return {
         type,
-        ...seqField,
         run_id: field(f, path, 'run_id', nullable(nonEmptyString)),
         reason: field(f, path, 'reason', string),
         log: field(f, path, 'log', record(integer)),

@@ -142,7 +142,7 @@ API のバージョンは `vehicle_sil_gui`（今は 4）です。サーバー�
 
 ### 照合と開始（`api/check`、`api/run`）
 
-任意の整数 `stop_at_ms`（1〜10^12）は仮想時間の停止時刻を指定します。任意の整数 `late_tolerance_ms`（0〜10^12）は実時間ペーシングの遅延許容を指定します。どちらも照合と開始の両方で使えます。`run-stop-at` 機能を持たないランチャーにどちらかを送ると、サーバーは HTTP 409 `launcher-unsupported` を返します。照合は Describe の後に確定した `time_step_ms` を返します。任意の文字列 `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが通った後に実行を停止するか、シナリオ終了仮想時刻で一時停止して手動操作へ引き継ぐかを指定します。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要で（反する場合は 400 `invalid-field`）、ランチャーに `scenario-handover` がない場合は 409 `launcher-unsupported` を返します。任意の空でない文字列 `case` は複数ケースのシナリオから実行するケースを選び、ランチャーに `scenario-cases` がない場合は 409 `launcher-unsupported` を返します。複数ケースのシナリオを `case` なしで照合した場合も、`POST api/check` は `participants`、`networks`、`hot_eligibility`、`scenario`（`case: null`、`cases`、`case_details`、`params`、`param_meta`、`missing_params`）を保持したまま `check.result: "usage"` で HTTP 200 を返します。
+任意の整数 `stop_at_ms`（1〜10^12）は仮想時間の停止時刻を指定します。任意の整数 `late_tolerance_ms`（0〜10^12）は実時間ペーシングの遅延許容を指定します。どちらも照合と開始の両方で使えます。照合は Describe の後に確定した `time_step_ms` を返します。任意の文字列 `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが通った後に実行を停止するか、シナリオ終了仮想時刻で一時停止して手動操作へ引き継ぐかを指定します。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要です（反する場合は 400 `invalid-field`）。任意の空でない文字列 `case` は複数ケースのシナリオから実行するケースを選びます。複数ケースのシナリオを `case` なしで照合した場合も、`POST api/check` は `participants`、`networks`、`hot_eligibility`、`scenario`（`case: null`、`cases`、`case_details`、`params`、`param_meta`、`missing_params`）を保持したまま `check.result: "usage"` で HTTP 200 を返します。
 
 - **開始**: 同時に送られた `api/run` は、1 つだけが始めます。ほかは、実行が始まりかけている間は 409 `starting`、動いている間は 409 `already-running` です。レスポンスは `{instance, run_id}` で、新しい実行の要約は WebSocket ストリームの `session` として届きます。**WebSocket との到達順**: サーバーは `POST api/run` の HTTP レスポンスを返す*前*に、最初の `session`、`variables`、および開始前に溜まったイベントを WebSocket へ配信します。外部の HTTP+WS クライアントは、`POST api/run` が返る前に新しい実行のイベント（速く終わった実行では `state: "ended"` の `session` も含む）が届く前提で扱ってください（[examples/gui_client/run.mjs](../../examples/gui_client/run.mjs)、[examples/gui_client/time-and-stop.mjs](../../examples/gui_client/time-and-stop.mjs)）。
 - **照合のあとの開始**: `api/run` は、`disable`/`manual` の participant 名を保存済み構成と照合したうえで、起動時にランチャー自身の単一の `check` を実行します。照合が通らなければ（`result` が `passed` でなければ）実行は進まず、422 `check-failed` を返します。トップレベルの `message` には先頭のエラー（または警告）所見の要約（`file:line: message (+N more)`）が入り、`detail` は `{result, findings}` で、`result` は照合の `result`（`failed`、`unreadable`、`usage`）、`findings` は同じリクエストで `api/check` が返す `findings`（同じオブジェクト）です。警告や注記があるだけで通る照合は、実行を始めます。所見を直してから、もう一度 `api/run` を送ります。セッションを有効にする前に断るので、止めるものはありません。例: `error-check-failed.json`。
@@ -261,7 +261,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `starting` | `api/run`: 別の `api/run` が実行を始めている途中（ランチャーをまだ登録していない） |
 | 422 | `check-failed` | `api/run`: 実行を成す内容の照合が通らなかったので、実行を始めなかった（`detail` は `{result, findings}`。上の「照合と開始」）。例: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
-| 409 | `launcher-unsupported` | `api/check`、`api/run`: `run-stop-at` 機能のないランチャーに `stop_at_ms` または `late_tolerance_ms` を送った、`scenario-handover` 機能のないランチャーに `after_scenario: "pause"` を送った、`scenario-cases` 機能のないランチャーに `case` を送った、`record-signals` 機能のないランチャーに空でない `record` を送った、`record-after-fail` 機能のないランチャーに `record_after_fail_ms` を送った、`record-events` 機能のないランチャーに `record_events: true` を送った、または `record-can` 機能のないランチャーに `record_can: true` を送った |
+| 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `session-changed` | `api/stop-session` と対象を指定した `api/time` では、サーバーの識別子か実行が変わった。`api/write` では、指定した実行 ID が動いている実行と違う。操作は送られていない。例 `error-session-changed.json` |
 | 409 | `config-changed` | `POST api/config`: ファイルの中身がもう `stamp` でない、または新しいファイル（`stamp` が `null`）がすでにある |
@@ -444,7 +444,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 | `log` | source ごとの `{kept, dropped}`: サーバーが覚えている行の数と、落とした行の数 |
 | `problems`、`problems_omitted` | サーバーの通知（`error` と同じ `{code, message, detail}`）を起きた順に並べたものと、上限を超えて覚えていない数 |
 | `scenario` | シナリオの実行（`api/run` の `scenario`）の経過。シナリオのない実行では `null`（下の「シナリオ」） |
-| `timeline_url` | サーバーがその実行の時間の軸のファイルを配る先（`api/timeline/<run_id>`）の任意のトップレベルフィールド。時間の軸を記録して終わった実行で設定され、シナリオ実行（`scenario.timeline_url` と同じ値）と、`manual-timeline` を持つランチャーでの `record`・`record_events: true`・`record_can: true` つき手動実行の両方で使える。利用可能になる前や旧サーバーでは省略 |
+| `timeline_url` | サーバーがその実行の時間の軸のファイルを配る先（`api/timeline/<run_id>`）の任意のトップレベルフィールド。時間の軸を記録して終わった実行で設定され、シナリオ実行（`scenario.timeline_url` と同じ値）と、`record`・`record_events: true`・`record_can: true` つき手動実行の両方で使える。利用可能になる前では省略 |
 | `intent` | この実行を開始したときの任意の条件（`variant`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms` など）。`scenario` は GUI API のルート相対パスで保持するため、`{"file": session.file, ...session.intent}` をそのまま `POST api/run` へ渡して再実行できる。旧サーバーでは省略または `null` |
 
 フィールドごとの補足です。
@@ -700,10 +700,10 @@ participant ごとの `state` は次のとおりです。
 - 値は、その設定ファイルの `api/scenarios` の `path` のどれかだけです（サーバーが一覧を作り直して確認します）。ほかは 400 `scenario-not-listed` です。
 - サーバーは、それを要求ファイルの `scenario` に、構成ファイルのディレクトリからの相対で書きます（要求ファイルの相対の `scenario` は、ランチャーがそこから読みます）。`simulation.yaml` でも `sub/simulation.yaml` でも `scenarios/throttle.yaml` です。
 - `api/check` のレスポンスの `scenario` は、渡したシナリオです。
-- 任意の `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが `passed` で完了した後の挙動を選びます。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要で（反する場合は 400 `invalid-field`）、ランチャーの `features` に `"scenario-handover"` が必要です（なければ 409 `launcher-unsupported`）。`"pause"` でシナリオが通ると、ランチャーは `handed_over: true` と `scenario_over_at_ms` を含む `state` イベントを出し、同じ実行のままその仮想時刻で一時停止して（`speed: "max"` でも `step` か `resume` まで進みません）、`scenario-running` 拒否を解除します（`launcher_state.allowed.write.ok: true`）。失敗・停止・`stop_at_ms` 到達・未完了の実行では決して引き継がれません（`handed_over` は `false` のままです）。
-- 任意の `record_after_fail_ms`（整数 `1`〜`600000`、省略時は無効）は、通常のシナリオ条件失敗または待機タイムアウトの後にシナリオからの追加書き込みを行わず、指定した仮想時間だけサンプリング記録を継続してタイムラインへ出力します。ランチャーの `features` に `"record-after-fail"` が必要です（なければ 409 `launcher-unsupported`）。
-- 任意の `record_events`（真偽値、省略または `false` で無効）は、`Ecu::log()` / `control::Agent::log()` による仮想時刻付き構造化 ECU イベントを上限付きでタイムラインファイルの `events` 配列に記録します。`true` にはランチャーの `features` に `"record-events"` が必要です（なければ 409 `launcher-unsupported`）。生の `stdout`/`stderr` パイプ出力は仮想時刻軸には載りません。
-- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で受動観測した仮想時刻付き CAN フレームを上限付きでタイムラインファイルの `can_frames` 配列に記録します。`true` にはランチャーの `features` に `"record-can"` が必要です（なければ 409 `launcher-unsupported`）。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `limits.can_dropped[].untimed_dropped` に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
+- 任意の `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが `passed` で完了した後の挙動を選びます。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要です（反する場合は 400 `invalid-field`）。`"pause"` でシナリオが通ると、ランチャーは `handed_over: true` と `scenario_over_at_ms` を含む `state` イベントを出し、同じ実行のままその仮想時刻で一時停止して（`speed: "max"` でも `step` か `resume` まで進みません）、`scenario-running` 拒否を解除します（`launcher_state.allowed.write.ok: true`）。失敗・停止・`stop_at_ms` 到達・未完了の実行では決して引き継がれません（`handed_over` は `false` のままです）。
+- 任意の `record_after_fail_ms`（整数 `1`〜`600000`、省略時は無効）は、通常のシナリオ条件失敗または待機タイムアウトの後にシナリオからの追加書き込みを行わず、指定した仮想時間だけサンプリング記録を継続してタイムラインへ出力します。
+- 任意の `record_events`（真偽値、省略または `false` で無効）は、`Ecu::log()` / `control::Agent::log()` による仮想時刻付き構造化 ECU イベントを上限付きでタイムラインファイルの `events` 配列に記録します。生の `stdout`/`stderr` パイプ出力は仮想時刻軸には載りません。
+- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で受動観測した仮想時刻付き CAN フレームを上限付きでタイムラインファイルの `can_frames` 配列に記録します。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `limits.can_dropped[].untimed_dropped` に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
 
 シナリオを実行している間にできることは、次のとおりです。
 
@@ -742,10 +742,10 @@ participant ごとの `state` は次のとおりです。
 
 ### シナリオの実行の時間の軸（`api/timeline`）
 
-ランチャーの `features` に `timeline` があると、サーバーはシナリオつきの実行のすべてに `--timeline <ファイル>` を付け、さらに `manual-timeline` もある場合は、`record` に 1 つ以上の記録対象信号を指定したか `record_events: true` または `record_can: true` を指定した手動実行（`scenario` 省略）にも `--timeline <ファイル>` を付けます。ファイルはサーバーの一時ディレクトリに置きます。実行の結果の `result.scenario.timeline`（シナリオ実行）またはトップレベルの `result.timeline`（手動実行）と、ランチャーの `log` の行 `timeline: <ファイル>` が、そのファイルを指します（[docs/ja/simulation-run.md](../../docs/ja/simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する」）。`timeline` のないランチャー（または手動実行で `manual-timeline` のないランチャー）には `--timeline` を付けず、その実行には時間の軸がありません。
+サーバーはシナリオつきの実行のすべてに `--timeline <ファイル>` を付け、`record` に 1 つ以上の記録対象信号を指定したか `record_events: true` または `record_can: true` を指定した手動実行（`scenario` 省略）にも `--timeline <ファイル>` を付けます。ファイルはサーバーの一時ディレクトリに置きます。実行の結果の `result.scenario.timeline`（シナリオ実行）またはトップレベルの `result.timeline`（手動実行）と、ランチャーの `log` の行 `timeline: <ファイル>` が、そのファイルを指します（[docs/ja/simulation-run.md](../../docs/ja/simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する」）。
 
 - 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（シナリオ実行では `scenario.timeline_url` も同じ値になります）。
-- `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、`timeline` や `manual-timeline` のないランチャー、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。
+- `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。
 - サーバーは、ファイルを書いた直近 `--keep-runs` 件（既定 4 件）の実行のファイルを残します。上限を超えると終了直後の run 以外から過去の成功 run を失敗 run より先に削除し、サーバー停止時に全部を消します。
 - ファイルを図にするページは、トークンなしで `timeline/` に配ります（`timeline/`、`timeline/timeline.html`、`timeline/page.js`、`timeline/vehicle-sil-timeline.js`。最後のものは要素 `<vehicle-sil-timeline>` で、サーバーの画面も読めます）。`Host` の確かめとヘッダーは、画面のファイルと同じです。ページは、画面と同じ所からトークンを読み（URL の `#token=`、なければタブの sessionStorage の、`takeToken` と同じ鍵）、`Authorization: Bearer` で送ります。開くときは `timeline/?src=/api/timeline/<run_id>` です。
 

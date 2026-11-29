@@ -61,8 +61,8 @@ describe('the automatic dashboard', () => {
       variables: [
         info({ name: 'engine.throttle', min: 0, max: 100 }),
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
-        info({ name: 'peer.steps', type: 'integer', ...OUTPUT }),
-        info({ name: 'j1939.J1939_CAN.frames_sent', type: 'integer', ...OUTPUT }),
+        info({ name: 'peer.steps', type: 'integer', builtin: true, ...OUTPUT }),
+        info({ name: 'j1939.J1939_CAN.frames_sent', type: 'integer', builtin: true, ...OUTPUT }),
       ],
     },
     { name: 'Logger', connected: true, variables: [] },
@@ -149,16 +149,48 @@ describe('which variables are the monitoring ones, and whether a widget fits a v
   const item = (widget: string, options?: Record<string, unknown>) =>
     ({ peer: 'E', name: 'x', widget, options }) as Parameters<typeof checkItem>[0];
 
-  it('tells the monitoring variables by their names', () => {
-    expect(isMonitoring('peer.steps')).toBe(true);
-    expect(isMonitoring('j1939.J1939_CAN.node0.address')).toBe(true);
-    expect(isMonitoring('engine.speed')).toBe(false);
-    expect(isMonitoring('peerless')).toBe(false);
-    expect(isMonitoring('ecu.connected')).toBe(true);
-    // the check's builtin decides when it is known; the prefixes only when it is not
-    expect(isMonitoring('engine.speed', true)).toBe(true);
-    expect(isMonitoring('peer.steps', false)).toBe(false);
-    expect(isMonitoring('peer.steps', null)).toBe(true);
+  it('classifies monitoring variables from VariableInfo.builtin including can., lin., and eth.', () => {
+    expect(isMonitoring(info({ name: 'peer.steps', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'j1939.J1939_CAN.node0.address', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'can.CAN1.frames_sent', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'lin.LIN1.frames_received', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'eth.ETH0.frames_sent', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'ecu.connected', builtin: true }))).toBe(true);
+    expect(isMonitoring(info({ name: 'engine.speed', builtin: false }))).toBe(false);
+    expect(isMonitoring(info({ name: 'peer.like', builtin: false }))).toBe(false);
+    expect(isMonitoring(info({ name: 'can.custom', builtin: false }))).toBe(false);
+  });
+
+  it('places builtin can., lin., and eth. monitoring variables into the collapsed monitoring section', () => {
+    const busPeers: VariablePeer[] = [
+      {
+        name: 'Gateway',
+        connected: true,
+        variables: [
+          info({ name: 'gateway.active', type: 'bool', ...OUTPUT }),
+          info({ name: 'can.CAN1.frames_sent', type: 'integer', builtin: true, ...OUTPUT }),
+          info({ name: 'lin.LIN1.frames_sent', type: 'integer', builtin: true, ...OUTPUT }),
+          info({ name: 'eth.ETH0.frames_received', type: 'integer', builtin: true, ...OUTPUT }),
+        ],
+      },
+    ];
+    expect(autoDashboard(busPeers, (p) => `${p} monitoring`)).toEqual({
+      sections: [
+        {
+          title: 'Gateway',
+          items: [{ peer: 'Gateway', name: 'gateway.active', widget: 'lamp' }],
+        },
+        {
+          title: 'Gateway monitoring',
+          collapsed: true,
+          items: [
+            { peer: 'Gateway', name: 'can.CAN1.frames_sent', widget: 'graph' },
+            { peer: 'Gateway', name: 'lin.LIN1.frames_sent', widget: 'graph' },
+            { peer: 'Gateway', name: 'eth.ETH0.frames_received', widget: 'graph' },
+          ],
+        },
+      ],
+    });
   });
 
   it('refuses a widget that does not fit the type, a writing widget on an output, and wrong options', () => {
@@ -229,7 +261,7 @@ describe('fileDashboard (a dashboard file, as the server checked it)', () => {
         info({ name: 'engine.throttle', min: 0, max: 100 }),
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
         info({ name: 'engine.mode', type: 'enum', enum: ITEMS }),
-        info({ name: 'peer.steps', type: 'integer', ...OUTPUT }),
+        info({ name: 'peer.steps', type: 'integer', builtin: true, ...OUTPUT }),
       ],
     },
     {
@@ -357,19 +389,16 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       variables: [
         connected,
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
-        info({ name: 'ecu.future', type: 'integer', ...OUTPUT }),
-        info({ name: 'peer.steps', type: 'integer', ...OUTPUT }),
+        info({ name: 'ecu.future', type: 'integer', builtin: true, ...OUTPUT }),
+        info({ name: 'peer.steps', type: 'integer', builtin: true, ...OUTPUT }),
       ],
     },
     { name: 'Logger', connected: true, variables: [connected] },
   ];
   const monitoring = (peer: string) => `${peer} monitoring`;
-  // as the check says: ecu.* are builtin, the declared ones are not; peer.* is not in the check
-  const builtin = (_: string, name: string) =>
-    name.startsWith('ecu.') ? true : name.startsWith('engine.') ? false : null;
 
   it('puts ecu.connected at the heading of each ECU, also of an ECU without variables of its own', () => {
-    expect(autoDashboard(peers, monitoring, builtin)).toEqual({
+    expect(autoDashboard(peers, monitoring)).toEqual({
       sections: [
         {
           title: 'Engine',
@@ -389,16 +418,20 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
     });
   });
 
-  it("a declared variable is the application's when the check says so, whatever its name", () => {
+  it("a declared variable is the application's when builtin is false, whatever its name", () => {
     const odd: VariablePeer[] = [
-      { name: 'Engine', connected: true, variables: [info({ name: 'peer.like', ...OUTPUT })] },
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [info({ name: 'peer.like', builtin: false, ...OUTPUT })],
+      },
     ];
-    const sections = autoDashboard(odd, monitoring, () => false).sections;
+    const sections = autoDashboard(odd, monitoring).sections;
     expect(sections.map((s) => s.title)).toEqual(['Engine']);
   });
 
   it('keeps the switch through the filter only when its name matches, and counts it', () => {
-    const spec = autoDashboard(peers, monitoring, builtin);
+    const spec = autoDashboard(peers, monitoring);
     expect(countItems(spec)).toBe(5);
     expect(filterDashboard(spec, 'logger connected').sections).toEqual([
       { title: 'Logger', items: [], connection: { peer: 'Logger', name: 'ecu.connected' } },
@@ -412,12 +445,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       panels: [],
       sections: [{ title: 'Both', collapsed: false, items }],
     });
-    const both = fileDashboard(
-      file([{ auto: 'Engine' }, { auto: 'Logger' }]),
-      peers,
-      monitoring,
-      builtin,
-    );
+    const both = fileDashboard(file([{ auto: 'Engine' }, { auto: 'Logger' }]), peers, monitoring);
     expect(both.sections[0].connection).toEqual({ peer: 'Engine', name: 'ecu.connected' });
     expect(both.sections[0].items).toEqual([
       { peer: 'Engine', name: 'engine.speed', widget: 'graph' },
@@ -435,7 +463,6 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       ]),
       peers,
       monitoring,
-      builtin,
     );
     expect(placed.sections[0].connection).toBeUndefined();
     expect(placed.sections[0].items[0]).toEqual({

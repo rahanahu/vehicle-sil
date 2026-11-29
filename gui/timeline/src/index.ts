@@ -50,7 +50,6 @@ import {
 import { LANGUAGES, MESSAGES } from './messages.ts';
 import { buildModel, modelMetadata, variableChangedNear } from './model.ts';
 import { readTimeline } from './reader.ts';
-import { TIMELINE_STYLES } from './styles.ts';
 import { FORMAT, KNOWN } from './types.ts';
 
 export type {
@@ -130,7 +129,6 @@ const api: Record<string, unknown> & { Element?: TimelineElementConstructor } = 
 
 const globalScope = globalThis as Record<string, unknown>;
 globalScope['VehicleSilTimelineMessages'] = MESSAGES;
-globalScope['VehicleSilTimelineStyles'] = TIMELINE_STYLES;
 globalScope['VehicleSilTimeline'] = api;
 
 if (typeof document !== 'undefined' && typeof customElements !== 'undefined') {

@@ -116,7 +116,6 @@ export interface BlockedByInput {
   pauseAfterScenario: boolean;
   stopAtInvalid: boolean;
   chosenScenario: string | null;
-  recordAfterFailSupported: boolean;
   recordAfterFailInvalid: boolean;
   paramInvalid: boolean;
   scenarioChoice: string | null;
@@ -136,11 +135,7 @@ export function blockedByReasons(input: BlockedByInput): string[] {
   }
   if (!input.pauseAfterScenario && input.stopAtInvalid)
     return [$localize`停止時刻は 1 から 1000000000000 までの整数にしてください。`];
-  if (
-    input.chosenScenario !== null &&
-    input.recordAfterFailSupported &&
-    input.recordAfterFailInvalid
-  ) {
+  if (input.chosenScenario !== null && input.recordAfterFailInvalid) {
     return [$localize`失敗後の追加記録は 1 から 600000 までの整数にしてください。`];
   }
   if (input.chosenScenario !== null && input.paramInvalid) {

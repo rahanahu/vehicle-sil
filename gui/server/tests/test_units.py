@@ -2325,8 +2325,6 @@ def test_tier5_call_stack_bounds_partial_step_provenance_and_surrogates() -> Non
 
 def test_external_registry_uri_validation_and_serve_command(tmp_path: Path) -> None:
     from vehicle_sil_gui.launcher import (
-        FEATURE_EXTERNAL_REGISTRY,
-        REQUIRED_FEATURES,
         external_registry_uri_error,
         with_participant_timeouts,
     )
@@ -2395,23 +2393,3 @@ def test_external_registry_uri_validation_and_serve_command(tmp_path: Path) -> N
         "--",
         "simulation.live.yaml",
     ]
-
-    # Launcher(extra_features=...) requires external-registry only when requested.
-    script = tmp_path / "fake_launcher.py"
-    from vehicle_sil_gui import __version__
-
-    script.write_text(
-        "import json, sys\n"
-        f"print(json.dumps({{'vehicle_sil_launch': 1, 'vehicle_sil': {__version__!r}, "
-        f"'features': {list(REQUIRED_FEATURES)!r}}}))\n",
-        encoding="utf-8",
-    )
-    plain = Launcher(script)
-    asyncio.run(plain.probe())
-    assert plain.usable
-
-    strict = Launcher(script, extra_features=(FEATURE_EXTERNAL_REGISTRY,))
-    asyncio.run(strict.probe())
-    assert not strict.usable
-    assert strict.problems and strict.problems[0]["code"] == "missing-feature"
-    assert FEATURE_EXTERNAL_REGISTRY in strict.problems[0]["message"]

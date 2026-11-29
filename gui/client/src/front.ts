@@ -219,7 +219,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           ...(prepareOptions.manual !== undefined ? { manual: prepareOptions.manual } : {}),
         })
         .then(
-          (res) => res.runtime ?? low.session.runtime.get(),
+          () => low.session.runtime.get(),
           (error: unknown) => {
             throw actionError(error);
           },

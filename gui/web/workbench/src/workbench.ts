@@ -134,7 +134,6 @@ export class Workbench {
   readonly runActive = isRunActive;
   readonly variables = signal<VariablesState | null>(null);
   readonly canRecord = signal(false);
-  readonly canHandover = signal(false);
   readonly files = signal<string[]>([]);
   readonly scenarios = signal<ScenarioFile[]>([]);
   readonly selectedFile = signal('');
@@ -146,7 +145,7 @@ export class Workbench {
   readonly paramUnsetValue = '\u0000__unset__';
   readonly afterScenario = signal<AfterScenario>('stop');
   readonly handoverSelected = computed(() =>
-    Boolean(this.selectedScenario() && this.canHandover() && this.afterScenario() === 'pause'),
+    Boolean(this.selectedScenario() && this.afterScenario() === 'pause'),
   );
   readonly speed = signal('1');
   readonly stopAt = signal('');
@@ -427,7 +426,6 @@ export class Workbench {
         watch(front.low.variables.state, (value) => this.variables.set(value)),
         watch(front.low.app, (value) => {
           this.canRecord.set(value?.variables?.available === true);
-          this.canHandover.set(value?.launcher.features.includes('scenario-handover') ?? false);
         }),
       ];
       this.destroy.onDestroy(() => releases.forEach((release) => release()));

@@ -158,22 +158,17 @@ export function translate(c: TimelineContext): void {
 }
 
 /** The style sheet of every element (timeline.css), made once. */
-let cachedCss: string | null = null;
 let sheet: CSSStyleSheet | null = null;
 
 export function adoptStyles(shadow: ShadowRoot): void {
-  const globalCss = (globalThis as { VehicleSilTimelineStyles?: unknown }).VehicleSilTimelineStyles;
-  const css = typeof globalCss === 'string' ? globalCss : TIMELINE_STYLES;
-  if (typeof css !== 'string') return;
   if ('adoptedStyleSheets' in shadow && typeof CSSStyleSheet === 'function') {
-    if (!sheet || cachedCss !== css) {
+    if (!sheet) {
       sheet = new CSSStyleSheet();
-      sheet.replaceSync(css);
-      cachedCss = css;
+      sheet.replaceSync(TIMELINE_STYLES);
     }
     shadow.adoptedStyleSheets = [sheet];
   } else {
-    shadow.append(h('style', { text: css }));
+    shadow.append(h('style', { text: TIMELINE_STYLES }));
   }
 }
 

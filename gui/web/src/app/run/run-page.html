@@ -324,19 +324,10 @@
                   <mat-radio-button [value]="'stop'" data-testid="after-scenario-stop" i18n
                     >停止して終了する</mat-radio-button
                   >
-                  <mat-radio-button
-                    [value]="'pause'"
-                    data-testid="after-scenario-pause"
-                    [disabled]="!handoverSupported()"
-                    i18n
+                  <mat-radio-button [value]="'pause'" data-testid="after-scenario-pause" i18n
                     >一時停止して手動操作へ引き継ぐ</mat-radio-button
                   >
                 </mat-radio-group>
-                @if (!handoverSupported()) {
-                  <p class="hint" data-testid="handover-unsupported" i18n>
-                    このランチャーはシナリオ終了後の引き継ぎに対応していません。
-                  </p>
-                }
               </div>
               @if (pauseAfterScenario()) {
                 <p class="hint" data-testid="scenario-handover-hint" i18n>
@@ -404,7 +395,7 @@
             i18n
             >止めた状態で始める（仮想時間 0 で止まり、再開かステップ送りを待つ）</mat-checkbox
           >
-          @if (!running() && recordAfterFailSupported() && chosenScenario() !== null) {
+          @if (!running() && chosenScenario() !== null) {
             <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
               <mat-label i18n>失敗後の追加記録 (ms)</mat-label>
               <input
@@ -432,7 +423,7 @@
               </p>
             }
           }
-          @if (!running() && recordEventsAvailable()) {
+          @if (!running()) {
             <mat-checkbox
               class="record-events"
               data-testid="record-events"
@@ -442,8 +433,6 @@
               i18n
               >仮想時刻付き ECU イベントを記録</mat-checkbox
             >
-          }
-          @if (!running() && recordCanAvailable()) {
             <mat-checkbox
               class="record-can"
               data-testid="record-can"
@@ -453,8 +442,6 @@
               i18n
               >仮想時刻付き CAN フレームを記録</mat-checkbox
             >
-          }
-          @if (!running() && recordSignalsAvailable()) {
             <app-record-signals
               [file]="selected()"
               [check]="selectedCheck()"

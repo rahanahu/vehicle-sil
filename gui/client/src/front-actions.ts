@@ -79,16 +79,11 @@ export function actionError(error: unknown): ActionError {
 interface Waiting {
   id: number;
   op: TimeOperation;
-  /** The step's or run_until's own request: the amount for a step, the time for a run_until. */
-  amount: number;
   run_id: string;
   instance: string;
   stage: 'sent' | 'moving';
-  /** moving: the virtual time that has to be reached, and the time it started from. */
+  /** moving: the virtual time that has to be reached (from `at_ms` of the command event). */
   target: number;
-  from: number;
-  /** The launcher said when it pauses (`at_ms` of the command event): the target is exact. */
-  exact: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
   resolve: () => void;
   reject: (error: ActionError) => void;
@@ -175,7 +170,6 @@ export class FrontActions {
   private close: (error: ActionError) => void = () => undefined;
   private readonly closing = new Promise<never>((_, reject) => (this.close = reject));
   private nextId: number;
-  private lastSim: number | null = null;
   private readonly stops: (() => void)[] = [];
   private disposed = false;
 
@@ -746,11 +740,11 @@ export class FrontActions {
   // --- time --------------------------------------------------------------------------------------
 
   pause(target?: RunTarget | null): Promise<void> {
-    return this.time('pause', { command: 'pause' }, 0, target);
+    return this.time('pause', { command: 'pause' }, target);
   }
 
   resume(target?: RunTarget | null): Promise<void> {
-    return this.time('resume', { command: 'resume' }, 0, target);
+    return this.time('resume', { command: 'resume' }, target);
   }
 
   step(ms: number, target?: RunTarget | null): Promise<void> {
@@ -763,7 +757,7 @@ export class FrontActions {
         ),
       );
     }
-    return this.time('step', { command: 'step', ms }, ms, target);
+    return this.time('step', { command: 'step', ms }, target);
   }
 
   setSpeed(value: number | 'max', target?: RunTarget | null): Promise<void> {
@@ -776,7 +770,7 @@ export class FrontActions {
         ),
       );
     }
-    return this.time('speed', { command: 'speed', value }, 0, target);
+    return this.time('speed', { command: 'speed', value }, target);
   }
 
   runUntil(ms: number, target?: RunTarget | null): Promise<void> {
@@ -789,13 +783,12 @@ export class FrontActions {
         ),
       );
     }
-    return this.time('run_until', { command: 'run_until', at_ms: ms }, ms, target);
+    return this.time('run_until', { command: 'run_until', at_ms: ms }, target);
   }
 
   private time(
     op: TimeOperation,
     body: Record<string, unknown>,
-    amount: number,
     shownTarget?: RunTarget | null,
   ): Promise<void> {
     if (this.disposed) {
@@ -804,15 +797,14 @@ export class FrontActions {
       );
     }
     if (linkOf(this.src.snapshot()) === 'connecting') {
-      return this.waitForSync(op).then(() => this.timeReady(op, body, amount, shownTarget));
+      return this.waitForSync(op).then(() => this.timeReady(op, body, shownTarget));
     }
-    return this.timeReady(op, body, amount, shownTarget);
+    return this.timeReady(op, body, shownTarget);
   }
 
   private timeReady(
     op: TimeOperation,
     body: Record<string, unknown>,
-    amount: number,
     shownTarget?: RunTarget | null,
   ): Promise<void> {
     if (this.disposed) {
@@ -851,12 +843,9 @@ export class FrontActions {
       const waiting: Waiting = {
         id,
         op,
-        amount,
         ...target,
         stage: 'sent',
         target: 0,
-        from: 0,
-        exact: false,
         timer: undefined,
         resolve,
         reject,
@@ -910,14 +899,12 @@ export class FrontActions {
 
   /** The launcher's events: an answer to a command of ours, and commands of other senders. */
   private onMessages(batch: readonly ServerMessage[]): void {
-    let sim = this.lastSim;
     for (const message of batch) {
       if (message.type !== 'event') continue;
       const event: LauncherEvent = message.event;
-      if (event.event === 'time') sim = event.sim_ms;
       if (event.event !== 'command') continue;
       const mine = event.id === null ? undefined : this.waiting.get(event.id);
-      if (mine && mine.run_id === message.run_id) this.answered(mine, event, sim);
+      if (mine && mine.run_id === message.run_id) this.answered(mine, event);
       else if (event.accepted && event.command !== null && MOVES.has(event.command)) {
         // Another sender's command: a step on its way no longer ends where it was to
         this.interruptMoving(
@@ -926,15 +913,10 @@ export class FrontActions {
         );
       }
     }
-    this.lastSim = this.src.low.session.session.get()?.time?.simMs ?? sim;
     this.evaluate();
   }
 
-  private answered(
-    waiting: Waiting,
-    event: Extract<LauncherEvent, { event: 'command' }>,
-    sim: number | null,
-  ): void {
+  private answered(waiting: Waiting, event: Extract<LauncherEvent, { event: 'command' }>): void {
     if (!event.accepted) {
       this.settle(
         waiting,
@@ -952,14 +934,19 @@ export class FrontActions {
     }
     if (waiting.op === 'step' || waiting.op === 'run_until') {
       clearTimeout(waiting.timer);
+      if (event.at_ms === null) {
+        this.settle(
+          waiting,
+          new ActionError(
+            'no-answer',
+            `the launcher accepted ${waiting.op} without a target time (at_ms)`,
+            'unknown',
+          ),
+        );
+        return;
+      }
       waiting.stage = 'moving';
-      waiting.from = sim ?? 0;
-      // A step ends at the time it was accepted plus the amount the launcher rounded it to; a run_until at its time
-      // (the launcher's own `at_ms` says it exactly, and is used when it is there)
-      waiting.exact = event.at_ms !== null;
-      waiting.target =
-        event.at_ms ??
-        (waiting.op === 'step' ? waiting.from + (event.ms ?? waiting.amount) : waiting.amount);
+      waiting.target = event.at_ms;
       this.setBusy(waiting.op, this.stillSent(waiting.op));
       return;
     }
@@ -1018,8 +1005,7 @@ export class FrontActions {
       }
       const stands = standsAt(session);
       // Arrived: the latest state says that it stands still, at or after the target
-      if (stands !== null && (w.exact || stands > w.from) && stands >= w.target)
-        this.settle(w, null);
+      if (stands !== null && stands >= w.target) this.settle(w, null);
     }
   }
 

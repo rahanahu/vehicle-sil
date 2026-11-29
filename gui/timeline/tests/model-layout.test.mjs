@@ -125,7 +125,6 @@ test('keys the page does not know, and keys that later versions add, change noth
   data.series[0].clipped = [1, 2];
   data.lines[0].background = true;
   data.lines[0].stopped = 'replaced';
-  data.lines[0].stopped_at_ms = 10;
   data.steps[0].background = [0];
   const m = model(data);
   assert.deepEqual(

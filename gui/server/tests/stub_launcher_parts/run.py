@@ -606,7 +606,13 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                     ctx.paused = False
                 elif cname == "speed":
                     ctx.speed = cmd.get("value", ctx.speed)
-                ctx.emit_accepted_command(cname, cmd.get("id"))
+                extra: dict = {}
+                if cname == "step":
+                    raw_ms = int(cmd.get("ms", ctx.time_step_ms))
+                    extra = {"ms": raw_ms, "at_ms": ctx.sim_ms + raw_ms}
+                elif cname == "run_until":
+                    extra = {"at_ms": int(cmd.get("at_ms", ctx.sim_ms))}
+                ctx.emit_accepted_command(cname, cmd.get("id"), **extra)
                 ctx.emit_state("running")
     if is_fail_sc:
         msg = f"{scenario}, line 7: expected Engine.engine.speed == 9999"

@@ -5,10 +5,8 @@ import type {
   FrontVariable,
   QueuedWrite,
   RunState,
-  ValueCondition,
   VariableRef,
   VariableView,
-  WriteStatus,
 } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
@@ -46,21 +44,6 @@ function toActionError(error: unknown): ActionError {
   const resolvedOutcome =
     outcome === 'unknown' || kind === 'no-answer' || kind === 'closed' ? 'unknown' : 'refused';
   return new ActionError(resolvedCode, message, resolvedOutcome);
-}
-
-/** Reads the kind string of `VariableView.write_status` (handles both `WriteStatus` objects and legacy string fakes). */
-function writeStatusKind(status: WriteStatus | string | undefined): string {
-  if (typeof status === 'string') return status;
-  if (status && typeof status === 'object' && typeof status.kind === 'string') return status.kind;
-  return 'idle';
-}
-
-/** Reads the kind string of `VariableView.condition` (handles both `ValueCondition` objects and legacy string fakes). */
-function conditionKindOf(condition: ValueCondition | string | undefined): string {
-  if (typeof condition === 'string') return condition;
-  if (condition && typeof condition === 'object' && typeof condition.kind === 'string')
-    return condition.kind;
-  return 'live';
 }
 
 const RUN_BOUNDARY_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
@@ -133,7 +116,7 @@ abstract class VariablePart extends Part {
       if (shownToken > 0) {
         status = shownStatus;
       } else {
-        const viewKind = lastView ? writeStatusKind(lastView.write_status) : 'idle';
+        const viewKind = lastView ? lastView.write_status.kind : 'idle';
         if (viewKind !== 'idle') status = viewKind;
         else if (lastView?.writing) status = 'sending';
         else if (lastView?.problem) status = 'failed';
@@ -221,7 +204,7 @@ abstract class VariablePart extends Part {
     let prevHasProblem = false;
     this.own(
       watch(variable, (v) => {
-        const condKind = conditionKindOf(v.condition);
+        const condKind = v.condition.kind;
         const whyCode = v.why?.code ?? null;
         if (this.writes && lastView !== null) {
           const enteredBoundary =

@@ -419,7 +419,7 @@ class RunManager:
                     stack.callback(lambda: control.remove(credentials))
                 except OSError as e:
                     why_not = f"the file with the control server's credentials could not be made ({e})"
-            if should_record_timeline(self.launcher.features, r.scenario, r.intent):
+            if should_record_timeline(r.scenario, r.intent):
                 timeline = await process.run_thread_reclaimable(self.timelines.new_file, control.remove)
                 stack.callback(control.remove, timeline)
             self.not_closing()

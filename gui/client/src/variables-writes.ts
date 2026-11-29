@@ -111,14 +111,9 @@ function simMsOfSession(session: SessionView | null): number | null {
 }
 
 function controllerTimeStepMs(session: SessionView | null): number {
-  const check = session?.check;
-  const direct = check?.time_step_ms;
+  const direct = session?.check?.time_step_ms;
   if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) {
     return direct;
-  }
-  const rawStep = check && isObject(check.raw) ? check.raw['time_step_ms'] : undefined;
-  if (typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep > 0) {
-    return rawStep;
   }
   return 10;
 }
@@ -134,13 +129,11 @@ function peerStepMs(session: SessionView | null, peerName: string, timeStepMs: n
   ) {
     return participant.step_ms;
   }
-  const controlRaw =
-    participant?.control && isObject(participant.control.raw) ? participant.control.raw : null;
   const reported =
     participant && isObject(participant.raw) && isObject(participant.raw['reported'])
       ? participant.raw['reported']
       : null;
-  const stepNs = controlRaw?.['step_ns'] ?? reported?.['step_ns'];
+  const stepNs = reported?.['step_ns'];
   if (typeof stepNs === 'number' && Number.isFinite(stepNs) && stepNs > 0) {
     return Math.max(1, Math.ceil(stepNs / 1_000_000));
   }

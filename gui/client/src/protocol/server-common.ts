@@ -126,7 +126,7 @@ export type RuntimeMode = Open<'cold' | 'hot'>;
 
 export type RuntimeState = Open<'idle' | 'preparing' | 'ready' | 'running' | 'resetting' | 'cold'>;
 
-/** Persistent launcher status reported on `api/session`, `api/prepare`, `hello`, and `runtime` notifications. */
+/** Persistent launcher status reported on `api/session`, `hello`, and `runtime` notifications. */
 export interface RuntimeStatus {
   mode: RuntimeMode;
   state: RuntimeState;

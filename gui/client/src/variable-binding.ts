@@ -1,5 +1,4 @@
 import type { VariableAvailability } from './protocol';
-import { ConnectionState } from './connection';
 import { Reason, SessionView, isHolding, launcherAnswer } from './session-state';
 import { ErrorSink, Readable, Writable, callEach } from './values';
 import {
@@ -15,7 +14,6 @@ import {
 import {
   HistoryPoint,
   OperationView,
-  QueuedOperation,
   VariableInfo,
   VariableReading,
   VariableRef,
@@ -23,7 +21,6 @@ import {
   VariablesState,
   WatchOptions,
   WriteError,
-  WriteOptions,
 } from './variables';
 
 // Binding of one variable to one screen widget (client.variables.bind). Combines the value state, whether the variable
@@ -142,24 +139,14 @@ export interface BindingSources {
   readonly variables: {
     readonly state: Readable<VariablesState>;
     watch(variables: readonly VariableRef[], options?: WatchOptions): VariableWatch;
-    enqueue?(
-      writes: Record<string, Record<string, number | boolean | string>>,
-      options?: WriteOptions,
-    ): Promise<QueuedOperation>;
-    enqueueForBinder?(
+    enqueueForBinder(
       writes: Record<string, Record<string, number | boolean | string>>,
       onQueued: (seq: number) => void,
     ): Promise<OperationView>;
-    write(
-      writes: Record<string, Record<string, number | boolean | string>>,
-      options?: WriteOptions,
-    ): Promise<OperationView>;
-    isStale?(ref: VariableRef): boolean;
-    runEpoch?(): number;
+    isStale(ref: VariableRef): boolean;
+    runEpoch(): number;
   };
-  readonly connection: Readable<ConnectionState>;
-  /** Optional session sync readiness (`session.ready`). Falls back to `connection === 'open'` when omitted. */
-  readonly ready?: Readable<boolean>;
+  readonly ready: Readable<boolean>;
   readonly connectionEpoch: () => number;
   readonly session: Readable<SessionView | null>;
   readonly onError: ErrorSink;
@@ -251,7 +238,7 @@ export class VariableBinder {
 
   /** Whether the connection between the client and the GUI server is open and synced. */
   connected(): boolean {
-    return this.sources.ready ? this.sources.ready.get() : this.sources.connection.get() === 'open';
+    return this.sources.ready.get();
   }
 
   /**
@@ -347,7 +334,7 @@ export class VariableBinder {
    */
   private entry(ref: VariableRef): Entry | undefined {
     const session = this.sources.variables.state.get().session;
-    const epoch = this.sources.variables.runEpoch?.() ?? 0;
+    const epoch = this.sources.variables.runEpoch();
     const entryKey = session === null ? null : `${epoch}:${session}`;
     if (entryKey !== this.entriesKey) {
       this.entries = new Map();
@@ -400,7 +387,7 @@ export class VariableBinder {
       // writes before switching runs, so same is always true here (kept as a guard)
       const same =
         this.sources.variables.state.get().session === entry.session &&
-        (this.sources.variables.runEpoch?.() ?? 0) === entry.epoch;
+        this.sources.variables.runEpoch() === entry.epoch;
       if (same && this.block(entry.ref) === null) {
         this.send(entry, next.value);
         return;
@@ -433,7 +420,7 @@ export class VariableBinder {
       this.sources.connectionEpoch() !== epoch ||
       this.sources.session.get()?.id !== entry.session ||
       this.sources.variables.state.get().session !== entry.session ||
-      (this.sources.variables.runEpoch?.() ?? 0) !== entry.epoch ||
+      this.sources.variables.runEpoch() !== entry.epoch ||
       this.block(entry.ref) !== null
     ) {
       settled({ kind: 'dropped', message: DROPPED_MESSAGE });
@@ -445,28 +432,12 @@ export class VariableBinder {
           ? { kind: error.kind, message: error.message, code: error.code }
           : { kind: 'no-answer', message: String(error), code: null },
       );
-    if (this.sources.variables.enqueueForBinder) {
-      this.sources.variables
-        .enqueueForBinder({ [peer]: { [name]: value } }, (seq) => accepted(seq))
-        .then((operation) => {
-          accepted(null);
-          settled({ kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null });
-        }, failWith);
-      return;
-    }
-    if (this.sources.variables.enqueue) {
-      this.sources.variables.enqueue({ [peer]: { [name]: value } }).then((queued) => {
-        accepted(queued.seq);
-        queued.applied().then((operation) => {
-          settled({ kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null });
-        }, failWith);
+    this.sources.variables
+      .enqueueForBinder({ [peer]: { [name]: value } }, (seq) => accepted(seq))
+      .then((operation) => {
+        accepted(null);
+        settled({ kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null });
       }, failWith);
-      return;
-    }
-    this.sources.variables.write({ [peer]: { [name]: value } }).then((operation) => {
-      accepted(operation.seq);
-      settled({ kind: 'applied', atMs: operation.peers[peer]?.appliedAtMs ?? null });
-    }, failWith);
   }
 }
 
@@ -504,11 +475,10 @@ class Binding implements VariableBinding {
     const refresh = () => this.refresh();
     this.stops.push(
       sources.variables.state.subscribe(refresh),
-      sources.connection.subscribe(refresh),
+      sources.ready.subscribe(refresh),
       sources.session.subscribe(refresh),
       binder.onChange(ref, refresh),
     );
-    if (sources.ready) this.stops.push(sources.ready.subscribe(refresh));
     this.state = {
       // Built from the current state on every read (never returns a stale status, even if another subscriber was called
       // first)
@@ -538,7 +508,7 @@ class Binding implements VariableBinding {
       peerConnected: binder.peerConnected(ref.peer),
       // A reason while still ready means reading values keeps failing (the value is the last one read)
       readFailing: variables.status === 'ready' && variables.reason !== null,
-      awaitingRefresh: sources.variables.isStale?.(ref) ?? false,
+      awaitingRefresh: sources.variables.isStale(ref),
     });
     const pending = binder.pending(ref);
     const block = this.blockOf(info, reading, pending);

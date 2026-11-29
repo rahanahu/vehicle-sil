@@ -98,25 +98,12 @@ export interface DashboardSpec {
 export const CONNECTED_VARIABLE = 'ecu.connected';
 
 /**
- * 変数が vehicle-sil の付けたものか（照合の結果の `participants[].variables[].builtin`）を引く関数。照合の結果が
- * ない、その変数が照合の結果にない（ECU の実行ファイルが実行中に足す監視の変数など）、古いランチャーでは null。
+ * Whether a variable is a built-in monitoring variable added by vehicle-sil rather than one the
+ * application declared (`VariableInfo.builtin`).
  */
-export type BuiltinLookup = (peer: string, name: string) => boolean | null;
-
-const UNKNOWN_BUILTIN: BuiltinLookup = () => null;
-
-/**
- * Whether a variable is not one the application declared (a monitoring variable that vehicle-sil adds). This is the only
- * place that tells them apart. When the check's `builtin` is known, it decides. Otherwise the name's prefix does
- * (`ecu.` and `peer.` are reserved names, `j1939.<network>.` the J1939 statistics and nodes: "Peer monitoring" in
- * docs/internals/control.md). The monitoring variables added during a run (`peer.`, `j1939.`) are not in the check's
- * result, so the prefix decides for them.
- */
-export function isMonitoring(name: string, builtin: boolean | null = null): boolean {
-  return builtin ?? MONITORING_PREFIXES.some((prefix) => name.startsWith(prefix));
+export function isMonitoring(variable: Pick<VariableInfo, 'builtin'>): boolean {
+  return variable.builtin;
 }
-
-const MONITORING_PREFIXES = ['ecu.', 'peer.', 'j1939.'];
 
 /** 見出しの「バスにつなぐ」のスイッチにする変数か（書ける bool の `ecu.connected`）。 */
 function isConnection(variable: VariableInfo): boolean {
@@ -155,7 +142,6 @@ export function defaultWidget(info: VariableInfo): WidgetKind {
 export function autoDashboard(
   peers: readonly VariablePeer[],
   monitoringTitle: (peer: string) => string,
-  builtin: BuiltinLookup = UNKNOWN_BUILTIN,
 ): DashboardSpec {
   const sections: DashboardSection[] = [];
   for (const peer of peers) {
@@ -166,9 +152,8 @@ export function autoDashboard(
     });
     const connection = peer.variables.find(isConnection);
     const rest = peer.variables.filter((v) => v !== connection);
-    const watching = (v: VariableInfo) => isMonitoring(v.name, builtin(peer.name, v.name));
-    const app = rest.filter((v) => !watching(v));
-    const monitoring = rest.filter(watching);
+    const app = rest.filter((v) => !isMonitoring(v));
+    const monitoring = rest.filter(isMonitoring);
     if (app.length > 0 || connection) {
       sections.push({
         title: peer.name,
@@ -319,7 +304,6 @@ export function fileDashboard(
   file: DashboardFile,
   peers: readonly VariablePeer[],
   monitoringTitle: (peer: string) => string,
-  builtin: BuiltinLookup = UNKNOWN_BUILTIN,
 ): DashboardSpec {
   const key = (peer: string, name: string) => `${peer}\u0000${name}`;
   const placed = new Set<string>();
@@ -371,8 +355,7 @@ export function fileDashboard(
           name: v.name,
           widget: defaultWidget(v),
         });
-        const watching = (v: VariableInfo) =>
-          !isConnection(v) && isMonitoring(v.name, builtin(item.auto, v.name));
+        const watching = (v: VariableInfo) => !isConnection(v) && isMonitoring(v);
         items.push(...rest.filter((v) => !watching(v)).map(entry));
         const watchers = rest.filter(watching);
         if (watchers.length > 0) {

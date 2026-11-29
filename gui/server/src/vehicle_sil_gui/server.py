@@ -398,9 +398,7 @@ class GuiServer:
         scheme, _, given = value.partition(" ")
         return scheme.lower() == "bearer" and same_secret(given.strip(), self.o.token)
 
-    async def _body(self, request: web.Request, *, max_size: int, empty_ok: bool = False) -> dict:
-        if empty_ok and not request.body_exists:
-            return {}
+    async def _body(self, request: web.Request, *, max_size: int) -> dict:
         raw = await request.clone(client_max_size=max_size).read()
         try:
             return parse_json_object(raw, allow_non_finite=True)
@@ -421,10 +419,10 @@ class GuiServer:
             raise Refused(400, code, message) from None
 
     async def _body_model(self, request: web.Request, model: type[T], *, endpoint: str,
-                          max_size: int, empty_ok: bool = False,
+                          max_size: int,
                           allowed_fields: tuple[str, ...] | None = None,
                           defer_file: bool = False) -> tuple[T, dict]:
-        body = await self._body(request, max_size=max_size, empty_ok=empty_ok)
+        body = await self._body(request, max_size=max_size)
         return self._validate(model, body, endpoint=endpoint, allowed_fields=allowed_fields,
                               defer_file=defer_file), body
 
@@ -476,7 +474,7 @@ class GuiServer:
 
     async def post_stop_session(self, request: web.Request) -> web.Response:
         req, _ = await self._body_model(request, StopSessionRequest, endpoint="api/stop-session",
-                                        max_size=_ROUTE_MAX_BODY["post_stop_session"], empty_ok=True)
+                                        max_size=_ROUTE_MAX_BODY["post_stop_session"])
         return web.json_response(await self.runs.stop_session(req))
 
     async def post_time(self, request: web.Request) -> web.Response:

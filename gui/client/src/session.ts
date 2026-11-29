@@ -364,6 +364,7 @@ export class SessionFeed implements ClientSession {
         message.type !== 'hello' &&
         message.type !== 'resync' &&
         message.type !== 'values' &&
+        message.type !== 'dropped' &&
         typeof message.stream_seq === 'number'
       ) {
         if (!replaying && message.stream_seq <= streamSeq) {
