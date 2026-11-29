@@ -1584,7 +1584,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
             okDesc.command = {"./ok_ecu"};
             okDesc.executable = *stamp;
             okDesc.output =
-                "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"0.6.0\",\"name\":\"Engine\",\"step_ns\":10000000,"
+                "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(version()) + "\",\"name\":\"Engine\",\"step_ns\":10000000,"
                 "\"networks\":[],\"control\":{\"transport\":\"silkit\",\"wire_version\":2,\"wire_revision\":1},"
                 "\"variables\":[{\"name\":\"level\",\"type\":\"integer\",\"causality\":\"input\","
                 "\"unit\":\"\",\"min\":0,\"max\":100,\"step\":1,\"description\":\"\",\"items\":[]}]}\n";
@@ -2133,14 +2133,14 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     brakeDesc.command = {"./brake_ecu"};
     brakeDesc.executable = *stamp;
     brakeDesc.output =
-        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"0.6.0\",\"name\":\"Brake\",\"step_ns\":10000000,"
+        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(version()) + "\",\"name\":\"Brake\",\"step_ns\":10000000,"
         "\"networks\":[],\"control\":{\"transport\":\"silkit\",\"wire_version\":1,\"wire_revision\":0},"
         "\"variables\":[{\"name\":\"pressure\",\"type\":\"real\",\"causality\":\"input\","
         "\"unit\":\"bar\",\"min\":0,\"max\":100,\"step\":0.1,\"description\":\"Brake pressure\",\"items\":[]}]}\n";
     SavedDescription healthyBrakeDesc = brakeDesc;
     healthyBrakeDesc.command = {"./brake_ecu", "--ok"};
     healthyBrakeDesc.output =
-        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"0.6.0\",\"name\":\"Brake\",\"step_ns\":10000000,"
+        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(version()) + "\",\"name\":\"Brake\",\"step_ns\":10000000,"
         "\"networks\":[],\"control\":{\"transport\":\"silkit\",\"wire_version\":2,\"wire_revision\":1},"
         "\"variables\":[{\"name\":\"pressure\",\"type\":\"real\",\"causality\":\"input\","
         "\"unit\":\"bar\",\"min\":0,\"max\":100,\"step\":0.1,\"description\":\"Brake pressure\",\"items\":[]}]}\n";
