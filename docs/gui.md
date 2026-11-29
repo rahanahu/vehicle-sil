@@ -1307,7 +1307,7 @@ Every option below can be changed after the element is on the page. The element 
 | | `token` | string | The GUI's token of the tab | The token sent with `src`. A property only, so that it stays out of the page's markup |
 | | `headers` | object | `null` | More request headers sent with `src` (string values), for a file behind your own server |
 | `lang` | `lang` | `en`, `ja` or a language of `messages` | The browser's language, else `en` | The language of the texts |
-| | `messages` | object | `null` | Texts to add or change: `{ <language>: { <key>: <text or function> } }`, with the keys of `VehicleSilTimeline.MESSAGES.en` (on `globalThis` once the script is loaded; the source is `gui/timeline/messages.js`). A language here can be named in `lang`. A key it lacks comes in English |
+| | `messages` | object | `null` | Texts to add or change: `{ <language>: { <key>: <text or function> } }`, with the keys of `VehicleSilTimeline.MESSAGES.en` (on `globalThis` once the script is loaded; the source is `gui/timeline/src/messages.ts`). A language here can be named in `lang`. A key it lacks comes in English |
 | `cursor` | `cursor` | number (ms) | none | The cursor time |
 | `step` | `step` | number | none | The chosen step (its `index`): marked on the chart and in the table, and shown |
 | `from`, `to` | `from`, `to` | number (ms) | Around the failure, else the whole run | The part of the run shown |
@@ -1366,7 +1366,7 @@ export class RunTimeline {
 }
 ```
 
-- The npm package gives the element as an ES module. If you import the plain script instead (`client/vehicle-sil-timeline.js`), the Angular build warns that it is not an ES module: add the module you import to `allowedCommonJsDependencies`, as `gui/web/angular.json` does with `@vehicle-sil/gui-client/timeline`.
+- The npm package gives the element as an ES module. If you import the plain script instead (`client/vehicle-sil-timeline.js`), the Angular build warns that it is not an ES module: add the module you import to `allowedCommonJsDependencies`.
 
 #### In React
 
@@ -1527,7 +1527,7 @@ Directories and tests for developing the GUI itself.
 | Library tests | The `client` stage of `verify-web.py` |
 | Bundling the library into one file | The `bundle` stage of `verify-web.py` |
 | Package | The `package` stage of `verify-web.py` |
-| Unit tests of the timeline page and element `gui/timeline`, and whether `vehicle-sil-timeline.js` is what its sources make | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). After changing `messages.js`, `timeline.css` or `viewer.js`, run `npm run bundle:timeline` in `gui/web` |
+| Unit tests of the timeline page and element `gui/timeline`, and whether `vehicle-sil-timeline.js` is what its sources make | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). After changing `gui/timeline/src/` or `timeline.css`, run `npm run bundle:timeline` in `gui/web` |
 | Serving the screen template `examples/gui_starter` with `--web` and running it in a browser | The end-to-end test `starter.spec.ts` |
 
 The server tests wait for what should happen with `wait_until` and `Socket.until` in `conftest.py`. Any other wait limit you write goes through `scaled(seconds)`. All of them are multiplied by the environment variable `VEHICLE_SIL_TEST_TIMEOUT_SCALE` (for the rules, see "Timeouts and the scale factor" under "Test names and how to run tests" in [code-map-testing.md](code-map-testing.md#timeouts-and-the-scale-factor)).

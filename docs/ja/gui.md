@@ -1315,7 +1315,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | | `token` | 文字列 | タブにある GUI のトークン | `src` と一緒に送るトークン。ページのマークアップに出ないように、プロパティだけです |
 | | `headers` | オブジェクト | `null` | `src` と一緒に送る、ほかのリクエストヘッダー（値は文字列）。自分のサーバーの後ろにあるファイル用 |
 | `lang` | `lang` | `en`、`ja`、または `messages` の言語 | ブラウザーの言語、なければ `en` | 文の言語 |
-| | `messages` | オブジェクト | `null` | 足す・変える文: `{ <言語>: { <キー>: <文か関数> } }`。キーは `VehicleSilTimeline.MESSAGES.en` のもの（スクリプトを読むと `globalThis` にあります。元は `gui/timeline/messages.js`）。ここの言語は `lang` に書けます。ない文は英語で出します |
+| | `messages` | オブジェクト | `null` | 足す・変える文: `{ <言語>: { <キー>: <文か関数> } }`。キーは `VehicleSilTimeline.MESSAGES.en` のもの（スクリプトを読むと `globalThis` にあります。元は `gui/timeline/src/messages.ts`）。ここの言語は `lang` に書けます。ない文は英語で出します |
 | `cursor` | `cursor` | 数（ms） | なし | カーソルの時刻 |
 | `step` | `step` | 数 | なし | 選んだ手順（その `index`）。図と表で印を付け、そこを出します |
 | `from`、`to` | `from`、`to` | 数（ms） | 失敗の前後、なければ実行の全体 | 出す範囲 |
@@ -1374,7 +1374,7 @@ export class RunTimeline {
 }
 ```
 
-- npm パッケージは、要素を ES モジュールで渡します。代わりに素のスクリプト（`client/vehicle-sil-timeline.js`）を import すると、Angular のビルドが「ES モジュールでない」と警告します。import するモジュールを `allowedCommonJsDependencies` に足します（`gui/web/angular.json` は `@vehicle-sil/gui-client/timeline` を足しています）。
+- npm パッケージは、要素を ES モジュールで渡します。代わりに素のスクリプト（`client/vehicle-sil-timeline.js`）を import すると、Angular のビルドが「ES モジュールでない」と警告します。import するモジュールを `allowedCommonJsDependencies` に足します。
 
 #### React で使う
 
@@ -1535,7 +1535,7 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 | ライブラリのテスト | `verify-web.py` の `client` の手順 |
 | ライブラリを 1 つにまとめる | `verify-web.py` の `bundle` の手順 |
 | パッケージ | `verify-web.py` の `package` の手順 |
-| 時間の軸のページと要素 `gui/timeline` の単体テスト、`vehicle-sil-timeline.js` が元のファイルから作ったものと同じか | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`messages.js`、`timeline.css`、`viewer.js` を変えたら、`gui/web` で `npm run bundle:timeline` を実行します |
+| 時間の軸のページと要素 `gui/timeline` の単体テスト、`vehicle-sil-timeline.js` が元のファイルから作ったものと同じか | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`gui/timeline/src/` や `timeline.css` を変えたら、`gui/web` で `npm run bundle:timeline` を実行します |
 | 画面のテンプレート `examples/gui_starter` を `--web` で配信してブラウザで動かす | e2e の `starter.spec.ts` |
 
 サーバーのテストは、起きるはずのことを `conftest.py` の `wait_until` と `Socket.until` で待ちます。ほかに待ちの上限を書くときは `scaled(seconds)` を通します。どれにも環境変数 `VEHICLE_SIL_TEST_TIMEOUT_SCALE` の倍率が掛かります（ルールは [code-map-testing.md](code-map-testing.md#待ち時間と倍率) の「テストの名前と実行方法」の「待ち時間と倍率」）。

@@ -1,0 +1,1289 @@
+import type { TimelineContext } from './context.ts';
+import { h, s, tooltip } from './dom.ts';
+import type { PinCursorCallback } from './drawers.ts';
+import {
+  callStackFrames,
+  compareText,
+  fmtMs,
+  fmtNum,
+  fmtValue,
+  lineTitle,
+  stepTitle,
+} from './format.ts';
+import {
+  decimate,
+  defaultFit,
+  estimateTextWidth,
+  holdSegments,
+  keptValue,
+  laneKind,
+  laneRange,
+  layoutStepItems,
+  mergeEqual,
+  niceTicks,
+  packRows,
+  pointState,
+  sameStartGroups,
+  stateBandLayout,
+  unapplied,
+} from './layout.ts';
+import { statusClass } from './summary-tables.ts';
+import {
+  BAND_HEIGHT,
+  COMPACT_NUMBER_HEIGHT,
+  KNOWN,
+  LANE_NUMBER_HEIGHT,
+  STEP_ROW,
+  STRIP_HEIGHT,
+  isNum,
+  knows,
+  nonEmptyString,
+} from './types.ts';
+import type {
+  HoldSegment,
+  PointState,
+  RawVariable,
+  ScalarValue,
+  Scale,
+  SeriesGap,
+  SeriesModel,
+  TimelineModel,
+  VariableModel,
+  WatchBand,
+} from './types.ts';
+
+/** The width of a lane's plot: the chart less the column of the lane heads (as timeline.css lays them out). */
+export function plotWidth(c: TimelineContext): number {
+  const chart = c.$('chart');
+  const clientWidth = chart ? chart.clientWidth : 0;
+  const compact = c.options.compact;
+  const head = compact
+    ? clientWidth >= 720
+      ? 196
+      : clientWidth >= 480
+        ? 132
+        : 0
+    : clientWidth >= 720
+      ? 220
+      : 0;
+  return Math.max(compact ? 100 : 160, clientWidth - head - 2);
+}
+
+/**
+ * The lanes of the variables to draw, in order: with the variables property, those it names (a name, or a
+ * prefix ending in '*') in its order, else the inputs of the scenario first. groups: whether to head the two
+ * groups (only without the property). missing: the entries of the property that match no variable of the file.
+ */
+export function lanesToDraw(
+  c: TimelineContext,
+  m: TimelineModel,
+): { inputs: VariableModel[]; others: VariableModel[]; groups: boolean; missing: string[] } {
+  const wanted = c.options.variables;
+  const visible = (v: VariableModel) =>
+    !c.state.hidden.has(v.participant) && (wanted !== null || !c.state.hiddenVars.has(v.name));
+  if (wanted === null) {
+    const inputs = m.inputs.filter(visible);
+    return { inputs, others: m.others.filter(visible), groups: true, missing: [] };
+  }
+  if (wanted.length === 0) {
+    return { inputs: [], others: [], groups: false, missing: [] };
+  }
+  const every = [...m.inputs, ...m.others];
+  const all = every.filter(visible);
+  const chosen: VariableModel[] = [];
+  const missing: string[] = [];
+  for (const pattern of wanted) {
+    const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : null;
+    const matches = (v: VariableModel) =>
+      prefix !== null ? v.name.startsWith(prefix) : v.name === pattern;
+    if (!every.some(matches)) missing.push(pattern);
+    for (const v of all) {
+      if (!chosen.includes(v) && matches(v)) chosen.push(v);
+    }
+  }
+  return { inputs: chosen, others: [], groups: false, missing };
+}
+
+/** Inline restore chip bar for locally-hidden lanes (when `variables` is not externally controlled). */
+export function renderHiddenVars(c: TimelineContext, onRedraw: () => void): void {
+  const box = c.$('hidden-vars');
+  if (!box) return;
+  if (c.options.variables !== null || c.state.hiddenVars.size === 0) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const names = [...c.state.hiddenVars];
+  box.hidden = false;
+  box.replaceChildren(
+    h('span', { class: 'muted small', text: c.t('chart.hiddenVars', { count: names.length }) }),
+    ...names.map((name) =>
+      h('button', {
+        type: 'button',
+        class: 'restore-chip',
+        title: c.t('chart.restoreVar', { name }),
+        onclick: () => {
+          c.state.hiddenVars.delete(name);
+          onRedraw();
+        },
+        text: `${name} ↺`,
+      }),
+    ),
+    h('button', {
+      type: 'button',
+      class: 'link small',
+      onclick: () => {
+        c.state.hiddenVars.clear();
+        onRedraw();
+      },
+      text: c.t('chart.restoreAll'),
+    }),
+  );
+}
+
+export function laneShell(
+  head: HTMLElement,
+  height: number,
+  scale: Scale,
+  cls?: string,
+): { lane: HTMLElement; svg: SVGElement } {
+  const svg = s('svg', {
+    class: 'plot',
+    width: scale.width,
+    height,
+    viewBox: `0 0 ${scale.width} ${height}`,
+    role: 'img',
+  });
+  const lane = h(
+    'div',
+    { class: `lane ${cls || ''}` },
+    h('div', { class: 'lane-head' }, head),
+    h('div', { class: 'lane-plot' }, svg),
+  );
+  return { lane, svg };
+}
+
+/** The marks every lane has: the part after the record, the failure time. Drawn before the data. */
+export function commonBack(svg: SVGElement, m: TimelineModel, scale: Scale, height: number): void {
+  if (m.recordedTo !== null && m.recordedTo < scale.t1) {
+    const x = Math.max(0, scale.x(m.recordedTo));
+    s('rect', { class: 'unrecorded', x, y: 0, width: scale.width - x, height }, svg);
+  }
+  if (m.recordedTo === null)
+    s('rect', { class: 'unrecorded', x: 0, y: 0, width: scale.width, height }, svg);
+}
+
+export function commonFront(svg: SVGElement, m: TimelineModel, scale: Scale, height: number): void {
+  if (m.failure && isNum(m.failure.at) && m.failure.at >= scale.t0 && m.failure.at <= scale.t1) {
+    const x = scale.x(m.failure.at);
+    s('line', { class: 'fail-line', x1: x, x2: x, y1: 0, y2: height }, svg);
+  }
+}
+
+export function axisLane(c: TimelineContext, m: TimelineModel, scale: Scale): HTMLElement {
+  const height = 22;
+  const { lane, svg } = laneShell(
+    h('span', {
+      class: 'muted small',
+      id: 'cursor-time',
+      'aria-live': 'polite',
+      text: c.t('chart.virtualTime'),
+    }),
+    height,
+    scale,
+    'axis',
+  );
+  commonBack(svg, m, scale, height);
+  const ticks = niceTicks(scale.t0, scale.t1, Math.max(2, Math.floor(scale.width / 90)));
+  const tickBoxes: [number, number][] = [];
+  let lastTickRight = -Infinity;
+  for (const tk of ticks) {
+    const x = scale.x(tk);
+    const label = fmtMs(tk);
+    const lw = estimateTextWidth(label);
+    s('line', { class: 'tick', x1: x, x2: x, y1: height - 6, y2: height }, svg);
+    if (x + 3 + lw <= scale.width - 2) {
+      if (x + 3 >= lastTickRight + 4) {
+        tickBoxes.push([x + 3, x + 3 + lw]);
+        lastTickRight = x + 3 + lw;
+        s('text', { class: 'tick-label', x: x + 3, y: height - 8, text: label }, svg);
+      }
+    } else if (x - 4 - lw >= Math.max(2, lastTickRight + 4)) {
+      // Flip near-right-edge tick labels inward so ticks like 700 ms / 1000 ms never clip mid-character.
+      tickBoxes.push([x - 4 - lw, x - 4]);
+      lastTickRight = x - 4;
+      s(
+        'text',
+        { class: 'tick-label', x: x - 4, y: height - 8, 'text-anchor': 'end', text: label },
+        svg,
+      );
+    }
+  }
+  // Label the shaded unrecorded tail without colliding with axis tick labels.
+  if (m.recordedTo !== null && m.recordedTo < scale.t1) {
+    const ux = Math.max(0, scale.x(m.recordedTo));
+    const label = c.t('chart.unrecorded');
+    const lw = estimateTextWidth(label) + 8;
+    if (scale.width - ux >= lw + 8) {
+      const overlaps = (a: number, b: number) =>
+        tickBoxes.some(([t0, t1]) => a < t1 + 4 && b > t0 - 4);
+      const leftX = ux + 6;
+      const rightX = scale.width - 6;
+      if (!overlaps(leftX, leftX + lw)) {
+        s('text', { class: 'unrecorded-label', x: leftX, y: height - 8, text: label }, svg);
+      } else if (!overlaps(rightX - lw, rightX)) {
+        s(
+          'text',
+          {
+            class: 'unrecorded-label',
+            x: rightX,
+            y: height - 8,
+            'text-anchor': 'end',
+            text: label,
+          },
+          svg,
+        );
+      }
+    }
+  }
+  return lane;
+}
+
+export interface StepLaneCallbacks {
+  onFocusCluster: (clusterAt: number, stepIndex: number) => void;
+  onFocusStep: (stepIndex: number, options: { preserveZoom: boolean }) => void;
+}
+
+export function stepLane(
+  c: TimelineContext,
+  m: TimelineModel,
+  scale: Scale,
+  callbacks: StepLaneCallbacks,
+): HTMLElement {
+  const { items, rows, count } = layoutStepItems(m.steps, scale, m.domain[1]);
+  const simGroups = m.simGroups ?? sameStartGroups(m.steps);
+  const visibleClusters: { at: number; steps: TimelineModel['steps'] }[] = [];
+  for (const [at, list] of simGroups) {
+    if (at >= scale.t0 && at <= scale.t1) visibleClusters.push({ at, steps: list });
+  }
+  visibleClusters.sort((a, b) => a.at - b.at);
+  // Horizontally de-conflict adjacent ×N cluster badges across sub-rows when clusters sit close in pixels.
+  const clusterBadgeBoxes = visibleClusters.map((cl) => {
+    const x = scale.x(cl.at);
+    const badge = c.t('step.simultaneousBadge', { count: cl.steps.length });
+    const bw = Math.max(22, estimateTextWidth(badge) + 8);
+    const bx = Math.min(Math.max(2, x - bw / 2), Math.max(2, scale.width - bw - 2));
+    return { cl, x, badge, bw, bx, x0: bx, x1: bx + bw };
+  });
+  const packedClusters = clusterBadgeBoxes.length
+    ? packRows(clusterBadgeBoxes, 4)
+    : { rows: [], count: 0 };
+  const clusterRowH = 18;
+  const clusterH = clusterBadgeBoxes.length ? packedClusters.count * clusterRowH + 2 : 0;
+  const height = clusterH + count * STEP_ROW + 6;
+  const head = h(
+    'div',
+    {},
+    h('strong', { text: c.t('chart.steps') }),
+    h('div', { class: 'readout small', id: 'cursor-steps' }),
+  );
+  const { lane, svg } = laneShell(head, height, scale, 'steps');
+  commonBack(svg, m, scale, height);
+
+  // Draw simultaneous-timestamp tie lines and clickable/focusable ×N badges.
+  clusterBadgeBoxes.forEach(({ cl, x, badge, bw, bx }, ci) => {
+    const cy = packedClusters.rows[ci] * clusterRowH + 2;
+    s('line', { class: 'sim-tie', x1: x, x2: x, y1: cy + 15, y2: height }, svg);
+    const targetStep = cl.steps.find((st) => st.status === 'failed') ?? cl.steps[0];
+    const cg = s(
+      'g',
+      {
+        class: 'sim-cluster',
+        'data-cluster-at': cl.at,
+        'data-step': targetStep.index,
+        tabindex: '0',
+        role: 'button',
+        'aria-label': c.t('step.simultaneousLabel', { at: fmtMs(cl.at), count: cl.steps.length }),
+      },
+      svg,
+    );
+    s('rect', { x: bx, y: cy, width: bw, height: 15, rx: 7 }, cg);
+    s('text', { x: bx + bw / 2, y: cy + 11, 'text-anchor': 'middle', text: badge }, cg);
+    tooltip(
+      cg,
+      [
+        c.t('step.simultaneousHeading', { at: fmtMs(cl.at), count: cl.steps.length }),
+        ...cl.steps.map((st) => stepTitle(st, m.tl.scenario?.file ?? null, c.t)),
+      ].join('\n'),
+    );
+    cg.addEventListener('keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter' || ke.key === ' ') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        callbacks.onFocusCluster(cl.at, targetStep.index);
+      }
+    });
+  });
+
+  items.forEach((it, i) => {
+    const y = clusterH + rows[i] * STEP_ROW + 4;
+    const bh = STEP_ROW - 6;
+    const chosen = it.st.index === c.state.step ? ' selected' : '';
+    const g = s(
+      'g',
+      {
+        class: `step st-${statusClass(it.st.status)}${chosen}`,
+        'data-step': it.st.index,
+        tabindex: '0',
+        role: 'button',
+        'aria-label': c.t('step.ariaLabel', {
+          index: it.st.index,
+          label: nonEmptyString(it.st.name) ?? String(it.st.kind),
+          status: c.statusWord(it.st.status),
+          at: fmtMs(it.start),
+        }),
+      },
+      svg,
+    );
+    g.addEventListener('keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter' || ke.key === ' ') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        callbacks.onFocusStep(it.st.index, { preserveZoom: true });
+      }
+    });
+    const x0 = scale.x(it.start);
+    const x1 = scale.x(it.end);
+    if (it.st.status === 'skipped') {
+      s('rect', { class: 'skipped', x: x0 - 5, y, width: 10, height: bh }, g);
+    } else if (it.point) {
+      s(
+        'path',
+        { class: 'marker', d: `M${x0} ${y} l6 ${bh / 2} l-6 ${bh / 2} l-6 ${-bh / 2} z` },
+        g,
+      );
+    } else {
+      s('rect', { class: 'bar', x: x0, y, width: x1 - x0, height: bh, rx: 3 }, g);
+      if (it.open)
+        s(
+          'path',
+          { class: 'open', d: `M${x1 - 7} ${y - 1} l7 ${bh / 2 + 1} l-7 ${bh / 2 + 1}` },
+          g,
+        );
+    }
+    if (isNum(it.st.at_ms) && it.st.at_ms !== it.start && it.st.status !== 'unfinished') {
+      const xa = scale.x(it.st.at_ms);
+      s('line', { class: 'decided', x1: xa, x2: xa, y1: y - 2, y2: y + bh + 2 }, g);
+    }
+    if (it.limit !== null) {
+      const xl = scale.x(it.limit);
+      s('line', { class: 'limit', x1, x2: xl, y1: y + bh / 2, y2: y + bh / 2 }, g);
+      s('line', { class: 'limit', x1: xl, x2: xl, y1: y + 2, y2: y + bh - 2 }, g);
+    }
+    if (it.inside && it.narrow) {
+      const visX0 = Math.max(0, x0);
+      const visX1 = Math.min(scale.width, x1);
+      s(
+        'text',
+        {
+          class: 'step-label',
+          x: (visX0 + visX1) / 2,
+          y: y + bh - 4,
+          'text-anchor': 'middle',
+          text: it.displayLabel,
+        },
+        g,
+      );
+    } else if (it.left) {
+      s(
+        'text',
+        {
+          class: 'step-label',
+          x: x0 - (it.point ? 8 : 5),
+          y: y + bh - 4,
+          'text-anchor': 'end',
+          text: it.displayLabel,
+        },
+        g,
+      );
+    } else {
+      const lx = it.point
+        ? Math.max(x0, 0) + 8
+        : it.inside
+          ? Math.max(x0, 0) + 5
+          : Math.min(scale.width, scale.x(it.limit ?? it.end)) + 5;
+      s(
+        'text',
+        {
+          class: 'step-label',
+          x: lx,
+          y: y + bh - 4,
+          text: it.displayLabel,
+        },
+        g,
+      );
+    }
+    const stName = nonEmptyString(it.st.name);
+    const stFrames = callStackFrames(it.st.call_stack, m.tl.scenario?.file ?? null, c.t);
+    const lines = [
+      stepTitle(it.st, m.tl.scenario?.file ?? null, c.t),
+      stName,
+      String(it.st.text ?? ''),
+      ...stFrames.map((fr) => `${c.t('failure.calledFrom')} ${fr}`),
+      c.t('step.times', {
+        start: fmtMs(it.st.start_ms),
+        decided: fmtMs(it.st.at_ms),
+        end: fmtMs(it.st.end_ms),
+      }),
+    ].filter((x): x is string => x !== null && x !== '');
+    if (it.st.message) lines.push(it.st.message);
+    if (typeof it.st.expect_skipped === 'string')
+      lines.push(c.t('step.expectSkipped', { why: it.st.expect_skipped }));
+    tooltip(g, lines.join('\n'));
+  });
+  commonFront(svg, m, scale, height);
+  return lane;
+}
+
+/** Compact severity marker/tick strip aligned to the chart's virtual-time X scale. */
+export function eventsLane(
+  c: TimelineContext,
+  m: TimelineModel,
+  scale: Scale,
+  onPin: PinCursorCallback,
+): HTMLElement {
+  const height = 24;
+  const head = h(
+    'div',
+    {},
+    h('strong', { text: c.t('events.stripLabel') }),
+    h('div', { class: 'readout small', id: 'cursor-events' }),
+  );
+  const { lane, svg } = laneShell(head, height, scale, 'ecu-events');
+  commonBack(svg, m, scale, height);
+  const visible = m.eventGroups.filter((grp) => grp.atMs >= scale.t0 && grp.atMs <= scale.t1);
+  let lastBadgeRight = -Infinity;
+  for (const grp of visible) {
+    const x = scale.x(grp.atMs);
+    const count = grp.events.length;
+    const label =
+      count > 1
+        ? c.t('events.clusterLabel', { at: fmtMs(grp.atMs), count })
+        : `${fmtMs(grp.atMs)} · ${grp.events[0].participant} [${grp.events[0].level}]: ${grp.events[0].text}`;
+    const g = s(
+      'g',
+      {
+        class: `ev-tick ev-${grp.severity}`,
+        'data-event-at': grp.atMs,
+        'data-testid': 'ecu-event-tick',
+        tabindex: '0',
+        role: 'button',
+        'aria-label': label,
+      },
+      svg,
+    );
+    s('line', { x1: x, x2: x, y1: 3, y2: height - 3 }, g);
+    if (count > 1) {
+      const badge = `×${count}`;
+      const bw = Math.max(20, estimateTextWidth(badge) + 7);
+      const bx = Math.min(Math.max(2, x - bw / 2), Math.max(2, scale.width - bw - 2));
+      if (bx >= lastBadgeRight + 2) {
+        lastBadgeRight = bx + bw;
+        s('rect', { class: 'ev-badge-bg', x: bx, y: 4, width: bw, height: 15, rx: 7 }, g);
+        s(
+          'text',
+          {
+            class: 'ev-badge-txt',
+            x: bx + bw / 2,
+            y: 14.5,
+            'text-anchor': 'middle',
+            text: badge,
+          },
+          g,
+        );
+      } else {
+        s('circle', { class: 'ev-dot', cx: x, cy: height / 2, r: 4 }, g);
+      }
+    } else {
+      s('circle', { class: 'ev-dot', cx: x, cy: height / 2, r: 3.5 }, g);
+    }
+    const tipLines = grp.events.map(
+      (ev) => `${fmtMs(ev.atMs)} · ${ev.participant} [${ev.level}]: ${ev.text}`,
+    );
+    tooltip(g, tipLines.join('\n'));
+    g.addEventListener('keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter' || ke.key === ' ') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        onPin(grp.atMs, { eventIndex: grp.events[0].index });
+      }
+    });
+  }
+  commonFront(svg, m, scale, height);
+  return lane;
+}
+
+export function variableLane(
+  c: TimelineContext,
+  m: TimelineModel,
+  v: VariableModel,
+  scale: Scale,
+  onRedraw: () => void,
+): HTMLElement {
+  const kind = laneKind(v);
+  const both = Boolean(v.written && v.sampled);
+  const strip = v.lines.length ? STRIP_HEIGHT : 0;
+  const bandCount = both ? 2 : 1;
+  const numberHeight = c.options.compact ? COMPACT_NUMBER_HEIGHT : LANE_NUMBER_HEIGHT;
+  const plotH = kind === 'number' ? numberHeight : BAND_HEIGHT * bandCount + 8;
+  const height = strip + plotH;
+  const info = v.info;
+  const range =
+    isNum(info.min) && isNum(info.max)
+      ? c.t('lane.range', { min: fmtNum(info.min), max: fmtNum(info.max) })
+      : null;
+  const meta = [
+    info.causality ?? null,
+    info.type,
+    info.unit || null,
+    range,
+    isNum(info.ecu_step_ms) ? c.t('lane.ecuStep', { ms: fmtMs(info.ecu_step_ms) }) : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const fit = defaultFit(v) !== c.state.fit.has(v.name);
+  const labels = c.options.labels;
+  const label =
+    labels &&
+    Object.prototype.hasOwnProperty.call(labels, v.name) &&
+    typeof labels[v.name] === 'string'
+      ? labels[v.name]
+      : null;
+  const readout = h('div', { class: 'readout small' });
+  const writtenEnd =
+    m.recordedTo ?? (v.written && v.written.t.length ? v.written.t[v.written.t.length - 1] : null);
+  // The legend names the states of the sent values that the lane has.
+  const writtenStates = new Set<PointState>();
+  if (v.written && v.written.notAppliedFrom !== null) {
+    for (let i = v.written.notAppliedFrom; i < v.written.t.length; i++)
+      writtenStates.add(pointState(v.written, i));
+    if (keptValue(v.written, writtenEnd)) writtenStates.add('held');
+  }
+  const [fitLo, fitHi] = kind === 'number' ? laneRange(v, true) : [0, 1];
+  const head = h(
+    'div',
+    {},
+    h(
+      'div',
+      { class: 'lane-head-top' },
+      h(
+        'div',
+        { class: 'lane-title' },
+        label ? h('span', { class: 'var-label', text: label }) : null,
+        h('code', {
+          class: `var-name${v.failing ? ' failing' : ''}`,
+          title: v.name,
+          text: v.name,
+        }),
+      ),
+      h('button', {
+        type: 'button',
+        class: 'lane-hide',
+        'aria-label': c.t('lane.hide', { name: v.name }),
+        title: c.t('lane.hide', { name: v.name }),
+        onclick: () => {
+          const ev = new CustomEvent('variablehide', {
+            detail: { variable: v.name },
+            bubbles: true,
+            cancelable: true,
+          });
+          c.host.dispatchEvent(ev);
+          if (!ev.defaultPrevented && c.options.variables === null) {
+            c.state.hiddenVars.add(v.name);
+            onRedraw();
+          }
+        },
+        text: '×',
+      }),
+    ),
+    h('div', { class: 'lane-meta muted small', title: meta, text: meta }),
+    h(
+      'div',
+      { class: 'legend small' },
+      v.written
+        ? h(
+            'span',
+            { class: 'key sent' },
+            c.t(both && kind !== 'number' ? 'legend.sentUpper' : 'legend.sent'),
+          )
+        : null,
+      v.sampled
+        ? h(
+            'span',
+            { class: 'key seen' },
+            c.t(both && kind !== 'number' ? 'legend.seenLower' : 'legend.seen'),
+          )
+        : null,
+      writtenStates.has('not-applied')
+        ? h('span', { class: 'key not-applied' }, c.t('legend.notApplied'))
+        : null,
+      writtenStates.has('not-known')
+        ? h('span', { class: 'key not-known' }, c.t('legend.notKnown'))
+        : null,
+      writtenStates.has('held') ? h('span', { class: 'key held' }, c.t('legend.held')) : null,
+      v.written && v.written.base ? h('span', { class: 'key base' }, c.t('legend.base')) : null,
+      kind === 'number' && isNum(info.min) && isNum(info.max)
+        ? h('button', {
+            type: 'button',
+            class: 'link',
+            'aria-pressed': fit ? 'true' : 'false',
+            title: fit
+              ? c.t('fit.toDeclared', { min: fmtNum(info.min), max: fmtNum(info.max) })
+              : c.t('fit.toValues', { min: fmtNum(fitLo), max: fmtNum(fitHi) }),
+            onclick: () => {
+              if (c.state.fit.has(v.name)) c.state.fit.delete(v.name);
+              else c.state.fit.add(v.name);
+              onRedraw();
+            },
+            text: fit ? c.t('fit.values') : c.t('fit.declared'),
+          })
+        : null,
+    ),
+    readout,
+    ...v.notes.map((n) => h('div', { class: 'note small', text: c.t('lane.note', { text: n }) })),
+  );
+  const { lane, svg } = laneShell(head, height, scale, v.failing ? 'failing' : '');
+  const hoverValue = h('span');
+  const hover = h(
+    'div',
+    { class: 'hover-readout small', 'aria-hidden': 'true' },
+    h('strong', { text: label ?? v.name }),
+    hoverValue,
+  );
+  svg.parentElement?.append(hover);
+  c.state.readouts.push({ el: readout, hoverValue, v });
+  svg.setAttribute('aria-label', c.t('lane.label', { name: label ?? v.name }));
+  commonBack(svg, m, scale, height);
+  if (strip) drawLines(c, svg, m, v, scale);
+  const area = { y0: strip + 4, y1: height - 4 };
+  for (const [source, gap] of Object.entries(v.gaps)) {
+    if (!gap) continue;
+    if (gap.before < scale.t0 || gap.from > scale.t1) continue;
+    const x0 = Math.max(0, scale.x(gap.from));
+    const x1 = Math.min(scale.width, scale.x(gap.before));
+    tooltip(
+      s(
+        'rect',
+        {
+          class: 'dropped',
+          x: x0,
+          y: area.y0,
+          width: Math.max(1, x1 - x0),
+          height: area.y1 - area.y0,
+        },
+        svg,
+      ),
+      c.t('lane.dropped', {
+        count: gap.dropped,
+        source,
+        from: fmtMs(gap.from),
+        to: fmtMs(gap.before),
+      }),
+    );
+  }
+  const sampledEnd = v.sampled ? (v.sampled.lastMs ?? m.recordedTo) : null;
+  if (kind === 'number') {
+    const [lo, hi] = laneRange(v, fit);
+    const y = (val: number) => area.y1 - ((val - lo) / (hi - lo || 1)) * (area.y1 - area.y0);
+    s('text', { class: 'range-label', x: 2, y: area.y0 + 9, text: fmtNum(hi) }, svg);
+    s('text', { class: 'range-label', x: 2, y: area.y1 - 2, text: fmtNum(lo) }, svg);
+    drawBandsNumber(c, svg, v, scale, y, area, lo, hi);
+    if (v.sampled)
+      drawNumberSeries(
+        c,
+        svg,
+        holdSegments(v.sampled, sampledEnd, v.gaps.sampled),
+        scale,
+        y,
+        'seen',
+      );
+    if (v.written) {
+      const segs = holdSegments(v.written, writtenEnd, v.gaps.written);
+      if (v.written.base) drawBase(svg, segs, scale, y);
+      drawNumberSeries(c, svg, segs, scale, y, 'sent');
+    }
+    drawMarks(
+      c,
+      svg,
+      v,
+      scale,
+      (val) => (isNum(val) ? y(Math.min(hi, Math.max(lo, val))) : (area.y0 + area.y1) / 2),
+      area,
+    );
+  } else {
+    const bands: [string, SeriesModel, number | null, SeriesGap | undefined][] = [];
+    if (v.written) bands.push(['sent', v.written, writtenEnd, v.gaps.written]);
+    if (v.sampled) bands.push(['seen', v.sampled, sampledEnd, v.gaps.sampled]);
+    // A write of the failed step has its mark with its words; its band does not say them again.
+    const marked = new Set(v.marks.filter((mk) => mk.kind === 'write').map((mk) => mk.at));
+    const condMarked = new Set(
+      v.marks.filter((mk) => mk.kind === 'condition' || mk.kind === 'compared').map((mk) => mk.at),
+    );
+    bands.forEach(([cls, series, end, gap], i) => {
+      const y0 = area.y0 + i * BAND_HEIGHT;
+      drawStateBand(
+        c,
+        svg,
+        mergeEqual(holdSegments(series, end, gap)),
+        scale,
+        y0,
+        BAND_HEIGHT - 4,
+        cls,
+        kind,
+        info,
+        cls === 'sent' ? marked : new Set(),
+        condMarked,
+      );
+    });
+    drawBandsState(c, svg, v, scale, area, info);
+    drawMarks(c, svg, v, scale, () => area.y0 + (BAND_HEIGHT - 4) / 2, area, m);
+  }
+  if (!v.written && !v.sampled && !v.notes.length) {
+    s('text', { class: 'empty-label', x: 6, y: height / 2 + 4, text: c.t('lane.noValues') }, svg);
+  }
+  commonFront(svg, m, scale, height);
+  return lane;
+}
+
+function drawLines(
+  c: TimelineContext,
+  svg: SVGElement,
+  m: TimelineModel,
+  v: VariableModel,
+  scale: Scale,
+): void {
+  for (const l of v.lines) {
+    if (!isNum(l.from_ms)) continue;
+    const known = knows(KNOWN.lineKind, l.kind);
+    const x0 = scale.x(l.from_ms);
+    const text = lineTitle(l, m.tl.scenario?.file ?? null, c.t);
+    const g = tooltip(s('g', { class: `line-mark line-${known ? l.kind : 'unknown'}` }, svg), text);
+    if (!known) {
+      s('line', { x1: x0, x2: x0, y1: 1, y2: STRIP_HEIGHT - 2 }, g);
+      if (isNum(l.to_ms))
+        s('line', { x1: scale.x(l.to_ms), x2: scale.x(l.to_ms), y1: 1, y2: STRIP_HEIGHT - 2 }, g);
+      continue;
+    }
+    if (l.kind === 'set') {
+      s('path', { d: `M${x0} 2 l4 4 l-4 4 l-4 -4 z` }, g);
+      continue;
+    }
+    let end = l.kind === 'dither' ? (l.until ?? m.domain[1]) : isNum(l.to_ms) ? l.to_ms : l.from_ms;
+    if (isNum(l.stopped_at_ms)) end = Math.min(end, l.stopped_at_ms);
+    if (l.kind === 'dither' && !l.shape) {
+      s('path', { d: `M${x0 - 3} 3 l6 6 m0 -6 l-6 6` }, g);
+      continue;
+    }
+    const x1 = scale.x(end);
+    s('rect', { x: x0, y: 2, width: Math.max(2, x1 - x0), height: STRIP_HEIGHT - 5, rx: 2 }, g);
+    const label =
+      l.shape && typeof l.shape.type === 'string'
+        ? `${l.kind === 'dither' ? 'dither ' : ''}${l.shape.type}`
+        : l.kind;
+    if (x1 - x0 > label.length * 6 + 6)
+      s('text', { x: Math.max(x0, 0) + 3, y: STRIP_HEIGHT - 4, text: label }, g);
+  }
+}
+
+/** The title of a segment of a series, by its state (the same words as the read-out and the writes table). */
+const STATE_TITLES: Record<string, string> = {
+  'not-applied': 'state.notApplied',
+  'not-known': 'state.notKnown',
+  held: 'state.held',
+};
+
+function drawNumberSeries(
+  c: TimelineContext,
+  svg: SVGElement,
+  segs: readonly HoldSegment[],
+  scale: Scale,
+  y: (val: number) => number,
+  cls: string,
+): void {
+  const stateTitle = (st: string) => c.t(STATE_TITLES[st]);
+  const shown = decimate(segs, scale);
+  const groups: Record<string, string[]> = {
+    main: [],
+    'not-applied': [],
+    'not-known': [],
+    held: [],
+  };
+  let prev: { key: string; x: number; y: number } | null = null;
+  for (const seg of shown) {
+    const key = Object.prototype.hasOwnProperty.call(groups, seg.state) ? seg.state : 'main';
+    if (!isNum(seg.v)) {
+      prev = null;
+      continue;
+    }
+    const x0 = scale.x(seg.from);
+    const x1 = scale.x(seg.to);
+    let d = '';
+    if (prev && prev.key === key && Math.abs(prev.x - x0) < 0.5)
+      d += `M${x0} ${prev.y}L${x0} ${y(seg.v)}`;
+    if (seg.min !== seg.max && isNum(seg.min) && isNum(seg.max))
+      d += `M${x0} ${y(seg.min)}L${x0} ${y(seg.max)}`;
+    d += `M${x0} ${y(seg.v)}L${Math.max(x1, x0 + 0.5)} ${y(seg.v)}`;
+    groups[key].push(d);
+    prev = seg.state === 'alone' ? null : { key, x: x1, y: y(seg.v) };
+    if (seg.state === 'alone' || unapplied(seg.state)) {
+      const pt = s(
+        'circle',
+        { class: `pt ${cls} ${seg.state}`, cx: x0, cy: y(seg.v), r: 2.5 },
+        svg,
+      );
+      if (unapplied(seg.state))
+        tooltip(
+          pt,
+          c.t('state.at', {
+            title: stateTitle(seg.state),
+            value: fmtValue(seg.v),
+            at: fmtMs(seg.from),
+          }),
+        );
+    }
+  }
+  if (groups['main'].length) s('path', { class: `series ${cls}`, d: groups['main'].join('') }, svg);
+  for (const key of ['held', 'not-applied', 'not-known']) {
+    if (groups[key].length)
+      tooltip(
+        s('path', { class: `series ${cls} ${key}`, d: groups[key].join('') }, svg),
+        stateTitle(key),
+      );
+  }
+}
+
+function drawBase(
+  svg: SVGElement,
+  segs: readonly HoldSegment[],
+  scale: Scale,
+  y: (val: number) => number,
+): void {
+  const d = decimate(segs, scale)
+    .filter((seg) => isNum(seg.base) && seg.state !== 'held')
+    .map(
+      (seg) =>
+        `M${scale.x(seg.from)} ${y(seg.base as number)}L${Math.max(scale.x(seg.to), scale.x(seg.from) + 0.5)} ${y(seg.base as number)}`,
+    )
+    .join('');
+  if (d) s('path', { class: 'series base', d }, svg);
+}
+
+function drawStateBand(
+  c: TimelineContext,
+  svg: SVGElement,
+  segs: readonly HoldSegment[],
+  scale: Scale,
+  y0: number,
+  height: number,
+  cls: string,
+  kind: 'bool' | 'enum',
+  info: RawVariable,
+  marked: Set<number | null>,
+  condMarked: Set<number | null>,
+): void {
+  const stateTitle = (st: string) => c.t(STATE_TITLES[st]);
+  let before: { from: number; y: number; x1: number } | null = null;
+  for (const { seg, y, height: rh } of stateBandLayout(decimate(segs, scale), y0, height)) {
+    // A value that is not of the variable's type is not drawn (the lane's note names it).
+    if (seg.v === undefined) continue;
+    let x0 = Math.max(-1, scale.x(seg.from));
+    // Points of one time (a write sent after one that was refused) go side by side in the order sent, so that
+    // a later one does not cover the one before, and past the mark of a failed write at that time (10 px wide).
+    if (before && before.y === y && before.from === seg.from)
+      x0 = Math.max(x0, before.x1, marked.has(seg.from) ? scale.x(seg.from) + 6 : -Infinity);
+    const x1 = Math.min(scale.width + 1, scale.x(seg.to));
+    // A point at the end of the record (or alone in a gap) still gets a visible width.
+    const w = Math.max(seg.to === seg.from || unapplied(seg.state) ? 3 : 0.5, x1 - x0);
+    before = { from: seg.from, y, x1: x0 + w };
+    let fillCls: string;
+    if (seg.v === null) fillCls = 'null';
+    else if (seg.min !== seg.max) fillCls = 'mixed';
+    else if (kind === 'bool') fillCls = seg.v ? 'true' : 'false';
+    else fillCls = `e${Math.abs(Number(seg.v)) % 3}`;
+    const r = s(
+      'rect',
+      { class: `state ${cls} ${seg.state} v-${fillCls}`, x: x0, y, width: w, height: rh },
+      svg,
+    );
+    const value = fmtValue(seg.v, info);
+    tooltip(
+      r,
+      seg.state === 'held'
+        ? c.t('state.fromTo', {
+            title: stateTitle('held'),
+            value,
+            from: fmtMs(seg.from),
+            to: fmtMs(seg.to),
+          })
+        : unapplied(seg.state)
+          ? c.t('state.at', { title: stateTitle(seg.state), value, at: fmtMs(seg.from) })
+          : c.t('state.from', { value, from: fmtMs(seg.from) }),
+    );
+    if (seg.state === 'held' || (unapplied(seg.state) && marked.has(seg.from))) continue;
+    const textVal = fillCls === 'mixed' ? '…' : value;
+    const name =
+      kind === 'enum' && info && Array.isArray(info.items)
+        ? (info.items.find((i) => i && i.value === seg.v)?.name ?? textVal)
+        : textVal;
+    const suffixMap: Record<string, string> = {
+      'not-applied': c.t('state.notAppliedSuffix'),
+      'not-known': c.t('state.notKnownSuffix'),
+    };
+    const said = suffixMap[seg.state];
+    const label = said && w > (name + said).length * 6.5 + 6 ? name + said : name;
+    if (w > label.length * 6.5 + 6) {
+      s(
+        'text',
+        {
+          class: `state-label ${seg.state}`,
+          x: Math.max(x0, 0) + 3,
+          y: y + rh - 6,
+          text: label,
+        },
+        svg,
+      );
+    } else if (
+      seg.from === seg.to &&
+      !unapplied(seg.state) &&
+      seg.state !== 'alone' &&
+      x0 >= 0 &&
+      x0 <= scale.width
+    ) {
+      // End-edge transition (e.g. bool/enum flips at recorded_to_ms): draw a crisp marker;
+      // suppress the duplicate black label if a failure condition mark already labels this timestamp.
+      s('line', { class: 'state-edge-tick', x1: x0, x2: x0, y1: y, y2: y + rh }, svg);
+      if (!condMarked || !condMarked.has(seg.from)) {
+        const edgeText = `→ ${name}`;
+        const edgeW = estimateTextWidth(edgeText) + 6;
+        const placeLeft = x0 + edgeW + 4 > scale.width;
+        s(
+          'text',
+          {
+            class: 'state-edge-label',
+            x: placeLeft ? x0 - 4 : x0 + 4,
+            y: y + rh - 5,
+            'text-anchor': placeLeft ? 'end' : 'start',
+            text: edgeText,
+          },
+          svg,
+        );
+      }
+    }
+  }
+}
+
+/** Green for a condition that held, red for the one that failed; grey when its step was not decided by it. */
+function bandClass(b: WatchBand): string {
+  return b.failed ? 'bad' : b.status === 'passed' ? 'ok' : 'neutral';
+}
+
+function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string {
+  const range =
+    b.mode === 'at'
+      ? c.t('band.at', { at: fmtMs(b.from) })
+      : c.t('band.range', { from: fmtMs(b.from), to: fmtMs(b.until) });
+  const limit =
+    b.limit !== null && b.limit !== b.to ? c.t('band.limit', { limit: fmtMs(b.limit) }) : '';
+  const result = b.failed
+    ? c.t('band.didNotHold')
+    : b.status === 'passed'
+      ? c.t('band.held')
+      : c.t('band.stepStatus', { status: c.statusWord(b.status) });
+  return c.t('band.title', {
+    step: b.step,
+    mode: b.mode,
+    compare: compareText(b.compare, info, c.t),
+    range,
+    limit,
+    result,
+  });
+}
+
+function drawBandsNumber(
+  c: TimelineContext,
+  svg: SVGElement,
+  v: VariableModel,
+  scale: Scale,
+  y: (val: number) => number,
+  area: { y0: number; y1: number },
+  lo: number,
+  hi: number,
+): void {
+  const clampY = (val: number) => y(Math.min(hi, Math.max(lo, val)));
+  for (const b of v.bands) {
+    const bandEnd = b.limit !== null ? Math.max(b.to, b.limit) : b.to;
+    if (bandEnd < scale.t0 || b.from > scale.t1) continue;
+    const x0 = scale.x(b.from);
+    const x1 = Math.max(scale.x(b.to), x0 + 3);
+    const g = tooltip(s('g', { class: `band ${bandClass(b)}` }, svg), bandTitle(c, b, v.info));
+    const slices = Array.isArray(b.slices) ? b.slices : [];
+    for (const sl of slices) {
+      if (sl.discrete || sl.to < scale.t0 || sl.from > scale.t1) continue;
+      const sx0 = scale.x(sl.from);
+      const minW = sl.to === sl.from || slices.length === 1 ? 3 : 0.5;
+      const sx1 = Math.max(scale.x(sl.to), sx0 + minW);
+      const target = b.dynamic
+        ? tooltip(
+            s('g', { class: 'band-slice' }, g),
+            c.t('band.sliceRange', {
+              compare: compareText(sl.resolved, v.info, c.t),
+              from: fmtMs(sl.from),
+              to: fmtMs(sl.to),
+            }),
+          )
+        : g;
+      if (sl.hasBound) {
+        let top: number;
+        let bottom: number;
+        if (sl.lo === sl.hi) {
+          const cy = clampY(sl.lo);
+          [top, bottom] = [cy - 2, cy + 2];
+        } else {
+          top = sl.hi === Infinity ? area.y0 : clampY(sl.hi);
+          bottom = sl.lo === -Infinity ? area.y1 : clampY(sl.lo);
+        }
+        s(
+          'rect',
+          {
+            class: 'allowed',
+            x: sx0,
+            y: top,
+            width: sx1 - sx0,
+            height: Math.max(2, bottom - top),
+          },
+          target,
+        );
+      }
+      const drawn = new Set<string>();
+      const drawLine = (val: number, ne: boolean) => {
+        const key = `${ne ? 'ne' : 'th'}:${val}`;
+        if (drawn.has(key)) return;
+        drawn.add(key);
+        const ty = clampY(val);
+        s(
+          'line',
+          { class: `threshold${ne ? ' ne' : ''}`, x1: sx0, x2: sx1, y1: ty, y2: ty },
+          target,
+        );
+      };
+      for (const r of sl.resolved) {
+        if (!isNum(r.value)) continue;
+        if (r.op === 'ne') drawLine(r.value, true);
+        else if (r.op === 'eq') drawLine(r.value, false);
+        else if (r.op === 'near') {
+          if (r.value >= sl.lo && r.value <= sl.hi) drawLine(r.value, false);
+        } else if (r.op === 'ge' || r.op === 'gt') {
+          if (r.value === sl.lo) drawLine(sl.lo, false);
+        } else if (r.op === 'le' || r.op === 'lt') {
+          if (r.value === sl.hi) drawLine(sl.hi, false);
+        }
+      }
+    }
+    if (b.limit !== null && b.limit > b.to) {
+      const xl = scale.x(b.limit);
+      const limitVal = isNum(b.limitValue)
+        ? b.limitValue
+        : isNum(b.compare[0] && b.compare[0].value)
+          ? (b.compare[0].value as number)
+          : null;
+      const ty = limitVal !== null ? clampY(limitVal) : (area.y0 + area.y1) / 2;
+      s('line', { class: 'threshold limit', x1, x2: xl, y1: ty, y2: ty }, g);
+    }
+  }
+}
+
+function drawBandsState(
+  c: TimelineContext,
+  svg: SVGElement,
+  v: VariableModel,
+  scale: Scale,
+  area: { y0: number; y1: number },
+  info: RawVariable,
+): void {
+  for (const b of v.bands) {
+    if (b.to < scale.t0 || b.from > scale.t1) continue;
+    const g = tooltip(s('g', { class: `band ${bandClass(b)}` }, svg), bandTitle(c, b, info));
+    const slices = Array.isArray(b.slices) ? b.slices : [];
+    if (!b.dynamic) {
+      if (!slices.length) continue;
+      const x0 = scale.x(b.from);
+      const x1 = Math.max(scale.x(b.to), x0 + 3);
+      s(
+        'rect',
+        {
+          class: 'expect-box',
+          x: x0,
+          y: area.y0 - 2,
+          width: x1 - x0,
+          height: area.y1 - area.y0 + 4,
+        },
+        g,
+      );
+      const textVal = c.t('band.expect', { compare: compareText(b.compare, info, c.t) });
+      if (x1 - x0 > textVal.length * 6 + 4)
+        s('text', { class: 'expect-label', x: x0 + 3, y: area.y1 - 1, text: textVal }, g);
+      continue;
+    }
+    for (const sl of slices) {
+      if (sl.to < scale.t0 || sl.from > scale.t1) continue;
+      const sx0 = scale.x(sl.from);
+      const minW = sl.to === sl.from || slices.length === 1 ? 3 : 1;
+      const sx1 = Math.max(scale.x(sl.to), sx0 + minW);
+      const resolvedText = compareText(sl.resolved, info, c.t);
+      const sg = tooltip(
+        s('g', { class: 'band-slice' }, g),
+        c.t('band.sliceRange', {
+          compare: resolvedText,
+          from: fmtMs(sl.from),
+          to: fmtMs(sl.to),
+        }),
+      );
+      s(
+        'rect',
+        {
+          class: 'expect-box dynamic',
+          x: sx0,
+          y: area.y0 - 2,
+          width: sx1 - sx0,
+          height: area.y1 - area.y0 + 4,
+        },
+        sg,
+      );
+      const label = c.t('band.expect', { compare: resolvedText });
+      if (sx1 - sx0 > label.length * 6 + 4)
+        s('text', { class: 'expect-label', x: sx0 + 3, y: area.y1 - 1, text: label }, sg);
+      else if (sx1 - sx0 > resolvedText.length * 6 + 4)
+        s('text', { class: 'expect-label', x: sx0 + 3, y: area.y1 - 1, text: resolvedText }, sg);
+    }
+  }
+}
+
+function drawMarks(
+  c: TimelineContext,
+  svg: SVGElement,
+  v: VariableModel,
+  scale: Scale,
+  yOf: (val: ScalarValue) => number,
+  area: { y0: number; y1: number },
+  m?: TimelineModel,
+): void {
+  const discrete = laneKind(v) !== 'number';
+  for (const mk of v.marks) {
+    if (!isNum(mk.at) || mk.at < scale.t0 || mk.at > scale.t1) continue;
+    const x = scale.x(mk.at);
+    const cy = yOf(mk.value);
+    if (mk.kind === 'condition') {
+      const g = tooltip(
+        s('g', { class: 'mark bad' }, svg),
+        mk.text === null
+          ? c.t('mark.noValueAt', { at: fmtMs(mk.at) })
+          : c.t('mark.was', { value: mk.text, at: fmtMs(mk.at) }),
+      );
+      s('circle', { cx: x, cy, r: 5 }, g);
+      const endEdgeFlip =
+        discrete &&
+        m &&
+        m.recordedTo === mk.at &&
+        v.sampled &&
+        v.sampled.t.length > 0 &&
+        v.sampled.t[v.sampled.t.length - 1] === mk.at;
+      const baseLabel = mk.text === null ? c.t('mark.noValue') : mk.text;
+      const label = endEdgeFlip && mk.text !== null ? `→ ${baseLabel}` : baseLabel;
+      const left = x + estimateTextWidth(label) + 12 > scale.width;
+      s(
+        'text',
+        {
+          class: endEdgeFlip ? 'state-edge-label' : null,
+          x: left ? x - 8 : x + 8,
+          y: Math.max(area.y0 + 10, cy - 4),
+          'text-anchor': left ? 'end' : 'start',
+          text: label,
+        },
+        g,
+      );
+    } else if (mk.kind === 'compared') {
+      const g = tooltip(
+        s('g', { class: 'mark bad compared' }, svg),
+        mk.text === null
+          ? c.t('mark.comparedNoValueAt', { at: fmtMs(mk.at), variable: mk.against ?? '?' })
+          : c.t('mark.comparedWas', {
+              value: mk.text,
+              at: fmtMs(mk.at),
+              variable: mk.against ?? '?',
+            }),
+      );
+      s('path', { d: `M${x} ${cy - 6} l6 6 l-6 6 l-6 -6 z` }, g);
+      const label = mk.text === null ? c.t('mark.noValue') : mk.text;
+      const left = x + label.length * 6.5 + 10 > scale.width;
+      s(
+        'text',
+        {
+          x: left ? x - 9 : x + 9,
+          y: Math.max(area.y0 + 10, cy - 4),
+          'text-anchor': left ? 'end' : 'start',
+          text: label,
+        },
+        g,
+      );
+    } else {
+      const cls = mk.applied === true ? 'ok' : mk.applied === false ? 'bad' : 'warn';
+      const word =
+        mk.applied === true
+          ? c.t('mark.applied')
+          : mk.applied === false
+            ? mk.sent === false
+              ? c.t('mark.notSent')
+              : c.t('mark.notApplied')
+            : c.t('mark.notKnownWhether');
+      const g = tooltip(
+        s('g', { class: `mark write ${cls}${mk.cause ? ' cause' : ''}` }, svg),
+        c.t('mark.write', {
+          value: fmtValue(mk.value, v.info, true),
+          at: fmtMs(mk.at),
+          word,
+          cause: mk.cause ? c.t('mark.cause') : '',
+        }),
+      );
+      s('rect', { x: x - 5, y: cy - 5, width: 10, height: 10, rx: 2 }, g);
+      s(
+        'text',
+        {
+          class: 'glyph',
+          x,
+          y: cy + 4,
+          'text-anchor': 'middle',
+          text: mk.applied === true ? '✓' : mk.applied === false ? '✗' : '?',
+        },
+        g,
+      );
+      const label = c.t('mark.label', {
+        value: fmtValue(mk.value, v.info),
+        word: mk.applied === null ? c.t('mark.notKnown') : word,
+      });
+      const left = x + label.length * 6.5 + 10 > scale.width;
+      s(
+        'text',
+        {
+          x: left ? x - 9 : x + 9,
+          y: Math.max(area.y0 + 10, cy - 6),
+          'text-anchor': left ? 'end' : 'start',
+          text: label,
+        },
+        g,
+      );
+    }
+  }
+}
