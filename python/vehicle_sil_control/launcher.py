@@ -214,6 +214,7 @@ class Launch:
 
     @property
     def command(self) -> List[str]:
+        """Command-line argv used to start the launcher child process."""
         return self._serve.command
 
     @property
@@ -224,15 +225,18 @@ class Launch:
 
     @property
     def result(self) -> Optional[dict]:
+        """The settled run result dict once the `result` event has arrived, or `None`."""
         with self._events_lock:
             return self._result
 
     @property
     def bad_lines(self) -> List[bytes]:
+        """Raw non-JSON stdout lines skipped while reading Events v4."""
         return self._serve.bad_lines
 
     @property
     def stderr_text(self) -> str:
+        """Captured stderr output (when `stderr=subprocess.PIPE` was passed)."""
         return self._serve.stderr_text
 
     def wait_for_event(self, event: str, timeout: float = 60.0, after: Optional[Mapping] = None, **keys) -> dict:
@@ -254,16 +258,17 @@ class Launch:
                     ):
                         return e
                 settled = result_event or self._run._result_event
+                keys_suffix = f" {keys}" if keys else ""
                 if settled is not None or self._serve._ended:
                     if settled is not None:
                         why = _why(settled)
                     else:
                         why = f"its events ended{self._serve._exit_context_locked()}"
-                    raise LaunchError(f"vehicle_sil_launch wrote no {event} event {keys or ''}: {why}")
+                    raise LaunchError(f"vehicle_sil_launch wrote no {event} event{keys_suffix}: {why}")
                 self._serve._check_not_reader_thread(f"Launch.wait_for_event({event!r})")
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    raise LaunchError(f"no {event} event {keys or ''} within {timeout} s")
+                    raise LaunchError(f"no {event} event{keys_suffix} within {timeout} s")
                 self._serve._changed.wait(left)
 
     @property
@@ -324,6 +329,7 @@ class Launch:
 
     @property
     def returncode(self) -> Optional[int]:
+        """Launcher child process exit code, or `None` if still running."""
         return self._serve.returncode
 
     def __enter__(self) -> "Launch":

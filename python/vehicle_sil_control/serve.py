@@ -264,15 +264,18 @@ class RunHandle:
 
     @property
     def id(self) -> str:
+        """Unique ID of this run (as reported in `run_start` and used for `Control(run=...)`)."""
         return self._id
 
     @property
     def result_event(self) -> Optional[dict]:
+        """The full Events v4 `result` event dict once the run finishes, or `None`."""
         with self._serve._changed:
             return self._result_event
 
     @property
     def events(self) -> List[dict]:
+        """All Events v4 events recorded for this run so far, as dicts."""
         with self._serve._changed:
             return list(self._events)
 
@@ -299,16 +302,17 @@ class RunHandle:
                         and all(e.get(k) == v for k, v in keys.items())
                     ):
                         return e
+                keys_suffix = f" {keys}" if keys else ""
                 if self._result_event is not None or self._serve._ended:
                     if self._result_event is not None:
                         why = _why(self._result_event)
                     else:
                         why = f"its events ended{self._serve._exit_context_locked()}"
-                    raise ServeError(f"run {self._id} wrote no {event} event {keys or ''}: {why}")
+                    raise ServeError(f"run {self._id} wrote no {event} event{keys_suffix}: {why}")
                 self._serve._check_not_reader_thread(f"RunHandle.wait_for_event({event!r})")
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    raise ServeError(f"run {self._id}: no {event} event {keys or ''} within {timeout} s")
+                    raise ServeError(f"run {self._id}: no {event} event{keys_suffix} within {timeout} s")
                 self._serve._changed.wait(left)
 
     @property
@@ -694,10 +698,12 @@ class Serve:
 
     @property
     def process(self) -> subprocess.Popen:
+        """The underlying `subprocess.Popen` child process."""
         return self._process
 
     @property
     def bad_lines(self) -> List[bytes]:
+        """Raw non-JSON stdout lines skipped while reading Events v4."""
         with self._changed:
             return list(self._bad_lines)
 
@@ -716,10 +722,12 @@ class Serve:
 
     @property
     def hello(self) -> dict:
+        """The initial Events v4 `hello` event dict (waits for it if `wait_ready=False`)."""
         return self._wait_hello(timeout=30.0)
 
     @property
     def instance(self) -> str:
+        """The launcher instance ID from the `hello` event."""
         hello = self._wait_hello(timeout=30.0)
         if not hello or "launcher" not in hello:
             raise ServeError("hello event has no launcher instance ID")
@@ -727,19 +735,23 @@ class Serve:
 
     @property
     def latest_status(self) -> Optional[dict]:
+        """Most recent `ExecutionStatus` dict seen from the launcher, or `None`."""
         with self._changed:
             return dict(self._latest_status) if self._latest_status is not None else None
 
     @property
     def pid(self) -> int:
+        """The child launcher process PID."""
         return self._process.pid
 
     @property
     def returncode(self) -> Optional[int]:
+        """Launcher child process exit code, or `None` if still running."""
         return self._process.poll()
 
     @property
     def stderr_text(self) -> str:
+        """Captured stderr output (when `stderr=subprocess.PIPE` was passed)."""
         with self._changed:
             return "".join(self._stderr_chunks)
 
