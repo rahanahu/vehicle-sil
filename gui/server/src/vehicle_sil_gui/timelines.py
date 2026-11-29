@@ -50,11 +50,13 @@ def written_whole(result: object) -> bool:
         isinstance(f, dict) and f.get("code") == "timeline-write" for f in findings))
 
 
-def candidates() -> tuple[Path, Path]:
+def candidates() -> tuple[Path, ...]:
     """Where the timeline page files are looked for: packaged with this module (vehicle_sil_gui/timeline), else
     build/gui-timeline of the repository, when this module runs from the repository's source tree."""
     here = Path(__file__).resolve().parent
-    return here / "timeline", here.parents[3] / "build" / "gui-timeline"
+    if len(here.parents) > 3:
+        return here / "timeline", here.parents[3] / "build" / "gui-timeline"
+    return (here / "timeline",)
 
 
 def find_page_dir() -> Path | None:
@@ -66,11 +68,15 @@ def find_page_dir() -> Path | None:
 
 
 def missing_message(*, where: bool = False) -> str:
-    """What to do when find_page_dir() is None. `where` adds the two directories that were searched: for the server's
+    """What to do when find_page_dir() is None. `where` adds the directories that were searched: for the server's
     own log only, never for an answer over HTTP (timeline/ needs no token, and the paths name this computer's
     directories)."""
     names = ", ".join(dict.fromkeys(name for name, _ in PAGE_FILES.values()))
-    found = f"is in neither {' nor '.join(map(str, candidates()))}" if where else "is not in this GUI server"
+    if where:
+        dirs = candidates()
+        found = f"is in neither {' nor '.join(map(str, dirs))}" if len(dirs) > 1 else f"is not in {dirs[0]}"
+    else:
+        found = "is not in this GUI server"
     return (f"the timeline page ({names}) {found}: in the repository, run `{BUILD_COMMAND}` in gui/web; "
             "in the tools archive, unpack it again")
 

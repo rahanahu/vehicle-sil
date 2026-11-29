@@ -567,7 +567,7 @@ describe('RunPage', () => {
     await advance(BATCH_MS);
     TestBed.tick();
     expect(input.value).toBe('321');
-    const otherSession = structuredClone(server('ws-pass')[49]) as {
+    const otherSession = structuredClone(server('ws-pass').at(-1)) as {
       stream_seq?: number;
       session: { id: string };
     };
@@ -700,7 +700,10 @@ describe('RunPage', () => {
         input.dispatchEvent(new Event('input'));
         TestBed.tick();
       }
-      fake.last().send(server('ws-pass')[8]);
+      const passCheckEvent = server('ws-pass').find(
+        (m) => (m as { type?: string; event?: { event?: string } }).event?.event === 'check',
+      );
+      fake.last().send(passCheckEvent);
       await advance(BATCH_MS);
       TestBed.tick();
       expect(input.value).toBe(mode === 'untouched' ? '1000' : mode === 'edit-now' ? '250' : '');
@@ -726,7 +729,11 @@ describe('RunPage', () => {
     await advance(BATCH_MS);
     TestBed.tick();
     expect(input.value).toBe('');
-    const check = structuredClone(server('ws-pass')[8]) as {
+    const check = structuredClone(
+      server('ws-pass').find(
+        (m) => (m as { type?: string; event?: { event?: string } }).event?.event === 'check',
+      ),
+    ) as {
       stream_seq?: number;
       run_id: string;
       event: { check: { stop_at_ms: number } };

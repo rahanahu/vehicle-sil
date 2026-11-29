@@ -47,7 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_SUFFIXES = (".cpp", ".hpp", ".py", ".ts")
-EXCLUDED_PREFIXES = ("gui/server/tests/recordings/", "gui/protocol/examples/")
+EXCLUDED_PREFIXES = ("gui/server/tests/recordings/",)
 GH_COMMAND = ["gh"]  # the tests replace it
 GH_FIELDS = "number,state,mergedAt,baseRefName,headRefName,headRefOid"
 PR_KEYS = set(GH_FIELDS.split(","))

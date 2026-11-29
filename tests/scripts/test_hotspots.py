@@ -343,13 +343,13 @@ class HotspotsTest(unittest.TestCase):
         _, text = self.run_tool("f.cpp", "--gh-limit", "0", prs=[])
         self.assertIn("PR list cut at 0", text)
 
-    def test_directories_are_expanded_headers_count_and_gui_examples_are_left_out(self):
+    def test_directories_are_expanded_headers_count_and_gui_recordings_are_left_out(self):
         self.repo.commit({"libs/a/big.hpp": lines(1600), "libs/a/note.md": "n\n", "libs/b/x.cpp": lines(3),
-                          "gui/protocol/examples/e.ts": lines(3)}, date=iso(9))
+                          "gui/server/tests/recordings/e.ts": lines(3)}, date=iso(9))
         data, _ = self.run_tool("libs", "gui")
         self.assertEqual(sorted(f["path"] for f in data["files"]), ["libs/a/big.hpp", "libs/b/x.cpp"])
         self.assertEqual(self.file(data, "libs/a/big.hpp")["signals"], ["size"])
-        self.assertEqual(data["excluded_files"], ["gui/protocol/examples/e.ts"])
+        self.assertEqual(data["excluded_files"], ["gui/server/tests/recordings/e.ts"])
 
     def test_a_path_that_is_not_in_head_is_named(self):
         self.repo.commit({"libs/a/x.cpp": lines(3)})

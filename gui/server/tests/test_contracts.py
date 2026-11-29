@@ -21,7 +21,6 @@ from vehicle_sil_gui.source import ListSample, OperationInfo, PeerInfo, TargetIn
 from vehicle_sil_gui.variables import Limits as VariableLimits, Rejected, Variables, Watch, check_watch
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-EXAMPLES_DIR = REPOSITORY / "gui" / "protocol" / "examples"
 
 
 # ------------------------------------------------------------ Strict coercion & numeric bounds
@@ -405,50 +404,205 @@ def test_protocol_v4_input_compatibility_preserved() -> None:
         C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": None})
 
 
-# ------------------------------------------------------------ All captured protocol examples & ErrorCode catalog
+# ------------------------------------------------------------ In-memory contract round-trip & ErrorCode catalog
 
 
-def test_all_captured_protocol_examples_validate_against_typed_models() -> None:
+def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
+    assert len(specs) == 17
     http_resp_models = {
-        (spec.method, spec.path.lstrip("/")): spec.response_model
+        (spec.method, spec.path): spec.response_model
         for spec in specs
         if spec.response_model is not None
     }
     http_req_models = {
-        (spec.method, spec.path.lstrip("/")): spec.request_model
+        (spec.method, spec.path): spec.request_model
         for spec in specs
         if spec.request_model is not None
     }
-    examples = sorted(EXAMPLES_DIR.glob("*.json"))
-    assert len(examples) >= 60
+
+    ok_allow = {"ok": True, "reason": None, "message": None}
+    allowed = {"start": ok_allow, "stop": ok_allow, "force": ok_allow, "save": {**ok_allow, "caution": None}}
+    runtime_status = {"mode": "hot", "state": "ready", "config": "simulation.yaml", "reason": None, "message": None}
+    variables_summary = {
+        "state": "ready",
+        "reason": None,
+        "peers": [{
+            "name": "Engine",
+            "connected": True,
+            "variables": [{
+                "name": "engine.demand", "type": "real", "role": "input", "writable": True, "builtin": False,
+                "unit": "%", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
+                "availability": "active",
+            }],
+        }],
+        "peers_omitted": 0,
+        "variables_omitted": 0,
+        "operations": [],
+        "operations_from_seq": 0,
+        "operations_open_omitted": 0,
+    }
+    check_payload = {
+        "vehicle_sil_check": 1, "vehicle_sil": "0.1.0", "file": "simulation.yaml", "result": "passed",
+        "strict": False, "errors": 0, "warnings": 0, "notes": 0, "stop_at_ms": None, "time_step_ms": 5,
+        "participants": [], "networks": [], "findings": [], "scenario": None,
+    }
+    session_summary = {
+        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "disable": [], "manual": [], "speed": 1,
+        "start_paused": False, "started_at": "2026-01-01T00:00:00.000Z", "ended_at": None, "state": "running",
+        "launcher": {"pid": 10001, "running": True, "exit_code": None, "signal": None, "silent_s": None,
+                     "mode": "cold", "process_alive": True},
+        "stop": "none", "phase": "running", "last_seq": 2, "last_t_ms": 20,
+        "time": {"event": "time", "seq": 2, "t_ms": 20, "sim_ms": 0, "actual_speed": None,
+                 "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "late_ms": 0},
+        "check": check_payload, "registry": {"event": "registry", "seq": 1, "t_ms": 10, "uri": "silkit://127.0.0.1:8501"},
+        "participants": [], "participants_omitted": 0, "findings": [], "findings_omitted": 0, "result": None, "log": {},
+        "problems": [], "problems_omitted": 0, "variables": variables_summary, "scenario": None,
+        "last_command": None, "launcher_state": None, "allowed": allowed,
+    }
+    stamp = "a" * 64
+
+    http_responses: dict[tuple[str, str], dict] = {
+        ("GET", "/api/app"): {
+            "vehicle_sil_gui": 4, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
+            "initial_file": None,
+            "launcher": {"path": "/path/to/vehicle_sil_launch", "usable": True, "problems": [],
+                         "version": {"vehicle_sil_launch": 1, "vehicle_sil": "0.1.0",
+                                     "formats": {"check": 1, "run": 2, "events": 4}, "features": ["events"]}},
+            "variables": {"available": True, "reason": None},
+            "limits": {
+                "log_lines_per_source": 2000, "check_timeout_s": 120, "speed_min": 1e-6, "speed_max": 1000000.0,
+                "step_ms_max": 1000000000000, "watches": 16, "watch_variables": 2000, "watch_period_ms_min": 20,
+                "watch_period_ms_max": 60000, "writes_per_request": 256, "write_at_ms_max": 1000000000000,
+                "write_timeout_s": 5.0,
+            },
+        },
+        ("GET", "/api/configs"): {
+            "root": "/path/to/root",
+            "files": [{"path": "simulation.yaml", "modified": "2026-01-01T00:00:00Z", "size": 320, "simulation": True}],
+            "truncated": False,
+        },
+        ("GET", "/api/config"): {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n", "stamp": stamp},
+        ("POST", "/api/config"): {"file": "simulation.yaml", "stamp": stamp},
+        ("POST", "/api/check"): {"file": "simulation.yaml", "disable": [], "manual": [], "scenario": None, "exit_code": 0, "check": check_payload},
+        ("POST", "/api/describe"): {"file": "simulation.yaml", "variant": None, "exit_code": 0, "check": check_payload},
+        ("POST", "/api/connections"): {
+            "file": "connect.yaml", "network": "ETH_EXT", "exit_code": 0,
+            "connections": {"vehicle_sil_connections": 1, "vehicle_sil": "0.1.0", "file": "connect.yaml",
+                            "result": "listed", "networks": []},
+        },
+        ("POST", "/api/prepare"): {"instance": "0123456789abcdef"},
+        ("POST", "/api/run"): {"instance": "0123456789abcdef", "run_id": "1"},
+        ("POST", "/api/stop-session"): {"instance": "0123456789abcdef", "run_id": "1"},
+        ("POST", "/api/time"): {"run_id": "1", "command": {"command": "step", "ms": 25, "id": 3}},
+        ("POST", "/api/write"): {"run_id": "1", "operation": 1},
+        ("GET", "/api/session"): {"instance": "0123456789abcdef", "session": session_summary, "allowed": allowed, "runtime": runtime_status},
+        ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
+        ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
+        ("GET", "/api/recording"): {"recording": None},
+    }
+    assert set(http_responses) == set(http_resp_models)
+    for route, payload in http_responses.items():
+        validated = http_resp_models[route].model_validate(payload)
+        http_resp_models[route].model_validate(validated.model_dump(mode="json"))
+
+    # 17th route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
     timeline_schema = json.loads((REPOSITORY / "schema" / "timeline.schema.json").read_text(encoding="utf-8"))
     timeline_validator = jsonschema.validators.validator_for(timeline_schema)(timeline_schema)
-    for path in examples:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if "server" in data:
-            for msg in data["server"]:
-                C.WS_SERVER_MESSAGE_ADAPTER.validate_python(msg)
-                if msg.get("type") == "event" and msg["event"].get("event") == "command":
-                    C.WsCommandEventMessage.model_validate(msg)
-        else:
-            status = data["status"]
-            req = data["request"]
-            raw_path = req["path"].split("?", 1)[0]
-            route = (req["method"], raw_path)
-            if status < 400 and req["method"] == "GET" and raw_path.startswith("api/timeline/"):
-                timeline_validator.validate(data["response"])
-                continue
-            model = C.ErrorResponse if status >= 400 else http_resp_models[route]
-            model.model_validate(data["response"])
-            if status < 400 and "body" in req:
-                if route == ("POST", "api/time"):
-                    C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(req["body"])
-                elif route == ("POST", "api/check"):
-                    req_model = C.CheckTextRequest if "text" in req["body"] else C.CheckFileRequest
-                    req_model.model_validate(req["body"])
-                else:
-                    http_req_models[route].model_validate(req["body"])
+    timeline_validator.validate({
+        "vehicle_sil_timeline": 1, "vehicle_sil": "0.1.0", "stage": "run", "file": "simulation.yaml",
+        "variant": None, "params": [], "time_step_ms": 5,
+        "scenario": {"file": "scenarios/a.yaml", "name": "a", "status": "passed", "over_at_ms": 100,
+                     "recorded_to_ms": 100, "end_ms": None},
+        "variables": [], "steps": [], "series": [], "lines": [], "findings": [],
+        "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+    })
+
+    # ErrorResponse round-trip
+    err_model = C.ErrorResponse.model_validate({"error": {"code": "already-running", "message": "busy", "detail": None}})
+    C.ErrorResponse.model_validate(err_model.model_dump(mode="json"))
+
+    # All HTTP request models (both file and text forms of POST /api/check + TimeCommandRequest)
+    http_requests: dict[tuple[str, str], list[dict]] = {
+        ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n", "stamp": stamp}],
+        ("POST", "/api/check"): [
+            {"file": "simulation.yaml", "disable": ["Logger"]},
+            {"file": "simulation.yaml", "text": "vehicle_sil_simulation: 2\n"},
+        ],
+        ("POST", "/api/describe"): [{"file": "simulation.yaml"}],
+        ("POST", "/api/connections"): [{"file": "connect.yaml", "network": "ETH_EXT"}],
+        ("POST", "/api/prepare"): [{"file": "simulation.yaml"}],
+        ("POST", "/api/run"): [{"file": "simulation.yaml", "disable": [], "speed": "max", "start_paused": True}],
+        ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
+        ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
+        ("POST", "/api/write"): [{"run_id": "1", "writes": {"Engine": {"engine.demand": 40}}}],
+    }
+    assert set(http_requests) == set(http_req_models)
+    for route, payloads in http_requests.items():
+        for payload in payloads:
+            if route == ("POST", "/api/time"):
+                validated = C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(payload)
+                C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(
+                    C.TIME_COMMAND_REQUEST_ADAPTER.dump_python(validated, mode="json", exclude_none=True)
+                )
+            elif route == ("POST", "/api/check"):
+                req_model = C.CheckTextRequest if "text" in payload else C.CheckFileRequest
+                validated = req_model.model_validate(payload)
+                req_model.model_validate(validated.model_dump(mode="json", exclude_none=True))
+            else:
+                validated = http_req_models[route].model_validate(payload)
+                http_req_models[route].model_validate(validated.model_dump(mode="json", exclude_none=True))
+
+    # All 13 WS server frames + WsCommandEventMessage
+    ws_server_frames: list[dict] = [
+        {"type": "hello", "vehicle_sil_gui": 4, "version": "0.1.0", "instance": "0123456789abcdef",
+         "stream_seq": 1, "session": session_summary, "allowed": allowed, "replay": None, "runtime": runtime_status},
+        {"type": "synced", "stream_seq": 1, "run_id": "1", "last_seq": 2},
+        {"type": "session", "stream_seq": 2, "session": {k: v for k, v in session_summary.items() if k != "variables"}},
+        {"type": "event", "stream_seq": 3, "run_id": "1",
+         "event": {"event": "command", "seq": 3, "t_ms": 30, "run": "1", "command": "step", "source": "stdin",
+                   "accepted": True, "message": None, "reason": None, "ms": 25, "at_ms": 25, "id": 1}},
+        {"type": "allowed", "stream_seq": 4, "run_id": "1", "allowed": allowed},
+        {"type": "runtime", "stream_seq": 5, "runtime": runtime_status},
+        {"type": "variables", "stream_seq": 6, "run_id": "1", "variables": variables_summary},
+        {"type": "values", "id": 1, "watch_id": 1, "run_id": "1", "sim_ms": 25, "paused": True,
+         "peers": {"Engine": {"sample_ms": 25, "values": {"engine.demand": 40}}}},
+        {"type": "operation", "stream_seq": 7, "run_id": "1", "seq": 1, "state": "applied", "done": True,
+         "peers": {"Engine": {"state": "applied", "applied_at_ms": 25, "late": False, "reason": None,
+                              "applied_writes": 1, "failed_write": None}}},
+        {"type": "availability", "stream_seq": 8, "run_id": "1", "peers": {"Engine": {"engine.demand": "inactive"}}},
+        {"type": "dropped", "run_id": "1", "reason": "slow-client", "log": {"Engine": 10}, "at_least": [], "events": 0},
+        {"type": "resync", "reason": "slow-client", "message": "queue full"},
+        {"type": "error", "stream_seq": 9, "run_id": "1", "code": "bad-line", "message": "not json", "detail": None},
+    ]
+    assert len({m["type"] for m in ws_server_frames}) == 13
+    for msg in ws_server_frames:
+        validated = C.WS_SERVER_MESSAGE_ADAPTER.validate_python(msg)
+        C.WS_SERVER_MESSAGE_ADAPTER.validate_python(
+            C.WS_SERVER_MESSAGE_ADAPTER.dump_python(validated, mode="json", exclude_unset=True)
+        )
+        if msg["type"] == "event" and msg["event"].get("event") == "command":
+            cmd_ev = C.WsCommandEventMessage.model_validate(msg)
+            C.WsCommandEventMessage.model_validate(cmd_ev.model_dump(mode="json", exclude_unset=True))
+
+    # All 3 WS client frames
+    ws_client_frames: list[dict] = [
+        {"type": "auth", "token": "secret", "instance": "0123456789abcdef", "run_id": "1", "after_stream_seq": 1},
+        {"type": "watch", "id": 1, "variables": [{"peer": "Engine", "name": "engine.demand"}], "period_ms": 100},
+        {"type": "unwatch", "id": 1},
+    ]
+    assert {m["type"] for m in ws_client_frames} == {"auth", "watch", "unwatch"}
+    for msg in ws_client_frames:
+        validated = C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(msg)
+        C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(
+            C.WS_CLIENT_MESSAGE_ADAPTER.dump_python(validated, mode="json", exclude_unset=True)
+        )
+
+    # CliReadyMessage round-trip
+    cli = C.CliReadyMessage.model_validate({
+        "vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1234, "instance": "0123456789abcdef",
+    })
+    C.CliReadyMessage.model_validate(cli.model_dump(mode="json", exclude_none=True))
 
 
 def test_http_error_codes_match_protocol_readme_tables() -> None:

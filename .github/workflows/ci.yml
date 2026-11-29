@@ -42,7 +42,7 @@ jobs:
   #   when it is in `control_reads`, the format of the GUI's READMEs (gui) when a file is in gui/, the GUI server's
   #   tests (gui-server) and the timeline element's test (gui) when a file is in `gui_doc_reads`, and the client
   #   library package check (`npm run pack:client` in gui) when a file is in `pack_reads`.
-  # - Only the browser GUI changed (gui/web, gui/client, gui/timeline, gui/protocol/examples, examples/gui_client,
+  # - Only the browser GUI changed (gui/web, gui/client, gui/timeline, examples/gui_client,
   #   examples/gui_starter): gui, gui-server and python (skipping C++ and Windows).
   #   When gui/server or gui/protocol/dashboard.schema.json changes without C++-tested docs, linux-gcc-control runs
   #   scoped to `^schema\.` plus the real-launcher GUI tests, skipping linux-gcc-debug.

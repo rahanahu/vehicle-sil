@@ -604,9 +604,12 @@ class VerifyGuiFilteringTest(unittest.TestCase):
 
         def fake_run_step(step, step_env, _log, _junit=None) -> None:
             self.last_env = dict(step_env)
+            self.ran_steps.append(step)
             ran.append((step.name, list(step.command)))
             step.ok = True
             step.code = 0
+
+        self.ran_steps: list = []
 
         def fake_wait(_prog: str, _limit_s: float = 0) -> None:
             waited_steps.append(f"before:{len(ran)}")
@@ -730,14 +733,49 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             self.assertIn("--real-spec", err)
 
     def test_wait_until_quiet_skipped_for_sync_and_web(self) -> None:
-        code, out, err, ran, waited = self._run_main(["--launcher", str(self.launcher)])
+        code, out, err, ran, waited = self._run_main(
+            ["--launcher", str(self.launcher)],
+            env_extra={"VEHICLE_SIL_PROTOCOL_DIR": "/ambient/override", "VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": "/ambient/ex"},
+        )
         self.assertEqual(code, 0, err + out)
         self.assertEqual([name for name, _ in ran], ["sync", "server", "web", "contract", "example", "real"])
         # Waits before server (index 1), example (index 4), real (index 5); NOT before sync (0), web (2), or contract (3)
         self.assertEqual(waited, ["before:1", "before:4", "before:5"])
         self.assertEqual(self.last_env.get("VEHICLE_SIL_GUI_UV_NO_SYNC"), "1")
-        contract_cmd = dict(ran)["contract"]
-        self.assertEqual(contract_cmd, ["/fake/npm", "--prefix", "gui/web", "run", "test:protocol-contract"])
+        # Ambient protocol env vars are stripped from base env
+        self.assertNotIn("VEHICLE_SIL_PROTOCOL_DIR", self.last_env)
+        self.assertNotIn("VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES", self.last_env)
+        by_name = {s.name: s for s in self.ran_steps}
+        protocol_out = ROOT / "build" / "gui-protocol"
+        examples_out = protocol_out / "examples"
+        # Full run: server exports examples once, contract only runs openapi --write + test:protocol-contract
+        self.assertEqual(by_name["server"].env_overrides, {"VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": str(examples_out)})
+        self.assertEqual(by_name["server"].clean_dirs, [examples_out])
+        self.assertEqual(by_name["contract"].command, ["/fake/npm", "--prefix", "gui/web", "run", "test:protocol-contract"])
+        self.assertEqual(len(by_name["contract"].before), 1)
+        self.assertIn("vehicle_sil_gui.openapi", by_name["contract"].before[0])
+        self.assertEqual(by_name["contract"].env_overrides, {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)})
+        self.assertEqual(by_name["contract"].clean_dirs, [])
+
+    def test_skip_server_exports_protocol_examples_in_contract_step(self) -> None:
+        code, out, err, ran, _ = self._run_main(["--skip-server", "--no-sync", "--no-wait"])
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual([name for name, _ in ran], ["web", "contract", "example"])
+        by_name = {s.name: s for s in self.ran_steps}
+        protocol_out = ROOT / "build" / "gui-protocol"
+        examples_out = protocol_out / "examples"
+        contract = by_name["contract"]
+        self.assertEqual(len(contract.before), 2)
+        self.assertIn("vehicle_sil_gui.openapi", contract.before[0])
+        self.assertIn("gui/server/tests/test_protocol_examples.py", contract.before[1])
+        self.assertEqual(
+            contract.env_overrides,
+            {
+                "VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out),
+                "VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": str(examples_out),
+            },
+        )
+        self.assertEqual(contract.clean_dirs, [examples_out])
 
     def test_stale_launcher_prints_non_fatal_warning(self) -> None:
         fake_root = self.dir / "repo"

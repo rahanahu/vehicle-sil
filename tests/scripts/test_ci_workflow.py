@@ -700,9 +700,9 @@ class ChangesTruthTable(unittest.TestCase):
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
             ),
             (
-                "GUI protocol examples skip C++ and Windows",
+                "GUI client protocol fixtures skip C++ and Windows",
                 "pull_request",
-                ["gui/protocol/examples/app.json"],
+                ["gui/client/src/testing/protocol-fixtures.ts"],
                 {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
             ),

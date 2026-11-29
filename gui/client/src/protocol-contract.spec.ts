@@ -1,8 +1,56 @@
 import { createClient } from './client';
-import { HttpRequest, HttpTransport } from './http';
-import { readServerMessage } from './protocol';
+import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
+import {
+  readAppInfo,
+  readCheckResponse,
+  readConfigList,
+  readConfigText,
+  readConnections,
+  readDashboardResponse,
+  readPrepareResponse,
+  readRecording,
+  readRunResponse,
+  readSavedConfig,
+  readScenarioList,
+  readServerMessage,
+  readSessionResponse,
+  readTimeResponse,
+  readWriteResponse,
+} from './protocol';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { httpExamples, protocolSchemas, webSocketExamples } from './testing/protocol-examples';
+import {
+  PASSED_THROUGH,
+  RECORDS,
+  UNKNOWN_EVENTS,
+  analyzeLauncherReach,
+} from './testing/launcher-reach';
+import {
+  httpExamples,
+  protocolDirExists,
+  protocolExamples,
+  protocolSchemas,
+  webSocketExamples,
+} from './testing/protocol-examples';
+import { PROTOCOL_EXAMPLE_NAMES } from './testing/protocol-fixtures';
+
+const HTTP_READERS: Record<string, (value: unknown) => unknown> = {
+  'GET api/app': readAppInfo,
+  'GET api/configs': readConfigList,
+  'GET api/config': readConfigText,
+  'POST api/check': readCheckResponse,
+  'POST api/describe': readCheckResponse,
+  'POST api/config': readSavedConfig,
+  'POST api/connections': readConnections,
+  'POST api/prepare': readPrepareResponse,
+  'POST api/run': readRunResponse,
+  'POST api/stop-session': readRunResponse,
+  'POST api/time': readTimeResponse,
+  'GET api/session': readSessionResponse,
+  'POST api/write': readWriteResponse,
+  'GET api/dashboard': readDashboardResponse,
+  'GET api/scenarios': readScenarioList,
+  'GET api/recording': readRecording,
+};
 
 type JsonSchema = Record<string, unknown>;
 
@@ -531,5 +579,177 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(readServerMessage(runtimeFrame)).toMatchObject({ type: 'runtime' });
     exampleTypes.add('runtime');
     expect([...exampleTypes].sort()).toEqual(schemaTypes);
+  });
+
+  it('decodes all 60 real Python-exported examples and checks launcher-event reachability', async () => {
+    const dir = `${protocolDir()}/examples`;
+    expect(
+      await protocolDirExists(dir),
+      `missing Python-exported examples directory ${dir}: run pytest gui/server/tests/test_protocol_examples.py with VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=${dir}`,
+    ).toBe(true);
+
+    const exportedMap = await protocolExamples(dir);
+    expect([...exportedMap.keys()].sort()).toEqual([...PROTOCOL_EXAMPLE_NAMES].sort());
+
+    const exportedHttp = await httpExamples(dir);
+    const exportedWs = await webSocketExamples(dir);
+    expect(exportedHttp.length + exportedWs.length).toBe(PROTOCOL_EXAMPLE_NAMES.length);
+    expect(exportedHttp.length).toBe(37);
+    expect(exportedWs.length).toBe(23);
+
+    for (const example of exportedHttp) {
+      const key = `${example.request.method} ${example.request.path.split('?')[0]}`;
+      if (example.status >= 400) {
+        const error = HttpError.from(example.status, '', example.response);
+        const message = (example.response as { error: { message: string } }).error.message;
+        expect(errorMessage(error), example.name).toBe(message);
+        continue;
+      }
+      if (key.startsWith('GET api/timeline/')) {
+        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(1);
+        continue;
+      }
+      const read = HTTP_READERS[key];
+      expect(read, `${example.name}: no reader for ${key}`).toBeDefined();
+      expect(() => read(example.response), example.name).not.toThrow();
+    }
+
+    for (const example of exportedWs) {
+      expect(example.server.length, example.name).toBeGreaterThan(0);
+      for (const [i, message] of example.server.entries()) {
+        const read = readServerMessage(message);
+        const raw = message as { type: string; event?: { event: string } };
+        if (raw.type === 'event' && raw.event?.event === 'mystery') {
+          expect(read, `${example.name} server[${i}]`).toBeNull();
+        } else {
+          expect(read?.type, `${example.name} server[${i}]`).toBe(raw.type);
+        }
+      }
+    }
+
+    const reach = analyzeLauncherReach(exportedHttp, exportedWs);
+    for (const kind of ['check result', 'run result', 'finding', 'event check', 'event result']) {
+      expect(reach.kinds, `real exported examples have no whole ${kind}`).toContain(kind);
+    }
+    expect([...reach.notRaw].filter((key) => !RECORDS.includes(key)).sort()).toEqual([]);
+    expect([...reach.lost].sort()).toEqual([]);
+    expect(
+      [...reach.untyped].filter((key) => !PASSED_THROUGH.includes(key)).sort(),
+      'real Python-exported examples contain an untyped launcher key missing from PASSED_THROUGH',
+    ).toEqual([]);
+    expect([...reach.unknownEvents].sort()).toEqual(Object.keys(UNKNOWN_EVENTS).sort());
+  });
+
+  it('validates all 60 in-memory TypeScript fixtures against Python-generated OpenAPI 3.1 and WS schemas', async () => {
+    const {
+      openapi,
+      wsServer,
+      wsClient,
+      wsCommandEvent,
+      timeline: timelineSchema,
+    } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const components = openapi['components'] as { schemas: Record<string, JsonSchema> };
+    const errorSchema = components.schemas['ErrorResponse'];
+
+    const tsHttp = await httpExamples();
+    const tsWs = await webSocketExamples();
+    expect(tsHttp.length).toBe(37);
+    expect(tsWs.length).toBe(23);
+
+    const openApiRoute = (rawPath: string): string => {
+      const clean = `/${rawPath.split('?')[0].replace(/^\/+/, '')}`;
+      return clean.startsWith('/api/timeline/') ? '/api/timeline/{run_id}' : clean;
+    };
+
+    for (const example of tsHttp) {
+      const method = example.request.method.toLowerCase();
+      const route = openApiRoute(example.request.path);
+      const op = paths[route]?.[method];
+      expect(
+        op,
+        `${example.name}: missing OpenAPI op ${method.toUpperCase()} ${route}`,
+      ).toBeDefined();
+      const responses = op['responses'] as Record<string, JsonSchema>;
+      expect(
+        String(example.status) in responses,
+        `${example.name}: status ${example.status} missing from ${method.toUpperCase()} ${route}`,
+      ).toBe(true);
+
+      const reqBody = example.request.body;
+      const reqSchema = (
+        op['requestBody'] as
+          { content?: { 'application/json'?: { schema: JsonSchema } } } | undefined
+      )?.content?.['application/json']?.schema;
+
+      if (example.status >= 400) {
+        expect(
+          validateAgainstSchema(openapi, errorSchema, example.response, `${example.name}.response`),
+          `${example.name} error response`,
+        ).toEqual([]);
+        if (reqSchema && reqBody !== undefined && ![400, 413, 415].includes(example.status)) {
+          expect(
+            validateAgainstSchema(openapi, reqSchema, reqBody, `${example.name}.request`),
+            `${example.name} error request`,
+          ).toEqual([]);
+        }
+        continue;
+      }
+
+      if (reqSchema && reqBody !== undefined) {
+        expect(
+          validateAgainstSchema(openapi, reqSchema, reqBody, `${example.name}.request`),
+          `${example.name} request`,
+        ).toEqual([]);
+      }
+      if (route === '/api/timeline/{run_id}') {
+        expect(
+          validateAgainstSchema(
+            timelineSchema,
+            timelineSchema,
+            example.response,
+            `${example.name}.response`,
+          ),
+          `${example.name} timeline response`,
+        ).toEqual([]);
+      } else {
+        const respSchema = (
+          responses['200']['content'] as { 'application/json': { schema: JsonSchema } }
+        )['application/json'].schema;
+        expect(
+          validateAgainstSchema(openapi, respSchema, example.response, `${example.name}.response`),
+          `${example.name} response`,
+        ).toEqual([]);
+      }
+    }
+
+    for (const example of tsWs) {
+      for (const [i, cmsg] of example.client.entries()) {
+        expect(
+          validateAgainstSchema(wsClient, wsClient, cmsg, `${example.name}.client[${i}]`),
+          `${example.name}.client[${i}]`,
+        ).toEqual([]);
+      }
+
+      for (const [i, smsg] of example.server.entries()) {
+        const raw = smsg as { type: string; event?: { event?: string } };
+        if (example.name === 'ws-loose-fields' && raw.type === 'event') continue;
+        expect(
+          validateAgainstSchema(wsServer, wsServer, smsg, `${example.name}.server[${i}]`),
+          `${example.name}.server[${i}]`,
+        ).toEqual([]);
+        if (raw.type === 'event' && raw.event?.event === 'command') {
+          expect(
+            validateAgainstSchema(
+              wsCommandEvent,
+              wsCommandEvent,
+              smsg,
+              `${example.name}.server[${i}]`,
+            ),
+            `${example.name}.server[${i}] command event`,
+          ).toEqual([]);
+        }
+      }
+    }
   });
 });

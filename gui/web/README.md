@@ -133,7 +133,7 @@ Set the environment variable `VEHICLE_SIL_GUI_SHOTS` to a directory to take scre
 | `e2e/`                                   | Playwright tests ("`e2e/`" below)                                                                                                                           |
 
 - `src/main.ts` chooses the language and loads the translations, and only then loads `src/start.ts` (the app).
-- The screen in `src/app/testing/` is used by the layout end-to-end tests. It does not appear in the navigation. The helpers for unit tests (fake WebSocket and HTTP, functions that read `gui/protocol/examples/`) are in `@vehicle-sil/gui-client/testing`.
+- The screen in `src/app/testing/` is used by the layout end-to-end tests. It does not appear in the navigation. The helpers for unit tests (fake WebSocket and HTTP, in-memory protocol fixtures and example loaders) are in `@vehicle-sil/gui-client/testing`.
 
 ### `core/`
 
@@ -411,7 +411,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 - Parse session summaries and launcher events part by part. If a part that comes from the launcher, or a part that the server shrank to a limit, cannot be read, do not discard the whole.
 - Set an unreadable part to its default (`null`, empty), add its name to `unreadable`, and show "Some parts cannot be shown" in the bar.
 - Treat the whole as unreadable only when the core of a summary (`id`, `state`, `launcher`, `stop`) or of an event (`seq`, `event`) cannot be read (for `hello` and `session`, reconnect and receive again).
-- The library's `protocol.spec.ts` feeds it every example in `gui/protocol/examples/`. When the examples change, update the types and parsers to match. `protocol/launcher.spec.ts` lists the keys of the launcher's objects that the parsers do not return; a key the launcher adds makes it fail until you read the key or add it to the list.
+- The library's `protocol.spec.ts` feeds it all 60 canonical protocol fixtures (`gui/client/src/testing/protocol-fixtures.ts`), and `protocol-contract.spec.ts` cross-checks both those fixtures and the 60 real Python-exported examples against the generated schemas. When a shape changes, update the types, parsers, and fixtures to match. `protocol/launcher.spec.ts` (and `testing/launcher-reach.ts`) lists the keys of the launcher's objects that the parsers do not return; a key the launcher adds makes it fail until you read the key or add it to the list.
 
 ### Writing tests
 
@@ -421,7 +421,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 - Replace `Layout` with a fake that has signals, so the test decides the width class (the real one follows the window).
 - For a `resource`, make it send its request with `TestBed.tick()`, `flush` it with `HttpTestingController`, then `whenStable()` (`whenStable()` does not finish while a request has no response).
 - Replace the WebSocket with `FakeWebSockets` (`@vehicle-sil/gui-client/testing`) (`{ provide: SOCKET_FACTORY, useValue: fake.factory }`). The wrapper sends HTTP with `HttpClient`, so answer HTTP with `HttpTestingController`. Use Vitest's fake timers for time.
-- Feed the examples in `gui/protocol/examples/` instead of building server notifications (`webSocketExamples`, `httpExamples`).
+- Feed the canonical protocol fixtures instead of building server notifications (`webSocketExamples`, `httpExamples`).
 - The rules for the connection, the session copy, and time and run control are tested in the library's tests (`gui/client/src/*.spec.ts`; no Angular). Wrapper tests check only the conversion to signals, the token, and the screen text.
 - Do not check that "something does not happen" by waiting a fixed time (a slow machine misses it). Wait for a later occurrence that shows the time has passed (a later event, `last_seq` or `stop` in the server's summary), then check.
 

@@ -7,5 +7,6 @@ export {
   repoSchemas,
   webSocketExamples,
 } from './protocol-examples';
+export { buildProtocolExample, PROTOCOL_EXAMPLE_NAMES } from './protocol-fixtures';
 export type { HttpExample, RepoSchemas, WebSocketExample } from './protocol-examples';
 export { sessionViewFrom } from './session-view';

@@ -1,8 +1,8 @@
-// Loads the examples in gui/protocol/examples/ for unit tests. Do not import it from production code.
-// On Node the files are read directly (an example you add is picked up by the tests automatically). A test in a real
-// browser (the unit tests of gui/web) cannot read files, so there the files come through the command
-// `readProtocolExamples`, which gui/web/vitest-base.config.mts defines and runs on Node.
-// The tests run in gui/web (the gui/client tests run with gui/web's tools too).
+// Provides canonical HTTP and WebSocket protocol examples for unit tests. Do not import from production code.
+// Without a `dir` argument, examples come from in-memory TypeScript fixture builders (`protocol-fixtures.ts`), which
+// run identically on Node and in ChromiumHeadless with zero disk I/O and zero Python dependency. Passing an explicit
+// `dir` (Node only) loads exported JSON captures from disk for cross-layer contract verification.
+import { buildProtocolExamples } from './protocol-fixtures';
 
 /** An HTTP example ({description, request, status, response}). */
 export interface HttpExample {
@@ -22,6 +22,7 @@ export interface WebSocketExample {
 }
 
 interface NodeFs {
+  existsSync(path: string): boolean;
   readdirSync(path: string): string[];
   readFileSync(path: string | URL, encoding: 'utf8'): string;
 }
@@ -31,27 +32,20 @@ interface NodeProcess {
 }
 
 /**
- * Names (without extension) and contents of gui/protocol/examples/. dir is the examples directory (default
- * `../protocol/examples`, which is right when the current directory is gui/web).
+ * Names (without extension) and contents of all 60 canonical protocol examples.
+ * When `dir` is omitted, returns fresh in-memory TypeScript fixtures (`protocol-fixtures.ts`) in both Node and browser
+ * tests. When `dir` is passed (Node only), reads `<name>.json` files from `dir`.
  */
 export async function protocolExamples(dir?: string): Promise<Map<string, unknown>> {
-  if (!(globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node) {
-    // Not on Node, so in a browser: the examples directory is the one of gui/web/vitest-base.config.mts unless dir is given.
-    const { commands } = (await import('vitest/browser')) as unknown as {
-      commands: Record<
-        'readProtocolExamples',
-        (dir?: string) => Promise<{ name: string; text: string }[]>
-      >;
-    };
-    return new Map(
-      (await commands.readProtocolExamples(dir)).map(({ name, text }) => [name, JSON.parse(text)]),
-    );
+  if (dir === undefined) {
+    return buildProtocolExamples();
   }
-  // Load node: built-ins at run time, so the test bundle (esbuild) does not include them
+  if (!(globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node) {
+    throw new Error('protocolExamples(dir) requires Node.js');
+  }
+  // Load node: built-ins at run time, so browser test bundles (esbuild) do not include them
   const fsName = 'node:fs';
   const fs = (await import(/* @vite-ignore */ fsName)) as NodeFs;
-  const process = (globalThis as unknown as { process: NodeProcess }).process;
-  dir ??= `${process.cwd()}/../protocol/examples`;
   const examples = new Map<string, unknown>();
   for (const file of fs.readdirSync(dir).sort()) {
     if (file.endsWith('.json')) {
@@ -82,10 +76,18 @@ export interface ProtocolSchemas {
   wsClient: Record<string, unknown>;
   wsCommandEvent: Record<string, unknown>;
   cliJson: Record<string, unknown>;
+  timeline: Record<string, unknown>;
+}
+
+/** Returns true if `dir` exists on disk (Node tests only). */
+export async function protocolDirExists(dir: string): Promise<boolean> {
+  const fsName = 'node:fs';
+  const fs = (await import(/* @vite-ignore */ fsName)) as NodeFs;
+  return fs.existsSync(dir);
 }
 
 /**
- * Loads the generated OpenAPI 3.1 document and Draft 2020-12 JSON Schemas from gui/protocol/ (Node tests only).
+ * Loads the generated OpenAPI 3.1 document and Draft 2020-12 JSON Schemas from build/gui-protocol/ (Node tests only).
  */
 export async function protocolSchemas(protocolDir?: string): Promise<ProtocolSchemas> {
   const fsName = 'node:fs';
@@ -95,7 +97,7 @@ export async function protocolSchemas(protocolDir?: string): Promise<ProtocolSch
     parse(text: string): Record<string, unknown>;
   };
   const process = (globalThis as unknown as { process: NodeProcess }).process;
-  const dir = protocolDir ?? `${process.cwd()}/../protocol`;
+  const dir = protocolDir ?? `${process.cwd()}/../../build/gui-protocol`;
   const readJson = (rel: string): Record<string, unknown> =>
     JSON.parse(fs.readFileSync(`${dir}/${rel}`, 'utf8')) as Record<string, unknown>;
   return {
@@ -104,6 +106,9 @@ export async function protocolSchemas(protocolDir?: string): Promise<ProtocolSch
     wsClient: readJson('schemas/ws-client.schema.json'),
     wsCommandEvent: readJson('schemas/ws-command-event.schema.json'),
     cliJson: readJson('schemas/cli-json.schema.json'),
+    timeline: JSON.parse(
+      fs.readFileSync(`${process.cwd()}/../../schema/timeline.schema.json`, 'utf8'),
+    ) as Record<string, unknown>,
   };
 }
 
@@ -151,8 +156,9 @@ export async function repoSchemas(): Promise<RepoSchemas> {
   }
   const fsName = 'node:fs';
   const fs = (await import(/* @vite-ignore */ fsName)) as NodeFs;
+  const process = (globalThis as unknown as { process: NodeProcess }).process;
   const read = (file: string): unknown =>
-    JSON.parse(fs.readFileSync(new URL(`../../../../schema/${file}`, import.meta.url), 'utf8'));
+    JSON.parse(fs.readFileSync(`${process.cwd()}/../../schema/${file}`, 'utf8'));
   return {
     simulation: read('simulation.schema.json') as RepoSchemas['simulation'],
     runRequest: read('run-request.schema.json') as RepoSchemas['runRequest'],

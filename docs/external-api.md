@@ -17,7 +17,7 @@ Protocol v4 preserves omitting both `run_id` and `instance` on `POST /api/time` 
 | WebSocket `command` event schema | `build/gui-protocol/schemas/ws-command-event.schema.json` (generated) | Draft 2020-12 JSON Schema for asynchronous WebSocket `command` events (`accepted`, `reason`, `message`, `id`, `asked_run`) |
 | CLI `--json` readiness schema | `build/gui-protocol/schemas/cli-json.schema.json` (generated) | Draft 2020-12 JSON Schema for the `vehicle-sil-gui --json` stdout readiness line |
 | Dashboard file schema | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | Draft 2020-12 JSON Schema for `<configuration>.dashboard.yaml` |
-| Wire examples | [gui/protocol/examples/](../gui/protocol/examples/) | 60 captured HTTP and WebSocket JSON exchanges covering all 17 HTTP endpoints, validated against the generated schemas |
+| Wire examples | `build/gui-protocol/examples/` (generated) | 60 captured HTTP and WebSocket JSON exchanges covering all 17 HTTP endpoints, exported on demand via `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` and validated against the generated schemas |
 | TypeScript client library | [gui/client/README.md](../gui/client/README.md) | `@vehicle-sil/gui-client` (`connect()` front door and low-level `createClient()`) |
 
 All GUI Server API schemas (`openapi.yaml` and `schemas/*.schema.json`) are exported deterministically offline without starting a server into `build/gui-protocol/` (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
