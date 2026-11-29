@@ -564,20 +564,8 @@ void Reader::read_conditions(ryml::id_type node, ScenarioStep& step, StepReadSta
     }
 }
 
-std::optional<Compare> Reader::compare_of(const std::string& key)
-{
-    for (const Compare op : {Compare::Eq, Compare::Ne, Compare::Ge, Compare::Le, Compare::Gt, Compare::Lt, Compare::Near})
-    {
-        if (key == compare_name(op))
-        {
-            return op;
-        }
-    }
-    return std::nullopt;
-}
-
-std::string Reader::condition_text(const ScenarioVariable& var, const ScenarioCondition& condition,
-                                   const std::vector<std::string>& rhs_texts)
+std::string condition_text(const ScenarioVariable& var, const ScenarioCondition& condition,
+                           const std::vector<std::string>& rhs_texts)
 {
     std::string out = var.text;
     bool first = true;

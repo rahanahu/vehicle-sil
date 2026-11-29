@@ -90,4 +90,19 @@ private:
     void read_cases(ryml::id_type node, ParsedDeclaration& out);
 };
 
+struct CaseSelection
+{
+    const CaseDef* chosen_case = nullptr;
+    bool skip_reading = false;
+};
+
+/// Resolves `--case` against the declared `cases:` map, reporting usage errors when required or unknown.
+[[nodiscard]] CaseSelection resolve_case_selection(const ParsedDeclaration& decl, const ScenarioContext& context,
+                                                   ScenarioRead& out);
+
+/// Validates scenario-level and case-level `only:` variant lists against `context.variants` and determines
+/// `out.case_details`, `out.only`, and `out.not_for_variant`.
+void resolve_only_and_case(const config::detail::YamlDocument& doc, const ParsedDeclaration& decl,
+                           const CaseDef* chosen_case, const ScenarioContext& context, ScenarioRead& out);
+
 } // namespace vehicle_sil::scenario::reader

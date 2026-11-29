@@ -97,48 +97,6 @@ int param_source_rank(config::ParamSource source) noexcept
 
 } // namespace
 
-std::string number_text(double value)
-{
-    std::array<char, 32> buffer{};
-    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
-    return std::string(buffer.data(), result.ptr);
-}
-
-const char* type_name(control::ValueType type)
-{
-    switch (type)
-    {
-    case control::ValueType::Bool: return "bool";
-    case control::ValueType::Integer: return "integer";
-    case control::ValueType::Real: return "real";
-    case control::ValueType::Enum: return "enum";
-    }
-    return "real";
-}
-
-double as_number(const control::Value& value)
-{
-    if (const auto* b = std::get_if<bool>(&value))
-    {
-        return *b ? 1.0 : 0.0;
-    }
-    if (const auto* i = std::get_if<std::int64_t>(&value))
-    {
-        return static_cast<double>(*i);
-    }
-    return std::get<double>(value);
-}
-
-std::string items_text(const std::vector<control::EnumItem>& items)
-{
-    std::string out;
-    for (const auto& item : items)
-    {
-        out += (out.empty() ? "" : ", ") + item.name + " (" + std::to_string(item.value) + ")";
-    }
-    return out;
-}
-
 void Reader::read()
 {
     if (auto* counters = detail::active_read_counters())
@@ -146,8 +104,6 @@ void Reader::read()
         ++counters->reader_runs;
     }
     ParsedDeclaration decl = DeclarationReader(doc(), out_.findings).read_header();
-    cases_written_ = decl.has_cases;
-    cases_incomplete_ = decl.cases_incomplete;
     scenario_.name = decl.name;
     out_.name = std::move(decl.name);
     scenario_.samples = decl.samples;
@@ -158,124 +114,89 @@ void Reader::read()
         out_.params_incomplete = true;
         return;
     }
-    cases_ = std::move(decl.cases);
     out_.cases = decl.case_names;
-    scenario_.cases = std::move(decl.case_names);
+    scenario_.cases = decl.case_names;
     bool rootParamsIncomplete = decl.params_incomplete;
-    if (cases_incomplete_ || rootParamsIncomplete)
+    if (decl.cases_incomplete || rootParamsIncomplete)
     {
         out_.params_incomplete = true;
     }
-    const ryml::id_type paramsNode = decl.params_node;
-    const ryml::id_type onlyNode = decl.only_node;
-    const ryml::id_type casesNode = decl.cases_node;
-    const ryml::id_type stepsNode = decl.steps_node;
-    const ryml::id_type inputsNode = decl.inputs_node;
-    const ryml::id_type endMsNode = decl.end_ms_node;
-    const bool hasSteps = decl.has_steps;
-    const bool hasTopLevelErrors = decl.has_top_level_errors;
-    bool skipReading = false;
-    const CaseDef* chosenCase = resolve_case_selection(casesNode, hasTopLevelErrors, skipReading);
+    const CaseSelection selection = resolve_case_selection(decl, context_, out_);
+    if (selection.chosen_case != nullptr)
+    {
+        scenario_.case_name = selection.chosen_case->name;
+    }
     // The steps last, wherever the file has them: they use the parameters, and are read only
     // for a variant the scenario is for.
-    take_params(paramsNode, chosenCase != nullptr ? &chosenCase->params : nullptr, rootParamsIncomplete);
+    take_params(decl.params_node, selection.chosen_case != nullptr ? &selection.chosen_case->params : nullptr,
+                rootParamsIncomplete);
     if (rootParamsIncomplete)
     {
         out_.params_incomplete = true;
     }
-    resolve_only_and_case(onlyNode, chosenCase);
+    resolve_only_and_case(doc(), decl, selection.chosen_case, context_, out_);
     // The inputs before the steps, wherever the file has them: what they declare is there
     // from the start. (Both are looked through for parameters before either is read.)
-    const bool inputsOk = inputsNode == ryml::NONE || out_.not_for_variant || skipReading || resolve_params(inputsNode);
-    if (hasSteps && !skipReading && !out_.not_for_variant && resolve_step_params(stepsNode) && inputsOk)
+    const bool inputsOk =
+        decl.inputs_node == ryml::NONE || out_.not_for_variant || selection.skip_reading || resolve_params(decl.inputs_node);
+    if (decl.has_steps && !selection.skip_reading && !out_.not_for_variant && resolve_step_params(decl.steps_node) &&
+        inputsOk)
     {
-        if (inputsNode != ryml::NONE)
+        if (decl.inputs_node != ryml::NONE)
         {
-            inputs_written_ = true;
-            read_inputs(inputsNode);
+            input_flow_.inputs_written = true;
+            read_inputs(decl.inputs_node);
         }
-        declared_ = dithers_.size(); // (the steps' dithers come after those of "inputs")
-        collect_cli_string_params(stepsNode);
-        read_steps(stepsNode);
-        if (scenario_.end_ms && *scenario_.end_ms < min_end_ms_)
+        input_flow_.declared = input_flow_.dithers.size(); // (the steps' dithers come after those of "inputs")
+        collect_cli_string_params(decl.steps_node);
+        read_steps(decl.steps_node);
+        if (scenario_.end_ms && *scenario_.end_ms < timeline_.min_end_ms)
         {
-            error("scenario-time", doc().line(endMsNode),
+            error("scenario-time", doc().line(decl.end_ms_node),
                   "end_ms is " + std::to_string(*scenario_.end_ms) + ", before " +
-                      (end_known_ ? "the end of the last step (" : "the earliest possible end of the steps (") +
-                      std::to_string(min_end_ms_) + " ms): raise end_ms or shorten the steps");
+                      (timeline_.end_known ? "the end of the last step (" : "the earliest possible end of the steps (") +
+                      std::to_string(timeline_.min_end_ms) + " ms): raise end_ms or shorten the steps");
         }
         check_dithers();
-        if (caller_template_params_incomplete_ || rootParamsIncomplete || cases_incomplete_)
+        if (scopes_.caller_template_params_incomplete || rootParamsIncomplete || decl.cases_incomplete)
         {
             out_.params_incomplete = true;
         }
         else
         {
-            check_given_params();
+            check_given_params(decl.cases);
         }
         check_something_is_checked();
     }
     else
     {
         out_.params_incomplete = true;
-        if (hasSteps && tree().is_seq(stepsNode))
+        if (decl.has_steps && tree().is_seq(decl.steps_node))
         {
-            out_.steps = static_cast<std::size_t>(tree().num_children(stepsNode));
+            out_.steps = static_cast<std::size_t>(tree().num_children(decl.steps_node));
         }
-        if (hasSteps && !out_.not_for_variant && (!skipReading || !cases_.empty()))
+        if (decl.has_steps && !out_.not_for_variant && (!selection.skip_reading || !decl.cases.empty()))
         {
-            scan_metadata_only(inputsNode, stepsNode);
+            scan_metadata_only(decl.inputs_node, decl.steps_node);
         }
     }
-    std::set<std::string> emittedMeta;
-    const auto push_meta = [&](const std::string& name) {
-        if (!emittedMeta.insert(name).second)
-        {
-            return;
-        }
-        const auto it = param_constraints_.find(name);
-        if (it == param_constraints_.end() || !it->second.template_type || it->second.conflict_reported)
-        {
-            return;
-        }
-        const ParamConstraint& c = it->second;
-        ScenarioParamMeta meta;
-        meta.name = name;
-        meta.type = param_type_name(*c.template_type);
-        if (c.has_values)
-        {
-            meta.values.reserve(c.allowed_values.size());
-            for (const config::ParamValue& v : c.allowed_values)
-            {
-                meta.values.push_back(v.text);
-            }
-        }
-        meta.description = c.description;
-        out_.param_meta.push_back(std::move(meta));
-    };
+    std::vector<std::string> paramNames;
     for (Known& known : scope().params)
     {
         if (known.declared || known.used)
         {
-            if (known.value.from_cli)
+            if (known.value.from_cli && param_constraints_.is_unconflicted_string_constraint(known.value.name))
             {
-                const auto cit = param_constraints_.find(known.value.name);
-                if (cit != param_constraints_.end() && cit->second.template_type &&
-                    *cit->second.template_type == ParamType::String && !cit->second.conflict_reported)
-                {
-                    known.value.quoted = true;
-                }
+                known.value.quoted = true;
             }
-            push_meta(known.value.name);
+            paramNames.push_back(known.value.name);
             out_.params.push_back(known.value);
         }
     }
-    for (const std::string& name : param_constraint_order_)
-    {
-        push_meta(name);
-    }
-    if (!skipReading &&
-        std::none_of(out_.findings.begin(), out_.findings.end(), [](const config::Finding& f) { return f.severity == config::Severity::Error; }))
+    param_constraints_.emit_metadata(paramNames, out_.param_meta);
+    if (!selection.skip_reading &&
+        std::none_of(out_.findings.begin(), out_.findings.end(),
+                     [](const config::Finding& f) { return f.severity == config::Severity::Error; }))
     {
         scenario_.params = out_.params;
         out_.scenario = std::move(scenario_);
@@ -325,7 +246,7 @@ void Reader::take_params(ryml::id_type node, const std::vector<config::ParamValu
 
 void Reader::report_undefined_param(const std::string& name, std::size_t line)
 {
-    if (scopes_.size() <= 1)
+    if (scopes_.is_root())
     {
         add_missing_param(name);
     }
@@ -340,7 +261,7 @@ void Reader::report_undefined_param(const std::string& name, std::size_t line)
     }
     const std::string guess = config::detail::closest(name, names);
     const std::string how =
-        scopes_.size() <= 1
+        scopes_.is_root()
             ? ": give it a default in the scenario (params: { " + name + ": <value> }), or a value in the "
               "configuration's params, in a variant's params or with --param " + name + "=<value>"
             : ": declare it in the template's parameters (" + name + ": { type: ... }) and pass it from the caller's params";
@@ -415,88 +336,28 @@ bool Reader::resolve_step_params(ryml::id_type steps_node)
             }
         }
     };
-    for (auto step = tree().first_child(steps_node); step != ryml::NONE; step = tree().next_sibling(step))
-    {
-        if (!tree().is_map(step))
+    const auto check_var_ref = [&](ryml::id_type varNode) {
+        check_key(varNode);
+        if (is_scalar(varNode) && !is_null(varNode))
         {
-            ok = resolve_params(step) && ok;
-            continue;
-        }
-        for (auto field = tree().first_child(step); field != ryml::NONE; field = tree().next_sibling(field))
-        {
-            const std::string fieldKey = tree().has_key(field) ? config::detail::to_string(tree().key(field)) : std::string{};
-            if (fieldKey == "template" || fieldKey == "params")
+            const std::string raw = config::detail::to_string(tree().val(varNode));
+            if (raw.find("${") != std::string::npos)
             {
-                check_key(field);
-                continue;
-            }
-            if (fieldKey == "name" && is_scalar(field))
-            {
-                ok = resolve_interpolated_string(field) && ok;
-            }
-            else if (fieldKey == "wave" && tree().is_map(field))
-            {
-                check_key(field);
-                for (auto varNode = tree().first_child(field); varNode != ryml::NONE; varNode = tree().next_sibling(varNode))
-                {
-                    if (!tree().is_map(varNode))
-                    {
-                        ok = resolve_params(varNode) && ok;
-                        continue;
-                    }
-                    check_key(varNode);
-                    for (auto part = tree().first_child(varNode); part != ryml::NONE; part = tree().next_sibling(part))
-                    {
-                        const std::string partKey = tree().has_key(part) ? config::detail::to_string(tree().key(part)) : std::string{};
-                        if (partKey == "points" && tree().is_map(part))
-                        {
-                            check_key(part);
-                            for (auto pf = tree().first_child(part); pf != ryml::NONE; pf = tree().next_sibling(pf))
-                            {
-                                const std::string pfKey = tree().has_key(pf) ? config::detail::to_string(tree().key(pf)) : std::string{};
-                                if ((pfKey == "file" || pfKey == "value" || pfKey == "time") && is_scalar(pf))
-                                {
-                                    check_key(pf);
-                                    ok = resolve_interpolated_string(pf) && ok;
-                                }
-                                else
-                                {
-                                    ok = resolve_params(pf) && ok;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            ok = resolve_params(part) && ok;
-                        }
-                    }
-                }
-            }
-            else if ((fieldKey == "expect" || fieldKey == "wait_until") && tree().is_map(field))
-            {
-                const auto check_var_ref = [&](ryml::id_type varNode) {
-                    check_key(varNode);
-                    if (is_scalar(varNode) && !is_null(varNode))
-                    {
-                        const std::string raw = config::detail::to_string(tree().val(varNode));
-                        if (raw.find("${") != std::string::npos)
-                        {
-                            error("scenario-param", doc().line(varNode),
-                                  "'" + raw + "': a parameter (${...}) stands for a value, not for a variable's name: write "
-                                              "the name out");
-                            ok = false;
-                        }
-                    }
-                };
-                walk_condition_param_nodes(field, check_key, check_var_ref,
-                                           [&](ryml::id_type valNode) { ok = resolve_params(valNode) && ok; });
-            }
-            else
-            {
-                ok = resolve_params(field) && ok;
+                error("scenario-param", doc().line(varNode),
+                      "'" + raw + "': a parameter (${...}) stands for a value, not for a variable's name: write "
+                                  "the name out");
+                ok = false;
             }
         }
-    }
+    };
+    StepAstVisitor visitor;
+    visitor.on_non_map_step = [&](ryml::id_type step) { ok = resolve_params(step) && ok; };
+    visitor.on_key_node = check_key;
+    visitor.on_variable_ref_node = check_var_ref;
+    visitor.on_value_node = [&](ryml::id_type node, bool allowInterpolation) {
+        ok = (allowInterpolation ? resolve_interpolated_string(node) : resolve_params(node)) && ok;
+    };
+    walk_steps_ast(steps_node, visitor);
     return ok;
 }
 
@@ -569,7 +430,7 @@ bool Reader::resolve_interpolated_string(ryml::id_type node)
     return true;
 }
 
-void Reader::check_given_params()
+void Reader::check_given_params(const std::vector<CaseDef>& cases)
 {
     if (out_.not_for_variant)
     {
@@ -583,7 +444,7 @@ void Reader::check_given_params()
             names.push_back(k.value.name);
         }
     }
-    for (const CaseDef& c : cases_)
+    for (const CaseDef& c : cases)
     {
         for (const config::ParamValue& cp : c.params)
         {
@@ -642,12 +503,12 @@ void Reader::check_given_params()
 
 void Reader::check_something_is_checked()
 {
-    if (checks_.empty() || skipped_checks_.size() != checks_.size())
+    if (timeline_.checks.empty() || timeline_.skipped_checks.size() != timeline_.checks.size())
     {
         return;
     }
     std::vector<std::string> lines;
-    for (const CheckRef& ref : skipped_checks_)
+    for (const CheckRef& ref : timeline_.skipped_checks)
     {
         lines.push_back(short_loc(ref.file, ref.line));
     }
@@ -662,8 +523,9 @@ void Reader::check_something_is_checked()
     const bool one = lines.size() == 1;
     const std::string where = context_.variant.empty() ? "in this configuration" : "in the variant " + context_.variant;
     // An expect beside a ramp or a wave that is not checked: the step runs, only its check is gone.
-    const std::size_t unchecked = unchecked_checks_;
-    const std::string oneLoc = one ? loc_text(skipped_checks_.front().file, skipped_checks_.front().line) : std::string{};
+    const std::size_t unchecked = timeline_.unchecked_checks;
+    const std::string oneLoc =
+        one ? loc_text(timeline_.skipped_checks.front().file, timeline_.skipped_checks.front().line) : std::string{};
     const std::string what =
         unchecked == 0 ? (one ? "its only step that checks (expect or wait_until, " + oneLoc + ") is skipped"
                               : "all its " + std::to_string(lines.size()) + " steps that check (expect or wait_until, lines " +
@@ -736,247 +598,6 @@ std::string Reader::shown_value(ryml::id_type node) const
            ", from " + config::param_source_text(param->source) + ")";
 }
 
-const CaseDef* Reader::resolve_case_selection(ryml::id_type casesNode, bool hasTopLevelErrors, bool& skipReading)
-{
-    skipReading = false;
-    if (casesNode != ryml::NONE)
-    {
-        if (cases_.empty() || (cases_incomplete_ && !context_.case_name && context_.params_for_many))
-        {
-            skipReading = true;
-            out_.params_incomplete = true;
-            return nullptr;
-        }
-        if (!context_.case_name)
-        {
-            out_.usage_errors.push_back(config::Finding{
-                config::Severity::Error, "usage",
-                "the scenario defines cases, and a check or a run is of one of them: give --case <name> with one of " +
-                    config::detail::join(out_.cases) + " (none of them is the default)",
-                0, "", ""});
-            skipReading = true;
-            out_.params_incomplete = true;
-            return nullptr;
-        }
-        const auto it = std::find_if(cases_.begin(), cases_.end(),
-                                     [this](const CaseDef& c) { return c.name == *context_.case_name; });
-        if (it == cases_.end())
-        {
-            const std::string guess = config::detail::closest(*context_.case_name, out_.cases);
-            const std::string caseRef = context_.case_request_file.empty()
-                                            ? "--case " + *context_.case_name
-                                            : "case " + *context_.case_name + " in " + context_.case_request_file;
-            out_.usage_errors.push_back(config::Finding{
-                config::Severity::Error, "usage",
-                caseRef + ": the scenario has no case with this name" +
-                    (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its cases are " +
-                    config::detail::join(out_.cases) +
-                    (hasTopLevelErrors ? "; the file has errors too, which a check with one of these cases reports" : ""),
-                0, "", ""});
-            skipReading = true;
-            out_.params_incomplete = true;
-            return nullptr;
-        }
-        out_.case_name = it->name;
-        scenario_.case_name = it->name;
-        return &*it;
-    }
-    if (context_.case_name && !hasTopLevelErrors)
-    {
-        const std::string caseRef = context_.case_request_file.empty()
-                                        ? "--case " + *context_.case_name
-                                        : "case " + *context_.case_name + " in " + context_.case_request_file;
-        const std::string leaveOut = context_.case_request_file.empty()
-                                         ? "leave --case out"
-                                         : "remove case from " + context_.case_request_file;
-        out_.usage_errors.push_back(config::Finding{
-            config::Severity::Error, "usage",
-            caseRef + ": the scenario has no cases: " + leaveOut + ", or add cases to the scenario",
-            0, "", ""});
-        skipReading = true;
-        out_.params_incomplete = true;
-    }
-    return nullptr;
-}
-
-void Reader::resolve_only_and_case(ryml::id_type onlyNode, const CaseDef* chosenCase)
-{
-    std::optional<std::vector<std::string>> scenarioOnly;
-    const std::size_t scenarioOnlyLine = onlyNode != ryml::NONE ? doc().line(onlyNode) : 0;
-    if (onlyNode != ryml::NONE)
-    {
-        scenarioOnly = DeclarationReader(doc(), out_.findings).read_only_list(onlyNode, "");
-    }
-    out_.case_details.clear();
-    out_.case_details.reserve(cases_.size());
-    for (const CaseDef& c : cases_)
-    {
-        ScenarioCaseDetail detail;
-        detail.name = c.name;
-        if (scenarioOnly && c.only)
-        {
-            std::vector<std::string> inter;
-            for (const std::string& v : *scenarioOnly)
-            {
-                if (std::find(c.only->begin(), c.only->end(), v) != c.only->end())
-                {
-                    inter.push_back(v);
-                }
-            }
-            detail.only = std::move(inter);
-        }
-        else if (c.only)
-        {
-            detail.only = c.only;
-        }
-        else if (scenarioOnly)
-        {
-            detail.only = scenarioOnly;
-        }
-        out_.case_details.push_back(std::move(detail));
-    }
-    const bool hasCaseOnly = chosenCase != nullptr && chosenCase->only.has_value();
-    if (!scenarioOnly && !hasCaseOnly)
-    {
-        // Still validate other cases' raw `only` against `context_.variants` below if any case defines `only`.
-        bool anyOtherOnly = false;
-        for (const CaseDef& c : cases_)
-        {
-            if (c.only)
-            {
-                anyOtherOnly = true;
-                break;
-            }
-        }
-        if (!anyOtherOnly)
-        {
-            return;
-        }
-    }
-    if (context_.variants.empty())
-    {
-        if (scenarioOnly)
-        {
-            out_.only = scenarioOnly;
-            error("scenario-variant", scenarioOnlyLine,
-                  "only names " + config::detail::join(*scenarioOnly) +
-                      ", but the configuration defines no variants: remove only, or add variants to the configuration "
-                      "(docs/simulation-config.md)");
-        }
-        for (const CaseDef& c : cases_)
-        {
-            if (c.only)
-            {
-                if (!out_.only && chosenCase == &c)
-                {
-                    out_.only = c.only;
-                }
-                error("scenario-variant", c.only_line,
-                      "case '" + c.name + "': only names " + config::detail::join(*c.only) +
-                          ", but the configuration defines no variants: remove only, or add variants to the configuration "
-                          "(docs/simulation-config.md)");
-            }
-        }
-        return;
-    }
-    if (scenarioOnly)
-    {
-        for (const std::string& name : *scenarioOnly)
-        {
-            if (std::find(context_.variants.begin(), context_.variants.end(), name) == context_.variants.end())
-            {
-                const std::string guess = config::detail::closest(name, context_.variants);
-                error("scenario-variant", scenarioOnlyLine,
-                      "only names the variant '" + name + "', which the configuration does not define" +
-                          (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
-                          config::detail::join(context_.variants));
-            }
-        }
-    }
-    for (const CaseDef& c : cases_)
-    {
-        if (c.only)
-        {
-            for (const std::string& name : *c.only)
-            {
-                if (std::find(context_.variants.begin(), context_.variants.end(), name) == context_.variants.end())
-                {
-                    const std::string guess = config::detail::closest(name, context_.variants);
-                    error("scenario-variant", c.only_line,
-                          "case '" + c.name + "': only names the variant '" + name + "', which the configuration does not define" +
-                              (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; its variants are " +
-                              config::detail::join(context_.variants));
-                }
-            }
-        }
-    }
-    std::optional<std::vector<std::string>> effectiveOnly;
-    std::size_t effectiveLine = scenarioOnlyLine;
-    if (scenarioOnly && hasCaseOnly)
-    {
-        std::vector<std::string> inter;
-        for (const std::string& v : *scenarioOnly)
-        {
-            if (std::find(chosenCase->only->begin(), chosenCase->only->end(), v) != chosenCase->only->end())
-            {
-                inter.push_back(v);
-            }
-        }
-        if (inter.empty())
-        {
-            out_.only = std::vector<std::string>{};
-            error("scenario-variant", chosenCase->only_line,
-                  "case '" + chosenCase->name + "': its only (" + config::detail::join(*chosenCase->only) +
-                      ") and the scenario's only (" + config::detail::join(*scenarioOnly) +
-                      ") have no variant in common: add a shared variant or widen one of them");
-            // out_.not_for_variant remains false per Contract 4 so test.cpp fails loudly rather than skipping.
-            return;
-        }
-        effectiveOnly = std::move(inter);
-        effectiveLine = chosenCase->only_line;
-    }
-    else if (hasCaseOnly)
-    {
-        effectiveOnly = chosenCase->only;
-        effectiveLine = chosenCase->only_line;
-    }
-    else if (scenarioOnly)
-    {
-        effectiveOnly = scenarioOnly;
-        effectiveLine = scenarioOnlyLine;
-    }
-    if (!effectiveOnly)
-    {
-        return;
-    }
-    out_.only = effectiveOnly;
-    if (!context_.variant.empty() &&
-        std::find(effectiveOnly->begin(), effectiveOnly->end(), context_.variant) == effectiveOnly->end())
-    {
-        std::vector<std::string> options;
-        for (const std::string& name : *effectiveOnly)
-        {
-            options.push_back("--variant " + name);
-        }
-        if (hasCaseOnly)
-        {
-            error("scenario-variant", effectiveLine,
-                  (scenarioOnly ? "case '" + chosenCase->name + "' with the scenario's only" : "case '" + chosenCase->name + "'") +
-                      " is only for the variant" + std::string(effectiveOnly->size() == 1 ? " " : "s ") +
-                      config::detail::join(*effectiveOnly) + " (its only), not for " + context_.variant + ": run it with " +
-                      config::detail::or_list(options) + ", or add " + context_.variant + " to only");
-        }
-        else
-        {
-            error("scenario-variant", effectiveLine,
-                  "the scenario is only for the variant" + std::string(effectiveOnly->size() == 1 ? " " : "s ") +
-                      config::detail::join(*effectiveOnly) + " (its only), not for " + context_.variant + ": run it with " +
-                      config::detail::or_list(options) + ", or add " + context_.variant + " to only");
-        }
-        out_.not_for_variant = true;
-    }
-}
-
 std::optional<std::int64_t> Reader::millis(ryml::id_type node, const std::string& key, std::int64_t least, const std::string& meaning)
 {
     record_direct_param_usage(node, ParamType::Integer);
@@ -1010,32 +631,32 @@ void Reader::read_steps(ryml::id_type node, std::optional<InheritedTiming> first
     bool first = true;
     for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
     {
-        if (scopes_.size() > 1)
+        if (!scopes_.is_root())
         {
-            if (expanded_steps_ >= kMaxExpandedSteps)
+            if (scopes_.expanded_steps >= kMaxExpandedSteps)
             {
-                if (!too_many_expanded_steps_)
+                if (!scopes_.too_many_expanded_steps)
                 {
-                    too_many_expanded_steps_ = true;
+                    scopes_.too_many_expanded_steps = true;
                     error("scenario-template-steps", doc().line(child),
                           "template expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
                               " steps: reduce template nesting or step counts");
                 }
-                caller_template_params_incomplete_ = true;
-                end_known_ = false;
+                scopes_.caller_template_params_incomplete = true;
+                timeline_.end_known = false;
                 if (aborted != nullptr)
                 {
                     *aborted = true;
                 }
                 return;
             }
-            ++expanded_steps_;
+            ++scopes_.expanded_steps;
         }
         read_step(child, first ? first_timing : std::nullopt);
         first = false;
-        if (too_many_expanded_steps_)
+        if (scopes_.too_many_expanded_steps)
         {
-            caller_template_params_incomplete_ = true;
+            scopes_.caller_template_params_incomplete = true;
             if (aborted != nullptr)
             {
                 *aborted = true;
@@ -1052,13 +673,13 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     {
         ++out_.steps;
         error("value", line, "a step must be a mapping with one of " + config::detail::join(kActionKeys) + ", not " + shown_value(node));
-        end_known_ = false; // what it would have been is not known
+        timeline_.end_known = false; // what it would have been is not known
         return;
     }
     ScenarioStep step;
     step.file = current_file();
     step.line = line;
-    step.call_stack = active_templates_;
+    step.call_stack = scopes_.active_templates;
     StepReadState state;
     std::map<std::string, std::size_t> seen;
     std::map<std::string, ryml::id_type> nodes;
@@ -1069,7 +690,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         {
             if (key == "template" || key == "params")
             {
-                caller_template_params_incomplete_ = true;
+                scopes_.caller_template_params_incomplete = true;
             }
             continue;
         }
@@ -1107,12 +728,12 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         ++out_.steps;
         if (nodes.count("template") > 0 || nodes.count("params") > 0)
         {
-            caller_template_params_incomplete_ = true;
+            scopes_.caller_template_params_incomplete = true;
         }
         error("value", line,
               actions.empty() ? "the step does nothing: give it one of " + config::detail::join(kActionKeys)
                               : "the step has " + config::detail::join(actions) + ": a step does one thing; make a step of each");
-        end_known_ = false;
+        timeline_.end_known = false;
         return;
     }
     const std::string& action = actions.front();
@@ -1192,7 +813,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     only_with("undersampled", !isTemplate && (step.kind == StepKind::Wave || step.kind == StepKind::Dither), "wave and dither");
     if (!isTemplate && nodes.count("params") > 0)
     {
-        caller_template_params_incomplete_ = true;
+        scopes_.caller_template_params_incomplete = true;
     }
     only_with("params", isTemplate, "template");
     bool undersampledOk = false;
@@ -1224,7 +845,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     {
         const auto ownAt = millis(nodes.at("at_ms"), "at_ms", 0, "the virtual time of the step in milliseconds");
         const std::string templateHint =
-            scopes_.size() > 1
+            !scopes_.is_root()
                 ? " (inside a template, at_ms is still the scenario's absolute time; use after_ms for time from the previous step)"
                 : "";
         if (!ownAt)
@@ -1238,12 +859,12 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
                       std::to_string(*inherited->at_ms) + " ms)" + templateHint);
             validCallTime = false;
         }
-        else if (!end_known_)
+        else if (!timeline_.end_known)
         {
-            if (wait_line_ > 0)
+            if (timeline_.wait_line > 0)
             {
                 error("scenario-time", doc().line(nodes.at("at_ms")),
-                      "at_ms after a step that waits (" + loc_text(wait_file_, wait_line_) +
+                      "at_ms after a step that waits (" + loc_text(timeline_.wait_file, timeline_.wait_line) +
                           "): when that step ends is not known before the run; give this step after_ms (from the end of "
                           "the step before it) instead" +
                           templateHint);
@@ -1252,7 +873,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         }
         else
         {
-            const std::int64_t prevEnd = end_ms_ + (inherited ? inherited->after_ms : 0);
+            const std::int64_t prevEnd = timeline_.end_ms + (inherited ? inherited->after_ms : 0);
             if (*ownAt < prevEnd)
             {
                 error("scenario-time", doc().line(nodes.at("at_ms")),
@@ -1281,7 +902,7 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         if (inherited && inherited->at_ms)
         {
             step.at_ms = *inherited->at_ms + ownAfter;
-            if (end_known_)
+            if (timeline_.end_known)
             {
                 time = *step.at_ms;
             }
@@ -1289,9 +910,9 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         else
         {
             step.after_ms = (inherited ? inherited->after_ms : 0) + ownAfter;
-            if (end_known_)
+            if (timeline_.end_known)
             {
-                time = end_ms_ + step.after_ms;
+                time = timeline_.end_ms + step.after_ms;
             }
         }
     }
@@ -1360,14 +981,14 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
     const bool checks = beside || step.kind == StepKind::Expect || step.kind == StepKind::WaitUntil;
     if (checks)
     {
-        checks_.push_back(CheckRef{step.file, line});
+        timeline_.checks.push_back(CheckRef{step.file, line});
     }
     if (state.unchecked)
     {
         step.expect_skipped = skip_reason(state.absent);
         step.conditions.clear();
-        skipped_checks_.push_back(CheckRef{step.file, line});
-        ++unchecked_checks_;
+        timeline_.skipped_checks.push_back(CheckRef{step.file, line});
+        ++timeline_.unchecked_checks;
         ++out_.unchecked_expects;
         add(config::Severity::Note, "scenario-step-skipped", step.line,
             "the " + std::string(step_kind_name(step.kind)) + " runs; its expect is not checked (" + step.text +
@@ -1381,32 +1002,32 @@ void Reader::read_step(ryml::id_type node, std::optional<InheritedTiming> inheri
         step.skipped_ms = length; // 0 for a step that waits: when it would end is not in the text
         if (checks)
         {
-            skipped_checks_.push_back(CheckRef{step.file, line});
+            timeline_.skipped_checks.push_back(CheckRef{step.file, line});
         }
     }
     // The latest and earliest times this step can end.
-    min_end_ms_ = (time ? *time : min_end_ms_ + step.after_ms) + length;
-    latest_ms_ = (time ? *time : latest_ms_ + step.after_ms) + length + step.within_ms.value_or(0);
-    if (latest_ms_ > config::kMaxMillis && !too_long_)
+    timeline_.min_end_ms = (time ? *time : timeline_.min_end_ms + step.after_ms) + length;
+    timeline_.latest_ms = (time ? *time : timeline_.latest_ms + step.after_ms) + length + step.within_ms.value_or(0);
+    if (timeline_.latest_ms > config::kMaxMillis && !timeline_.too_long)
     {
-        too_long_ = true;
+        timeline_.too_long = true;
         error("scenario-time", line,
-              "the scenario can last " + std::to_string(latest_ms_) + " ms up to the end of this step, more than the longest "
+              "the scenario can last " + std::to_string(timeline_.latest_ms) + " ms up to the end of this step, more than the longest "
               "time (" + std::to_string(config::kMaxMillis) + " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the "
               "timeouts) of the steps up to here");
     }
     if (step.waits() || step.kind == StepKind::WaitUntil)
     {
-        if (end_known_)
+        if (timeline_.end_known)
         {
-            wait_file_ = current_file();
-            wait_line_ = line;
+            timeline_.wait_file = current_file();
+            timeline_.wait_line = line;
         }
-        end_known_ = false;
+        timeline_.end_known = false;
     }
     else if (time)
     {
-        end_ms_ = *time + length;
+        timeline_.end_ms = *time + length;
     }
     if (step.skipped.empty())
     {
@@ -1421,25 +1042,25 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
     bool sameGroup = false;
     if (time)
     {
-        sameGroup = same_time_active_ && same_time_at_ && *same_time_at_ == *time;
+        sameGroup = timeline_.same_time_active && timeline_.same_time_at && *timeline_.same_time_at == *time;
         if (!sameGroup)
         {
-            same_time_reads_.clear();
-            same_time_warned_.clear();
-            same_time_at_ = *time;
-            same_time_active_ = true;
+            timeline_.same_time_reads.clear();
+            timeline_.same_time_warned.clear();
+            timeline_.same_time_at = *time;
+            timeline_.same_time_active = true;
         }
     }
-    else if (!end_known_ && step.after_ms == 0 && same_time_active_ && !same_time_at_)
+    else if (!timeline_.end_known && step.after_ms == 0 && timeline_.same_time_active && !timeline_.same_time_at)
     {
         sameGroup = true;
     }
     else
     {
-        same_time_reads_.clear();
-        same_time_warned_.clear();
-        same_time_at_.reset();
-        same_time_active_ = !end_known_;
+        timeline_.same_time_reads.clear();
+        timeline_.same_time_warned.clear();
+        timeline_.same_time_at.reset();
+        timeline_.same_time_active = !timeline_.end_known;
     }
 
     if (step.skipped.empty())
@@ -1447,8 +1068,8 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
         // Check writes against earlier reads in the same virtual-time group before adding this
         // step's own conditions, so `ramp`/`wave` with an `expect` beside it does not warn on itself.
         const auto check_write = [&](std::size_t var, std::size_t writeLine) {
-            const auto it = same_time_reads_.find(var);
-            if (it == same_time_reads_.end() || !same_time_warned_.insert(var).second)
+            const auto it = timeline_.same_time_reads.find(var);
+            if (it == timeline_.same_time_reads.end() || !timeline_.same_time_warned.insert(var).second)
             {
                 return;
             }
@@ -1485,9 +1106,9 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
         }
 
         const auto note_read = [&](std::size_t var, std::size_t readLine) {
-            if (same_time_reads_.find(var) == same_time_reads_.end())
+            if (timeline_.same_time_reads.find(var) == timeline_.same_time_reads.end())
             {
-                same_time_reads_.emplace(var, SameTimeRead{step.file, readLine > 0 ? readLine : step.line});
+                timeline_.same_time_reads.emplace(var, SameTimeRead{step.file, readLine > 0 ? readLine : step.line});
             }
         };
         for (const ScenarioCondition& cond : step.conditions)
@@ -1506,10 +1127,10 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
     const std::int64_t stepDuration = !step.skipped.empty() ? step.skipped_ms : length;
     if (stepDuration > 0 || step.waits() || step.kind == StepKind::WaitUntil)
     {
-        same_time_reads_.clear();
-        same_time_warned_.clear();
-        same_time_at_.reset();
-        same_time_active_ = false;
+        timeline_.same_time_reads.clear();
+        timeline_.same_time_warned.clear();
+        timeline_.same_time_at.reset();
+        timeline_.same_time_active = false;
     }
 }
 
@@ -1533,8 +1154,8 @@ std::string Reader::skip_reason(const std::vector<std::string>& absent) const
     std::vector<std::string> leftOut; // the participants the variant leaves out, once each
     for (const std::string& name : absent)
     {
-        const std::string& owner = absent_variables_.at(name);
-        if (left_out_.count(owner) > 0)
+        const std::string& owner = variables_.absent.at(name);
+        if (variables_.left_out.count(owner) > 0)
         {
             if (std::find(leftOut.begin(), leftOut.end(), "'" + owner + "'") == leftOut.end())
             {
@@ -1815,24 +1436,7 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
 
 namespace vehicle_sil::scenario {
 
-using reader::as_number;
-using reader::number_text;
 using reader::Reader;
-
-const char* compare_name(Compare op)
-{
-    switch (op)
-    {
-    case Compare::Eq: return "eq";
-    case Compare::Ne: return "ne";
-    case Compare::Ge: return "ge";
-    case Compare::Le: return "le";
-    case Compare::Gt: return "gt";
-    case Compare::Lt: return "lt";
-    case Compare::Near: return "near";
-    }
-    return "eq";
-}
 
 const char* step_kind_name(StepKind kind)
 {
@@ -1875,309 +1479,6 @@ std::vector<ScenarioLineText> scenario_inputs_text(const Scenario& scenario)
         out.push_back(std::move(line));
     }
     return out;
-}
-
-std::string value_text(const control::Value& value, const ScenarioVariable* variable)
-{
-    if (const auto* b = std::get_if<bool>(&value))
-    {
-        return *b ? "true" : "false";
-    }
-    if (const auto* i = std::get_if<std::int64_t>(&value))
-    {
-        if (variable != nullptr && variable->type == control::ValueType::Enum)
-        {
-            for (const auto& item : variable->items)
-            {
-                if (item.value == *i)
-                {
-                    return item.name + " (" + std::to_string(*i) + ")";
-                }
-            }
-        }
-        return std::to_string(*i);
-    }
-    return number_text(std::get<double>(value));
-}
-
-bool enum_items_match(const std::vector<control::EnumItem>& a, const std::vector<control::EnumItem>& b)
-{
-    if (a.size() != b.size())
-    {
-        return false;
-    }
-    const auto by_key = [](const control::EnumItem& x, const control::EnumItem& y) {
-        return x.value != y.value ? x.value < y.value : x.name < y.name;
-    };
-    std::vector<control::EnumItem> sa = a;
-    std::vector<control::EnumItem> sb = b;
-    std::sort(sa.begin(), sa.end(), by_key);
-    std::sort(sb.begin(), sb.end(), by_key);
-    for (std::size_t i = 0; i < sa.size(); ++i)
-    {
-        if (sa[i].value != sb[i].value || sa[i].name != sb[i].name)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-namespace {
-
-constexpr double kTwoPow63 = 9223372036854775808.0;
-constexpr double kTwoPow64 = 18446744073709551616.0;
-
-struct Uint128
-{
-    std::uint64_t hi = 0;
-    std::uint64_t lo = 0;
-
-    [[nodiscard]] bool operator<=(const Uint128& o) const noexcept { return hi != o.hi ? hi < o.hi : lo <= o.lo; }
-};
-
-/// Exact integer value of `x` where 2^63 <= x < 2^128 (already an integer in IEEE-754 double).
-Uint128 uint128_from_large_double(double x) noexcept
-{
-    int exp = 0;
-    const double mant = std::frexp(x, &exp); // 0.5 <= mant < 1.0, 64 <= exp <= 128
-    const auto sig = static_cast<std::uint64_t>(std::ldexp(mant, 53));
-    const int shift = exp - 53; // 11 <= shift <= 75
-    if (shift < 64)
-    {
-        return Uint128{sig >> (64 - shift), sig << shift};
-    }
-    return Uint128{sig << (shift - 64), 0};
-}
-
-Uint128 uint128_add64(Uint128 a, std::uint64_t b) noexcept
-{
-    const std::uint64_t lo = a.lo + b;
-    return Uint128{a.hi + (lo < a.lo ? 1u : 0u), lo};
-}
-
-Uint128 uint128_sub64(Uint128 a, std::uint64_t b) noexcept
-{
-    return Uint128{a.hi - (a.lo < b ? 1u : 0u), a.lo - b};
-}
-
-/// Exact comparison of `i` and finite `d`: -1 if i < d, 0 if i == d, +1 if i > d.
-int compare_int_double(std::int64_t i, double d) noexcept
-{
-    if (d < -kTwoPow63)
-    {
-        return 1;
-    }
-    if (d >= kTwoPow63)
-    {
-        return -1;
-    }
-    double ipart = 0.0;
-    const double fpart = std::modf(d, &ipart);
-    const auto di = static_cast<std::int64_t>(ipart);
-    if (i < di)
-    {
-        return -1;
-    }
-    if (i > di)
-    {
-        return 1;
-    }
-    return fpart > 0.0 ? -1 : fpart < 0.0 ? 1 : 0;
-}
-
-/// Exact check of a + b >= 1.0 for 0 <= a < 1 and 0 <= b < 1 without rounding error (Sterbenz).
-bool sum_at_least_one(double a, double b) noexcept
-{
-    const double hi = std::max(a, b);
-    const double lo = std::min(a, b);
-    if (hi < 0.5)
-    {
-        return false;
-    }
-    return lo >= (1.0 - hi);
-}
-
-bool uint64_within_tolerance(std::uint64_t diff, double tolerance) noexcept
-{
-    if (tolerance >= kTwoPow64)
-    {
-        return true;
-    }
-    return diff <= static_cast<std::uint64_t>(std::floor(tolerance));
-}
-
-/// Exact check of |i - d| <= tolerance for finite `d` and finite `tolerance` >= 0, without long double.
-bool int_double_near(std::int64_t i, double d, double tolerance) noexcept
-{
-    if (d >= -kTwoPow63 && d < kTwoPow63)
-    {
-        if (tolerance >= kTwoPow64)
-        {
-            return true;
-        }
-        double t_ipart_d = 0.0;
-        const double t_fpart = std::modf(tolerance, &t_ipart_d);
-        const auto t_ipart = static_cast<std::uint64_t>(t_ipart_d);
-
-        double d_ipart_d = 0.0;
-        const double d_fpart = std::modf(d, &d_ipart_d);
-        const auto di = static_cast<std::int64_t>(d_ipart_d);
-
-        if (i == di)
-        {
-            return t_ipart >= 1 || std::fabs(d_fpart) <= t_fpart;
-        }
-        if (i > di)
-        {
-            const std::uint64_t u = static_cast<std::uint64_t>(i) - static_cast<std::uint64_t>(di);
-            if (d_fpart <= 0.0)
-            {
-                const double af = -d_fpart;
-                return u != t_ipart ? u < t_ipart : af <= t_fpart;
-            }
-            if (u <= t_ipart)
-            {
-                return true;
-            }
-            return u - t_ipart == 1 && sum_at_least_one(d_fpart, t_fpart);
-        }
-        const std::uint64_t u = static_cast<std::uint64_t>(di) - static_cast<std::uint64_t>(i);
-        if (d_fpart >= 0.0)
-        {
-            return u != t_ipart ? u < t_ipart : d_fpart <= t_fpart;
-        }
-        if (u <= t_ipart)
-        {
-            return true;
-        }
-        return u - t_ipart == 1 && sum_at_least_one(-d_fpart, t_fpart);
-    }
-
-    const double kTwoPow128 = std::ldexp(1.0, 128);
-    const double abs_d = std::fabs(d);
-    if (abs_d >= kTwoPow128)
-    {
-        if (tolerance != abs_d)
-        {
-            return tolerance > abs_d;
-        }
-        return d > 0.0 ? i >= 0 : i <= 0;
-    }
-    if (tolerance >= kTwoPow128)
-    {
-        return true;
-    }
-    Uint128 diff = uint128_from_large_double(abs_d);
-    if (d > 0.0)
-    {
-        diff = i >= 0 ? uint128_sub64(diff, static_cast<std::uint64_t>(i))
-                      : uint128_add64(diff, std::uint64_t{0} - static_cast<std::uint64_t>(i));
-    }
-    else
-    {
-        diff = i <= 0 ? uint128_sub64(diff, std::uint64_t{0} - static_cast<std::uint64_t>(i))
-                      : uint128_add64(diff, static_cast<std::uint64_t>(i));
-    }
-    const double fl_t = std::floor(tolerance);
-    const Uint128 tol_u =
-        fl_t < kTwoPow64 ? Uint128{0, static_cast<std::uint64_t>(fl_t)} : uint128_from_large_double(fl_t);
-    return diff <= tol_u;
-}
-
-} // namespace
-
-bool holds(Compare op, const control::Value& lhs, const control::Value& rhs, double tolerance)
-{
-    if (const auto* lb = std::get_if<bool>(&lhs))
-    {
-        const auto* rb = std::get_if<bool>(&rhs);
-        if (rb == nullptr)
-        {
-            return false;
-        }
-        return op == Compare::Eq ? *lb == *rb : op == Compare::Ne ? *lb != *rb : false;
-    }
-    if (std::holds_alternative<bool>(rhs))
-    {
-        return false;
-    }
-    if (const auto* ld = std::get_if<double>(&lhs); ld != nullptr && !std::isfinite(*ld))
-    {
-        return false;
-    }
-    if (const auto* rd = std::get_if<double>(&rhs); rd != nullptr && !std::isfinite(*rd))
-    {
-        return false;
-    }
-    if (op == Compare::Near && (!std::isfinite(tolerance) || tolerance < 0.0))
-    {
-        return false;
-    }
-
-    const auto* li = std::get_if<std::int64_t>(&lhs);
-    const auto* ri = std::get_if<std::int64_t>(&rhs);
-    if (li != nullptr && ri != nullptr)
-    {
-        switch (op)
-        {
-        case Compare::Eq: return *li == *ri;
-        case Compare::Ne: return *li != *ri;
-        case Compare::Ge: return *li >= *ri;
-        case Compare::Le: return *li <= *ri;
-        case Compare::Gt: return *li > *ri;
-        case Compare::Lt: return *li < *ri;
-        case Compare::Near:
-        {
-            const std::uint64_t diff = *li >= *ri
-                                           ? static_cast<std::uint64_t>(*li) - static_cast<std::uint64_t>(*ri)
-                                           : static_cast<std::uint64_t>(*ri) - static_cast<std::uint64_t>(*li);
-            return uint64_within_tolerance(diff, tolerance);
-        }
-        }
-        return false;
-    }
-
-    if (li != nullptr || ri != nullptr)
-    {
-        if (op == Compare::Near)
-        {
-            return li != nullptr ? int_double_near(*li, std::get<double>(rhs), tolerance)
-                                 : int_double_near(*ri, std::get<double>(lhs), tolerance);
-        }
-        const int cmp =
-            li != nullptr ? compare_int_double(*li, std::get<double>(rhs)) : -compare_int_double(*ri, std::get<double>(lhs));
-        switch (op)
-        {
-        case Compare::Eq: return cmp == 0;
-        case Compare::Ne: return cmp != 0;
-        case Compare::Ge: return cmp >= 0;
-        case Compare::Le: return cmp <= 0;
-        case Compare::Gt: return cmp > 0;
-        case Compare::Lt: return cmp < 0;
-        case Compare::Near: break;
-        }
-        return false;
-    }
-
-    const double x = std::get<double>(lhs);
-    const double y = std::get<double>(rhs);
-    switch (op)
-    {
-    case Compare::Eq: return x == y;
-    case Compare::Ne: return x != y;
-    case Compare::Ge: return x >= y;
-    case Compare::Le: return x <= y;
-    case Compare::Gt: return x > y;
-    case Compare::Lt: return x < y;
-    case Compare::Near: return std::fabs(x - y) <= tolerance;
-    }
-    return false;
-}
-
-bool holds(const ScenarioComparison& comparison, const control::Value& value)
-{
-    return holds(comparison.op, value, comparison.value, comparison.tolerance);
 }
 
 const char* scenario_samples_name(ScenarioSamples samples)

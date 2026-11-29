@@ -10,12 +10,14 @@ endif()
 add_library(vehicle_sil_scenario STATIC
   src/scenario.cpp
   src/scenario_check.cpp
+  src/scenario_compare.cpp
   src/scenario_conditions.cpp
   src/scenario_csv.cpp
   src/scenario_declaration.cpp
   src/scenario_failure.cpp
   src/scenario_inputs.cpp
   src/scenario_line.cpp
+  src/scenario_param_constraints.cpp
   src/scenario_run.cpp
   src/scenario_shapes.cpp
   src/scenario_templates.cpp

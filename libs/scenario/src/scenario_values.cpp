@@ -111,20 +111,20 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
                                                     std::vector<std::string>& absent)
 {
     const std::string text(raw_name);
-    if (const auto known = variable_index_.find(text); known != variable_index_.end())
+    if (const auto known = variables_.index.find(text); known != variables_.index.end())
     {
         return known->second;
     }
-    if (absent_variables_.count(text) > 0)
+    if (variables_.absent.count(text) > 0)
     {
         absent.push_back(text);
         return std::nullopt;
     }
-    if (bad_variables_.count(text) > 0)
+    if (variables_.bad.count(text) > 0)
     {
         return std::nullopt; // said once
     }
-    bad_variables_.emplace(text, line);
+    variables_.bad.emplace(text, line);
     const auto dot = text.find('.');
     if (dot == std::string::npos || dot == 0 || dot + 1 == text.size())
     {
@@ -158,9 +158,9 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     {
         // The variant leaves the participant out: as for an absent variable, the step is
         // skipped (read_step()). What the variable would be is not known, so any name passes.
-        bad_variables_.erase(text);
-        absent_variables_.emplace(text, participant);
-        left_out_.insert(participant);
+        variables_.bad.erase(text);
+        variables_.absent.emplace(text, participant);
+        variables_.left_out.insert(participant);
         absent.push_back(text);
         return std::nullopt;
     }
@@ -174,8 +174,8 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     if (v == p->variables.end() && std::find(p->absent.begin(), p->absent.end(), name) != p->absent.end())
     {
         // Said to be missing on purpose: no error, the step is skipped (read_step()).
-        bad_variables_.erase(text);
-        absent_variables_.emplace(text, participant);
+        variables_.bad.erase(text);
+        variables_.absent.emplace(text, participant);
         absent.push_back(text);
         return std::nullopt;
     }
@@ -255,9 +255,9 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     out.min = v->min;
     out.max = v->max;
     scenario_.variables.push_back(std::move(out));
-    infos_.push_back(&*v);
-    maps_.push_back(p->map.get());
-    variable_index_.emplace(text, scenario_.variables.size() - 1);
+    variables_.infos.push_back(&*v);
+    variables_.maps.push_back(p->map.get());
+    variables_.index.emplace(text, scenario_.variables.size() - 1);
     return scenario_.variables.size() - 1;
 }
 
@@ -397,20 +397,14 @@ std::optional<control::Value> Reader::value_of(ryml::id_type node, std::size_t v
 bool Reader::in_range(double value, std::size_t variable) const
 {
     const control::VariableInfo& info = *info_of(variable);
-    if (maps_[variable] != nullptr)
+    if (variables_.maps[variable] != nullptr)
     {
-        if (const auto decided = maps_[variable]->in_range(info.name, value))
+        if (const auto decided = variables_.maps[variable]->in_range(info.name, value))
         {
             return *decided;
         }
     }
     return !(info.min && value < *info.min) && !(info.max && value > *info.max);
-}
-
-std::string Reader::range_text(const control::VariableInfo& info)
-{
-    return (info.min ? "from " + number_text(*info.min) : std::string("up")) + (info.max ? " to " + number_text(*info.max) : "") +
-           (info.unit.empty() ? "" : " " + info.unit);
 }
 
 bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time, const char* over_time)
