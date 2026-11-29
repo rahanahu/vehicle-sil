@@ -538,25 +538,22 @@ CommandReply ExecutionRuntime::stop_run(const std::string& run_id, StopMode mode
     }
     if (current_ == nullptr || (!run_id.empty() && current_->id != run_id))
     {
-        if (options_.single_run && current_ == nullptr)
+        if (options_.single_run && current_ == nullptr && run_id.empty())
         {
-            end_.mark(runner::stop_source::kStopCommand);
-            if (run_id.empty() && last_run_id_.has_value())
+            if (active_run_id_.has_value() || last_run_id_.has_value())
             {
-                const std::string msg = "the simulation is not running";
-                refuse_locked(stop_cmd, source, "not-running", msg, std::nullopt);
-                return CommandReply{false, false, "not-running", msg, std::nullopt, 0};
+                end_.mark(runner::stop_source::kStopCommand);
             }
+            const std::string msg = "the simulation is not running";
+            refuse_locked(stop_cmd, source, "not-running", msg, std::nullopt);
+            return CommandReply{false, false, "not-running", msg, std::nullopt, 0};
         }
-        const std::string asked = run_id.empty() ? (last_run_id_.value_or("1")) : run_id;
         const std::string msg =
-            "the run " + asked + " is not the current run" +
+            "the run " + run_id + " is not the current run" +
             (current_ == nullptr ? std::string(" (no run is under way)") : " (that is " + current_->id + ")") +
             ": it has ended, or is not of this launcher; the command is for no run";
-        const std::optional<std::string> asked_opt =
-            run_id.empty() ? std::nullopt : std::optional<std::string>(run_id);
-        refuse_locked(stop_cmd, source, serve_reason::kRunChanged, msg, asked_opt);
-        return CommandReply{false, false, serve_reason::kRunChanged, msg, asked_opt, 0};
+        refuse_locked(stop_cmd, source, serve_reason::kRunChanged, msg, run_id);
+        return CommandReply{false, false, serve_reason::kRunChanged, msg, run_id, 0};
     }
     ActiveRun& run = *current_;
     const runner::Command applied = run.controls->time().apply(stop_cmd, source, [&run, mode] {
@@ -597,21 +594,18 @@ CommandReply ExecutionRuntime::send_time_command(const std::string& run_id, cons
     }
     if (current_ == nullptr || (!run_id.empty() && current_->id != run_id))
     {
-        if (options_.single_run && run_id.empty() && current_ == nullptr && last_run_id_.has_value())
+        if (options_.single_run && run_id.empty() && current_ == nullptr)
         {
             const std::string msg = "the simulation is not running";
             refuse_locked(command, source, "not-running", msg, std::nullopt);
             return CommandReply{false, false, "not-running", msg, std::nullopt, 0};
         }
-        const std::string asked = run_id.empty() ? (last_run_id_.value_or("1")) : run_id;
         const std::string msg =
-            "the run " + asked + " is not the current run" +
+            "the run " + run_id + " is not the current run" +
             (current_ == nullptr ? std::string(" (no run is under way)") : " (that is " + current_->id + ")") +
             ": it has ended, or is not of this launcher; the command is for no run";
-        const std::optional<std::string> asked_opt =
-            run_id.empty() ? std::nullopt : std::optional<std::string>(run_id);
-        refuse_locked(command, source, serve_reason::kRunChanged, msg, asked_opt);
-        return CommandReply{false, false, serve_reason::kRunChanged, msg, asked_opt, 0};
+        refuse_locked(command, source, serve_reason::kRunChanged, msg, run_id);
+        return CommandReply{false, false, serve_reason::kRunChanged, msg, run_id, 0};
     }
     const runner::Command applied = current_->controls->time().apply(command, source);
     return CommandReply{
