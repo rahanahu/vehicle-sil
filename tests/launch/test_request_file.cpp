@@ -1124,3 +1124,39 @@ TEST_CASE(request_overrides_allow_bidirectional_cli_override_and_note_unused_rec
     const RunRequest disabled = with_request_file(base, recOnly, disableRec);
     CHECK(codes(check_file(disabled, runCheck), "request-record-unused").empty());
 }
+
+TEST_CASE(validate_test_request_file_enforces_batch_compatibility_matrix)
+{
+    // All shared batch-compatible keys + all harmless default values are accepted.
+    const RequestFile accepted = file_of(
+        with("\"variant\": \"medium\", \"params\": { \"fill\": 5 }, \"disable\": [\"Aux\"], \"enable\": [\"Log\"], "
+             "\"connect\": { \"CAN1\": \"vcan0\", \"ETH\": \"none\" }, \"time_policy\": \"free\", \"speed\": 2, "
+             "\"strict\": true, \"stop_at_ms\": 500, \"late_tolerance_ms\": 25, "
+             "\"start_paused\": false, \"after_scenario\": \"stop\", \"record\": [], "
+             "\"record_events\": false, \"record_can\": false, \"manual\": []"));
+    CHECK(validate_test_request_file(accepted).empty());
+
+    // Every batch-incompatible setting is rejected with a clear message naming the key and file.
+    const std::vector<std::pair<std::string, std::string>> rejected = {
+        {"\"scenario\": \"a.yaml\"", "test does not accept scenario in bench.json:"},
+        {"\"case\": \"nominal\"", "test does not accept case in bench.json:"},
+        {"\"manual\": [\"Hil\"]", "test does not accept manual in bench.json:"},
+        {"\"start_paused\": true", "test does not accept start_paused in bench.json:"},
+        {"\"after_scenario\": \"pause\"", "test does not accept after_scenario in bench.json \"pause\":"},
+        {"\"record\": [\"Engine.speed\"]", "test does not accept record in bench.json:"},
+        {"\"record_after_fail_ms\": 300", "test does not accept record_after_fail_ms in bench.json:"},
+        {"\"record_events\": true", "test does not accept record_events in bench.json:"},
+        {"\"record_can\": true", "test does not accept record_can in bench.json:"},
+    };
+    for (const auto& [fragment, expectedPrefix] : rejected)
+    {
+        const RequestFile file = file_of(with(fragment));
+        const std::vector<Finding> errors = validate_test_request_file(file);
+        CHECK(!errors.empty());
+        if (!errors.empty())
+        {
+            CHECK(errors.front().code == "usage");
+            CHECK(errors.front().message.rfind(expectedPrefix, 0) == 0);
+        }
+    }
+}

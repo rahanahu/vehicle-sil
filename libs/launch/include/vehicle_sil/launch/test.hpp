@@ -39,7 +39,7 @@ struct ScenarioList
     std::vector<config::Finding> errors{};
 };
 
-/// The scenario files of `--scenarios` (each of `given` as written, UTF-8), in the order given. A
+/// The scenario files from `given` (each as written, UTF-8), in the order given. A
 /// directory stands for the regular files directly in it whose names end in .yaml, .yml or .json
 /// (ASCII letters of either case), in the order of their names as UTF-8 bytes (the same on every
 /// system; subdirectories are not entered), each shown as "<given>/<name>". Anything else that
@@ -95,7 +95,12 @@ struct TestArguments
     std::optional<std::chrono::milliseconds> timeout{};           ///< --timeout-ms
     std::optional<std::int64_t> stop_at_ms{};                     ///< --stop-at-ms (when CLI set or overrode it)
     std::optional<std::chrono::milliseconds> describe_timeout{};  ///< --describe-timeout-ms, if not the default
-    config::TimePolicy time_policy = config::TimePolicy::Realtime; ///< --time-policy
+    config::TimePolicy time_policy = config::TimePolicy::Realtime; ///< effective time_policy
+    std::optional<config::TimePolicy> cli_time_policy{};           ///< explicit CLI --time-policy, if given
+    bool time_policy_from_request = false;                         ///< true when effective time_policy came from --request
+    std::optional<bool> strict{};                                  ///< explicit CLI --strict[=true|false], if given
+    bool strict_from_request = false;                              ///< true when effective strict came from --request
+    bool speed_from_request = false;                               ///< true when speed came from --request
     std::optional<std::int64_t> participant_start_timeout_ms{};   ///< --participant-start-timeout-ms, if not the default
     std::optional<std::int64_t> participant_stop_timeout_ms{};    ///< --participant-stop-timeout-ms, if not the default
     std::string request_file{};                                   ///< --request, if given
@@ -118,6 +123,8 @@ struct TestReport
     std::vector<TestRun> runs{};
     /// Why nothing was run (`usage`, `unreadable`); empty otherwise.
     std::vector<config::Finding> findings{};
+    /// Names of `--request` parameters declared/used by no scenario in this batch (emitted as note `request-params-unused`).
+    std::vector<std::string> unused_request_params{};
     bool usage = false;
     bool unreadable = false;
     bool interrupted = false;
@@ -135,6 +142,7 @@ struct TestReport
     /// checked; --strict fails on it.
     /// A note "test-speed-set": the time lock set runs to speed 1 (their note outside-speed-set),
     /// so the test is not as fast as possible; once, with the note of the first of them.
+    /// A note "request-params-unused": parameters from --request that no scenario declared or used.
     [[nodiscard]] std::vector<config::Finding> remarks() const;
     [[nodiscard]] TestResult result() const;
     /// 0 passed; 1 failed; 3 unreadable; 4 usage; kExitInterrupted.
@@ -161,7 +169,14 @@ struct TestOptions
     std::vector<std::string> variants{};
     /// --case: only these cases (caseless scenarios skipped; error if no scenario defines a named case); empty: all.
     std::vector<std::string> cases{};
+    /// Pre-resolved scenarios (when non-empty, used directly; otherwise `scenario_targets` or `<config_dir>/scenarios` is expanded after validating `<config>`).
     std::vector<TestScenario> scenarios{};
+    /// Raw positional `<scenario-or-dir>...` paths (expanded after `<config>` validation when `scenarios` is empty).
+    std::vector<std::string> scenario_targets{};
+    /// Explicit CLI `--strict[=true|false]`, if given (for faithful `run_alone()` reproduction over `--request`).
+    std::optional<bool> cli_strict{};
+    /// Explicit CLI `--time-policy realtime|free`, if given (for faithful `run_alone()` reproduction over `--request`).
+    std::optional<config::TimePolicy> cli_time_policy{};
     /// --request <file>: carried over to run_alone() as given on the command line; empty: none.
     std::string request_file{};
     /// Stop after the first run that fails; the rest is TestRunResult::NotRun.

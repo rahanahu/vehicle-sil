@@ -226,12 +226,12 @@ Where to change (`libs/launch/include/vehicle_sil/launch/test.hpp` and `src/usec
 | `test_file()` | Calls `run_file()` for each run (`--case` filters cases in file order) |
 | `format_test_text()` | The command that reruns a single run takes its arguments from `TestArguments` and appends `--case` when present |
 | `format_test_json()` | `kTestFormat` |
-| `TestReport::remarks()` | The findings for `test` as a whole: `test-nothing-run`, `test-runs-left` and `test-speed-set` |
+| `TestReport::remarks()` | The findings for `test` as a whole: `test-nothing-run`, `test-runs-left`, `test-speed-set` and `request-params-unused` |
 | `TestReport::result()` | Result and exit code |
 | `ScenarioCheck::not_for_variant` (`scenario/scenario_check.hpp`) | Marks a run that does not match `only` as `skipped` |
 | `CheckOptions::params_for_many` | Relaxes the check of `--param` |
 | `CheckOptions::file_only` | Reads only the configuration file |
-| `test()` and `spread_scenarios()` in `tools/launch/main.cpp` | Arguments |
+| `test()` in `tools/launch/main.cpp` | Arguments (positional `<config> [<scenario-or-dir>...]` and `--request`) |
 
 Before `run_file()`, `test_file()` reads the configuration file, checks the variants, and rejects both a `--param` that no scenario uses and any enabled manual participant.
 

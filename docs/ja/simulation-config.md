@@ -912,14 +912,14 @@ vehicle_sil_launch test [--json[=true|false]] [--strict[=true|false]] [--fail-fa
                         [--stop-at-ms <ms>] [--request <file>]
                         [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                         [--disable <name>]... [--enable <name>]...
-                        <file> --scenarios <directory or files>...
+                        [--] <config> [<scenario-or-dir>...]
 vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 vehicle_sil_launch version [--json[=true|false]]
 ```
 
 コマンドを必ず先頭に書いてください（`vehicle_sil_launch <command> [options]`）。先頭の `--help`・`-h`・`--version` 以外にコマンドより前へ置いたオプションは終了コード 4 のエラーになります。コマンドごとのオプションと実行例は `vehicle_sil_launch <command> --help`（例: `vehicle_sil_launch run --help`）で確認できます。
 
-値をとるオプションは `--key value` と `--key=value` の両方を受け付けます（最初の `=` で分割するため、`--param=a=b=c` や `--scenario=--file.yaml` のような値も渡せます。`test` の `--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに展開されます）。真偽フラグは `--flag`、`--flag=true`、`--flag=false` を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`。それ以外の値や `--strict --strict=false` のような重複指定は引数のエラー、終了コード 4 です）。`late_tolerance_ms` は CLI オプションではなく `--request` の JSON ファイル（または `serve` `intent`）で指定します（従来の `--late-tolerance-ms` CLI オプションは廃止されました）。
+値をとるオプションは `--key value` と `--key=value` の両方を受け付けます（最初の `=` で分割するため、`--param=a=b=c` や `--scenario=--file.yaml` のような値も渡せます）。真偽フラグは `--flag`、`--flag=true`、`--flag=false` を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`。それ以外の値や `--strict --strict=false` のような重複指定は引数のエラー、終了コード 4 です）。`late_tolerance_ms` は CLI オプションではなく `--request` の JSON ファイル（または `serve` `intent`）で指定します（従来の `--late-tolerance-ms` CLI オプションは廃止されました）。
 
 `connections` は、この PC でファイルの各ネットワークをどこにつなげるかを出します（[simulation-run.md](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)「つなげる先の一覧（`vehicle_sil_launch connections`）」）。
 
@@ -952,7 +952,6 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--record-can[=true\|false]` | `check` と `run`（`run` CLI で有効化時は `--timeline` 必須） | 受動的な受信専用の SIL Kit CAN オブザーバーを使って、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]`）へ記録します（`SetBaudRate()` や `SendFrame()` は一切呼びません）。根拠のある仮想時刻は時刻同期 participant の送信フレームに適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。一方、仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、ハンドラー実行前に SIL Kit の同期受信側がコントローラーの現在ステップ時刻を付与します（`--record-can=false` は `--request` の `record_can: true` を上書きします。`run` CLI で `--timeline` なしに有効化すると終了コード 4 です）。 |
 | `--control-metrics <file>` | `run` だけ | 実行の終わりに、Control Hub の SIL Kit トランスポートの累計カウンター（`HubTransport::stats()`）を JSON のファイルに書きます。`--control` は要りません（[simulation-run.md](simulation-run.md#control-hub-トランスポートのメトリクスを記録する--control-metrics) の「Control Hub トランスポートのメトリクスを記録する（`--control-metrics`）」）。 |
 | `--external-registry <uri>` | `run`、`serve`、`test` | プロセス内の registry を立てる代わりに、起動済みのループバック SIL Kit registry（`silkit://<loopback-host>:<port>`。ポートは 1 から 65535、パスなし）へ接続し、実行ごとに分離された `/vsil-<id>` のシミュレーションパスを使います（[simulation-run.md](simulation-run.md#vector-sil-kit-dashboard-で実行を観測する--external-registry) の「Vector SIL Kit Dashboard で実行を観測する（`--external-registry`）」）。 |
-| `--scenarios <dir or files>` | `test` だけ | 実行するシナリオです（`--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに動作します）。 |
 | `--fail-fast` | `test` だけ | 最初に失敗した組の後は実行しません。 |
 | `--speed <speed>` | `check`、`run` | Run の速度（数値か `max`）。 |
 | `--stop-at-ms <ms>` | `check`、`run`、`test` | 仮想時刻での自動停止。省略時は自動停止なし。 |
@@ -963,7 +962,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--describe-timeout-ms <ms>` | | 1 つの実行ファイルの `--describe` を待つ時間です（1 以上の整数。既定は 10000）。 |
 | `--connect <network>=<target>` | `check`、`run`、`connections` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。`connections` では `<target>` がこの PC の一覧にあり使えるかを確かめます（ネットワークごとに `--request` を上書きし、`none` はブリッジを起動せず接続を外します）。 |
 | `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
-| `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は `stop_at_ms` と `late_tolerance_ms` のみ受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
+| `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値を受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
 | `--text-from-stdin` | `check` だけ | 構成の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
 | `--file-only` | `check` だけ | 実行ファイルを探したり起動したりせず、設定テキストだけを照合します（[simulation-check.md](simulation-check.md#ファイルだけを照合する--file-only) の「ファイルだけを照合する（`--file-only`）」）。`--text-from-stdin` とは併用できません。 |
@@ -998,18 +997,16 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--timeline` | 開けなければ、何も起動せずに終了コード 3 です。 |
 | `--control-metrics` | `run` の終わりにアトミックに書きます（親ディレクトリがなければ作ります）。書き込みに失敗しても標準出力と `run --json` は変えず標準エラーに理由を出し、実行が非 0 ならその終了コードを保ち、0 なら 3 にします。 |
 | `--external-registry` | 設定ファイルの `registry_uri` とは併用できません（終了コード 4）。開始時に外部 registry が待ち受けていなければ、どの participant も起動せずに準備失敗（終了コード 3）になります。 |
-| `--scenarios` | ディレクトリ（直下の `.yaml`、`.yml`、`.json` を名前の順に）か、ファイル（書いた順に）です。 |
-| `--scenarios` | `--` または次の `--...` オプションまで後ろにいくつでも並べられ、繰り返せます。`--scenarios=a.yaml b.yaml` も `--scenarios a.yaml b.yaml` と同じに展開されます。 |
-| `--scenarios` | 設定ファイルは、`--scenarios` より前か、`--` の後に書きます。 |
+| `<scenario-or-dir>...`（`test`） | `<config>` の後ろに並べる位置引数です。ディレクトリ（直下の `.yaml`、`.yml`、`.json` を名前の順に）か、ファイル（書いた順に）を指定します。省略時は `<config_dir>/scenarios` です。`-` で始まるパスは `--` の後ろに書きます。 |
 | `--timeout-ms` | 一時停止している時間も数えます。 |
 | `--timeout-ms` | `--control` と `--start-paused` では、時刻 0 のステップの前に止まった時点から数えます。 |
 | `--timeout-ms` | manual の必須の participant がいる実行では、participant を待ち始めた時点から数えます。 |
 | `--timeout-ms` | 超えたら、中断してエラーにします。 |
 | `--manual` | `run` は起動せず、コマンドを表示して待ちます。 |
-| `--connect` | `run` は、ほかの participant より先にブリッジ `bridge.<network>` を起動します（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect)「バスを外につなぐ」）。`test` では使い方の誤りです。各シナリオをできるだけ速く走らせるためです。 |
+| `--connect` | `run` は、ほかの participant より先にブリッジ `bridge.<network>` を起動します（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect)「バスを外につなぐ」）。`test` の CLI では `--connect` を拒否します（試験台共通の接続設定には `--request` の `connect` を使います）。 |
 | `--request` | 読むのは指定したファイルだけです。ランチャーが探すことはありません。 |
 | `--request` | ファイルの `scenario` は、作業ディレクトリからでなく、設定ファイルのディレクトリから読みます。 |
-| `--time-policy` | ファイルに有効な `role: bridge` の participant がいるとき、`test` は各シナリオを速さ 1 で実行します。`--time-policy free` を付ければ、それでも最速で実行します。 |
+| `--time-policy` | ファイルに有効な `role: bridge` の participant があるか、`--request` に `connect` が指定されているとき、`test` は各シナリオを速さ 1 で実行します。`--time-policy free` を付ければ、それでも最速で実行します。 |
 | `--text-from-stdin` | 文には設定ファイルのルールが当たります（[ファイルの形式](#ファイルの形式)）。UTF-8（先頭の BOM は可）で、UTF-16 と NUL は読まず、16 MiB までです。Windows でもバイトのまま読むので、CRLF の改行と行番号はファイルと同じです。 |
 | `--descriptions` | `--connect` と要求ファイルの `connect`: ブリッジを探さず、起動もしません。ほかは保存した説明で照合します。 |
 | `--descriptions` | 保存したものと比べるのは、participant の名前、`command`、実行ファイルだけです。コマンドで渡すファイル、ライブラリ、環境変数が変わっても気づきません。使える出力がなければ、何も比べずに通ります。 |
@@ -1058,7 +1055,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 |---|---|
 | どのコマンドでも | コマンドがない、`<command>` より前にオプションがある、知らないコマンドや引数 |
 | どのコマンドでも | 設定ファイルの名前がない、2 つ以上のファイル |
-| どのコマンドでも | 同じ引数の 2 回目（`--strict --strict=false` のような重複フラグも含みます。`--disable`、`--enable`、`--manual`、`--param`、`--record`、`--connect`、および `test` の `--variant`/`--case`/`--scenarios` は繰り返せます） |
+| どのコマンドでも | 同じ引数の 2 回目（`--strict --strict=false` のような重複フラグも含みます。`--disable`、`--enable`、`--manual`、`--param`、`--record`、`--connect`、および `test` の `--variant`/`--case` は繰り返せます） |
 | どのコマンドでも | `--flag=<value>` の不正な真偽値（`true` と `false` だけを受け付けます） |
 | どのコマンドでも | 値のない `--describe-timeout-ms` |
 | どのコマンドでも | 廃止された CLI オプション `--events`（`serve --once` または `serve` を使う）と `--late-tolerance-ms`（`--request` の JSON で `late_tolerance_ms` を指定する） |
@@ -1085,7 +1082,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | 機種とパラメーター | 機種を書いた設定ファイルで `--variant` がない、機種のどれでもない名前の `--variant` |
 | 機種とパラメーター | `cases` のあるシナリオを `--case` なしで `check`/`run`、`cases` のないシナリオへの `--case`、`--scenario` なしの `--case`（`check`/`run`）、存在しない `--case` 名 |
 | 機種とパラメーター | 形の違う `--param`、`--scenario` なしの `--param`、シナリオにない名前の `--param` |
-| `test` | `--scenarios` がない、`--scenarios` のパスがない、シナリオのファイルがないディレクトリ |
+| `test` | `<config>` にディレクトリを渡した（`test scenarios/`）、既定の `<config_dir>/scenarios` がない、シナリオのパスがない、シナリオのファイルがないディレクトリ、または廃止された `--scenarios` |
 | `test` | `test` に付けた `run` だけの引数と `--scenario` |
 | `test` | `--file-only`、`--text-from-stdin`、`--descriptions`、`--write-descriptions`、`--compare-commands`（`check` だけのもの） |
 | `test` | `test` に渡した設定ファイルの、有効で `manual: true` の participant |

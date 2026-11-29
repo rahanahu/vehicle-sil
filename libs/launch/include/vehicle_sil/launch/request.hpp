@@ -187,6 +187,13 @@ struct RequestFile
     std::vector<std::string> fields{};
 };
 
+/// Validates a request file against batch-test compatibility rules before CLI merging: accepts
+/// shared execution fields and harmless defaults (start_paused: false, after_scenario: "stop",
+/// record: [], record_events: false, record_can: false, manual: []) and rejects batch-incompatible
+/// settings (scenario, case, non-empty manual, start_paused: true, after_scenario: "pause",
+/// non-empty record, record_after_fail_ms, record_events: true, record_can: true).
+[[nodiscard]] std::vector<config::Finding> validate_test_request_file(const RequestFile& file);
+
 struct RequestFileRead
 {
     /// Empty if the text has an error.

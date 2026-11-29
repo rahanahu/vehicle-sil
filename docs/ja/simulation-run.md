@@ -664,7 +664,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 - 欄ごとに、引数がファイルより優先されます（[引数と要求ファイルを一緒に使う](#引数と要求ファイルを一緒に使う)）。
 - ランチャーが読むのは、`--request` で指定したファイルだけです。設定ファイルの隣、作業ディレクトリ、ホームディレクトリ、環境変数から探すことはありません。
 - `check --request` は、`run --request` と同じ要求を照合します（[時間のロック](#外につながる実行の時間--time-policy)に関わる速さ、`start_paused`、`after_scenario` と、`after_scenario: "pause"` に `scenario` があり `stop_at_ms` がないことも含みます）。先に照合してから実行します。`run` だけが見る規則が 1 つあります。`start_paused` と `after_scenario: "pause"` には `--stdin-commands` か `--control` が要る、という規則です（どちらも `run` だけの引数のため）。
-- `test` は `stop_at_ms` と `late_tolerance_ms` を含む要求ファイルを受け付けます。それ以外の実行条件（`after_scenario: "pause"` を含む）を指定すると使い方の誤りになります。停止時刻は各ケースに適用します。
+- `test` は、ケース間で共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を含む要求ファイルを受け付けます。一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）は使い方の誤り（終了コード 4）で拒否します。CLI 引数が要求ファイルの欄を上書きします（`--strict=false`、`--time-policy realtime`、`--variant`、`--param`、`--disable`/`--enable`、`--stop-at-ms` を含む）。`--request` 由来の未使用パラメーターは注記 `request-params-unused` を出力します（CLI `--param` の未使用は引き続き使い方の誤りです）。
 - ファイルは JSON で書きます。ランチャーはそれより緩い書き方を読めることがありますが、約束しません。スキーマと、このファイルを読むほかのツールは、JSON だけを受けます。
 - ファイルの間違い（知らないキー、2 回書いたキー、型の違う値、`null`、別の版）は、ファイル名と行を示す使い方の誤り（終了コード 4）で、照合も起動もしません。指定しないキーは書きません。
 - JSON Schema は [schema/run-request.schema.json](../../schema/run-request.schema.json) です。`"$schema"` にそのパスを書いたファイルは、エディターが補完と検査をします。
@@ -1179,7 +1179,7 @@ passed: 0 errors, 1 warning, 1 note
 |---|---|---|
 | 設定ファイル（`run nofile.yaml`） | 3 | 設定ファイルを読めないので、照合を始められません。 |
 | `--scenario` のファイル | 1 | 照合のエラー（`code` は `file`）として数えます。 |
-| `test --scenarios` のパス | 4 | 引数のエラーです。 |
+| `test` に渡したシナリオのパス（または既定の `<config_dir>/scenarios` がないとき） | 4 | 引数のエラーです。 |
 
 ## JSON（`run --json`）
 
@@ -2075,11 +2075,12 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000 --control-metrics build
 
 ## シナリオをまとめて実行する（`vehicle_sil_launch test`）
 
-`vehicle_sil_launch test <file> --scenarios <ディレクトリかファイル>...` は、設定ファイルの機種ごとに、並べたシナリオを 1 つずつ実行し、全部の結果を 1 つの表にします。CI で「全部の機種で、全部のシナリオが成功するか」を 1 つのコマンドと終了コードで確認するためのものです。
+`vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...]` は、設定ファイルの機種ごとに、選んだシナリオを 1 つずつ実行し、全部の結果を 1 つの表にします。CI で「全部の機種で、全部のシナリオが成功するか」を 1 つのコマンドと終了コードで確認するためのものです。
 
 ```sh
-vehicle_sil_launch test simulation.yaml --scenarios scenarios/                      # 全部の機種 × ディレクトリのシナリオ
-vehicle_sil_launch test simulation.yaml --variant medium --scenarios a.yaml b.yaml  # 1 つの機種 × 並べたファイル
+vehicle_sil_launch test simulation.yaml                                 # 全部の機種 × <config_dir>/scenarios/
+vehicle_sil_launch test simulation.yaml scenarios/                      # 全部の機種 × ディレクトリのシナリオ
+vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # 1 つの機種 × 並べたファイル
 ```
 
 ### 実行する組と順序
@@ -2090,28 +2091,30 @@ vehicle_sil_launch test simulation.yaml --variant medium --scenarios a.yaml b.ya
 |---|---|
 | 順序 | 機種が設定ファイルに書いた順、その中でシナリオが引数の順、さらに `cases:` を持つシナリオではケースがファイル順です。 |
 | 機種のない設定ファイル | シナリオ（`cases:` があればその各ケース）だけを並べます。 |
-| `--variant <名前>` | その機種だけを実行します（繰り返せます。順は設定ファイルの順のままです）。 |
+| `--variant <名前>` | その機種だけを実行します（繰り返せます。`--request` の `variant` を上書きします。順は設定ファイルの順のままです）。 |
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。`cases` のないシナリオはスキップします）。どのシナリオにも `<名前>` がなければ終了コード `4` です。 |
-| 1 組の実行 | `run <file> --variant <機種> --scenario <シナリオ> [--case <ケース>] --speed max` と同じです。 |
-| 速度 | 実時間に固定されている場合を除き、最速です。 |
+| 1 組の実行 | `run <config> --variant <機種> --scenario <シナリオ> [--case <ケース>] --speed max`（または `--request` で指定した `speed`）と同じです。 |
+| 速度 | 実時間に固定されている場合や `--request` で `speed` を指定した場合を除き、最速です。 |
 | 組と組の間 | registry、controller、participant のプロセスを作り直します（前の組の状態は残りません）。 |
 | 同時の実行 | しません。 |
 
-### シナリオの指定（`--scenarios`）
+### シナリオの指定
 
-`--scenarios` には、ディレクトリかファイルを書きます。いくつでも並べられ、`--scenarios` も繰り返せます。`--scenarios` は、次の `--` で始まる引数までを全部シナリオとして読むので、設定ファイルは `--scenarios` より前に書きます。後ろに書くなら `--` の後です（`test --scenarios scenarios/ -- simulation.yaml`）。
+最初の位置引数に `<config>` を渡し、その後ろに 0 個以上の `<scenario-or-dir>` パスを並べます（オプションは `<config>` の前後どちらにも置け、`-` で始まるパスは `--` の後ろに書きます）。`<scenario-or-dir>` を省略すると、既定で `<config_dir>/scenarios` を読み込みます。
 
 | 書いたもの | 実行するシナリオ | 順序 |
 |---|---|---|
+| 省略（`test <config>`） | `<config_dir>/scenarios` 直下の `.yaml`、`.yml`、`.json` ファイルの全部 | ファイルの名前を UTF-8 のバイト列として比べた順 |
 | ディレクトリ | 直下にある、名前が `.yaml`、`.yml`、`.json` で終わるファイルの全部 | ファイルの名前を UTF-8 のバイト列として比べた順 |
 | ファイル | 拡張子によらず、そのファイル | 書いた順 |
 
+- `<config>` はシナリオの展開より先に検証します。`<config>` にディレクトリを渡したとき（例: `test scenarios/`）は引数のエラー（終了コード 4）、`<config>` が読めないときは `<config_dir>/scenarios` の有無にかかわらず終了コード 3 です。
 - ディレクトリでは、拡張子の大文字と小文字を区別せず、下のディレクトリには入りません。
 - ディレクトリの順序は、どの OS でも同じです（大文字は小文字より前）。
 - ディレクトリのシナリオは、表に `<書いたディレクトリ>/<名前>` で表示します。
 - ディレクトリに、シナリオでない YAML は置きません（置くと、その組は照合で失敗します）。
 - ファイルのパスは、設定ファイルと同じく、今のディレクトリからのものです。
-- ないパス、シナリオのファイルが 1 つもないディレクトリは、引数のエラーです（何も実行しません）。
+- ないパス、既定の `<config_dir>/scenarios` が存在しないとき、またはシナリオのファイルが 1 つもないディレクトリは、引数のエラーです（何も実行しません）。
 
 ### 飛ばす組、失敗した組、中断
 
@@ -2132,14 +2135,16 @@ vehicle_sil_launch test simulation.yaml --variant medium --scenarios a.yaml b.ya
 
 | 引数 | `test` での扱い |
 |---|---|
-| `--json`、`--strict`、`--describe-timeout-ms`、`--disable`、`--enable` | 使えます（どの組にも同じように適用します）。 |
+| `--json`、`--strict[=true\|false]`、`--time-policy realtime\|free`、`--describe-timeout-ms`、`--disable`、`--enable`、`--stop-at-ms`、`--external-registry`、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms` | 使えます（どの組にも同じように適用し、`--strict=false` や `--time-policy realtime` を含め CLI 引数が `--request` を上書きします）。 |
 | `--timeout-ms` | 使えます（1 組ごとの上限）。 |
+| `--variant <名前>` | 一致する機種だけを設定ファイル順で実行します（繰り返せます。`--request` の `variant` を上書きします）。 |
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。ケースなしシナリオをスキップし、どのシナリオにも `<名前>` がなければ引数のエラー）。 |
-| `--param <名前>=<値>` | そのパラメーターを宣言しているか使っているシナリオにだけ適用します。 |
-| `--speed`、`--log-dir`、`--stdin-commands`、`--control`、`--manual` などの `run` だけの引数 | 引数のエラーです。 |
-| `--scenario` | 引数のエラーです。 |
+| `--param <名前>=<値>` | そのパラメーターを宣言しているか使っているシナリオにだけ適用します（`--request` の `params` を名前単位で上書きします）。 |
+| `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
+| `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--after-scenario` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
+| `--scenario`、`--scenarios` | 引数のエラーです（シナリオは `<config>` の後ろに位置引数で渡します）。 |
 
-`--param` の名前がどのシナリオにもなければ、引数のエラーです（何も実行しません）。打ち間違いを黙って無視しないためです。
+CLI の `--param` の名前がどのシナリオにもなければ、引数のエラーです（何も実行しません）。打ち間違いを黙って無視しないためです。`--request` 由来の未使用パラメーターは失敗させず注記 `request-params-unused` を出力します。
 
 ### 設定ファイルの扱い
 
@@ -2198,7 +2203,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - 機種のない設定ファイルでは、`variant` の列がありません。
 - 名前付きケースを持つ組が 1 つでもあるときは、`scenario` の後ろに `case` 列が表示されます（ケースなしの行は `-`）。
 
-1 組だけを実行し直すコマンド（`to see a failed run in full, ...`）は、最初に失敗した組のものです。`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実行になります。並べるのは、`--case`（名前付きケースの実行だったとき）、`--param`（その組のシナリオにある名前だけ）、`--disable`、`--enable`、`--strict`、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` の実行と同じ `--speed max` が付きます。`role: bridge` の participant が外とつないでいるために速さ 1 で実行した組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。`test` に `--time-policy free` を付けていれば、それも付きます。設定ファイル名が `-` で始まるときは、末尾の `--` の後ろに置きます。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。
+1 組だけを実行し直すコマンド（`to see a failed run in full, ...`）は、最初に失敗した組のものです。`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。
 
 最後の行は、`passed`、`FAILED`、`interrupted` のどれかと、組の数です。`interrupted` と `not run` の数は、あるときだけ書きます。
 
@@ -2215,9 +2220,10 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 |---|---|---|
 | `test-nothing-run` | 警告 | 実行した組が 1 つもない（全部が `skipped`）ので、何も確認していない（`--strict` では失敗） |
 | `test-runs-left` | エラー | 中断されていないのに、実行しなかった組がある |
-| `test-speed-set` | 注記 | `role: bridge` の participant が外とつないでいるために、最速でなく速さ 1 で実行した組がある（`test` 全体で 1 回。最初のそういう組の注記 `outside-speed-set` の文を添える） |
+| `test-speed-set` | 注記 | `role: bridge` の participant や `connect` の指定が外とつないでいるために、最速でなく速さ 1 で実行した組がある（`test` 全体で 1 回。最初のそういう組の注記 `outside-speed-set` の文を添える） |
+| `request-params-unused` | 注記 | `--request` 由来のパラメーターのうち、どのシナリオでも宣言・使用されなかったもの（無視され、`--strict` でも失敗にしません） |
 
-`test-runs-left` は、ある組の後でランチャー自身の SIL Kit の接続が閉じなかったときに出ます（その組の警告 `connection-not-closed`。[止め方](#止め方)）。このとき `test` は、同じプロセスで次のシミュレーションを始めずに終わっています。`not run` の組を、`--variant` と `--scenarios` で選んで実行し直します。
+`test-runs-left` は、ある組の後でランチャー自身の SIL Kit の接続が閉じなかったときに出ます（その組の警告 `connection-not-closed`。[止め方](#止め方)）。このとき `test` は、同じプロセスで次のシミュレーションを始めずに終わっています。`not run` の組を、`--variant` とシナリオの位置引数で選んで実行し直します。
 
 ### `test` の終了コード
 
@@ -2251,7 +2257,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 | `scenarios` | 実行するシナリオ（表に出る名前、実行する順） |
 | `passed`、`failed`、`skipped`、`interrupted`、`not_run` | それぞれの結果の組の数 |
 | `runs[]` | 組ごとの結果（下の表）。実行する順 |
-| `findings[]` | 何も実行しなかった理由（`result` が `"usage"` か `"unreadable"` のとき）と、`test` 全体の指摘（`test-nothing-run`、`test-runs-left`、`test-speed-set`）。なければ空 |
+| `findings[]` | 何も実行しなかった理由（`result` が `"usage"` か `"unreadable"` のとき）と、`test` 全体の指摘（`test-nothing-run`、`test-runs-left`、`test-speed-set`、`request-params-unused`）。なければ空 |
 
 `findings[]` は、照合の `findings[]` と同じ形です。
 
@@ -2355,7 +2361,8 @@ v0.6.0 以降、コマンド解釈の厳格化と日常的な `run` の使いや
 | `--late-tolerance-ms` | `check`・`run`・`test` の CLI で受理していた。 | CLI から廃止されました（終了コード 4）。`--request` の JSON ファイル（または `serve` `intent`）で `"late_tolerance_ms"` を指定してください。Python の `Launch(arguments=...)` は SDK 互換のため引き続き `--late-tolerance-ms` を `intent.late_tolerance_ms` へ変換します。 |
 | `--timeline` なしの `run` 記録オプション | `--timeline` なしの `--record`・`--record-after-fail-ms`・`--record-events`・`--record-can` は黙って無視されていた（終了コード 0）。 | `run` の CLI で `--timeline` なしに指定すると使い方の誤り（終了コード 4）になります。`--timeline <file>` を付けるか、要求ファイル由来のフラグを `--record-events=false` / `--record-can=false` で無効にしてください。`--request` 由来のみの記録設定は引き続き許可され、注記 `request-record-unused` を出力します。 |
 | `--events` とエラー時の標準エラー出力 | `--events` は専用の移行エラーを出し、引数エラー時はヘルプ全文を標準エラー出力に出していた。 | `--events` は通常の未知オプション（終了コード 4。`serve --once` または `serve` を使用）になり、引数エラー時は `vehicle_sil_launch <command> --help` を案内する 1 行ヒントを出力します（`--json` の `result: "usage"` と終了コード 4 は不変です）。 |
-| `--key=value`、`--flag=true\|false`、`--after-scenario` | `--key value` と加算のみの真偽フラグのみで、`after_scenario` は要求ファイル専用だった。 | `--key=value`（`test` の `--scenarios=a.yaml b.yaml` を含む）、`--flag=true\|false`（`--strict=false`・`--start-paused=false`・`--record-events=false`・`--record-can=false` などの双方向 `--request` 上書き）、および `run`/`check` での `--after-scenario stop\|pause` が使えるようになりました。 |
+| `--key=value`、`--flag=true\|false`、`--after-scenario` | `--key value` と加算のみの真偽フラグのみで、`after_scenario` は要求ファイル専用だった。 | `--key=value`、`--flag=true\|false`（`--strict=false`・`--start-paused=false`・`--record-events=false`・`--record-can=false` などの双方向 `--request` 上書き）、および `run`/`check` での `--after-scenario stop\|pause` が使えるようになりました。 |
+| `test` のシナリオ指定と `--request` | `test` は `--scenarios <ディレクトリかファイル>...` を必須とし、`--request` では `stop_at_ms` と `late_tolerance_ms` だけを受理していた。 | `--scenarios` は廃止されました（終了コード 4）。シナリオは `<config>` の後ろに位置引数で渡します（`test sim.yaml scenarios/`、省略時は `<config_dir>/scenarios`）。`test --request` は共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値を受理するようになりました。 |
 
 ```sh
 # Before (v0.6.0):

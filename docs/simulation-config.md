@@ -914,14 +914,14 @@ vehicle_sil_launch test [--json[=true|false]] [--strict[=true|false]] [--fail-fa
                         [--stop-at-ms <ms>] [--request <file>]
                         [--participant-start-timeout-ms <ms>] [--participant-stop-timeout-ms <ms>]
                         [--disable <name>]... [--enable <name>]...
-                        <file> --scenarios <directory or files>...
+                        [--] <config> [<scenario-or-dir>...]
 vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 vehicle_sil_launch version [--json[=true|false]]
 ```
 
 Always pass the command first (`vehicle_sil_launch <command> [options]`); options placed before `<command>` (other than top-level `--help`, `-h`, and `--version`) are rejected with exit code 4. Run `vehicle_sil_launch <command> --help` for command-specific options and examples (for example, `vehicle_sil_launch run --help`).
 
-Value options accept both `--key value` and `--key=value` (split on the first `=`, so values such as `--param=a=b=c` or `--scenario=--file.yaml` work; in `test`, `--scenarios=a.yaml b.yaml` expands identically to `--scenarios a.yaml b.yaml`). Boolean flags accept `--flag`, `--flag=true`, or `--flag=false`, which lets you override a `--request` file in either direction (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`; passing any other value or repeating a flag such as `--strict --strict=false` is a usage error, exit code 4). `late_tolerance_ms` is configured in a `--request` JSON file (or `serve` `intent`) rather than via a CLI option (the former `--late-tolerance-ms` CLI flag was removed).
+Value options accept both `--key value` and `--key=value` (split on the first `=`, so values such as `--param=a=b=c` or `--scenario=--file.yaml` work). Boolean flags accept `--flag`, `--flag=true`, or `--flag=false`, which lets you override a `--request` file in either direction (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`; passing any other value or repeating a flag such as `--strict --strict=false` is a usage error, exit code 4). `late_tolerance_ms` is configured in a `--request` JSON file (or `serve` `intent`) rather than via a CLI option (the former `--late-tolerance-ms` CLI flag was removed).
 
 `connections` lists where each network of the file can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-run.md](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)).
 
@@ -954,7 +954,6 @@ The usage above shows which commands accept each option. The Condition column of
 | `--record-can[=true\|false]` | `check` and `run` (`run` CLI `true` requires `--timeline`) | Opts in to bounded recording of virtual-timestamped CAN frames via passive RX-only SIL Kit CAN observers into `--timeline` (`can_frames[]`), without calling `SetBaudRate()` or `SendFrame()`. Grounded virtual timestamps apply to time-synchronized participants; frames arriving with `timestamp < 0` (e.g. before the controller's first step) are dropped and counted rather than given fabricated timestamps, while once virtual time is running (`t >= 0`), SIL Kit's synchronized receiver stamps unsynchronized/bridge senders with the controller's current step time (`--record-can=false` overrides `record_can: true` in `--request`; on `run` CLI without `--timeline`, enabling it fails with exit code 4). |
 | `--control-metrics <file>` | `run` only | Writes the cumulative Control Hub SIL Kit transport counters (`HubTransport::stats()`) to a JSON file at the end of the run; does not require `--control` (see "Recording Control Hub transport metrics (`--control-metrics`)" in [simulation-run.md](simulation-run.md#recording-control-hub-transport-metrics---control-metrics)). |
 | `--external-registry <uri>` | `run`, `serve`, `test` | Connects each run to a user-started loopback SIL Kit registry at `silkit://<loopback-host>:<port>` (port 1 to 65535, no path) instead of starting an in-process registry, giving each run an isolated `/vsil-<id>` simulation path (see "Observing runs in Vector SIL Kit Dashboard (`--external-registry`)" in [simulation-run.md](simulation-run.md#observing-runs-in-vector-sil-kit-dashboard---external-registry)). |
-| `--scenarios <dir or files>` | `test` only | The scenarios to run (`--scenarios=a.yaml b.yaml` works identically to `--scenarios a.yaml b.yaml`). |
 | `--fail-fast` | `test` only | Runs nothing after the first run that fails. |
 | `--speed <speed>` | `check`, `run` | Run speed (a number or `max`). |
 | `--stop-at-ms <ms>` | `check`, `run`, `test` | Automatic stop at the specified virtual time. Omit for no automatic stop. |
@@ -965,7 +964,7 @@ The usage above shows which commands accept each option. The Condition column of
 | `--describe-timeout-ms <ms>` | | How long to wait for the `--describe` of one executable (an integer of 1 or more; default 10000). |
 | `--connect <network>=<target>` | `check`, `run` and `connections` | Connects the network to a real bus at `<target>` through its bridge; `none`: SIL Kit only (can be repeated, each network once; see [Connecting a network outside](#connecting-a-network-outside-external---connect)). In `connections`, checks whether `<target>` is listed and usable here (overriding `--request` per network; `none` clears a network without starting its bridge). |
 | `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)). |
-| `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts only `stop_at_ms` and `late_tolerance_ms`; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
+| `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
 | `--network <name>` | `connections` only | Lists the network `<name>` only. |
 | `--text-from-stdin` | `check` only | Reads the text of the configuration from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
 | `--file-only` | `check` only | Checks only the configuration text without looking up or running executables (see "Checking the file only (`--file-only`)" in [simulation-check.md](simulation-check.md#checking-the-file-only---file-only)). Cannot be combined with `--text-from-stdin`. |
@@ -1000,18 +999,16 @@ Notes on individual options:
 | `--timeline` | If the file cannot be opened, nothing is started and the exit code is 3. |
 | `--control-metrics` | Written atomically at the end of `run` (missing parent directories are created). If writing fails, stderr prints the error, stdout/`run --json` stay unchanged, a non-zero run exit code is preserved, and exit code 0 becomes 3. |
 | `--external-registry` | Cannot be combined with `registry_uri` in the configuration file (exit code 4). If the external registry is not listening when a run starts, setup fails before starting any participant (exit code 3). |
-| `--scenarios` | A directory (the `.yaml`, `.yml` and `.json` files directly in it, in name order) or files (in the order written). |
-| `--scenarios` | Takes any number of paths after it up to `--` or the next `--...` option, and can be repeated. `--scenarios=a.yaml b.yaml` expands identically to `--scenarios a.yaml b.yaml`. |
-| `--scenarios` | Write the configuration file before `--scenarios` or after `--`. |
+| `<scenario-or-dir>...` (`test`) | Positional paths after `<config>`: directories (the `.yaml`, `.yml` and `.json` files directly in them, in name order) or files (in the order written). Omitting them defaults to `<config_dir>/scenarios`. Use `--` before paths starting with `-`. |
 | `--timeout-ms` | Also counts the time the run is paused. |
 | `--timeout-ms` | With `--control` and `--start-paused`, counts from the pause before the step at time 0. |
 | `--timeout-ms` | In a run with a required manual participant, counts from the moment `run` starts to wait for the participants. |
 | `--timeout-ms` | When it runs out, the run is aborted with an error. |
 | `--manual` | `run` does not start the participant; it prints the command and waits. |
-| `--connect` | `run` starts the bridge `bridge.<network>` before the other participants (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). `test` ends with a usage error for it: it runs each scenario as fast as possible. |
+| `--connect` | `run` starts the bridge `bridge.<network>` before the other participants (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). `test` refuses `--connect` on the CLI (use `connect` in `--request` for shared bench connections). |
 | `--request` | Only the file that is named is read; the launcher looks for none. |
 | `--request` | `scenario` in the file is from the directory of the configuration file, not from the working directory. |
-| `--time-policy` | `test` runs each scenario at speed 1 when the file has an enabled `role: bridge` participant; `--time-policy free` runs them as fast as possible all the same. |
+| `--time-policy` | `test` runs each scenario at speed 1 when the file has an enabled `role: bridge` participant or `--request` sets `connect`; `--time-policy free` runs them as fast as possible all the same. |
 | `--text-from-stdin` | The rules of a configuration file apply to the text (see [File format](#file-format)): UTF-8 with an optional BOM, no UTF-16 or NUL, at most 16 MiB. It is read as bytes, on Windows too, so CRLF line ends and the line numbers are as in a file. |
 | `--descriptions` | `--connect` and `connect` of a request file: no bridge is looked for or run; the rest is checked from the saved descriptions. |
 | `--descriptions` | Only the participant's name, its `command` and its executable are compared with what was saved: a changed file that the command names, library or environment goes unnoticed. With no usable output the check compares nothing and still passes. |
@@ -1060,7 +1057,7 @@ The following give exit code 4:
 |---|---|
 | Every command | Missing command, an option placed before `<command>`, or an unknown command or option |
 | Every command | No configuration file name, or 2 or more files |
-| Every command | An option given twice (including duplicate flags such as `--strict --strict=false`; `--disable`, `--enable`, `--manual`, `--param`, `--record`, `--connect`, and `test`'s `--variant`/`--case`/`--scenarios` can be repeated) |
+| Every command | An option given twice (including duplicate flags such as `--strict --strict=false`; `--disable`, `--enable`, `--manual`, `--param`, `--record`, `--connect`, and `test`'s `--variant`/`--case` can be repeated) |
 | Every command | Invalid boolean value for `--flag=<value>` (only `true` and `false` are accepted) |
 | Every command | `--describe-timeout-ms` without a value |
 | Every command | Removed CLI options `--events` (use `serve --once` or `serve`) and `--late-tolerance-ms` (use `late_tolerance_ms` in `--request` JSON) |
@@ -1087,7 +1084,7 @@ The following give exit code 4:
 | Variants and parameters | No `--variant` for a configuration file with variants, or `--variant` with a name that is not a variant |
 | Variants and parameters | Missing `--case` on `check`/`run` for a scenario with `cases`, `--case` on a scenario without `cases`, `--case` without `--scenario` (`check`/`run`), or an unknown `--case` name |
 | Variants and parameters | A malformed `--param`, `--param` without `--scenario`, or `--param` with a name that is not in the scenario |
-| `test` | No `--scenarios`, a `--scenarios` path that does not exist, or a directory with no scenario files |
+| `test` | A directory passed as `<config>` (`test scenarios/`), a missing default `<config_dir>/scenarios`, a scenario path that does not exist, a directory with no scenario files, or removed `--scenarios` |
 | `test` | Options for `run` only, and `--scenario`, given to `test` |
 | `test` | `--file-only`, `--text-from-stdin`, `--descriptions`, `--write-descriptions`, `--compare-commands` (they are for `check`) |
 | `test` | An enabled participant with `manual: true` in the configuration file given to `test` |

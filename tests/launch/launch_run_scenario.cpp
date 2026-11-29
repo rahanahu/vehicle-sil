@@ -687,11 +687,11 @@ void scenario_expect_beside(const Options& o)
     // vehicle_sil_launch test does not show such a run as a plain pass.
     fs::create_directories(dir / "scn");
     fs::copy_file(dir / "s.yaml", dir / "scn" / "ramp.yaml", fs::copy_options::overwrite_existing);
-    const Captured table = launch(o, {"test", "sim.yaml", "--scenarios", "scn"}, dir);
+    const Captured table = launch(o, {"test", "sim.yaml", "scn"}, dir);
     expect_code(table, 0, "test with an expect that is not checked");
     require(contains(lf(table.standard_output), "scn/ramp.yaml  passed  1 expect was not checked\n"),
             "the table of the test:\n" + lf(table.standard_output));
-    const Captured tested = launch(o, {"test", "sim.yaml", "--scenarios", "scn", "--json"}, dir);
+    const Captured tested = launch(o, {"test", "sim.yaml", "scn", "--json"}, dir);
     expect_code(tested, 0, "test --json with an expect that is not checked");
     require(contains(lf(tested.standard_output), "\"reason\": \"1 expect was not checked\"") &&
                 contains(lf(tested.standard_output), "\"unchecked_expects\": 1,"),

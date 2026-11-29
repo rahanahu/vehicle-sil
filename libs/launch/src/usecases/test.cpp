@@ -224,7 +224,7 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
                 std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 if (!need_full_inspection)
                 {
-                    // Normal `test` (no --case filter and no CLI --param): declaration-only header
+                    // Normal `test` (no --case filter and no CLI/--request parameters): declaration-only header
                     // grammar; no execution Reader, no template loading, and no CSV loading.
                     scenario::ScenarioDeclaration decl = scenario::read_scenario_declaration(text);
                     item.has_cases = decl.has_cases;
@@ -260,17 +260,25 @@ std::vector<InspectedScenario> inspect_scenarios(const std::vector<TestScenario>
     return out;
 }
 
-/// The parameters of the command line that no scenario declares or uses: a usage error each (a
-/// typing error would otherwise change nothing, silently). Nothing if a scenario cannot be read
-/// that far: its run says what is wrong with it, and the parameter may be in it.
-std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scenarios,
-                                           const std::vector<InspectedScenario>& inspected,
-                                           const std::vector<std::string>& filterCases,
-                                           const std::vector<config::ParamValue>& given)
+struct UnusedParamsResult
 {
+    std::vector<config::Finding> cli_errors{};
+    std::vector<std::string> request_names{};
+};
+
+/// Parameters that no scenario declares or uses: a usage error each for CLI --param (a typing
+/// error would otherwise change nothing silently), and a request-params-unused note for --request
+/// params (one request file may serve several scenarios). Nothing if a scenario cannot be read
+/// that far: its run says what is wrong with it, and the parameter may be in it.
+UnusedParamsResult unused_params(const std::vector<TestScenario>& scenarios,
+                                 const std::vector<InspectedScenario>& inspected,
+                                 const std::vector<std::string>& filterCases,
+                                 const std::vector<config::ParamValue>& given)
+{
+    UnusedParamsResult out;
     if (given.empty())
     {
-        return {};
+        return out;
     }
     std::vector<std::string> names;
     for (std::size_t i = 0; i < scenarios.size(); ++i)
@@ -278,7 +286,7 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
         const InspectedScenario& item = inspected[i];
         if (!item.read_ok)
         {
-            return {};
+            return out;
         }
         if (!item.inspection.has_cases)
         {
@@ -288,11 +296,11 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
                 {
                     continue; // healthy caseless scenario is skipped when --case filters
                 }
-                return {};
+                return out;
             }
             if (item.inspection.params_incomplete)
             {
-                return {};
+                return out;
             }
             for (const std::string& p : item.inspection.param_names)
             {
@@ -305,7 +313,7 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
         }
         if (item.inspection.cases.empty() || item.inspection.cases_incomplete)
         {
-            return {};
+            return out;
         }
         if (filterCases.empty())
         {
@@ -313,7 +321,7 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
                 std::any_of(item.inspection.case_inspections.begin(), item.inspection.case_inspections.end(),
                             [](const scenario::CaseInspection& c) { return c.params_incomplete || c.has_error; }))
             {
-                return {};
+                return out;
             }
             for (const std::string& p : item.inspection.param_names)
             {
@@ -334,7 +342,7 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
                                          [&](const scenario::CaseInspection& c) { return c.name == caseName; });
             if (ci == item.inspection.case_inspections.end() || ci->params_incomplete || ci->has_error)
             {
-                return {};
+                return out;
             }
             for (const std::string& p : ci->param_names)
             {
@@ -345,11 +353,18 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
             }
         }
     }
-    std::vector<config::Finding> errors;
     for (const config::ParamValue& param : given)
     {
         if (std::find(names.begin(), names.end(), param.name) != names.end())
         {
+            continue;
+        }
+        if (param.source == config::ParamSource::RequestFile)
+        {
+            if (std::find(out.request_names.begin(), out.request_names.end(), param.name) == out.request_names.end())
+            {
+                out.request_names.push_back(param.name);
+            }
             continue;
         }
         const std::string guess = config::detail::closest(param.name, names);
@@ -357,15 +372,15 @@ std::vector<config::Finding> unused_params(const std::vector<TestScenario>& scen
         const std::string which =
             single ? "the scenario has no parameter "
                    : "none of the " + std::to_string(scenarios.size()) + " scenarios has a parameter ";
-        errors.push_back(usage("--param " + param.name + "=" + param.text + ": " + which + param.name +
-                               (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
-                               (names.empty() ? std::string(single ? "it uses none (a step uses one as ${name})"
-                                                                   : "they use none (a step uses one as ${name})")
-                                              : std::string(single ? "its parameters are " : "their parameters are ") +
-                                                    config::detail::join(names)) +
-                               "; remove the option or correct the name"));
+        out.cli_errors.push_back(usage("--param " + param.name + "=" + param.text + ": " + which + param.name +
+                                       (guess.empty() ? "" : " (did you mean " + guess + "?)") + ": " +
+                                       (names.empty() ? std::string(single ? "it uses none (a step uses one as ${name})"
+                                                                           : "they use none (a step uses one as ${name})")
+                                                      : std::string(single ? "its parameters are " : "their parameters are ") +
+                                                            config::detail::join(names)) +
+                                       "; remove the option or correct the name"));
     }
-    return errors;
+    return out;
 }
 
 /// The participants that someone starts by hand (enabled and manual) in a configuration a test
@@ -438,13 +453,30 @@ std::string option_arg(std::string_view option, std::string_view value)
 /// does not have); none if the scenario was not read that far.
 std::string run_alone(const TestReport& report, const TestRun& run)
 {
-    // The time lock already selects speed 1. Otherwise reproduce the checked starting speed.
+    // The time lock already selects speed 1; a request-file speed comes from --request.
+    // Otherwise reproduce the checked starting speed (default max).
     const bool locked = run.run && run.run->check.time_lock.locked;
     const std::optional<double> speed = run.run && run.run->check.run_timing ? run.run->check.run_timing->speed : std::nullopt;
     const bool dash_file = !report.file.empty() && report.file.front() == '-';
+    std::string time_policy_arg;
+    if (report.given.cli_time_policy)
+    {
+        if (*report.given.cli_time_policy == config::TimePolicy::Free)
+        {
+            time_policy_arg = " --time-policy free";
+        }
+        else if (!report.given.request_file.empty())
+        {
+            time_policy_arg = " --time-policy realtime";
+        }
+    }
+    else if (report.given.time_policy == config::TimePolicy::Free && !report.given.time_policy_from_request)
+    {
+        time_policy_arg = " --time-policy free";
+    }
     std::string out = "vehicle_sil_launch run" + (dash_file ? std::string{} : " " + shell_word(report.file)) +
-                      (locked ? "" : " --speed " + config::speed_text(speed)) +
-                      (report.given.time_policy == config::TimePolicy::Free ? " --time-policy free" : "") +
+                      (report.given.speed_from_request || locked ? std::string{} : " --speed " + config::speed_text(speed)) +
+                      time_policy_arg +
                       (run.variant.empty() ? std::string{} : option_arg("--variant", run.variant)) +
                       option_arg("--scenario", run.scenario) +
                       (run.case_name.empty() ? std::string{} : option_arg("--case", run.case_name));
@@ -467,7 +499,21 @@ std::string run_alone(const TestReport& report, const TestRun& run)
     {
         out += option_arg("--enable", name);
     }
-    out += report.strict ? " --strict" : "";
+    if (report.given.strict)
+    {
+        if (*report.given.strict)
+        {
+            out += " --strict";
+        }
+        else if (!report.given.request_file.empty())
+        {
+            out += " --strict=false";
+        }
+    }
+    else if (report.strict && !report.given.strict_from_request)
+    {
+        out += " --strict";
+    }
     if (!report.given.request_file.empty())
     {
         out += option_arg("--request", report.given.request_file);
@@ -544,7 +590,7 @@ ScenarioList list_scenarios(const std::vector<std::string>& given)
         {
             if (!std::filesystem::exists(path, ec))
             {
-                out.errors.push_back(usage("--scenarios " + one +
+                out.errors.push_back(usage(one +
                                            ": there is no such file or directory: check the path (it is relative to the "
                                            "current directory, as the configuration file is)"));
                 continue;
@@ -565,13 +611,13 @@ ScenarioList list_scenarios(const std::vector<std::string>& given)
         }
         if (ec)
         {
-            out.errors.push_back(usage("--scenarios " + one + ": cannot list the directory (" + ec.message() +
+            out.errors.push_back(usage(one + ": cannot list the directory (" + ec.message() +
                                        "): check its permissions, or name the scenario files themselves"));
             continue;
         }
         if (found.empty())
         {
-            out.errors.push_back(usage("--scenarios " + one +
+            out.errors.push_back(usage(one +
                                        ": the directory has no scenario file (a file directly in it whose name ends in "
                                        ".yaml, .yml or .json; subdirectories are not searched): name the directory that "
                                        "holds the scenarios, or the files themselves"));
@@ -621,8 +667,8 @@ std::vector<config::Finding> TestReport::remarks() const
                               std::to_string(left) + " of " + std::to_string(runs.size()) + (left == 1 ? " runs was" : " runs were") +
                                   " not run: the launcher's connection to the simulation did not close" + after +
                                   ", and the launcher ends its process rather than start another simulation in it. Run the "
-                                  "test again for the runs that are 'not run' (--variant and --scenarios choose them), and "
-                                  "see that run's warning connection-not-closed",
+                                  "test again for the runs that are 'not run' (--variant and the scenario arguments choose "
+                                  "them), and see that run's warning connection-not-closed",
                               0, "", ""});
     }
     // The runs that the time lock set to speed 1: the table has their results only, and a test is
@@ -665,6 +711,23 @@ std::vector<config::Finding> TestReport::remarks() const
                                   (strict ? ", and --strict fails on that" : ": it passes (--strict would fail on that)"),
                               0, "", ""});
     }
+    if (!unused_request_params.empty() && !given.request_file.empty())
+    {
+        std::string list;
+        for (const std::string& name : unused_request_params)
+        {
+            list += (list.empty() ? "" : ", ") + name;
+        }
+        const bool single = scenarios.size() == 1;
+        const std::string why =
+            single ? "the scenario has no parameter of that name"
+                   : "none of the " + std::to_string(scenarios.size()) + " scenarios has a parameter of that name";
+        out.push_back(config::Finding{config::Severity::Note, "request-params-unused",
+                                      "params " + list + " in " + given.request_file + " " +
+                                          (unused_request_params.size() == 1 ? "is" : "are") + " not used: " + why +
+                                          "; they are ignored",
+                                      0, "", ""});
+    }
     return out;
 }
 
@@ -692,6 +755,11 @@ TestReport test_file(const TestOptions& options)
     }
     const RunIntent& intent = options.request.intent;
     const RunHost& host = options.request.host;
+    const auto from_request_participant = [&](const char* key, const std::string& name) {
+        const std::string tag = std::string(key) + " " + name;
+        const auto& from_file = options.request.origin.participants;
+        return std::find(from_file.begin(), from_file.end(), tag) != from_file.end();
+    };
     TestReport report;
     report.file = host.config;
     report.strict = intent.strict;
@@ -699,11 +767,35 @@ TestReport test_file(const TestOptions& options)
     report.late_tolerance_ms = intent.late_tolerance_ms;
     report.given.variants = options.variants;
     report.given.cases = options.cases;
-    report.given.params = intent.params;
-    report.given.disable = intent.disable;
-    report.given.enable = intent.enable;
+    for (const config::ParamValue& param : intent.params)
+    {
+        if (param.source != config::ParamSource::RequestFile)
+        {
+            report.given.params.push_back(param);
+        }
+    }
+    for (const std::string& name : intent.disable)
+    {
+        if (!from_request_participant("disable", name))
+        {
+            report.given.disable.push_back(name);
+        }
+    }
+    for (const std::string& name : intent.enable)
+    {
+        if (!from_request_participant("enable", name))
+        {
+            report.given.enable.push_back(name);
+        }
+    }
     report.given.timeout = host.timeout;
     report.given.request_file = !options.request_file.empty() ? options.request_file : options.request.origin.file;
+    report.given.strict = options.cli_strict;
+    report.given.strict_from_request = options.request.origin.has("strict");
+    report.given.time_policy = intent.time_policy;
+    report.given.cli_time_policy = options.cli_time_policy;
+    report.given.time_policy_from_request = options.request.origin.has("time_policy");
+    report.given.speed_from_request = options.request.origin.has("speed");
     if (intent.stop_at_ms && !options.request.origin.has("stop_at_ms"))
     {
         report.given.stop_at_ms = intent.stop_at_ms;
@@ -716,16 +808,11 @@ TestReport test_file(const TestOptions& options)
     {
         report.given.participant_stop_timeout_ms = host.stop_timeout_ms;
     }
-    report.given.time_policy = intent.time_policy;
     if (host.describe_timeout != kDescribeTimeout)
     {
         report.given.describe_timeout = host.describe_timeout;
     }
     report.given.external_registry_uri = host.external_registry_uri;
-    for (const TestScenario& scenario : options.scenarios)
-    {
-        report.scenarios.push_back(scenario.shown);
-    }
     const auto refuse = [&report](std::vector<config::Finding> errors) {
         report.usage = true;
         report.findings = std::move(errors);
@@ -734,6 +821,20 @@ TestReport test_file(const TestOptions& options)
     if (auto errors = validate_request(options.request, RequestCommand::Test); !errors.empty())
     {
         return refuse(std::move(errors));
+    }
+
+    // Validate <config> before expanding scenario paths or <config_dir>/scenarios:
+    // passing a directory as <config> (e.g. `test scenarios/`) is a usage error (exit 4),
+    // and an unreadable <config> exits 3 regardless of whether <config_dir>/scenarios exists.
+    const std::filesystem::path config_path = process::path_from_utf8(host.config);
+    {
+        std::error_code dir_ec;
+        if (std::filesystem::is_directory(config_path, dir_ec))
+        {
+            return refuse({usage(host.config +
+                                 ": this is a directory, not a configuration file: pass the configuration file first "
+                                 "(vehicle_sil_launch test <config> [<scenario-or-dir>...])")});
+        }
     }
 
     // The file alone, without a variant: what it defines. For a file with variants this is the
@@ -755,6 +856,51 @@ TestReport test_file(const TestOptions& options)
         report.findings = file.findings;
         return report;
     }
+
+    std::vector<TestScenario> scenarios = options.scenarios;
+    if (scenarios.empty())
+    {
+        if (!options.scenario_targets.empty())
+        {
+            ScenarioList list = list_scenarios(options.scenario_targets);
+            if (!list.errors.empty())
+            {
+                return refuse(std::move(list.errors));
+            }
+            scenarios = std::move(list.scenarios);
+        }
+        else
+        {
+            const std::filesystem::path parent = config_path.parent_path();
+            const std::string default_dir =
+                parent.empty() ? std::string("scenarios") : process::shown_path(parent / "scenarios");
+            const std::filesystem::path default_path = process::path_from_utf8(default_dir);
+            std::error_code default_ec;
+            if (!std::filesystem::exists(default_path, default_ec))
+            {
+                return refuse({usage(default_dir +
+                                     ": default scenarios directory does not exist: create it or pass scenario files "
+                                     "or directories after <config> (vehicle_sil_launch test <config> [<scenario-or-dir>...])")});
+            }
+            if (!std::filesystem::is_directory(default_path, default_ec))
+            {
+                return refuse({usage(default_dir +
+                                     ": default scenarios path is not a directory: pass scenario files or directories "
+                                     "after <config> (vehicle_sil_launch test <config> [<scenario-or-dir>...])")});
+            }
+            ScenarioList list = list_scenarios({default_dir});
+            if (!list.errors.empty())
+            {
+                return refuse(std::move(list.errors));
+            }
+            scenarios = std::move(list.scenarios);
+        }
+    }
+    for (const TestScenario& scenario : scenarios)
+    {
+        report.scenarios.push_back(scenario.shown);
+    }
+
     // Each --variant as a check takes it: the same errors, in the same words.
     for (const std::string& variant : options.variants)
     {
@@ -810,7 +956,7 @@ TestReport test_file(const TestOptions& options)
     }
     const bool needFullInspection = !options.cases.empty() || !intent.params.empty();
     const std::vector<InspectedScenario> inspected =
-        inspect_scenarios(options.scenarios, file.variants, configured, intent.params, needFullInspection);
+        inspect_scenarios(scenarios, file.variants, configured, intent.params, needFullInspection);
     if (!options.cases.empty())
     {
         std::vector<std::string> allCases;
@@ -838,8 +984,8 @@ TestReport test_file(const TestOptions& options)
                 {
                     caseErrors.push_back(usage(
                         "--case " + c + ": " +
-                        (options.scenarios.size() == 1 ? "the scenario has no cases"
-                                                       : "none of the " + std::to_string(options.scenarios.size()) + " scenarios has cases") +
+                        (scenarios.size() == 1 ? "the scenario has no cases"
+                                               : "none of the " + std::to_string(scenarios.size()) + " scenarios has cases") +
                         ": leave --case out, or add cases to a scenario"));
                 }
                 else
@@ -847,11 +993,11 @@ TestReport test_file(const TestOptions& options)
                     const std::string guess = config::detail::closest(c, allCases);
                     caseErrors.push_back(usage(
                         "--case " + c + ": " +
-                        (options.scenarios.size() == 1 ? "the scenario has no case with this name"
-                                                       : "none of the " + std::to_string(options.scenarios.size()) +
-                                                             " scenarios has a case with this name") +
+                        (scenarios.size() == 1 ? "the scenario has no case with this name"
+                                               : "none of the " + std::to_string(scenarios.size()) +
+                                                     " scenarios has a case with this name") +
                         (guess.empty() ? "" : " (did you mean '" + guess + "'?)") + "; " +
-                        (options.scenarios.size() == 1 ? "its" : "their") + " cases are " + config::detail::join(allCases)));
+                        (scenarios.size() == 1 ? "its" : "their") + " cases are " + config::detail::join(allCases)));
                 }
             }
         }
@@ -862,17 +1008,19 @@ TestReport test_file(const TestOptions& options)
     }
     if (!intent.params.empty())
     {
-        if (auto unused = unused_params(options.scenarios, inspected, options.cases, intent.params); !unused.empty())
+        UnusedParamsResult unused = unused_params(scenarios, inspected, options.cases, intent.params);
+        if (!unused.cli_errors.empty())
         {
-            return refuse(std::move(unused));
+            return refuse(std::move(unused.cli_errors));
         }
+        report.unused_request_params = std::move(unused.request_names);
     }
 
     for (const std::string& variant : hasVariants ? report.variants : std::vector<std::string>{std::string{}})
     {
-        for (std::size_t si = 0; si < options.scenarios.size(); ++si)
+        for (std::size_t si = 0; si < scenarios.size(); ++si)
         {
-            const TestScenario& scenario = options.scenarios[si];
+            const TestScenario& scenario = scenarios[si];
             const InspectedScenario& item = inspected[si];
             if (!item.cases.empty())
             {

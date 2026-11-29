@@ -665,8 +665,9 @@ void usage(const Options& o)
                  "--case needs the name of a case of the scenario");
     expect_usage({"check", "a.yaml", "--scenario", "s.yaml", "--case", "--bogus"},
                  "missing value for --case");
-    expect_usage({"test", "a.yaml", "--case", "", "--scenarios", "s.yaml"},
+    expect_usage({"test", "a.yaml", "--case", "", "s.yaml"},
                  "--case needs the name of a case of a scenario");
+    expect_usage({"test", "a.yaml", "--scenarios", "s.yaml"}, "unknown option --scenarios");
     {
         const Captured serveCase = launch(o, {"serve", "a.yaml", "--case", "nominal"});
         expect_code(serveCase, 4, "serve --case");
@@ -746,7 +747,7 @@ void usage(const Options& o)
         const std::string out = lf(help.standard_output);
         require(out.rfind("Usage: vehicle_sil_launch <command> [options]\n", 0) == 0 && help.standard_error.empty() &&
                     contains(out, "  check <file>") && contains(out, "  run <config>") &&
-                    contains(out, "  test <file>") && contains(out, "  serve <file>") &&
+                    contains(out, "  test <config>") && contains(out, "  serve <file>") &&
                     contains(out, "  connections <file>") && contains(out, "  version") &&
                     contains(out, "vehicle_sil_launch <command> --help"),
                 "top-level --help wrote:\n" + out + help.standard_error);
@@ -788,7 +789,7 @@ void usage(const Options& o)
              {{"serve", "--help"}, "Usage: vehicle_sil_launch serve "},
              {{"serve", "-h"}, "Usage: vehicle_sil_launch serve "},
              {{"test", "--help"}, "Usage: vehicle_sil_launch test "},
-             {{"test", "x.yaml", "--scenarios", "s.yaml", "--help"}, "Usage: vehicle_sil_launch test "},
+             {{"test", "x.yaml", "s.yaml", "--help"}, "Usage: vehicle_sil_launch test "},
              {{"connections", "--help"}, "Usage: vehicle_sil_launch connections "},
              {{"version", "--help"}, "Usage: vehicle_sil_launch version "}})
     {
@@ -801,6 +802,12 @@ void usage(const Options& o)
         if (args.front() == "check")
         {
             require(contains(out, "--after-scenario stop|pause"), "check --help missing --after-scenario:\n" + out);
+        }
+        if (args.front() == "test")
+        {
+            require(!contains(out, "--scenarios") && contains(out, "<config> [<scenario-or-dir>...]") &&
+                        contains(out, "--request <file>"),
+                    "test --help wrote:\n" + out);
         }
     }
     // With --json or --json=true, a wrong command line is JSON on stdout too, retaining target `file`.
@@ -826,10 +833,10 @@ void usage(const Options& o)
              {{"check", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "check --json=true --variant=fast a.yaml --bogus"},
              {{"run", "--json", "--variant", "fast", "a.yaml", "--bogus"}, "run --json --variant fast a.yaml --bogus"},
              {{"run", "--json=true", "--variant=fast", "a.yaml", "--bogus"}, "run --json=true --variant=fast a.yaml --bogus"},
-             {{"test", "--json", "a.yaml", "--scenarios", "s1.yaml", "s2.yaml", "--bogus"},
-              "test --json a.yaml --scenarios s1.yaml s2.yaml --bogus"},
-             {{"test", "--json", "a.yaml", "--scenarios=s1.yaml", "s2.yaml", "--bogus"},
-              "test --json a.yaml --scenarios=s1.yaml s2.yaml --bogus"}})
+             {{"test", "--json", "a.yaml", "s1.yaml", "s2.yaml", "--bogus"},
+              "test --json a.yaml s1.yaml s2.yaml --bogus"},
+             {{"test", "--json", "--variant", "fast", "a.yaml", "s1.yaml", "--bogus"},
+              "test --json --variant fast a.yaml s1.yaml --bogus"}})
     {
         const Captured parseFail = launch(o, args);
         expect_code(parseFail, 4, what);
@@ -1184,9 +1191,11 @@ void request(const Options& o)
         require(contains(lf(typed2.standard_error), "error: --manual Nobody: the file has no participant with this name; its participants are "),
                 "check --manual Nobody wrote:\n" + typed2.standard_error);
     }
-    // test accepts only the shared timing fields of a request file.
-    expect_usage({"test", config, "--request", bench, "--scenarios", shown_path(dir / "scenarios")},
-                 "test --request takes only stop_at_ms and late_tolerance_ms; it selects its own runs");
+    // test rejects batch-incompatible keys in a request file (bench contains "scenario").
+    expect_usage({"test", config, "--request", bench, shown_path(dir / "scenarios")},
+                 "test does not accept scenario in " + bench +
+                     ": test selects scenarios from positional arguments (or <config_dir>/scenarios); "
+                     "run one scenario with vehicle_sil_launch run --scenario <file>");
     // run --help and check --help describe --request.
     const Captured runHelp = launch(o, {"run", "--help"});
     expect_code(runHelp, 0, "run --help");
@@ -1637,7 +1646,7 @@ void connect(const Options& o)
         require(contains(lf(run.standard_output) + lf(run.standard_error), bridgeNamed),
                 "run --disable bridge.ETH_EXT wrote:\n" + run.standard_output + run.standard_error);
     }
-    expect_usage({"test", shown_path(config), "--connect", "ETH_EXT=eth0", "--scenarios", shown_path(o.work_dir)},
+    expect_usage({"test", shown_path(config), "--connect", "ETH_EXT=eth0", shown_path(o.work_dir)},
                  "unknown option --connect");
     // The value after --connect is not the file.
     const Captured json =
@@ -2292,7 +2301,7 @@ void descriptions(const Options& o)
              {{"run", "--text-from-stdin", file}, "unknown option --text-from-stdin"},
              {{"run", "--descriptions", saved, file}, "unknown option --descriptions"},
              {{"run", "--request", request, "--write-descriptions", saved, file}, "unknown option --write-descriptions"},
-             {{"test", file, "--descriptions", saved, "--scenarios", shown_path(dir / "scenarios")}, "unknown option --descriptions"}})
+             {{"test", file, "--descriptions", saved, shown_path(dir / "scenarios")}, "unknown option --descriptions"}})
     {
         const Captured refused = launch(o, args);
         expect_code(refused, 4, args.front() + " " + args.at(1));
@@ -2406,7 +2415,7 @@ void compare(const Options& o)
     fs::create_directories(dir / "scenarios");
     for (const auto& [args, message] : std::vector<std::pair<std::vector<std::string>, std::string>>{
              {{"run", "--compare-commands", file, file}, "unknown option --compare-commands"},
-             {{"test", file, "--compare-commands", file, "--scenarios", shown_path(dir / "scenarios")},
+             {{"test", file, "--compare-commands", file, shown_path(dir / "scenarios")},
               "unknown option --compare-commands"},
              {{"check", "--compare-commands", "", file}, "--compare-commands needs a file"}})
     {
@@ -2500,7 +2509,7 @@ void file_only(const Options& o)
     fs::create_directories(dir / "scenarios");
     for (const auto& [args, expected_err] : std::vector<std::pair<std::vector<std::string>, std::string>>{
              {{"run", "--file-only", shown_path(lf)}, "unknown option --file-only"},
-             {{"test", "--file-only", shown_path(lf), "--scenarios", shown_path(dir / "scenarios")}, "unknown option --file-only"},
+             {{"test", "--file-only", shown_path(lf), shown_path(dir / "scenarios")}, "unknown option --file-only"},
              {{"serve", "--file-only", shown_path(lf)}, "unknown option --file-only"}})
     {
         const Captured refused = launch(o, args);

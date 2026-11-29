@@ -348,7 +348,7 @@ void control_metrics(const Options& o)
         write_file(dir / "sim.yaml", "vehicle_sil_simulation: 2\nnetworks: []\nparticipants: []\n");
         expect_code(launch(o, {"run", "--control-metrics", "", "sim.yaml"}, dir), 4, "empty --control-metrics");
         expect_code(launch(o, {"check", "--control-metrics", "x.json", "sim.yaml"}, dir), 4, "check --control-metrics");
-        expect_code(launch(o, {"test", "--control-metrics", "x.json", "sim.yaml", "--scenarios", "s.yaml"}, dir), 4,
+        expect_code(launch(o, {"test", "--control-metrics", "x.json", "sim.yaml", "s.yaml"}, dir), 4,
                     "test --control-metrics");
         expect_code(launch(o, {"serve", "--control-metrics", "x.json", "sim.yaml"}, dir), 4, "serve --control-metrics");
         expect_code(launch(o, {"serve", "--once", "--control-metrics", "x.json", "sim.yaml"}, dir), 4,

@@ -667,7 +667,7 @@ U は、E が ECU のステップの上なら E、間なら次のステップで
 | 一部の機種だけでシナリオを実行する | `only` | [機種を限定する（`only`）](#機種を限定するonly) |
 | 実装ごとに変数の名前や単位を変える | 設定ファイルの `variables` | [simulation-config.md](simulation-config.md#変数の名前と値を合わせるvariables) の「変数の名前と値を合わせる（`variables`）」 |
 | 実装ごとにネットワークの名前を変える | 設定ファイルの `network_names`（シナリオにネットワークの名前は書かない） | [simulation-config.md](simulation-config.md#ネットワークの名前を合わせるnetwork_names) の「ネットワークの名前を合わせる（`network_names`）」 |
-| シナリオと選択（機種、パラメーター、participant、速さ）を 1 つのファイルで共有する | 要求ファイル: `check` と `run` の `--request`（`test` は停止時刻と遅延の許容値だけを受けます）。ファイルに設定ファイルの名前は書きません。シナリオの相対パスは、設定ファイルのあるディレクトリから読みます | [simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」、[examples/ecu_main/requests/throttle_step.json](../../examples/ecu_main/requests/throttle_step.json) |
+| シナリオと選択（機種、パラメーター、participant、速さ）を 1 つのファイルで共有する | 要求ファイル: `check`・`run`・`test` の `--request`（`test` は共有できる実行設定を受け、`scenario`/`case` などの単発実行向けキーは拒否します）。ファイルに設定ファイルの名前は書きません。シナリオの相対パスは、設定ファイルのあるディレクトリから読みます | [simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」、[examples/ecu_main/requests/throttle_step.json](../../examples/ecu_main/requests/throttle_step.json) |
 | 複数のシナリオで共通の手順を使い回す | `template: <パス>` とテンプレートファイル（`vehicle_sil_scenario_template: 1`） | [手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)、[examples/ecu_main/scenarios/templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml) |
 | 直接手書き・テンプレート＋名前付きケース・GUI 記録を比べる | 同じ `vehicle_sil_scenario: 1` 手順構文と `<participant>.<変数>` 対 `${name}` | [シナリオの 3 つの書き方を比べる](#シナリオの-3-つの書き方を比べる)、[gui.md](gui.md#操作をシナリオとして保存する) |
 | 同じシナリオを、別の設定ファイルで実行する | その設定ファイルを引数に渡します。ない participant があれば、エラー `scenario-variable` です | [照合（`check --scenario`、`run --scenario` の最初）](#照合check---scenariorun---scenario-の最初) |
@@ -757,11 +757,11 @@ steps:
 - ケース名には UTF-8 文字列（`無負荷`、`定格`、`上限直前` など）や先頭 1 本のハイフン（`-10C`、`a--b`）を使えます。空文字列、`--` で始まる名前、制御文字（`U+0020` 未満・`U+007F`、改行を含む）、不正な UTF-8 は禁止です。
 - `cases.<名前>.params` に書いたすべてのパラメーターは、最上位 `params` で宣言されているか、`steps` で使われている必要があります（そうでなければ `scenario-param`）。
 - 最上位 `only` と `cases.<名前>.only` の両方があるときは、まず両方の生の variant 名を検証し、その積集合を実行対象とします。積集合が空になるときはスキップせず `scenario-variant` エラーで失敗します。
-- `check --scenario` と `run --scenario` では、`cases` を持つシナリオには `--case <名前>` が必須です（省略すると使用できるケース一覧を出して終了コード `4`）。`cases` のないシナリオに `--case` を渡した場合も終了コード `4` です。`test --scenarios` では、`--case` を省略するとファイル順で `(variant, scenario, case)` に展開し、`--case <名前>`（複数指定可）を付けると一致するケースだけを実行してケースなしシナリオをスキップします。
+- `check --scenario` と `run --scenario` では、`cases` を持つシナリオには `--case <名前>` が必須です（省略すると使用できるケース一覧を出して終了コード `4`）。`cases` のないシナリオに `--case` を渡した場合も終了コード `4` です。`test` では、`--case` を省略するとファイル順で `(variant, scenario, case)` に展開し、`--case <名前>`（複数指定可）を付けると一致するケースだけを実行してケースなしシナリオをスキップします。
 
 ### 手順テンプレート（`template`、`vehicle_sil_scenario_template`）
 
-共有したい手順の並びは、テンプレートファイルに書きます（`scenarios/templates/` に置くと、`vehicle_sil_launch test --scenarios scenarios/` が通常のシナリオとして拾いません）。
+共有したい手順の並びは、テンプレートファイルに書きます（`scenarios/templates/` に置くと、`vehicle_sil_launch test simulation.yaml` や `vehicle_sil_launch test simulation.yaml scenarios/` が通常のシナリオとして拾いません）。
 
 ```yaml
 vehicle_sil_scenario_template: 1
@@ -868,7 +868,7 @@ steps:
 - **互換性と移行**: `name:`、`template:`、`cases:` は追加機能であるため、既存の `vehicle_sil_scenario: 1` ファイルの時刻や合否の意味は変わりません。GUI で保存したファイルにもそのまま `expect`/`wait_until` を書き足せ、繰り返す手順を `vehicle_sil_scenario_template: 1` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
 - **黙って別解釈しないための保護**:
   - `vehicle_sil_scenario_template: 1` のファイルを直接 `--scenario` に渡すと、空または部分的なシナリオとして実行せず `not-a-scenario` でエラーになります。
-  - `cases:` を持つシナリオで `--case <名前>` を付けずに `check` や `run` を呼ぶと、既定ケースを黙って選ばず利用可能なケース一覧を出して終了コード `4`（`usage`）で止まります（`test --scenarios` は全 `(variant, scenario, case)` の組合せを展開し、`--case` で絞り込めます）。
+  - `cases:` を持つシナリオで `--case <名前>` を付けずに `check` や `run` を呼ぶと、既定ケースを黙って選ばず利用可能なケース一覧を出して終了コード `4`（`usage`）で止まります（`test` は全 `(variant, scenario, case)` の組合せを展開し、`--case` で絞り込めます）。
   - 未知のキー（`unknown-key`）、`type: string` テンプレート引数での無引用の数値・真偽値（`scenario-param`）、レキシカル隔離されたテンプレート内での未宣言パラメーター参照（`scenario-param`）、未使用の `--param` 名（終了コード `4`）はすべて実行前に拒否します。
 - **追跡情報（provenance）**: 手順の `name:`、テンプレートの `file:line`、`called from:` の `call_stack` フレームは、`check`、`run`、`run --json`、`test`（`failure_reason()` の `file:line` と `run_alone()` の `--case`）、`--timeline`、および GUI の「シナリオ」カードまで一貫して保持・表示されます。
 

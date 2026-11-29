@@ -104,7 +104,7 @@ It is not built on its own. The test build creates `cooler_ecu` next to the 2 EC
 
 Read this to see the finished files that you write in the guide [Write tests with scenarios](../docs/howto/scenario-tests.md). It contains 4 scenarios for the 2 ECUs of [ecu_main](ecu_main) (setting and checking values, response time, checks during `ramp` and `wave`, parameters and `only`) and a configuration file with 2 variants added.
 
-There is nothing to build. Copy the files to `build/<preset>/examples/ecu_main/` and run them with `vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/`. The line numbers in the output differ from the guide by the comment lines at the start of each scenario. The CTest test `launch_run.scenario_guide` compares the files, the output and the exit codes with the guide.
+There is nothing to build. Copy the files to `build/<preset>/examples/ecu_main/` and run them with `vehicle_sil_launch test simulation.variants.yaml my_tests/`. The line numbers in the output differ from the guide by the comment lines at the start of each scenario. The CTest test `launch_run.scenario_guide` compares the files, the output and the exit codes with the guide.
 
 ### ethernet
 

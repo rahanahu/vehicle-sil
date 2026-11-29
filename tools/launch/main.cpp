@@ -172,7 +172,7 @@ std::string_view usage_hint(Subcommand subcommand)
     case Subcommand::Serve:
         return "usage: vehicle_sil_launch serve [options] [--] <file> (see 'vehicle_sil_launch serve --help')";
     case Subcommand::Test:
-        return "usage: vehicle_sil_launch test [options] <file> --scenarios <directory or files>... (see 'vehicle_sil_launch test --help')";
+        return "usage: vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...] (see 'vehicle_sil_launch test --help')";
     case Subcommand::Connections:
         return "usage: vehicle_sil_launch connections [options] [--] <file> (see 'vehicle_sil_launch connections --help')";
     case Subcommand::Version:
@@ -190,7 +190,7 @@ constexpr const char* kTopLevelHelp =
     "Commands:\n"
     "  check <file>        Check <file> (YAML or JSON) against each executable's --describe output\n"
     "  run <config>        Check <config> and run one simulation (single execution)\n"
-    "  test <file>         Run scenarios across variants in one batch and print a summary table\n"
+    "  test <config>       Run scenarios across variants in one batch and print a summary table\n"
     "  serve <file>        Stay running for <file> and execute runs from stdin JSON commands (NDJSON events)\n"
     "  connections <file>  List real-bus targets for each network of <file> on this computer\n"
     "  version             Print vehicle_sil_launch version (--json: also formats and features)\n"
@@ -351,22 +351,28 @@ constexpr const char* kServeHelp =
     "Docs: docs/simulation-run.md, docs/simulation-events.md\n";
 
 constexpr const char* kTestHelp =
-    "Usage: vehicle_sil_launch test [options] <file> --scenarios <directory or files>...\n"
-    "       vehicle_sil_launch test [options] --scenarios <directory or files>... -- <file>\n"
+    "Usage: vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...]\n"
+    "       vehicle_sil_launch test <config> [options] [<scenario-or-dir>...]\n"
     "\n"
-    "Run every scenario in --scenarios with <file> across variants (one fresh run at a time) and print a summary table.\n"
+    "Run scenarios with <config> across variants (one fresh run at a time) and print a summary table.\n"
+    "Without <scenario-or-dir> arguments, runs all .yaml/.yml/.json files directly in <config_dir>/scenarios.\n"
+    "\n"
+    "Examples:\n"
+    "  vehicle_sil_launch test simulation.yaml\n"
+    "  vehicle_sil_launch test simulation.yaml scenarios/throttle_step.yaml\n"
+    "  vehicle_sil_launch test simulation.yaml --variant medium a.yaml more_scenarios/\n"
+    "  vehicle_sil_launch test simulation.yaml --request bench.json --strict=false\n"
     "\n"
     "Options:\n"
-    "  --scenarios <dir or files>...       Directories (.yaml/.yml/.json directly inside) or scenario files (repeatable)\n"
-    "  --variant <name>                    Run only this variant (repeatable; default: all variants)\n"
+    "  --variant <name>                    Run only this variant (repeatable; overrides request variant; default: all variants)\n"
     "  --case <name>                       Run only this named case (repeatable; skips caseless scenarios; default: all)\n"
     "  --param <name>=<value>              Override scenario parameter ${<name>} for scenarios that declare/use it (repeatable)\n"
     "  --fail-fast[=true|false]            Stop after the first failed run\n"
-    "  --strict[=true|false]               Fail on warnings (and when all runs are skipped)\n"
+    "  --strict[=true|false]               Fail on warnings (and when all runs are skipped); overrides request strict\n"
     "  --json[=true|false]                 Write the batch report as JSON to stdout\n"
     "  --stop-at-ms <ms>                   Automatic virtual stop time for each run\n"
-    "  --time-policy realtime|free         Time lock for role: bridge participants: realtime (speed 1) or free\n"
-    "  --request <file>                    Load shared timing fields from JSON (stop_at_ms and late_tolerance_ms only)\n"
+    "  --time-policy realtime|free         Time lock for real-bus connections / role: bridge: realtime (speed 1) or free\n"
+    "  --request <file>                    Load shared execution settings from JSON (schema/run-request.schema.json); CLI overrides it\n"
     "  --disable <name>                    Disable participant <name> for every run (repeatable)\n"
     "  --enable <name>                     Enable participant <name> for every run (repeatable)\n"
     "  --external-registry <uri>           Join an external loopback SIL Kit registry (silkit://<host>:<port>)\n"
@@ -376,7 +382,7 @@ constexpr const char* kTestHelp =
     "  --participant-stop-timeout-ms <ms>  Timeout per participant shutdown stage in ms (default: 10000)\n"
     "  --help, -h                          Show this help\n"
     "  --version                           Show vehicle_sil_launch version\n"
-    "  --                                  End of options (<file> follows, even if it starts with '-')\n"
+    "  --                                  End of options (<config> and <scenario-or-dir>... follow, even if starting with '-')\n"
     "\n"
     "Exit codes: 0 all passed, 1 any run failed/left out (or --strict nothing run), 3 unreadable file, 4 usage error, 130 interrupted\n"
     "Docs: docs/simulation-run.md, docs/scenario.md\n";
@@ -478,7 +484,7 @@ CommandSpec command_spec(Subcommand subcommand)
         "external-registry", "time-policy", "request"};
     static constexpr std::string_view kTestFlags[] = {"json", "strict", "fail-fast"};
     static constexpr std::string_view kTestRepeatable[] = {
-        "disable", "enable", "param", "variant", "case", "scenarios"};
+        "disable", "enable", "param", "variant", "case"};
 
     static constexpr std::string_view kConnectionsValues[] = {"network", "request"};
     static constexpr std::string_view kConnectionsFlags[] = {"json"};
@@ -512,9 +518,10 @@ struct CommandScan
 };
 
 /// Scans the arguments after `<command>` using that command's option schema: locates `--help`/`-h`,
-/// `--version`, `--json`/`--json=true|false`, and the single target `<file>` (for usage-error JSON
+/// `--version`, `--json`/`--json=true|false`, and the target `<file>` (for usage-error JSON
 /// and `serve` hello before `cli::Args` parses).
-CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::string>& rest)
+CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::string>& rest,
+                              bool allow_extra_positionals = false)
 {
     const auto takes_value = [&spec](std::string_view key) {
         return std::find(spec.value_options.begin(), spec.value_options.end(), key) != spec.value_options.end() ||
@@ -584,7 +591,7 @@ CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::st
             }
         }
     }
-    if (files.size() == 1)
+    if (allow_extra_positionals ? !files.empty() : files.size() == 1)
     {
         out.file = files[0];
     }
@@ -1500,16 +1507,12 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     const bool isTest = command == launch::RequestCommand::Test;
     const std::string name = isTest ? "test" : command == launch::RequestCommand::Run ? "run" : "check";
     const auto& positionals = args.positionals();
-    if (positionals.size() != 1)
+    if (isTest ? positionals.empty() : positionals.size() != 1)
     {
         if (isTest)
         {
-            throw cli::UsageError(positionals.empty()
-                                      ? "test needs the configuration file: vehicle_sil_launch test <file> --scenarios <directory "
-                                        "or files> (the file comes before --scenarios, which takes every path after it; or "
-                                        "last, after --)"
-                                      : "test takes one configuration file, not " + std::to_string(positionals.size()) +
-                                            ": the scenarios come after --scenarios");
+            throw cli::UsageError(
+                "test needs the configuration file: vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...]");
         }
         throw cli::UsageError(positionals.empty()
                                   ? name + " needs the configuration file: vehicle_sil_launch " + name + " <file>"
@@ -2044,79 +2047,29 @@ int serve(const cli::Args& args, launch::EventStream* events, const std::string&
     return ended.code;
 }
 
-/// "--scenarios a b c" and "--scenarios=a b c" as repeatable "--scenarios" options (test):
-/// --scenarios takes every argument after it up to the next option or "--", so that a shell's
-/// list of files (scenarios/*.yaml) can follow it.
-std::vector<std::string> spread_scenarios(const std::vector<std::string>& arguments)
-{
-    std::vector<std::string> out;
-    bool ended = false;   // after "--"
-    bool listing = false; // after --scenarios and its first path
-    for (std::size_t i = 0; i < arguments.size(); ++i)
-    {
-        const std::string& a = arguments[i];
-        if (ended)
-        {
-            out.push_back(a);
-        }
-        else if (a == "--")
-        {
-            ended = true;
-            listing = false;
-            out.push_back(a);
-        }
-        else if (a == "--scenarios")
-        {
-            out.push_back(a);
-            listing = i + 1 < arguments.size() && arguments[i + 1].substr(0, 2) != "--";
-            if (listing)
-            {
-                out.push_back(arguments[++i]);
-            }
-        }
-        else if (a.rfind("--scenarios=", 0) == 0)
-        {
-            out.push_back(a);
-            listing = true;
-        }
-        else if (a == "-h" || a.substr(0, 2) == "--")
-        {
-            listing = false;
-            out.push_back(a);
-        }
-        else
-        {
-            if (listing)
-            {
-                out.emplace_back("--scenarios");
-            }
-            out.push_back(a);
-        }
-    }
-    return out;
-}
-
 int test(const cli::Args& args)
 {
     const RequestArgument asked = read_request_argument(args);
     if (asked.file)
     {
-        for (const auto& field : asked.file->fields)
+        if (auto incompatible = launch::validate_test_request_file(*asked.file); !incompatible.empty())
         {
-            if (field != "stop_at_ms" && field != "late_tolerance_ms")
-            {
-                throw cli::UsageError("test --request takes only stop_at_ms and late_tolerance_ms; it selects its own runs");
-            }
+            throw RequestFileError{std::move(incompatible)};
         }
     }
-    launch::RunRequest request = whole_request(read_request(args, launch::RequestCommand::Test, asked),
-                                               launch::RequestCommand::Test, asked);
+    const launch::RunRequest cli_request = read_request(args, launch::RequestCommand::Test, asked);
+    launch::RunRequest request = whole_request(cli_request, launch::RequestCommand::Test, asked);
     const std::string& file = request.host.config;
     const bool json = args.flag("json");
     launch::TestOptions options;
     if (args.has("request"))
     {
         options.request_file = args.str("request", "");
+    }
+    options.cli_strict = args.optional_flag("strict");
+    if (args.has("time-policy"))
+    {
+        options.cli_time_policy = cli_request.intent.time_policy;
     }
     options.variants = args.all("variant");
     for (const std::string& variant : options.variants)
@@ -2125,6 +2078,18 @@ int test(const cli::Args& args)
         {
             throw cli::UsageError("--variant needs the name of a variant of the file");
         }
+    }
+    if (!options.variants.empty())
+    {
+        // Explicit CLI --variant overrides any "variant" in --request.
+        request.intent.variant.reset();
+        auto& fields = request.origin.fields;
+        fields.erase(std::remove(fields.begin(), fields.end(), "variant"), fields.end());
+    }
+    else if (request.intent.variant)
+    {
+        options.variants.push_back(*request.intent.variant);
+        request.intent.variant.reset();
     }
     options.cases = args.all("case");
     for (const std::string& scenarioCase : options.cases)
@@ -2152,22 +2117,22 @@ int test(const cli::Args& args)
         }
         request.host.external_registry_uri = uri;
     }
-    const std::vector<std::string> given = args.all("scenarios");
-    if (given.empty())
+    const auto& positionals = args.positionals();
+    if (positionals.size() > 1)
     {
-        throw cli::UsageError("test needs the scenarios to run: give --scenarios <directory> (every .yaml, .yml and .json "
-                              "file directly in it) or --scenarios <file>... after the configuration file");
+        options.scenario_targets.assign(positionals.begin() + 1, positionals.end());
     }
-    launch::ScenarioList list = launch::list_scenarios(given);
-    if (!list.errors.empty())
+    if (!request.intent.speed)
     {
-        return usage_error(list.errors, json, Subcommand::Test, file, nullptr);
+        // As fast as possible, whatever the file says (at speed 1 with the time lock): a default, not
+        // a speed the user asked for, which the check would refuse with the time lock.
+        request.intent.speed.emplace(std::optional<double>{});
+        options.fastest_by_default = true;
     }
-    options.scenarios = std::move(list.scenarios);
-    // As fast as possible, whatever the file says (at speed 1 with the time lock): a default, not
-    // a speed the user asked for, which the check would refuse with the time lock.
-    request.intent.speed.emplace(std::optional<double>{});
-    options.fastest_by_default = true;
+    else
+    {
+        options.fastest_by_default = false;
+    }
     options.request = request;
     g_end.publish(&g_stops);
     watch_interrupts();
@@ -2302,12 +2267,8 @@ int main(int argc, char** argv)
         }
         return version(rest);
     }
-    if (subcommand == Subcommand::Test)
-    {
-        rest = spread_scenarios(rest);
-    }
     const CommandSpec spec = command_spec(subcommand);
-    const CommandScan scan = scan_command_args(spec, rest);
+    const CommandScan scan = scan_command_args(spec, rest, subcommand == Subcommand::Test);
     if (scan.help)
     {
         return write_stdout(help_text(subcommand)) ? cli::kExitOk : cli::kExitSetupFailed;

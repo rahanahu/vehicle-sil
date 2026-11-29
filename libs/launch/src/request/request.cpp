@@ -98,6 +98,36 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
                             "<file>, at least one --record <participant>.<variable>, --record-events or --record-can, "
                             "or leave --timeline out"));
     }
+    if (command == RequestCommand::Test)
+    {
+        if (intent.scenario)
+        {
+            out.push_back(usage("test does not accept " + scenario +
+                                ": test selects scenarios from positional arguments (or <config_dir>/scenarios); "
+                                "run one scenario with vehicle_sil_launch run --scenario <file>"));
+        }
+        if (intent.scenario_case)
+        {
+            const std::string case_ref = origin.named("case", "--case", "case");
+            out.push_back(usage("test does not accept " + case_ref +
+                                ": test selects cases across scenarios with --case; "
+                                "run one case with vehicle_sil_launch run --scenario <file> --case <name>"));
+        }
+        if (!intent.manual.empty())
+        {
+            const std::string manual_ref = origin.named("manual", "--manual", "manual");
+            out.push_back(usage("test does not accept " + manual_ref +
+                                ": test runs scenarios non-interactively and cannot wait for manual participants; "
+                                "run one scenario with vehicle_sil_launch run --scenario <file>"));
+        }
+        if (!intent.record.empty())
+        {
+            const std::string rec_opt = origin.named("record", "--record", "record");
+            out.push_back(usage("test does not accept " + rec_opt +
+                                ": test does not write --timeline files; "
+                                "run one simulation with vehicle_sil_launch run --timeline <file>"));
+        }
+    }
     if (intent.record_events && command == RequestCommand::Test)
     {
         const std::string events_opt = origin.named("record_events", "--record-events", "record_events");
@@ -144,7 +174,7 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
             out.push_back(usage(err));
         }
     }
-    if (intent.scenario && intent.start_paused)
+    if (command != RequestCommand::Test && intent.scenario && intent.start_paused)
     {
         // A pause that comes before the simulation runs makes a scenario's run stand still at 0 too
         // (the gate's pause, after the start window). What is refused here is the hold before the
@@ -180,7 +210,12 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
         }
     }
     // A check starts nothing: it has neither of the two options, and nothing waits.
-    if (command != RequestCommand::Check && intent.start_paused && !host.stdin_commands && !host.control)
+    if (command == RequestCommand::Test && intent.start_paused)
+    {
+        out.push_back(usage("test does not accept " + paused +
+                            ": test runs scenarios non-interactively without pausing before virtual time 0"));
+    }
+    else if (command == RequestCommand::Run && intent.start_paused && !host.stdin_commands && !host.control)
     {
         out.push_back(usage(paused + " needs --stdin-commands or --control: without commands nothing could make the "
                                      "simulation go on (resume, step)"));
@@ -188,28 +223,36 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     if (intent.after_scenario == config::AfterScenario::Pause)
     {
         const std::string after = origin.named("after_scenario", "--after-scenario", "after_scenario");
-        if (!intent.scenario)
-        {
-            out.push_back(usage(after + " \"pause\" requires a scenario: give --scenario <file> or \"scenario\" in the "
-                                        "request, or use \"stop\""));
-        }
-        if (intent.stop_at_ms)
-        {
-            const std::string stopAt = origin.named("stop_at_ms", "--stop-at-ms", "stop_at_ms");
-            out.push_back(usage(after + " \"pause\" cannot be used with " + stopAt +
-                                ": a paused handover keeps the run open instead of stopping at a stop time"));
-        }
         if (command == RequestCommand::Test)
         {
             out.push_back(usage("test does not accept " + after + " \"pause\": test runs scenarios to completion"));
         }
-        if (command == RequestCommand::Run && !host.stdin_commands && !host.control)
+        else
         {
-            out.push_back(usage(after + " \"pause\" needs --stdin-commands or --control: without commands nothing "
-                                        "could resume or step the paused simulation"));
+            if (!intent.scenario)
+            {
+                out.push_back(usage(after + " \"pause\" requires a scenario: give --scenario <file> or \"scenario\" in the "
+                                            "request, or use \"stop\""));
+            }
+            if (intent.stop_at_ms)
+            {
+                const std::string stopAt = origin.named("stop_at_ms", "--stop-at-ms", "stop_at_ms");
+                out.push_back(usage(after + " \"pause\" cannot be used with " + stopAt +
+                                    ": a paused handover keeps the run open instead of stopping at a stop time"));
+            }
+            if (command == RequestCommand::Run && !host.stdin_commands && !host.control)
+            {
+                out.push_back(usage(after + " \"pause\" needs --stdin-commands or --control: without commands nothing "
+                                            "could resume or step the paused simulation"));
+            }
         }
     }
     return out;
+}
+
+std::vector<config::Finding> validate_test_request_file(const RequestFile& file)
+{
+    return validate_request(with_request_file(RunRequest{}, file), RequestCommand::Test);
 }
 
 std::vector<config::ConnectRequest> merge_connect(std::span<const config::ConnectRequest> arguments, std::span<const config::ConnectRequest> file,

@@ -664,7 +664,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 - An argument wins over the file, field by field (see [Arguments together with a request file](#arguments-together-with-a-request-file)).
 - The launcher reads only the file that `--request` names. It never looks for one: not next to the configuration file, not in the working directory or the home directory, and not through an environment variable.
 - `check --request` judges the same request as `run --request`, the speed, `start_paused`, and `after_scenario` for the [time lock](#time-of-a-run-that-is-connected-outside---time-policy) included (as well as checking that `after_scenario: "pause"` has a scenario and no `stop_at_ms`). Check first, then run. One rule is left to `run`: that `start_paused` and `after_scenario: "pause"` need `--stdin-commands` or `--control`, which are arguments of `run` only.
-- `test` accepts a request file containing `stop_at_ms` and `late_tolerance_ms`; other run intent fields (including `after_scenario: "pause"`) are a usage error. The stop time applies to each case.
+- `test` accepts a request file with shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless default values (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`). Batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`) are rejected with a usage error (exit code 4). CLI arguments override request fields (including `--strict=false`, `--time-policy realtime`, `--variant`, `--param`, `--disable`/`--enable`, `--stop-at-ms`). Unused parameters from `--request` emit the note `request-params-unused` (while unused CLI `--param` remains a usage error).
 - Write the file as JSON. The launcher may read a looser form, but that is no promise: the schema and the other tools that read the file take JSON only.
 - A mistake in the file (an unknown key, a key written twice, a value of the wrong type, `null`, another version) is a usage error (exit code 4) that names the file and the line; nothing is checked or started. Leave a key out to not set it.
 - The JSON Schema is [schema/run-request.schema.json](../schema/run-request.schema.json). An editor completes and checks a file that names it in `"$schema"`.
@@ -1179,7 +1179,7 @@ For a missing file, the exit code depends on the kind of file.
 |---|---|---|
 | The configuration file (`run nofile.yaml`) | 3 | The configuration file cannot be read, so the check cannot start. |
 | The `--scenario` file | 1 | It counts as a check error (`code` is `file`). |
-| A path given to `test --scenarios` | 4 | It is a usage error. |
+| A scenario path given to `test` (or a missing default `<config_dir>/scenarios`) | 4 | It is a usage error. |
 
 ## JSON (`run --json`)
 
@@ -2075,11 +2075,12 @@ All counters are **cumulative over the entire lifetime of `HubTransport`** (from
 
 ## Running several scenarios (`vehicle_sil_launch test`)
 
-`vehicle_sil_launch test <file> --scenarios <directory or files>...` runs the listed scenarios one at a time for each variant of the configuration file, and puts all the results in one table. It is meant for CI: one command, and its exit code tells you whether every scenario passes on every variant.
+`vehicle_sil_launch test [options] [--] <config> [<scenario-or-dir>...]` runs the selected scenarios one at a time for each variant of the configuration file, and puts all the results in one table. It is meant for CI: one command, and its exit code tells you whether every scenario passes on every variant.
 
 ```sh
-vehicle_sil_launch test simulation.yaml --scenarios scenarios/                      # every variant × the scenarios in the directory
-vehicle_sil_launch test simulation.yaml --variant medium --scenarios a.yaml b.yaml  # one variant × the listed files
+vehicle_sil_launch test simulation.yaml                                 # every variant × <config_dir>/scenarios/
+vehicle_sil_launch test simulation.yaml scenarios/                      # every variant × the scenarios in the directory
+vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # one variant × the listed files
 ```
 
 ### Which runs, in which order
@@ -2090,28 +2091,30 @@ The runs are every variant × every scenario.
 |---|---|
 | Order | Variants in configuration file order; within each variant, scenarios in argument order, and within each scenario with `cases:`, cases in file order. |
 | A configuration file without variants | Only the scenarios (and their cases, if defined) are listed. |
-| `--variant <name>` | Runs only that variant (repeatable; the order stays the configuration file order). |
+| `--variant <name>` | Runs only that variant (repeatable; overrides `variant` in `--request`; the order stays the configuration file order). |
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips scenarios without `cases`). Exit code `4` if no scenario defines `<name>`. |
-| One run | The same as `run <file> --variant <variant> --scenario <scenario> [--case <case>] --speed max`. |
-| Speed | As fast as possible unless locked to real time. |
+| One run | The same as `run <config> --variant <variant> --scenario <scenario> [--case <case>] --speed max` (or the `speed` set in `--request`). |
+| Speed | As fast as possible unless locked to real time or overridden by `speed` in `--request`. |
 | Between runs | The registry, the controller and the participant processes are created anew (no state carries over from the previous run). |
 | Concurrent runs | None. |
 
-### Selecting scenarios (`--scenarios`)
+### Selecting scenarios
 
-Give `--scenarios` directories or files. You can list any number of them and repeat `--scenarios`. `--scenarios` reads every argument up to the next one that starts with `--` as a scenario, so put the configuration file before `--scenarios`, or after `--` (`test --scenarios scenarios/ -- simulation.yaml`).
+Pass `<config>` as the first positional argument, followed by zero or more `<scenario-or-dir>` paths (options may appear before or after `<config>`, and `--` ends options for paths starting with `-`). When no `<scenario-or-dir>` is given, `test` defaults to `<config_dir>/scenarios`.
 
 | Given | Scenarios run | Order |
 |---|---|---|
+| Omitted (`test <config>`) | All `.yaml`, `.yml`, or `.json` files directly in `<config_dir>/scenarios` | File names compared as UTF-8 byte strings |
 | A directory | All files directly in it whose names end in `.yaml`, `.yml` or `.json` | File names compared as UTF-8 byte strings |
 | A file | That file, whatever its extension | The order given |
 
+- `<config>` is validated first: passing a directory as `<config>` (such as `test scenarios/`) is a usage error (exit code 4), and an unreadable `<config>` exits with 3 even if `<config_dir>/scenarios` does not exist.
 - In a directory, the extension is not case-sensitive, and subdirectories are not entered.
 - The directory order is the same on every OS (upper case comes before lower case).
 - A scenario from a directory is shown in the table as `<directory as given>/<name>`.
 - Do not put YAML files that are not scenarios in the directory (if you do, that run fails the check).
 - File paths are relative to the current directory, like the configuration file.
-- A path that does not exist, or a directory with no scenario file, is a usage error (nothing runs).
+- A path that does not exist, a missing default `<config_dir>/scenarios`, or a directory with no scenario file is a usage error (nothing runs).
 
 ### Skipped runs, failed runs and interruption
 
@@ -2132,14 +2135,16 @@ Every run is `skipped`, for example, when the variants selected with `--variant`
 
 | Option | In `test` |
 |---|---|
-| `--json`, `--strict`, `--describe-timeout-ms`, `--disable`, `--enable` | Accepted (applied the same way to every run). |
+| `--json`, `--strict[=true\|false]`, `--time-policy realtime\|free`, `--describe-timeout-ms`, `--disable`, `--enable`, `--stop-at-ms`, `--external-registry`, `--participant-start-timeout-ms`, `--participant-stop-timeout-ms` | Accepted (applied the same way to every run; CLI overrides `--request`, including `--strict=false` and `--time-policy realtime`). |
 | `--timeout-ms` | Accepted (the limit for each run). |
+| `--variant <name>` | Runs only matching variants in configuration file order (repeatable; overrides `variant` in `--request`). |
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips caseless scenarios; usage error if no scenario defines `<name>`). |
-| `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter. |
-| `--speed`, `--log-dir`, `--stdin-commands`, `--control`, `--manual` and other options only for `run` | Usage error. |
-| `--scenario` | Usage error. |
+| `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter (overrides `params` in `--request` by name). |
+| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
+| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--after-scenario` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
+| `--scenario`, `--scenarios` | Usage error (pass scenarios positionally after `<config>`). |
 
-If no scenario has the name given to `--param`, it is a usage error (nothing runs). This keeps a typo from being silently ignored.
+If no scenario has the name given to CLI `--param`, it is a usage error (nothing runs). This keeps a typo from being silently ignored. Unused parameters originating from `--request` emit a `request-params-unused` note instead of failing.
 
 ### How the configuration file is used
 
@@ -2198,7 +2203,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - A configuration file without variants gives no `variant` column.
 - When any run is for a named case, a `case` column appears after `scenario` (with `-` for caseless rows).
 
-The command to rerun one run alone (`to see a failed run in full, ...`) is for the first failed run. It lists the options given to `test` that apply to that run, so it reproduces the same run. The options listed are `--case` (when the run is for a named case), `--param` (only names that are in that run's scenario), `--disable`, `--enable`, `--strict`, `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max`, as `test` runs; it has none for a run that went at speed 1 because a `role: bridge` participant connects it outside (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)), and `--time-policy free` if `test` had it. If the configuration file name starts with `-`, it is placed at the end after `--`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`.
+The command to rerun one run alone (`to see a failed run in full, ...`) is for the first failed run. It lists the options given to `test` that apply to that run, so executing it reproduces the exact same run and effective settings. The options listed are `--case` (when the run is for a named case), CLI `--param` (only names that are in that run's scenario; parameters from `--request` stay in `--request`), CLI `--disable`, CLI `--enable`, `--strict` or `--strict=false` (when overriding `--request`), `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max` when `test` ran at its default speed; it omits `--speed` when `speed` came from `--request` or when the run went at speed 1 under the time lock (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)), and includes `--time-policy free` or `--time-policy realtime` when explicitly set on the CLI to establish or override `--request`. If the configuration file name starts with `-`, it is placed at the end after `--`; option values starting with `--` use inline `--opt=<value>`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`.
 
 The last line is `passed`, `FAILED` or `interrupted`, followed by the counts of runs. The counts of `interrupted` and `not run` appear only when there are such runs.
 
@@ -2215,9 +2220,10 @@ Findings for the whole `test` are written after the table, one line each, as `<s
 |---|---|---|
 | `test-nothing-run` | Warning | No run was carried out (every run is `skipped`), so nothing was checked (a failure with `--strict`) |
 | `test-runs-left` | Error | Some runs were not carried out although `test` was not interrupted |
-| `test-speed-set` | Note | Some runs went at speed 1, not as fast as possible, because a `role: bridge` participant connects them outside the simulation (once for the whole `test`, with the note `outside-speed-set` of the first such run) |
+| `test-speed-set` | Note | Some runs went at speed 1, not as fast as possible, because a `role: bridge` participant or `connect` entry connects them outside the simulation (once for the whole `test`, with the note `outside-speed-set` of the first such run) |
+| `request-params-unused` | Note | Parameters from `--request` that no scenario in the batch declared or used (ignored; does not fail even under `--strict`) |
 
-`test-runs-left` appears when the launcher's own SIL Kit connection did not close after a run (that run has the warning `connection-not-closed`; see [Stopping a run](#stopping-a-run)). `test` then ends without starting another simulation in the same process. Select the `not run` runs with `--variant` and `--scenarios` and run them again.
+`test-runs-left` appears when the launcher's own SIL Kit connection did not close after a run (that run has the warning `connection-not-closed`; see [Stopping a run](#stopping-a-run)). `test` then ends without starting another simulation in the same process. Select the `not run` runs with `--variant` and positional scenario arguments and run them again.
 
 ### Exit codes of `test`
 
@@ -2251,7 +2257,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `scenarios` | The scenarios to run (names as shown in the table, in run order) |
 | `passed`, `failed`, `skipped`, `interrupted`, `not_run` | Number of runs with each result |
 | `runs[]` | Result per run (see the table below), in run order |
-| `findings[]` | Why nothing was run (when `result` is `"usage"` or `"unreadable"`), and the findings for the whole `test` (`test-nothing-run`, `test-runs-left`, `test-speed-set`). Empty if there are none |
+| `findings[]` | Why nothing was run (when `result` is `"usage"` or `"unreadable"`), and the findings for the whole `test` (`test-nothing-run`, `test-runs-left`, `test-speed-set`, `request-params-unused`). Empty if there are none |
 
 `findings[]` has the same form as `findings[]` of the check.
 
@@ -2355,7 +2361,8 @@ The `vehicle_sil_launch` CLI was tightened after v0.6.0 to make command parsing 
 | `--late-tolerance-ms` | Accepted on `check`, `run`, and `test` CLI. | Removed from the CLI (exit code 4). Set `"late_tolerance_ms"` in a `--request` JSON file (or `serve` `intent`). Python `Launch(arguments=...)` still translates `--late-tolerance-ms` into `intent.late_tolerance_ms` for SDK compatibility. |
 | `run` recording options without `--timeline` | `--record`, `--record-after-fail-ms`, `--record-events`, and `--record-can` without `--timeline` were silently ignored (exit code 0). | Passing them on the `run` CLI without `--timeline` now fails with a usage error (exit code 4). Add `--timeline <file>`, or disable inherited request flags with `--record-events=false` / `--record-can=false`. Recording fields coming only from `--request` without `--timeline` remain allowed and emit the note `request-record-unused`. |
 | `--events` and usage stderr | `--events` printed a dedicated migration error, and usage errors printed the full help text on stderr. | `--events` is rejected as an unknown option (exit code 4; use `serve --once` or `serve`). Usage errors print a concise 1-line hint pointing to `vehicle_sil_launch <command> --help` (`--json` `result: "usage"` and exit code 4 are unchanged). |
-| `--key=value`, `--flag=true\|false`, and `--after-scenario` | Only `--key value` and additive boolean flags were accepted; `after_scenario` was request-file only. | `--key=value` (including `--scenarios=a.yaml b.yaml` in `test`), `--flag=true\|false` (bidirectional `--request` overrides such as `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`), and `--after-scenario stop\|pause` on `run` / `check` are now supported. |
+| `--key=value`, `--flag=true\|false`, and `--after-scenario` | Only `--key value` and additive boolean flags were accepted; `after_scenario` was request-file only. | `--key=value`, `--flag=true\|false` (bidirectional `--request` overrides such as `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`), and `--after-scenario stop\|pause` on `run` / `check` are now supported. |
+| `test` scenario arguments and `--request` | `test` required `--scenarios <dir or files>...` and only accepted `stop_at_ms` / `late_tolerance_ms` in `--request`. | `--scenarios` is removed (exit code 4). Pass scenarios positionally after `<config>` (`test sim.yaml scenarios/` or `test sim.yaml` defaulting to `<config_dir>/scenarios`). `test --request` now accepts shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults. |
 
 ```sh
 # Before (v0.6.0):

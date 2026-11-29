@@ -423,7 +423,7 @@ void test_command(const Options& o)
     write_file(dir / "scn" / "more" / "d.yaml", "not a scenario either\n");
 
     // Every variant with every scenario of the directory, in the order of the names.
-    const Captured all = launch(o, {"test", "sim.yaml", "--scenarios", "scn"}, dir);
+    const Captured all = launch(o, {"test", "sim.yaml", "scn"}, dir);
     expect_code(all, 1, "test with a scenario that fails");
     const std::string failure = "line 4: expect Body.body.fill eq 6: ";
     const std::string table = lf(all.standard_output);
@@ -448,7 +448,7 @@ void test_command(const Options& o)
     log("CHECK test: every variant with every scenario of a directory, in the order of the names -> ok");
 
     // The same as JSON: the counts, and each run as run --json has it (nothing for a skipped one).
-    const Captured json = launch(o, {"test", "sim.yaml", "--scenarios", "scn", "--json"}, dir);
+    const Captured json = launch(o, {"test", "sim.yaml", "scn", "--json"}, dir);
     expect_code(json, 1, "test --json");
     const std::string out = lf(json.standard_output);
     require(out.rfind("{\n  \"vehicle_sil_test\": 1,\n  \"vehicle_sil\": \"", 0) == 0 &&
@@ -469,7 +469,7 @@ void test_command(const Options& o)
     log("CHECK test --json: the counts and every run as run --json writes it -> ok");
 
     // --variant chooses, files come in the order given, and a --param is for the scenarios that have it.
-    const Captured chosen = launch(o, {"test", "sim.yaml", "--variant", "medium", "--param", "fill=9", "--scenarios",
+    const Captured chosen = launch(o, {"test", "sim.yaml", "--variant", "medium", "--param", "fill=9",
                                        "scn/b_fill.yaml", "scn/a_only.yaml", "--json"}, dir);
     expect_code(chosen, 0, "test --variant medium with two files and --param");
     const std::string chosenOut = lf(chosen.standard_output);
@@ -477,7 +477,7 @@ void test_command(const Options& o)
                                 "    \"scn/a_only.yaml\"\n  ],\n  \"passed\": 2,\n  \"failed\": 0,\n") &&
                 contains(chosenOut, "\"text\": \"set Body.body.fill = 9\",") && !contains(chosenOut, "\"variant\": \"small\""),
             "the chosen variant, the files in the order given and the parameter:\n" + chosenOut);
-    const Captured typo = launch(o, {"test", "sim.yaml", "--param", "fil=9", "--scenarios", "scn"}, dir);
+    const Captured typo = launch(o, {"test", "sim.yaml", "--param", "fil=9", "scn"}, dir);
     expect_code(typo, 4, "test with a --param no scenario has");
     require(contains(lf(typo.standard_error), "error: --param fil=9: none of the 3 scenarios has a parameter fil (did you mean "
                                               "fill?): their parameters are fill; remove the option or correct the name\n") &&
@@ -486,7 +486,7 @@ void test_command(const Options& o)
     log("CHECK test: --variant, files in the order given, --param for the scenarios that have it -> ok");
 
     // --fail-fast leaves out what comes after the first failure.
-    const Captured fast = launch(o, {"test", "--fail-fast", "--scenarios", "scn", "--", "sim.yaml"}, dir);
+    const Captured fast = launch(o, {"test", "--fail-fast", "--", "sim.yaml", "scn"}, dir);
     expect_code(fast, 1, "test --fail-fast");
     require(contains(lf(fast.standard_output), "medium   scn/a_only.yaml   not run  a run before it failed (--fail-fast)\n") &&
                 contains(lf(fast.standard_output), "\nFAILED: 6 runs, 1 passed, 1 failed, 1 skipped, 3 not run\n") &&
@@ -496,7 +496,7 @@ void test_command(const Options& o)
     // A file without variants: no column for them. --strict fails on the warning of a scenario
     // that checks nothing here, and the others still run.
     write_file(dir / "heater.yaml", "vehicle_sil_scenario: 1\nsteps:\n  - expect: { Body.body.heater: { ge: 0 } }\n");
-    const Captured plain = launch(o, {"test", "plain.yaml", "--scenarios", "scn/b_fill.yaml", "heater.yaml"}, dir);
+    const Captured plain = launch(o, {"test", "plain.yaml", "scn/b_fill.yaml", "heater.yaml"}, dir);
     expect_code(plain, 0, "test a file without variants");
     require(contains(lf(plain.standard_output), "scenario         result\n"
                                                 "scn/b_fill.yaml  passed  1 of 3 steps was skipped\n"
@@ -504,7 +504,7 @@ void test_command(const Options& o)
                                                 "\n"
                                                 "passed: 2 runs, 2 passed, 0 failed, 0 skipped\n"),
             "the table without variants:\n" + lf(plain.standard_output));
-    const Captured strict = launch(o, {"test", "plain.yaml", "--strict", "--scenarios", "heater.yaml", "scn/b_fill.yaml"}, dir);
+    const Captured strict = launch(o, {"test", "plain.yaml", "--strict", "heater.yaml", "scn/b_fill.yaml"}, dir);
     expect_code(strict, 1, "test --strict");
     require(contains(lf(strict.standard_output), "heater.yaml      FAILED  the scenario checks nothing in this configuration") &&
                 contains(lf(strict.standard_output), "(a warning, and --strict fails on it)") &&
@@ -519,7 +519,7 @@ void test_command(const Options& o)
     write_file(dir / "more scn" / "heat it.yaml", "vehicle_sil_scenario: 1\nparams: { fill: 1 }\nsteps:\n"
                                                     "  - set: { Body.body.fill: \"${fill}\" }\n"
                                                     "  - expect: { Body.body.heater: { ge: 0 } }\n");
-    const Captured again = launch(o, {"test", "plain.yaml", "--strict", "--timeout-ms", "60000", "--param", "fill=4 5", "--scenarios",
+    const Captured again = launch(o, {"test", "plain.yaml", "--strict", "--timeout-ms", "60000", "--param", "fill=4 5",
                                       "more scn"}, dir);
     expect_code(again, 1, "test --strict with a scenario in a directory with a space");
     require(contains(lf(again.standard_output),
@@ -533,7 +533,7 @@ void test_command(const Options& o)
 
     // Every run skipped (the chosen variant, and the scenario's only): nothing was checked. It
     // says so and passes; --strict fails.
-    const Captured nothing = launch(o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn/a_only.yaml"}, dir);
+    const Captured nothing = launch(o, {"test", "sim.yaml", "--variant", "small", "scn/a_only.yaml"}, dir);
     expect_code(nothing, 0, "test in which every run is skipped");
     require(contains(lf(nothing.standard_output),
                      "small    scn/a_only.yaml  skipped  the scenario is only for medium (its only)\n"
@@ -544,7 +544,7 @@ void test_command(const Options& o)
                      "\n"
                      "passed: 1 run, 0 passed, 0 failed, 1 skipped\n"),
             "a test in which every run is skipped:\n" + lf(nothing.standard_output));
-    const Captured nothingStrict = launch(o, {"test", "sim.yaml", "--variant", "small", "--strict", "--json", "--scenarios",
+    const Captured nothingStrict = launch(o, {"test", "sim.yaml", "--variant", "small", "--strict", "--json",
                                               "scn/a_only.yaml"}, dir);
     expect_code(nothingStrict, 1, "test --strict in which every run is skipped");
     require(contains(lf(nothingStrict.standard_output), "  \"result\": \"failed\",\n") &&
@@ -560,58 +560,82 @@ void test_command(const Options& o)
                 what + ":\n" + lf(run.standard_error));
     };
     refused({"test", "sim.yaml"},
-            "test needs the scenarios to run: give --scenarios <directory> (every .yaml, .yml and .json file directly in it) or "
-            "--scenarios <file>... after the configuration file",
-            "test without --scenarios");
-    refused({"test", "--scenarios", "scn", "sim.yaml"},
-            "test needs the configuration file: vehicle_sil_launch test <file> --scenarios <directory or files> (the file comes "
-            "before --scenarios, which takes every path after it; or last, after --)",
-            "test with the file after --scenarios");
-    refused({"test", "sim.yaml", "--scenarios", "scn", "nowhere"},
-            "--scenarios nowhere: there is no such file or directory: check the path (it is relative to the current directory, "
+            "scenarios: default scenarios directory does not exist: create it or pass scenario files or directories after "
+            "<config> (vehicle_sil_launch test <config> [<scenario-or-dir>...])",
+            "test without default scenarios directory");
+    refused({"test", "scn"},
+            "scn: this is a directory, not a configuration file: pass the configuration file first "
+            "(vehicle_sil_launch test <config> [<scenario-or-dir>...])",
+            "test with directory as config");
+    {
+        const Captured dirJson = launch(o, {"test", "--json", "scn"}, dir);
+        expect_code(dirJson, 4, "test --json with directory as config");
+        require(contains(lf(dirJson.standard_output), "  \"file\": \"scn\",\n  \"result\": \"usage\",\n"),
+                "test --json scn:\n" + lf(dirJson.standard_output));
+    }
+    refused({"test", "sim.yaml", "--scenarios", "scn"},
+            "unknown option --scenarios",
+            "test with removed --scenarios");
+    refused({"test", "sim.yaml", "scn", "nowhere"},
+            "nowhere: there is no such file or directory: check the path (it is relative to the current directory, "
             "as the configuration file is)",
             "test with a scenario that is not there");
     fs::create_directories(dir / "none");
-    refused({"test", "sim.yaml", "--scenarios", "none"},
-            "--scenarios none: the directory has no scenario file (a file directly in it whose name ends in .yaml, .yml or "
+    refused({"test", "sim.yaml", "none"},
+            "none: the directory has no scenario file (a file directly in it whose name ends in .yaml, .yml or "
             ".json; subdirectories are not searched): name the directory that holds the scenarios, or the files themselves",
             "test with a directory without scenarios");
-    refused({"test", "sim.yaml", "--variant", "medium", "--variant", "smal", "--scenarios", "scn"},
+    refused({"test", "sim.yaml", "--variant", "medium", "--variant", "smal", "scn"},
             "--variant smal: the file has no variant with this name (did you mean 'small'?); its variants are small, medium",
             "test with a variant the file does not have");
-    refused({"test", "plain.yaml", "--variant", "small", "--scenarios", "scn"},
+    refused({"test", "plain.yaml", "--variant", "small", "scn"},
             "--variant small: the file defines no variants: leave --variant out, or add variants to the file "
             "(docs/simulation-config.md)",
             "test --variant with a file without variants");
     refused({"test", "sim.yaml", "--scenario", "scn/b_fill.yaml"},
             "unknown option --scenario",
             "test --scenario");
-    refused({"test", "sim.yaml", "--speed", "2", "--scenarios", "scn"},
+    refused({"test", "sim.yaml", "--speed", "2", "scn"},
             "unknown option --speed",
             "test --speed");
     // A participant that someone starts by hand: refused before the first run (each run would
     // wait for a person); left out with --disable, the test runs.
     write_file(dir / "manual.yaml", participants + "  - name: Hil\n    command: [" + ecu(o) + "]\n    manual: true\n");
-    refused({"test", "manual.yaml", "--scenarios", "scn/b_fill.yaml"},
+    refused({"test", "manual.yaml", "scn/b_fill.yaml"},
             "participant 'Hil' is manual (manual: true in the file): someone starts it by hand, and test starts every run by "
             "itself, so each run would wait for it: leave it out with --disable Hil (a scenario with a step that uses its "
             "variables then fails its check), or run one scenario with it yourself: vehicle_sil_launch run <file> --scenario "
             "<file>",
             "test with a manual participant");
-    const Captured unmanned = launch(o, {"test", "manual.yaml", "--disable", "Hil", "--scenarios", "scn/b_fill.yaml"}, dir);
+    const Captured unmanned = launch(o, {"test", "manual.yaml", "--disable", "Hil", "scn/b_fill.yaml"}, dir);
     expect_code(unmanned, 0, "test with the manual participant left out");
     const Captured usage = launch(o, {"test", "sim.yaml", "--json"}, dir);
-    expect_code(usage, 4, "test --json without --scenarios");
+    expect_code(usage, 4, "test --json without default scenarios dir");
     require(lf(usage.standard_output).rfind("{\n  \"vehicle_sil_test\": 1,\n", 0) == 0 &&
                 contains(lf(usage.standard_output), "  \"file\": \"sim.yaml\",\n  \"result\": \"usage\",\n") &&
                 contains(lf(usage.standard_output), "\"runs\": [],\n  \"findings\": [\n    {\n      \"severity\": \"error\",\n"
                                                     "      \"code\": \"usage\",\n"),
             "the JSON of a usage error of test:\n" + lf(usage.standard_output));
-    const Captured unreadable = launch(o, {"test", "nowhere.yaml", "--scenarios", "scn"}, dir);
+    const Captured unreadable = launch(o, {"test", "nowhere.yaml"}, dir);
     expect_code(unreadable, 3, "test with a file that is not there");
     expect_text(lf(unreadable.standard_output),
                 "error: nowhere.yaml: the file does not exist: check the path [file]\n\ncannot read nowhere.yaml: nothing was run\n",
                 "test with a file that is not there");
+
+    // Default `<config_dir>/scenarios` works for a subdirectory config without scenario arguments.
+    {
+        const fs::path defDir = dir / "default_scn_proj";
+        fs::create_directories(defDir / "scenarios");
+        write_file(defDir / "Body.behaviour", "scenario-variables\n");
+        write_file(defDir / "sim.yaml", participants);
+        write_file(defDir / "scenarios" / "pass.yaml",
+                   "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.body.fill: 5 }\n  - after_ms: 20\n    expect: { Body.body.fill: 5 }\n");
+        const Captured defRun = launch(o, {"test", "default_scn_proj/sim.yaml", "--json"}, dir);
+        expect_code(defRun, 0, "test <subdir>/sim.yaml defaults to <subdir>/scenarios");
+        require(contains(lf(defRun.standard_output), "\"scenarios\": [\n    \"default_scn_proj/scenarios/pass.yaml\"\n  ]") &&
+                    contains(lf(defRun.standard_output), "\"passed\": 1"),
+                "default <config_dir>/scenarios:\n" + lf(defRun.standard_output));
+    }
 
     // Named cases with Unicode + single-dash (-10C), --case filtering, template failure provenance & single-case re-run.
     fs::create_directories(dir / "scn_cases" / "templates");
@@ -662,22 +686,22 @@ void test_command(const Options& o)
                 contains(serveLines.back(), "\"value\":4"),
             "serve --once case result:\n" + serveLines.back());
 
-    // Batch test --scenarios <dir> --case -10C where -10C fails (target 4 != expected_fill 5) and prints run_alone() with --case -10C.
-    const Captured caseTest = launch(o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn_cases", "--case", "-10C"}, dir);
-    expect_code(caseTest, 1, "test --scenarios dir --case -10C");
+    // Batch test <dir> --case -10C where -10C fails (target 4 != expected_fill 5) and prints run_alone() with --case -10C.
+    const Captured caseTest = launch(o, {"test", "sim.yaml", "--variant", "small", "scn_cases", "--case", "-10C"}, dir);
+    expect_code(caseTest, 1, "test dir --case -10C");
     require(contains(lf(caseTest.standard_output), "to see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml "
                                                    "--speed max --variant small --scenario scn_cases/load_cases.yaml --case -10C"),
             "run_alone with --case -10C:\n" + lf(caseTest.standard_output));
 
     // Omitting --case runs -10C and skips 定格 (only: [medium]) on small, with "case": "定格" after "run": null in JSON.
-    const Captured caseAllSmall = launch(o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn_cases", "--json"}, dir);
-    expect_code(caseAllSmall, 1, "test --scenarios dir --variant small --json");
+    const Captured caseAllSmall = launch(o, {"test", "sim.yaml", "--variant", "small", "scn_cases", "--json"}, dir);
+    expect_code(caseAllSmall, 1, "test dir --variant small --json");
     require(contains(lf(caseAllSmall.standard_output), "\"result\": \"skipped\",\n      \"reason\": \"the case is only for medium (its only)\",\n      \"run\": null,\n      \"case\": \"定格\""),
             "skipped case in JSON:\n" + lf(caseAllSmall.standard_output));
 
     // Single-scenario unknown --case reports "the scenario has no case with this name" (exit 4).
     const Captured unknownCaseCli = launch(
-        o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn_cases/load_cases.yaml", "--case", "定格x"}, dir);
+        o, {"test", "sim.yaml", "--variant", "small", "scn_cases/load_cases.yaml", "--case", "定格x"}, dir);
     expect_code(unknownCaseCli, 4, "test single-scenario unknown --case");
     require(contains(lf(unknownCaseCli.standard_error),
                      "--case 定格x: the scenario has no case with this name (did you mean '定格'?)"),
@@ -687,7 +711,7 @@ void test_command(const Options& o)
     fs::create_directories(dir / "bad_cases");
     write_file(dir / "bad_cases" / "empty.yaml", "vehicle_sil_scenario: 1\ncases: {}\nsteps:\n  - set: { Body.body.fill: 1 }\n");
     const Captured emptyCasesCli = launch(
-        o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "bad_cases/empty.yaml"}, dir);
+        o, {"test", "sim.yaml", "--variant", "small", "bad_cases/empty.yaml"}, dir);
     expect_code(emptyCasesCli, 1, "test broken cases: {}");
     require(contains(lf(emptyCasesCli.standard_output), "cases must be a non-empty mapping") &&
                 contains(lf(emptyCasesCli.standard_output), "FAILED: "),
@@ -737,7 +761,7 @@ void test_command(const Options& o)
          "--disable", "Extra", "--enable", "Body", "--strict", "--request", "req_timing.json",
          "--time-policy", "free", "--timeout-ms", "45000", "--describe-timeout-ms", "9000",
          "--participant-start-timeout-ms", "25000", "--participant-stop-timeout-ms", "9000",
-         "--scenarios", "scn 'dir'/case $x.yaml", "scn 'dir'/other.yaml"},
+         "scn 'dir'/case $x.yaml", "scn 'dir'/other.yaml"},
         dir);
     expect_code(meta_test, 1, "test with spaces/metacharacters and all options");
     const std::string meta_cmd = extract_run_alone_command(lf(meta_test.standard_output));
@@ -775,7 +799,7 @@ void test_command(const Options& o)
         o,
         {"test", "my 'cfg'/sim $1.yaml", "--variant", "v '1'", "--case", "case 'q' \"dq\" $var",
          "--disable", "Extra", "--enable", "Body", "--request", "req_timing.json", "--stop-at-ms", "50",
-         "--scenarios", "scn 'dir'/case $x.yaml"},
+         "scn 'dir'/case $x.yaml"},
         dir);
     expect_code(override_test, 1, "test with --request and overriding --stop-at-ms");
     const std::string override_cmd = extract_run_alone_command(lf(override_test.standard_output));
@@ -789,21 +813,113 @@ void test_command(const Options& o)
                 contains(lf(override_rerun.standard_output), "\"case\": \"case 'q' \\\"dq\\\" $var\""),
             "override run_alone() JSON:\n" + lf(override_rerun.standard_output));
 
-    // `--scenarios=a.yaml b.yaml` and `--scenarios a.yaml b.yaml` select and run the exact same 2 files.
-    const Captured spread_space = launch(
-        o, {"test", "sim.yaml", "--json", "--variant", "medium", "--scenarios", "scn/a_only.yaml", "scn/b_fill.yaml"}, dir);
-    const Captured spread_eq = launch(
-        o, {"test", "sim.yaml", "--json", "--variant", "medium", "--scenarios=scn/a_only.yaml", "scn/b_fill.yaml"}, dir);
-    expect_code(spread_space, 0, "test --scenarios a b");
-    expect_code(spread_eq, 0, "test --scenarios=a b");
-    require(contains(lf(spread_space.standard_output), "\"passed\": 2") &&
-                contains(lf(spread_eq.standard_output), "\"passed\": 2") &&
-                contains(lf(spread_eq.standard_output), "\"scn/a_only.yaml\"") &&
-                contains(lf(spread_eq.standard_output), "\"scn/b_fill.yaml\""),
-            "--scenarios=a b parity:\nspace:\n" + lf(spread_space.standard_output) + "\neq:\n" + lf(spread_eq.standard_output));
+    // Shared --request fields (variant, params, disable, enable, connect: none, speed, strict, time_policy,
+    // stop_at_ms, late_tolerance_ms, plus harmless defaults) and bidirectional CLI overrides (--strict=false,
+    // --time-policy realtime) + faithful run_alone() replay!
+    write_file(dir / "req_shared.json",
+               "{\n"
+               "  \"vehicle_sil_run_request\": 1,\n"
+               "  \"variant\": \"medium\",\n"
+               "  \"params\": { \"fill\": 7, \"unused_req_only\": 42 },\n"
+               "  \"connect\": { \"UNUSED_NET\": \"none\" },\n"
+               "  \"strict\": true,\n"
+               "  \"time_policy\": \"free\",\n"
+               "  \"late_tolerance_ms\": 20,\n"
+               "  \"start_paused\": false,\n"
+               "  \"after_scenario\": \"stop\",\n"
+               "  \"record\": [],\n"
+               "  \"record_events\": false,\n"
+               "  \"record_can\": false,\n"
+               "  \"manual\": []\n"
+               "}\n");
+    const Captured shared_pass = launch(
+        o, {"test", "sim.yaml", "--request", "req_shared.json", "--json", "scn/b_fill.yaml"}, dir);
+    expect_code(shared_pass, 0, "test --request with shared fields, harmless defaults, and unused request param");
+    require(contains(lf(shared_pass.standard_output), "\"variants\": [\n    \"medium\"\n  ]") &&
+                contains(lf(shared_pass.standard_output), "\"strict\": true") &&
+                contains(lf(shared_pass.standard_output), "\"text\": \"set Body.body.fill = 7\"") &&
+                contains(lf(shared_pass.standard_output), "\"code\": \"request-params-unused\""),
+            "test --request shared fields JSON:\n" + lf(shared_pass.standard_output));
 
-    // `--`-prefixed `--request=` and `--scenarios=` files produce inline `--opt=<val>` in `run_alone()`
-    // that parses cleanly and reproduces the original failure when executed via `/bin/sh -c`.
+    // Mandatory acceptance check: --request has strict: true, time_policy: "free"; CLI overrides with
+    // --strict=false --time-policy realtime on a bridged config with a failing named case; execute exact run_alone().
+    const fs::path accDir = dir / "accept_replay";
+    fs::create_directories(accDir / "scenarios");
+    write_file(accDir / "Body.behaviour", "scenario-variables\n");
+    write_file(accDir / "sim_bridge.yaml",
+               "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
+               "  - name: Body\n    command: [" + ecu(o) + "]\n"
+               "    variables:\n      body.fill: level\n"
+               "  - name: Gateway\n    command: [" + ecu(o) + "]\n"
+               "    role: bridge\n    describe: false\n"
+               "variants:\n  small: {}\n  medium: {}\n");
+    write_file(accDir / "req_accept.json",
+               "{\n"
+               "  \"vehicle_sil_run_request\": 1,\n"
+               "  \"variant\": \"medium\",\n"
+               "  \"strict\": true,\n"
+               "  \"time_policy\": \"free\",\n"
+               "  \"late_tolerance_ms\": 25,\n"
+               "  \"params\": { \"target\": 4, \"extra_req\": 1 }\n"
+               "}\n");
+    write_file(accDir / "scenarios" / "replay_cases.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "params: { target: 5 }\n"
+               "cases:\n"
+               "  ok_case: { params: { target: 5 } }\n"
+               "  fail_case: {}\n"
+               "steps:\n"
+               "  - set: { Body.body.fill: \"${target}\" }\n"
+               "  - after_ms: 20\n"
+               "    expect: { Body.body.fill: 5 }\n");
+    const Captured accTest = launch(
+        o,
+        {"test", "sim_bridge.yaml", "--request", "req_accept.json", "--variant", "small",
+         "--strict=false", "--time-policy", "realtime", "--case", "fail_case"},
+        accDir);
+    expect_code(accTest, 1, "test --request strict:true/time_policy:free with CLI --strict=false --time-policy realtime");
+    const std::string accCmd = extract_run_alone_command(lf(accTest.standard_output));
+    require(contains(accCmd, "--time-policy realtime") && contains(accCmd, "--strict=false") &&
+                contains(accCmd, "--variant small") && contains(accCmd, "--scenario scenarios/replay_cases.yaml") &&
+                contains(accCmd, "--case fail_case") && contains(accCmd, "--request req_accept.json") &&
+                !contains(accCmd, "--speed "),
+            "acceptance run_alone() reproduces bidirectional overrides and time-lock:\n" + accCmd);
+    const Captured accRerun = run_generated_alone_command(o, accCmd, accDir, /*add_json=*/true);
+    expect_code(accRerun, 1, "executing exact acceptance run_alone() command reproduces failed case");
+    const std::string accJson = lf(accRerun.standard_output);
+    require(contains(accJson, "\"strict\": false") &&
+                contains(accJson, "\"variant\": \"small\"") &&
+                contains(accJson, "\"file\": \"scenarios/replay_cases.yaml\"") &&
+                contains(accJson, "\"case\": \"fail_case\"") &&
+                contains(accJson, "\"speed\": 1,") &&
+                contains(accJson, "\"late_tolerance_ms\": 25") &&
+                contains(accJson, "\"code\": \"outside-speed-set\"") &&
+                contains(accJson, "\"code\": \"request-params-unused\"") &&
+                contains(accJson, "Body.body.fill eq 5"),
+            "acceptance run_alone() JSON matches failed case and effective settings:\n" + accJson);
+    log("CHECK test --request shared fields, bidirectional CLI overrides, and exact run_alone() replay -> ok");
+
+    // Batch-incompatible keys in --request are rejected cleanly with exit 4.
+    for (const auto& [name, body, needle] : std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"bad_scn.json", "\"scenario\": \"scn/b_fill.yaml\"", "test does not accept scenario in "},
+             {"bad_case.json", "\"case\": \"c1\"", "test does not accept case in "},
+             {"bad_manual.json", "\"manual\": [\"Body\"]", "test does not accept manual in "},
+             {"bad_paused.json", "\"start_paused\": true", "test does not accept start_paused in "},
+             {"bad_after.json", "\"after_scenario\": \"pause\"", "test does not accept after_scenario in "},
+             {"bad_rec.json", "\"record\": [\"Body.body.fill\"]", "test does not accept record in "},
+             {"bad_tail.json", "\"record_after_fail_ms\": 100", "test does not accept record_after_fail_ms in "},
+             {"bad_ev.json", "\"record_events\": true", "test does not accept record_events in "},
+             {"bad_can.json", "\"record_can\": true", "test does not accept record_can in "}})
+    {
+        write_file(dir / name, "{\"vehicle_sil_run_request\": 1, " + body + "}\n");
+        const Captured badReq = launch(o, {"test", "plain.yaml", "--request", name, "scn/b_fill.yaml"}, dir);
+        expect_code(badReq, 4, "test --request rejects " + name);
+        require(contains(lf(badReq.standard_error), needle + name),
+                "test --request " + name + " stderr:\n" + badReq.standard_error);
+    }
+
+    // `--`-prefixed `--request=` and positional scenario files (after `--`) produce inline `--opt=<val>`
+    // in `run_alone()` that parses cleanly and reproduces the original failure when executed via `/bin/sh -c`.
     write_file(dir / "--req 't'.json",
                "{\"vehicle_sil_run_request\": 1, \"stop_at_ms\": 40, \"late_tolerance_ms\": 25}\n");
     write_file(dir / "--fail 'scn'.yaml",
@@ -815,9 +931,9 @@ void test_command(const Options& o)
                "    expect: { Body.body.fill: 5 }\n");
     const Captured dd_test = launch(
         o,
-        {"test", "plain.yaml", "--request=--req 't'.json", "--scenarios=--fail 'scn'.yaml"},
+        {"test", "--request=--req 't'.json", "--", "plain.yaml", "--fail 'scn'.yaml"},
         dir);
-    expect_code(dd_test, 1, "test with -- prefixed --request= and --scenarios=");
+    expect_code(dd_test, 1, "test with -- prefixed --request= and positional scenario after --");
     const std::string dd_cmd = extract_run_alone_command(lf(dd_test.standard_output));
     require(contains(dd_cmd, "--scenario='--fail '\\''scn'\\''.yaml'") &&
                 contains(dd_cmd, "--request='--req '\\''t'\\''.json'"),
@@ -830,7 +946,7 @@ void test_command(const Options& o)
 
     // Leading-dash config filename (`-dash 'sim'.yaml`) is placed after `--` so `run_alone()` parses cleanly.
     const Captured dash_test = launch(
-        o, {"test", "--scenarios", "scn/c_fails.yaml", "--", "-dash 'sim'.yaml"}, dir);
+        o, {"test", "--", "-dash 'sim'.yaml", "scn/c_fails.yaml"}, dir);
     expect_code(dash_test, 1, "test with leading-dash config filename");
     const std::string dash_cmd = extract_run_alone_command(lf(dash_test.standard_output));
     require(contains(dash_cmd, " -- '-dash '\\''sim'\\''.yaml'"),
@@ -853,7 +969,7 @@ void test_command(const Options& o)
                "  - after_ms: 20\n"
                "    expect: { Body.body.fill: 5 }\n");
     const Captured dash_h_test = launch(
-        o, {"test", "sim.yaml", "--variant", "small", "--scenarios", "scn_dash_h/case_h.yaml"}, dir);
+        o, {"test", "sim.yaml", "--variant", "small", "scn_dash_h/case_h.yaml"}, dir);
     expect_code(dash_h_test, 1, "test with case '-h'");
     const std::string dash_h_cmd = extract_run_alone_command(lf(dash_h_test.standard_output));
     require(contains(dash_h_cmd, "--case -h"), "run_alone() includes --case -h:\n" + dash_h_cmd);
@@ -901,7 +1017,7 @@ void test_interrupt(const Options& o)
             ::kill(static_cast<pid_t>(launcher.id()), SIGINT);
 #endif
         },
-        {"test", "sim.yaml", "--scenarios", "long.yaml", "short.yaml"});
+        {"test", "sim.yaml", "long.yaml", "short.yaml"});
     require(status.has_value() && status->code == 130 && !status->signal,
             "the launcher ends with 130 when a test is interrupted, not " + (status ? std::to_string(status->code) : std::string("running")));
     expect_text(lf(out),
@@ -1034,7 +1150,7 @@ void template_cases_matrix(const Options& o)
                "  - name: 負荷設定\n"
                "    set: { Body.level: \"${load_pct}\" }\n");
 
-    const Captured all_json = launch(o, {"test", "sim.yaml", "--scenarios", "scenarios/", "--json"}, dir_a);
+    const Captured all_json = launch(o, {"test", "sim.yaml", "scenarios/", "--json"}, dir_a);
     expect_code(all_json, 1, "multi-ECU batch test with shared template and Japanese/space cases");
     const std::string all_out = lf(all_json.standard_output);
     require(contains(all_out, "\"passed\": 4,\n  \"failed\": 1,\n  \"skipped\": 0,") &&
@@ -1043,7 +1159,7 @@ void template_cases_matrix(const Options& o)
 
     // Repeatable --case filter selects only 無負荷 and "上限 直前", and text output includes template file:line + run_alone().
     const Captured filtered = launch(
-        o, {"test", "sim.yaml", "--scenarios", "scenarios/load_variation.yaml", "--case", "無負荷", "--case", "上限 直前"}, dir_a);
+        o, {"test", "sim.yaml", "scenarios/load_variation.yaml", "--case", "無負荷", "--case", "上限 直前"}, dir_a);
     expect_code(filtered, 1, "test with repeatable --case filter including space/Japanese case");
     const std::string filt_out = lf(filtered.standard_output);
     require(contains(filt_out, "無負荷") && contains(filt_out, "上限 直前") && !contains(filt_out, "定格") &&
@@ -1117,7 +1233,7 @@ void template_cases_matrix(const Options& o)
                "  - template: templates/init.yaml\n"
                "    params: { target: \"${cal_target}\", min_heater: \"${min_heater}\" }\n");
 
-    const Captured calib = launch(o, {"test", "sim.yaml", "--scenarios", "scenarios/calib.yaml", "--json"}, dir_b);
+    const Captured calib = launch(o, {"test", "sim.yaml", "scenarios/calib.yaml", "--json"}, dir_b);
     expect_code(calib, 0, "calibration matrix with only, absent: true, scale, and nested templates");
     const std::string calib_out = lf(calib.standard_output);
     require(contains(calib_out, "\"passed\": 3,\n  \"failed\": 0,\n  \"skipped\": 1,") &&
@@ -1148,7 +1264,7 @@ void template_cases_matrix(const Options& o)
                "  - template: templates/dither_check.yaml\n"
                "    params: { min_ticks: \"${min_ticks}\" }\n");
     const Captured dither_test = launch(
-        o, {"test", "sim.yaml", "--variant", "production", "--case", "定格", "--scenarios", "scenarios/dither_fail.yaml"}, dir_b);
+        o, {"test", "sim.yaml", "--variant", "production", "--case", "定格", "scenarios/dither_fail.yaml"}, dir_b);
     expect_code(dither_test, 1, "template dither failure under variant + Japanese case");
     const std::string dither_out = lf(dither_test.standard_output);
     require(contains(dither_out, "scenarios/templates/dither_check.yaml:") &&
@@ -1208,7 +1324,7 @@ void template_csv_determinism(const Options& o)
                "    params: { profile: \"${profile}\" }\n");
 
     const Captured scaled_res = launch(
-        o, {"test", "sim_scaled.yaml", "--variant", "scaled", "--scenarios", "scenarios/sweep.yaml", "--json"}, dir);
+        o, {"test", "sim_scaled.yaml", "--variant", "scaled", "scenarios/sweep.yaml", "--json"}, dir);
     expect_code(scaled_res, 0, "template CSV points bound by cases with variant scale");
     require(contains(lf(scaled_res.standard_output), "\"passed\": 2,\n  \"failed\": 0,\n  \"skipped\": 0,"),
             "scaled CSV cases JSON:\n" + lf(scaled_res.standard_output));
@@ -1246,7 +1362,7 @@ void template_csv_determinism(const Options& o)
                "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n"
                "  - name: Body\n    command: [" + ecu(o) + "]\n");
 
-    const Captured sweep = launch(o, {"test", "sim_fast.yaml", "--scenarios", "scenarios/endurance.yaml", "--json"}, dir);
+    const Captured sweep = launch(o, {"test", "sim_fast.yaml", "scenarios/endurance.yaml", "--json"}, dir);
     expect_code(sweep, 0, "three CSV trace cases with template dither");
     const std::string sweep_out = lf(sweep.standard_output);
     const auto p_city = sweep_out.find("\"case\": \"city\"");

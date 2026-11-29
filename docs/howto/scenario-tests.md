@@ -556,14 +556,14 @@ You can also set parameter values in the `params` of the configuration file and 
 `test` runs the scenarios in a directory one at a time, for each variant of the configuration file, and puts all the results in one table.
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/
+vehicle_sil_launch test simulation.variants.yaml my_tests/
 ```
 
 ### Verify the test run
 
 The exit code is 0 and stdout is:
 
-<!-- scenario guide: test simulation.variants.yaml --scenarios my_tests/ -->
+<!-- scenario guide: test simulation.variants.yaml my_tests/ -->
 ```text
 variant      scenario                       result
 full         my_tests/dashboard_speed.yaml  passed
@@ -587,10 +587,10 @@ passed: 8 runs, 7 passed, 0 failed, 1 skipped
 If any run fails, the exit code is 1. Try it by changing the parameter `speed` to a value that the engine never reaches:
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/ --param speed=3000
+vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000
 ```
 
-<!-- scenario guide: test simulation.variants.yaml --scenarios my_tests/ --param speed=3000 -->
+<!-- scenario guide: test simulation.variants.yaml my_tests/ --param speed=3000 -->
 ```text
 variant      scenario                       result
 full         my_tests/dashboard_speed.yaml  FAILED   line 7: expect Dashboard.dashboard.engine_speed near 3000 (tolerance 50) (within 600 ms): not true at any time within 600 ms (from 0 ms to 600 ms): at the end Dashboard.dashboard.engine_speed near 3000 (tolerance 50), but it was 1800 (its sample of 600 ms)
@@ -612,11 +612,11 @@ When a run fails, the remaining runs still run. The command on the `to see a fai
 | Goal | How |
 |---|---|
 | Run only one variant | Add `--variant full`. |
-| Run selected files | List the files after `--scenarios`. |
+| Run selected files | List the files after the configuration file. |
 | Stop at the first failure | Add `--fail-fast`. |
-| Run with a configuration file without variants | Write the command the same way: `test simulation.yaml --scenarios scenarios/`. |
+| Run with a configuration file without variants | Write the command the same way: `test simulation.yaml scenarios/` (or `test simulation.yaml` to default to `<config_dir>/scenarios`). |
 
-`test --scenarios <dir>` scans `.yaml`, `.yml`, and `.json` files directly inside `<dir>` only (non-recursive; subdirectories such as `templates/` are skipped, so pass nested files explicitly). For all rules of `test`, see "Running several scenarios (`vehicle_sil_launch test`)" in [simulation-run.md](../simulation-run.md#running-several-scenarios-vehicle_sil_launch-test).
+`test <config> <dir>` scans `.yaml`, `.yml`, and `.json` files directly inside `<dir>` only (non-recursive; subdirectories such as `templates/` are skipped, so pass nested files explicitly). For all rules of `test`, see "Running several scenarios (`vehicle_sil_launch test`)" in [simulation-run.md](../simulation-run.md#running-several-scenarios-vehicle_sil_launch-test).
 
 ## Step 8: Run in CI
 
@@ -634,7 +634,7 @@ The exit code gives the result, for `check`, `run` and `test` alike.
 To read the failures from a program, add `--json`. The result is written to stdout as one JSON document.
 
 ```sh
-vehicle_sil_launch test simulation.variants.yaml --scenarios my_tests/ --param speed=3000 --json > result.json
+vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000 --json > result.json
 ```
 
 ### Verify the CI job

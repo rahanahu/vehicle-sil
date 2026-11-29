@@ -1482,7 +1482,7 @@ def verify_command(args: argparse.Namespace) -> int:
                   cwd=project, timeout=300)
             s.run([launch, "run", "--speed", "max", "simulation.yaml", "--scenario", "scenarios_cases/multi_case.yaml",
                    "--case", "high"], cwd=project, timeout=300)
-            p_test = s.run([launch, "test", "simulation.yaml", "--scenarios", "scenarios_cases"],
+            p_test = s.run([launch, "test", "simulation.yaml", "scenarios_cases"],
                            cwd=project, capture=True, timeout=300)
             if "passed: 2 runs, 2 passed, 0 failed, 0 skipped" not in p_test.stdout:
                 raise StepFailed(f"standalone template multi-case test did not pass both cases:\n{p_test.stdout[-500:]}")
