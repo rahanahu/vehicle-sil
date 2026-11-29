@@ -2,6 +2,7 @@
 #include "run_scenario.hpp"
 
 #include "time_commands_internal.hpp"
+#include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/trace/trace.hpp"
 
 #include <silkit/services/orchestration/string_utils.hpp>
@@ -68,8 +69,8 @@ public:
         request.at = at;
         request.late = control::LatePolicy::Reject;
         // A fixed name: a Watch leaves it out by operation_clients_excluded (docs/control-api.md). Changing it
-        // makes the GUI server's exclusion stop working without an error; control_server.launcher guards it.
-        request.client = "scenario";
+        // makes the GUI server's exclusion stop working without an error; control_server.launcher and shared-constants tests guard it.
+        request.client = std::string(kScenarioClient);
         const std::uint64_t seq = hub_.write(std::move(request));
         traceWrite.set_arg(seq);
         open_.push_back(seq);

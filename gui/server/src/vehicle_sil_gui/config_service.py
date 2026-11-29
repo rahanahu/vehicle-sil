@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from pydantic import ValidationError
+from vehicle_sil_control.protocol import EXIT_USAGE as USAGE_EXIT_CODE
 
 from . import control, dashboard, process
 from .allowed import Facts, allowed_save
@@ -43,7 +44,6 @@ MAX_TEXT = 1024 * 1024
 # for 1 byte of UTF-8, the most), and the rest of the body.
 MAX_TEXT_BODY = 6 * MAX_TEXT + MAX_BODY
 CHECK_TIMEOUT_S = 120
-USAGE_EXIT_CODE = 4  # vehicle_sil_launch: the command line is wrong
 MAX_CHECK_WAITING = 4  # api/check requests waiting for the one that runs
 MAX_NAMES_CACHED = 256
 USABLE_SHOWN = 5  # the usable targets that a target-not-listed message names; the rest are counted

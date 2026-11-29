@@ -4,10 +4,17 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
-import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
+import { FakeWebSockets, protocolExamples, repoSchemas } from '@vehicle-sil/gui-client/testing';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { CHECK_DELAY_MS, RunPage, readRunChoices } from './run-page';
+import {
+  CHECK_DELAY_MS,
+  MANUAL_STAYS,
+  RECORD_AFTER_FAIL_MS_MAX,
+  RunPage,
+  STOP_AT_MS_MAX,
+  readRunChoices,
+} from './run-page';
 import { ACTION_GUARD } from './run-status';
 
 describe('RunPage', () => {
@@ -2567,5 +2574,12 @@ describe('readRunChoices', () => {
     expect(readRunChoices({ ...choices, recordCan: 'yes' })).toBeNull();
     expect(readRunChoices({ ...choices, stopAtEdited: true })).toBeNull();
     expect(readRunChoices({ ...choices, stopAtEdited: 'yes' })).toBeNull();
+  });
+
+  it('keeps shared numeric bounds and manual-stays line in sync with repository schemas', async () => {
+    const { runRequest, sharedConstants } = await repoSchemas();
+    expect(RECORD_AFTER_FAIL_MS_MAX).toBe(runRequest.properties.record_after_fail_ms.maximum);
+    expect(STOP_AT_MS_MAX).toBe(runRequest.properties.stop_at_ms.maximum);
+    expect(MANUAL_STAYS).toBe(sharedConstants.manual_stays_line);
   });
 });

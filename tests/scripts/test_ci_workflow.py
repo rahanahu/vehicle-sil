@@ -624,7 +624,7 @@ class ChangesTruthTable(unittest.TestCase):
         std = '["linux-gcc-debug", "linux-gcc-control"]'
         full_pr = '["linux-gcc-debug", "linux-gcc-release", "linux-gcc-static", "linux-gcc-control"]'
         full_main = '["linux-gcc-debug", "linux-gcc-release", "linux-gcc-static", "linux-gcc-control", "linux-clang-asan"]'
-        gui_server_filter = r"^(launch\.shared_values|schema\.)"
+        gui_server_filter = r"^schema\."
         scripts_filter = r"^(scripts|template)\."
         trace_scripts_filter = r"^(scripts|template)\.|^launch_run\.trace_files$"
         bench_scripts_filter = r"^(scripts|template)\.|^benchmark\.smoke_determinism$"
@@ -688,11 +688,16 @@ class ChangesTruthTable(unittest.TestCase):
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
             ),
             (
-                "frontend file read by test_shared_values.cpp runs linux-gcc-debug",
+                "frontend constant files (client.ts, server.ts, speed-picker.ts, run-page.ts) skip C++ and Windows",
                 "pull_request",
-                ["gui/client/src/client.ts"],
+                [
+                    "gui/client/src/client.ts",
+                    "gui/client/src/protocol/server.ts",
+                    "gui/web/src/app/run/speed-picker.ts",
+                    "gui/web/src/app/run/run-page.ts",
+                ],
                 {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
-                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": debug},
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
             ),
             (
                 "GUI protocol examples skip C++ and Windows",
@@ -739,7 +744,7 @@ class ChangesTruthTable(unittest.TestCase):
                  "presets": control, "ctest_filter": gui_server_filter},
             ),
             (
-                "GUI server + shared_values frontend file stays on scoped linux-gcc-control (runs launch.shared_values)",
+                "GUI server + frontend file stays on scoped linux-gcc-control (runs schema.*)",
                 "pull_request",
                 ["gui/server/src/vehicle_sil_gui/launcher.py", "gui/client/src/client.ts", "docs/gui.md"],
                 {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
@@ -822,10 +827,31 @@ class ChangesTruthTable(unittest.TestCase):
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),
             (
-                "JSON Schemas in schema/ skip gui and gui-server",
+                "non-GUI JSON Schemas in schema/ skip gui and gui-server",
+                "pull_request",
+                ["schema/scenario.schema.json"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "schema/simulation.schema.json triggers gui and gui-server alongside C++, tsan and Windows",
                 "pull_request",
                 ["schema/simulation.schema.json"],
-                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "schema/run-request.schema.json triggers gui and gui-server alongside C++, tsan and Windows",
+                "pull_request",
+                ["schema/run-request.schema.json"],
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "schema/shared-constants.json triggers gui and gui-server alongside C++, tsan and Windows",
+                "pull_request",
+                ["schema/shared-constants.json"],
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),
             (

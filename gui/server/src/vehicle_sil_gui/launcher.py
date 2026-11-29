@@ -42,7 +42,7 @@ REQUIRED_FEATURES = ("events", "stdin-commands", "request", "time-commands", "st
                      "speed", "start-paused", "scenario", "manual-participants")
 VERSION_TIMEOUT_S = 10
 # Shared numeric bounds (SPEED_MIN, SPEED_MAX, STEP_MS_MAX) are imported from vehicle_sil_control.protocol
-# and compared against C++ launcher constants by tests/launch/test_shared_values.cpp.
+# and verified against schema/simulation.schema.json and schema/run-request.schema.json by unit tests.
 # The control links (the launcher's side of the ECUs' variables): the event that says, once per started participant
 # before the simulation runs, where its link stands ({"name", "state", "variables" | "version"}). The states
 # (connected, no_hello, version_mismatch, not_offered, none) are passed on as they are: the server does not read

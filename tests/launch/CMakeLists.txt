@@ -34,7 +34,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
        vehicle_sil_cli # the other tools' exit codes and durations (test_shared_values.cpp)
        vehicle_sil_launch_cli # pure CLI spec and request building of tools/launch (test_cli_*.cpp)
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)
-       vehicle_sil::j1939) # the networks that the check's reports show (test_check_reports.cpp)
+       vehicle_sil::j1939 # the networks that the check's reports show (test_check_reports.cpp)
+       rapidyaml) # parsing schema/*.json in test_shared_values.cpp
 # The tests of the units below the launcher's library are in tests/config, tests/scenario and tests/runner, with
 # the same test names (launch.<test>): the helpers that both sides use are headers there
 # (launch_test_util.hpp, check_setup.hpp, scenario_model.hpp, run_support.hpp and the other *_support.hpp).
@@ -46,7 +47,7 @@ target_include_directories(vehicle_sil_launch_tests PRIVATE ${CMAKE_CURRENT_SOUR
 add_dependencies(vehicle_sil_launch_tests vehicle_sil_process_helper)
 target_compile_definitions(vehicle_sil_launch_tests PRIVATE VEHICLE_SIL_LAUNCH_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch"
                            VEHICLE_SIL_PROCESS_HELPER="$<TARGET_FILE:vehicle_sil_process_helper>"
-                           # test_shared_values.cpp reads the GUI's sources.
+                           # test_shared_values.cpp reads schema/*.json.
                            VEHICLE_SIL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # The sources of the configuration, the launcher (its library and its tool) read the networks of a description in

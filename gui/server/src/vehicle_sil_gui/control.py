@@ -42,6 +42,7 @@ from vehicle_sil_control.grpc_helpers import (
     REASON_METADATA,
     REASON_RUN_CHANGED,
     RUN_METADATA,
+    SCENARIO_CLIENT,
     check_loopback_address as check_address,
     credentials_file,
     decode_proto_snapshot_values,
@@ -60,7 +61,6 @@ from .source import AVAILABILITY, OperationInfo, PeerInfo, Sink, SnapshotInfo, S
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
 EVENT = "control_server"  # {"address", "tls", "credentials"}: where the run's control server listens
-SCENARIO_CLIENT = "scenario"  # the client of a scenario's writes (fixed: docs/control-api.md)
 RECONNECT_MIN_S, RECONNECT_MAX_S = 0.2, 2.0
 MAX_MESSAGE = 64 * 1024 * 1024  # one peer with the most variables the launcher takes
 OPERATIONS_WAITING = 4096  # operations read and not yet taken by the event loop
