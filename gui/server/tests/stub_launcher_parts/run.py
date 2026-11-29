@@ -527,11 +527,26 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
     return False, None
 
 
+def _scenario_step_meta(is_fail_sc: bool) -> list[dict[str, object]]:
+    if is_fail_sc:
+        return [
+            {"index": 1, "line": 5, "kind": "set", "name": "step 1", "text": "set Engine.engine.throttle = 50"},
+            {"index": 2, "line": 7, "kind": "expect", "name": "step 2", "text": "expect Engine.engine.speed ge 5000"},
+            {"index": 3, "line": 9, "kind": "expect", "name": "step 3", "text": "expect Engine.engine.speed eq 0"},
+        ]
+    return [
+        {"index": 1, "line": 5, "kind": "set", "name": "step 1", "text": "set Engine.engine.throttle = 50"},
+        {"index": 2, "line": 7, "kind": "wait_until", "name": "step 2", "text": "wait_until Engine.engine.speed ge 1700"},
+        {"index": 3, "line": 9, "kind": "expect", "name": "step 3", "text": "expect Engine.engine.speed le 4000"},
+    ]
+
+
 def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
     scenario = ctx.scenario
     assert scenario is not None
     is_fail_sc = "fails" in str(scenario)
     sc_title = "speed too high" if is_fail_sc else "throttle up"
+    s1, s2, s3 = _scenario_step_meta(is_fail_sc)
     if ctx.timeline_file:
         write_scenario_timeline(
             timeline_file=ctx.timeline_file,
@@ -543,9 +558,9 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
             chk_doc=ctx.chk_doc,
             time_step_ms=ctx.time_step_ms,
         )
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=1, status="running", at_ms=0, name="step 1"))
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=1, status="passed", at_ms=0, name="step 1"))
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=2, status="running", at_ms=500, name="step 2"))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s1, status="running", start_ms=0, at_ms=None, end_ms=0, code=None, message=None))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s1, status="passed", start_ms=0, at_ms=0, end_ms=0, code=None, message=None))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s2, status="running", start_ms=500, at_ms=None, end_ms=500, code=None, message=None))
     if isinstance(ctx.speed, (int, float)) and ctx.speed <= 0.01:
         # Slow scenario: wait for commands until stopped
         while True:
@@ -570,7 +585,9 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                     "over_at_ms": None, "end_ms": None,
                     "timeline": ctx.timeline_file,
                     "steps": [
-                        {"index": 1, "status": "passed"}, {"index": 2, "status": "incomplete"}, {"index": 3, "status": "not_run"},
+                        {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
+                        {**s2, "status": "incomplete", "start_ms": 500, "at_ms": None, "end_ms": 500, "code": None, "message": None},
+                        {**s3, "status": "not_run", "start_ms": None, "at_ms": None, "end_ms": None, "code": None, "message": None},
                     ],
                 }
                 emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result={
@@ -593,8 +610,8 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                 ctx.emit_state("running")
     if is_fail_sc:
         msg = f"{scenario}, line 7: expected Engine.engine.speed == 9999"
-        emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=2, status="failed", at_ms=500,
-                         code="scenario-failed", line=7, message=msg))
+        emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s2, status="failed", start_ms=500, at_ms=500, end_ms=500,
+                         code="scenario-failed", message=msg))
         f_sc = {"severity": "error", "code": "scenario-failed", "file": scenario, "line": 7,
                 "participant": "Engine", "network": None, "message": msg}
         emit(ctx.next_ev("finding", run=ctx.run_id, **f_sc))
@@ -609,9 +626,9 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
             "over_at_ms": 500, "end_ms": None,
             "timeline": ctx.timeline_file,
             "steps": [
-                {"index": 1, "status": "passed"},
-                {"index": 2, "status": "failed", "code": "scenario-failed", "line": 7, "message": msg},
-                {"index": 3, "status": "not_run"},
+                {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
+                {**s2, "status": "failed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": "scenario-failed", "message": msg},
+                {**s3, "status": "not_run", "start_ms": None, "at_ms": None, "end_ms": None, "code": None, "message": None},
             ],
         }
         if ctx.req_dict.get("case"):
@@ -628,9 +645,9 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
         }))
         return True, (1 if ctx.once else None)
 
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=2, status="passed", at_ms=500, name="step 2"))
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=3, status="running", at_ms=1000, name="step 3"))
-    emit(ctx.next_ev("scenario_step", run=ctx.run_id, index=3, status="passed", at_ms=1000, name="step 3"))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s2, status="passed", start_ms=500, at_ms=500, end_ms=500, code=None, message=None))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s3, status="running", start_ms=1000, at_ms=None, end_ms=1000, code=None, message=None))
+    emit(ctx.next_ev("scenario_step", run=ctx.run_id, **s3, status="passed", start_ms=1000, at_ms=1000, end_ms=1000, code=None, message=None))
     ctx.sim_ms = 1000
     if ctx.req_dict.get("after_scenario") == "pause":
         ctx.handed_over = True
@@ -696,13 +713,18 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
         },
     }
     if ctx.has_scenario:
+        s1, s2, s3 = _scenario_step_meta("fails" in str(ctx.scenario or ""))
         res_stop["scenario"] = {
             "file": ctx.scenario, "name": ctx.chk_doc.get("scenario", {}).get("name") or "throttle up",
             "status": "passed" if ctx.handed_over else "incomplete",
             "over_at_ms": ctx.scenario_over_at_ms if ctx.handed_over else None,
             "end_ms": None,
             "timeline": ctx.timeline_file,
-            "steps": [{"index": 1, "status": "passed"}, {"index": 2, "status": "passed"}, {"index": 3, "status": "passed"}],
+            "steps": [
+                {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
+                {**s2, "status": "passed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": None, "message": None},
+                {**s3, "status": "passed", "start_ms": 1000, "at_ms": 1000, "end_ms": 1000, "code": None, "message": None},
+            ],
         }
         if ctx.req_dict.get("case"):
             res_stop["scenario"]["case"] = ctx.req_dict["case"]
@@ -762,12 +784,17 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
         },
     }
     if ctx.has_scenario:
+        s1, s2, s3 = _scenario_step_meta("fails" in str(ctx.scenario or ""))
         sc_pass: dict = {
             "file": ctx.scenario, "name": ctx.chk_doc.get("scenario", {}).get("name") or "throttle up", "status": "passed",
             "over_at_ms": ctx.scenario_over_at_ms if ctx.handed_over else ctx.sim_ms,
             "end_ms": None,
             "timeline": ctx.timeline_file,
-            "steps": [{"index": 1, "status": "passed"}, {"index": 2, "status": "passed"}, {"index": 3, "status": "passed"}],
+            "steps": [
+                {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
+                {**s2, "status": "passed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": None, "message": None},
+                {**s3, "status": "passed", "start_ms": 1000, "at_ms": 1000, "end_ms": 1000, "code": None, "message": None},
+            ],
         }
         if ctx.req_dict.get("case"):
             sc_pass["case"] = ctx.req_dict["case"]

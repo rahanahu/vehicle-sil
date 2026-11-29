@@ -792,7 +792,9 @@ test('workbench shows the overall failure when the scenario passed', async ({ pa
     // The server's initial hello replaces a session sent before the replay is complete.
     await expect(page.getByRole('status').filter({ hasText: /^Ready$/ })).toBeVisible();
     const example = protocolExample('session-ended') as {
-      response: { session: Record<string, unknown> };
+      response: {
+        session: { id: string; result: Record<string, unknown>; [key: string]: unknown };
+      };
     };
     const session = example.response.session;
     session.id = '1000';

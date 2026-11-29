@@ -78,6 +78,30 @@ function resolveSchemaRef(root: JsonSchema, ref: string): JsonSchema {
   return current as JsonSchema;
 }
 
+function matchesJsonType(kind: string, value: unknown): boolean {
+  if (kind === 'null') return value === null;
+  if (kind === 'boolean') return typeof value === 'boolean';
+  if (kind === 'string') return typeof value === 'string';
+  if (kind === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (kind === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (kind === 'array') return Array.isArray(value);
+  if (kind === 'object')
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return true;
+}
+
+function stableJsonKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJsonKey).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const obj = value as Record<string, unknown>;
+    const entries = Object.keys(obj)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJsonKey(obj[k])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function validateAgainstSchema(
   root: JsonSchema,
   rawSchema: JsonSchema,
@@ -134,21 +158,11 @@ function validateAgainstSchema(
 
   const kind = schema['type'];
   if (typeof kind === 'string') {
-    if (kind === 'null' && value !== null) return [`${path}: expected null`];
-    if (kind === 'boolean' && typeof value !== 'boolean') return [`${path}: expected boolean`];
-    if (kind === 'string' && typeof value !== 'string') return [`${path}: expected string`];
-    if (kind === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) {
-      return [`${path}: expected integer`];
-    }
-    if (kind === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) {
-      return [`${path}: expected finite number`];
-    }
-    if (kind === 'array' && !Array.isArray(value)) return [`${path}: expected array`];
-    if (
-      kind === 'object' &&
-      (typeof value !== 'object' || value === null || Array.isArray(value))
-    ) {
-      return [`${path}: expected object`];
+    if (!matchesJsonType(kind, value)) return [`${path}: expected ${kind}`];
+  } else if (Array.isArray(kind)) {
+    const allowed = kind.filter((entry): entry is string => typeof entry === 'string');
+    if (allowed.length > 0 && !allowed.some((entry) => matchesJsonType(entry, value))) {
+      return [`${path}: expected one of ${JSON.stringify(allowed)}`];
     }
   }
 
@@ -168,14 +182,64 @@ function validateAgainstSchema(
     if (typeof schema['maximum'] === 'number' && value > schema['maximum']) {
       return [`${path}: ${value} > ${schema['maximum']}`];
     }
+    if (typeof schema['exclusiveMinimum'] === 'number' && value <= schema['exclusiveMinimum']) {
+      return [`${path}: ${value} <= ${schema['exclusiveMinimum']}`];
+    }
+    if (typeof schema['exclusiveMaximum'] === 'number' && value >= schema['exclusiveMaximum']) {
+      return [`${path}: ${value} >= ${schema['exclusiveMaximum']}`];
+    }
   }
 
-  if (Array.isArray(value) && typeof schema['items'] === 'object' && schema['items'] !== null) {
+  if (Array.isArray(value)) {
     const errors: string[] = [];
-    for (const [i, item] of value.entries()) {
-      errors.push(
-        ...validateAgainstSchema(root, schema['items'] as JsonSchema, item, `${path}[${i}]`),
-      );
+    if (typeof schema['minItems'] === 'number' && value.length < schema['minItems']) {
+      errors.push(`${path}: length ${value.length} < minItems ${schema['minItems']}`);
+    }
+    if (typeof schema['maxItems'] === 'number' && value.length > schema['maxItems']) {
+      errors.push(`${path}: length ${value.length} > maxItems ${schema['maxItems']}`);
+    }
+    if (schema['uniqueItems'] === true) {
+      const seen = new Set<string>();
+      for (const [i, item] of value.entries()) {
+        const key = stableJsonKey(item);
+        if (seen.has(key)) errors.push(`${path}[${i}]: duplicate item`);
+        seen.add(key);
+      }
+    }
+    const itemsSchema = schema['items'];
+    if (Array.isArray(itemsSchema)) {
+      const tupleSchemas = itemsSchema as JsonSchema[];
+      const tupleLimit = Math.min(value.length, tupleSchemas.length);
+      for (let i = 0; i < tupleLimit; i++) {
+        errors.push(...validateAgainstSchema(root, tupleSchemas[i], value[i], `${path}[${i}]`));
+      }
+      if (value.length > tupleSchemas.length) {
+        const extraSchema = schema['additionalItems'];
+        if (extraSchema === false) {
+          for (let i = tupleSchemas.length; i < value.length; i++) {
+            errors.push(`${path}[${i}]: unexpected additional tuple item`);
+          }
+        } else if (typeof extraSchema === 'object' && extraSchema !== null) {
+          for (let i = tupleSchemas.length; i < value.length; i++) {
+            errors.push(
+              ...validateAgainstSchema(root, extraSchema as JsonSchema, value[i], `${path}[${i}]`),
+            );
+          }
+        }
+      }
+    } else if (typeof itemsSchema === 'object' && itemsSchema !== null) {
+      for (const [i, item] of value.entries()) {
+        errors.push(
+          ...validateAgainstSchema(root, itemsSchema as JsonSchema, item, `${path}[${i}]`),
+        );
+      }
+    }
+    if (Array.isArray(schema['prefixItems'])) {
+      const prefixSchemas = schema['prefixItems'] as JsonSchema[];
+      const prefixLimit = Math.min(value.length, prefixSchemas.length);
+      for (let i = 0; i < prefixLimit; i++) {
+        errors.push(...validateAgainstSchema(root, prefixSchemas[i], value[i], `${path}[${i}]`));
+      }
     }
     return errors;
   }
@@ -611,9 +675,18 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       }
       const read = HTTP_READERS[key];
       expect(read, `${example.name}: no reader for ${key}`).toBeDefined();
-      expect(() => read(example.response), example.name).not.toThrow();
+      const parsed = read(example.response);
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        'unreadable' in parsed &&
+        Array.isArray((parsed as { unreadable?: unknown }).unreadable)
+      ) {
+        expect((parsed as { unreadable: string[] }).unreadable, example.name).toEqual([]);
+      }
     }
 
+    const allowUnreadable = new Set(['ws-loose-fields', 'ws-kept-limit']);
     for (const example of exportedWs) {
       expect(example.server.length, example.name).toBeGreaterThan(0);
       for (const [i, message] of example.server.entries()) {
@@ -623,12 +696,26 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           expect(read, `${example.name} server[${i}]`).toBeNull();
         } else {
           expect(read?.type, `${example.name} server[${i}]`).toBe(raw.type);
+          if (!allowUnreadable.has(example.name)) {
+            if (read?.type === 'event') {
+              expect(read.event.unreadable ?? [], `${example.name} server[${i}]`).toEqual([]);
+            } else if ((read?.type === 'hello' || read?.type === 'session') && read.session) {
+              expect(read.session.unreadable, `${example.name} server[${i}]`).toEqual([]);
+            }
+          }
         }
       }
     }
 
     const reach = analyzeLauncherReach(exportedHttp, exportedWs);
-    for (const kind of ['check result', 'run result', 'finding', 'event check', 'event result']) {
+    for (const kind of [
+      'check result',
+      'run result',
+      'finding',
+      'event check',
+      'event result',
+      'event scenario_step',
+    ]) {
       expect(reach.kinds, `real exported examples have no whole ${kind}`).toContain(kind);
     }
     expect([...reach.notRaw].filter((key) => !RECORDS.includes(key)).sort()).toEqual([]);

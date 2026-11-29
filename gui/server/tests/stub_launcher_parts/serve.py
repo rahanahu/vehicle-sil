@@ -44,7 +44,7 @@ def serve_main(argv: list[str]) -> int:
     elig_state: dict = {"eligible": False, "reason": None, "message": None}
     launcher_state = "unprepared"
 
-    def next_ev(kind: str, **fields) -> dict:
+    def next_ev(kind: str, /, **fields) -> dict:
         nonlocal seq, t_ms
         ev = {"event": kind, "seq": seq, "t_ms": t_ms, **fields}
         seq += 1
