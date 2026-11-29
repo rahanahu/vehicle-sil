@@ -211,6 +211,8 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   zoomOut(): void;
   /** Clears a pinned cursor and any Δt reference marker without changing zoom or step selection. */
   unpinCursor(): void;
+  /** Saves the currently displayed timeline JSON as a downloaded file. */
+  download(): boolean;
   /** Clamps and pins the cursor at `atMs` (scrolling into view if outside the zoom window) and emits `cursorchange`. */
   pinCursor(atMs: number): boolean;
 

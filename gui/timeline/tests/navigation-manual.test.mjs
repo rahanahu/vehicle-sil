@@ -1153,3 +1153,111 @@ test('multiple <vehicle-sil-timeline> instances keep language, messages, cursor,
     assert.equal(jaEl.cursor, 100);
   });
 });
+
+test('download JSON button and download() method save displayed timeline JSON with localized labels', async () => {
+  await withMockDom(async ({ Element }) => {
+    const downloads = [];
+    const revoked = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origCreateEl = globalThis.document.createElement;
+    let blobSeq = 0;
+    const blobs = new Map();
+    URL.createObjectURL = (blob) => {
+      const url = `blob:test/${++blobSeq}`;
+      blobs.set(url, blob);
+      return url;
+    };
+    URL.revokeObjectURL = (url) => {
+      revoked.push(url);
+    };
+    globalThis.document.createElement = (tag) => {
+      const node = origCreateEl(tag);
+      if (tag === 'a') {
+        const origClick = node.click.bind(node);
+        node.click = () => {
+          downloads.push({
+            href: node.href,
+            download: node.download,
+            hidden: node.hidden,
+            rel: node.rel,
+            blob: blobs.get(node.href),
+          });
+          origClick();
+        };
+      }
+      return node;
+    };
+    try {
+      const el = new Element();
+      el.isConnected = true;
+      el.connectedCallback();
+      await Promise.resolve();
+
+      // Before a timeline is loaded, download() returns false
+      assert.equal(el.download(), false);
+      assert.equal(downloads.length, 0);
+
+      // Localized button labels in EN and JA
+      const btn = el._shadow.getElementById('download-json');
+      assert.equal(btn.textContent, 'Download JSON');
+      el.setAttribute('lang', 'ja');
+      el.attributeChangedCallback('lang', null, 'ja');
+      await Promise.resolve();
+      assert.equal(btn.textContent, 'JSON をダウンロード');
+
+      // Load raw JSON string with an explicit fileName
+      const tl = makeDynamicTimeline({
+        scenario: {
+          file: 'scenarios/braking.yaml',
+          name: 'Braking',
+          status: 'passed',
+          over_at_ms: 100,
+          end_ms: null,
+        },
+      });
+      const raw = JSON.stringify(tl);
+      el.fileName = 'braking.timeline.json';
+      el.data = raw;
+      await Promise.resolve();
+
+      btn.click();
+      assert.equal(downloads.length, 1);
+      assert.equal(downloads[0].download, 'braking.timeline.json');
+      assert.equal(downloads[0].hidden, true);
+      assert.equal(downloads[0].rel, 'noopener');
+      assert.equal(downloads[0].blob.type, 'application/json');
+      assert.equal(await downloads[0].blob.text(), raw);
+
+      // Without fileName, derives <scenario-stem>.timeline.json and serializes object input
+      el.fileName = '';
+      el.data = tl;
+      await Promise.resolve();
+      assert.equal(el.download(), true);
+      assert.equal(downloads.length, 2);
+      assert.equal(downloads[1].download, 'braking.timeline.json');
+      assert.deepEqual(JSON.parse(await downloads[1].blob.text()), tl);
+
+      // Non-.json fileName appends .timeline.json; sanitized unsafe characters
+      el.fileName = 'run:42';
+      el.attributeChangedCallback('file-name', null, 'run:42');
+      await Promise.resolve();
+      assert.equal(el.download(), true);
+      assert.equal(downloads[2].download, 'run_42.timeline.json');
+
+      // Invalid data clears model so download() returns false
+      el.data = '{invalid';
+      await Promise.resolve();
+      assert.equal(el.download(), false);
+      assert.equal(downloads.length, 3);
+
+      // Object URLs are scheduled for revocation
+      await new Promise((r) => globalThis.setTimeout(r, 10));
+      assert.equal(revoked.length, 3);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      globalThis.document.createElement = origCreateEl;
+    }
+  });
+});

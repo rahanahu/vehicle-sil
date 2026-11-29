@@ -216,6 +216,16 @@ export async function withMockDom(fn) {
       for (const fnListener of list) fnListener.call(this, ev);
       return true;
     }
+    click() {
+      this._clicked = (this._clicked ?? 0) + 1;
+      this.dispatchEvent({ type: 'click', target: this });
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
     getElementById(id) {
       return byTag(this, (n) => n.attrs.id === id)[0] || null;
     }
@@ -257,6 +267,7 @@ export async function withMockDom(fn) {
   }
   const registry = new Map();
   const mockDocument = {
+    body: new MockNode('body'),
     createElement: (tag) => new MockNode(tag),
     createElementNS: (ns, tag) => new MockNode(tag, ns),
     createTextNode: (tVal) => {

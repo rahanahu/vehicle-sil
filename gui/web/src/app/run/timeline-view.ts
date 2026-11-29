@@ -112,6 +112,15 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
               ピン解除
             </button>
           }
+          <button
+            type="button"
+            class="nav-btn"
+            data-testid="timeline-download"
+            (click)="downloadJson()"
+            i18n
+          >
+            JSON をダウンロード
+          </button>
         </div>
       }
     </div>
@@ -788,6 +797,12 @@ export class TimelineView {
     const el = this.timelineEl()?.nativeElement;
     if (!el || !this.meta()) return;
     el.unpinCursor();
+  }
+
+  protected downloadJson(): void {
+    const el = this.timelineEl()?.nativeElement;
+    if (!el || !this.meta()) return;
+    el.download();
   }
 
   protected failureHeading(f: VehicleSilTimelineLoadFailure): string {

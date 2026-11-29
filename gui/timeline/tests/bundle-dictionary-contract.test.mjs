@@ -237,7 +237,7 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
   const typed = [...element.matchAll(/^ {2}(\w+)(?:\(\))?: /gm)].map((m) => m[1]);
   assert.deepEqual(
     typed.sort(),
-    [...options, ...properties, 'reload', 'resetView', 'zoomOut', 'unpinCursor'].sort(),
+    [...options, ...properties, 'reload', 'resetView', 'zoomOut', 'unpinCursor', 'download'].sort(),
   );
   // Additive methods and events are declared on VehicleSilTimelineElement / VehicleSilTimelineEventMap
   assert.match(types, /^ {2}jumpToFailure\(options\?: VehicleSilTimelineFocusOptions\): boolean;/m);

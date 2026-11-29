@@ -436,4 +436,27 @@ describe('TimelineView', () => {
       root().querySelector('[data-testid="timeline-visible-count"]')?.textContent?.trim(),
     ).toBe('1 / 2');
   });
+
+  it('shows a Download JSON button when open and delegates to timeline.download()', async () => {
+    const el = timelineEl()!;
+    const downloadSpy = vi.spyOn(el, 'download').mockReturnValue(true);
+
+    // Hidden before timeline loads
+    expect(root().querySelector('[data-testid="timeline-download"]')).toBeNull();
+
+    emitLoad(makeLoadDetail());
+    await fixture.whenStable();
+
+    const btn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-download"]');
+    expect(btn).not.toBeNull();
+    expect(btn!.textContent?.trim()).toBe('JSON をダウンロード');
+
+    btn!.click();
+    expect(downloadSpy).toHaveBeenCalledTimes(1);
+
+    // Collapsing hides the nav controls including the download button
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    await fixture.whenStable();
+    expect(root().querySelector('[data-testid="timeline-download"]')).toBeNull();
+  });
 });

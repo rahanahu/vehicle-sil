@@ -21,7 +21,19 @@ import {
 } from '../src/layout.ts';
 import { buildModel } from '../src/model.ts';
 import { readTimeline } from '../src/reader.ts';
-import { FIXTURES, REFERENCES, fixture, model, reference, series } from './support.mjs';
+import { axisLabels } from '../src/waveform-svg.ts';
+import {
+  FIXTURES,
+  REFERENCES,
+  findNodes,
+  fixture,
+  makeDynamicTimeline,
+  makeSeries,
+  model,
+  reference,
+  series,
+  withMockDom,
+} from './support.mjs';
 
 test('every reference file and fixture is read, with a lane for each variable and nothing it cannot draw', () => {
   const files = [REFERENCES, FIXTURES].flatMap((dir) =>
@@ -676,4 +688,152 @@ test('values are written the way the launcher writes them', () => {
   assert.equal(fmtValue(0.5348311458534407, null, true), '0.5348311458534407');
   assert.equal(compareText([{ op: 'near', value: 200, tolerance: 0.5 }]), 'near 200 ± 0.5');
   assert.equal(fmtMs(12.5), '12.5 ms');
+});
+
+test('axisLabels removes padding fractions for integer lanes across small, negative, constant, and large ranges', () => {
+  // Small range [0, 2] -> padded [-0.16, 2.16]: labels 2 and 0 (not 2.16 / -0.16, and no -0)
+  const small = axisLabels('integer', -0.16, 2.16);
+  assert.deepEqual(small, { top: 2, bottom: 0, single: false });
+  assert.equal(Object.is(small.bottom, -0), false);
+
+  // Negative integer range [-5, -2] -> padded [-5.24, -1.76]
+  assert.deepEqual(axisLabels('integer', -5.24, -1.76), { top: -2, bottom: -5, single: false });
+
+  // Small constant integers collapse cleanly to one integer label
+  assert.deepEqual(axisLabels('integer', 4.5, 5.5), { top: 5, bottom: 5, single: true });
+  assert.deepEqual(axisLabels('integer', -3.3, -2.7), { top: -3, bottom: -3, single: true });
+
+  // Constant 0 ([-1, 1]) and larger constants ([90, 110]) have distinct integer bounds
+  assert.deepEqual(axisLabels('integer', -1, 1), { top: 1, bottom: -1, single: false });
+  assert.deepEqual(axisLabels('integer', 90, 110), { top: 110, bottom: 90, single: false });
+
+  // Large range [0, 1001] -> padded [-80.08, 1081.08]
+  assert.deepEqual(axisLabels('integer', -80.08, 1081.08), {
+    top: 1081,
+    bottom: -80,
+    single: false,
+  });
+
+  // Real lanes preserve fractional bounds untouched
+  assert.deepEqual(axisLabels('real', -0.16, 2.16), { top: 2.16, bottom: -0.16, single: false });
+});
+
+test('integer lanes render integer y-axis labels while keeping visual waveform padding', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      variables: [
+        {
+          name: 'ECU.mode',
+          participant: 'ECU',
+          type: 'integer',
+          causality: 'output',
+          unit: '',
+          min: null,
+          max: null,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'ECU.const_small',
+          participant: 'ECU',
+          type: 'integer',
+          causality: 'output',
+          unit: '',
+          min: null,
+          max: null,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'ECU.neg',
+          participant: 'ECU',
+          type: 'integer',
+          causality: 'output',
+          unit: '',
+          min: null,
+          max: null,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'ECU.real_sig',
+          participant: 'ECU',
+          type: 'real',
+          causality: 'output',
+          unit: '',
+          min: null,
+          max: null,
+          items: [],
+          ecu_step_ms: 10,
+          written: false,
+          watched: false,
+        },
+      ],
+      series: [
+        makeSeries('ECU.mode', 'sampled', [
+          [0, 0],
+          [50, 2],
+        ]),
+        makeSeries('ECU.const_small', 'sampled', [
+          [0, 5],
+          [50, 5],
+        ]),
+        makeSeries('ECU.neg', 'sampled', [
+          [0, -5],
+          [50, -2],
+        ]),
+        makeSeries('ECU.real_sig', 'sampled', [
+          [0, 0],
+          [50, 2],
+        ]),
+      ],
+    });
+    const el = new Element();
+    el.isConnected = true;
+    el.data = tl;
+    el.connectedCallback();
+    await Promise.resolve();
+
+    const lanes = findNodes(
+      el._shadow.getElementById('chart'),
+      (n) =>
+        typeof n.className === 'string' &&
+        n.className.startsWith('lane ') &&
+        !n.className.includes('axis'),
+    );
+    const byName = new Map();
+    for (const lane of lanes) {
+      const code = findNodes(lane, (n) => n.className?.includes('var-name'))[0];
+      const labels = findNodes(lane, (n) => n.getAttribute('class') === 'range-label').map(
+        (n) => n.textContent,
+      );
+      const paths = findNodes(
+        lane,
+        (n) => n.tagName === 'path' && n.getAttribute('class')?.includes('seen'),
+      );
+      byName.set(code.textContent, { labels, paths });
+    }
+
+    assert.deepEqual(byName.get('ECU.mode').labels, ['2', '0']);
+    assert.deepEqual(byName.get('ECU.const_small').labels, ['5']);
+    assert.deepEqual(byName.get('ECU.neg').labels, ['-2', '-5']);
+    assert.deepEqual(byName.get('ECU.real_sig').labels, ['2.16', '-0.16']);
+
+    // Verify visual padding is preserved for ECU.mode (height=76, area=[4, 72]):
+    // value 0 and value 2 should be plotted strictly inside (4, 72), not clipped to 4 or 72.
+    const modePath = byName.get('ECU.mode').paths[0].getAttribute('d');
+    const ys = [...modePath.matchAll(/[MLH] ?[\d.+-]+(?: ([\d.+-]+))?|V([\d.+-]+)/g)]
+      .map((m) => Number(m[1] ?? m[2]))
+      .filter((n) => Number.isFinite(n));
+    assert.ok(ys.length >= 2, `expected plotted y coordinates in ${modePath}`);
+    for (const yVal of ys) {
+      assert.ok(yVal > 4 && yVal < 72, `expected visual padding inside (4, 72), got y=${yVal}`);
+    }
+  });
 });

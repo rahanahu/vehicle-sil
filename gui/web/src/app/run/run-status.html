@@ -6,7 +6,7 @@
     class="start"
     data-testid="start"
     [attr.data-armed]="startArmed()"
-    [disabled]="startBlocked() !== null"
+    [disabled]="!startArmed()"
     disabledInteractive
     [attr.aria-describedby]="
       startBlocked() === null ? null : stopApplies() ? 'run-outcome' : 'run-reason'
@@ -21,7 +21,7 @@
     class="stop"
     data-testid="stop"
     [attr.data-armed]="stopArmed()"
-    [disabled]="stopBlocked() !== null"
+    [disabled]="!stopArmed()"
     disabledInteractive
     [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
     (click)="pressStop()"

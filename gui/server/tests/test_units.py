@@ -839,6 +839,52 @@ def test_the_listing_stays_under_the_root(tree: Path) -> None:
     assert not truncated
 
 
+def test_listing_excludes_heavy_default_directories_without_breaking_security(tmp_path: Path) -> None:
+    from vehicle_sil_gui import paths as paths_mod
+
+    root = tmp_path / "repo"
+    (root / "examples").mkdir(parents=True)
+    (root / "examples" / "sim.yaml").write_text("vehicle_sil_simulation: 2\n")
+    for name in ("build", "node_modules", "tools", "__pycache__"):
+        d = root / name
+        d.mkdir()
+        (d / "ignored.yaml").write_text("vehicle_sil_simulation: 2\n")
+        nested = root / "examples" / name
+        nested.mkdir()
+        (nested / "nested_ignored.yaml").write_text("vehicle_sil_simulation: 2\n")
+    # Excluded directory sitting right at MAX_DEPTH must not falsely trigger truncation
+    deep = root
+    for i in range(paths_mod.MAX_DEPTH):
+        deep = deep / f"d{i}"
+    (deep / "build").mkdir(parents=True)
+    (deep / "build" / "deep.yaml").write_text("vehicle_sil_simulation: 2\n")
+
+    cr = ConfigRoot(root)
+    files, truncated = cr.list()
+    assert [f["path"] for f in files] == ["examples/sim.yaml"]
+    assert not truncated
+
+    # If the user explicitly roots inside one of those directory names, list() still scans that root
+    tools_files, tools_truncated = ConfigRoot(root / "tools").list()
+    assert [f["path"] for f in tools_files] == ["ignored.yaml"]
+    assert not tools_truncated
+
+    # resolve() and configuration() security invariants remain intact
+    assert cr.configuration("examples/sim.yaml").relative == "examples/sim.yaml"
+    (root / ".secret").mkdir()
+    (root / ".secret" / "hidden.yaml").write_text("vehicle_sil_simulation: 2\n")
+    with pytest.raises(PathRejected) as exc:
+        cr.configuration(".secret/hidden.yaml")
+    assert exc.value.code == "not-a-configuration"
+    (root / "examples" / "plain.yaml").write_text("other: 1\n")
+    with pytest.raises(PathRejected) as exc:
+        cr.configuration("examples/plain.yaml")
+    assert exc.value.code == "not-a-configuration"
+    with pytest.raises(PathRejected) as exc:
+        cr.resolve("../outside.yaml")
+    assert exc.value.code == "outside-root"
+
+
 # ---------------------------------------------------------------- the command lines
 
 

@@ -31,6 +31,7 @@ export function recentValues<T>(source: Observable<T>, size: number): Signal<rea
  * 少しの間だけ押しても何もしないようにする）。
  */
 export function settledAfter(enabled: Signal<boolean>, ms: number): Signal<boolean> {
+  if (ms <= 0) return enabled;
   return toSignal(
     toObservable(enabled).pipe(
       switchMap((on) =>

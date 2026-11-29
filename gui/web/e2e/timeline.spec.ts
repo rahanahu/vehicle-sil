@@ -1033,3 +1033,27 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
   );
   expect(problems).toEqual([]);
 });
+
+test('timeline page: Download JSON button saves the currently displayed timeline in EN and JA', async ({
+  page,
+}) => {
+  const problems = await serve(page);
+  await page.goto(`${ORIGIN}/timeline.html?src=data/fails_beside.timeline.json`);
+  const downloadBtn = page.getByRole('button', { name: 'Download JSON' });
+  await expect(downloadBtn).toBeVisible();
+
+  const [download] = await Promise.all([page.waitForEvent('download'), downloadBtn.click()]);
+  expect(download.suggestedFilename()).toBe('fails_beside.timeline.json');
+  const savedPath = await download.path();
+  expect(savedPath).toBeTruthy();
+  const savedText = readFileSync(savedPath!, 'utf8');
+  expect(savedText).toBe(readFileSync(join(REFERENCES, 'fails_beside.timeline.json'), 'utf8'));
+
+  // Japanese localization via ?lang=ja
+  await page.goto(`${ORIGIN}/timeline.html?src=data/fails_beside.timeline.json&lang=ja`);
+  const jaBtn = page.getByRole('button', { name: 'JSON をダウンロード' });
+  await expect(jaBtn).toBeVisible();
+  const [jaDownload] = await Promise.all([page.waitForEvent('download'), jaBtn.click()]);
+  expect(jaDownload.suggestedFilename()).toBe('fails_beside.timeline.json');
+  expect(problems).toEqual([]);
+});

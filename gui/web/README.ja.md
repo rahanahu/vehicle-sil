@@ -314,7 +314,7 @@ effect(() => localStorage.setItem('selected', this.selected() ?? '')); // 外へ
 - コンポーネントは Material のもの（ボタン、リスト、カードなど）を使う。速く変わる値に `aria-live` を付けない。
 - 状態の変わり目（実行の始まり、止めている、結果、異常終了、接続の切断）は `role="status"`、操作のエラーは `role="alert"` の領域で通知する。領域は中身が変わる前から置いておく（中身がない間は見た目から消す）。
 - 押している最中に意味が変わってはいけない操作（開始と停止）は、別の要素にして、決まった位置にいつも置く。使えない方は消さずに `disabledInteractive` で押せなくし、フォーカスを受けたまま理由を `aria-describedby` で読ませる（同じ位置のボタンが、ダブルクリックや Enter の連打の途中で反対の操作に変わらない）。
-- 押せるようになったばかりの操作は、`ACTION_GUARD_MS`（800 ms、`run/run-status.ts`）の間は押しても何もしない（`core/streams/stream-signals.ts` の `settledAfter`。キーボードも同じ）。その間は薄く表示する。e2e は `data-armed="true"` を待ってから押す（`support/run-page.ts` の `press`）。
+- 押せるようになったばかりの操作は、`ACTION_GUARD_MS`（800 ms、`run/run-status.ts`）の間 `disabledInteractive`（`aria-disabled="true"`、フォーカスは維持、キーボードも同じ）で押せない状態のままにする（`core/streams/stream-signals.ts` の `settledAfter`）。e2e は `data-armed="true"`（および `aria-disabled` が `"true"` でないこと）を待ってから押す（`support/run-page.ts` の `press`）。
 - フォーカスを持った要素が消えるとき（「待たずに止める…」を確認した後など）は、反対の操作ではなく、いまの状態を言う要素（帯の結果の文）へフォーカスを移す。
 
 ### 国際化

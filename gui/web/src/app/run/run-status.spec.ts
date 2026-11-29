@@ -244,16 +244,20 @@ describe('RunStatus', () => {
     expect(host.stops).toBe(1);
   });
 
-  it('ignores a press right after a button became pressable (a double click, a repeated Enter)', async () => {
+  it('marks newly enabled start and stop buttons aria-disabled while keeping them focusable during ACTION_GUARD_MS', async () => {
     host.session.set(sessionViewFrom(summary()));
     TestBed.tick();
-    // 停止は押せるようになったばかり: 薄く出て、押しても何もしない
-    expect(stopButton().getAttribute('aria-disabled')).not.toBe('true');
+    // 停止は押せるようになったばかり: disabledInteractive で aria-disabled="true"、フォーカス可能で押しても何もしない
+    expect(stopButton().getAttribute('aria-disabled')).toBe('true');
+    expect(stopButton().disabled).toBe(false);
     expect(stopButton().getAttribute('data-armed')).toBe('false');
+    stopButton().focus();
+    expect(document.activeElement).toBe(stopButton());
     stopButton().click();
     expect(host.stops).toBe(0);
     await vi.advanceTimersByTimeAsync(GUARD_MS);
     TestBed.tick();
+    expect(stopButton().getAttribute('aria-disabled')).not.toBe('true');
     expect(stopButton().getAttribute('data-armed')).toBe('true');
     stopButton().click();
     expect(host.stops).toBe(1);
@@ -264,7 +268,12 @@ describe('RunStatus', () => {
     await show(running);
     host.session.set(sessionViewFrom(summary(), summary(ENDED)));
     TestBed.tick();
-    // 利用者は同じ位置（停止）を押す: 停止は押せない。開始は別の位置にあり、押せるようになったばかり
+    // 利用者は同じ位置（停止）を押す: 停止は押せない。開始は別の位置にあり、ACTION_GUARD_MS の間は aria-disabled="true"
+    expect(startButton().getAttribute('aria-disabled')).toBe('true');
+    expect(startButton().disabled).toBe(false);
+    expect(startButton().getAttribute('data-armed')).toBe('false');
+    startButton().focus();
+    expect(document.activeElement).toBe(startButton());
     stopButton().click();
     startButton().click();
     expect(host.stops).toBe(0);
@@ -272,8 +281,21 @@ describe('RunStatus', () => {
     expect(startButton().textContent).toContain('もう一度実行');
     await vi.advanceTimersByTimeAsync(GUARD_MS);
     TestBed.tick();
+    expect(startButton().getAttribute('aria-disabled')).not.toBe('true');
+    expect(startButton().getAttribute('data-armed')).toBe('true');
     startButton().click();
     expect(host.starts).toBe(1);
+  });
+
+  it('syncs --app-sticky-top to the sticky status bar height and clears it on destroy', () => {
+    const statusEl = (fixture.nativeElement as HTMLElement).querySelector('app-run-status')!;
+    const height = Math.ceil(statusEl.getBoundingClientRect().height);
+    expect(height).toBeGreaterThan(0);
+    expect(document.documentElement.style.getPropertyValue('--app-sticky-top')).toBe(
+      `${height + 8}px`,
+    );
+    fixture.destroy();
+    expect(document.documentElement.style.getPropertyValue('--app-sticky-top')).toBe('');
   });
 
   it('does not confirm a force stop for a different run or server', async () => {

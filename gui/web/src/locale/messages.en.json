@@ -970,9 +970,9 @@
       "source": "操作を受け付けられませんでした:",
       "target": "The request was refused:"
     },
-    "8752660157361370778": {
-      "source": "多すぎるので、一覧を途中で打ち切りました。",
-      "target": "Too many files: the list is truncated."
+    "8154358858101770346": {
+      "source": " 上限（最大 1000 件・50,000 エントリ・深さ 6 階層）に達したため、一覧を途中で打ち切りました。--root <dir> でディレクトリを絞り込んでください。 ",
+      "target": " The list was truncated after reaching the scan limit (up to 1,000 files, 50,000 entries, or depth 6). Narrow the folder with --root <dir>. "
     },
     "6649189367386432573": {
       "source": "選べる範囲:",
@@ -1645,6 +1645,10 @@
     "9046027156478552906": {
       "source": " ピン解除 ",
       "target": " Unpin "
+    },
+    "8617440007788573274": {
+      "source": " JSON をダウンロード ",
+      "target": " Download JSON "
     },
     "5154664877024693468": {
       "source": " 失敗時刻へ移動 ",

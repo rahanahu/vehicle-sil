@@ -2,6 +2,7 @@ import { createContext } from './context.ts';
 import type { TimelineContext, TimelineHost } from './context.ts';
 import {
   attachControls,
+  downloadJsonImpl,
   focusStepImpl,
   jumpToFailureImpl,
   pinCursorImpl,
@@ -120,6 +121,11 @@ export function skeleton(): HTMLElement[] {
           type: 'button',
           'data-text': 'page.clearRef',
           hidden: true,
+        }),
+        h('button', {
+          id: 'download-json',
+          type: 'button',
+          'data-text': 'page.download',
         }),
         h('span', { id: 'participants', class: 'toolbar' }),
       ),
@@ -448,6 +454,11 @@ export function createTimelineElementClass(
         updateCursor(c);
         return true;
       });
+    }
+
+    /** Saves the currently displayed timeline JSON as a downloaded file. */
+    download(): boolean {
+      return this.#runImperative((c) => downloadJsonImpl(c));
     }
 
     /** Clamps and pins the cursor at `atMs` (scrolling into view if outside the zoom window) and emits `cursorchange`. */
