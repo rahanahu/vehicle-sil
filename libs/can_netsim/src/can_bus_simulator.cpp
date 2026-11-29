@@ -195,12 +195,10 @@ public:
         const SimDuration limit = std::max(options_.future_limit, SimDuration{step_ns_.load(std::memory_order_relaxed)});
         // For 0xA6's 40-bit modular unwrap, enforce a symmetric [last - limit, last + limit] window
         // so a forged/wrapped residue > limit ahead cannot unwrap backward into [last - 2^39, last)
-        // once last >= 2^39 ns (~550 s). Legacy 0xA5 keeps its upper-bound check only.
-        const bool isCorrelatedTag = decode_correlated_tag(request.userContext).has_value();
+        // once last >= 2^39 ns (~550 s).
         const bool withinWindow =
             tagged && *tagged >= SimTime{} &&
-            (isCorrelatedTag ? (*tagged >= last ? (*tagged - last <= limit) : (last - *tagged <= limit))
-                             : (*tagged <= last + limit));
+            (*tagged >= last ? (*tagged - last <= limit) : (last - *tagged <= limit));
         if (withinWindow)
         {
             sent = *tagged;

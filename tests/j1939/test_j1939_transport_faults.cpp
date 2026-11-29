@@ -8,7 +8,7 @@
 #include "j1939_transport_util.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 
 #include <algorithm>
@@ -130,7 +130,7 @@ struct Ecus
     vehicle_sil::can::VirtualCanBus::Endpoint& tap = bus.attach();
     std::vector<std::unique_ptr<Ecu>> ecus;
     std::vector<std::function<void(SimTime)>> apps;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     std::vector<TimedFrame> trace;
 };
 

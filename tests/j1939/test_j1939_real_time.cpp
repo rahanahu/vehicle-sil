@@ -6,10 +6,10 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/can/host.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
-#include "vehicle_sil/can/real_time_driver.hpp"
 #include "vehicle_sil/can/real_time_receiver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
 
 #include <chrono>
 #include <string_view>
@@ -18,14 +18,14 @@
 using namespace vehicle_sil::unit::j1939;
 using vehicle_sil::SimTime;
 using vehicle_sil::can::FrameSink;
-using vehicle_sil::can::ManualRealTimeClock;
 using vehicle_sil::can::PortEventSink;
-using vehicle_sil::can::RealTimeDriver;
-using vehicle_sil::can::RealTimeDriverOptions;
 using vehicle_sil::can::RealTimeReceiver;
 using vehicle_sil::can::SendResult;
 using vehicle_sil::can::TimedFrame;
 using vehicle_sil::can::TimeDomain;
+using vehicle_sil::step::ManualRealTimeClock;
+using vehicle_sil::step::RealTimeDriver;
+using vehicle_sil::step::RealTimeDriverOptions;
 using vehicle_sil::j1939::AddressState;
 using vehicle_sil::j1939::Name;
 using vehicle_sil::j1939::Network;
@@ -40,7 +40,7 @@ constexpr auto kWait = std::chrono::seconds(10);
 class RealTimeTestPort final : public vehicle_sil::can::Port
 {
 public:
-    explicit RealTimeTestPort(const vehicle_sil::can::RealTimeClock& clock) : receiver(clock, 64, 64) {}
+    explicit RealTimeTestPort(const vehicle_sil::step::RealTimeClock& clock) : receiver(clock, 64, 64) {}
 
     RealTimeReceiver receiver;
     std::vector<TimedFrame> sent; ///< driver's thread; read after wait_idle()

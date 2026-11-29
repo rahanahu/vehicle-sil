@@ -8,11 +8,12 @@
 #include "trace_protocol.hpp"
 
 #include "vehicle_sil/can/host.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 #include "vehicle_sil/can_silkit/silkit_can_port.hpp"
+#include "vehicle_sil/core/bind_host.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <silkit/services/can/all.hpp>
 
@@ -62,7 +63,7 @@ Traces run_on_virtual_bus(const std::vector<SimDuration>& steps)
     vehicle_sil::can::VirtualCanBus bus;
     std::vector<std::unique_ptr<TraceProtocol>> nodes;
     std::vector<std::unique_ptr<Host>> hosts;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     for (std::size_t i = 0; i < steps.size(); ++i)
     {
         nodes.push_back(std::make_unique<TraceProtocol>(static_cast<std::uint8_t>(i + 1), period_of(i)));
@@ -132,7 +133,7 @@ Traces run_on_silkit(const std::vector<SimDuration>& steps)
         node.protocol = std::make_unique<TraceProtocol>(static_cast<std::uint8_t>(i + 1), period_of(i));
         node.host = std::make_unique<Host>();
         node.host->add(*node.protocol, *node.port);
-        vehicle_sil::can::bind_host(*node.runtime, *node.host);
+        vehicle_sil::bind_host(*node.runtime, *node.host);
         runtimes.push_back(node.runtime.get());
     }
 
@@ -265,7 +266,7 @@ TEST_CASE(shutdown_in_order_while_a_peer_keeps_sending)
     auto counter = std::make_unique<Counter>();
     auto host = std::make_unique<Host>();
     host->add(*counter, *port);
-    vehicle_sil::can::bind_host(*stepper, *host);
+    vehicle_sil::bind_host(*stepper, *host);
     stepper->start(10s);
 
     std::atomic<bool> sending{true};

@@ -22,9 +22,10 @@
 // The threads of run: main (the check, the run, the launcher's events, the result); one reader per
 // participant (its lines); with --stdin-commands, the reader of stdin (the command events, stop
 // requests, the time commands: it hands each to the controller's time gate itself, through
-// runner::TimeCommands, waiting only for that object's and the gate's mutexes); with --events, the
-// writer of the events (the only thread that waits for their reader) and their watch (a reader
-// that does not read; says on stderr that the stream closed). SIL Kit's threads run the
+// runner::TimeCommands, waiting only for that object's and the gate's mutexes); under serve /
+// serve --once, the writer of the events (the only thread that waits for their reader) and their
+// watch (a reader that does not read; says on stderr that the stream closed). SIL Kit's threads
+// run the
 // controller's steps (the gate holds them). They meet in the event stream (a queue: no thread
 // that makes an event waits; events.hpp says what holds), in TimeCommands and in the stop
 // requests (atomics, as the signal handler). Only main is ever waited for: the others are
@@ -144,9 +145,9 @@ struct Shared
     /// The controls of the run (run), on g_stops: the reader of stdin hands the time commands to
     /// the run through them, a control server its time operations.
     runner::RunControls* controls = nullptr;
-    /// Without --events: the lines about refused commands of standard input that are not written
-    /// yet (write_stdin_notes()). They are decided under the time commands' mutex, where nothing
-    /// may wait for stderr, so they are kept here and written outside it.
+    /// For `run` (not `serve`): the lines about refused commands of standard input that are not
+    /// written yet (write_stdin_notes()). They are decided under the time commands' mutex, where
+    /// nothing may wait for stderr, so they are kept here and written outside it.
     std::mutex stdin_notes_mutex;
     std::vector<std::string> stdin_notes;
 };
@@ -594,8 +595,8 @@ std::string stdin_ignored_line(const runner::Command& command)
     return "vehicle_sil_launch: a line of the standard input was ignored: " + command.message;
 }
 
-/// Without --events: a line of standard input that was not accepted, as a line on stderr. From
-/// the thread that reads standard input, outside every mutex of the run.
+/// For `run` (not `serve`): a line of standard input that was not accepted, as a line on stderr.
+/// From the thread that reads standard input, outside every mutex of the run.
 void note_stdin_ignored(const runner::Command& command)
 {
     note_from_thread(stdin_ignored_line(command));

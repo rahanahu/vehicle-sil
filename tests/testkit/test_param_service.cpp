@@ -8,7 +8,7 @@
 
 #include "param_service.hpp"
 #include "test_harness.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/testkit/recorders.hpp"
 
 #include <chrono>
@@ -20,13 +20,13 @@
 
 using namespace std::chrono_literals;
 using namespace param_service;
+using vehicle_sil::LocalBench;
 using vehicle_sil::SimTime;
 using vehicle_sil::can::TapRecord;
 using vehicle_sil::j1939::AddressState;
 using vehicle_sil::j1939::Name;
 using vehicle_sil::j1939::Node;
 using vehicle_sil::testkit::FrameLog;
-using vehicle_sil::testkit::LocalCan;
 
 namespace {
 
@@ -81,7 +81,7 @@ struct Workshop
     }
 
     ParameterTable table;
-    LocalCan bus;
+    LocalBench bus;
     Node& engine;
     Node& tool;
     Name engine_name;
@@ -100,11 +100,11 @@ struct Answer
 };
 
 /// The callbacks record the time of the step they run in (the tool's network's).
-ParamClient::ValueDone value_into(Answer& a, LocalCan& bus)
+ParamClient::ValueDone value_into(Answer& a, LocalBench& bus)
 {
     return [&a, &bus](ParamStatus s, std::uint32_t v) { a = Answer{s, v, {}, *bus.network("tool").now()}; };
 }
-ParamClient::Done status_into(Answer& a, LocalCan& bus)
+ParamClient::Done status_into(Answer& a, LocalBench& bus)
 {
     return [&a, &bus](ParamStatus s) { a = Answer{s, 0, {}, *bus.network("tool").now()}; };
 }
@@ -453,7 +453,7 @@ TEST_CASE(the_bus_destroyed_during_a_transfer_takes_the_attached_parts_with_it)
     {
         ParameterTable table;
         table.blocks[1].assign(200, 0x11);
-        LocalCan bus;
+        LocalBench bus;
         Node& engine = bus.add_j1939("engine", 10ms).add_node({.address = 0x00, .name = kEngineName});
         Node& tool = bus.add_j1939("tool", 10ms).add_node({.address = 0xF9, .name = kToolName});
         engine.attach<ParamServer>(table);

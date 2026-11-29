@@ -3,10 +3,10 @@
 
 #include "peer_monitor.hpp"
 
-#include "vehicle_sil/can/real_time_driver.hpp"
 #include "vehicle_sil/core/periodic.hpp"
 #include "vehicle_sil/eth_silkit/silkit_eth_port.hpp"
 #include "vehicle_sil/lin_silkit/silkit_lin_port.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -209,7 +209,7 @@ Peer::Peer(PeerOptions options) :
         }
         else
         {
-            own_clock_ = std::make_unique<can::SteadyRealTimeClock>();
+            own_clock_ = std::make_unique<step::SteadyRealTimeClock>();
             clock_ = own_clock_.get();
         }
     }
@@ -1182,13 +1182,13 @@ void Peer::start(std::chrono::milliseconds timeout)
         {
             return; // stopped from another thread meanwhile: no driver
         }
-        can::RealTimeDriverOptions driverOptions{options_.max_idle};
+        step::RealTimeDriverOptions driverOptions{options_.max_idle};
         // As with virtual time, a failed step takes the lifecycle to Error: the controller sees
         // the failure, and a stop waits for the Error instead of stopping the simulation.
         driverOptions.on_failure = [runtime = runtime_.get()](const std::string& error) {
             runtime->report_failure(kRealTimeFailure + error);
         };
-        driver_ = std::make_unique<can::RealTimeDriver>(host_, *clock_, std::move(driverOptions));
+        driver_ = std::make_unique<step::RealTimeDriver>(host_, *clock_, std::move(driverOptions));
         driver_->start();
         running_driver_.store(driver_.get(), std::memory_order_release);
     }

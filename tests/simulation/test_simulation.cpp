@@ -16,7 +16,6 @@
 #include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
 #ifdef VEHICLE_SIL_HAS_CAN_NETSIM
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #endif

@@ -91,14 +91,13 @@ Runs a registry, a controller, a LIN master and 2 slaves (5 / 2 / 4 ms) as separ
 | `Frame` | `can/frame.hpp` |
 | `Port` | `can/port.hpp` |
 | `Host`, `Steppable` | `can/host.hpp` |
-| `StepDriver`, `RealTimeDriver`, clocks | `can/step_driver.hpp`, `can/real_time_driver.hpp`, `can/real_time_clock.hpp` |
 | `RealTimeReceiver` | `can/real_time_receiver.hpp` |
 | `VirtualCanBus` | `can/virtual_can_bus.hpp` |
 | `CanBusModel` | `can/bus_model.hpp` |
 | `TapPort` | `can/tap_port.hpp` |
 | `RawChannel` | `can/raw_channel.hpp` |
 
-`Host` is built on `step::Host`. `StepDriver`, `RealTimeDriver` and the clocks are aliases of those in `vehicle_sil::step`.
+`Host` is built on `step::Host` (`StepDriver`, `RealTimeDriver`, and the clocks live in `vehicle_sil::step`).
 
 - Tests: `tests/can`
 - `ctest -R`: `^can\.`
@@ -107,9 +106,9 @@ Runs a registry, a controller, a LIN master and 2 slaves (5 / 2 / 4 ms) as separ
 
 | Name | Location |
 |---|---|
-| `SilKitCanPort`, the alias of `bind_host()` | `can_silkit/silkit_can_port.hpp` |
+| `SilKitCanPort` | `can_silkit/silkit_can_port.hpp` |
 
-The body of `bind_host()` is in `core/bind_host.hpp`.
+`bind_host()` is in `core/bind_host.hpp`.
 
 - Tests: `tests/can`
 - `ctest -R`: `^can_silkit\.`

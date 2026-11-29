@@ -12,7 +12,7 @@
 
 #include "frame_seat.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/broadcast_suppression.hpp"
 #include "vehicle_sil/j1939/codec_node.hpp"
 #include "vehicle_sil/j1939/diagnostics.hpp"
@@ -531,7 +531,7 @@ void check_transport_protocol_does_not_allocate(const vehicle_sil::can::VirtualC
             static_cast<void>(nb.send(Pgn{0xFECB}, std::span<const std::uint8_t>(big.data(), 9)));
         }
     });
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(hostA, std::chrono::milliseconds(10));
     driver.add(hostB, std::chrono::milliseconds(7));
     driver.run_until(SimTime{} + std::chrono::milliseconds(20)); // warm-up outside the count

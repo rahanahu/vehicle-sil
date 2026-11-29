@@ -1,6 +1,6 @@
 # vehicle_sil::testkit - what tests of the J1939 stack add to vehicle_sil::local (LocalBench):
 # recorders of the network's events (Observer) and of raw frames (TapPort), and builders of
-# fault injectors. testkit::LocalCan is another name for LocalBench. Uses only the public API of
+# fault injectors. Uses only the public API of
 # vehicle_sil::can, vehicle_sil::j1939 and vehicle_sil::ecu; no SIL Kit. Internal for now: the
 # API may change.
 add_library(vehicle_sil_testkit STATIC

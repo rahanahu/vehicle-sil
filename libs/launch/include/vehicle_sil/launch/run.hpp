@@ -104,12 +104,6 @@ struct RunReport
 [[nodiscard]] std::string format_result_event(const RunReport& report, bool launcher_ends,
                                               const ExecutionStatus* status = nullptr);
 
-/// The JSON of `vehicle_sil_launch <command> --json` when the launcher itself failed unexpectedly
-/// (`message`): the form of the command's result (`run`: "vehicle_sil_run"; else the check's),
-/// result "unreadable", one finding with the code "internal".
-[[nodiscard]] std::string format_internal_error_json(bool run, const std::string& message);
-
-
 /// run --control: the control server of one run, as the run sees it. run_file() makes the one
 /// that the request asks for (RunHost::control), starts it and ends it, and gives it back for the
 /// caller to let go after the result (RunReport::ended_control_server). A caller may lend its own

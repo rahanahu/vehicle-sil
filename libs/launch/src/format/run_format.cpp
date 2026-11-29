@@ -824,18 +824,4 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     w.end_object();
 }
 
-std::string format_internal_error_json(bool run, const std::string& message)
-{
-    Checked check;
-    check.findings.push_back(config::Finding{config::Severity::Error, "internal", message, 0, "", ""});
-    if (!run)
-    {
-        return format_json(check);
-    }
-    // The run's own findings: where a reader of the run's JSON looks first.
-    RunReport report;
-    report.findings = std::move(check.findings);
-    return format_run_json(report);
-}
-
 } // namespace vehicle_sil::launch

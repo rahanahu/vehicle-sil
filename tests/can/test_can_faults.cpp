@@ -6,7 +6,7 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 
 #include <chrono>
@@ -356,7 +356,7 @@ TEST_CASE(virtual_bus_separates_correlated_and_uncorrelated_event_queues)
                 CHECK(raw.send(frame(0x20), 20) == vehicle_sil::can::RawSendStatus::Ok);
             }
         });
-        vehicle_sil::can::StepDriver driver;
+        vehicle_sil::step::StepDriver driver;
         driver.add(host, 5ms);
         driver.run_until(at(10ms));
 
@@ -425,7 +425,7 @@ TEST_CASE(virtual_bus_separates_correlated_and_uncorrelated_event_queues)
                 CHECK(raw.send(f3, 30) == vehicle_sil::can::RawSendStatus::Ok);
             }
         });
-        vehicle_sil::can::StepDriver driver;
+        vehicle_sil::step::StepDriver driver;
         driver.add(host, 350us);
         driver.run_until(SimTime{} + 2100us);
 
@@ -468,7 +468,7 @@ TEST_CASE(virtual_bus_separates_correlated_and_uncorrelated_event_queues)
                 CHECK(raw.send(frame(0x41), 200) == vehicle_sil::can::RawSendStatus::Ok);
             }
         });
-        vehicle_sil::can::StepDriver driver;
+        vehicle_sil::step::StepDriver driver;
         driver.add(host, 5ms);
         driver.run_until(at(10ms));
 
@@ -517,7 +517,7 @@ TEST_CASE(virtual_bus_separates_correlated_and_uncorrelated_event_queues)
                 }
             }
         });
-        vehicle_sil::can::StepDriver driver;
+        vehicle_sil::step::StepDriver driver;
         driver.add(host, 5ms);
         driver.run_until(at(10ms));
 

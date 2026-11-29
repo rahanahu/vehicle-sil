@@ -137,7 +137,7 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
             out.usage = std::move(read.findings);
             return out;
         }
-        out.request = with_request_file(base, *read.file, false);
+        out.request = with_request_file(base, *read.file);
     }
     else if (submission.intent_json.has_value())
     {
@@ -147,7 +147,7 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
             out.usage = std::move(read.findings);
             return out;
         }
-        out.request = with_request_file(base, *read.file, false);
+        out.request = with_request_file(base, *read.file);
     }
     else
     {
@@ -326,9 +326,8 @@ PrepareResult ExecutionRuntime::prepare(const PrepareSpec& spec)
         return res;
     }
 
-    const std::string target_config = spec.config.empty() ? config_ : spec.config;
     RunRequest req = options_.base;
-    req.host.config = target_config;
+    req.host.config = config_;
     req.host.config_from_stdin = false;
     req.host.descriptions.clear();
     req.host.write_descriptions.clear();
@@ -418,8 +417,6 @@ PrepareResult ExecutionRuntime::prepare(const PrepareSpec& spec)
         return res;
     }
 
-    config_ = target_config;
-    options_.base.host.config = target_config;
     eligibility_ = std::move(eligibility);
     metadata_ = metadata;
     state_ = eligibility_.eligible ? LauncherState::Ready : LauncherState::ColdOnly;

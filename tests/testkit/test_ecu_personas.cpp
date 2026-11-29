@@ -8,7 +8,7 @@
 #include "test_harness.hpp"
 #include "vehicle_sil/j1939/address_commander.hpp"
 #include "vehicle_sil/j1939/broadcast_suppression.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/testkit/recorders.hpp"
 
 #include <array>
@@ -23,10 +23,10 @@
 
 using namespace std::chrono_literals;
 using namespace ecu_pair;
+using vehicle_sil::LocalBench;
 using vehicle_sil::SimTime;
 using vehicle_sil::testkit::FrameLog;
 using vehicle_sil::testkit::J1939Events;
-using vehicle_sil::testkit::LocalCan;
 namespace can = vehicle_sil::can;
 
 namespace {
@@ -36,7 +36,7 @@ struct Vehicle
 {
     EngineModel engine;
     Dashboard dash;
-    LocalCan bus;
+    LocalBench bus;
     j1939::Node& engine_ecu = install_engine(bus.add_ecu("engine", 10ms), engine);
     j1939::Node& cab = install_cab(bus.add_ecu("cab", 5ms), dash);
 

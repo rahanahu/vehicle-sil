@@ -12,7 +12,7 @@
 //                        transport: what the closing thread takes over at the end
 //   run_control.*        RunControl       the participants' control links, their variable maps on the hub
 //   run_participants.*   RunParticipants  the participants' processes: start, look, end
-//   run_notes.*          RunNotes         run --events: what has been written already
+//   run_notes.*          RunNotes         serve / serve --once: what has been written already
 //   run_samples.*        RunSamples       the hub's tap: every sample, for the scenario and the traffic
 //   run_traffic.*        TrafficLatest, count_traffic()   the result's traffic, from the samples
 //   run_scenario.*       RunScenario      run --scenario: the engine between hub, gate and result

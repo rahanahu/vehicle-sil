@@ -8,12 +8,12 @@
 // the engine sends a status message; the display sends 11-bit frames beside its J1939 node.
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 #include "vehicle_sil/core/periodic.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 #include "vehicle_sil/j1939/observer.hpp"
 #include "vehicle_sil/j1939/toolbox.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <array>
 #include <chrono>
@@ -76,7 +76,7 @@ int main()
         can::VirtualCanBus bus;                 // outlives everything that uses its endpoints
         Station engine(bus, 0x00);
         Station display(bus, 0x80);
-        can::StepDriver driver;
+        vehicle_sil::step::StepDriver driver;
         driver.add(engine.host, 10ms);          // the engine steps every 10 ms,
         driver.add(display.host, 4ms);          // the display every 4 ms, on one timeline
 

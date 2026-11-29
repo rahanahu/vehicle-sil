@@ -461,7 +461,6 @@ void SilKitCanPort::on_transmit(const sk::CanFrameTransmitEvent& event) noexcept
         }
         else
         {
-            out.send_time = decode_send_time(event.userContext);
             tx_uncorrelated_.fetch_add(1, std::memory_order_relaxed);
         }
     }

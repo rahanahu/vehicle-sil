@@ -7,7 +7,7 @@
 #include "network_test_access.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 
 #include <array>
@@ -780,7 +780,7 @@ StepSizeRun run_with_step(SimDuration step)
     network.add_node({kUs});
     can::Host host;
     host.add(network, bus.attach());
-    can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(host, step);
     try
     {

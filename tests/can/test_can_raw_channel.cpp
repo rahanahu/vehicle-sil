@@ -6,7 +6,7 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 
 #include <chrono>
@@ -24,7 +24,7 @@ using vehicle_sil::can::IdFormat;
 using vehicle_sil::can::RawChannel;
 using vehicle_sil::can::RawChannelOptions;
 using vehicle_sil::can::RawSendStatus;
-using vehicle_sil::can::StepDriver;
+using vehicle_sil::step::StepDriver;
 using vehicle_sil::can::TimedFrame;
 using vehicle_sil::can::VirtualCanBus;
 using vehicle_sil::can::VirtualCanBusOptions;

@@ -7,9 +7,9 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/can/host.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
-#include "vehicle_sil/can/real_time_driver.hpp"
 #include "vehicle_sil/can_bridge/external_port_adapter.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -21,7 +21,7 @@
 using namespace std::chrono_literals;
 using vehicle_sil::SimTime;
 using vehicle_sil::can::Frame;
-using vehicle_sil::can::ManualRealTimeClock;
+using vehicle_sil::step::ManualRealTimeClock;
 using vehicle_sil::can::PortEvent;
 using vehicle_sil::can::SendResult;
 using vehicle_sil::can::TimedFrame;
@@ -158,7 +158,7 @@ TEST_CASE(external_port_adapter_runs_under_the_real_time_driver)
     Echo echo;
     vehicle_sil::can::Host host;
     host.add(echo, adapter);
-    vehicle_sil::can::RealTimeDriver driver(host, clock);
+    vehicle_sil::step::RealTimeDriver driver(host, clock);
     driver.start();
     CHECK(driver.wait_idle(10s));
 
@@ -198,7 +198,7 @@ TEST_CASE(external_port_adapter_closes_while_the_driver_runs)
     Echo echo;
     vehicle_sil::can::Host host;
     host.add(echo, adapter);
-    vehicle_sil::can::RealTimeDriver driver(host, clock);
+    vehicle_sil::step::RealTimeDriver driver(host, clock);
     driver.start();
     std::atomic<bool> done{false};
     std::thread receiver([&] {

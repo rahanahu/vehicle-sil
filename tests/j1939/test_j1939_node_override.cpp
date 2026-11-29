@@ -8,7 +8,7 @@
 #include "network_test_access.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/name.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 #include "vehicle_sil/j1939/node_override.hpp"
@@ -642,7 +642,7 @@ Twice same_code_twice(std::vector<NodeOverride> entries)
     can::Host hostB;
     hostA.add(netA, bus.attach());
     hostB.add(netB, bus.attach());
-    can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(hostA, 10ms);
     driver.add(hostB, 10ms);
     driver.run_until(at(1s));

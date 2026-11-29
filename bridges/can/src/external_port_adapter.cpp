@@ -7,7 +7,7 @@
 
 namespace vehicle_sil::can_bridge {
 
-ExternalPortAdapter::ExternalPortAdapter(ExternalCanPort& external, const can::RealTimeClock& clock,
+ExternalPortAdapter::ExternalPortAdapter(ExternalCanPort& external, const step::RealTimeClock& clock,
                                          ExternalPortAdapterOptions options)
   : external_(external), receiver_(clock, options.inbox_capacity, options.event_capacity)
 {

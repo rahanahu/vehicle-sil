@@ -271,9 +271,9 @@ The host's `next_deadline()` is the minimum of the `next_deadline()` of all its 
   - Each host can have its own step size. Steps run in order of (start time, registration order).
   - This order is one of the orders that SIL Kit time synchronization allows.
 - Shutdown order in a test loop: stop using the `StepDriver` that advances the host → destroy the protocol processing and the host → destroy the ports (owned by the virtual bus).
-- With SIL Kit, use `bind_host(runtime, host)`: the step handler of the `ParticipantRuntime` calls `host.step(now)`.
+- With SIL Kit, use `vehicle_sil::bind_host(runtime, host)` (`vehicle_sil/core/bind_host.hpp`): the step handler of the `ParticipantRuntime` calls `host.step(now)`.
   - It cannot be bound to a `ParticipantRuntime` that does not use virtual time.
-  - The implementation is `vehicle_sil::bind_host()` in `vehicle_sil::core` (it takes a `step::Host`). `vehicle_sil::can::bind_host` is the same function.
+  - It belongs to `vehicle_sil::core` and takes a `vehicle_sil::step::Host` (which `vehicle_sil::can::Host` aliases).
 
 ## Driving in real time (`RealTimeDriver`)
 
@@ -450,7 +450,7 @@ The port does not pass this time on. It gives frames and events with a negative 
 
 The port sends with `SendFrame()`. SIL Kit stamps the frame with the sender's step time. SIL Kit's trivial simulation has no synchronous result, so a valid frame gets `Accepted`.
 
-In virtual time (`transmit_capabilities() == TransmitCapabilities::Correlated`), the port allocates a slot from a pre-allocated FIFO free-list table (up to `kMaxCorrelatedInFlight = 16,384` concurrent in-flight correlated requests) and encodes both the send time and a 16-bit `(2-bit generation, 14-bit slot index)` tag into `SendFrame()`'s `userContext` (`0xA6` marker in bits `[63:56]`, 16-bit FIFO tag in bits `[55:40]`, and 40-bit nanosecond residue of `TimedFrame::time` in bits `[39:0]`). Legacy `encode_send_time()` (`0xA5` marker, 56-bit ns) remains supported alongside `0xA6`. SIL Kit returns `userContext` only to the sender with the transmit acknowledgement and does not pass it to other receivers. Only 64-bit platforms are supported.
+In virtual time (`transmit_capabilities() == TransmitCapabilities::Correlated`), the port allocates a slot from a pre-allocated FIFO free-list table (up to `kMaxCorrelatedInFlight = 16,384` concurrent in-flight correlated requests) and encodes both the send time and a 16-bit `(2-bit generation, 14-bit slot index)` tag into `SendFrame()`'s `userContext` (`0xA6` marker in bits `[63:56]`, 16-bit FIFO tag in bits `[55:40]`, and 40-bit nanosecond residue of `TimedFrame::time` in bits `[39:0]`). SIL Kit returns `userContext` only to the sender with the transmit acknowledgement and does not pass it to other receivers. Only 64-bit platforms are supported.
 
 - The correlation table is guarded by a mutex released before calling `SendFrame()`, so synchronous trivial-simulation callbacks inside `SendFrame()` never re-enter the lock.
 - If `SendFrame()` throws, the slot is safely reclaimed if still unused.
@@ -560,7 +560,7 @@ SIL Kit's trivial simulation reproduces neither arbitration nor bus occupancy. T
 
 ### Timing and determinism
 
-The simulator takes part in time synchronization. At step T, it takes in the requests sent before T (decoding both `0xA6` 40-bit wraparound timestamps via non-negative modular unwrapping near the last step `last` and legacy `0xA5` 56-bit timestamps via `decode_send_time(user_context, reference)`, echoing `request.userContext` bit-for-bit on `Transmitted`, `Canceled`, and `TransmitQueueFull`) and resolves the transmissions that start in [T, T + step size). `0xA6` timestamps are accepted only within `[last - limit, last + limit]` (`limit = max(1 s, step size)`), preventing backward-wrapped residues at `last >= 2^39 ns` (~550 s) from sorting into earlier steps (out-of-window requests are treated as untagged at `last`). The result depends only on the send times and the step size, not on the step sizes of the other participants or on thread timing.
+The simulator takes part in time synchronization. At step T, it takes in the requests sent before T (decoding `0xA6` 40-bit wraparound timestamps via non-negative modular unwrapping near the last step `last` via `decode_send_time(user_context, reference)`, echoing `request.userContext` bit-for-bit on `Transmitted`, `Canceled`, and `TransmitQueueFull`) and resolves the transmissions that start in [T, T + step size). `0xA6` timestamps are accepted only within `[last - limit, last + limit]` (`limit = max(1 s, step size)`), preventing backward-wrapped residues at `last >= 2^39 ns` (~550 s) from sorting into earlier steps (out-of-window requests are treated as untagged at `last`). The result depends only on the send times and the step size, not on the step sizes of the other participants or on thread timing.
 
 The following cases are not deterministic.
 
@@ -668,7 +668,7 @@ The simulator is designed so that swapping the executable is all it takes. Both 
 
 ## Source compatibility and ABI
 
-- **Source-compatible additions**: The 1-argument `Port::send(frame)` and `RawChannel::send(frame)` overloads remain alongside the 2-argument token overloads, custom `Port` subclasses that override only 1-argument `send()` continue to compile with `TransmitCapabilities::None`, `0xA5` send-time encoding remains accepted alongside `0xA6`, and new fields on `PortEvent`, `TapRecord`, `*Options`, and `*Statistics` are appended at the end with default member initializers so existing aggregate initializers remain valid.
+- **Source-compatible additions**: The 1-argument `Port::send(frame)` and `RawChannel::send(frame)` overloads remain alongside the 2-argument token overloads, custom `Port` subclasses that override only 1-argument `send()` continue to compile with `TransmitCapabilities::None`, and new fields on `PortEvent`, `TapRecord`, `*Options`, and `*Statistics` are appended at the end with default member initializers so existing aggregate initializers remain valid.
 - **ABI impact**: Adding virtual functions to `can::Port` (`transmit_capabilities()`, 2-arg `send()`) and `can::Steppable` (`bind_port()`) changes vtable layouts, and adding fields to `PortEvent`, `TapRecord`, `RawChannelOptions`, `RawChannelStatistics`, `SilKitCanPortStatistics`, `VirtualCanBus::Endpoint`, `RawChannel`, and `SilKitCanPort` changes struct and class layouts. Recompile all consumers against the updated headers.
 
 ## See also

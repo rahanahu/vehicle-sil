@@ -4,9 +4,9 @@
 #pragma once
 
 #include "vehicle_sil/can/port.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
 #include "vehicle_sil/can/real_time_receiver.hpp"
 #include "vehicle_sil/can_bridge/can_bridge.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -40,7 +40,7 @@ struct ExternalPortAdapterStatistics
 };
 
 /// Makes an ExternalCanPort (XlCanPort on Windows, a fake in tests) a vehicle_sil::can::Port of
-/// TimeDomain::RealTime, for a host that a can::RealTimeDriver steps with the same clock.
+/// TimeDomain::RealTime, for a host that a step::RealTimeDriver steps with the same clock.
 ///
 /// The constructor starts the external port (it goes on bus); close() or the destructor stops
 /// it. After close() returns, the external port no longer calls into the adapter.
@@ -63,7 +63,7 @@ class ExternalPortAdapter final : public can::Port
 public:
     /// Starts `external` (ExternalCanPort::start(); its exception propagates). `external` and
     /// `clock` must outlive the adapter.
-    ExternalPortAdapter(ExternalCanPort& external, const can::RealTimeClock& clock, ExternalPortAdapterOptions options = {});
+    ExternalPortAdapter(ExternalCanPort& external, const step::RealTimeClock& clock, ExternalPortAdapterOptions options = {});
     ~ExternalPortAdapter() override;
 
     ExternalPortAdapter(const ExternalPortAdapter&) = delete;

@@ -86,12 +86,20 @@ std::string format_internal_error_json(CommandKind command,
     report.findings.push_back(internal_finding(message));
     return format_test_json(report);
   }
-  case CommandKind::Run:
-    return format_internal_error_json(true, message);
+  case CommandKind::Run: {
+    // The run's own findings: where a reader of the run's JSON looks first.
+    RunReport report;
+    report.check.file = file;
+    report.findings.push_back(internal_finding(message));
+    return format_run_json(report);
+  }
   case CommandKind::Check:
     break;
   }
-  return format_internal_error_json(false, message);
+  Checked check;
+  check.file = file;
+  check.findings.push_back(internal_finding(message));
+  return format_json(check);
 }
 
 } // namespace vehicle_sil::launch

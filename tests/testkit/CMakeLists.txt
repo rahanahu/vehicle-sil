@@ -1,4 +1,4 @@
-# The local buses (vehicle_sil::local, through the test kit's name testkit::LocalCan) and the test
+# The local buses (vehicle_sil::local, LocalBench) and the test
 # kit (vehicle_sil::testkit): J1939 networks on a local virtual bus, recorders, fault injection.
 # Links no SIL Kit.
 vehicle_sil_add_harness_tests(vehicle_sil_testkit_tests

@@ -405,7 +405,7 @@ private:
     OutsideLink::SharedStop shared_stop_ = OutsideLink::SharedStop::None;
 };
 
-/// When run --events writes the event "outside" of one bridge: when its counts have changed
+/// When `serve` / `serve --once` writes the event "outside" of one bridge: when its counts have changed
 /// (on_counts()), at most once in kEvery; counts held back by that go out once kEvery has passed
 /// (due(), which the run asks while it watches the simulation) and at the end (flush()), so the last
 /// counts are always written. Time is an argument: no clock, no thread, no lock (the caller's).

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// run --events: the events about how the run goes that the launcher writes when it looks (who has
+// serve / serve --once: the events about how the run goes that the launcher writes when it looks (who has
 // joined, the virtual time, who failed, the findings), and what it remembers to write each of
 // them once. Internal.
 #pragma once
@@ -65,8 +65,9 @@ enum class TimeNote
     return std::chrono::ceil<std::chrono::milliseconds>(d).count();
 }
 
-/// What has been written as events of run --events, so that each thing is written once and the
-/// time not too often. Without --events (RunContext::events is null) every call does nothing.
+/// What has been written as events of `serve` / `serve --once`, so that each thing is written once
+/// and the time not too often. Without an event stream (`RunContext::events` is null) every call
+/// does nothing.
 ///
 /// Threads and locks: the main thread only, for all of it (the state below and the RunOutcome
 /// it is shown). No lock of its own; the RunEvents keep themselves.
