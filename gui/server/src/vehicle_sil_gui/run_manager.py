@@ -17,26 +17,68 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, control, process
+from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
-from .contracts import (PROTOCOL, PrepareRequest, RunRequest, StopSessionRequest, parse_time_command_request)
+from .contracts import PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
-from .launcher import (FEATURE_MANUAL_TIMELINE, FEATURE_TIMELINE, NO_CONNECTION, SPEED_MAX, SPEED_MIN, STEP_MS_MAX,
-                       Launcher, hide_request, hide_request_in_event)
-from .paths import ConfigFile
-from .recording import Recording
+from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
-from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
+from .run_sink import MAX_LINE, Run, _RunSink
+from .run_state import (
+    _ResolvedRun,
+    build_app_payload,
+    build_recording_for_run,
+    build_recording_payload,
+    build_session_intent,
+    can_request_stop,
+    check_failed_message,
+    expected_peers as _expected_peers,
+    extract_passed_check_names,
+    extract_preflight_timing,
+    first_finding_summary as _first_finding_summary,
+    has_run_active_event,
+    is_failed_run as _is_failed_run,
+    launcher_refusal,
+    needs_run_metadata,
+    no_timeline_refusal,
+    should_record_timeline,
+    validate_control_started,
+    validate_stop_target,
+    validate_time_command,
+    validate_write_target,
+    variables_ending as _variables_ending,
+)
+from .runtime import LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, written_whole
-from .variables import AT_MS_MAX, Limits as VariableLimits, Rejected, Variables
+from .variables import Limits as VariableLimits, Rejected, Variables
 
-MAX_LINE = 16 * 1024 * 1024  # one line of the launcher's events (a check with many variables is long)
+__all__ = [
+    "END_BUDGET_S",
+    "ESCALATE_WAIT_S",
+    "Limits",
+    "MAX_LINE",
+    "RUNNER_SHUTDOWN_S",
+    "Run",
+    "RunManager",
+    "SILENT_AFTER_S",
+    "SOCKETS_CLOSE_S",
+    "START_WAIT_S",
+    "STDIN_DRAIN_S",
+    "VARIABLES_CLOSE_S",
+    "VariableLimits",
+    "_ResolvedRun",
+    "_RunSink",
+    "_expected_peers",
+    "_first_finding_summary",
+    "_is_failed_run",
+    "_variables_ending",
+]
+
 STDIN_DRAIN_S = 2  # writing a stop command to a launcher that does not read its input
 ESCALATE_WAIT_S = 5  # at the server's end, after asking the group to stop, before killing it
 START_WAIT_S = 5  # at the server's end, for a launcher being started to be registered
@@ -51,217 +93,8 @@ END_BUDGET_S = (START_WAIT_S + ESCALATE_WAIT_S + process.KILL_WAIT_S + process.O
 log = logging.getLogger("vehicle_sil_gui")
 
 
-def _variables_ending(session: Session) -> bool:
-    return (
-        session.phase in ("stopping", "ended")
-        or session.stop != "none"
-        or session.result is not None
-        or not session.launcher_running
-    )
-
-
 def _noop() -> None:
     return None
-
-
-def _is_failed_run(session: Session) -> bool:
-    if session.scenario_status == "failed":
-        return True
-    res = session.result
-    if not isinstance(res, dict):
-        return False
-    if res.get("result") == "failed":
-        return True
-    scenario = res.get("scenario")
-    return isinstance(scenario, dict) and scenario.get("status") == "failed"
-
-
-def _expected_peers(check: object) -> int:
-    if not isinstance(check, dict):
-        return 0
-    participants = check.get("participants")
-    if not isinstance(participants, list):
-        return 0
-    return sum(
-        1 for p in participants
-        if isinstance(p, dict)
-        and p.get("status") == "described"
-        and not p.get("manual")
-        and isinstance(p.get("variables"), list)
-        and len(p["variables"]) > 0
-    )
-
-
-def _first_finding_summary(findings: object) -> str:
-    if not isinstance(findings, list):
-        return ""
-    valid = [f for f in findings if isinstance(f, dict) and isinstance(f.get("message"), str) and f["message"].strip()]
-    if not valid:
-        return ""
-    errors = [f for f in valid if f.get("severity") == "error"]
-    warnings = [f for f in valid if f.get("severity") == "warning"]
-    group = errors or warnings or valid
-    first = group[0]
-    file = first.get("file")
-    line = first.get("line")
-    loc = ""
-    if isinstance(file, str) and file:
-        loc = f"{file}:{line}: " if isinstance(line, int) and not isinstance(line, bool) and line > 0 else f"{file}: "
-    elif isinstance(line, int) and not isinstance(line, bool) and line > 0:
-        loc = f"line {line}: "
-    msg = " ".join(first["message"].split())
-    if len(msg) > 240:
-        msg = msg[:237].rstrip() + "..."
-    more = f" (+{len(group) - 1} more)" if len(group) > 1 else ""
-    return f"{loc}{msg}{more}"
-
-
-@dataclass(eq=False)
-class Run:
-    """One active or completed run and the session it feeds."""
-    session: Session
-    handle: RunHandle
-    variables: Variables
-    silence_task: asyncio.Task | None = None
-    features: tuple[str, ...] = ()  # of the launcher that runs it (version --json when it started)
-    credentials: Path | None = None  # the control server's credentials file, until the launcher has read it
-    request: Path | None = None  # the request file (what the browser chose); its name is hidden from the output
-    request_gone: bool = False  # the file is removed (when the launcher has ended)
-    token: str | None = None  # of that file
-    recording: Recording = field(default_factory=Recording)  # the applied writes made through this server
-    timeline: Path | None = None  # the file the launcher writes the scenario's timeline to (--timeline)
-    preflight_timing: dict = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _ResolvedRun:
-    config: ConfigFile
-    scenario: str | None
-    intent: dict
-    disable: list[str]
-    manual: list[str]
-    hot_decision: HotDecision
-    known_networks: list[str] | None
-    checked_stamp: tuple
-    checked_sha256: str | None
-
-
-class _RunSink:
-    """Routes runtime lifecycle callbacks for one run to RunManager, Session, Variables, and Hub."""
-
-    def __init__(self, manager: RunManager, run: Run):
-        self._runs = manager
-        self._run = run
-        self.check_decision = asyncio.Event()
-        self.cleanup_done = asyncio.Event()
-
-    def on_stdout_event(self, event: dict, size: int) -> None:
-        run = self._run
-        if run.session.discarded:
-            return
-        self._runs.relay_event(run.session, event, size, run)
-        st = run.session._staging
-        if st is not None and st.decision:
-            self.check_decision.set()
-
-    def on_stdout_line(self, line: str | None) -> None:
-        run, session = self._run, self._run.session
-        if session.discarded:
-            return
-        if line is None:
-            if session.staged:
-                session.stage_line_too_long()
-                return
-            messages = session.problem("line-too-long", f"the launcher wrote a line longer than "
-                                       f"{MAX_LINE} bytes: it is skipped", None)
-            if session.check is None and not session.check_timing and run.preflight_timing:
-                # Check and run use the same intent, including its stop time.
-                session.check_timing = run.preflight_timing
-                messages.append(self._runs.session_message(session))
-            self._runs._hub.broadcast(messages)
-        elif line.strip():
-            raw = hide_request(line, run.request) if run.request is not None else line
-            text = raw if isinstance(raw, str) else line
-            if session.silent_s is not None:
-                messages = session.bad_line(text, allowed=self._runs.allowed(session))
-            else:
-                messages = session.bad_line(text)
-            if messages:
-                self._runs._hub.broadcast(messages)
-
-    def on_stderr_line(self, line: str) -> None:
-        if not line or self._run.session.discarded:
-            return
-        run = self._run
-        raw = hide_request(line, run.request) if run.request is not None else line
-        text = raw if isinstance(raw, str) else line
-        messages = run.session.stderr_line(text)
-        if messages:
-            self._runs._hub.broadcast(messages)
-
-    def on_problem(self, code: str, message: str, detail: object = None) -> None:
-        session = self._run.session
-        if session.discarded:
-            return
-        messages = session.problem(code, message, detail)
-        if messages:
-            self._runs._hub.broadcast(messages)
-
-    def on_process_exited(self, returncode: int | None) -> None:
-        run = self._run
-        if run.session.staged:
-            run.session.stage_exit(returncode)
-            return
-        if run.silence_task is not None:
-            run.silence_task.cancel()
-        # Recorded now (api/session and a stop see it), sent with the end: a summary sent before the
-        # launcher's last lines are read would be older than the events that follow it.
-        run.session.launcher_exited(returncode, tell=False)
-        run.request_gone = control.remove(run.request)  # the launcher has ended: it needs the file no more
-
-    async def on_run_finished(self, *, output_cut: bool = False, launcher_alive: bool = False) -> None:
-        run = self._run
-        if run.session.staged:
-            run.session.stage_finish(output_cut, launcher_alive)
-            if not run.session.discarded:
-                self.check_decision.set()
-            return
-        if run.silence_task is not None:
-            run.silence_task.cancel()
-        if not run.request_gone:
-            run.request_gone = control.remove(run.request)
-        await self._runs._close_variables(run)  # before the end: the summary sent with it has their last state
-        await self._runs._keep_timeline(run)  # before the end too: the summary says where the file is
-        self._runs._hub.broadcast(run.session.ended(
-            output_cut=output_cut, launcher_alive=launcher_alive,
-            facts=self._runs.facts(), execution_status=self._runs.runtime.execution_status(),
-        ))
-
-    async def on_run_cleanup(self) -> None:
-        session = self._run.session
-        if session.staged:
-            if not session.discarded:
-                session.mark_cleanup_staged()
-                self.cleanup_done.set()
-                return
-            await self._cleanup_run()
-            self.cleanup_done.set()
-            return
-        await self._cleanup_run()
-
-    async def _cleanup_run(self) -> None:
-        run = self._run
-        if run.silence_task is not None:
-            run.silence_task.cancel()
-            await asyncio.gather(run.silence_task, return_exceptions=True)
-            run.silence_task = None
-        self._runs._remove_credentials(run, last=True)
-        if not run.request_gone and not control.remove(run.request):
-            log.warning("the request file %s of run %s could not be removed: remove it by hand", run.request,
-                        run.session.id)
-        if not run.variables.closed:  # cancelled on the way: the connection is still closed
-            await asyncio.shield(self._runs._close_variables(run))
-        self._runs._runs.discard(run)
 
 
 class RunManager:
@@ -415,20 +248,16 @@ class RunManager:
         self.runtime.sync_launcher()
         self._push_allowed()  # the probe may have made the launcher usable or not
         why_not = await self._no_variables()
-        v = self._variable_limits
-        return {
-            "vehicle_sil_gui": PROTOCOL, "version": __version__, "instance": self.instance,
-            "root": str(self._configs.root.root), "initial_file": self._initial_file,
-            "launcher": self.launcher.info(),
-            "variables": {"available": why_not is None, "reason": why_not},
-            "limits": {"log_lines_per_source": self._limits.log_lines_per_source,
-                       "check_timeout_s": self._check_timeout_s, "speed_min": SPEED_MIN, "speed_max": SPEED_MAX,
-                       "step_ms_max": STEP_MS_MAX,
-                       "watches": v.watches, "watch_variables": v.watch_variables,
-                       "watch_period_ms_min": v.period_ms_min, "watch_period_ms_max": v.period_ms_max,
-                       "writes_per_request": v.writes_per_request, "write_at_ms_max": AT_MS_MAX,
-                       "write_timeout_s": v.write_timeout_s},
-        }
+        return build_app_payload(
+            instance=self.instance,
+            root=self._configs.root.root,
+            initial_file=self._initial_file,
+            launcher_info=self.launcher.info(),
+            why_no_variables=why_not,
+            limits=self._limits,
+            check_timeout_s=self._check_timeout_s,
+            variable_limits=self._variable_limits,
+        )
 
     def get_session_payload(self) -> str:
         # Strict JSON encoding matching WebSocket (never bare NaN or Infinity).
@@ -439,20 +268,19 @@ class RunManager:
         run = self.current
         if run is None:
             return {"recording": None}
-        enums = {(peer, name): entry["enum"] for peer, p in run.variables.peers.items()
-                 for name, entry in p.index.items() if entry.get("enum")}
-        return {"recording": run.recording.to_json(run.session.id, run.session.file,
-                                                   run.session.state, enums, run.session.ended_sim_ms)}
+        return build_recording_payload(
+            run_id=run.session.id,
+            file=run.session.file,
+            state=run.session.state,
+            peers=run.variables.peers,
+            recording=run.recording,
+            ended_sim_ms=run.session.ended_sim_ms,
+        )
 
     async def get_timeline_file(self, run_id: str) -> tuple[Path, str]:
         path = await asyncio.to_thread(self.timelines.file_of, run_id) if run_id else None
         if path is None:
-            raise Refused(404, "no-timeline",
-                          f"run {run_id} has no timeline file on this server: a run with a recorded timeline started "
-                          "from this GUI server records one when the launcher has the feature 'timeline' (and "
-                          "'manual-timeline' for manual runs with recorded signals), and it can be read once the run "
-                          f"has ended; the server keeps the files of the last {self.timelines.kept} such runs until "
-                          "it stops", {"run_id": run_id})
+            raise no_timeline_refusal(run_id, self.timelines.kept)
         return path
 
     # ------------------------------------------------------------ prepare, start, stop, time, write
@@ -530,9 +358,7 @@ class RunManager:
         raw_disable = list(req.disable or ())
         raw_manual = list(req.manual or ())
         raw_enable = list(req.enable or ())
-        raw_connect = req.connect or {}
-        has_external_connect = any(target != NO_CONNECTION for target in raw_connect.values())
-        need_metadata = bool(raw_disable or raw_manual or has_external_connect)
+        need_metadata = needs_run_metadata(raw_disable, raw_manual, req.connect or {})
         want_control_hint = (
             self._variables_enabled
             and control.FEATURE in self.launcher.features
@@ -593,13 +419,7 @@ class RunManager:
                     stack.callback(lambda: control.remove(credentials))
                 except OSError as e:
                     why_not = f"the file with the control server's credentials could not be made ({e})"
-            if FEATURE_TIMELINE in self.launcher.features and (
-                r.scenario is not None
-                or (
-                    (bool(r.intent.get("record")) or bool(r.intent.get("record_events")) or bool(r.intent.get("record_can")))
-                    and FEATURE_MANUAL_TIMELINE in self.launcher.features
-                )
-            ):
+            if should_record_timeline(self.launcher.features, r.scenario, r.intent):
                 timeline = await process.run_thread_reclaimable(self.timelines.new_file, control.remove)
                 stack.callback(control.remove, timeline)
             self.not_closing()
@@ -643,13 +463,7 @@ class RunManager:
         timeline: Path | None,
         request: Path,
     ) -> tuple[Run, _RunSink]:
-        session_intent: dict = {}
-        for k, v in r.intent.items():
-            if k == "scenario":
-                continue
-            session_intent[k] = list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v
-        if r.scenario is not None:
-            session_intent["scenario"] = r.scenario
+        session_intent = build_session_intent(r.intent, r.scenario)
         session = Session(
             f"{self.instance}-{self._next_session_id}", r.config.relative, r.disable, r.intent.get("speed"),
             r.intent.get("start_paused", False), limits=self._limits, launcher_pid=handle.pid,
@@ -663,10 +477,8 @@ class RunManager:
         )
         variables.expect() if why_not is None else variables.set_off(why_not)
         session.variables = variables.summary
-        recording = Recording() if why_not is None and r.scenario is None else Recording(
-            available=False, reason="this run plays a scenario: its writes are the scenario's own" if r.scenario
-            is not None else f"this run has no variables to write: {why_not}")
-        preflight_timing = {k: r.intent[k] for k in ("stop_at_ms", "late_tolerance_ms") if k in r.intent}
+        recording = build_recording_for_run(why_not, r.scenario)
+        preflight_timing = extract_preflight_timing(r.intent)
         run = Run(session, handle, variables, features=tuple(self.launcher.features), credentials=credentials,
                   token=token, recording=recording, timeline=timeline, request=request,
                   preflight_timing=preflight_timing)
@@ -720,9 +532,8 @@ class RunManager:
             raise Refused(503, "shutting-down", "the GUI server is stopping: the run that was starting is stopped")
         if isinstance(st.passed_check, dict):
             run.variables.set_expected_peers(_expected_peers(st.passed_check))
-            names = [p["name"] for p in st.passed_check.get("participants", [])
-                     if isinstance(p, dict) and isinstance(p.get("name"), str)]
-            if names or st.passed_check.get("result") not in ("usage",):
+            names = extract_passed_check_names(st.passed_check)
+            if names is not None:
                 self._configs.remember_names(
                     resolved.config.relative, resolved.intent.get("variant"), resolved.checked_stamp, names,
                 )
@@ -791,13 +602,13 @@ class RunManager:
 
     async def stop_session(self, req: StopSessionRequest) -> dict:
         """Stop one identified run, never a run that replaced it."""
-        if (
-            req.instance != self.instance
-            or self._starting
-            or self.current is None
-            or self.current.session.id != req.run_id
-        ):
-            raise Refused(409, "session-changed", "the run has changed: no stop was sent")
+        validate_stop_target(
+            req,
+            instance=self.instance,
+            starting=self._starting,
+            current_run_id=self.current.session.id if self.current is not None else None,
+        )
+        assert self.current is not None
         run = self.current
         if not self._closing and self._write_stop(run, req.force):  # decided, recorded and written before any await
             await run.handle.drain(STDIN_DRAIN_S)
@@ -805,21 +616,18 @@ class RunManager:
 
     async def send_time(self, body: dict) -> dict:
         """Forwards one validated time command to the running launcher's standard input."""
-        try:
-            command, run_id, instance = parse_time_command_request(body)
-        except ValueError as exc:
-            raise Refused(400, "invalid-field", str(exc)) from None
-        targeted = run_id is not None
         run = self.current
-        if targeted and (instance != self.instance or self._starting or run is None or run_id != run.session.id):
-            raise Refused(409, "session-changed", "the run has changed: no time command was sent")
-        if run is None or self._starting or run.session.state != "running" or not run.session.launcher_running \
-                or not run.handle.can_send():
-            raise Refused(409, "not-running", "no simulation is running: time commands go to the run that is "
-                                              "running")
-        said = self._launcher_refuses(run, command["command"])
-        if said is not None and said[0] == "not-running":
-            raise Refused(409, "not-running", said[1])
+        command = validate_time_command(
+            body,
+            instance=self.instance,
+            starting=self._starting,
+            current_run_id=run.session.id if run is not None else None,
+            session_state=run.session.state if run is not None else None,
+            launcher_running=run.session.launcher_running if run is not None else False,
+            can_send=run.handle.can_send() if run is not None else False,
+            launcher_state=run.session.launcher_state if run is not None else None,
+        )
+        assert run is not None
         gone = Refused(409, "not-running", "the launcher's input is closed (it is ending): the command was not sent")
         if not run.handle.send_time(command):  # written before any await: in the order the requests came
             raise gone
@@ -831,41 +639,20 @@ class RunManager:
 
     async def write_variables(self, body: dict) -> dict:
         """Validates and forwards a variable write to the running simulation's control server."""
-        meant = body.get("run_id") if isinstance(body, dict) else None
-        if not isinstance(meant, str) or not meant:
-            raise Refused(400, "invalid-field", "a write needs run_id: the id of the run it is meant for (the "
-                                                "id of the summary of GET api/session, or of hello)")
-        if "instance" in body:
-            inst = body.get("instance")
-            if not isinstance(inst, str) or not inst:
-                raise Refused(400, "invalid-field",
-                              "instance must be the server instance from the run or session answer")
-            if inst != self.instance:
-                raise Refused(409, "session-changed",
-                              "the server instance has changed: nothing was written; look at the variables of "
-                              "this run before writing to it")
         run = self.current
-        if run is None or self._starting or run.session.state != "running" or not run.session.launcher_running:
-            raise Refused(409, "not-running", "no simulation is running: variables are written to the run that "
-                                              "is running")
-        if meant != run.session.id:
-            raise Refused(409, "session-changed", f"the write is meant for the run {meant}, but the run that is "
-                                                  f"running is {run.session.id}: nothing was written; look at "
-                                                  "the variables of this run before writing to it")
-        said = self._launcher_refuses(run, "write")
-        if said is not None and said[0] == "scenario-running" and run.session.scenario_handed_over:
-            said = None
-        if said is None and run.session.launcher_state is None and run.session.scenario is not None \
-                and not run.session.scenario_handed_over:
-            said = ("scenario-running", f"the run {run.session.id} plays the scenario {run.session.scenario}: "
-                                        "variables cannot be written while it runs (the scenario must give the "
-                                        "same result every time); read them, or start a run without a scenario "
-                                        "to write")
-        if said is not None and said[0] != "no-control-server":
-            raise Refused(409, said[0], said[1])
-        if control.FEATURE not in run.features:
-            raise Refused(400, "unsupported", "the launcher of this run was built without a control server: "
-                                              "its ECUs' variables cannot be written")
+        validate_write_target(
+            body,
+            instance=self.instance,
+            starting=self._starting,
+            current_run_id=run.session.id if run is not None else None,
+            session_state=run.session.state if run is not None else None,
+            launcher_running=run.session.launcher_running if run is not None else False,
+            launcher_state=run.session.launcher_state if run is not None else None,
+            scenario=run.session.scenario if run is not None else None,
+            scenario_handed_over=run.session.scenario_handed_over if run is not None else False,
+            features=run.features if run is not None else (),
+        )
+        assert run is not None
         try:
             writes, at_ns, late = run.variables.check_write(body)
             seq = await run.variables.write(
@@ -898,22 +685,11 @@ class RunManager:
 
     @staticmethod
     def _launcher_refuses(run: Run, name: str) -> tuple[str, str] | None:
-        state = run.session.launcher_state
-        item = state["allowed"].get(name) if state else None
-        if not isinstance(item, dict) or item.get("ok") is not False or not isinstance(item.get("reason"), str):
-            return None
-        message = item.get("message")
-        return item["reason"], message if isinstance(message, str) else f"the launcher does not accept {name} now"
+        return launcher_refusal(run.session.launcher_state, name)
 
     @staticmethod
     def _check_failed_message(relative: str, result: dict) -> str:
-        errors = result.get("errors")
-        what = f"{errors} error(s)" if isinstance(errors, int) and errors else f"the result {result.get('result')!r}"
-        summary = _first_finding_summary(result.get("findings"))
-        if summary:
-            return f"the check of {relative} found {what}, so no run was started: {summary}"
-        return (f"the check of {relative} found {what}, so no run was started: fix what detail.findings lists "
-                "(the same findings as POST api/check), then start again")
+        return check_failed_message(relative, result)
 
     def _tell_variables(self, messages: list[dict]) -> None:
         self._hub.broadcast(messages)
@@ -929,7 +705,7 @@ class RunManager:
         """Records a stop request and writes its commands to the launcher's input (no await)."""
         session = run.session
         run_facts = self.run_facts(session)
-        if not run_facts.stoppable or run_facts.stop == "forced" or (not force and run_facts.stop != "none"):
+        if not can_request_stop(run_facts, force=force):
             return False
         mode = session.request_stop(force)
         if mode is None:
@@ -974,9 +750,7 @@ class RunManager:
         if variables.state != "connecting" or variables.source is not None or variables.closed:
             return
         try:
-            address = control.check_address(event.get("address"))
-            if event.get("tls") is True:
-                raise ValueError("the launcher's control server asks for TLS, which this GUI server did not ask for")
+            address = validate_control_started(event)
             if self._source is not None:
                 source = self._source(address, run.token or "")
             else:
@@ -994,12 +768,7 @@ class RunManager:
             ))
 
     def _dispatch_messages(self, session: Session, messages: list[dict], run: Run | None) -> bool:
-        if run is not None and any(
-            m["type"] == "event"
-            and (m["event"].get("event") == "state"
-                 or (m["event"].get("event") == "phase" and m["event"].get("phase") == "running"))
-            for m in messages
-        ):
+        if run is not None and has_run_active_event(messages):
             run.variables.on_run_active()
         sent = self._hub.broadcast(messages, session.log_key)
         if run is not None:
