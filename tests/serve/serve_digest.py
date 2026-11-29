@@ -57,10 +57,11 @@ PARTICIPANT_KEYS = (
 FINDING_KEYS = ("severity", "code", "participant", "network", "message", "detail")
 SCENARIO_KEYS = ("name", "status", "over_at_ms", "steps", "inputs", "lines")
 TIMELINE_KEYS = (
-    "stage",
+    "vehicle_sil_timeline",
     "variant",
     "params",
     "time_step_ms",
+    "recorded_to_ms",
     "variables",
     "steps",
     "series",

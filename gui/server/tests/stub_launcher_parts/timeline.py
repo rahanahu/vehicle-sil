@@ -78,9 +78,8 @@ def write_manual_timeline(
             "not_applied_from": None, "points": pts,
         })
     tl_doc: dict = {
-        "vehicle_sil_timeline": 1,
+        "vehicle_sil_timeline": 2,
         "vehicle_sil": version(),
-        "stage": "run",
         "file": cfg,
         "variant": req_dict.get("variant"),
         "params": [],
@@ -212,9 +211,8 @@ def write_scenario_timeline(
         if fail_recorded_to > mid_t:
             speed_points.append([fail_recorded_to, 890])
     tl_doc: dict = {
-        "vehicle_sil_timeline": 1,
+        "vehicle_sil_timeline": 2,
         "vehicle_sil": version(),
-        "stage": "run",
         "file": cfg,
         "variant": req_dict.get("variant"),
         "params": [],
@@ -224,9 +222,9 @@ def write_scenario_timeline(
             "name": sc_title,
             "status": "failed" if is_fail_sc else "passed",
             "over_at_ms": 101 if is_fail_sc else 1000,
-            "recorded_to_ms": fail_recorded_to if is_fail_sc else 1000,
             "end_ms": None,
         },
+        "recorded_to_ms": fail_recorded_to if is_fail_sc else 1000,
         "variables": [
             {"name": "Engine.engine.demand", "participant": "Engine", "type": "real", "causality": "input",
              "unit": "%", "min": 0, "max": 100, "items": [], "ecu_step_ms": 10, "written": True, "watched": False},
@@ -251,7 +249,7 @@ def write_scenario_timeline(
         "findings": [],
         "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
     }
-    rec_to = tl_doc["scenario"]["recorded_to_ms"]
+    rec_to = tl_doc["recorded_to_ms"]
     parts_by_name = {pt["name"]: pt for pt in chk_doc.get("participants", [])}
     tl_vars_by_name = {v["name"]: v for v in tl_doc["variables"]}
     sampled_names = {s["variable"] for s in tl_doc["series"] if s["source"] == "sampled"}

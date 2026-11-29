@@ -786,7 +786,8 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
     });
     expect(tlResp.status()).toBe(200);
     const tlJson = (await tlResp.json()) as {
-      scenario: { status: string; recorded_to_ms: number; over_at_ms: number };
+      scenario: { status: string; over_at_ms: number };
+      recorded_to_ms: number;
       steps: {
         index: number;
         status: string;
@@ -802,7 +803,7 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
       }[];
     };
     expect(tlJson.scenario.status).toBe('failed');
-    expect(tlJson.scenario.recorded_to_ms).toBe(500);
+    expect(tlJson.recorded_to_ms).toBe(500);
     const failedStep = tlJson.steps.find((s) => s.status === 'failed');
     expect(failedStep?.failed?.at_ms).toBe(200);
 

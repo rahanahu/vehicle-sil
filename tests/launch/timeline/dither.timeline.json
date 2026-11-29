@@ -1,7 +1,6 @@
 {
-  "vehicle_sil_timeline": 1,
+  "vehicle_sil_timeline": 2,
   "vehicle_sil": "0.4.0",
-  "stage": "run",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -11,9 +10,9 @@
     "name": "dither",
     "status": "passed",
     "over_at_ms": 210,
-    "recorded_to_ms": 200,
     "end_ms": null
   },
+  "recorded_to_ms": 200,
   "variables": [
     {
       "name": "Body.level",

@@ -42,14 +42,19 @@ export function readTimeline(
       typeof data['vehicle_sil'] === 'string'
         ? tr('read.writtenBy', { version: data['vehicle_sil'] })
         : '';
-    const format = JSON.stringify(data['vehicle_sil_timeline']);
+    const rawFormat = data['vehicle_sil_timeline'];
+    const format = rawFormat === undefined ? 'undefined' : JSON.stringify(rawFormat);
     return { error: tr('read.otherFormat', { label, format, by, known: FORMAT }) };
-  }
-  if (data['stage'] !== 'run') {
-    return { error: tr('read.otherStage', { label, stage: JSON.stringify(data['stage']) }) };
   }
   if (data['scenario'] !== null && !isObject(data['scenario'])) {
     return { error: tr('read.noScenario', { label, how }) };
+  }
+  if (!Object.prototype.hasOwnProperty.call(data, 'recorded_to_ms')) {
+    return { error: tr('read.badRecordedTo', { label, how }) };
+  }
+  const recTo = data['recorded_to_ms'];
+  if (recTo !== null && (!isNum(recTo) || recTo < 0)) {
+    return { error: tr('read.badRecordedTo', { label, how }) };
   }
   for (const key of ['variables', 'steps', 'series'] as const) {
     const arr = data[key];

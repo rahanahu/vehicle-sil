@@ -71,7 +71,7 @@ describe('the readers accept every example of gui/protocol', () => {
         continue;
       }
       if (key.startsWith('GET api/timeline/')) {
-        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(1);
+        expect((example.response as Record<string, unknown>)['vehicle_sil_timeline']).toBe(2);
         continue;
       }
       const read = READERS[key];

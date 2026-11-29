@@ -59,7 +59,7 @@ def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: 
 
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
-            assert json.loads(body)["vehicle_sil_timeline"] == 1
+            assert json.loads(body)["vehicle_sil_timeline"] == 2
             assert headers["Content-Type"].startswith("application/json")
             assert headers["Content-Disposition"] == 'inline; filename="fails.timeline.json"'
             assert headers["Cache-Control"] == "no-store" and headers["Content-Security-Policy"] == CSP
@@ -107,7 +107,7 @@ def test_a_manual_run_with_record_writes_and_serves_a_timeline(tmp_path: Path) -
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 1
+            assert tl["vehicle_sil_timeline"] == 2
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 1000
             assert tl["steps"] == [] and tl["lines"] == []
@@ -136,7 +136,7 @@ def test_a_manual_run_with_record_events_writes_and_serves_a_timeline(tmp_path: 
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 1
+            assert tl["vehicle_sil_timeline"] == 2
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 500
             assert tl["variables"] == [] and tl["series"] == []
@@ -187,7 +187,7 @@ def test_a_manual_run_with_record_can_writes_and_serves_a_timeline(tmp_path: Pat
             status, body, headers = await get_raw(c, url)
             assert status == 200, body
             tl = json.loads(body)
-            assert tl["vehicle_sil_timeline"] == 1
+            assert tl["vehicle_sil_timeline"] == 2
             assert tl["scenario"] is None
             assert tl["recorded_to_ms"] == 500
             assert tl["variables"] == [] and tl["series"] == []
@@ -343,7 +343,7 @@ def test_the_files_of_the_last_runs_are_kept_and_the_rest_removed(tmp_path: Path
             if idx == 2:  # the launcher wrote nothing (it ended before the run)
                 assert timelines.finish(run_id, path, True, FAIL) is False
                 continue
-            path.write_text('{"vehicle_sil_timeline": 1}\n')
+            path.write_text('{"vehicle_sil_timeline": 2}\n')
             if idx == 3:  # a file written only in part (the result reports timeline-write)
                 assert timelines.finish(run_id, path, False, FAIL) is False
                 assert not path.exists()
@@ -375,7 +375,7 @@ def test_keep_runs_evicts_passing_runs_before_failed_runs() -> None:
     try:
         def add(run_id: str, *, failed: bool = False) -> Path:
             p = timelines.new_file()
-            p.write_text('{"vehicle_sil_timeline": 1}\n', encoding="utf-8")
+            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
             assert timelines.finish(run_id, p, True, f"{run_id}.yaml", failed=failed) is True
             return p
 

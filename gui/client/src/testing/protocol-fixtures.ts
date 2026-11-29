@@ -795,9 +795,8 @@ function makeErrorBody(code: string, message: string, detail: unknown = null): J
 
 function makeTimelineResponse(): JsonObject {
   return {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '<version>',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: null,
     params: [],
@@ -807,9 +806,9 @@ function makeTimelineResponse(): JsonObject {
       name: 'speed too high',
       status: 'failed',
       over_at_ms: 101,
-      recorded_to_ms: 100,
       end_ms: null,
     },
+    recorded_to_ms: 100,
     variables: [
       {
         name: 'Engine.engine.demand',
@@ -1344,7 +1343,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
               events: 4,
               describe: 1,
               test: 1,
-              timeline: 1,
+              timeline: 2,
               connections: 1,
               control_metrics: 1,
             },

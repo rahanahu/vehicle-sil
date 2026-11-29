@@ -43,12 +43,11 @@ export function findNodes(root, pred, out = []) {
   return out;
 }
 
-/** Builds a minimal valid format-1 timeline object for dynamic-band and DOM tests. */
+/** Builds a minimal valid format-2 timeline object for dynamic-band and DOM tests. */
 export function makeDynamicTimeline(overrides) {
   return {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '0.6.0',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: null,
     params: [],
@@ -58,9 +57,9 @@ export function makeDynamicTimeline(overrides) {
       name: 'dynamic tracking',
       status: 'passed',
       over_at_ms: 100,
-      recorded_to_ms: 100,
       end_ms: null,
     },
+    recorded_to_ms: 100,
     variables: [
       {
         name: 'Engine.speed',

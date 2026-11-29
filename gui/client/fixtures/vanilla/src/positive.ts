@@ -104,7 +104,7 @@ export function checkVanilla(front: Front): void {
   timeline.compact = true;
   timeline.variables = ['Body.*'];
   timeline.theme = 'dark';
-  timeline.data = { vehicle_sil_timeline: 1 };
+  timeline.data = { vehicle_sil_timeline: 2 };
   timeline.addEventListener('load', (e) => {
     const s: string = e.detail.status;
     void s;

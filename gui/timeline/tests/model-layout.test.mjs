@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { compareText, fmtMs, fmtValue } from '../src/format.ts';
+import { text as i18nText } from '../src/i18n.ts';
 import {
   decimate,
   defaultFit,
@@ -45,7 +46,7 @@ test('every reference file and fixture is read, with a lane for each variable an
     assert.equal(m.inputs.length + m.others.length, m.vars.length, name);
     const sc = read.timeline.scenario;
     assert.equal(Boolean(m.failure), Boolean(sc && sc.status === 'failed'), name);
-    const recTo = read.timeline.recorded_to_ms ?? sc?.recorded_to_ms ?? 0;
+    const recTo = read.timeline.recorded_to_ms ?? 0;
     assert.ok(m.domain[1] >= recTo, name);
   }
 });
@@ -60,7 +61,7 @@ test('the fixtures say only what the launcher writes: points within the record, 
   for (const file of files) {
     const name = path.basename(file);
     const tl = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const to = tl.recorded_to_ms ?? tl.scenario?.recorded_to_ms ?? null;
+    const to = tl.recorded_to_ms ?? null;
     // No point after the end of the record; a failed run's record ends at the failed step's time.
     for (const s of tl.series)
       for (const p of s.points)
@@ -97,13 +98,20 @@ test('the fixtures say only what the launcher writes: points within the record, 
   }
 });
 
-test('a file that is not a timeline of format 1 and stage run is refused with what to do', () => {
+test('a file that is not a timeline of format 2 is refused with what to do', () => {
   const good = reference('waits');
+  const v1 = {
+    ...good,
+    vehicle_sil_timeline: 1,
+    stage: 'run',
+    scenario: { ...good.scenario, recorded_to_ms: good.recorded_to_ms },
+  };
+  delete v1.recorded_to_ms;
   const cases = [
     ['{', /is not JSON/],
     [[], /no "vehicle_sil_timeline" key/],
-    [{ ...good, vehicle_sil_timeline: 2 }, /format 2 .*reads format 1 only/],
-    [{ ...good, stage: 'preview' }, /stage "preview".*draws only "run"/],
+    [v1, /format 1 .*reads format 2 only/],
+    [{ ...good, vehicle_sil_timeline: 3 }, /format 3 .*reads format 2 only/],
     [{ ...good, steps: undefined }, /no "steps" array/],
     [{ ...good, series: [1] }, /series\[0\] is not an object/],
     [{ ...good, scenario: undefined }, /no "scenario" object/],
@@ -114,7 +122,40 @@ test('a file that is not a timeline of format 1 and stage run is refused with wh
     assert.match(read.error ?? '', pattern);
     assert.match(read.error, /"x\.json"/);
   }
-  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 2 }).error, /written by vehicle-sil/);
+  assert.match(readTimeline(v1).error, /written by vehicle-sil/);
+  assert.match(
+    readTimeline(v1, 'old.json', (key, args) => i18nText('ja', key, args)).error,
+    /版 1.*版 2 だけ/,
+  );
+  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 3 }).error, /written by vehicle-sil/);
+  assert.equal(readTimeline({ ...good, stage: 'ignored-extra' }).error, undefined);
+
+  // Required top-level recorded_to_ms validation: reject missing, wrong type, non-finite, or negative; allow null and >= 0 floats.
+  const noRec = { ...good };
+  delete noRec.recorded_to_ms;
+  for (const bad of [
+    noRec,
+    { ...good, recorded_to_ms: undefined },
+    { ...good, recorded_to_ms: '100' },
+    { ...good, recorded_to_ms: true },
+    { ...good, recorded_to_ms: [] },
+    { ...good, recorded_to_ms: {} },
+    { ...good, recorded_to_ms: Number.NaN },
+    { ...good, recorded_to_ms: Number.POSITIVE_INFINITY },
+    { ...good, recorded_to_ms: Number.NEGATIVE_INFINITY },
+    { ...good, recorded_to_ms: -1 },
+    { ...good, recorded_to_ms: -50 },
+  ]) {
+    const enErr = readTimeline(bad, 'bad.json').error ?? '';
+    assert.match(enErr, /"recorded_to_ms"/);
+    const jaErr =
+      readTimeline(bad, 'bad.json', (key, args) => i18nText('ja', key, args)).error ?? '';
+    assert.match(jaErr, /"recorded_to_ms"/);
+  }
+  assert.equal(readTimeline({ ...good, recorded_to_ms: null }).error, undefined);
+  assert.equal(readTimeline({ ...good, recorded_to_ms: 0 }).error, undefined);
+  assert.equal(readTimeline({ ...good, recorded_to_ms: 12.5 }).error, undefined);
+  assert.equal(buildModel({ ...good, recorded_to_ms: -50 }).recordedTo, 0);
 });
 
 test('keys the page does not know, and keys that later versions add, change nothing', () => {

@@ -613,7 +613,8 @@ def _assert_recording(example: dict) -> None:
 def _assert_timeline(example: dict) -> None:
     assert example["status"] == 200
     resp = example["response"]
-    assert (resp["vehicle_sil_timeline"], resp["file"], resp["stage"]) == (1, "simulation.yaml", "run")
+    assert (resp["vehicle_sil_timeline"], resp["file"]) == (2, "simulation.yaml")
+    assert "stage" not in resp and "recorded_to_ms" in resp and "recorded_to_ms" not in resp["scenario"]
     assert resp["scenario"]["file"] == "scenarios/fails.yaml" and resp["scenario"]["status"] == "failed"
     assert len(resp["steps"]) == 3 and len(resp["variables"]) >= 2
 

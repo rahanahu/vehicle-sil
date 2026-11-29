@@ -91,7 +91,7 @@
   compact={true}
   variables={vars}
   theme="dark"
-  data={{ vehicle_sil_timeline: 1 }}
+  data={{ vehicle_sil_timeline: 2 }}
   onload={onLoad}
   onerror={onError}
   oncursorchange={onCursor}

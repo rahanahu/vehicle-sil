@@ -1,7 +1,6 @@
 {
-  "vehicle_sil_timeline": 1,
+  "vehicle_sil_timeline": 2,
   "vehicle_sil": "0.1.0",
-  "stage": "run",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],
@@ -11,9 +10,9 @@
     "name": "a bool and an enum write are not applied, and another step writes at the same time",
     "status": "failed",
     "over_at_ms": 50,
-    "recorded_to_ms": 40,
     "end_ms": null
   },
+  "recorded_to_ms": 40,
   "variables": [
     {
       "name": "Body.mode",

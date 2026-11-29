@@ -1626,7 +1626,6 @@ class TimelineSchema(unittest.TestCase):
         # Every key of the file is always there (null when it does not apply), except path-scoped optional
         # provenance/conditional fields so existing timeline records stay valid unchanged.
         may_be_left_out = {
-            ("", "recorded_to_ms"),
             ("", "events"),
             ("", "can_frames"),
             ("scenario.", "case"),
@@ -1697,13 +1696,13 @@ class TimelineSchema(unittest.TestCase):
             return next(step for step in data["steps"] if step["failed"] is not None)
 
         mistakes = {
-            "another format version": lambda d: d.update(vehicle_sil_timeline=2),
+            "another format version": lambda d: d.update(vehicle_sil_timeline=1),
             "no series": lambda d: d.pop("series"),
             "a point that is no pair": lambda d: d["series"][0]["points"].append([10]),
             "a time that is a text": lambda d: d["series"][0]["points"].append(["10", 1]),
             "a step without its watch": lambda d: d["steps"][0].pop("watch"),
             "a variable that is an index": lambda d: d["series"][0].update(variable=0),
-            "no recorded_to_ms": lambda d: d["scenario"].pop("recorded_to_ms"),
+            "no recorded_to_ms": lambda d: d.pop("recorded_to_ms"),
             "a line without its variable": lambda d: d["lines"][0].pop("variable"),
             "a line whose step is a text": lambda d: d["lines"][0].update(step="1"),
             "a shape without its type": lambda d: d["lines"][-1].update(shape={"to": 1}),
@@ -1749,15 +1748,15 @@ class TimelineSchema(unittest.TestCase):
             "a variable recorded flag that is a text": lambda d: d["variables"][0].update(recorded="yes"),
             "scenario that is a string": lambda d: d.update(scenario="manual"),
             "top-level recorded_to_ms that is a string": lambda d: d.update(recorded_to_ms="200"),
+            "negative recorded_to_ms": lambda d: d.update(recorded_to_ms=-1),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
         # Manual-run timeline (scenario: null + top-level recorded_to_ms, empty steps & lines) is valid,
         # while malformed manual shapes are rejected.
         manual_good = {
-            "vehicle_sil_timeline": 1,
+            "vehicle_sil_timeline": 2,
             "vehicle_sil": "0.4.0",
-            "stage": "run",
             "file": "simulation.yaml",
             "variant": None,
             "params": [],

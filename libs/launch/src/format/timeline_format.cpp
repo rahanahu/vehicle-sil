@@ -674,7 +674,6 @@ std::string format_timeline_json(const TimelineInput& input)
     w.begin_object();
     w.integer("vehicle_sil_timeline", kTimelineFormat);
     w.string("vehicle_sil", version());
-    w.string("stage", "run");
     w.string("file", input.file);
     write_text_or_null(w, "variant", input.variant);
     detail::write_params_json(w, "params", input.params);
@@ -691,7 +690,6 @@ std::string format_timeline_json(const TimelineInput& input)
         }
         w.string("status", scenario::scenario_status_name(run.status));
         write_ms(w, "over_at_ms", run.over_at);
-        write_ms(w, "recorded_to_ms", input.record != nullptr ? input.record->recorded_to() : std::nullopt);
         if (run.end_ms)
         {
             w.integer("end_ms", *run.end_ms);
@@ -705,8 +703,8 @@ std::string format_timeline_json(const TimelineInput& input)
     else
     {
         w.null("scenario");
-        write_ms(w, "recorded_to_ms", input.record != nullptr ? input.record->recorded_to() : std::nullopt);
     }
+    write_ms(w, "recorded_to_ms", input.record != nullptr ? input.record->recorded_to() : std::nullopt);
     write_variables(w, input);
     w.begin_array("steps");
     if (input.scenario != nullptr && input.run != nullptr)
