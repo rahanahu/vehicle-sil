@@ -207,7 +207,8 @@ private:
         {
             line.remove_suffix(1);
         }
-        const std::size_t max_len = std::max<std::size_t>(256, col_no + 80);
+        const std::size_t safe_col = std::min(col_no, line.size());
+        const std::size_t max_len = std::max<std::size_t>(256, safe_col + 80);
         if (line.size() > max_len)
         {
             std::size_t cut = max_len;
