@@ -1179,16 +1179,15 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 |---|---|---|
 | `file`、`name` | いつも | シナリオのファイルと名前 |
 | `case` | `cases` が定義されたときだけ | 選択されたケース名（`--case` または要求ファイルの `case`）。未選択・不明時は `null`（`cases` のないシナリオでは省略） |
-| `cases` | 定義されたときだけ | ファイル順のケース名一覧 |
-| `case_details` | `cases` が定義されたときだけ | ケースごとの要約オブジェクト（`{ name, only }`、`only` は有効な機種配列または `null`） |
+| `cases` | 定義されたときだけ | ファイル順のケース要約オブジェクト配列（`{ name, only }`、`only` は有効な機種配列または `null`） |
 | `steps` | いつも | 手順の数 |
 | `only` | あるときだけ | 機種の名前の配列 |
-| `params` | あるときだけ | 値が確定したパラメーターごとに、`name`、`value`、`from`、および呼び出し先テンプレートから確定する任意の `type`、`values`、`description` |
+| `params` | あるときだけ | 値が確定したパラメーターごとの `{ name, value, from }`（型メタデータは `param_meta` にあります） |
 | `param_meta` | あるときだけ | 呼び出し先テンプレートから確定したパラメーターメタデータ（`{ name, type, values?, description? }`。値が確定したパラメーターと未指定の必須パラメーターの双方を含む） |
 | `missing_params` | あるときだけ | 値が未指定の必須パラメーター名（ルートスコープで未定義の `${name}`、または呼び出し側で省略された必須テンプレート引数） |
 | `skipped_steps` | あるときだけ | スキップする手順の数 |
 | `unchecked_expects` | あるときだけ | 確認しない横の `expect` の数 |
-| `inputs`、`lines` | いつも（`dither` のないシナリオでは空の配列。シナリオを読めなかったときは `null`） | 次の表。`run --json` の `scenario` にも同じものがあります |
+| `inputs`、`lines` | いつも（`dither` のないシナリオでは空の配列。シナリオを読めなかったときは `null`） | 次の表 |
 | `end_ms` | いつも | シナリオの `end_ms`（省略時は `null`） |
 
 `params` の `value` は有効な値（`true`・`false`、数、文字列）で、`from` は `scenario`、`configuration`、`variant`、`case`、`command_line`、`request_file`（`--request` のファイルの `params`）のどれかです。
@@ -1212,14 +1211,12 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `over_at_ms` | シナリオが終わった controller のステップです（`passed` と `failed`。ほかは null）。 |
 | `skipped_steps` | スキップした手順の数です（1 つ以上あるときだけ、このキーがあります）。 |
 | `unchecked_expects` | 確認しなかった、`ramp` と `wave` の横の `expect` の数です（1 つ以上あるときだけ、このキーがあります）。 |
-| `inputs[]`、`lines[]` | `inputs` に宣言した揺れと、文面が入力に置くものの一覧です（上の `check --json` の表と同じ。実行の前にわかること）。`dither` のないシナリオでは空です。 |
-| `timeline` | `--timeline` のファイルの名前（引数のとおり）。`--timeline` がなければ `null` です。 |
 | `end_ms` | シナリオ最上位の `end_ms`（仮想ミリ秒、省略時は `null`）。 |
 | `steps[]` | 手順ごとの結果です（次の表）。 |
 | `case` | 名前付きケースを実行したときだけ `steps` の後ろに入ります。 |
 | `params[]` | シナリオがパラメーターを宣言または使用したときだけ `steps` の後ろに入ります（`name`、`value`、`from`）。 |
 
-`unchecked_expects` に数えた手順は、動いたので `skipped_steps` には入りません。
+静的な `inputs[]` と `lines[]` は `check.scenario` にあり（ここには重複させません）、`--timeline` のパスは最上位の `timeline`（`--timeline` がなければ `null`）にあります。`unchecked_expects` に数えた手順は、動いたので `skipped_steps` には入りません。
 
 | `steps[]` のキー | 意味 |
 |---|---|
@@ -1306,10 +1303,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
         "code": null,
         "message": null
       }
-    ],
-    "inputs": [],
-    "lines": [],
-    "timeline": null
+    ]
   }
 ```
 
@@ -1382,7 +1376,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かす（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`） | これらの呼び出しを理由 `scenario-running` で拒否します（標準入力のコマンドは使えます。Control Server を持つビルドだけにあります）。 |
 | `scenario-end-ms` | シナリオ最上位の `end_ms` キー | `end_ms` は知らないキーのエラーです。 |
 | `scenario-handover` | 実行要求の `after_scenario: "pause"`（シナリオ成功時に一時停止して手動制御へ引き継ぐ） | `after_scenario` は知らないキーのエラーです。 |
-| `scenario-cases` | 名前付きケース（`cases:`）、`--case`・要求ファイルの `"case"`、`case_details`、`serve` インライン `intent.cli_params` | `cases` と要求ファイルの `"case"` は知らないキーのエラーです。 |
+| `scenario-cases` | 名前付きケース（`cases:`）、`--case`・要求ファイルの `"case"`、`cases`（`[{ name, only }]`）、`serve` インライン `intent.cli_params` | `cases` と要求ファイルの `"case"` は知らないキーのエラーです。 |
 | `scenario-templates` | 再利用可能なシナリオテンプレート（`- template:`）、`call_stack` 出典情報、`param_meta`・`missing_params` | `template` は知らないキーのエラーです。 |
 | `scenario-variable-compare` | `expect` と `wait_until` での実行時の変数間比較（`{ variable: <participant>.<変数> }`） | 条件の中の `variable` は知らないキーまたは型のエラーです。 |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` による `--timeline` への失敗後受動テール記録 | `--record-after-fail-ms` は引数のエラー、`"record_after_fail_ms"` は知らないキーのエラーです。 |

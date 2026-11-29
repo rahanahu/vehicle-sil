@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             "vehicle_sil": _version(),
             "features": _features(),
             "formats": {
-                "check": 1, "run": 2, "events": 4, "describe": 1,
+                "check": 2, "run": 3, "events": 4, "describe": 1,
                 "test": 1, "timeline": 2, "connections": 1, "control_metrics": 1,
             },
         })

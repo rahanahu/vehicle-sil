@@ -62,16 +62,13 @@ export function checkSelectionGuidance(check: CheckResult | null | undefined): S
   return null;
 }
 
-/** Builds case select options with variant restriction (`case_details[].only`) disabled state. */
+/** Builds case select options with variant restriction (`cases[].only`) disabled state. */
 export function caseOptionsFor(
   scenario: CheckScenario | null | undefined,
   variant: string | null | undefined,
 ): CaseOption[] {
   if (!scenario) return [];
-  const details: readonly CheckScenarioCaseDetail[] =
-    scenario.case_details && scenario.case_details.length > 0
-      ? scenario.case_details
-      : (scenario.cases ?? []).map((name) => ({ name, only: null }));
+  const details: readonly CheckScenarioCaseDetail[] = scenario.cases ?? [];
   return details.map((detail) => {
     const only = detail.only && detail.only.length > 0 ? detail.only : null;
     const disabled = Boolean(only && variant && !only.includes(variant));
@@ -260,10 +257,10 @@ export function buildParamRows(
     const overridden = Object.hasOwn(overrides, name);
     const effectiveValue = overridden ? overrides[name] : resolved?.value;
     const missing = !overridden && (missingSet.has(name) || resolved === undefined);
-    const type = (meta?.type ?? resolved?.type ?? null) as ScenarioParamType | null;
-    const rawValues = meta?.values ?? resolved?.values ?? null;
+    const type = (meta?.type ?? null) as ScenarioParamType | null;
+    const rawValues = meta?.values ?? null;
     const values = rawValues && rawValues.length > 0 ? rawValues : null;
-    const description = meta?.description ?? resolved?.description ?? null;
+    const description = meta?.description ?? null;
     const control = controlKindFor(type, values, effectiveValue);
     const hasDraft = Object.hasOwn(drafts, name);
     let displayText: string;

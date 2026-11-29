@@ -1738,8 +1738,8 @@ TEST_CASE(version_names_the_formats_and_the_features)
   "vehicle_sil_launch": 1,
   "vehicle_sil": ")" + v + R"(",
   "formats": {
-    "check": 1,
-    "run": 2,
+    "check": 2,
+    "run": 3,
     "events": 4,
     "describe": 1,
     "test": 1,

@@ -438,15 +438,14 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
           file: firstScenario,
           name: 'cases',
           case: null,
-          cases: ['c1', 'big_only'],
-          case_details: [
+          cases: [
             { name: 'c1', only: null },
             { name: 'big_only', only: ['big'] },
           ],
           steps: 0,
           params: [
-            { name: 'throttle', value: 50, from: 'scenario', type: 'integer' },
-            { name: 'tag', value: '0001', from: 'scenario', type: 'string' },
+            { name: 'throttle', value: 50, from: 'scenario' },
+            { name: 'tag', value: '0001', from: 'scenario' },
           ],
           param_meta: [
             { name: 'throttle', type: 'integer' },
@@ -497,15 +496,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
           file: firstScenario,
           name: 'cases',
           case: 'c1',
-          cases: ['c1', 'big_only'],
-          case_details: [
+          cases: [
             { name: 'c1', only: null },
             { name: 'big_only', only: ['big'] },
           ],
           steps: 2,
           params: [
-            { name: 'throttle', value: 75, from: 'request_file', type: 'integer' },
-            { name: 'tag', value: '0123', from: 'request_file', type: 'string' },
+            { name: 'throttle', value: 75, from: 'request_file' },
+            { name: 'tag', value: '0123', from: 'request_file' },
+          ],
+          param_meta: [
+            { name: 'throttle', type: 'integer' },
+            { name: 'tag', type: 'string' },
           ],
         },
       },
@@ -574,7 +576,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
           over_at_ms: 100,
         },
         result: {
-          vehicle_sil_run: 2,
+          vehicle_sil_run: 3,
           file: 'bad-lines.yaml',
           result: 'passed',
           end: 'completed',
@@ -649,14 +651,13 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
           file: firstScenario,
           name: 'cases',
           case: scenarioCase,
-          cases: ['case_a', 'case_b', 'big_only'],
-          case_details: [
+          cases: [
             { name: 'case_a', only: null },
             { name: 'case_b', only: null },
             { name: 'big_only', only: ['big'] },
           ],
           steps: 2,
-          params: [{ name: 'throttle', value: throttle, from: 'case', type: 'integer' }],
+          params: [{ name: 'throttle', value: throttle, from: 'case' }],
           param_meta: [{ name: 'throttle', type: 'integer' }],
         },
       },

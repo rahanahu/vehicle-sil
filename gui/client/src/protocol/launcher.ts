@@ -182,7 +182,7 @@ export type ScenarioParamValue = string | number | boolean;
 /** Declared parameter type derived from template parameter definitions. */
 export type ScenarioParamType = Open<'integer' | 'number' | 'boolean' | 'string'>;
 
-/** Metadata of one named case in a multi-case scenario (`scenario.case_details[]`). */
+/** Metadata of one named case in a multi-case scenario (`scenario.cases[]`). */
 export interface CheckScenarioCaseDetail extends FromLauncher {
   name: string;
   /** Variant restriction (`only:`) of the case, or null if unrestricted. */
@@ -202,9 +202,6 @@ export interface CheckScenarioParam extends FromLauncher {
   name: string;
   value: ScenarioParamValue;
   from: string;
-  type?: ScenarioParamType | null;
-  values?: string[] | null;
-  description?: string | null;
 }
 
 /** One frame in a step's template call stack (outermost to immediate caller). */
@@ -263,15 +260,6 @@ export const readCheckScenarioParam = (
     name: field(f, path, 'name', string),
     value: field(f, path, 'value', readParamScalar),
     from: field(f, path, 'from', lenient(string, '', u)),
-    ...(f['type'] === undefined
-      ? {}
-      : { type: field(f, path, 'type', soft(nullable(string), null, u)) }),
-    ...(f['values'] === undefined
-      ? {}
-      : { values: field(f, path, 'values', soft(nullable(items(string, u)), null, u)) }),
-    ...(f['description'] === undefined
-      ? {}
-      : { description: field(f, path, 'description', soft(nullable(string), null, u)) }),
   });
 };
 
@@ -357,15 +345,13 @@ export interface CheckScenario extends FromLauncher {
   name: string | null;
   /** Selected case name, or null if omitted. */
   case?: string | null;
-  /** Available case names when the scenario defines `cases:`. */
-  cases?: string[];
-  /** Case metadata including variant restrictions (`only`). */
-  case_details?: CheckScenarioCaseDetail[];
+  /** Available cases with variant restrictions (`only`) when the scenario defines `cases:`. */
+  cases?: CheckScenarioCaseDetail[];
   /** Number of steps. */
   steps: number;
   /** Variant restriction (`only:`) of the scenario, if any. */
   only?: string[];
-  /** Resolved parameters and their provenance/metadata. */
+  /** Resolved parameters and their provenance (`{name, value, from}`). */
   params?: CheckScenarioParam[];
   /** Template parameter metadata (including parameters missing a value). */
   param_meta?: CheckScenarioParamMeta[];
@@ -387,14 +373,11 @@ const readCheckScenario = (value: unknown, path: string, u?: Unreadable): CheckS
     case: field(f, path, 'case', soft(nullable(string), null, u)),
     ...(f['cases'] === undefined
       ? {}
-      : { cases: field(f, path, 'cases', soft(items(string, u), [], u)) }),
-    ...(f['case_details'] === undefined
-      ? {}
       : {
-          case_details: field(
+          cases: field(
             f,
             path,
-            'case_details',
+            'cases',
             soft(
               items((v, p) => readCheckScenarioCaseDetail(v, p, u), u),
               [],
@@ -596,7 +579,7 @@ export interface CheckResult extends FromLauncher {
 /** Reads a check result. With u, part by part. */
 export const readCheckResult = (value: unknown, path: string, u?: Unreadable): CheckResult => {
   const f = object(value, path);
-  version(f, path, 'vehicle_sil_check', 1, u);
+  version(f, path, 'vehicle_sil_check', 2, u);
   return withRaw(f, {
     file: field(f, path, 'file', soft(nullable(string), null, u)),
     result: field(f, path, 'result', lenient(string, '', u)),
@@ -960,7 +943,7 @@ const readRunTraffic = (value: unknown, path: string, u?: Unreadable): RunTraffi
   });
 };
 
-/** Result of `vehicle_sil_launch run --json` (format version 2). */
+/** Result of `vehicle_sil_launch run --json` (format version 3). */
 export interface RunResult extends FromLauncher {
   file: string | null;
   result: RunResultName;
@@ -996,7 +979,7 @@ export interface RunResult extends FromLauncher {
  */
 export const readRunResult = (value: unknown, path: string, u?: Unreadable): RunResult => {
   const f = object(value, path);
-  version(f, path, 'vehicle_sil_run', 2, u);
+  version(f, path, 'vehicle_sil_run', 3, u);
   return withRaw(f, {
     file: field(f, path, 'file', soft(nullable(string), null, u)),
     result: field(f, path, 'result', lenient(string, '', u)),

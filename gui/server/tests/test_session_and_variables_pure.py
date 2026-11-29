@@ -95,12 +95,17 @@ def test_session_projection_scenario_sanitization_and_merge() -> None:
     kept_pass = session_projection.sanitize_scenario_step({"index": 1, "status": "passed"}, prev, 50)
     assert kept_pass["failed_line"] is None
 
-    merged = session_projection.merge_scenario_params(
-        [{"name": "p1", "value": 1, "from": "default", "type": "int", "description": "desc"}],
-        [{"name": "p1", "value": 2, "from": "cli"}, {"name": "p2", "value": "x", "from": "default"}],
+    sanitized = session_projection.sanitize_scenario_params(
+        [
+            {"name": "p1", "value": 2, "from": "cli", "type": "int", "description": "desc"},
+            {"name": "p2", "value": "x", "from": "default"},
+        ],
+        50,
     )
-    assert merged[0] == {"name": "p1", "value": 2, "from": "cli", "type": "int", "description": "desc"}
-    assert merged[1] == {"name": "p2", "value": "x", "from": "default"}
+    assert sanitized == [
+        {"name": "p1", "value": 2, "from": "cli"},
+        {"name": "p2", "value": "x", "from": "default"},
+    ]
 
 
 def test_session_logs_store_eviction_shared_bucket_and_replay_dedup() -> None:

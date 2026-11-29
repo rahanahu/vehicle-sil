@@ -948,7 +948,7 @@ void usage(const Options& o)
             "the message:\n" + none.standard_error);
     const Captured json = launch(o, {"run", "--json", "--bad"}, dir);
     expect_code(json, 4, "run --json --bad");
-    require(contains(json.standard_output, "\"vehicle_sil_run\": 2,\n") && contains(json.standard_output, "\"result\": \"usage\",\n") &&
+    require(contains(json.standard_output, "\"vehicle_sil_run\": 3,\n") && contains(json.standard_output, "\"result\": \"usage\",\n") &&
                 contains(json.standard_output, "\"message\": \"unknown option --bad\""),
             "the run's JSON for a usage error:\n" + json.standard_output);
     const Captured logDir = launch(o, {"check", "--log-dir", "x", "sim.yaml"}, dir);
@@ -1126,7 +1126,7 @@ void disabled(const Options& o)
     // Conflicting --disable and --enable with --json: usage error JSON retains file, nothing starts.
     const Captured typoJson = launch(o, {"run", "--json", "--disable", "Engine", "sim.yaml", "--enable", "Engine"}, dir);
     expect_code(typoJson, 4, "run --json --disable Engine --enable Engine");
-    require(contains(typoJson.standard_output, "\"vehicle_sil_run\": 2,\n") &&
+    require(contains(typoJson.standard_output, "\"vehicle_sil_run\": 3,\n") &&
                 contains(typoJson.standard_output, "\"file\": \"sim.yaml\",\n") &&
                 contains(typoJson.standard_output, "\"result\": \"usage\",\n") &&
                 contains(typoJson.standard_output, "\"message\": \"--disable and --enable both name Engine: give one of them\""),

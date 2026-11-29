@@ -257,25 +257,6 @@ export interface ScenarioView {
   overAtMs: number | null;
 }
 
-function mergeScenarioParams(
-  prev: readonly CheckScenarioParam[] | undefined,
-  next: readonly CheckScenarioParam[] | undefined,
-): readonly CheckScenarioParam[] | undefined {
-  if (next === undefined) return prev;
-  if (!prev || prev.length === 0) return next;
-  const byName = new Map(prev.map((p) => [p.name, p]));
-  return next.map((p) => {
-    const old = byName.get(p.name);
-    if (!old) return p;
-    return {
-      ...p,
-      ...(p.type == null && old.type != null ? { type: old.type } : {}),
-      ...(p.values == null && old.values != null ? { values: old.values } : {}),
-      ...(p.description == null && old.description != null ? { description: old.description } : {}),
-    };
-  });
-}
-
 function scenarioView(
   summary: SummaryScenario,
   launcherState: StateReport | null = null,
@@ -601,14 +582,14 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
     : session.scenario;
   if (scenario && result?.scenario) {
     const resultHandedOver = handedOver && result.scenario.status === 'passed';
-    const mergedParams = mergeScenarioParams(scenario.params, result.scenario.params);
+    const nextParams = result.scenario.params ?? scenario.params;
     scenario = {
       ...scenario,
       name: result.scenario.name ?? scenario.name,
       ...(result.scenario.case !== undefined
         ? { case: result.scenario.case ?? scenario.case ?? null }
         : {}),
-      ...(mergedParams === undefined ? {} : { params: mergedParams }),
+      ...(nextParams === undefined ? {} : { params: nextParams }),
       stepCount: result.scenario.steps.length,
       steps: result.scenario.steps,
       stepsOmitted: 0,
@@ -901,17 +882,14 @@ function applyOne(session: SessionView, event: LauncherEvent, logs: LogLine[]): 
           ? (() => {
               const handedOver =
                 event.result.scenario.status === 'passed' ? next.scenario.handedOver : false;
-              const mergedParams = mergeScenarioParams(
-                next.scenario.params,
-                event.result.scenario.params,
-              );
+              const nextParams = event.result.scenario.params ?? next.scenario.params;
               return {
                 ...next.scenario,
                 name: event.result.scenario.name,
                 ...(event.result.scenario.case !== undefined
                   ? { case: event.result.scenario.case ?? next.scenario.case ?? null }
                   : {}),
-                ...(mergedParams === undefined ? {} : { params: mergedParams }),
+                ...(nextParams === undefined ? {} : { params: nextParams }),
                 stepCount: next.scenario.stepCount ?? event.result.scenario.steps.length,
                 steps: event.result.scenario.steps,
                 status: event.result.scenario.status,

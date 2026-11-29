@@ -387,7 +387,7 @@ describe('the readers read summaries and events part by part', () => {
     const raw = structuredClone((ended?.response as { session: Record<string, unknown> }).session);
     raw['findings'] = [{ severity: 'error', message: 'm', code: 5 }, 'junk'];
     raw['participants'] = [{ name: 'A', state: 'ended', signal: 9 }];
-    (raw['result'] as Record<string, unknown>)['vehicle_sil_run'] = 3;
+    (raw['result'] as Record<string, unknown>)['vehicle_sil_run'] = 4;
     const summary = readSessionResponse({ session: raw });
     expect(summary?.findings).toEqual([expect.objectContaining({ code: '', message: 'm' })]);
     expect(summary?.participants[0]).toMatchObject({ name: 'A', state: 'ended', signal: null });
@@ -836,7 +836,7 @@ describe('the readers refuse what they cannot read', () => {
   it('reads check scenario case metadata, param_meta, missing_params, and top-level variant/params', () => {
     const check = readCheckResponse({
       check: {
-        vehicle_sil_check: 1,
+        vehicle_sil_check: 2,
         file: 'sub/simulation.yaml',
         result: 'usage',
         errors: 1,
@@ -876,8 +876,7 @@ describe('the readers refuse what they cannot read', () => {
           file: 'sub/scenarios/cases.yaml',
           name: 'drive cases',
           case: null,
-          cases: ['idle', 'full_load'],
-          case_details: [
+          cases: [
             { name: 'idle', only: null },
             { name: 'full_load', only: ['hil'] },
           ],
@@ -887,9 +886,6 @@ describe('the readers refuse what they cannot read', () => {
               name: 'mode',
               value: 'eco',
               from: 'default',
-              type: 'enum',
-              values: ['eco', 'sport'],
-              description: 'drive mode',
             },
           ],
           param_meta: [
@@ -919,8 +915,7 @@ describe('the readers refuse what they cannot read', () => {
       file: 'sub/scenarios/cases.yaml',
       name: 'drive cases',
       case: null,
-      cases: ['idle', 'full_load'],
-      case_details: [
+      cases: [
         { name: 'idle', only: null },
         { name: 'full_load', only: ['hil'] },
       ],
@@ -929,9 +924,6 @@ describe('the readers refuse what they cannot read', () => {
           name: 'mode',
           value: 'eco',
           from: 'default',
-          type: 'enum',
-          values: ['eco', 'sport'],
-          description: 'drive mode',
         },
       ],
       param_meta: [
@@ -1023,8 +1015,6 @@ describe('the readers refuse what they cannot read', () => {
               name: 'target_rpm',
               value: 3000,
               from: 'cli',
-              type: 'integer',
-              description: 'target engine rpm',
             },
           ],
           step_count: 1,
@@ -1080,8 +1070,6 @@ describe('the readers refuse what they cannot read', () => {
         name: 'target_rpm',
         value: 3000,
         from: 'cli',
-        type: 'integer',
-        description: 'target engine rpm',
       },
     ]);
     expect(summary?.scenario?.steps[0]).toMatchObject({

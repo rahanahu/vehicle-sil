@@ -10,7 +10,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError, f
 from .base import (
     CommandId,
     ContractModel,
-    ExactLiteral1,
+    ExactLiteral2,
     ExactLiteralFalse,
     ExactLiteralTrue,
     NonEmptyStr,
@@ -107,7 +107,7 @@ class CheckEvent(_LauncherEventBase):
 
 
 class WsCheckObject(InboundCheckObject):
-    vehicle_sil_check: ExactLiteral1
+    vehicle_sil_check: ExactLiteral2
 
 
 class WsCheckEvent(_LauncherEventBase):

@@ -1293,7 +1293,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
   afterEach(() => vi.useRealTimers());
 
   const multiRateCheck = {
-    vehicle_sil_check: 1,
+    vehicle_sil_check: 2,
     file: 'simulation.yaml',
     result: 'passed',
     errors: 0,

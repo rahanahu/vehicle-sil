@@ -238,11 +238,12 @@ def serve_main(argv: list[str]) -> int:
                 emit(next_ev("phase", run=run_id, phase="ended"))
                 res_kind = "usage" if chk_doc["result"] == "usage" else "check_failed"
                 emit(next_ev("result", run=run_id, launcher_ends=once, status=settle_run_status(ends=once), result={
-                    "vehicle_sil_run": 2, "vehicle_sil": version(), "file": cfg,
+                    "vehicle_sil_run": 3, "vehicle_sil": version(), "file": cfg,
                     "result": res_kind, "end": res_kind, "ok": False, "simulation": "not_started",
                     "interrupted_by": None, "message": "check failed",
                     "errors": chk_doc["errors"], "warnings": chk_doc["warnings"],
                     "notes": chk_doc["notes"], "check": chk_doc, "participants": [], "findings": chk_doc["findings"],
+                    "timeline": None,
                 }))
                 if once:
                     return chk_code or 1

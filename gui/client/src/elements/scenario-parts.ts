@@ -94,14 +94,11 @@ export class VsilCaseSelectElement extends Part {
             clear();
             return;
           }
-          const details = new Map(
-            (checked.scenario?.case_details ?? []).map((detail) => [detail.name, detail]),
-          );
           const activeVariant = variant || (checked.variant ?? '');
           select.replaceChildren(new Option('(choose a case)', ''));
-          for (const name of cases) {
-            const option = new Option(name, name);
-            const only = details.get(name)?.only ?? null;
+          for (const detail of cases) {
+            const option = new Option(detail.name, detail.name);
+            const only = detail.only ?? null;
             if (activeVariant && only && !only.includes(activeVariant)) {
               option.disabled = true;
               option.title = `Only for variants: ${only.join(', ')}`;

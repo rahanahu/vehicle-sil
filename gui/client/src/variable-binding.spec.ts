@@ -1171,7 +1171,7 @@ describe('client.variables.bind', () => {
           },
           launcher_state: { ...runningState, phase: 'ended' },
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             file: 'sim.yaml',
             result: 'passed',
             end: 'completed',

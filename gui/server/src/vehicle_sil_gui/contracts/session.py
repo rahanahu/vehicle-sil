@@ -213,6 +213,7 @@ class ResultSummary(OpenContractModel):
     ok: StrictBool
     end: StrictStr | None = None
     message: StrictStr | None = None
+    timeline: StrictStr | None = None
 
 
 class SessionIntentSummary(ContractModel):

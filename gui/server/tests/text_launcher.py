@@ -70,7 +70,7 @@ def fabricated(result: str, participants: list | None = None) -> str:
         if result == "passed"
         else {"eligible": False, "reason": "usage" if result == "usage" else "config-unreadable", "message": f"stand-in: {result}"}
     )
-    return json.dumps({"vehicle_sil_check": 1, "result": result, "errors": errors, "warnings": 0, "notes": 0,
+    return json.dumps({"vehicle_sil_check": 2, "result": result, "errors": errors, "warnings": 0, "notes": 0,
                        "participants": participants or [], "networks": [], "findings": findings,
                        "file_sha256": "0" * 64 if result != "unreadable" else None,
                        "hot_eligibility": elig}, indent=2)

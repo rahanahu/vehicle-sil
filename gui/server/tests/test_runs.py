@@ -1036,8 +1036,8 @@ def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path
         assert chk["check"]["hot_eligibility"]["eligible"] is True, chk
         sc = chk["check"]["scenario"]
         assert sc["case"] is None
-        assert sc["cases"] == ["idle", "load"]
-        assert sc["case_details"] == [{"name": "idle", "only": None}, {"name": "load", "only": ["small"]}]
+        assert sc["cases"] == [{"name": "idle", "only": None}, {"name": "load", "only": ["small"]}]
+        assert "case_details" not in sc
         assert [p["name"] for p in sc["param_meta"]] == ["mode", "target_rpm"]
         assert sc["missing_params"] == ["target_rpm"]
 

@@ -45,10 +45,8 @@ void write_shape_value(vehicle_sil::json::JsonWriter& w, std::string_view key, c
 /// Writes a non-empty `call_stack` array (`key`) into the object `w` is in; does nothing if `stack` is empty.
 void write_call_stack_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<scenario::SourceFrame>& stack);
 /// An array `key` of parameters: each with "name", "value" (as a scenario reads it: true or false,
-/// a number, or a text) and "from" (param_source_name()), plus optional "type", "values", and
-/// "description" when `meta` provides template-derived metadata for that parameter.
-void write_params_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<config::ParamValue>& params,
-                       const std::vector<scenario::ScenarioParamMeta>* meta = nullptr);
+/// a number, or a text) and "from" (param_source_name()).
+void write_params_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<config::ParamValue>& params);
 /// The array "findings".
 void write_findings_json(vehicle_sil::json::JsonWriter& w, const std::string& file, const std::vector<config::Finding>& findings);
 /// The members of one finding of "findings" (severity, code, file, ...), into the object `w` is in.
@@ -63,16 +61,14 @@ void write_finding_members(vehicle_sil::json::JsonWriter& w, const std::string& 
 /// run --scenario, for people: one line with the result, then a table of the steps (line, what,
 /// result, the virtual time that decided it).
 [[nodiscard]] std::string scenario_text(const scenario::ScenarioRun& scenario);
-/// The result's "scenario" object, as the member `key` of the object `w` is in. `timeline`: the
-/// timeline file of the run (run --timeline), its last member "timeline"; "": no such member.
-void write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario,
-                         const std::string& timeline = {});
+/// The result's "scenario" object, as the member `key` of the object `w` is in.
+void write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario);
 /// The members "inputs" (the dithers the scenario's "inputs" declare: variable, line, dither with
 /// its shape and text) and "lines" (what the text puts on the inputs that have a dither: variable,
 /// kind, line, step, from_ms, to_ms, time_source, after_line, shape, text), into the object `w` is in.
 /// What a line of a timeline file has too has the same name and meaning; a time that is not known
 /// before the run is null ("time_source" says why), and so is the end of a dither, which has none.
-/// Of a scenario with a dither (Scenario::has_dither); the check's and the run's are the same.
+/// Of a scenario with a dither (Scenario::has_dither), written in check --json.
 void write_scenario_lines_json(vehicle_sil::json::JsonWriter& w, const std::vector<scenario::ScenarioLineText>& inputs,
                                const std::vector<scenario::ScenarioLineText>& lines);
 /// The same list for people: a table (input, from, to, what, line).

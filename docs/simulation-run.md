@@ -1187,7 +1187,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 
 | Key | Value |
 |---|---|
-| `vehicle_sil_run` | Format version (currently 2) |
+| `vehicle_sil_run` | Format version (currently 3) |
 | `vehicle_sil` | vehicle-sil version of `vehicle_sil_launch` |
 | `file` | The configuration file (as given in the arguments) |
 | `result` | `"passed"`, `"stopped"`, `"incomplete"`, `"failed"`, `"interrupted"`, `"check_failed"` (check errors; nothing was started), `"unreadable"`, `"setup_failed"`, `"usage"` (see [Exit codes](#exit-codes)) |
@@ -1204,8 +1204,9 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
 | `check` | The check result (the same object as `check --json`) |
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
+| `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
 
-The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains a `scenario` (`file`, `name`, `steps`). Both `scenario` objects also have `inputs[]` (the dithers declared in `inputs`) and `lines[]` (the list of what the text places on the inputs): empty in a scenario without a `dither`, `null` if the scenario could not be read.
+The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
 
 Values of `simulation`:
 
@@ -1217,7 +1218,7 @@ Values of `simulation`:
 | `"interrupted"` | Stopped by a stop request (Ctrl+C, the `stop` command and similar; `end` says which kind) |
 | `"not_started"` | Did not start |
 
-In a run with `--scenario`, look at `scenario.status` to tell which meaning `"ended"` has. If it is `"passed"` or `"failed"`, the run stopped because the scenario ended (or, after an `after_scenario: "pause"` handover where `scenario.status` is already `"passed"`, because a participant stopped it or a `stop` command ended the run with `"stopped"`, exit code 0 rather than `incomplete` exit code 5). If scenario steps were skipped, `scenario.skipped_steps` has their number (`status` stays `"passed"`). A skipped step has `at_ms` null. In a run with `--timeline`, `scenario.timeline` holds the name of the timeline file, as given in the arguments, and `null` without it (see [Recording a scenario run on a timeline](#recording-a-scenario-run-on-a-timeline---timeline)).
+In a run with `--scenario`, look at `scenario.status` to tell which meaning `"ended"` has. If it is `"passed"` or `"failed"`, the run stopped because the scenario ended (or, after an `after_scenario: "pause"` handover where `scenario.status` is already `"passed"`, because a participant stopped it or a `stop` command ended the run with `"stopped"`, exit code 0 rather than `incomplete` exit code 5). If scenario steps were skipped, `scenario.skipped_steps` has their number (`status` stays `"passed"`). A skipped step has `at_ms` null. In any run with `--timeline`, top-level `timeline` holds the name of the timeline file, as given in the arguments, and `null` without it (see [Recording a scenario run on a timeline](#recording-a-scenario-run-on-a-timeline---timeline)).
 
 Keys of `participants[]`:
 
@@ -1310,7 +1311,7 @@ For a program that decides whether frames arrived, read `delivered` of each netw
 <!-- vehicle_sil_launch run simulation.yaml --json -->
 ```json
 {
-  "vehicle_sil_run": 2,
+  "vehicle_sil_run": 3,
   "vehicle_sil": "<version>",
   "file": "simulation.yaml",
   "result": "passed",
@@ -1417,7 +1418,7 @@ For a program that decides whether frames arrived, read `delivered` of each netw
   },
   "findings": [],
   "check": {
-    "vehicle_sil_check": 1,
+    "vehicle_sil_check": 2,
     "vehicle_sil": "<version>",
     "file": "simulation.yaml",
     "result": "passed",
@@ -1614,7 +1615,8 @@ For a program that decides whether frames arrived, read `delivered` of each netw
       "reason": null,
       "message": null
     }
-  }
+  },
+  "timeline": null
 }
 ```
 
@@ -1628,7 +1630,7 @@ With `--timeline <file>`, `run` writes the values (and, when enabled, virtual-ti
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
 ```
 
-- The file is written after the run, and stderr gets the line `[vehicle_sil_launch] timeline: <file>` (a `log` event under `serve [--once]`). In the result of `run --json` and `serve [--once]`, `scenario.timeline` holds the file name for scenario runs (`null` without `--timeline`), and top-level `timeline` holds the file name for manual runs that wrote a timeline (omitted otherwise). **Without `--timeline`, nothing else in the output of a run changes.**
+- The file is written after the run, and stderr gets the line `[vehicle_sil_launch] timeline: <file>` (a `log` event under `serve [--once]`). In the result of `run --json` and `serve [--once]`, top-level `timeline` holds the file name when `--timeline` wrote a timeline, and `null` otherwise (regardless of whether `--scenario` was passed). **Without `--timeline`, nothing else in the output of a run changes.**
 - The file is opened before anything is started (missing directories are created). If it cannot be opened, the run ends with the error `setup` (exit code 3) and starts nothing. If the file cannot be written after the run (a full disk, for example), the error is `timeline-write`. The scenario result (`scenario.status`) does not change, but the finding is an error, so the run fails even when the scenario passed (exit code 1).
 - If points, ECU events, or CAN frames were dropped (at the limits or because a CAN frame had no virtual timestamp), the `timeline:` line adds the dropped counts, and the run reports the note `timeline-limit` (see "Limits" below). The exit code does not change.
 - The file is written whether the run passes, fails or ends partway. It is not written when a check error kept the run from starting anything.

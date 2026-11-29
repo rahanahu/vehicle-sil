@@ -130,7 +130,7 @@ describe('raw of the launcher objects', () => {
 
     const withStep = readCheckResult(
       {
-        vehicle_sil_check: 1,
+        vehicle_sil_check: 2,
         file: 'sim.yaml',
         result: 'passed',
         errors: 0,
@@ -227,7 +227,7 @@ describe('raw of the launcher objects', () => {
     expect(() =>
       readCheckResult(
         {
-          vehicle_sil_check: 1,
+          vehicle_sil_check: 2,
           file: 'sim.yaml',
           result: 'passed',
           errors: 0,
@@ -348,7 +348,7 @@ describe('raw of the launcher objects', () => {
     const uCheck = new Unreadable('check');
     const checkWithEndMs = readCheckResult(
       {
-        vehicle_sil_check: 1,
+        vehicle_sil_check: 2,
         file: 'sim.yaml',
         result: 'passed',
         errors: 0,
@@ -369,7 +369,7 @@ describe('raw of the launcher objects', () => {
     const uResult = new Unreadable('result');
     const resultWithEndMs = readRunResult(
       {
-        vehicle_sil_run: 2,
+        vehicle_sil_run: 3,
         result: 'passed',
         end: 'completed',
         ok: true,
@@ -440,7 +440,7 @@ describe('raw of the launcher objects', () => {
 
     const chk = readCheckResult(
       {
-        vehicle_sil_check: 1,
+        vehicle_sil_check: 2,
         file: 'sim.yaml',
         result: 'passed',
         errors: 0,
@@ -458,7 +458,7 @@ describe('raw of the launcher objects', () => {
 
     const res = readRunResult(
       {
-        vehicle_sil_run: 2,
+        vehicle_sil_run: 3,
         result: 'passed',
         end: 'completed',
         ok: true,

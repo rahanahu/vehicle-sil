@@ -49,7 +49,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             return 3, {
-                "vehicle_sil_check": 1, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
+                "vehicle_sil_check": 2, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
                 "file": cfg_path, "result": "unreadable", "strict": False,
                 "errors": 1, "warnings": 0, "notes": 0,
                 "participants": [], "networks": [], "findings": [],
@@ -68,7 +68,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
         conflict = set(disable) & set(manual)
         if unknown or conflict:
             return 4, {
-                "vehicle_sil_check": 1, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
+                "vehicle_sil_check": 2, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
                 "file": cfg_path, "result": "usage", "strict": False,
                 "errors": 1, "warnings": 0, "notes": 0,
                 "participants": [], "networks": [],
@@ -90,7 +90,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
         else:
             elig = {"eligible": True, "reason": None, "message": None}
         return 0, {
-            "vehicle_sil_check": 1, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
+            "vehicle_sil_check": 2, "vehicle_sil": "__VEHICLE_SIL_VERSION__",
             "file": cfg_path, "result": "passed", "strict": False,
             "errors": 0, "warnings": 0, "notes": 0,
             "participants": participants, "networks": [], "findings": [],
@@ -269,7 +269,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
             if mode in ("check-fail-first", "check-fail-request") and run_counter == 1:
                 req_file = cmd.get("request", cfg) if mode == "check-fail-request" else cfg
                 emit({"event": "check", "seq": seq, "t_ms": t_ms, "run": run_id, "check": {
-                    "vehicle_sil_check": 1, "result": "failed", "errors": 1, "warnings": 0, "notes": 0,
+                    "vehicle_sil_check": 2, "result": "failed", "errors": 1, "warnings": 0, "notes": 0,
                     "participants": [], "networks": [],
                     "findings": [{"severity": "error", "code": "step-mismatch", "file": req_file, "line": 1,
                                   "participant": "Engine", "network": None,
@@ -290,7 +290,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     sys.exit(2)
                 continue
             emit({"event": "check", "seq": seq, "t_ms": t_ms, "run": run_id, "check": {
-                "vehicle_sil_check": 1, "result": "passed", "errors": 0, "warnings": 0, "notes": 0,
+                "vehicle_sil_check": 2, "result": "passed", "errors": 0, "warnings": 0, "notes": 0,
                 "participants": [{"name": "Engine", "enabled": True, "manual": False, "variables": []}],
                 "networks": [], "findings": [],
             }})

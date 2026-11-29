@@ -691,7 +691,7 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
             assert sent["case"] == "load"
             assert sent["after_scenario"] == "pause"
 
-            # Feed check + result events to verify scenario.params metadata merging
+            # Feed check + result events to verify scenario.params tracking ({name, value, from})
             run.session.feed_event({
                 "event": "check",
                 "seq": 1,
@@ -703,8 +703,8 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
                         "case": "load",
                         "steps": 1,
                         "params": [
-                            {"name": "rpm", "value": 3000, "from": "cli", "type": "integer", "description": "target rpm"},
-                            {"name": "dry", "value": False, "from": "cli", "type": "bool"},
+                            {"name": "rpm", "value": 3000, "from": "cli"},
+                            {"name": "dry", "value": False, "from": "cli"},
                         ],
                     },
                 },
@@ -742,8 +742,8 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
             }
             assert summary["scenario"]["case"] == "load"
             assert summary["scenario"]["params"] == [
-                {"name": "rpm", "value": 3000, "from": "cli", "type": "integer", "description": "target rpm"},
-                {"name": "dry", "value": False, "from": "cli", "type": "bool"},
+                {"name": "rpm", "value": 3000, "from": "cli"},
+                {"name": "dry", "value": False, "from": "cli"},
             ]
 
             # End the first run so we can re-run from summary["intent"]

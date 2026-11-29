@@ -533,7 +533,7 @@ TEST_CASE(the_json_report)
     const std::string v(version());
     check_text(json.substr(0, json.find("  \"check\": {")),
                "{\n"
-               "  \"vehicle_sil_run\": 2,\n"
+               "  \"vehicle_sil_run\": 3,\n"
                "  \"vehicle_sil\": \"" + v + "\",\n"
                "  \"file\": \"sim.yaml\",\n"
                "  \"result\": \"interrupted\",\n"
@@ -657,9 +657,9 @@ TEST_CASE(the_json_report)
                "      \"detail\": null\n"
                "    }\n"
                "  ],\n");
-    // The check's JSON inside, indented one level, and the end.
-    CHECK(json.find("  \"check\": {\n    \"vehicle_sil_check\": 1,\n") != std::string::npos);
-    CHECK(json.ends_with("  }\n}\n"));
+    // The check's JSON inside, indented one level, and top-level timeline at the end.
+    CHECK(json.find("  \"check\": {\n    \"vehicle_sil_check\": 2,\n") != std::string::npos);
+    CHECK(json.ends_with("  },\n  \"timeline\": null\n}\n"));
     // check --compare-commands is the check's alone: a run's check compares nothing.
     CHECK(json.find("    \"commands\": null,\n") != std::string::npos);
 #ifndef _WIN32
@@ -952,12 +952,13 @@ TEST_CASE(log_names_avoid_windows_devices_and_the_json_names_the_log)
 TEST_CASE(an_unexpected_failure_is_written_in_the_form_of_the_command)
 {
     const std::string run = format_internal_error_json(CommandKind::Run, "sim.yaml", "boom");
-    CHECK(run.rfind("{\n  \"vehicle_sil_run\": 2,\n", 0) == 0);
+    CHECK(run.rfind("{\n  \"vehicle_sil_run\": 3,\n", 0) == 0);
     CHECK(run.find("\"file\": \"sim.yaml\"") != std::string::npos);
     CHECK(run.find("\"code\": \"internal\"") != std::string::npos && run.find("\"message\": \"boom\"") != std::string::npos);
     CHECK(run.find("  \"errors\": 1,\n") != std::string::npos);
+    CHECK(run.ends_with("  },\n  \"timeline\": null\n}\n"));
     const std::string check = format_internal_error_json(CommandKind::Check, "sim.yaml", "boom");
-    CHECK(check.rfind("{\n  \"vehicle_sil_check\": 1,\n", 0) == 0);
+    CHECK(check.rfind("{\n  \"vehicle_sil_check\": 2,\n", 0) == 0);
     CHECK(check.find("\"file\": \"sim.yaml\"") != std::string::npos);
     CHECK(check.find("\"code\": \"internal\"") != std::string::npos);
 }
@@ -967,9 +968,9 @@ TEST_CASE(a_wrong_command_line_and_an_internal_error_are_written_in_the_form_of_
     const std::vector<Finding> errors{Finding{Severity::Error, "usage", "bad", 0, "", ""}};
     const std::vector<std::string> variants{"left_hand"};
     const std::string check = format_usage_json(CommandKind::Check, "a.yaml", errors, variants);
-    CHECK(check.rfind("{\n  \"vehicle_sil_check\": 1,\n", 0) == 0);
+    CHECK(check.rfind("{\n  \"vehicle_sil_check\": 2,\n", 0) == 0);
     CHECK(check.find("\"result\": \"usage\"") != std::string::npos && check.find("left_hand") != std::string::npos);
-    CHECK(format_usage_json(CommandKind::Run, "a.yaml", errors, variants).rfind("{\n  \"vehicle_sil_run\": 2,\n", 0) == 0);
+    CHECK(format_usage_json(CommandKind::Run, "a.yaml", errors, variants).rfind("{\n  \"vehicle_sil_run\": 3,\n", 0) == 0);
     CHECK(format_usage_json(CommandKind::Test, "a.yaml", errors).find("\"usage\"") != std::string::npos);
     CHECK(format_usage_json(CommandKind::Connections, "a.yaml", errors).find("\"usage\"") != std::string::npos);
     const RunReport event = usage_run_report("a.yaml", errors, variants);
@@ -2143,4 +2144,53 @@ TEST_CASE(run_report_preserves_distinct_failed_line_and_paren_filename_call_stac
     // Finding JSON also carries structured call_stack with untruncated parenthetical filenames.
     CHECK(j.find("\"file\": \"scenarios/test (cold).yaml\"") != std::string::npos);
     CHECK(j.find("\"file\": \"scenarios/templates/outer (stage 1).yaml\"") != std::string::npos);
+}
+
+TEST_CASE(run_json_v3_unifies_top_level_timeline_and_omits_scenario_inputs_lines_and_timeline)
+{
+    // With scenario and timeline: top-level timeline string, scenario omits timeline/inputs/lines.
+    RunOutcome withScenario = passed_run();
+    scenario::ScenarioRun sr;
+    sr.file = "s.yaml";
+    sr.name = "demo";
+    sr.status = scenario::ScenarioStatus::Passed;
+    sr.over_at = SimTime{std::chrono::milliseconds(50)};
+    sr.has_dither = true;
+    scenario::ScenarioLineText lineText;
+    lineText.variable = "Engine.throttle";
+    lineText.kind = "dither";
+    lineText.line = 3;
+    lineText.time_source = scenario::ScenarioLineText::TimeSource::FirstWrite;
+    lineText.text = "dither";
+    sr.inputs.push_back(lineText);
+    sr.lines = sr.inputs;
+    withScenario.scenario.result = sr;
+    withScenario.scenario.timeline = "out/demo.timeline.json";
+
+    const std::string withTl = format_run_json(report_of(withScenario));
+    const auto scenPos = withTl.rfind("\n  \"scenario\": {");
+    CHECK(scenPos != std::string::npos);
+    const std::string tail = withTl.substr(scenPos);
+    CHECK(tail.find("\"inputs\"") == std::string::npos);
+    CHECK(tail.find("\"lines\"") == std::string::npos);
+    CHECK(tail.find("\n    \"timeline\"") == std::string::npos);
+    CHECK(tail.ends_with("  },\n  \"timeline\": \"out/demo.timeline.json\"\n}\n"));
+
+    // With scenario and no timeline: top-level timeline is null.
+    withScenario.scenario.timeline.clear();
+    const std::string scenNoTl = format_run_json(report_of(withScenario));
+    CHECK(scenNoTl.ends_with("  },\n  \"timeline\": null\n}\n"));
+    CHECK(scenNoTl.substr(scenNoTl.rfind("\n  \"scenario\": {")).find("\n    \"timeline\"") == std::string::npos);
+
+    // Manual run with timeline: top-level timeline string, no scenario.
+    RunOutcome manual = passed_run();
+    manual.scenario.timeline = "out/manual.timeline.json";
+    const std::string manualWithTl = format_run_json(report_of(manual));
+    CHECK(manualWithTl.find("\n  \"scenario\":") == std::string::npos);
+    CHECK(manualWithTl.ends_with("  },\n  \"timeline\": \"out/manual.timeline.json\"\n}\n"));
+
+    // Manual run without timeline: top-level timeline is null.
+    manual.scenario.timeline.clear();
+    const std::string manualNoTl = format_run_json(report_of(manual));
+    CHECK(manualNoTl.ends_with("  },\n  \"timeline\": null\n}\n"));
 }

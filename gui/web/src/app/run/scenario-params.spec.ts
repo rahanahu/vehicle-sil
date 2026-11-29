@@ -33,9 +33,9 @@ describe('ScenarioParamsPanel', () => {
       name: 'cases',
       steps: 2,
       params: [
-        { name: 'throttle', value: 50, from: 'case', type: 'integer' },
-        { name: 'label', value: '定格', from: 'scenario', type: 'string' },
-        { name: 'enabled', value: true, from: 'variant', type: 'boolean' },
+        { name: 'throttle', value: 50, from: 'case' },
+        { name: 'label', value: '定格', from: 'scenario' },
+        { name: 'enabled', value: true, from: 'variant' },
       ],
       param_meta: [
         { name: 'code', type: 'string', description: 'leading-zero code' },
@@ -100,7 +100,7 @@ describe('ScenarioParamsPanel', () => {
       name: 'cases',
       case: 'case_a',
       steps: 2,
-      params: [{ name: 'throttle', value: 40, from: 'case', type: 'integer' }],
+      params: [{ name: 'throttle', value: 40, from: 'case' }],
       param_meta: [{ name: 'throttle', type: 'integer' }],
     };
     fixture.componentInstance.scenario.set(baseScenario);
@@ -119,7 +119,7 @@ describe('ScenarioParamsPanel', () => {
     fixture.componentInstance.scenario.set({
       ...baseScenario,
       case: 'case_b',
-      params: [{ name: 'throttle', value: 80, from: 'case', type: 'integer' }],
+      params: [{ name: 'throttle', value: 80, from: 'case' }],
     });
     await fixture.whenStable();
     expect(fixture.componentInstance.invalid()).toBe(false);

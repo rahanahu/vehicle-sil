@@ -804,7 +804,7 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
     )
 
     async def talk(c: Client) -> None:
-        # 1. Multi-case check without case -> usage, keeping participants, hot_eligibility, case_details, param_meta, missing_params
+        # 1. Multi-case check without case -> usage, keeping participants, hot_eligibility, cases, param_meta, missing_params
         st, chk_usage = await c.post(
             "api/check",
             {"file": "sub/simulation.yaml", "scenario": "sub/scenarios/cases_tpl.yaml"},
@@ -816,8 +816,8 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
         assert chk["hot_eligibility"]["eligible"] is True, chk
         sc_chk = chk["scenario"]
         assert sc_chk["case"] is None
-        assert sc_chk["cases"] == ["idle", "load"]
-        assert sc_chk["case_details"] == [{"name": "idle", "only": None}, {"name": "load", "only": None}]
+        assert sc_chk["cases"] == [{"name": "idle", "only": None}, {"name": "load", "only": None}]
+        assert "case_details" not in sc_chk
         meta_by_name = {m["name"]: m for m in sc_chk["param_meta"]}
         assert meta_by_name["throttle"]["type"] == "integer"
         assert meta_by_name["throttle"]["description"] == "engine throttle percent"
@@ -883,7 +883,8 @@ def test_real_multicase_params_session_intent_rerun_and_hot_standby(tmp_path: Pa
         assert s1["scenario"]["case"] == "load"
         params_by_name = {p["name"]: p for p in s1["scenario"]["params"]}
         assert params_by_name["throttle"]["value"] == 60
-        assert params_by_name["throttle"]["type"] == "integer"
+        assert "type" not in params_by_name["throttle"]
+        assert {m["name"]: m["type"] for m in s1["check"]["scenario"]["param_meta"]}["throttle"] == "integer"
         assert params_by_name["min_speed"]["value"] == 12.5
         assert params_by_name["verify_only"]["value"] is True
         assert params_by_name["label"]["value"] == "rated"

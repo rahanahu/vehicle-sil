@@ -152,17 +152,13 @@ class CheckScenarioParam(OpenContractModel):
     name: StrictStr
     value: ParamScalar
     from_: StrictStr = Field(alias="from")
-    type: StrictStr | None = None
-    values: list[StrictStr] | None = None
-    description: StrictStr | None = None
 
 
 class CheckScenario(OpenContractModel):
     file: StrictStr | None = None
     name: StrictStr | None = None
     case: StrictStr | None = None
-    cases: list[StrictStr] | None = None
-    case_details: list[CheckScenarioCaseDetail] | None = None
+    cases: list[CheckScenarioCaseDetail] | None = None
     steps: NonNegInt | None = None
     only: list[StrictStr] | None = None
     params: list[CheckScenarioParam] | None = None

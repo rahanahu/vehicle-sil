@@ -41,7 +41,7 @@ def test_full_run_lifecycle_and_request_cleanup(tmp_path: Path) -> None:
             run.emit("phase", phase="running")
             run.emit("time", sim_ms=500, actual_speed=1.0, late_steps=0, max_late_ms=0, slipped_ms=0, late_ms=0)
             run.emit("state", rev=1, paused=False, running=True, paused_at_ms=None, speed="max", allowed={})
-            run.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "end": "completed", "ok": True})
+            run.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "end": "completed", "ok": True})
             await run.finish(returncode=0)
 
             messages = await sock.until(is_ended)
@@ -567,7 +567,7 @@ def test_prestart_gate_buffers_and_replays_parsed_events(tmp_path: Path) -> None
             st, body = await app.client.post("api/run", {"file": "simple.yaml"})
             assert st == 200 and body == {"instance": app.server.instance, "run_id": f"{app.server.instance}-1"}
             run = runtime.runs[0]
-            run.emit_event("result", result={"vehicle_sil_run": 2, "result": "passed", "end": "completed", "ok": True})
+            run.emit_event("result", result={"vehicle_sil_run": 3, "result": "passed", "end": "completed", "ok": True})
             await run.finish(returncode=0)
             msgs = await sock.until(is_ended)
             assert any(m["type"] == "event" and m["event"]["event"] == "log" and m["event"]["line"] == "via event"

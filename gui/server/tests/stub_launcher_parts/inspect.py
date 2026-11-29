@@ -22,7 +22,7 @@ def _error_doc(
     extra: dict | None = None,
 ) -> dict:
     doc = {
-        "vehicle_sil_check": 1,
+        "vehicle_sil_check": 2,
         "vehicle_sil": version(),
         "file": cfg_path,
         "result": result,
@@ -200,8 +200,7 @@ def _build_scenario_info(
                 else:
                     only_list = None
                 case_details.append({"name": str(cname), "only": only_list})
-            sc_obj["cases"] = case_names
-            sc_obj["case_details"] = case_details
+            sc_obj["cases"] = case_details
             raw_sc_params = sc_data.get("params") if isinstance(sc_data.get("params"), dict) else {}
             raw_param_defs = sc_data.get("parameters") if isinstance(sc_data.get("parameters"), dict) else {}
             case_params: dict = {}
@@ -254,10 +253,6 @@ def _build_scenario_info(
                 elif sk in meta_by_name:
                     missing_params.append(sk)
                 if entry is not None:
-                    meta = meta_by_name.get(sk, {})
-                    for mk in ("type", "values", "description"):
-                        if mk in meta:
-                            entry[mk] = meta[mk]
                     merged_params.append(entry)
             if merged_params:
                 sc_obj["params"] = merged_params
@@ -577,7 +572,7 @@ def inspect_config(
 
     time_step_ms = 10 if (name == "simulation-step10.yaml" or "Dashboard" in disable) else 5
     doc: dict = {
-        "vehicle_sil_check": 1,
+        "vehicle_sil_check": 2,
         "vehicle_sil": version(),
         "file": cfg_path,
         "result": result,

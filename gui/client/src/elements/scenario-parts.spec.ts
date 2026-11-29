@@ -75,8 +75,7 @@ describe('<vsil-case-select>', () => {
         file: 'scenarios/cases.yaml',
         name: 'cases',
         case: null,
-        cases: ['idle', 'full_load'],
-        case_details: [
+        cases: [
           { name: 'idle', only: null },
           { name: 'full_load', only: ['hil'] },
         ],
@@ -110,8 +109,7 @@ describe('<vsil-case-select>', () => {
         file: 'scenarios/cases.yaml',
         name: 'cases',
         case: null,
-        cases: ['idle', 'full_load'],
-        case_details: [
+        cases: [
           { name: 'idle', only: ['sil'] },
           { name: 'full_load', only: ['hil'] },
         ],
@@ -160,7 +158,10 @@ describe('<vsil-case-select>', () => {
         file: 'scenarios/a.yaml',
         name: 'a',
         case: null,
-        cases: ['caseA1', 'caseA2'],
+        cases: [
+          { name: 'caseA1', only: null },
+          { name: 'caseA2', only: null },
+        ],
         steps: 0,
       },
     });
@@ -196,7 +197,10 @@ describe('<vsil-case-select>', () => {
         file: 'scenarios/b.yaml',
         name: 'b',
         case: null,
-        cases: ['caseB1', 'caseB2'],
+        cases: [
+          { name: 'caseB1', only: null },
+          { name: 'caseB2', only: null },
+        ],
         steps: 0,
       },
     });
@@ -224,7 +228,7 @@ describe('<vsil-case-select>', () => {
         file: 'scenarios/c.yaml',
         name: 'c',
         case: null,
-        cases: ['caseC1'],
+        cases: [{ name: 'caseC1', only: null }],
         steps: 0,
       },
     });
