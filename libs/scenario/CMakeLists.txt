@@ -19,6 +19,10 @@ add_library(vehicle_sil_scenario STATIC
   src/scenario_line.cpp
   src/scenario_param_constraints.cpp
   src/scenario_run.cpp
+  src/scenario_run_observe.cpp
+  src/scenario_run_record.cpp
+  src/scenario_run_steps.cpp
+  src/scenario_run_writes.cpp
   src/scenario_shapes.cpp
   src/scenario_templates.cpp
   src/scenario_values.cpp

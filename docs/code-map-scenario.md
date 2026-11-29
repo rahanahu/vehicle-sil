@@ -50,7 +50,7 @@ Where to change (scenario side and around it):
 - How `params` is read: `read_params()` in `libs/config/include/vehicle_sil/config/detail/yaml_reader.hpp`
 - `DeclarationReader` (`read_header()`, `read_cases()`, `read_only_list()`, `read_root_params()`), `read_scenario_declaration()`, `resolve_case_selection()`, and `resolve_only_and_case()` in `scenario_declaration.cpp`; `ParamConstraintTracker` in `scenario_param_constraints.cpp`; `take_params()`, `resolve_params()`, `resolve_step_params()`, `inspect_scenario()`, and `skip()` in `scenario.cpp`
 - The code that passes them on: `ScenarioContext` in `check.cpp`
-- The code that skips: `issue_step()` in `scenario_run.cpp` (`StepStatus::Skipped`)
+- The code that skips: `issue_step()` in `scenario_run_steps.cpp` (`StepStatus::Skipped`)
 - Arguments: `common()` in `tools/launch/main.cpp`
 
 Documentation to update:
@@ -79,7 +79,7 @@ Where to change:
 | What | Location |
 |---|---|
 | Reading and checking | `libs/scenario/src/scenario_declaration.cpp` (top-level header, `cases:`, `only:`, root `params:`, `read_scenario_declaration()`, `resolve_case_selection()`, `resolve_only_and_case()`), `scenario_compare.cpp` (pure value comparison `holds()`, `Uint128` exact comparisons, `enum_items_match()`, and value formatting), `scenario_param_constraints.cpp` (`ParamConstraintTracker`, YAML 1.2 scalar inference, parameter validation and type constraint lattice), `scenario.cpp` (reader pipeline, parameters, steps, `inspect_scenario()`), `scenario_conditions.cpp` (unified unbound condition-YAML grammar and catalog binding for `expect`, `wait_until`, and beside-`expect`), `scenario_templates.cpp` (step templates, scoping, scoped paths, unified `walk_steps_ast()` / `visit_silent_template_call()` traversal), `scenario_values.cpp` (variables and values), `scenario_waves.cpp` (waves and points), `scenario_inputs.cpp` (`inputs` and dithers). The class `Reader` and its responsibility-scoped state structs (`ScopeStack`, `VariableBindings`, `StepTimelineState`, `InputFlowState`) are in `scenario_reader.hpp`; structured `SourceFrame` / `Finding::call_stack` live in `libs/config/include/vehicle_sil/config/config.hpp` |
-| Advancing the steps | `libs/scenario/src/scenario_run.cpp` |
+| Advancing the steps | `libs/scenario/src/scenario_run.cpp` (`ScenarioEngine` orchestrator, public lifecycle `begin()`/`tick()`/`stopped_at()`/`cut_short()`/`superseded()`, status helpers, virtual-time grid queries), `scenario_run_internal.hpp` (`ScenarioEngine::Lines` and shared internal helpers), `scenario_run_steps.cpp` (step progression state machine: `issue()`, `issue_step()`, `unusable()`, `started()`, `pass()`, `fail()`, `finish()`), `scenario_run_writes.cpp` (input lines, dithers, write batching, and write-result judgment: `place()`, `submit()`, `submit_one()`, `taken_at_once()`, `fail_grid()`, `judge_time()`, `applied_step()`, `can_settle_at()`, `settle_at()`, `judge()`, `judge_write()`), `scenario_run_observe.cpp` (sample observation and `Watch` condition evaluation: `observe()`, `observe_extra()`, `evaluate()`, `close()`), `scenario_run_record.cpp` (post-failure tail recording and timeline closure: `begin_failing_tail()`, `finish_failing_tail()`, `observe_tail()`, `record_tail_sample()`, `close_record()`) |
 | Why a step failed: the conditions not met and the writes not applied, in the message and in the record (`failed.conditions[]`, `failed.writes[]`) | `libs/scenario/src/scenario_failure.cpp` (`unmet()`, `unmet_values()`, `failed_write()`, `applied_text()`, `during()`) |
 | The functions that compute `ramp` and `wave` values (implementations of `Waveform`) | `libs/scenario/src/scenario_shapes.cpp` |
 | Reading `points` from a CSV file | `read_csv()` in `libs/scenario/src/scenario_csv.cpp` splits the file into cells. `files_beside()` in `libs/launch/src/probe/probe.cpp` reads it from the scenario file's directory. `resolve_scoped_path()` in `scenario_templates.cpp` checks the path; `file_points()` and `cell_value()` in `scenario_waves.cpp` convert the cells |
@@ -93,7 +93,7 @@ Where to change:
 | The run's tap, from which the scenario takes its samples | `RunSamples` in `libs/runner/src/run_samples.cpp` |
 | Reading `dither` (top-level `inputs`, the step) | `read_inputs()`, `read_dither()` and `read_overlay()` in `scenario_inputs.cpp`. The waveform is read by `read_shape()`, shared with `read_wave_of()` |
 | The findings `scenario-dither-*` and the list of what is placed on the inputs (`Scenario::lines`) | `note_lines()` and `check_dithers()` in `scenario_inputs.cpp` |
-| The writes of a dither in the engine | In `scenario_run.cpp`: `submit()` (one write per ECU step while no motion runs; it belongs to no step, and writes for the same time are combined into one request), `place()` (places the dither on the line), `fail_grid()` (when such a write is refused, fails the first step not yet decided). The contract is "Dithers" in the comment of `ScenarioEngine` |
+| The writes of a dither in the engine | In `scenario_run_writes.cpp`: `submit()` (one write per ECU step while no motion runs; it belongs to no step, and writes for the same time are combined into one request), `place()` (places the dither on the line), `fail_grid()` (when such a write is refused, fails the first step not yet decided). The contract is "Dithers" in the comment of `ScenarioEngine` |
 
 Documentation to update:
 
@@ -122,7 +122,7 @@ Rules (the specification is in the comment of `ScenarioEngine` in `scenario_run.
 - Only virtual time decides results. Real-time waits and timeouts do not decide a result.
 - The values of `ramp` and `wave` are functions only of the virtual time since the start of the step (`Waveform::value()`). They must not depend on how many times or in what order they are called.
 - Random values are built from the seed, the variable name and the time (`seed_of_variable()` in `scenario_shapes.cpp`). The calculation uses integers only and is the same on every OS.
-- The line of each input (the value that the scenario placed, and the `ramp` or `wave` moving it now) is `Line` in `libs/scenario/include/vehicle_sil/scenario/detail/scenario_line.hpp`. The start value of a motion without `from` or `around` is read from the line in step order, before the writes at the step's time are sent (`place()` in `scenario_run.cpp`).
+- The line of each input (the value that the scenario placed, and the `ramp` or `wave` moving it now) is `Line` in `libs/scenario/include/vehicle_sil/scenario/detail/scenario_line.hpp`. The start value of a motion without `from` or `around` is read from the line in step order, before the writes at the step's time are sent (`place()` in `scenario_run_writes.cpp`).
 - One function, `motion_number()`, gives the values of a motion before rounding. The value to write is made in one place, `Line::written()` of the line, which adds the dither and then rounds to the type. The engine's `submit_one()` calls it. Code that you add to compute values calls the same function.
 - Whether the ECU sees a value (a short `pulse`, the `points` of `hold`) follows one rule, `seen_between()` in `scenario_waves.cpp`.
 - `read_scenario()` reads no file except through `ScenarioContext::read_file` (`check.cpp` and `test.cpp` pass `files_beside()`).
@@ -171,7 +171,7 @@ Where to change:
 | What | Location |
 |---|---|
 | The record, its limits and the rule that drops the older points | `TimelineRecord` in `libs/scenario/src/timeline.cpp` |
-| Where the engine records | In `scenario_run.cpp`: `submit_one()` (writes), `observe()` (samples), `place()` (the input lines `lines[]`; the contents of `shape` are `ScenarioMotion::described`, which the scenario's reader fills when it reads the scenario), `issue_step()` (watches), `fail()` (what failed; what it says comes from `scenario_failure.cpp`), `close_record()` (the end of the record, `recorded_to_ms`) |
+| Where the engine records | In `scenario_run_writes.cpp`: `submit_one()` (writes) and `place()` (the input lines `lines[]`; the contents of `shape` are `ScenarioMotion::described`, which the scenario's reader fills when it reads the scenario); in `scenario_run_observe.cpp`: `observe()` and `observe_extra()` (samples); in `scenario_run_steps.cpp`: `issue_step()` (watches) and `fail()` (what failed; what it says comes from `scenario_failure.cpp`); in `scenario_run_record.cpp`: `observe_tail()` / `record_tail_sample()` (post-failure tail samples) and `close_record()` / `finish_failing_tail()` (the end of the record, `recorded_to_ms`) |
 | The file format | `format_timeline_json()` in `timeline_format.cpp` |
 | One point per line | `JsonWriter::begin_array_on_one_line()` in `libs/json/include/vehicle_sil/json/json_writer.hpp` |
 | Opening and writing the file | `RunnerImpl::open_timeline()` and `write_timeline()` in `run.cpp`. `run_file()` (`run_file.cpp`) makes the text (it calls `format_timeline_json()`) and gives it to `write_timeline()` |
