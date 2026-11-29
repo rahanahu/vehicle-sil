@@ -1,0 +1,768 @@
+import { onItsWay, simMsOf, standsAt } from './front-compose';
+import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
+import { isHolding, isRunActive, type SessionView } from './session-state';
+import type { ErrorSink } from './values';
+import {
+  Fields,
+  InternalQueuedOperation,
+  ON_SETTLED,
+  OperationView,
+  QueuedOperation,
+  TIMER_MAX_MS,
+  WRITE_TIMEOUT_MS,
+  VariablesState,
+  WriteClockSource,
+  WriteError,
+  WriteOptions,
+  WriteWaitOptions,
+  isObject,
+  runIdOf,
+} from './variables-types';
+import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
+
+/**
+ * The operations part of a summary: the list, the boundary (null from a server that does not say), and whether the
+ * server could not keep all unsettled operations.
+ */
+export interface ListedOperations {
+  operations: readonly OperationView[];
+  fromSeq: number | null;
+  openOmitted: boolean;
+}
+
+/** Stage 1+2 request waiting for `POST api/write` to answer. */
+interface HttpInFlight {
+  session: string;
+  epoch: number;
+  targetPeers: readonly string[];
+  requestedAtMs: number | null;
+  simMsAtEnqueue: number | null;
+  defaultTimeoutMs: number;
+  signal: AbortSignal | undefined;
+  summary?: ListedOperations;
+  resolve: (queued: InternalQueuedOperation) => void;
+  reject: (error: WriteError) => void;
+}
+
+export type WatchdogMode = 'armed-unhealthy' | 'suspended' | 'armed-due' | 'liveness';
+
+/** One `queued.applied()` waiter driven by the four-mode clock-aware watchdog. */
+interface WatchdogWaiter {
+  tracker: QueuedTracker;
+  timeoutMs: number;
+  signal: AbortSignal | undefined;
+  onAbort: (() => void) | null;
+  mode: WatchdogMode | null;
+  modeEnteredAtMs: number;
+  /** Cumulative wall-clock ms spent in `armed-unhealthy`; never reset across flapping or resync. */
+  unhealthyElapsedMs: number;
+  /** Normalized fraction [0, 1] of active `armed-due` budget consumed; never reset on `simMs` progress. */
+  dueUsed: number;
+  /** Active `armed-due` budget (ms) during the previous segment, for fractional consumption across speed changes. */
+  lastDueBudgetMs: number;
+  /** Normalized fraction [0, 1] of active `liveness` budget consumed since last strict `simMs` progress. */
+  livenessUsed: number;
+  /** Active `liveness` budget (ms) during the previous segment, for fractional consumption across speed changes. */
+  lastLivenessBudgetMs: number;
+  /** Highest `simMs` observed so far; strict increase (`simMs > maxSimMsSeen`) resets `livenessUsed` to 0. */
+  maxSimMsSeen: number | null;
+  /** First `simMs` observed for an immediate write whose anchor `simMs` was initially null. */
+  firstObservedSimMs: number | null;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  resolve: (operation: OperationView) => void;
+  reject: (error: WriteError) => void;
+}
+
+/**
+ * Plain state tracker for a queued operation `(session, seq)`. Holds no Promise of its own until `applied()` is
+ * called, so settling before `applied()` (or never calling `applied()`) never causes an unhandled rejection.
+ */
+interface QueuedTracker {
+  session: string;
+  epoch: number;
+  seq: number;
+  targetPeers: readonly string[];
+  requestedAtMs: number | null;
+  queuedHolding: boolean;
+  anchorSimMs: number | null;
+  defaultTimeoutMs: number;
+  lastOperation: OperationView | null;
+  settled: OperationView | WriteError | null;
+  waiters: Set<WatchdogWaiter>;
+  doneListeners: Set<(outcome: OperationView | WriteError) => void>;
+}
+
+function lost(seq: number, summary: ListedOperations): WriteError | null {
+  if (summary.fromSeq === null || seq >= summary.fromSeq) return null;
+  if (summary.operations.some((o) => o.seq === seq)) return null;
+  return new WriteError(
+    'no-answer',
+    summary.openOmitted
+      ? `the server does not keep track of the write (operation ${seq}) any more (it holds too many open ` +
+          'operations): its result may not come; look at the values before writing again'
+      : `the result of the write (operation ${seq}) was lost while the connection was down (it was settled ` +
+          'meanwhile, and the server does not list it any more): look at the values before writing again',
+  );
+}
+
+function simMsOfSession(session: SessionView | null): number | null {
+  if (!session) return null;
+  return isHolding(session) ? 0 : simMsOf(session);
+}
+
+function controllerTimeStepMs(session: SessionView | null): number {
+  const check = session?.check;
+  const direct = check?.time_step_ms;
+  if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) {
+    return direct;
+  }
+  const rawStep = check && isObject(check.raw) ? check.raw['time_step_ms'] : undefined;
+  if (typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep > 0) {
+    return rawStep;
+  }
+  return 10;
+}
+
+function peerStepMs(session: SessionView | null, peerName: string, timeStepMs: number): number {
+  const check = session?.check;
+  const participant = check?.participants.find((p) => p.name === peerName);
+  if (
+    participant &&
+    typeof participant.step_ms === 'number' &&
+    Number.isFinite(participant.step_ms) &&
+    participant.step_ms > 0
+  ) {
+    return participant.step_ms;
+  }
+  const controlRaw =
+    participant?.control && isObject(participant.control.raw) ? participant.control.raw : null;
+  const reported =
+    participant && isObject(participant.raw) && isObject(participant.raw['reported'])
+      ? participant.raw['reported']
+      : null;
+  const stepNs = controlRaw?.['step_ns'] ?? reported?.['step_ns'];
+  if (typeof stepNs === 'number' && Number.isFinite(stepNs) && stepNs > 0) {
+    return Math.max(1, Math.ceil(stepNs / 1_000_000));
+  }
+  return timeStepMs;
+}
+
+function isSettledPeerState(state: string | undefined): boolean {
+  return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
+}
+
+export interface WriteTrackerHost {
+  http: HttpTransport;
+  onError: ErrorSink;
+  clock: WriteClockSource | undefined;
+  getState: () => VariablesState;
+  getOperations: () => readonly OperationView[];
+  getInstanceId: () => string | null;
+  getEpoch: () => number;
+  getLastValuesSimMs: () => number | null;
+}
+
+/**
+ * Tracks in-flight `POST api/write` requests and queued operations, driving the four-mode virtual-time-aware
+ * watchdog for `queued.applied()` waiters.
+ */
+export class WriteTracker {
+  private readonly inFlight = new Set<HttpInFlight>();
+  private readonly trackers = new Set<QueuedTracker>();
+
+  constructor(private readonly host: WriteTrackerHost) {}
+
+  /** The client was closed: fail the pending writes (including those waiting for the HTTP answer). */
+  dispose(): void {
+    const closedError = () =>
+      new WriteError('closed', 'the client was closed before the result came');
+    for (const flight of [...this.inFlight]) {
+      this.inFlight.delete(flight);
+      flight.reject(closedError());
+    }
+    for (const tracker of [...this.trackers]) {
+      this.settleTracker(tracker, closedError());
+    }
+  }
+
+  /** Fails pending writes belonging to a run that has ended or been replaced. */
+  failForRunSwitch(session: string | null, force: boolean): void {
+    for (const flight of [...this.inFlight]) {
+      if (force || flight.session !== session) {
+        this.inFlight.delete(flight);
+        flight.reject(
+          new WriteError(
+            'no-answer',
+            `the run ${flight.session} is over (another one has started): the result of the write did not come`,
+          ),
+        );
+      }
+    }
+    for (const tracker of [...this.trackers]) {
+      if (force || tracker.session !== session) {
+        this.settleTracker(
+          tracker,
+          new WriteError(
+            'no-answer',
+            `the run ${tracker.session} is over (another one has started): the result of the write ` +
+              `(operation ${tracker.seq}) did not come`,
+          ),
+        );
+      }
+    }
+  }
+
+  /**
+   * With the summary after a reconnect, settles as "no answer came" (lost) the writes waiting for
+   * a result that will no longer arrive. For writes whose number is not known yet (before the HTTP answer), the summary
+   * is kept and checked the same way once the number is known.
+   */
+  forgetLost(session: string, summary: ListedOperations): void {
+    for (const flight of [...this.inFlight]) {
+      if (flight.session === session) flight.summary = summary;
+    }
+    for (const tracker of [...this.trackers]) {
+      if (tracker.session !== session) continue;
+      const error = lost(tracker.seq, summary);
+      if (error) this.settleTracker(tracker, error);
+    }
+  }
+
+  /** Updates active trackers from the latest operation list and re-evaluates all watchdog waiters. */
+  reconcileOperations(operations: readonly OperationView[], fresh: readonly OperationView[]): void {
+    for (const tracker of [...this.trackers]) {
+      let latest: OperationView | undefined;
+      for (let i = fresh.length - 1; i >= 0; i--) {
+        const candidate = fresh[i];
+        if (candidate && candidate.seq === tracker.seq && candidate.session === tracker.session) {
+          latest = candidate;
+          break;
+        }
+      }
+      if (!latest) {
+        latest = operations.find((o) => o.seq === tracker.seq && o.session === tracker.session);
+      }
+      if (latest) {
+        tracker.lastOperation = latest;
+        if (latest.done) {
+          this.settleTracker(tracker, latest);
+        }
+      }
+    }
+    this.evaluateAllWaiters();
+  }
+
+  evaluateAllWaiters(): void {
+    if (this.trackers.size === 0) return;
+    for (const tracker of [...this.trackers]) {
+      for (const waiter of [...tracker.waiters]) {
+        this.evaluateWaiter(waiter);
+      }
+    }
+  }
+
+  enqueue(
+    writes: Record<string, Record<string, number | boolean | string>>,
+    options?: WriteOptions,
+  ): Promise<QueuedOperation> {
+    return this.enqueueInternal(writes, options);
+  }
+
+  /**
+   * Internal path for `VariableBinder`: invokes `onQueued(seq)` synchronously when the HTTP 200 answer arrives so
+   * synchronous widget state (`BoundVariable.writeStatus` / held-value dispatch) transitions in the same turn, then
+   * waits on the same four-mode clock-aware watchdog (`waitForApplied`).
+   */
+  enqueueForBinder(
+    writes: Record<string, Record<string, number | boolean | string>>,
+    onQueued: (seq: number) => void,
+  ): Promise<OperationView> {
+    return this.enqueueInternal(writes, undefined, onQueued).then((queued) => queued.applied());
+  }
+
+  write(
+    writes: Record<string, Record<string, number | boolean | string>>,
+    options?: WriteOptions,
+  ): Promise<OperationView> {
+    return this.enqueue(writes, options).then((queued) =>
+      queued.applied({
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      }),
+    );
+  }
+
+  private findOperation(session: string, seq: number): OperationView | undefined {
+    return this.host.getOperations().find((o) => o.seq === seq && o.session === session);
+  }
+
+  private settleTracker(tracker: QueuedTracker, outcome: OperationView | WriteError): void {
+    if (tracker.settled !== null) return;
+    tracker.settled = outcome;
+    if (!(outcome instanceof WriteError)) {
+      tracker.lastOperation = outcome;
+    }
+    this.trackers.delete(tracker);
+    for (const listener of [...tracker.doneListeners]) {
+      tracker.doneListeners.delete(listener);
+      try {
+        listener(outcome);
+      } catch (error) {
+        this.host.onError(error);
+      }
+    }
+    for (const waiter of [...tracker.waiters]) {
+      this.finishWaiter(waiter, outcome);
+    }
+  }
+
+  private cleanupWaiter(waiter: WatchdogWaiter): void {
+    clearTimeout(waiter.timer);
+    waiter.timer = undefined;
+    if (waiter.onAbort && waiter.signal) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+      waiter.onAbort = null;
+    }
+    waiter.tracker.waiters.delete(waiter);
+  }
+
+  private finishWaiter(waiter: WatchdogWaiter, outcome: OperationView | WriteError): void {
+    if (!waiter.tracker.waiters.has(waiter)) return;
+    this.cleanupWaiter(waiter);
+    if (outcome instanceof WriteError) {
+      waiter.reject(outcome);
+    } else if (outcome.state === 'applied') {
+      waiter.resolve(outcome);
+    } else {
+      waiter.reject(failedWriteError(outcome));
+    }
+  }
+
+  private currentSimMs(session: string): number | null {
+    const sessionView = this.host.clock?.session.get() ?? null;
+    const fromSession =
+      sessionView && sessionView.id === session ? simMsOfSession(sessionView) : null;
+    const fromValues =
+      this.host.getState().session === session ? this.host.getLastValuesSimMs() : null;
+    if (fromSession !== null && fromValues !== null) return Math.max(fromSession, fromValues);
+    return fromSession ?? fromValues;
+  }
+
+  private evaluateWaiter(waiter: WatchdogWaiter): void {
+    const { tracker } = waiter;
+    if (!tracker.waiters.has(waiter) || tracker.settled !== null) return;
+
+    const now = Date.now();
+    const dt = Math.max(0, now - waiter.modeEnteredAtMs);
+    waiter.modeEnteredAtMs = now;
+
+    if (dt > 0) {
+      if (waiter.mode === 'armed-unhealthy') {
+        waiter.unhealthyElapsedMs += dt;
+      } else if (waiter.mode === 'armed-due' && waiter.lastDueBudgetMs > 0) {
+        waiter.dueUsed = Math.min(1, waiter.dueUsed + dt / waiter.lastDueBudgetMs);
+      } else if (waiter.mode === 'liveness' && waiter.lastLivenessBudgetMs > 0) {
+        waiter.livenessUsed = Math.min(1, waiter.livenessUsed + dt / waiter.lastLivenessBudgetMs);
+      }
+    }
+
+    const sessionView = this.host.clock?.session.get() ?? null;
+    const varsState = this.host.getState();
+    const simMs = this.currentSimMs(tracker.session);
+    if (simMs !== null) {
+      if (waiter.firstObservedSimMs === null) waiter.firstObservedSimMs = simMs;
+      if (waiter.maxSimMsSeen === null) {
+        waiter.maxSimMsSeen = simMs;
+      } else if (simMs > waiter.maxSimMsSeen) {
+        waiter.maxSimMsSeen = simMs;
+        waiter.livenessUsed = 0;
+      }
+    }
+
+    const lastOp =
+      tracker.lastOperation ?? this.findOperation(tracker.session, tracker.seq) ?? null;
+    if (lastOp) tracker.lastOperation = lastOp;
+    const incompletePeers =
+      tracker.targetPeers.length > 0
+        ? tracker.targetPeers.filter((p) => !isSettledPeerState(lastOp?.peers[p]?.state))
+        : [];
+
+    const timeStepMs = controllerTimeStepMs(sessionView);
+    let targetStepMs = timeStepMs;
+    let dueSimMs: number | null = null;
+    const anchorSimMs = tracker.anchorSimMs ?? waiter.firstObservedSimMs;
+    const hasAnchor =
+      tracker.requestedAtMs !== null || tracker.queuedHolding || anchorSimMs !== null;
+    const duePeers = incompletePeers.length > 0 ? incompletePeers : tracker.targetPeers;
+    for (const peerName of duePeers) {
+      const stepMs = peerStepMs(sessionView, peerName, timeStepMs);
+      if (incompletePeers.length === 0 || incompletePeers.includes(peerName)) {
+        if (stepMs > targetStepMs) targetStepMs = stepMs;
+      }
+      if (hasAnchor) {
+        const earliestStep = tracker.queuedHolding
+          ? 0
+          : anchorSimMs !== null
+            ? (Math.floor(anchorSimMs / stepMs) + 1) * stepMs
+            : 0;
+        const atStep =
+          tracker.requestedAtMs !== null ? Math.ceil(tracker.requestedAtMs / stepMs) * stepMs : 0;
+        const dueStart = Math.max(atStep, earliestStep);
+        const duePass = dueStart + Math.max(stepMs, timeStepMs);
+        if (dueSimMs === null || duePass > dueSimMs) {
+          dueSimMs = duePass;
+        }
+      }
+    }
+
+    let nextMode: WatchdogMode;
+    if (!this.host.clock) {
+      nextMode = 'liveness';
+    } else {
+      const allIncompleteConnected = incompletePeers.every((peerName) => {
+        const vp = varsState.peers.find((p) => p.name === peerName);
+        if (!vp || !vp.connected) return false;
+        if (lastOp?.peers[peerName]?.state === 'disconnected') return false;
+        const sp = sessionView?.participants.find((p) => p.name === peerName);
+        if (
+          sp &&
+          (sp.state === 'ended' ||
+            sp.state === 'failed' ||
+            sp.state === 'killed' ||
+            sp.state === 'not_started' ||
+            (sp.controlLink !== null && sp.controlLink.state !== 'connected'))
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const healthy =
+        this.host.clock.connection.get() === 'open' &&
+        this.host.clock.ready.get() === true &&
+        !this.host.clock.rejected.get() &&
+        this.host.clock.incompatible.get() === null &&
+        sessionView !== null &&
+        sessionView.id === tracker.session &&
+        isRunActive(sessionView) &&
+        sessionView.result === null &&
+        sessionView.launcher.silentSeconds === null &&
+        varsState.session === tracker.session &&
+        varsState.status === 'ready' &&
+        allIncompleteConnected;
+
+      if (!healthy) {
+        nextMode = 'armed-unhealthy';
+      } else if (
+        (isHolding(sessionView) || standsAt(sessionView) !== null) &&
+        !onItsWay(sessionView)
+      ) {
+        nextMode = 'suspended';
+      } else if (dueSimMs !== null && simMs !== null && simMs >= dueSimMs) {
+        nextMode = 'armed-due';
+      } else {
+        nextMode = 'liveness';
+      }
+    }
+
+    clearTimeout(waiter.timer);
+    waiter.timer = undefined;
+    waiter.mode = nextMode;
+
+    if (nextMode === 'suspended') {
+      return;
+    }
+
+    const rawSpeed = sessionView?.launcherState?.speed ?? sessionView?.speed ?? null;
+    const effectiveMs =
+      typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) && rawSpeed > 0 && rawSpeed < 1
+        ? Math.min(
+            TIMER_MAX_MS,
+            Math.max(waiter.timeoutMs, Math.ceil((targetStepMs / rawSpeed) * 2) + 2000),
+          )
+        : waiter.timeoutMs;
+
+    let rawRemainingMs: number;
+    if (nextMode === 'armed-unhealthy') {
+      rawRemainingMs = waiter.timeoutMs - waiter.unhealthyElapsedMs;
+    } else if (nextMode === 'armed-due') {
+      waiter.lastDueBudgetMs = effectiveMs;
+      rawRemainingMs = (1 - waiter.dueUsed) * effectiveMs;
+    } else {
+      waiter.lastLivenessBudgetMs = effectiveMs;
+      rawRemainingMs = (1 - waiter.livenessUsed) * effectiveMs;
+    }
+    const remainingMs =
+      Math.abs(rawRemainingMs - Math.round(rawRemainingMs)) < 1e-6
+        ? Math.round(rawRemainingMs)
+        : rawRemainingMs;
+
+    if (remainingMs <= 0) {
+      const last =
+        tracker.lastOperation ?? this.findOperation(tracker.session, tracker.seq) ?? null;
+      this.finishWaiter(
+        waiter,
+        new WriteError(
+          'no-answer',
+          `no result of the write (operation ${tracker.seq}) came in ${waiter.timeoutMs / 1000} s` +
+            (last
+              ? `: it is ${last.state} (it is applied when the simulation reaches its step)`
+              : ''),
+          null,
+          last,
+        ),
+      );
+      return;
+    }
+
+    const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, Math.ceil(remainingMs)));
+    waiter.timer = setTimeout(() => {
+      this.evaluateWaiter(waiter);
+    }, delayMs);
+    (waiter.timer as { unref?: () => void }).unref?.();
+  }
+
+  private waitForApplied(
+    tracker: QueuedTracker,
+    options?: WriteWaitOptions,
+  ): Promise<OperationView> {
+    const bad = validateWriteWaitOptions(options);
+    if (bad) return Promise.reject(bad);
+    const askedTimeout = options?.timeoutMs;
+    const timeoutMs = Math.min(
+      askedTimeout !== undefined ? askedTimeout : tracker.defaultTimeoutMs,
+      TIMER_MAX_MS,
+    );
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      const last =
+        (tracker.settled && !(tracker.settled instanceof WriteError) ? tracker.settled : null) ??
+        tracker.lastOperation ??
+        this.findOperation(tracker.session, tracker.seq) ??
+        null;
+      return Promise.reject(
+        new WriteError(
+          'no-answer',
+          `the wait for the write (operation ${tracker.seq}) was aborted: it may still take effect`,
+          'aborted',
+          last,
+        ),
+      );
+    }
+    if (tracker.settled !== null) {
+      if (tracker.settled instanceof WriteError) return Promise.reject(tracker.settled);
+      if (tracker.settled.state === 'applied') return Promise.resolve(tracker.settled);
+      return Promise.reject(failedWriteError(tracker.settled));
+    }
+    return new Promise<OperationView>((resolve, reject) => {
+      const initialSim = this.currentSimMs(tracker.session);
+      const waiter: WatchdogWaiter = {
+        tracker,
+        timeoutMs,
+        signal,
+        onAbort: null,
+        mode: null,
+        modeEnteredAtMs: Date.now(),
+        unhealthyElapsedMs: 0,
+        dueUsed: 0,
+        lastDueBudgetMs: timeoutMs,
+        livenessUsed: 0,
+        lastLivenessBudgetMs: timeoutMs,
+        maxSimMsSeen: initialSim,
+        firstObservedSimMs: initialSim,
+        timer: undefined,
+        resolve,
+        reject,
+      };
+      if (signal) {
+        const onAbort = () => {
+          const last =
+            tracker.lastOperation ?? this.findOperation(tracker.session, tracker.seq) ?? null;
+          this.finishWaiter(
+            waiter,
+            new WriteError(
+              'no-answer',
+              `the wait for the write (operation ${tracker.seq}) was aborted: it may still take effect`,
+              'aborted',
+              last,
+            ),
+          );
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      tracker.waiters.add(waiter);
+      this.evaluateWaiter(waiter);
+    });
+  }
+
+  private enqueueInternal(
+    writes: Record<string, Record<string, number | boolean | string>>,
+    options?: WriteOptions,
+    onQueuedSync?: (seq: number) => void,
+  ): Promise<QueuedOperation> {
+    const bad = validateWriteOptions(options);
+    if (bad) return Promise.reject(bad);
+    if (options?.signal?.aborted) {
+      return Promise.reject(
+        new WriteError('refused', 'the write was aborted before it was sent', 'aborted'),
+      );
+    }
+    const defaultTimeoutMs = Math.min(options?.timeoutMs ?? WRITE_TIMEOUT_MS, TIMER_MAX_MS);
+    const session = this.host.getState().session;
+    const epoch = this.host.getEpoch();
+    if (session === null) {
+      return Promise.reject(
+        new WriteError('refused', 'there is no run to write to', 'not-running'),
+      );
+    }
+    const simMsAtEnqueue = this.currentSimMs(session);
+    const targetPeers = isObject(writes) ? Object.keys(writes) : [];
+
+    const body: Fields = { run_id: session, writes };
+    const instance = options?.instance ?? this.host.getInstanceId() ?? undefined;
+    if (instance !== undefined) body['instance'] = instance;
+    if (options?.atMs !== undefined) body['at_ms'] = options.atMs;
+    if (options?.late !== undefined) body['late'] = options.late;
+
+    return new Promise<QueuedOperation>((resolve, reject) => {
+      const flight: HttpInFlight = {
+        session,
+        epoch,
+        targetPeers,
+        requestedAtMs: options?.atMs ?? null,
+        simMsAtEnqueue,
+        defaultTimeoutMs,
+        signal: options?.signal,
+        resolve,
+        reject,
+      };
+      this.inFlight.add(flight);
+      const request: HttpRequest = { method: 'POST', path: 'api/write', body };
+      if (options?.keepalive !== undefined) request.keepalive = options.keepalive;
+      if (options?.signal !== undefined) request.signal = options.signal;
+      this.host.http(request, (outcome) => {
+        if (!this.inFlight.delete(flight)) return; // close() or run switch failed it first
+        if (!outcome.ok) {
+          const error = outcome.error;
+          if (flight.signal?.aborted && error instanceof HttpError && error.status === 0) {
+            reject(
+              new WriteError(
+                'no-answer',
+                'the write was aborted while waiting for the server: it may have been taken; look at the operations and the values before writing again',
+                'aborted',
+              ),
+            );
+            return;
+          }
+          const code = error instanceof HttpError ? (error.problem?.code ?? null) : null;
+          const unsure = error instanceof HttpError && [0, 500, 502, 504].includes(error.status);
+          const detailSeq = error instanceof HttpError ? error.problem?.operation : undefined;
+          const partialOp: OperationView | null =
+            detailSeq !== undefined
+              ? (this.findOperation(flight.session, detailSeq) ?? {
+                  session: flight.session,
+                  seq: detailSeq,
+                  state: error.problem?.state ?? 'sent',
+                  done: false,
+                  peers: {},
+                })
+              : null;
+          reject(
+            new WriteError(
+              unsure ? 'no-answer' : 'refused',
+              unsure
+                ? `${errorMessage(error)} (the write may have been taken: look at the operations ` +
+                    'and the values before writing again)'
+                : errorMessage(error),
+              code,
+              partialOp,
+            ),
+          );
+          return;
+        }
+        const answer = outcome.body;
+        const seq = isObject(answer) ? answer['operation'] : null;
+        const answered = isObject(answer) ? runIdOf(answer['run_id']) : null;
+        if (!Number.isSafeInteger(seq) || answered === null) {
+          reject(
+            new WriteError(
+              'no-answer',
+              'the server answered the write without an operation number',
+            ),
+          );
+          return;
+        }
+        if (
+          answered !== flight.session ||
+          this.host.getState().session !== flight.session ||
+          this.host.getEpoch() !== flight.epoch
+        ) {
+          reject(
+            new WriteError(
+              'no-answer',
+              `the run ${flight.session} ended before the answer to the write came (operation ${String(seq)}): ` +
+                'its result will not come; look at the values before writing again',
+            ),
+          );
+          return;
+        }
+        const opSeq = seq as number;
+        const summary = flight.summary;
+        const already =
+          this.findOperation(flight.session, opSeq) ??
+          summary?.operations.find((o) => o.seq === opSeq && o.session === flight.session);
+        if (already?.done && already.state !== 'applied') {
+          reject(failedWriteError(already));
+          return;
+        }
+        const lostErr = !already?.done && summary ? lost(opSeq, summary) : null;
+        const initialSettled: OperationView | WriteError | null = already?.done ? already : lostErr;
+        const activeSessionView = this.host.clock?.session.get() ?? null;
+        const sameSessionView =
+          activeSessionView && activeSessionView.id === flight.session ? activeSessionView : null;
+        const queuedHolding = isHolding(sameSessionView);
+        const anchorSimMs = this.currentSimMs(flight.session) ?? flight.simMsAtEnqueue;
+        const tracker: QueuedTracker = {
+          session: flight.session,
+          epoch: flight.epoch,
+          seq: opSeq,
+          targetPeers: flight.targetPeers,
+          requestedAtMs: flight.requestedAtMs,
+          queuedHolding,
+          anchorSimMs,
+          defaultTimeoutMs: flight.defaultTimeoutMs,
+          lastOperation: already ?? null,
+          settled: initialSettled,
+          waiters: new Set(),
+          doneListeners: new Set(),
+        };
+        if (initialSettled === null) {
+          this.trackers.add(tracker);
+        }
+        if (onQueuedSync) {
+          try {
+            onQueuedSync(opSeq);
+          } catch (error) {
+            this.host.onError(error);
+          }
+        }
+        const queued: InternalQueuedOperation = {
+          session: tracker.session,
+          seq: tracker.seq,
+          applied: (waitOptions?: WriteWaitOptions) => this.waitForApplied(tracker, waitOptions),
+          [ON_SETTLED]: (listener: (outcome: OperationView | WriteError) => void) => {
+            if (tracker.settled !== null) {
+              listener(tracker.settled);
+              return () => undefined;
+            }
+            tracker.doneListeners.add(listener);
+            return () => {
+              tracker.doneListeners.delete(listener);
+            };
+          },
+        };
+        resolve(queued);
+      });
+    });
+  }
+}
