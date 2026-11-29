@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT
+//
+// Sample observation and Watch condition evaluation of ScenarioEngine (scenario_run.hpp).
+#include "scenario_run_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vehicle_sil::scenario {
+
+using detail::ms_text;
+
+namespace {
+
+struct TakenSample
+{
+    SimTime time;
+    std::size_t participant;
+    std::shared_ptr<const control::Snapshot> sample;
+};
+
+bool taken_before(const TakenSample& a, const TakenSample& b) noexcept
+{
+    return a.time != b.time ? a.time < b.time : a.participant < b.participant;
+}
+
+std::optional<control::Value> finite_value(const std::optional<control::Value>& val) noexcept
+{
+    if (!val)
+    {
+        return std::nullopt;
+    }
+    if (const auto* d = std::get_if<double>(&*val); d != nullptr && !std::isfinite(*d))
+    {
+        return std::nullopt;
+    }
+    return val;
+}
+
+} // namespace
+
+void ScenarioEngine::evaluate(Watch& watch, SimTime t)
+{
+    const ScenarioStep& step = scenario_.steps[watch.step];
+    const std::string unmetNow = unmet(step, watch.beside ? std::optional<SimTime>(watch.from) : std::nullopt);
+    const bool ok = unmetNow.empty();
+    if (!watch.until)
+    {
+        const std::size_t index = watch.step;
+        watch.step = run_.steps.size(); // decided (before fail() may clear watches_)
+        if (ok)
+        {
+            pass(index, t, t);
+        }
+        else
+        {
+            fail(index, t, "scenario-failed", "not true at " + ms_text(t) + " ms: " + unmetNow, unmet_values(step), true);
+        }
+    }
+    else if (watch.hold)
+    {
+        if (!ok)
+        {
+            const std::size_t index = watch.step;
+            std::string message =
+                (watch.beside ? "not true during the " + std::string(step_kind_name(step.kind)) + " (" + during(index, watch) + ")"
+                              : "not true for " + std::to_string(*step.hold_for_ms) + " ms (from " + ms_text(watch.from) + " ms)") +
+                ": at " + ms_text(t) + " ms " + unmetNow;
+            TimelineFailure failure = unmet_values(step, watch.beside ? std::optional<SimTime>(watch.from) : std::nullopt);
+            watch.step = run_.steps.size();
+            fail(index, t, "scenario-failed", std::move(message), std::move(failure), true);
+        }
+    }
+    else if (ok)
+    {
+        // Known now, at the controller's step now_: the next step's writes can take effect from
+        // the step after it.
+        const std::size_t index = watch.step;
+        watch.step = run_.steps.size();
+        base_ = now_ + tick_;
+        pass(index, t, *base_);
+    }
+}
+
+void ScenarioEngine::close(Watch& watch, SimTime t)
+{
+    const ScenarioStep& step = scenario_.steps[watch.step];
+    const std::size_t index = watch.step;
+    watch.step = run_.steps.size();
+    if (watch.beside)
+    {
+        // A variable whose ECU sent no sample in the time was not looked at: that is no pass.
+        const auto seen_in_window = [&](std::size_t v) {
+            return variables_[v].value.has_value() && variables_[v].value_time && *variables_[v].value_time >= watch.from;
+        };
+        std::vector<std::size_t> unseenVars;
+        const auto note_unseen = [&](std::size_t v) {
+            if (std::find(unseenVars.begin(), unseenVars.end(), v) == unseenVars.end())
+            {
+                unseenVars.push_back(v);
+            }
+        };
+        TimelineFailure notSeen;
+        for (std::size_t c = 0; c < step.conditions.size(); ++c)
+        {
+            const ScenarioCondition& condition = step.conditions[c];
+            const bool lhsSeen = seen_in_window(condition.variable);
+            if (!lhsSeen)
+            {
+                note_unseen(condition.variable);
+            }
+            std::vector<std::size_t> rhsVars;
+            bool anyRhsUnseen = false;
+            for (const ScenarioComparison& comp : condition.all)
+            {
+                if (comp.rhs_variable && std::find(rhsVars.begin(), rhsVars.end(), *comp.rhs_variable) == rhsVars.end())
+                {
+                    rhsVars.push_back(*comp.rhs_variable);
+                    if (!seen_in_window(*comp.rhs_variable))
+                    {
+                        note_unseen(*comp.rhs_variable);
+                        anyRhsUnseen = true;
+                    }
+                }
+            }
+            if (!lhsSeen || anyRhsUnseen)
+            {
+                const Variable& lhs = variables_[condition.variable];
+                const std::optional<control::Value> lhsVal = lhsSeen ? finite_value(lhs.value) : std::nullopt;
+                TimelineFailedCondition failed{
+                    c,
+                    lhsVal,
+                    lhsVal ? lhs.value_time : std::nullopt,
+                };
+                for (const std::size_t rhsIdx : rhsVars)
+                {
+                    const bool rhsSeen = seen_in_window(rhsIdx);
+                    if (lhsSeen && rhsSeen)
+                    {
+                        continue;
+                    }
+                    const Variable& rhs = variables_[rhsIdx];
+                    const std::optional<control::Value> rhsVal = rhsSeen ? finite_value(rhs.value) : std::nullopt;
+                    failed.compared.push_back(TimelineComparedValue{
+                        rhsIdx,
+                        rhsVal,
+                        rhsVal ? rhs.value_time : std::nullopt,
+                    });
+                }
+                notSeen.conditions.push_back(std::move(failed));
+            }
+        }
+        if (!unseenVars.empty())
+        {
+            std::string unseen;
+            for (const std::size_t v : unseenVars)
+            {
+                unseen += (unseen.empty() ? "" : ", ") + scenario_.variables[v].text;
+            }
+            fail(index, t, "scenario-failed",
+                 "not checked during the " + std::string(step_kind_name(step.kind)) + " (" + during(index, watch) + "): no sample of " +
+                     unseen + " in that time (its ECU sends one after each of its steps; with samples: as_sent, every sample_period); make the " +
+                     step_kind_name(step.kind) + " longer, or check in an expect step with within_ms after it",
+                 std::move(notSeen), true);
+            return;
+        }
+        // The expect beside it held to the end: the step passes once its writes have, too.
+        if (--open_writes_[index] == 0)
+        {
+            const SimTime end = *run_.steps[index].end;
+            pass(index, end, end);
+        }
+    }
+    else if (watch.hold)
+    {
+        pass(index, t, t);
+    }
+    else if (step.kind == StepKind::WaitUntil)
+    {
+        fail(index, t, "scenario-timeout",
+             "timed out at " + ms_text(t) + " ms (" + std::to_string(*step.within_ms) + " ms after " + ms_text(watch.from) +
+                 " ms): " + unmet(step),
+             unmet_values(step), true);
+    }
+    else
+    {
+        fail(index, t, "scenario-failed",
+             "not true at any time within " + std::to_string(*step.within_ms) + " ms (from " + ms_text(watch.from) + " ms to " +
+                 ms_text(t) + " ms): at the end " + unmet(step),
+             unmet_values(step), true);
+    }
+}
+
+void ScenarioEngine::observe(SimTime p, bool final_boundary)
+{
+    // The samples of steps before p, by time; within one time in the order of the participants.
+    std::vector<TakenSample> batch;
+    for (std::size_t i = 0; i < samples_.size(); ++i)
+    {
+        if (i >= participants_read_.size() || !participants_read_[i])
+        {
+            continue;
+        }
+        while (!samples_[i].empty() && samples_[i].front()->time < p)
+        {
+            batch.push_back(TakenSample{samples_[i].front()->time, i, std::move(samples_[i].front())});
+            samples_[i].pop_front();
+        }
+    }
+    std::stable_sort(batch.begin(), batch.end(), taken_before);
+    const auto decided = [this](const Watch& w) { return w.step >= run_.steps.size(); };
+    std::size_t next = 0;
+    while (phase_ == Phase::Running)
+    {
+        watches_.erase(std::remove_if(watches_.begin(), watches_.end(), decided), watches_.end());
+        // The next moment a watch begins or ends, if the samples up to it are all there.
+        std::optional<SimTime> boundary;
+        for (const Watch& w : watches_)
+        {
+            const std::optional<SimTime> at = !w.opened ? std::optional<SimTime>(w.from) : w.until;
+            if (at && (*at < p || (final_boundary && w.opened && *at == p)) && (!boundary || *at < *boundary))
+            {
+                boundary = at;
+            }
+        }
+        const bool haveSample = next < batch.size();
+        if (!haveSample && !boundary)
+        {
+            break;
+        }
+        if (haveSample && (!boundary || batch[next].time <= *boundary))
+        {
+            const SimTime t = batch[next].time;
+            for (; next < batch.size() && batch[next].time == t; ++next)
+            {
+                const TakenSample& taken = batch[next];
+                last_seen_ = t;
+                for (std::size_t v = 0; v < variables_.size(); ++v)
+                {
+                    Variable& variable = variables_[v];
+                    if (scenario_.variables[v].participant == taken.participant && variable.index &&
+                        *variable.index < taken.sample->values.size())
+                    {
+                        variable.value = taken.sample->values[*variable.index];
+                        variable.value_time = t;
+                        if (record_ != nullptr)
+                        {
+                            record_->sampled(v, t, *variable.value);
+                        }
+                    }
+                }
+                if (record_ != nullptr)
+                {
+                    for (const ExtraVariable& ev : extra_variables_)
+                    {
+                        if (ev.scenario_participant == taken.participant && ev.index &&
+                            *ev.index < taken.sample->values.size())
+                        {
+                            record_->sampled(ev.timeline_index, t, taken.sample->values[*ev.index]);
+                        }
+                    }
+                }
+            }
+            // Index loop: a watch that becomes true issues the steps after it (new watches).
+            for (std::size_t i = 0; i < watches_.size() && phase_ == Phase::Running; ++i)
+            {
+                if (decided(watches_[i]))
+                {
+                    continue;
+                }
+                if (!watches_[i].opened && watches_[i].from <= t)
+                {
+                    watches_[i].opened = true;
+                    started(watches_[i].step);
+                }
+                if (watches_[i].opened)
+                {
+                    evaluate(watches_[i], t);
+                    // Its last moment: decided here, so that the steps are decided in their order.
+                    if (phase_ == Phase::Running && !decided(watches_[i]) && watches_[i].until == t)
+                    {
+                        close(watches_[i], t);
+                    }
+                    issue();
+                }
+            }
+        }
+        else
+        {
+            const SimTime t = *boundary;
+            for (std::size_t i = 0; i < watches_.size() && phase_ == Phase::Running; ++i)
+            {
+                if (decided(watches_[i]))
+                {
+                    continue;
+                }
+                if (!watches_[i].opened && watches_[i].from == t && (!final_boundary || t < p))
+                {
+                    watches_[i].opened = true;
+                    started(watches_[i].step);
+                    evaluate(watches_[i], t);
+                    issue();
+                }
+                else if (watches_[i].opened && watches_[i].until == t)
+                {
+                    close(watches_[i], t);
+                    issue();
+                }
+            }
+        }
+    }
+    if (phase_ == Phase::FailingTail)
+    {
+        // Restore unconsumed batch samples (< p) to the front of each participant's deque
+        // in chronological order so observe_tail() drains them without loss.
+        for (std::size_t idx = batch.size(); idx > next; --idx)
+        {
+            TakenSample& item = batch[idx - 1];
+            samples_[item.participant].push_front(std::move(item.sample));
+        }
+    }
+    else if (phase_ == Phase::Over && record_ != nullptr && !record_closed_)
+    {
+        // Taken out of samples_ above and not looked at: for the record, as finish() does.
+        for (; next < batch.size(); ++next)
+        {
+            left_.emplace_back(batch[next].participant, std::move(batch[next].sample));
+        }
+    }
+}
+
+void ScenarioEngine::observe_extra(SimTime p)
+{
+    // Drain samples from written-only scenario participants (those not read by scenario conditions
+    // or sample-based motions) without advancing last_seen_ or triggering watch evaluations.
+    std::vector<TakenSample> writtenOnlyBatch;
+    for (std::size_t i = 0; i < samples_.size(); ++i)
+    {
+        if (i < participants_read_.size() && participants_read_[i])
+        {
+            continue;
+        }
+        while (!samples_[i].empty() && samples_[i].front()->time < p)
+        {
+            if (record_ != nullptr)
+            {
+                writtenOnlyBatch.push_back(TakenSample{samples_[i].front()->time, i, std::move(samples_[i].front())});
+            }
+            samples_[i].pop_front();
+        }
+    }
+    const auto advance_last_seen = [this](SimTime t) {
+        if (!any_read_)
+        {
+            last_seen_ = last_seen_ ? std::max(*last_seen_, t) : t;
+        }
+    };
+    if (record_ != nullptr && !writtenOnlyBatch.empty())
+    {
+        std::stable_sort(writtenOnlyBatch.begin(), writtenOnlyBatch.end(), taken_before);
+        for (const TakenSample& taken : writtenOnlyBatch)
+        {
+            advance_last_seen(taken.time);
+            detail::record_scenario_participant_sample(scenario_, variables_, extra_variables_, *record_,
+                                                       taken.participant, taken.time, *taken.sample);
+        }
+    }
+    if (extra_samples_.empty())
+    {
+        return;
+    }
+    std::vector<TakenSample> batch;
+    for (std::size_t i = 0; i < extra_samples_.size(); ++i)
+    {
+        while (!extra_samples_[i].empty() && extra_samples_[i].front()->time < p)
+        {
+            if (record_ != nullptr)
+            {
+                batch.push_back(TakenSample{extra_samples_[i].front()->time, i, std::move(extra_samples_[i].front())});
+            }
+            extra_samples_[i].pop_front();
+        }
+    }
+    if (record_ == nullptr || batch.empty())
+    {
+        return;
+    }
+    std::stable_sort(batch.begin(), batch.end(), taken_before);
+    for (const TakenSample& taken : batch)
+    {
+        advance_last_seen(taken.time);
+        detail::record_extra_participant_sample(extra_variables_, *record_, taken.participant, taken.time, *taken.sample);
+    }
+}
+
+} // namespace vehicle_sil::scenario

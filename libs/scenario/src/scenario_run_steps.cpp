@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT
+//
+// Step progression state machine of ScenarioEngine (scenario_run.hpp):
+// scheduling steps when their base time is known, validating variable usability,
+// starting/passing/failing/skipping steps, and transitioning to Over.
+#include "scenario_run_internal.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vehicle_sil::scenario {
+
+using detail::applies_before_stop;
+using detail::at_ms;
+using detail::kNanosPerMilli;
+
+namespace {
+
+/// Resolves the specific 1-based clause/write/motion line that caused `failure`, or 0 when the
+/// step's own line is sufficient.
+std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& failure)
+{
+    if (!failure.conditions.empty() && detail::has_distinct_lines(def.conditions))
+    {
+        const std::size_t condIdx = failure.conditions.front().condition;
+        if (condIdx < def.conditions.size() && def.conditions[condIdx].line > 0 &&
+            def.conditions[condIdx].line != def.line)
+        {
+            return def.conditions[condIdx].line;
+        }
+    }
+    else if (failure.write && *failure.write < failure.writes.size())
+    {
+        const std::size_t var = failure.writes[*failure.write].variable;
+        if (detail::has_distinct_lines(def.writes))
+        {
+            for (const ScenarioWrite& w : def.writes)
+            {
+                if (w.variable == var && w.line > 0 && w.line != def.line)
+                {
+                    return w.line;
+                }
+            }
+        }
+        else if (detail::has_distinct_lines(def.motions))
+        {
+            for (const ScenarioMotion& m : def.motions)
+            {
+                if (m.variable == var && m.line > 0 && m.line != def.line)
+                {
+                    return m.line;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+void ScenarioEngine::issue()
+{
+    while (phase_ == Phase::Running && base_ && next_ < scenario_.steps.size())
+    {
+        const std::size_t index = next_;
+        const ScenarioStep& step = scenario_.steps[index];
+        const SimTime time = step.at_ms ? at_ms(*step.at_ms) : *base_ + std::chrono::milliseconds(step.after_ms);
+        if (stop_at_ && time >= *stop_at_)
+        {
+            // Later relative steps depend on this step; they must not use the previous base.
+            // A suffix of steps already known to be skipped has no work and does not extend a
+            // scenario past its last actual step, even if its nominal time is beyond the stop.
+            const auto first = scenario_.steps.begin() + static_cast<std::ptrdiff_t>(next_);
+            if (std::all_of(first, scenario_.steps.end(), [](const ScenarioStep& s) { return !s.skipped.empty(); }))
+            {
+                // Use the normal skipped path: it records nominal start/end and notifies the
+                // observer, without waiting for these steps to occur in the simulation.
+                while (phase_ == Phase::Running && next_ < scenario_.steps.size())
+                {
+                    const std::size_t skipped = next_++;
+                    const ScenarioStep& item = scenario_.steps[skipped];
+                    const SimTime nominal = item.at_ms ? at_ms(*item.at_ms) : *base_ + std::chrono::milliseconds(item.after_ms);
+                    issue_step(skipped, nominal);
+                }
+            }
+            break;
+        }
+        ++next_;
+        issue_step(index, time);
+    }
+}
+
+bool ScenarioEngine::unusable(std::size_t index, SimTime time)
+{
+    const ScenarioStep& step = scenario_.steps[index];
+    std::vector<std::pair<std::size_t, bool>> used; // the variable, and whether the step writes it
+    for (const auto& w : step.writes)
+    {
+        if (applies_before_stop(time, step_of(w.variable), stop_at_))
+        {
+            used.emplace_back(w.variable, true);
+        }
+    }
+    for (const auto& r : step.motions)
+    {
+        if (applies_before_stop(time, step_of(r.variable), stop_at_))
+        {
+            used.emplace_back(r.variable, true);
+        }
+    }
+    for (const auto& o : step.overlays)
+    {
+        if (applies_before_stop(time, step_of(o.variable), stop_at_))
+        {
+            used.emplace_back(o.variable, true);
+        }
+    }
+    for (const auto& c : step.conditions)
+    {
+        used.emplace_back(c.variable, false);
+        for (const auto& comp : c.all)
+        {
+            if (comp.rhs_variable)
+            {
+                used.emplace_back(*comp.rhs_variable, false);
+            }
+        }
+    }
+    for (const auto& [v, writes] : used)
+    {
+        if (!variables_[v].problem.empty())
+        {
+            TimelineFailure failure;
+            if (writes)
+            {
+                const auto set = std::find_if(step.writes.begin(), step.writes.end(),
+                                              [variable = v](const ScenarioWrite& w) { return w.variable == variable; });
+                // Nothing was sent: the one write the step could not make.
+                failure.writes.push_back(TimelineFailedWrite{
+                    v, time, set == step.writes.end() ? std::nullopt : std::optional<control::Value>(set->value)});
+                failure.write = 0;
+            }
+            else
+            {
+                for (std::size_t c = 0; c < step.conditions.size(); ++c)
+                {
+                    const ScenarioCondition& cond = step.conditions[c];
+                    const bool usesVar =
+                        cond.variable == v ||
+                        std::any_of(cond.all.begin(), cond.all.end(),
+                                    [variable = v](const ScenarioComparison& comp) { return comp.rhs_variable == variable; });
+                    if (usesVar)
+                    {
+                        TimelineFailedCondition fc{c, std::nullopt, std::nullopt};
+                        for (const ScenarioComparison& comp : cond.all)
+                        {
+                            if (comp.rhs_variable &&
+                                std::none_of(fc.compared.begin(), fc.compared.end(),
+                                             [rhs = *comp.rhs_variable](const TimelineComparedValue& cv) {
+                                                 return cv.variable == rhs;
+                                             }))
+                            {
+                                fc.compared.push_back(TimelineComparedValue{*comp.rhs_variable, std::nullopt, std::nullopt});
+                            }
+                        }
+                        failure.conditions.push_back(std::move(fc));
+                    }
+                }
+            }
+            fail(index, time, writes ? "scenario-write" : "scenario-failed",
+                 scenario_.variables[v].text + " cannot be " + (writes ? "written" : "read") + ": " + variables_[v].problem,
+                 std::move(failure));
+            return true;
+        }
+    }
+    return false;
+}
+
+void ScenarioEngine::issue_step(std::size_t index, SimTime time)
+{
+    const ScenarioStep& step = scenario_.steps[index];
+    run_.steps[index].start = time;
+    if (!step.skipped.empty())
+    {
+        // Nothing to do. It ends after the time its text says (0 for a set or a wait), and the
+        // next step counts from there, as in a configuration where the step runs. No `at`: it
+        // was decided before the run, not at a time of the simulation.
+        run_.steps[index].end = time + std::chrono::milliseconds(step.skipped_ms);
+        base_ = run_.steps[index].end;
+        ++done_;
+        if (on_step_)
+        {
+            on_step_(run_.steps[index]);
+        }
+        if (done_ == run_.steps.size() && (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
+        {
+            finish(ScenarioStatus::Passed);
+        }
+        return;
+    }
+    if (unusable(index, time))
+    {
+        return;
+    }
+    switch (step.kind)
+    {
+    case StepKind::Set:
+    {
+        // Group writes by the ECU step that applies them so writes for strictly-future ECU steps
+        // are not sent prematurely before a pending failure check at an earlier tick.
+        std::vector<Write> groups;
+        for (std::size_t i = 0; i < step.writes.size(); ++i)
+        {
+            const ScenarioWrite& w = step.writes[i];
+            const SimTime due = variable_applied_step(time, w.variable);
+            auto it = std::find_if(groups.begin(), groups.end(), [due](const Write& g) { return g.due_at == due; });
+            if (it == groups.end())
+            {
+                Write g;
+                g.step = index;
+                g.at = time;
+                g.due_at = due;
+                groups.push_back(std::move(g));
+                it = groups.end() - 1;
+            }
+            it->writes.push_back(w);
+            it->parts.push_back(i);
+        }
+        std::stable_sort(groups.begin(), groups.end(), [](const Write& a, const Write& b) { return a.due_at < b.due_at; });
+        open_writes_[index] = groups.size();
+        for (Write& g : groups)
+        {
+            to_send_.push_back(std::move(g));
+        }
+        run_.steps[index].end = time;
+        base_ = time;
+        break;
+    }
+    case StepKind::Dither:
+    {
+        // Group overlay targets by the ECU step that applies them (same deferral rule as Set).
+        std::vector<Write> groups;
+        for (std::size_t i = 0; i < step.overlays.size(); ++i)
+        {
+            const SimTime due = variable_applied_step(time, step.overlays[i].variable);
+            auto it = std::find_if(groups.begin(), groups.end(), [due](const Write& g) { return g.due_at == due; });
+            if (it == groups.end())
+            {
+                Write g;
+                g.step = index;
+                g.at = time;
+                g.due_at = due;
+                g.dither = true;
+                groups.push_back(std::move(g));
+                it = groups.end() - 1;
+            }
+            it->parts.push_back(i);
+        }
+        std::stable_sort(groups.begin(), groups.end(), [](const Write& a, const Write& b) { return a.due_at < b.due_at; });
+        open_writes_[index] = groups.size();
+        for (Write& g : groups)
+        {
+            to_send_.push_back(std::move(g));
+        }
+        run_.steps[index].end = time;
+        base_ = time;
+        break;
+    }
+    case StepKind::Ramp:
+    case StepKind::Wave:
+    {
+        std::int64_t longest = 0;
+        SimTime lastApplied = time; // the latest step of an ECU that applies an end value
+        for (const ScenarioMotion& r : step.motions)
+        {
+            Motion motion;
+            motion.step = index;
+            motion.motion = r;
+            motion.part = static_cast<std::size_t>(&r - step.motions.data());
+            motion.from_time = time;
+            motion.period = scenario_.participants[scenario_.variables[r.variable].participant].step;
+            if (motion.period <= SimDuration::zero())
+            {
+                motion.period = tick_;
+            }
+            // One write per period before the end, and the last one at the end.
+            const std::int64_t over = r.length_ms * kNanosPerMilli;
+            open_writes_[index] += static_cast<std::size_t>((over + motion.period.count() - 1) / motion.period.count()) + 1;
+            // The ECU's first step at or after the end applies the end value.
+            const std::int64_t end = to_ns(time) + over;
+            lastApplied = std::max(lastApplied, SimTime{} + SimDuration((end + motion.period.count() - 1) / motion.period.count() *
+                                                                        motion.period.count()));
+            motions_.push_back(std::move(motion));
+            lines_->placed.emplace_back();
+            longest = std::max(longest, r.length_ms);
+        }
+        run_.steps[index].end = time + std::chrono::milliseconds(longest);
+        base_ = run_.steps[index].end;
+        if (!step.conditions.empty())
+        {
+            // The expect beside it: true at every sample from T up to the step that applies the
+            // end value (E, or the ECU's next step if E is between two), and one more thing that
+            // decides the step.
+            Watch watch;
+            watch.step = index;
+            watch.from = time;
+            watch.until = lastApplied;
+            watch.hold = true;
+            watch.beside = true;
+            watches_.push_back(watch);
+            if (record_ != nullptr)
+            {
+                record_->watch(index, TimelineRecord::Watch{WatchMode::During, watch.from, watch.until});
+            }
+            ++open_writes_[index];
+        }
+        break;
+    }
+    case StepKind::Expect:
+    case StepKind::WaitUntil:
+    {
+        Watch watch;
+        watch.step = index;
+        watch.from = time;
+        if (step.within_ms)
+        {
+            watch.until = time + std::chrono::milliseconds(*step.within_ms);
+            base_.reset(); // known when it becomes true
+        }
+        else if (step.hold_for_ms)
+        {
+            watch.until = time + std::chrono::milliseconds(*step.hold_for_ms);
+            watch.hold = true;
+            run_.steps[index].end = *watch.until;
+            base_ = *watch.until;
+        }
+        else
+        {
+            run_.steps[index].end = time;
+            base_ = time;
+        }
+        watches_.push_back(watch);
+        if (record_ != nullptr)
+        {
+            record_->watch(index, TimelineRecord::Watch{!watch.until ? WatchMode::At : watch.hold ? WatchMode::Always : WatchMode::Once,
+                                                        watch.from, watch.until});
+        }
+        break;
+    }
+    }
+}
+
+void ScenarioEngine::started(std::size_t index)
+{
+    ScenarioStepRun& step = run_.steps[index];
+    if (step.status == StepStatus::NotRun)
+    {
+        step.status = StepStatus::Running;
+        if (on_step_)
+        {
+            on_step_(step);
+        }
+    }
+}
+
+void ScenarioEngine::pass(std::size_t index, SimTime at, SimTime end)
+{
+    started(index);
+    ScenarioStepRun& step = run_.steps[index];
+    step.status = StepStatus::Passed;
+    step.at = at;
+    step.end = end;
+    ++done_;
+    if (on_step_)
+    {
+        on_step_(step);
+    }
+    if (done_ == run_.steps.size() && (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
+    {
+        finish(ScenarioStatus::Passed);
+    }
+}
+
+void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::string message, TimelineFailure failure,
+                          bool allow_tail)
+{
+    const std::size_t failedLine = failed_line_for(scenario_.steps[index], failure);
+    if (record_ != nullptr)
+    {
+        record_->failed(index, std::move(failure));
+    }
+    started(index);
+    ScenarioStepRun& step = run_.steps[index];
+    step.status = StepStatus::Failed;
+    step.at = at;
+    step.failed_line = failedLine;
+    if (step.kind == StepKind::WaitUntil || scenario_.steps[index].within_ms)
+    {
+        step.end.reset();
+    }
+    step.code = std::move(code);
+    step.message = std::move(message);
+    if (on_step_)
+    {
+        on_step_(step);
+    }
+    if (allow_tail && record_ != nullptr && record_after_fail_.has_value())
+    {
+        begin_failing_tail(at);
+        return;
+    }
+    finish(ScenarioStatus::Failed);
+}
+
+void ScenarioEngine::finish(ScenarioStatus status)
+{
+    phase_ = Phase::Over;
+    run_.status = status;
+    detail::finalize_open_steps(run_);
+    if (record_ != nullptr && !record_closed_)
+    {
+        // Not looked at, and nothing is decided by them any more: for the record (close_record()).
+        for (std::size_t i = 0; i < samples_.size(); ++i)
+        {
+            for (auto& sample : samples_[i])
+            {
+                left_.emplace_back(i, std::move(sample));
+            }
+        }
+        for (std::size_t i = 0; i < extra_samples_.size(); ++i)
+        {
+            for (auto& sample : extra_samples_[i])
+            {
+                extra_left_.emplace_back(i, std::move(sample));
+            }
+        }
+    }
+    samples_.clear();
+    samples_.resize(scenario_.participants.size());
+    extra_samples_.clear();
+    extra_samples_.resize(extra_participants_.size());
+}
+
+} // namespace vehicle_sil::scenario
