@@ -1890,6 +1890,102 @@ void connections(const Options& o)
             "connections --network --request wrote:\n" + other.standard_output);
     log("CHECK connections: --request -> ok");
 
+    // --connect: probe targets directly from CLI (space and '=' forms, repeatable), combine with
+    // --request / --network, clear with =none without starting the bridge, and fail on unknown
+    // networks (including BAD=none + --network) with connect-network (exit 1).
+    const Captured helpConnections = launch(o, {"connections", "--help"});
+    expect_code(helpConnections, 0, "connections --help");
+    require(contains(helpConnections.standard_output, "--connect <network>=<target>"),
+            "connections --help missing --connect:\n" + helpConnections.standard_output);
+
+    for (const std::vector<std::string>& cliArgs : std::vector<std::vector<std::string>>{
+             {"connections", "--json", "--connect", "ETH_EXT=" + backend + ":fake0", file},
+             {"connections", "--json", "--connect=ETH_EXT=" + backend + ":fake0", file},
+         })
+    {
+        const Captured cliOk = connections_of(cliArgs);
+        expect_code(cliOk, 0, "connections --connect usable");
+        require(contains(lf(cliOk.standard_output),
+                         "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": null,\n    \"connect\": [\n      {\n"
+                         "        \"network\": \"ETH_EXT\",\n        \"target\": \"" + backend + ":fake0\",\n"
+                         "        \"usable\": true,\n        \"code\": null,\n        \"reason\": null\n") &&
+                    !contains(cliOk.standard_output, "\"J1939_CAN1\"") && !contains(cliOk.standard_output, "\"BODY_LIN\""),
+                "connections --connect usable wrote:\n" + cliOk.standard_output);
+    }
+    const Captured cliTextOk = connections_of({"connections", "--connect", "ETH_EXT=" + backend + ":fake0", file});
+    expect_code(cliTextOk, 0, "connections --connect usable (text)");
+    require(contains(lf(cliTextOk.standard_output), "):\n  requested: --connect ETH_EXT=" + backend + ":fake0  usable\n") &&
+                !contains(cliTextOk.standard_output, "requested in ") && !contains(cliTextOk.standard_output, "request file"),
+            "connections --connect usable (text) wrote:\n" + cliTextOk.standard_output);
+
+    // Unlisted CLI --connect without --request: exit 1, JSON file is null, advice points to --connect ETH_EXT.
+    const Captured cliBadText = connections_of({"connections", "--connect", "ETH_EXT=nosuch0", file});
+    expect_code(cliBadText, 1, "connections --connect unlisted (text)");
+    require(contains(lf(cliBadText.standard_output),
+                     "  requested: --connect ETH_EXT=nosuch0  not usable: nosuch0 is not in the list of "
+                     "vehicle_sil_ethernet_bridge (" + backend + ") for ETH_EXT: choose a target from the list, or fix "
+                     "--connect ETH_EXT [target-not-listed]\n") &&
+                !contains(cliBadText.standard_output, "request file"),
+            "connections --connect unlisted (text) wrote:\n" + cliBadText.standard_output);
+    const Captured cliBadJson = connections_of({"connections", "--json", "--connect=ETH_EXT=nosuch0", file});
+    expect_code(cliBadJson, 1, "connections --json --connect unlisted");
+    require(contains(lf(cliBadJson.standard_output), "  \"result\": \"failed\",\n  \"request\": {\n    \"file\": null,\n") &&
+                contains(cliBadJson.standard_output, "fix --connect ETH_EXT") &&
+                !contains(cliBadJson.standard_output, "request file"),
+            "connections --json --connect unlisted wrote:\n" + cliBadJson.standard_output);
+
+    // CLI --connect overrides --request per network.
+    const Captured cliOverride = connections_of({"connections", "--json", "--request", absent, "--connect=ETH_EXT=" + backend + ":fake0", file});
+    expect_code(cliOverride, 0, "connections --request overridden by --connect");
+    require(contains(lf(cliOverride.standard_output),
+                     "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": " + json_string(absent) + ",\n    \"connect\": [\n      {\n"
+                     "        \"network\": \"ETH_EXT\",\n        \"target\": \"" + backend + ":fake0\",\n        \"usable\": true,\n"),
+            "connections --request overridden by --connect wrote:\n" + cliOverride.standard_output);
+    const Captured cliOverrideText = connections_of({"connections", "--request", absent, "--connect", "ETH_EXT=" + backend + ":fake0", file});
+    expect_code(cliOverrideText, 0, "connections --request overridden by --connect (text)");
+    require(contains(lf(cliOverrideText.standard_output), "  requested: --connect ETH_EXT=" + backend + ":fake0  usable\n") &&
+                !contains(cliOverrideText.standard_output, "requested in "),
+            "connections --request overridden by --connect (text) wrote:\n" + cliOverrideText.standard_output);
+
+    // =none clears a known network (including overriding --request) and does NOT start its bridge:
+    // verify with a broken pcap library that the Ethernet bridge is never invoked.
+    set_environment("VEHICLE_SIL_TEST_PCAP_LIBRARY", shown_path(o.work_dir / "no-such-library"));
+    const Captured noneOverride = connections_of({"connections", "--json", "--request", absent, "--connect", "ETH_EXT=none", file});
+    const Captured noneAlone = connections_of({"connections", "--connect=ETH_EXT=none", file});
+    set_environment("VEHICLE_SIL_TEST_PCAP_LIBRARY", library);
+    expect_code(noneOverride, 0, "connections --request overridden by =none");
+    require(contains(lf(noneOverride.standard_output),
+                     "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": " + json_string(absent) +
+                     ",\n    \"connect\": []\n  },\n  \"networks\": [],\n"),
+            "connections --request overridden by =none wrote:\n" + noneOverride.standard_output);
+    expect_code(noneAlone, 0, "connections --connect=ETH_EXT=none (text)");
+    expect_text(lf(noneAlone.standard_output),
+                file + ": --connect connects no network of the file, so there is nothing to list\n",
+                "connections --connect=ETH_EXT=none (text)");
+
+    // Repeatable --connect combining a usable Ethernet target with a cleared LIN network.
+    const Captured repeatable = connections_of({"connections", "--json", "--connect", "ETH_EXT=" + backend + ":fake0", "--connect=BODY_LIN=none", file});
+    expect_code(repeatable, 0, "connections repeatable --connect");
+    require(contains(lf(repeatable.standard_output), "\"result\": \"listed\"") &&
+                contains(repeatable.standard_output, "\"network\": \"ETH_EXT\"") &&
+                !contains(repeatable.standard_output, "\"BODY_LIN\""),
+            "connections repeatable --connect wrote:\n" + repeatable.standard_output);
+
+    // Explicit --connect naming an unknown network — including BAD=none and when excluded by --network — fails with connect-network (exit 1).
+    const Captured badNoneNet = connections_of({"connections", "--json", "--connect", "BAD=none", "--network", "J1939_CAN1", file});
+    expect_code(badNoneNet, 1, "connections --connect BAD=none --network J1939_CAN1");
+    require(contains(lf(badNoneNet.standard_output), "  \"result\": \"failed\",\n  \"request\": {\n    \"file\": null,\n    \"connect\": []\n  },\n") &&
+                contains(badNoneNet.standard_output, "\"name\": \"J1939_CAN1\"") &&
+                contains(badNoneNet.standard_output, "\"code\": \"connect-network\""),
+            "connections --connect BAD=none --network J1939_CAN1 wrote:\n" + badNoneNet.standard_output);
+    const Captured badText = connections_of({"connections", "--connect", "BAD=fake0", file});
+    expect_code(badText, 1, "connections --connect BAD=fake0 (text)");
+    require(contains(badText.standard_output, "[connect-network]") &&
+                !contains(badText.standard_output, "the file has errors") &&
+                !contains(badText.standard_output, "request file"),
+            "connections --connect BAD=fake0 (text) wrote:\n" + badText.standard_output);
+    log("CHECK connections: --connect -> ok");
+
     // The command line and the file.
     const auto expect_usage = [&](const std::vector<std::string>& args, const std::string& error) {
         const Captured run = launch(o, args);
@@ -1900,6 +1996,14 @@ void connections(const Options& o)
     expect_usage({"connections", "--network", "ETH", file},
                  "--network names the network 'ETH', which the file does not have: did you mean 'ETH_EXT'? (the networks: "
                  "ETH_EXT, J1939_CAN1, BODY_LIN)");
+    expect_usage({"connections", "--connect", "ETH_EXT", file},
+                 "--connect ETH_EXT: write --connect <network>=<target>, the network as the file names it, e.g. --connect "
+                 "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
+    expect_usage({"connections", "--connect", "=fake0", file},
+                 "--connect =fake0: write --connect <network>=<target>, the network as the file names it, e.g. --connect "
+                 "\"ETH_EXT=vEthernet (A)\" (none as the target: SIL Kit only)");
+    expect_usage({"connections", "--connect", "ETH_EXT=fake0", "--connect=ETH_EXT=none", file},
+                 "--connect ETH_EXT is given twice (fake0 and none): connect each network once");
     expect_usage({"connections", "--variant", "a", file}, "unknown option --variant");
     expect_usage({"connections"}, "connections needs the configuration file: vehicle_sil_launch connections <file>");
     expect_usage({"connections", "--strict", file}, "unknown option --strict");

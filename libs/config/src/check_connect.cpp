@@ -347,6 +347,41 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
 
 } // namespace
 
+std::optional<Finding> unknown_connect_network(const SimulationConfig& config, const ConnectRequest& request)
+{
+    std::vector<std::string> names;
+    names.reserve(config.networks.size());
+    for (const NetworkConfig& network : config.networks)
+    {
+        if (network.name == request.network)
+        {
+            return std::nullopt;
+        }
+        names.push_back(network.name);
+    }
+    // A name with '=' cannot be given: the request is split at the first '='.
+    const std::string given = request.network + "=" + request.target;
+    const auto split = std::find_if(config.networks.begin(), config.networks.end(), [&](const NetworkConfig& n) {
+        return n.name.find('=') != std::string::npos && given.rfind(n.name + "=", 0) == 0;
+    });
+    std::string message = "--connect names the network '" + request.network + "', which the file does not have";
+    if (split != config.networks.end())
+    {
+        message += ": the network '" + split->name +
+                   "' has '=' in its name, and --connect takes the network's name up to the first '=': rename the "
+                   "network (a name without '=')";
+    }
+    else if (const std::string close = detail::closest(request.network, names); !close.empty())
+    {
+        message += ": did you mean '" + close + "'? (the networks: " + join(names) + ")";
+    }
+    else
+    {
+        message += names.empty() ? std::string(": the file has no networks") : ": the networks are " + join(names);
+    }
+    return Finding{Severity::Error, "connect-network", std::move(message), 0, "", ""};
+}
+
 ConnectCheck check_connections(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
                                const std::vector<ConnectRequest>& requests, const ConnectTools* tools)
 {
@@ -356,11 +391,6 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                             const std::string& participant, const std::string& network) {
         out.findings.push_back(Finding{severity, code, std::move(message), line, participant, network});
     };
-    std::vector<std::string> names;
-    for (const NetworkConfig& network : config.networks)
-    {
-        names.push_back(network.name);
-    }
     // The requests for networks of the file, in the file's order (the others first: no line).
     std::vector<std::pair<const NetworkConfig*, const ConnectRequest*>> known;
     for (const ConnectRequest& request : requests)
@@ -372,27 +402,10 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             known.emplace_back(&*it, &request);
             continue;
         }
-        // A name with '=' cannot be given: the request is split at the first '='.
-        const std::string given = request.network + "=" + request.target;
-        const auto split = std::find_if(config.networks.begin(), config.networks.end(), [&](const NetworkConfig& n) {
-            return n.name.find('=') != std::string::npos && given.rfind(n.name + "=", 0) == 0;
-        });
-        std::string message = "--connect names the network '" + request.network + "', which the file does not have";
-        if (split != config.networks.end())
+        if (std::optional<Finding> unknown = unknown_connect_network(config, request))
         {
-            message += ": the network '" + split->name +
-                       "' has '=' in its name, and --connect takes the network's name up to the first '=': rename the "
-                       "network (a name without '=')";
+            out.findings.push_back(std::move(*unknown));
         }
-        else if (const std::string close = detail::closest(request.network, names); !close.empty())
-        {
-            message += ": did you mean '" + close + "'? (the networks: " + join(names) + ")";
-        }
-        else
-        {
-            message += names.empty() ? std::string(": the file has no networks") : ": the networks are " + join(names);
-        }
-        add(Severity::Error, "connect-network", 0, std::move(message), "", "");
     }
     std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 

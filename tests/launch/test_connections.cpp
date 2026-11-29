@@ -703,7 +703,8 @@ TEST_CASE(connections_request_says_why_a_target_cannot_be_used_and_ends_with_exi
     report.readable = true;
     report.per_network = connections_of(config, std::nullopt, fake.tools());
     CHECK(report.exit_code() == 0);
-    report.request = ConnectionsRequest{"bench.json", check_requested(report.per_network, std::vector<ConnectRequest>{{"ETH", "vEthernet (A)"}}, Os::Linux)};
+    const RequestOrigin fromBench{"bench.json", {}, {"ETH"}};
+    report.request = ConnectionsRequest{"bench.json", check_requested(report.per_network, std::vector<ConnectRequest>{{"ETH", "vEthernet (A)"}}, Os::Linux, fromBench)};
     CHECK(!report.request_unusable() && report.exit_code() == 0);
     CHECK(has(format_connections_text(report), "ETH (ethernet; vehicle_sil_ethernet_bridge, npcap: Npcap version 1.80):\n"
                                                     "  requested in bench.json: --connect \"ETH=vEthernet (A)\"  usable\n"));
@@ -711,7 +712,7 @@ TEST_CASE(connections_request_says_why_a_target_cannot_be_used_and_ends_with_exi
                                                     "        \"network\": \"ETH\",\n        \"target\": \"vEthernet (A)\",\n"
                                                     "        \"usable\": true,\n        \"code\": null,\n        \"reason\": null\n"));
 
-    report.request = ConnectionsRequest{"bench.json", check_requested(report.per_network, std::vector<ConnectRequest>{{"ETH", "eth9"}}, Os::Linux)};
+    report.request = ConnectionsRequest{"bench.json", check_requested(report.per_network, std::vector<ConnectRequest>{{"ETH", "eth9"}}, Os::Linux, fromBench)};
     CHECK(report.request_unusable() && report.exit_code() == 1);
     const std::string text = format_connections_text(report);
     CHECK(has(text, "  requested in bench.json: --connect ETH=eth9  not usable: eth9 is not in the list of "
@@ -737,4 +738,259 @@ TEST_CASE(connections_request_a_name_of_another_backend_is_not_the_target)
     const std::vector<RequestedTarget> checked =
         check_requested({entry}, std::vector<ConnectRequest>{{"ETH", "eth0"}, {"ETH", "packet:eth0"}}, Os::Linux);
     CHECK(checked.size() == 2 && !checked[0].usable && checked[0].code == "target-not-listed" && !checked[1].usable);
+}
+
+TEST_CASE(connections_cli_connect_without_request_uses_null_file_and_cli_advice)
+{
+    SimulationConfig config;
+    config.networks = {network("ETH", NetworkKind::Ethernet), network("CAN1", NetworkKind::Can),
+                       network("BODY_LIN", NetworkKind::Lin)};
+    FakeTools fake;
+    fake.os = Os::Linux;
+    fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_socketcan_bridge", kCanList}};
+    fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_socketcan_bridge"};
+
+    // Usable CLI --connect without --request: only ETH's bridge is asked, JSON request.file is null.
+    ConnectionsOptions opt;
+    opt.connect = {{"ETH", "vEthernet (A)"}};
+    const ConnectionsReport ok = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+    CHECK(ok.exit_code() == 0);
+    CHECK(ok.per_network.size() == 2); // packet and tap for ETH only
+    const std::vector<std::string> expectedEth{
+        "vehicle_sil_ethernet_bridge --list-interfaces --backend packet --json",
+        "vehicle_sil_ethernet_bridge --list-interfaces --backend tap --json"};
+    CHECK(fake.asked == expectedEth);
+    const std::string okText = format_connections_text(ok);
+    CHECK(has(okText, "  requested: --connect \"ETH=vEthernet (A)\"  usable\n"));
+    CHECK(!has(okText, "requested in ") && !has(okText, "request file"));
+    const std::string okJson = format_connections_json(ok);
+    CHECK(has(okJson, "  \"result\": \"listed\",\n  \"request\": {\n    \"file\": null,\n    \"connect\": [\n      {\n"
+                      "        \"network\": \"ETH\",\n        \"target\": \"vEthernet (A)\",\n"
+                      "        \"usable\": true,\n        \"code\": null,\n        \"reason\": null\n"));
+
+    // All error diagnostics without --request point to CLI --connect, never "fix the request file".
+    struct Case
+    {
+        ConnectRequest req;
+        std::string code;
+        std::string expectedAdvice;
+    };
+    const std::vector<Case> failures = {
+        {{"ETH", "eth9"}, "target-not-listed", "fix --connect ETH"},
+        {{"ETH", "\\Device\\NPF_Loopback"}, "target-unusable", "fix --connect ETH"},
+        {{"ETH", "npcap:vEthernet (A)"}, "target-bad", "fix --connect ETH"},
+        {{"ETH", ""}, "target-bad", "fix --connect ETH"},
+        {{"CAN1", "virtual:1"}, "target-not-listed", "fix --connect CAN1"},
+        {{"BODY_LIN", "eth0"}, "target-bad", "leave --connect BODY_LIN out, or give BODY_LIN=none"},
+    };
+    for (const Case& c : failures)
+    {
+        ConnectionsOptions badOpt;
+        badOpt.connect = {c.req};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", badOpt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(rep.request && rep.request->connect.size() == 1);
+        CHECK(rep.request->connect[0].code == c.code);
+        CHECK(has(rep.request->connect[0].reason, c.expectedAdvice));
+        CHECK(!has(rep.request->connect[0].reason, "request file"));
+        const std::string text = format_connections_text(rep);
+        CHECK(has(text, "  requested: --connect ") && !has(text, "request file") && !has(text, "requested in "));
+        const std::string json = format_connections_json(rep);
+        CHECK(has(json, "\"file\": null") && has(json, "\"result\": \"failed\"") && !has(json, "request file"));
+    }
+}
+
+TEST_CASE(connections_cli_connect_overrides_request_and_none_skips_bridge)
+{
+    SimulationConfig config;
+    config.networks = {network("ETH", NetworkKind::Ethernet), network("CAN1", NetworkKind::Can)};
+    RequestFile bench;
+    bench.shown = "bench.json";
+    bench.intent.connect = {{"ETH", "eth9"}, {"CAN1", "virtual:1"}, {"OTHER", "eth0"}};
+
+    // CLI --connect overrides ETH from bench.json; CAN1 stays from bench.json; OTHER yields unused note.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.request = bench;
+        opt.connect = {{"ETH", "vEthernet (A)"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 0);
+        const std::string text = format_connections_text(rep);
+        CHECK(has(text, "  requested: --connect \"ETH=vEthernet (A)\"  usable\n"));
+        CHECK(has(text, "  requested in bench.json: --connect CAN1=virtual:1  usable\n"));
+        CHECK(has(text, "[connect-network-unused]"));
+        const std::string json = format_connections_json(rep);
+        CHECK(has(json, "\"file\": \"bench.json\"") && has(json, "\"result\": \"listed\""));
+    }
+
+    // CLI --connect overrides ETH with a bad target while bench.json has a valid ETH: ETH blames --connect, CAN1 names bench.json.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        RequestFile goodBench;
+        goodBench.shown = "bench.json";
+        goodBench.intent.connect = {{"ETH", "vEthernet (A)"}, {"CAN1", "virtual:1"}};
+        ConnectionsOptions opt;
+        opt.request = goodBench;
+        opt.connect = {{"ETH", "eth9"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        const std::string text = format_connections_text(rep);
+        CHECK(has(text, "  requested: --connect ETH=eth9  not usable: ") && has(text, "fix --connect ETH"));
+        CHECK(has(text, "  requested in bench.json: --connect CAN1=virtual:1  usable\n"));
+    }
+
+    // Symmetric mixed-origin: CLI --connect gives a valid ETH while bench.json has an invalid CAN1:
+    // ETH prints `requested: --connect ...`, while CAN1 blames bench.json ("fix the request file").
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        RequestFile badCanBench;
+        badCanBench.shown = "bench.json";
+        badCanBench.intent.connect = {{"ETH", "eth9"}, {"CAN1", "virtual:99"}};
+        ConnectionsOptions opt;
+        opt.request = badCanBench;
+        opt.connect = {{"ETH", "vEthernet (A)"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        const std::string text = format_connections_text(rep);
+        CHECK(has(text, "  requested: --connect \"ETH=vEthernet (A)\"  usable\n"));
+        CHECK(has(text, "  requested in bench.json: --connect CAN1=virtual:99  not usable: ") &&
+              has(text, "fix the request file [target-not-listed]\n"));
+    }
+
+    // =none overrides bench.json's ETH and does NOT start the Ethernet bridge.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.request = bench;
+        opt.connect = {{"ETH", "none"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 0);
+        CHECK(fake.asked == std::vector<std::string>{"vehicle_sil_vector_xl_bridge --list-channels --json"});
+        CHECK(rep.per_network.size() == 1 && rep.per_network[0].name == "CAN1");
+        CHECK(rep.request && rep.request->connect.size() == 1 && rep.request->connect[0].network == "CAN1");
+    }
+
+    // =none alone (no --request): starts NO bridge, exits 0, JSON file is null, text does not mention request file.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.connect = {{"ETH", "none"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 0);
+        CHECK(fake.asked.empty() && rep.per_network.empty());
+        const std::string text = format_connections_text(rep);
+        check_text(text, "simulation.yaml: --connect connects no network of the file, so there is nothing to list\n");
+        const std::string json = format_connections_json(rep);
+        CHECK(has(json, "\"result\": \"listed\"") && has(json, "\"file\": null") && has(json, "\"connect\": []") &&
+              has(json, "\"networks\": []"));
+    }
+}
+
+TEST_CASE(connections_cli_connect_unknown_network_fails_before_none_and_network_filter)
+{
+    SimulationConfig config;
+    config.networks = {network("ETH", NetworkKind::Ethernet), network("CAN1", NetworkKind::Can)};
+
+    // BAD=none alone: fails with connect-network, exit 1, starts NO bridge, does not say "the file has errors".
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.connect = {{"BAD", "none"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(fake.asked.empty());
+        CHECK(rep.findings.size() == 1 && rep.findings[0].severity == Severity::Error &&
+              rep.findings[0].code == "connect-network");
+        const std::string text = format_connections_text(rep);
+        CHECK(has(text, "[connect-network]") && !has(text, "the file has errors") && !has(text, "request file"));
+        const std::string json = format_connections_json(rep);
+        CHECK(has(json, "\"result\": \"failed\"") && has(json, "\"file\": null") &&
+              has(json, "\"code\": \"connect-network\""));
+    }
+
+    // BAD=none even when excluded by --network CAN1: STILL fails with connect-network, exit 1.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.network = "CAN1";
+        opt.connect = {{"BAD", "none"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(rep.per_network.size() == 1 && rep.per_network[0].name == "CAN1");
+        CHECK(rep.request && rep.request->file.empty() && rep.request->connect.empty());
+        CHECK(rep.findings.size() == 1 && rep.findings[0].code == "connect-network");
+        const std::string json = format_connections_json(rep);
+        CHECK(has(json, "\"result\": \"failed\"") && has(json, "\"file\": null") &&
+              has(json, "\"code\": \"connect-network\"") && has(json, "\"name\": \"CAN1\""));
+    }
+
+    // Valid ETH + unknown ETH_X=none (typo suggestion): checks ETH and reports connect-network for ETH_X.
+    {
+        SimulationConfig typoConfig;
+        typoConfig.networks = {network("ETH_EXT", NetworkKind::Ethernet), network("CAN1", NetworkKind::Can)};
+        FakeTools fake;
+        fake.os = Os::Windows;
+        fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
+        fake.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
+        ConnectionsOptions opt;
+        opt.connect = {{"ETH_EXT", "vEthernet (A)"}, {"ETH_EX", "none"}};
+        const ConnectionsReport rep = list_connections_for(typoConfig, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(rep.request && rep.request->connect.size() == 1 && rep.request->connect[0].usable);
+        CHECK(rep.findings.size() == 1 && rep.findings[0].code == "connect-network" &&
+              has(rep.findings[0].message, "did you mean 'ETH_EXT'?"));
+        CHECK(!has(format_connections_text(rep), "the file has errors"));
+    }
+
+    // Network name containing '=': reports connect-network with the '=' rename hint.
+    {
+        SimulationConfig eqConfig;
+        eqConfig.networks = {network("A=B", NetworkKind::Ethernet)};
+        FakeTools fake;
+        fake.os = Os::Windows;
+        ConnectionsOptions opt;
+        opt.connect = {{"A", "B=eth0"}};
+        const ConnectionsReport rep = list_connections_for(eqConfig, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(rep.findings.size() == 1 && rep.findings[0].code == "connect-network" &&
+              has(rep.findings[0].message, "has '=' in its name"));
+    }
+
+    // Explicit CLI --connect OTHER=none overrides an unused request-file network OTHER into a connect-network error.
+    {
+        FakeTools fake;
+        fake.os = Os::Windows;
+        RequestFile bench;
+        bench.shown = "bench.json";
+        bench.intent.connect = {{"OTHER", "eth0"}};
+        ConnectionsOptions opt;
+        opt.request = bench;
+        opt.connect = {{"OTHER", "none"}};
+        const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
+        CHECK(rep.exit_code() == 1);
+        CHECK(rep.findings.size() == 1 && rep.findings[0].severity == Severity::Error &&
+              rep.findings[0].code == "connect-network");
+    }
 }

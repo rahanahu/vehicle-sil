@@ -478,14 +478,15 @@ J1939 では、2 つの実行のノードが互いのアドレスの要求にも
 ### つなげる先の一覧（`vehicle_sil_launch connections`）
 
 ```text
-vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--] <file>
+vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 ```
 
 `connections` は、ファイルの `can` と `ethernet` のネットワークごとに、この PC でどこにつなげるかを出します。ネットワークのブリッジに一覧を聞き（`vehicle_sil_ethernet_bridge --list-interfaces --backend <backend> --json`、`vehicle_sil_socketcan_bridge --list-channels --json`、`vehicle_sil_vector_xl_bridge --list-channels --json`）、ブリッジは `--connect` と同じように探します（`vehicle_sil_launch` の隣、次に `PATH` の絶対パスのディレクトリ）。どこにもつなぎません。SIL Kit も participant も起動せず、ブリッジはアダプターもチャンネルも開きません。ネットワークは、この OS で一覧にできる backend ごとに出します（Linux の Ethernet は `packet` と `tap`、CAN は `socketcan`。Windows は `npcap` と `xl`）。同じ種類のネットワークが 2 つあっても、backend ごとにブリッジに聞くのは 1 回です。既定の backend の先は接頭辞なし、ほかの backend の先は接頭辞つきで書くので、`--connect` の行はそのまま写せます。
 
 - `--network <name>` は、そのネットワークだけを出します。ファイルにない名前は使い方の誤りです。
 - ファイルは機種なしで読みます。どの機種もファイルのネットワークを持つからです。`--variant` は使い方の誤りです。
-- `--request <file>` は、台の[要求ファイル](#要求ファイル--request)が、この PC で使えるかを、走らせる前に確かめます。`connect` が先（`none` 以外）を書いたネットワークごとに、その先があり、使えるかを答えます。出すのはそのネットワークだけなので、ほかのブリッジは起動しません（要求が使わないネットワークで Npcap の確認も出ません）。`--network` はそのネットワークだけを出し、要求がつながないネットワークなら、照らすものはありません。`connections` がファイルから読むのは `connect` だけです。ほかのキーは形を読むだけで使いません。`--connect` は受けません（重ねる相手はファイルだけです）。ファイルの `connect` にあって設定ファイルにないネットワークは、`check --request` と同じく、注意 `connect-network-unused` で外します。読めない要求ファイルは使い方の誤り（終了コード 4）で、文は `check --request` と同じです。
+- `--connect <network>=<target>`（繰り返せます。`--connect=<network>=<target>` も受け付けます）は、`check` や `run` と同じ書き方で、`<network>` の `<target>` がこの PC の一覧にあり使えるかを確かめます。出すのはつなぐネットワークだけなので、ほかのブリッジは起動しません。`--request` や `--network` とも組み合わせられます。コマンドラインの `--connect` はネットワークごとに `--request` を上書きし、既知のネットワークに `<network>=none` を渡すとそのネットワークの接続を外し（`--request` の指定も打ち消し）、ブリッジを起動しません。設定ファイルにないネットワークを `--connect` で明示した場合は、`<unknown>=none` や `--network` で除外される場合も含めて、誤り `connect-network`（終了コード 1）で失敗します。
+- `--request <file>` は、台の[要求ファイル](#要求ファイル--request)が、この PC で使えるかを、走らせる前に確かめます。`connect` が先（`none` 以外で、`--connect` に上書きされていないもの）を書いたネットワークごとに、その先があり、使えるかを答えます。出すのは最終的に接続するネットワークだけなので、ほかのブリッジは起動しません（接続しないネットワークで Npcap の確認も出ません）。`--network` はそのネットワークだけを出し、`--request` も `--connect` もつながないネットワークなら、照らすものはありません。`connections` がファイルから読むのは `connect` だけです。ほかのキーは形を読むだけで使いません。ファイルの `connect` にあって設定ファイルにないネットワークは、`check --request` と同じく、注意 `connect-network-unused` で外します。読めない要求ファイルは使い方の誤り（終了コード 4）で、文は `check --request` と同じです。
 - ファイルの誤りでは、一覧は止まりません。読めたネットワークを出し、その後に、`check` と同じファイルの誤りを出します（終了コード 1）。
 - ランチャーは、各ブリッジを、`--connect` と同じく、ブリッジ自身のディレクトリで起動します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。
 
@@ -512,7 +513,9 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `cannot list: <message> [<code>]` | 一覧を作れませんでした（下の code）。 |
 | `nothing listed: ...` | ブリッジがこの PC で何も出しません。 |
 | `requested in <file>: --connect <network>=<target>  usable` | `--request` があるとき: 要求ファイルの先が一覧にあり、使えます。backend と名前で比べるので、`packet:enp3s0` と `enp3s0` は同じ先です。 |
-| `requested in <file>: ...  not usable: <reason> [<code>]` | `--request` があるとき: その先はこの PC で使えません。理由に直し方（一覧の中から選ぶか、要求ファイルを直す）を書きます。code は下です。 |
+| `requested in <file>: ...  not usable: <reason> [<code>]` | `--request` があるとき: 要求ファイルの先はこの PC で使えません。理由に直し方（一覧の中から選ぶか、要求ファイルを直す）を書きます。code は下です。 |
+| `requested: --connect <network>=<target>  usable` | `--connect` があるとき: コマンドラインで指定した先が一覧にあり、使えます。 |
+| `requested: ...  not usable: <reason> [<code>]` | `--connect` があるとき: コマンドラインで指定した先はこの PC で使えません。理由に直し方（一覧の中から選ぶか、`--connect <network>` を直す）を書きます。code は下です。 |
 | `<network> (<kind>): SIL Kit only (<why>)` | そのネットワークのブリッジがありません。LIN のブリッジはありません。 |
 | `<network>: its kind in the file has an error` | 何が誤りかは `check` が言います。 |
 
@@ -602,8 +605,8 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `vehicle_sil_connections` | この形の版です（1）。 |
 | `vehicle_sil` | vehicle-sil の版です。 |
 | `file` | 渡されたとおりのファイルです。 |
-| `result` | `listed`: この PC にあるブリッジは、すべて一覧を作れました（ないブリッジ `tool-missing` は答えの一部です）。`failed`: あるブリッジが一覧を作れなかったか、ファイルに誤りがある（ネットワークの種類の誤りも）か、要求ファイルの先が使えません。`unreadable`: ファイルを読めません。`usage`: コマンドラインの誤りです。 |
-| `request` | `--request` があるときだけ。`file`: 渡されたとおりの要求ファイル。`connect[]`: ファイルが先（`none` 以外）を書き、一覧にしたネットワークごとに 1 つ。`network`、書かれたとおりの `target`、`usable`（真偽値）、使えない先には `code` と `reason`（使える先は `null`）。 |
+| `result` | `listed`: この PC にあるブリッジは、すべて一覧を作れました（ないブリッジ `tool-missing` は答えの一部です）。`failed`: あるブリッジが一覧を作れなかったか、ファイルに誤りがある（ネットワークの種類の誤りも）か、`--connect` が不明なネットワークを指している（`connect-network`）か、要求した先が使えません。`unreadable`: ファイルを読めません。`usage`: コマンドラインの誤りです。 |
+| `request` | `--request` または `--connect` があるときだけ。`file`: 渡されたとおりの要求ファイル（`--request` を使わないときは `null`）。`connect[]`: 最終的に接続する（`none` 以外）一覧にしたネットワークごとに 1 つ。`network`、書かれたとおりの `target`、`usable`（真偽値）、使えない先には `code` と `reason`（使える先は `null`）。 |
 | `networks[]` | ファイルの順のネットワークです。`--network` があれば、その 1 つです。この PC で一覧にする backend ごとに 1 つずつ、続けて並びます（Linux の Ethernet は `packet` と `tap`）。 |
 | `networks[].name` | ネットワークの名前です。 |
 | `networks[].kind` | `can`、`ethernet`、`lin`。ファイルの種類に誤りがあれば `null` です。 |
@@ -611,7 +614,7 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `networks[].backend` | その項目の backend（`npcap`、`packet`、`tap`、`xl`、`socketcan`）です。`tool` が `null` のときは `null` です。 |
 | `networks[].tool_path` | ランチャーが見つけた場所です。見つからないとき、ブリッジがないときは `null` です。 |
 | `networks[].list` | ブリッジが書いたとおりの一覧で、キーはすべてそのまま渡します。形は「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」です。一覧を出さないブリッジには、ランチャーが同じ形の一覧を作ります（下）。`tool` が `null` のものは `null` です。 |
-| `findings` | ファイルを読めない理由、使い方の誤り、ファイルの誤りです（`check --json` と同じ形）。ほかは空です。 |
+| `findings` | ファイルを読めない理由、使い方の誤り、明示した `--connect` の不明なネットワークの誤り（`connect-network`）、要求ファイルの使われないネットワークの注記（`connect-network-unused`）、ファイルの誤りです（`check --json` と同じ形）。ほかは空です。 |
 
 `usable: true` の先の `value` は、`--connect <network>=<value>` がそのまま受ける値です（プログラムは、シェルを通さずに 1 つの引数として渡します）。ブリッジが一覧にした名前の前に、`--connect` が要るときは `<backend>:` を付けます（この OS の既定でない backend、`none` や backend の語で始まる名前）。ランチャーは、ブリッジ自身の文の代わりにこの値を `value` に書きます。`--connect` が受けない先（上の `cannot be used` と `cannot be connected` の行）は、ランチャーが `usable: false` にして `reason` を入れるので、文と JSON は同じことを言います。ブリッジから一覧を受け取れないときは、ランチャーが、先なしで誤りを入れた一覧を作ります。ブリッジ自身の code（`library-missing`、`permission-denied`、`backend-unavailable`、`driver-missing`、`failed`）は、ブリッジの一覧に入って来ます。
 
@@ -622,7 +625,7 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `tool-timeout` | ブリッジが 30 秒の間に終わりませんでした。 |
 | `tool-bad-output` | ブリッジが、ランチャーの読める一覧を書きませんでした（ほかの vehicle-sil のブリッジ）。64 段より深い入れ子も。文は、ブリッジの標準エラーの、理由を書いた行を引きます。 |
 
-要求ファイルの先が使えないときの `code`（`request.connect[].code`）です。
+要求した先（`--request` または `--connect`）が使えないときの `code`（`request.connect[].code`）です。
 
 | `code` | いつ |
 |---|---|
@@ -634,7 +637,7 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | 終了コード | 場合 |
 |---|---|
 | 0 | この PC にあるブリッジは、すべて一覧を作れました。ないブリッジ（`tool-missing`）と、この PC にブリッジのないネットワーク（LIN、Windows 以外の CAN）は、答えの一部です。 |
-| 1 | あるブリッジが一覧を作れなかった（`tool-cannot-start`、`tool-timeout`、`tool-bad-output`、ブリッジ自身の誤り）か、ファイルに誤りがあるか、`--request` で要求ファイルの先が使えません。 |
+| 1 | あるブリッジが一覧を作れなかった（`tool-cannot-start`、`tool-timeout`、`tool-bad-output`、ブリッジ自身の誤り）か、ファイルに誤りがあるか、`--connect` が不明なネットワークを指している（`connect-network`）か、`--request` や `--connect` で要求した先が使えません。 |
 | 3 | ファイルを読めません。 |
 | 4 | 使い方の誤りです。読めない要求ファイルも。 |
 

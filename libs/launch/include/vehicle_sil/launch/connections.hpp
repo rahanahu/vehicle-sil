@@ -115,8 +115,8 @@ struct NetworkConnections
     std::string backend{};
 };
 
-/// Whether the target that a request file gives for one network can be used on this computer
-/// (--request): the target as written, and for one that cannot, the code and the reason. The
+/// Whether a requested target (--request or --connect) for one network can be used on this
+/// computer: the target as written, and for one that cannot, the code and the reason. The
 /// codes: target-not-listed (the bridge's list of the backend does not have it, or no list of the
 /// backend is made here), target-unusable (it is listed with usable: false), list-failed (the
 /// list could not be made), target-bad (it is no target for this kind of network on this OS, or
@@ -128,16 +128,18 @@ struct RequestedTarget
     bool usable = false;
     std::string code{};   ///< "" if usable
     std::string reason{}; ///< what is wrong and what to do; "" if usable
+    /// true when the target came from --request; false when from CLI --connect.
+    bool from_request_file = false;
 
     friend bool operator==(const RequestedTarget&, const RequestedTarget&) = default;
 };
 
-/// The request file of `connections --request` and what it asks for.
+/// The requested targets of `connections` (--request and/or --connect) and what was checked.
 struct ConnectionsRequest
 {
-    std::string file; ///< as the user named it
-    /// One entry for each network that the file connects (not none) and that is listed, in the
-    /// file's order. Empty with --network for a network the file does not connect.
+    std::string file{}; ///< as the user named --request; empty when --request was not used (JSON: null)
+    /// One entry for each effective connected network (not none) that is listed. Empty when
+    /// nothing is connected or with --network for a network that is not connected.
     std::vector<RequestedTarget> connect{};
 };
 
@@ -150,16 +152,17 @@ struct ConnectionsReport
     /// The command line was wrong (findings say why; code "usage").
     bool usage = false;
     std::vector<NetworkConnections> per_network{}; ///< in the file's order; with --network, that one
-    /// With --request: the request file's targets and whether each can be used here.
+    /// With --request or --connect: the requested targets and whether each can be used here.
     std::optional<ConnectionsRequest> request{};
-    /// Why the file could not be read, the usage errors, or the errors of a file that was read
-    /// (as check reports them; the networks listed are those it could read).
+    /// Why the file could not be read, the usage errors, explicit --connect unknown-network errors
+    /// (connect-network), notes about unused request-file networks, or the errors of a file that
+    /// was read (as check reports them; the networks listed are those it could read).
     std::vector<config::Finding> findings{};
 
     /// A bridge that is there could not make its list (any error but tool-missing), a network's
-    /// kind could not be read, or the file has an error.
+    /// kind could not be read, or findings has an error (a file error or connect-network).
     [[nodiscard]] bool incomplete() const;
-    /// A target of the request file cannot be used here.
+    /// A requested target cannot be used here.
     [[nodiscard]] bool request_unusable() const;
     /// 4 usage, 3 the file cannot be read, 1 incomplete() or request_unusable(), else 0.
     [[nodiscard]] int exit_code() const;
@@ -180,9 +183,13 @@ struct ConnectionsReport
 /// Whether each of `requests` (a target that is not none, for a network that `listed` has) can be
 /// used: its backend and name are compared with the listed targets of that backend, each read by
 /// read_connect_target() on `os`, so `packet:enp3s0` and `enp3s0` are one target. A request for a
-/// network that `listed` does not have is left out. Pure.
+/// network that `listed` does not have is left out. `origin` distinguishes targets taken from a
+/// request file (`origin.connected`) from CLI `--connect` targets for error advice and text
+/// formatting. Pure.
 [[nodiscard]] std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnections>& listed,
-                                                           std::span<const config::ConnectRequest> requests, config::Os os = config::kThisOs);
+                                                           std::span<const config::ConnectRequest> requests,
+                                                           config::Os os = config::kThisOs,
+                                                           const config::RequestOrigin& origin = {});
 
 /// The usage error of --network `network` if `config` has no such network, or empty.
 [[nodiscard]] std::optional<config::Finding> unknown_network(const config::SimulationConfig& config, std::string_view network);
@@ -194,9 +201,21 @@ struct ConnectionsOptions
     /// --request: the file's "connect" says which networks are listed and checked; its other keys
     /// are read and not used. Empty: no request.
     std::optional<RequestFile> request{};
+    /// --connect: targets to check against the lists (overrides `request`'s connect per network;
+    /// kNoTarget clears a network without starting its bridge).
+    std::vector<config::ConnectRequest> connect{};
     std::filesystem::path tool_directory{};    ///< where vehicle_sil_launch is (find_tool())
     std::chrono::milliseconds list_timeout = kListTimeout;
 };
+
+/// Evaluates `connections` for an already-parsed configuration `config` using `tools` (pure when
+/// `tools` uses fakes: no file I/O, no subprocesses). `read_errors` are any Error findings from
+/// reading the configuration file.
+[[nodiscard]] ConnectionsReport list_connections_for(const config::SimulationConfig& config,
+                                                     const std::string& shown_as,
+                                                     const ConnectionsOptions& options,
+                                                     const config::ConnectTools& tools,
+                                                     std::vector<config::Finding> read_errors = {});
 
 /// Reads the file `path` (shown as `shown_as`) as a configuration, without a variant (every
 /// variant has the same networks), and lists where each network can be connected

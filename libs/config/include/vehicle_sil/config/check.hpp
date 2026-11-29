@@ -295,6 +295,11 @@ struct ConnectCheck
 [[nodiscard]] ConnectCheck check_connections(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
                                              const std::vector<ConnectRequest>& requests, const ConnectTools* tools);
 
+/// The error `connect-network` if `request.network` is not in `config.networks`, or empty.
+/// Includes a hint when a network name contains '=' or a close name exists. Pure.
+[[nodiscard]] std::optional<Finding> unknown_connect_network(const SimulationConfig& config,
+                                                             const ConnectRequest& request);
+
 /// The --connect requests that count for `config`, and what was left out (connect_for_config()).
 struct ConfigConnect
 {
