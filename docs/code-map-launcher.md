@@ -594,17 +594,19 @@ Tests:
 
 ### Launcher limits
 
-Where to change:
+Single sources:
 
-- `kMaxMillis`, `kMinSpeed`, `kMaxSpeed` (`libs/config/include/vehicle_sil/config/config.hpp`)
+- Numeric bounds: `schema/simulation.schema.json` (`definitions/millis/maximum`), `schema/run-request.schema.json` (`speed`, `stop_at_ms`, `late_tolerance_ms`, `record_after_fail_ms`), `schema/scenario.schema.json` (`end_ms`)
+- Schema-external exit codes and protocol strings (`manual_stays_line`, `scenario_client`): `schema/shared-constants.json`
 
 Code to update:
 
-- Copies in the GUI: `gui/server/src/vehicle_sil_gui/launcher.py`, `variables.py`
-- Copies in the GUI: `gui/client/src/client.ts`, `protocol/server.ts`
-- Copies in the GUI: `gui/web/src/app/run/speed-picker.ts`
+- C++: `libs/ecu/include/vehicle_sil/ecu/executable.hpp`, `libs/config/include/vehicle_sil/config/config.hpp`, `libs/launch/include/vehicle_sil/launch/run.hpp`, `libs/launch/include/vehicle_sil/launch/execution_runtime.hpp`, `libs/runner/include/vehicle_sil/runner/run_events.hpp`, `tools/common/include/vehicle_sil/cli/args.hpp`
+- Python: `python/vehicle_sil_control/protocol.py`, `python/vehicle_sil_control/grpc_helpers.py`, `gui/server/src/vehicle_sil_gui/runtime.py` (`_FILE_ONLY_EXIT_CODES`; other GUI server modules import from `vehicle_sil_control`)
+- TypeScript: `gui/client/src/client.ts`, `gui/client/src/protocol/server.ts`, `gui/web/src/app/run/speed-picker.ts`, `gui/web/src/app/run/run-page.ts`
 
 Tests:
 
-- `launch.the_gui_takes_the_launchers_limits` finds mismatches.
-- The `static_assert`s in the same test file check the exit codes and limits of the other tools (`tools/common/include/vehicle_sil/cli/args.hpp`).
+- C++: `launch.shared_values_numeric_bounds_match_schemas`, `launch.shared_values_exit_codes_and_strings_match_manifest`, and the `static_assert`s in `tests/launch/test_shared_values.cpp`
+- Python: `tests/control_server/test_serve_unit.py` and `gui/server/tests/test_contracts.py`
+- TypeScript: `gui/client/src/shared-constants.spec.ts`, `gui/web/src/app/run/speed-picker.spec.ts`, and `gui/web/src/app/run/run-page.spec.ts`
