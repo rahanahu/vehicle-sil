@@ -1,0 +1,55 @@
+"""Simulated `connections` subcommand handler for `stub_launcher`."""
+
+from __future__ import annotations
+
+import os
+import time
+
+from .common import emit, version
+
+
+def handle_connections(argv: list[str]) -> int:
+    if delay_ms := int(os.environ.get("REPLAY_CHECK_DELAY_MS", "0")):
+        time.sleep(delay_ms / 1000.0)
+    cfg = argv[-1]
+    net = argv[argv.index("--network") + 1] if "--network" in argv else ""
+    if net == "ETH_EXT":
+        usable = ["fake0", "fake1", "fake-echo", "fake-wifi", "fake-down", *[f"fake{i}" for i in range(2, 12)]]
+        emit({
+            "vehicle_sil_connections": 1, "vehicle_sil": version(), "file": cfg,
+            "result": "listed", "findings": [],
+            "networks": [
+                {"name": "ETH_EXT", "kind": "ethernet", "backend": "packet",
+                 "list": {"targets": [{
+                     "value": v, "label": v,
+                     "detail": "up, connected; Fake Ethernet adapter",
+                     "usable": True, "reason": None,
+                     "in_use": False, "in_use_by": [], "in_use_count": 0,
+                 } for v in usable]}},
+                {"name": "ETH_EXT", "kind": "ethernet", "backend": "tap",
+                 "list": {"targets": [{
+                     "value": "tap:lo", "label": "lo",
+                     "detail": "not Ethernet (link type 772), down",
+                     "usable": False, "reason": "not Ethernet (link type 772)",
+                     "in_use": False, "in_use_by": [], "in_use_count": 0,
+                 }]}},
+            ],
+        })
+        return 0
+    if net == "J1939_CAN":
+        emit({
+            "vehicle_sil_connections": 1, "vehicle_sil": version(), "file": cfg,
+            "result": "listed", "findings": [],
+            "networks": [{"name": "J1939_CAN", "kind": "can", "backend": "socketcan", "list": {"targets": []}}],
+        })
+        return 0
+    emit({
+        "vehicle_sil_connections": 1, "vehicle_sil": version(), "file": cfg,
+        "result": "usage", "networks": [],
+        "findings": [{
+            "severity": "error", "code": "usage", "file": cfg, "line": None,
+            "participant": None, "network": net,
+            "message": f"--network names the network {net!r}, which the file does not have: the networks are J1939_CAN, ETH_EXT",
+        }],
+    })
+    return 4
