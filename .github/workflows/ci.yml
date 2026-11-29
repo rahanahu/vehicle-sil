@@ -117,7 +117,7 @@ jobs:
           # Allowlist of scripts/ and script unit tests never executed or imported by gui/gui-server jobs.
           # Scripts shared with GUI jobs (verify-gui.py, verify-web.py, web_i18n.py, busy_machine.py, run-gui.py,
           # verify_common.py, job_summary.py) are intentionally omitted so changes to them still run gui/gui-server.
-          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|doctor|hotspots|mutate|package|trace-report|verify|verify-python)\.py$|^tests/scripts/test_[^/]+\.py$'
+          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|doctor|hotspots|mutate|package|trace-report|verify|verify-python)\.py$|^scripts/_package/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only --no-renames HEAD^1 HEAD)
             echo "$files"

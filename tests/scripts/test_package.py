@@ -20,6 +20,13 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts" / "package.py"
+PACKAGE_DIR = ROOT / "scripts" / "_package"
+
+
+def read_package_sources() -> str:
+    """Read scripts/package.py and all internal scripts/_package/*.py modules."""
+    paths = [PACKAGE, *sorted(PACKAGE_DIR.glob("*.py"))]
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
 def load_package_module():
@@ -791,10 +798,10 @@ class PackageVersionSyncTest(unittest.TestCase):
         self.assertIsNotNone(targets, "TARGETS constant not found in openapi.py")
         self.assertEqual(set(package_mod.PROTOCOL_SPECS), set(targets))
         self.assertIn("| `protocol/` |", package_mod.README)
-        source = PACKAGE.read_text(encoding="utf-8")
+        source = read_package_sources()
         self.assertIn('"vehicle_sil_gui.openapi"', source)
         self.assertIn('stage / "protocol" / rel', source)
-        self.assertIn('f"protocol/{rel}" for rel in PROTOCOL_SPECS', source)
+        self.assertIn('f"protocol/{rel}" for rel in rt.PROTOCOL_SPECS', source)
 
 
 class ControlOnlyRequirementsTest(unittest.TestCase):
@@ -1057,7 +1064,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertNotIn("PYTHONPATH=<tools>/python uv run", readme)
 
     def test_verify_command_checks_control_requirements_and_stdlib_import(self) -> None:
-        source = PACKAGE.read_text(encoding="utf-8")
+        source = read_package_sources()
         self.assertIn('"python/requirements-control.txt"', source)
         self.assertIn('"schema/control-metrics.schema.json"', source)
         self.assertIn('tools / "python" / "requirements-control.txt"', source)
@@ -1247,6 +1254,91 @@ class PackageVerifyChecksTest(unittest.TestCase):
                                 )
                         finally:
                             step_bad.close()
+
+
+class PackageModularizationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _load_verify_python_module(self):
+        script = ROOT / "scripts" / "verify-python.py"
+        spec = importlib.util.spec_from_file_location("vehicle_sil_test_verify_python_mod", script)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(script.parent))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(script.parent))
+        return module
+
+    def test_verify_python_skips_internal_submodules_for_help_but_compiles_them(self) -> None:
+        vp = self._load_verify_python_module()
+        self.assertTrue(vp.is_cli_script("scripts/package.py"))
+        self.assertTrue(vp.is_cli_script("scripts/verify_common.py"))
+        self.assertFalse(vp.is_cli_script("scripts/_package/__init__.py"))
+        self.assertFalse(vp.is_cli_script("scripts/_package/version.py"))
+        self.assertFalse(vp.is_cli_script("scripts/_package/nested/helper.py"))
+        self.assertFalse(vp.is_cli_script(r"scripts\_package\tools.py"))
+        self.assertFalse(vp.is_cli_script("tests/scripts/test_package.py"))
+
+        log_dir = self.dir / "logs"
+        log_dir.mkdir()
+        env_dir = self.dir / "envs"
+        ran_cmds: list[list[str]] = []
+
+        def fake_run(step_self, cmd: list[str], cwd: Path = ROOT) -> bool:
+            ran_cmds.append(list(cmd))
+            return True
+
+        sample_files = [
+            "scripts/package.py",
+            "scripts/_package/__init__.py",
+            "scripts/_package/version.py",
+            "tests/scripts/test_package.py",
+        ]
+        with (
+            mock.patch.object(vp, "LOG_DIR", log_dir),
+            mock.patch.object(vp, "ENV_DIR", env_dir),
+            mock.patch.object(vp.Step, "run", fake_run),
+        ):
+            ok, text, _lines, _log = vp.check_version(
+                "/fake/uv", "3.11", "t", sample_files, lowest=False, selected=["syntax", "scripts"]
+            )
+        self.assertTrue(ok, text)
+        syntax_cmds = [cmd for cmd in ran_cmds if "-c" in cmd]
+        self.assertEqual(len(syntax_cmds), 1)
+        self.assertIn("scripts/_package/__init__.py", syntax_cmds[0])
+        self.assertIn("scripts/_package/version.py", syntax_cmds[0])
+        help_targets = [cmd[1] for cmd in ran_cmds if len(cmd) == 3 and cmd[2] == "--help"]
+        self.assertEqual(help_targets, ["scripts/package.py"])
+
+    def test_multiple_facade_loads_isolate_root_overrides(self) -> None:
+        mod_a = load_package_module()
+        mod_b = load_package_module()
+        fake_root = self.dir / "fake-root"
+        fake_root.mkdir()
+        (fake_root / "CMakeLists.txt").write_text(
+            'project(vehicle_sil VERSION 8.7.6 LANGUAGES C CXX)\nset(VEHICLE_SIL_VERSION_PRERELEASE "rc.2")\n',
+            encoding="utf-8",
+        )
+        mod_a.ROOT = fake_root
+        self.assertEqual(mod_a.project_version(), "8.7.6-rc.2")
+        self.assertNotEqual(mod_b.project_version(), "8.7.6-rc.2")
+
+    def test_direct_submodule_default_runtime_works(self) -> None:
+        sys.path.insert(0, str(PACKAGE.parent))
+        try:
+            from _package import common as pkg_common
+            from _package import deps as pkg_deps
+            from _package import version as pkg_version
+        finally:
+            sys.path.remove(str(PACKAGE.parent))
+        self.assertEqual(pkg_version.pep440_version("0.7.0-rc.1"), "0.7.0rc1")
+        self.assertTrue(pkg_deps.windows_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"))
+        self.assertEqual(pkg_version.project_version(), package_mod.project_version())
+        self.assertEqual(pkg_common.names("0.7.0")[0], f"vehicle-sil-tools-0.7.0-{pkg_common.PLATFORM}")
 
 
 if __name__ == "__main__":

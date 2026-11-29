@@ -25,6 +25,13 @@ Disabled by default.
 | Name | Details |
 |---|---|
 | `template/get_tools.py` | Downloads the tools |
+| `scripts/package.py` | CLI entrypoint (`tools`, `verify`, `template`, `version`) and compatibility facade |
+| `scripts/_package/common.py` | Shared constants, exceptions (`Usage`, `StepFailed`), step runner, and utilities |
+| `scripts/_package/version.py` | Version extraction, consistency checks, `uv.lock` sync, and `version` command |
+| `scripts/_package/deps.py` | ELF/PE binary dependency inspection and third-party license staging |
+| `scripts/_package/templates.py` | `vehicle-sil-gui` shell/batch wrappers and tools archive README templates |
+| `scripts/_package/tools.py` | `tools` archive build/staging/packaging and `template` archive generation |
+| `scripts/_package/verify.py` | `verify` end-to-end archive, bridge, Control API, npm manifest, and GUI checks |
 
 | Test | Details |
 |---|---|
@@ -50,7 +57,7 @@ Scripts for development and CI. For the list, see "Verification and scripts" in 
 | `tests/scripts/test_hotspots.py` | `scripts/hotspots.py`: the signals (size, churn, stack, parallel), what counts as a lower layer and as independent work, what is left out (merged, closed, stale), what it says it could not observe, a path that is not in HEAD, and a failing, hanging or odd `gh` (the test is not run on Windows) |
 | `tests/scripts/test_trace_report.py` | `scripts/trace-report.py`: on made-up traces, the participant that completes each step last, the synchronization time, the launcher's hold, each write's round trip, and the exit codes |
 | `tests/scripts/test_benchmark_vtime.py` | `scripts/benchmark-vtime.py`: compiler/flag extraction, alignment validation, causal CAN trace verification, steady-state guards, cross-platform process CPU, and optional Control transport metrics integration ([internals/benchmark.md](internals/benchmark.md)) |
-| `tests/scripts/test_package.py` | `scripts/package.py`: MSYS2 license staging, Windows `--build-only` export, and `version --sync` |
+| `tests/scripts/test_package.py` | `scripts/package.py` and `scripts/_package/`: MSYS2 license staging, Windows `--build-only` export, `version --sync`, and archive verification |
 | `tests/template/test_get_tools.py` | `package.py template`, `version` |
 
 - `ctest -R`: `^template\.get_tools`, `^scripts\.`
@@ -177,7 +184,7 @@ Documentation and files to update:
 - "[Prebuilt tools](build.md#prebuilt-tools)" in [build.md](build.md)
 - `.github/workflows/release.yml`
 
-If you change the gRPC version, update `GRPC_LICENSES` in `package.py` and the license names in the table of THIRD_PARTY_NOTICES.md, because the licenses of what gRPC pulls in change with the version.
+If you change the gRPC version, update `GRPC_LICENSES` in `scripts/_package/deps.py` (re-exported by `scripts/package.py`) and the license names in the table of THIRD_PARTY_NOTICES.md, because the licenses of what gRPC pulls in change with the version.
 
 ### Assumptions about SIL Kit APIs and upstream behavior
 
