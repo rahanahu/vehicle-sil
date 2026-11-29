@@ -1,0 +1,1142 @@
+// SPDX-License-Identifier: MIT
+//
+// Core scenario file reading, validation errors, engine execution, tick write batching,
+// arrival-order invariance, stop boundaries, ramp, end_ms, step names, and provenance.
+#include "scenario_test_support.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace vehicle_sil;
+using namespace vehicle_sil::scenario;
+using namespace vehicle_sil::config;
+using vehicle_sil::config::test::check_text;
+using vehicle_sil::config::test::lines;
+using namespace vehicle_sil::scenario::test;
+using namespace vehicle_sil::scenario::test::scenario_model;
+
+TEST_CASE(scenario_file_is_read_with_its_steps_and_what_each_does)
+{
+    const Scenario s = read("vehicle_sil_scenario: 1\n"
+                            "name: all the steps\n"
+                            "steps:\n"
+                            "  - at_ms: 0\n"
+                            "    set: { Body.level: 5, Body.gain: 3, Door.mode: auto, Door.lamp: true }\n"
+                            "  - at_ms: 100\n"
+                            "    ramp: { Body.ratio: { to: 0.5, over_ms: 40 }, Body.level: { from: 10, to: 20, over_ms: 100 } }\n"
+                            "  - wait_until: { Body.body.speed: { ge: 150.5 }, Door.mode: auto }\n"
+                            "    timeout_ms: 2000\n"
+                            "  - after_ms: 20\n"
+                            "    expect: { Body.level: 20, Door.mode: { ne: 0 }, Body.body.speed: { near: 200, tolerance: 0.5 } }\n"
+                            "  - expect: { Door.lamp: true }\n"
+                            "    within_ms: 50\n"
+                            "  - expect: { Body.level: { gt: 1, lt: 30 } }\n"
+                            "    hold_for_ms: 30\n");
+    CHECK(s.name == "all the steps");
+    CHECK_EQ(s.steps.size(), std::size_t{6});
+    CHECK_EQ(s.participants.size(), std::size_t{2});
+    CHECK(s.participants[0].name == "Body" && s.participants[1].name == "Door");
+    std::string texts;
+    for (const auto& step : s.steps)
+    {
+        texts += std::to_string(step.line) + ": " + step.text + "\n";
+    }
+    check_text(texts, "4: set Body.level = 5; Body.gain = 3; Door.mode = auto (2); Door.lamp = true\n"
+                      "6: ramp Body.ratio to 0.5 over 40 ms; Body.level from 10 to 20 over 100 ms\n"
+                      "8: wait_until Body.body.speed ge 150.5; Door.mode eq auto (2) (timeout 2000 ms)\n"
+                      "10: expect Body.level eq 20; Door.mode ne off (0); Body.body.speed near 200 (tolerance 0.5)\n"
+                      "12: expect Door.lamp eq true (within 50 ms)\n"
+                      "14: expect Body.level gt 1, lt 30 (for 30 ms)\n");
+    CHECK(s.steps[2].waits() && s.steps[4].waits() && !s.steps[5].waits());
+    // JSON is read as well.
+    const Scenario json = read(R"({"vehicle_sil_scenario": 1, "steps": [{"set": {"Body.level": 1}}]})");
+    CHECK(json.steps.at(0).text == "set Body.level = 1");
+}
+
+TEST_CASE(scenario_file_errors_say_the_line_what_is_wrong_and_how_to_fix_it)
+{
+    const auto errors = [](const std::string& text) { return lines(read_scenario(text, catalog()).findings); };
+    // The form.
+    check_text(errors(""), "E 0 not-a-scenario: the file is empty: write vehicle_sil_scenario: 1 and steps (docs/scenario.md)\n");
+    check_text(errors("vehicle_sil_scenario: 2\nsteps: []\n"),
+               "E 1 format-version: vehicle_sil_scenario is 2, but this vehicle_sil_launch reads format 1 only: use the "
+               "vehicle-sil that the file was written for\n");
+    check_text(errors("steps:\n  - set: { Body.level: 1 }\nstep: 1\n"),
+               "E 3 unknown-key: unknown key 'step': did you mean 'steps'? (the keys here: vehicle_sil_scenario, name, samples, only, params, cases, inputs, end_ms, steps)\n"
+               "E 0 missing-key: the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: 1\n");
+    check_text(errors(kHead + "  - sets: { Body.level: 1 }\n"),
+               "E 3 unknown-key: unknown key 'sets': did you mean 'set'? (the keys here: name, at_ms, after_ms, set, ramp, wave, dither, "
+               "wait_until, timeout_ms, expect, within_ms, hold_for_ms, undersampled, template, params)\n"
+               "E 3 value: the step does nothing: give it one of set, ramp, wave, dither, wait_until, expect, template\n");
+    check_text(errors(kHead + "  - set: { Body.level: 1 }\n    expect: { Body.level: 1 }\n"),
+               "E 3 value: the step has set, expect: a step does one thing; make a step of each\n");
+    // The variables.
+    check_text(errors(kHead + "  - set: { Bdy.level: 1 }\n"),
+               "E 3 scenario-variable: 'Bdy.level': the configuration has no participant 'Bdy' (the name ends at the first "
+               "'.'): did you mean 'Body.level'?\n");
+    check_text(errors(kHead + "  - expect: { Body.body.sped: 1 }\n"),
+               "E 3 scenario-variable: 'Body.body.sped': participant 'Body' has no variable 'body.sped': did you mean "
+               "'Body.body.speed'? (vehicle_sil_launch check --json lists the variables)\n");
+    check_text(errors(kHead + "  - expect: { Spare.level: 1 }\n"),
+               "E 3 scenario-variable: 'Spare.level': participant 'Spare' is left out of this run (enabled: false, or --disable)\n");
+    // What can be written, and when.
+    check_text(errors(kHead + "  - set: { Body.pulse: true }\n"),
+               "E 3 scenario-not-writable: Body.pulse is an output of its ECU: it can be read (expect, wait_until), not written; "
+               "write one of the ECU's inputs instead\n");
+    check_text(errors(kHead + "  - at_ms: 10\n    set: { Body.gain: 2 }\n"),
+               "E 4 scenario-not-writable: Body.gain is a parameter: it can be written only before the first step, that is with "
+               "set in a step at 0 (at_ms: 0, or the first steps without a time), not at 10 ms\n");
+    // The values.
+    check_text(errors(kHead + "  - set: { Body.level: 101 }\n"),
+               "E 3 scenario-value: the value of Body.level (integer) is 101, outside its range (from 0 to 100)\n");
+    check_text(errors(kHead + "  - set: { Body.level: 1.5, Door.lamp: 1, Door.mode: of }\n"),
+               "E 3 scenario-value: the value of Body.level (integer) must be a whole number, not '1.5'\n"
+               "E 3 scenario-value: the value of Door.lamp (bool) must be true or false, not '1'\n"
+               "E 3 scenario-value: the value of Door.mode (enum) must be one of its items, by name or by value, not 'of': did "
+               "you mean 'off'? the items are off (0), on (1), auto (2)\n");
+    check_text(errors(kHead + "  - ramp: { Door.lamp: { to: 1, over_ms: 10 } }\n"),
+               "E 3 scenario-value: ramp needs a number, and Door.lamp is a bool: use set\n");
+    check_text(errors(kHead + "  - expect: { Door.mode: { ge: 1 }, Body.level: { near: 5 } }\n"),
+               "E 3 scenario-value: ge compares numbers, and Door.mode is an enum: use eq or ne\n"
+               "E 3 value: Body.level: near needs tolerance (how far from the value it may be): add tolerance: <number>\n");
+    // The times.
+    check_text(errors(kHead + "  - wait_until: { Body.level: 1 }\n"),
+               "E 3 missing-key: wait_until needs timeout_ms: how long to wait at most, in milliseconds of virtual time (when it "
+               "passes, the step fails)\n");
+    check_text(errors(kHead + "  - at_ms: 100\n    set: { Body.level: 1 }\n  - at_ms: 50\n    set: { Body.level: 2 }\n"),
+               "E 5 scenario-time: at_ms is 50, before the end of the step before it (100 ms): the steps run in the order of the "
+               "file, and time does not go back; reorder the steps or raise at_ms\n");
+    check_text(errors(kHead + "  - expect: { Body.level: 1 }\n    within_ms: 10\n  - at_ms: 500\n    set: { Body.level: 2 }\n"),
+               "E 5 scenario-time: at_ms after a step that waits (line 3): when that step ends is not known before the run; give "
+               "this step after_ms (from the end of the step before it) instead\n");
+    check_text(errors(kHead + "  - at_ms: 5\n    after_ms: 5\n    set: { Body.level: 2 }\n    timeout_ms: 3\n"),
+               "E 6 value: timeout_ms goes with wait_until, not with set: remove it\n"
+               "E 4 value: the step has at_ms and after_ms: give it one time, at_ms (the virtual time) or after_ms (from the end "
+               "of the step before it)\n");
+    // A ramp ends where it says: the step after it may not be earlier.
+    check_text(errors(kHead + "  - ramp: { Body.level: { to: 5, over_ms: 100 } }\n  - at_ms: 99\n    expect: { Body.level: 5 }\n"),
+               "E 4 scenario-time: at_ms is 99, before the end of the step before it (100 ms): the steps run in the order of the "
+               "file, and time does not go back; reorder the steps or raise at_ms\n");
+    // The times added up stay within the longest time (said once).
+    check_text(errors(kHead + "  - after_ms: 600000000000\n    set: { Body.level: 1 }\n"
+                              "  - wait_until: { Body.level: 2 }\n    timeout_ms: 300000000000\n"
+                              "  - after_ms: 200000000000\n    set: { Body.level: 3 }\n"
+                              "  - after_ms: 200000000000\n    set: { Body.level: 4 }\n"),
+               "E 7 scenario-time: the scenario can last 1100000000000 ms up to the end of this step, more than the longest time "
+               "(1000000000000 ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the timeouts) of the steps up to here\n");
+    // A syntax error has its line.
+    const auto syntax = read_scenario("vehicle_sil_scenario: 1\nsteps: [\n", catalog()).findings;
+    CHECK_EQ(syntax.size(), std::size_t{1});
+    CHECK(syntax.at(0).code == "syntax");
+}
+
+TEST_CASE(scenario_writes_take_effect_in_the_step_of_their_time_however_the_steps_interleave)
+{
+    // Values for 0 (a parameter among them), for a time on the ECUs' grid, for a time between two
+    // steps (the next step takes it), for a time that is no step of the controller, and right
+    // after a wait. Door steps every 4 ms, the controller every 10 ms.
+    const std::string file = kHead + "  - set: { Body.level: 5, Body.gain: 3, Door.level: 1 }\n"
+                                     "  - at_ms: 130\n"
+                                     "    set: { Body.level: 7 }\n"
+                                     "  - at_ms: 135\n"
+                                     "    set: { Body.level: 8, Door.level: 2 }\n"
+                                     "  - at_ms: 150\n"
+                                     "    set: { Body.level: 9 }\n"
+                                     "  - at_ms: 150\n"
+                                     "    set: { Body.level: 10 }\n"
+                                     "  - wait_until: { Body.pulse: true }\n"
+                                     "    timeout_ms: 100\n"
+                                     "  - set: { Body.level: 11 }\n";
+    const Scenario s = read(file, catalog(10ms, 4ms));
+    const std::string expected = "Body.level=5 for 0 applied at 0\n"
+                                 "Body.gain=3 for 0 applied at 0\n"
+                                 "Door.level=1 for 0 applied at 0\n"
+                                 "Body.level=7 for 130 applied at 130\n"
+                                 "Door.level=2 for 135 applied at 136\n"
+                                 "Body.level=8 for 135 applied at 140\n"
+                                 "Body.level=9 for 150 applied at 150\n"
+                                 "Body.level=10 for 150 applied at 150\n"
+                                 // The pulse is in the sample of 200 ms: known at 210, the next step is at 220.
+                                 "Body.level=11 for 220 applied at 220\n";
+    for (const auto& [name, policy] : policies())
+    {
+        for (const bool reverse : {false, true})
+        {
+            World world;
+            world.ecus[1].step = 4ms;
+            world.policy = policy;
+            world.reverse = reverse;
+            const ScenarioRun run = world.run(s);
+            if (run.status != ScenarioStatus::Passed)
+            {
+                throw unit::Failure(name + ": " + text_of(run) + joined(world.log));
+            }
+            // Per ECU the order is fixed; between the ECUs it is the order of the model's steps.
+            std::vector<std::string> got = world.log;
+            std::vector<std::string> want;
+            for (std::size_t from = 0; from < expected.size();)
+            {
+                const auto to = expected.find('\n', from);
+                want.push_back(expected.substr(from, to - from));
+                from = to + 1;
+            }
+            const auto per_ecu = [](std::vector<std::string> all, const std::string& ecu) {
+                all.erase(std::remove_if(all.begin(), all.end(), [&ecu](const std::string& l) { return l.rfind(ecu, 0) != 0; }), all.end());
+                return joined(all);
+            };
+            check_text(per_ecu(got, "Body"), per_ecu(want, "Body"), name.c_str());
+            check_text(per_ecu(got, "Door"), per_ecu(want, "Door"), name.c_str());
+            CHECK_EQ(world.ecus[0].gain_at_0, std::int64_t{3});
+        }
+    }
+}
+
+TEST_CASE(scenario_writes_of_a_tick_all_go_out_before_the_engine_waits_once)
+{
+    // Three writes for 50 ms, two to Body and one to Door, go out at the controller's step 40 ms;
+    // the engine waits once for all of them (the model tells nothing of the agents' answers
+    // before). The two to Body take effect in the order of their steps.
+    const std::string file = kHead + "  - set: { Body.level: 5, Door.level: 1 }\n"
+                                     "  - at_ms: 50\n"
+                                     "    set: { Body.level: 7 }\n"
+                                     "  - set: { Door.level: 2 }\n"
+                                     "  - set: { Body.level: 8 }\n"
+                                     "  - at_ms: 60\n"
+                                     "    expect: { Body.level: 8, Door.level: 2 }\n";
+    World world;
+    const ScenarioRun run = world.run(read(file));
+    CHECK(run.status == ScenarioStatus::Passed);
+    CHECK(world.settles == std::vector<std::size_t>({1, 3}));
+    check_text(joined(world.log), "Body.level=5 for 0 applied at 0\n"
+                                  "Door.level=1 for 0 applied at 0\n"
+                                  "Body.level=7 for 50 applied at 50\n"
+                                  "Body.level=8 for 50 applied at 50\n"
+                                  "Door.level=2 for 50 applied at 50\n");
+}
+
+TEST_CASE(scenario_write_refused_at_once_fails_the_first_refused_in_the_order_sent)
+{
+    const std::string file = kHead + "  - set: { Body.level: 5, Door.level: 1 }\n"
+                                     "  - at_ms: 50\n"
+                                     "    set: { Body.level: 7 }\n"
+                                     "  - set: { Door.level: 2 }\n"
+                                     "  - set: { Body.level: 8 }\n"
+                                     "  - at_ms: 60\n"
+                                     "    expect: { Body.level: 8, Door.level: 2 }\n";
+    const auto refusing = [](std::vector<std::string> peers) {
+        return [peers](const std::string& peer, SimTime at) -> std::optional<control::TargetResult> {
+            if (at == SimTime{} + 50ms && std::find(peers.begin(), peers.end(), peer) != peers.end())
+            {
+                return control::TargetResult{peer, control::TargetStatus::Busy, std::nullopt, false, "the peer has too many commands in flight"};
+            }
+            return std::nullopt;
+        };
+    };
+    // Door refuses its write for 50 ms. The engine learns it once the three writes of the tick
+    // have gone out, and fails Door's step as it would have failed had it waited for each write:
+    // the step after it is not run, though its write went out to Body.
+    {
+        World world;
+        world.refuse = refusing({"Door"});
+        check_text(text_of(world.run(read(file))),
+                   "failed over=40\n"
+                   "3 passed start=0 at=0 end=0\n"
+                   "4 unfinished start=50 at=- end=-\n"
+                   "6 failed start=50 at=50 end=50 scenario-write: the write for 50 ms was not taken by participant 'Door': the "
+                   "ECU's agent had too many commands waiting (the peer has too many commands in flight)\n"
+                   "7 not_run start=- at=- end=-\n"
+                   "8 not_run start=- at=- end=-\n");
+        CHECK(world.settles == std::vector<std::size_t>({1, 3}));
+        CHECK(std::any_of(world.ecus[0].queue.begin(), world.ecus[0].queue.end(), [](const ModelEcu::Command& c) {
+            return c.at == SimTime{} + 50ms && c.writes.size() == 1 && c.writes[0].first == "level" &&
+                   std::get<std::int64_t>(c.writes[0].second) == 8;
+        }));
+    }
+    // The hub refuses Door's write itself (no room): that is known at once, the engine sends
+    // nothing after it, and the step fails the same way.
+    {
+        World world;
+        world.refuse = refusing({"Door"});
+        world.refused_by_hub = true;
+        check_text(text_of(world.run(read(file))),
+                   "failed over=40\n"
+                   "3 passed start=0 at=0 end=0\n"
+                   "4 unfinished start=50 at=- end=-\n"
+                   "6 failed start=50 at=50 end=50 scenario-write: the write for 50 ms was not taken by participant 'Door': the "
+                   "ECU's agent had too many commands waiting (the peer has too many commands in flight)\n"
+                   "7 not_run start=- at=- end=-\n"
+                   "8 not_run start=- at=- end=-\n");
+        CHECK(world.settles == std::vector<std::size_t>({1, 2}));
+        CHECK(std::none_of(world.ecus[0].queue.begin(), world.ecus[0].queue.end(), [](const ModelEcu::Command& c) {
+            return c.at == SimTime{} + 50ms && c.writes.size() == 1 && std::get<std::int64_t>(c.writes[0].second) == 8;
+        }));
+    }
+    // The result of a write is not known any more when the engine looks (cannot happen with the
+    // hub's memory): the step of the first such write fails, as when it is judged.
+    {
+        World world;
+        world.forgets = SimTime{} + 50ms;
+        check_text(text_of(world.run(read(file))),
+                   "failed over=40\n"
+                   "3 passed start=0 at=0 end=0\n"
+                   "4 failed start=50 at=50 end=50 scenario-write: the result of the write for 50 ms is not known any more: this "
+                   "is an error of vehicle_sil_launch\n"
+                   "6 not_run start=- at=- end=-\n"
+                   "7 not_run start=- at=- end=-\n"
+                   "8 not_run start=- at=- end=-\n");
+    }
+    // Body refuses too: the first refused write in the order sent is Body's of the step before.
+    {
+        World world;
+        world.refuse = refusing({"Body", "Door"});
+        check_text(text_of(world.run(read(file))),
+                   "failed over=40\n"
+                   "3 passed start=0 at=0 end=0\n"
+                   "4 failed start=50 at=50 end=50 scenario-write: the write for 50 ms was not taken by participant 'Body': the "
+                   "ECU's agent had too many commands waiting (the peer has too many commands in flight)\n"
+                   "6 not_run start=- at=- end=-\n"
+                   "7 not_run start=- at=- end=-\n"
+                   "8 not_run start=- at=- end=-\n");
+    }
+    // A ramp that finds no base fails at its first write; a write sent before it in the same
+    // tick and refused at once comes first.
+    {
+        World world;
+        world.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+            return peer == "Door" ? std::optional<control::TargetResult>(control::TargetResult{
+                                        peer, control::TargetStatus::Invalid, std::nullopt, false, "level: the simulation has ended"})
+                                  : std::nullopt;
+        };
+        check_text(text_of(world.run(read(kHead + "  - set: { Door.level: 1 }\n"
+                                                  "  - ramp: { Body.level: { to: 10, over_ms: 100 } }\n"))),
+                   "failed over=0\n"
+                   "3 failed start=0 at=0 end=0 scenario-write: the write for 0 ms was not taken by participant 'Door': the ECU's "
+                   "agent refused it (level: the simulation has ended)\n"
+                   "4 not_run start=- at=- end=-\n");
+        CHECK(world.settles == std::vector<std::size_t>({1}));
+    }
+}
+
+TEST_CASE(scenario_result_is_the_same_whenever_the_samples_and_results_of_a_step_arrive)
+{
+    const std::string file = kHead + "  - set: { Body.level: 20, Door.mode: on }\n"                      // 3
+                                     "  - wait_until: { Body.body.speed: { ge: 200 } }\n"                // 4
+                                     "    timeout_ms: 500\n"
+                                     "  - expect: { Body.body.speed: 200, Door.mode: on }\n"             // 6
+                                     "    hold_for_ms: 40\n"
+                                     "  - ramp: { Body.level: { to: 0, over_ms: 50 }, Door.ratio: { from: 1, to: 0, over_ms: 30 } }\n" // 8
+                                     "  - expect: { Body.level: 0 }\n"                                   // 9
+                                     "  - after_ms: 10\n"                                                // 10
+                                     "    expect: { Body.body.speed: { le: 100 } }\n"
+                                     "    within_ms: 300\n"
+                                     "  - expect: { Door.ratio: { near: 0, tolerance: 0.001 }, Body.level_changed_at_ms: 140 }\n" // 13
+                                     "  - after_ms: 5\n"                                                 // 14
+                                     "    set: { Door.lamp: true }\n"
+                                     "  - after_ms: 15\n"                                                // 16
+                                     "    expect: { Door.lamp: true }\n";
+    // speed: +50 per 10 ms step from the step at 0: 200 in the sample of 30 ms. Known at 40, so the
+    // wait ends at 50; the hold is over [50, 90]; the ramp from 90 to 140 (level 0 written for 140).
+    // The speed follows the level down at once (it is 0 in the sample of 140 ms), so the wait from
+    // 150 is true at 150: known at 160, it ends at 170. The set for 175 is applied by the step at 180.
+    const std::string expected = "passed over=200\n"
+                                 "3 passed start=0 at=0 end=0\n"
+                                 "4 passed start=0 at=30 end=50\n"
+                                 "6 passed start=50 at=90 end=90\n"
+                                 "8 passed start=90 at=140 end=140\n"
+                                 "9 passed start=140 at=140 end=140\n"
+                                 "10 passed start=150 at=150 end=170\n"
+                                 "13 passed start=170 at=170 end=170\n"
+                                 "14 passed start=175 at=180 end=175\n"
+                                 "16 passed start=190 at=190 end=190\n";
+    const Scenario s = read(file);
+    for (const auto& [name, policy] : policies())
+    {
+        for (const bool reverse : {false, true})
+        {
+            World world;
+            world.policy = policy;
+            world.reverse = reverse;
+            check_text(text_of(world.run(s)), expected, name.c_str());
+            CHECK(std::none_of(world.log.begin(), world.log.end(), [](const std::string& l) { return l.find("LATE") != std::string::npos; }));
+        }
+    }
+}
+
+TEST_CASE(scenario_conditions_look_at_every_sample)
+{
+    // `pulse` is true in one sample only (200 ms). A wait sees it; a hold over it is broken by it,
+    // at that sample; an expect at 205 ms sees the latest sample at or before it (the one of 200 ms).
+    for (const auto& [name, policy] : policies())
+    {
+        World wait;
+        wait.policy = policy;
+        check_text(text_of(wait.run(read(kHead + "  - wait_until: { Body.pulse: true }\n    timeout_ms: 1000\n"
+                                                 "  - expect: { Body.pulse: false }\n"))),
+                   "passed over=230\n"
+                   "3 passed start=0 at=200 end=220\n"
+                   "5 passed start=220 at=220 end=220\n",
+                   name.c_str());
+        World hold;
+        hold.policy = policy;
+        check_text(text_of(hold.run(read(kHead + "  - at_ms: 150\n    expect: { Body.pulse: false }\n    hold_for_ms: 100\n"))),
+                   "failed over=210\n"
+                   "3 failed start=150 at=200 end=250 scenario-failed: not true for 100 ms (from 150 ms): at 200 ms Body.pulse eq "
+                   "false, but it was true (its sample of 200 ms)\n",
+                   name.c_str());
+        World between;
+        between.policy = policy;
+        check_text(text_of(between.run(read(kHead + "  - at_ms: 205\n    expect: { Body.pulse: true }\n"
+                                                    "  - at_ms: 210\n    expect: { Body.pulse: false }\n"))),
+                   "passed over=220\n"
+                   "3 passed start=205 at=205 end=205\n"
+                   "5 passed start=210 at=210 end=210\n",
+                   name.c_str());
+    }
+}
+
+TEST_CASE(scenario_samples_of_one_tick_are_looked_at_in_the_order_of_their_times)
+{
+    // The controller steps every 20 ms, the ECUs sample every 10 ms: two samples of each ECU per
+    // tick, and conditions that begin and end between them. Both ECUs have the pulse in their
+    // sample of 200 ms only: a condition on both is true there, whichever sample came first.
+    const Scenario s = read(kHead + "  - at_ms: 150\n"
+                                    "    expect: { Body.pulse: false }\n"
+                                    "    hold_for_ms: 40\n"
+                                    "  - wait_until: { Body.pulse: true, Door.pulse: true }\n"
+                                    "    timeout_ms: 15\n"
+                                    "  - expect: { Door.pulse: false, Body.pulse: false }\n"
+                                    "    within_ms: 100\n"
+                                    "  - after_ms: 21\n"
+                                    "    set: { Body.level: 2 }\n"
+                                    "  - after_ms: 18\n"
+                                    "    expect: { Body.level_changed_at_ms: 310, Body.level: 2 }\n",
+                            catalog(10ms, 4ms));
+    // The hold ends at 190; the wait from 190 is true at 200 (known at 220, it ends at 240); the
+    // pulse is gone in the sample of 240 (known at 260, ends at 280).
+    const std::string expected = "passed over=320\n"
+                                 "3 passed start=150 at=190 end=190\n"
+                                 "6 passed start=190 at=200 end=240\n"
+                                 "8 passed start=240 at=240 end=280\n"
+                                 "10 passed start=301 at=310 end=301\n"
+                                 "12 passed start=319 at=319 end=319\n";
+    for (const auto& [name, policy] : policies())
+    {
+        for (const bool reverse : {false, true})
+        {
+            World world;
+            world.tick = 20ms;
+            world.ecus[1].step = 4ms;
+            world.policy = policy;
+            world.reverse = reverse;
+            check_text(text_of(world.run(s)), expected, name.c_str());
+        }
+    }
+    // The same wait misses the pulse by one sample: it runs out at 195, between two samples of a tick.
+    World late;
+    late.tick = 20ms;
+    check_text(text_of(late.run(read(kHead + "  - at_ms: 180\n    wait_until: { Body.pulse: true, Door.pulse: true }\n    timeout_ms: 15\n"))),
+               "failed over=200\n"
+               "3 failed start=180 at=195 end=- scenario-timeout: timed out at 195 ms (15 ms after 180 ms): Body.pulse eq true, but "
+               "it was false (its sample of 190 ms); Door.pulse eq true, but it was false (its sample of 190 ms)\n");
+}
+
+TEST_CASE(scenario_failures_say_the_time_and_the_values)
+{
+    const auto run = [](const std::string& steps, const std::function<void(World&)>& change = {}) {
+        World world;
+        if (change)
+        {
+            change(world);
+        }
+        return text_of(world.run(read(kHead + steps)));
+    };
+    // A wait that runs out: when, and what the values were then.
+    check_text(run("  - set: { Body.level: 20 }\n"
+                   "  - wait_until: { Body.body.speed: { ge: 250 }, Body.level: 20 }\n    timeout_ms: 100\n"
+                   "  - set: { Body.level: 0 }\n"),
+               "failed over=110\n"
+               "3 passed start=0 at=0 end=0\n"
+               "4 failed start=0 at=100 end=- scenario-timeout: timed out at 100 ms (100 ms after 0 ms): Body.body.speed ge 250, "
+               "but it was 200 (its sample of 100 ms)\n"
+               "6 not_run start=- at=- end=-\n");
+    // An expectation at one time, and one within a time.
+    check_text(run("  - at_ms: 20\n    expect: { Body.level: 1, Body.body.speed: { lt: 10 } }\n"),
+               "failed over=30\n"
+               "3 failed start=20 at=20 end=20 scenario-failed: not true at 20 ms: Body.level eq 1, but it was 0 (its sample of 20 ms)\n");
+    check_text(run("  - expect: { Door.mode: on }\n    within_ms: 25\n"),
+               "failed over=30\n"
+               "3 failed start=0 at=25 end=- scenario-failed: not true at any time within 25 ms (from 0 ms to 25 ms): at the end "
+               "Door.mode eq on (1), but it was off (0) (its sample of 20 ms)\n");
+    // Before the first sample there is no value.
+    check_text(run("  - expect: { Body.level: 0 }\n    within_ms: 5\n", [](World& w) { w.ecus[0].step = 20ms; w.tick = 5ms; }),
+               "passed over=5\n"
+               "3 passed start=0 at=0 end=10\n");
+    // A write the ECU rejects in its step: said at the controller's step after it, before the
+    // expectations of that time are looked at.
+    check_text(run("  - at_ms: 50\n    set: { Body.level: 13 }\n  - expect: { Body.level: 13 }\n"),
+               "failed over=60\n"
+               "3 failed start=50 at=50 end=50 scenario-write: the write for 50 ms was not applied by participant 'Body': the ECU "
+               "rejected it (level: a setter threw: 13 is not a level)\n"
+               "5 not_run start=- at=- end=-\n");
+    // A participant without a link: the first step that uses it says so, before anything runs.
+    check_text(run("  - at_ms: 50\n    set: { Body.level: 1 }\n  - expect: { Door.lamp: false }\n",
+                   [](World& w) { w.ecus.pop_back(); }),
+               "failed over=0\n"
+               "3 not_run start=- at=- end=-\n"
+               "5 failed start=50 at=50 end=- scenario-failed: Door.lamp cannot be read: participant 'Door' has no control link in "
+               "this run: its agent did not connect before the simulation started (the run's control-link findings and its "
+               "lines say why)\n");
+    // The simulation stops by itself first: what could be decided is, the next step is out of time.
+    check_text(run("  - at_ms: 80\n    set: { Body.level: 1 }\n  - at_ms: 90\n    expect: { Body.level: 1 }\n"
+                   "  - at_ms: 100\n    expect: { Body.level: 1 }\n  - at_ms: 150\n    set: { Body.level: 2 }\n",
+                   [](World& w) { w.stop_at = at(100ms); }),
+               "incomplete over=100\n"
+               "3 passed start=80 at=80 end=80\n"
+               "5 passed start=90 at=90 end=90\n"
+               "7 not_run start=- at=- end=-\n"
+               "9 not_run start=- at=- end=-\n");
+    // The stop arrives before the controller can start the write at 95 ms.
+    check_text(run("  - at_ms: 95\n    set: { Body.level: 1 }\n", [](World& w) { w.stop_at = at(100ms); }),
+               "incomplete over=100\n"
+               "3 not_run start=- at=- end=-\n");
+    // A participant failed and ended the run: a step that failed (of that) is not the result.
+    {
+        World world;
+        world.ecus.pop_back();
+        const Scenario s = read(kHead + "  - set: { Body.level: 1 }\n  - at_ms: 50\n    set: { Body.level: 13 }\n");
+        ScenarioEngine engine(s, 10ms, world);
+        engine.begin({EnginePeer{true, model_variables()}});
+        // Body goes after the first tick: the result of the write for 0 never comes.
+        CHECK(!engine.tick(at(0ms)));
+        world.ecus.clear();
+        for (SimTime p = at(10ms); !engine.tick(p); p += 10ms)
+        {
+        }
+        CHECK(engine.run().status == ScenarioStatus::Failed);
+        engine.superseded();
+        CHECK(engine.over());
+        check_text(text_of(engine.run()), "incomplete over=-\n"
+                                          "3 unfinished start=0 at=- end=-\n"
+                                          "4 not_run start=- at=- end=-\n");
+    }
+    // The simulation ends for another reason: incomplete, and how far it got.
+    {
+        World world;
+        const Scenario s = read(kHead + "  - set: { Body.level: 1 }\n  - wait_until: { Body.level: 2 }\n    timeout_ms: 9000\n");
+        check_text(text_of(world.run(s, 300ms)), "incomplete over=-\n"
+                                                 "3 passed start=0 at=0 end=0\n"
+                                                 "4 unfinished start=0 at=- end=-\n");
+    }
+}
+
+TEST_CASE(scenario_stop_keeps_writes_that_apply_before_the_boundary)
+{
+    // One set spans two ECUs. Body can apply both values at 15 ms; Door's next step is the
+    // exclusive end at 20 ms. Its write must not suppress Body's command or complete the set.
+    const Scenario scenario = read(kHead + "  - at_ms: 15\n"
+                                           "    set: { Body.level: 5, Body.lamp: true, Door.level: 9 }\n",
+                                   catalog(5ms, 10ms));
+    World world;
+    world.tick = 5ms;
+    world.ecus[0].step = 5ms;
+    world.stop_at = at(20ms);
+    const ScenarioRun run = world.run(scenario);
+    CHECK(run.status == ScenarioStatus::Incomplete);
+    CHECK(run.steps[0].status == StepStatus::Unfinished);
+    CHECK_EQ(world.ecus[0].level, std::int64_t{5});
+    CHECK(world.ecus[0].lamp);
+    CHECK_EQ(world.ecus[1].level, std::int64_t{0});
+    check_text(joined(world.log), "Body.level=5 for 15 applied at 15\n"
+                                  "Body.lamp=true for 15 applied at 15\n");
+
+    World refused;
+    refused.tick = 5ms;
+    refused.ecus[0].step = 5ms;
+    refused.stop_at = at(20ms);
+    refused.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+        if (peer != "Body") return std::nullopt;
+        control::TargetResult result;
+        result.peer = peer;
+        result.status = control::TargetStatus::Invalid;
+        result.reason = "refused";
+        return result;
+    };
+    CHECK(refused.run(scenario).status == ScenarioStatus::Failed);
+}
+
+TEST_CASE(scenario_stop_does_not_issue_relative_steps_after_a_blocked_step)
+{
+    const Scenario scenario = read(kHead + "  - at_ms: 100\n"
+                                           "    set: { Body.level: 5 }\n"
+                                           "  - set: { Body.level: 9 }\n");
+    World world;
+    world.stop_at = at(100ms);
+    const ScenarioRun run = world.run(scenario);
+    CHECK(run.status == ScenarioStatus::Incomplete);
+    CHECK(run.steps[0].status == StepStatus::NotRun);
+    CHECK(run.steps[1].status == StepStatus::NotRun);
+    CHECK(world.log.empty());
+}
+
+TEST_CASE(scenario_stop_places_only_motions_that_can_write_before_it)
+{
+    const Scenario scenario = read(kHead + "  - at_ms: 15\n"
+                                           "    ramp: { Body.level: { from: 5, to: 10, over_ms: 10 }, "
+                                           "Door.level: { from: 7, to: 12, over_ms: 10 } }\n",
+                                   catalog(5ms, 10ms));
+    TimelineRecord timeline(scenario);
+    World world;
+    world.record = &timeline;
+    world.tick = 5ms;
+    world.ecus[0].step = 5ms;
+    world.stop_at = at(20ms);
+    CHECK(world.run(scenario).status == ScenarioStatus::Incomplete);
+    CHECK_EQ(world.ecus[0].level, std::int64_t{5});
+    CHECK_EQ(world.ecus[1].level, std::int64_t{0});
+    CHECK(timeline.recorded_to() == at(15ms));
+    CHECK_EQ(timeline.lines().size(), std::size_t{1});
+    CHECK(scenario.variables[timeline.lines()[0].variable].text == "Body.level");
+    CHECK(timeline.lines()[0].from == at(15ms));
+}
+
+TEST_CASE(scenario_stop_places_only_dithers_that_can_write_before_it)
+{
+    const Scenario scenario = read(kHead + "  - set: { Body.level: 50, Door.level: 50 }\n"
+                                           "  - at_ms: 15\n"
+                                           "    dither: { Body.level: { square: { amplitude: 1, period_ms: 20 } }, "
+                                           "Door.level: { square: { amplitude: 1, period_ms: 20 } } }\n",
+                                   catalog(5ms, 10ms));
+    TimelineRecord timeline(scenario);
+    World world;
+    world.record = &timeline;
+    world.tick = 5ms;
+    world.ecus[0].step = 5ms;
+    world.stop_at = at(20ms);
+    const ScenarioRun run = world.run(scenario);
+    CHECK(run.status == ScenarioStatus::Incomplete);
+    CHECK(run.steps[1].status == StepStatus::Unfinished);
+    CHECK_EQ(world.ecus[0].level, std::int64_t{49});
+    CHECK_EQ(world.ecus[1].level, std::int64_t{50});
+    CHECK(timeline.recorded_to() == at(15ms));
+    const auto body = std::count_if(timeline.lines().begin(), timeline.lines().end(), [&](const auto& line) {
+        return line.dither && scenario.variables[line.variable].text == "Body.level";
+    });
+    const auto door = std::count_if(timeline.lines().begin(), timeline.lines().end(), [&](const auto& line) {
+        return line.dither && scenario.variables[line.variable].text == "Door.level";
+    });
+    CHECK_EQ(body, 1);
+    CHECK_EQ(door, 0);
+}
+
+TEST_CASE(scenario_stop_checks_only_writes_that_can_apply_before_it)
+{
+    const Scenario scenario = read(kHead + "  - at_ms: 15\n"
+                                           "    set: { Body.level: 5, Door.level: 9 }\n",
+                                   catalog(5ms, 10ms));
+    World limited;
+    limited.tick = 5ms;
+    limited.ecus[0].step = 5ms;
+    limited.ecus.pop_back(); // Door's control link is absent
+    limited.stop_at = at(20ms);
+    const ScenarioRun cut = limited.run(scenario);
+    CHECK(cut.status == ScenarioStatus::Incomplete);
+    CHECK_EQ(limited.ecus[0].level, std::int64_t{5});
+
+    World unlimited;
+    unlimited.tick = 5ms;
+    unlimited.ecus[0].step = 5ms;
+    unlimited.ecus.pop_back();
+    CHECK(unlimited.run(scenario).status == ScenarioStatus::Failed);
+    CHECK(unlimited.log.empty());
+
+    // Read conditions are checked even if the participant has no step before the boundary.
+    const Scenario watch = read(kHead + "  - at_ms: 15\n"
+                                        "    expect: { Door.level: 0 }\n", catalog(5ms, 10ms));
+    World no_link;
+    no_link.tick = 5ms;
+    no_link.ecus.pop_back();
+    no_link.stop_at = at(20ms);
+    CHECK(no_link.run(watch).status == ScenarioStatus::Failed);
+}
+
+TEST_CASE(scenario_ramp_writes_a_line_in_the_steps_of_its_ecu)
+{
+    // From what the scenario wrote last (1, in the step before it for the same time: no sample
+    // has it yet) to 0 over 16 ms, in Door's 4 ms steps; and an integer from a given value,
+    // rounded, whose end (125 ms) is between two steps of its ECU: the step at 130 ms takes it.
+    const Scenario s = read(kHead + "  - set: { Door.ratio: 0.5 }\n"
+                                    "  - at_ms: 100\n"
+                                    "    set: { Door.ratio: 1 }\n"
+                                    "  - at_ms: 100\n"
+                                    "    ramp: { Door.ratio: { to: 0, over_ms: 16 }, Body.level: { from: 1, to: 4, over_ms: 25 } }\n"
+                                    "  - after_ms: 5\n"
+                                    "    expect: { Door.ratio: 0, Body.level: 4 }\n",
+                            catalog(10ms, 4ms));
+    World world;
+    world.ecus[1].step = 4ms;
+    const ScenarioRun run = world.run(s);
+    check_text(text_of(run), "passed over=140\n"
+                             "3 passed start=0 at=0 end=0\n"
+                             "4 passed start=100 at=100 end=100\n"
+                             "6 passed start=100 at=125 end=125\n"
+                             "8 passed start=130 at=130 end=130\n");
+    check_text(joined(world.log), "Door.ratio=0.5 for 0 applied at 0\n"
+                                  "Body.level=1 for 100 applied at 100\n"
+                                  "Door.ratio=1 for 100 applied at 100\n"
+                                  "Door.ratio=1 for 100 applied at 100\n"
+                                  "Door.ratio=0.75 for 104 applied at 104\n"
+                                  "Door.ratio=0.5 for 108 applied at 108\n"
+                                  "Body.level=2 for 110 applied at 110\n"
+                                  "Door.ratio=0.25 for 112 applied at 112\n"
+                                  "Door.ratio=0 for 116 applied at 116\n"
+                                  "Body.level=3 for 120 applied at 120\n"
+                                  "Body.level=4 for 125 applied at 130\n");
+    // Without a value to start from, the ramp says so.
+    World empty;
+    check_text(text_of(empty.run(read(kHead + "  - ramp: { Body.level: { to: 4, over_ms: 20 } }\n"))),
+               "failed over=0\n"
+               "3 failed start=0 at=0 end=20 scenario-write: the ramp of Body.level has no value to start from: no sample of its "
+               "ECU has arrived before 0 ms and the scenario has not written it; give the ramp from: <value>\n");
+}
+
+TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
+{
+    // 1. Reader validation: negative, above max, and < static_end_ms fail; valid end_ms succeeds.
+    {
+        const ScenarioRead neg = read_scenario(kHead + "  - set: { Body.level: 10 }\n", catalog());
+        CHECK(neg.scenario.has_value());
+        const ScenarioRead badNeg = read_scenario("vehicle_sil_scenario: 1\nend_ms: -1\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
+        CHECK(!badNeg.scenario.has_value());
+        CHECK(!badNeg.findings.empty() && badNeg.findings[0].code == "value");
+
+        const ScenarioRead badMax = read_scenario("vehicle_sil_scenario: 1\nend_ms: 1000000000001\nsteps:\n  - set: { Body.level: 10 }\n", catalog());
+        CHECK(!badMax.scenario.has_value());
+        CHECK(!badMax.findings.empty() && badMax.findings[0].code == "value");
+
+        const ScenarioRead badEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+                                                    "  - at_ms: 50\n    set: { Body.level: 10 }\n",
+                                                    catalog());
+        CHECK(!badEarly.scenario.has_value());
+        CHECK(!badEarly.findings.empty() && badEarly.findings[0].code == "scenario-time");
+
+        // wait_until / within_ms have unknown static end, yet static lower bound min_end_ms_ still
+        // rejects end_ms smaller than the earliest possible end across steps (including after_ms).
+        const ScenarioRead waitTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 5\nsteps:\n"
+                                                        "  - at_ms: 100\n    set: { Body.level: 10 }\n"
+                                                        "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
+                                                        catalog());
+        CHECK(!waitTooEarly.scenario.has_value());
+        CHECK(!waitTooEarly.findings.empty() && waitTooEarly.findings[0].code == "scenario-time");
+
+        const ScenarioRead afterWaitTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+                                                             "  - at_ms: 10\n    set: { Body.level: 10 }\n"
+                                                             "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n"
+                                                             "  - after_ms: 50\n    set: { Body.level: 20 }\n",
+                                                             catalog());
+        CHECK(!afterWaitTooEarly.scenario.has_value());
+        CHECK(!afterWaitTooEarly.findings.empty() && afterWaitTooEarly.findings[0].code == "scenario-time");
+
+        const ScenarioRead withinTooEarly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 20\nsteps:\n"
+                                                          "  - at_ms: 50\n    expect: { Body.level: 0 }\n    within_ms: 100\n",
+                                                          catalog());
+        CHECK(!withinTooEarly.scenario.has_value());
+        CHECK(!withinTooEarly.findings.empty() && withinTooEarly.findings[0].code == "scenario-time");
+
+        const ScenarioRead waitExact = read_scenario("vehicle_sil_scenario: 1\nend_ms: 10\nsteps:\n"
+                                                     "  - at_ms: 10\n    set: { Body.level: 10 }\n"
+                                                     "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
+                                                     catalog());
+        CHECK(waitExact.scenario.has_value() && waitExact.scenario->end_ms == std::optional<std::int64_t>(10));
+
+        const ScenarioRead withinExact = read_scenario("vehicle_sil_scenario: 1\nend_ms: 50\nsteps:\n"
+                                                       "  - at_ms: 50\n    expect: { Body.level: 0 }\n    within_ms: 100\n",
+                                                       catalog());
+        CHECK(withinExact.scenario.has_value() && withinExact.scenario->end_ms == std::optional<std::int64_t>(50));
+
+        const ScenarioRead waitOk = read_scenario("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+                                                  "  - at_ms: 10\n    set: { Body.level: 10 }\n"
+                                                  "  - wait_until: { Body.body.speed: { ge: 10 } }\n    timeout_ms: 200\n",
+                                                  catalog());
+        CHECK(waitOk.scenario.has_value() && waitOk.scenario->end_ms == std::optional<std::int64_t>(40));
+
+        const ScenarioRead expectOnly = read_scenario("vehicle_sil_scenario: 1\nend_ms: 50\nsteps:\n"
+                                                      "  - expect: { Body.level: 0 }\n",
+                                                      catalog());
+        CHECK(expectOnly.scenario.has_value() && expectOnly.scenario->end_ms == std::optional<std::int64_t>(50));
+    }
+
+    // 2. end_ms == last.at_ms settles without advancing an extra tick across all timing policies.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\nname: exact end\nend_ms: 50\nsteps:\n"
+                                "  - at_ms: 50\n    set: { Body.level: 77 }\n");
+        CHECK(s.end_ms == std::optional<std::int64_t>(50));
+        for (const auto& [name, policy] : policies())
+        {
+            World world;
+            world.tick = 10ms;
+            world.policy = policy;
+            const ScenarioRun run = world.run(s);
+            CHECK(run.status == ScenarioStatus::Passed);
+            CHECK(run.end_ms == std::optional<std::int64_t>(50));
+            CHECK(run.over_at == std::optional<SimTime>(at(50ms)));
+            check_text(applied(world, "Body.level"), "77@50 ", name.c_str());
+        }
+    }
+
+    // 3. Misaligned ECU step > end_ms (write at 20 ms, Body step 15 ms -> applied at 30 ms):
+    // can_settle_at waits until P >= applied_step (30 ms) so it never deadlocks.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 20\nsteps:\n"
+                                "  - at_ms: 20\n    set: { Body.level: 33 }\n");
+        World world;
+        world.tick = 10ms;
+        world.ecus[0].step = 15ms;
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.over_at == std::optional<SimTime>(at(30ms)));
+        check_text(applied(world, "Body.level"), "33@30 ");
+    }
+
+    // 4. end_ms > last.at_ms with dither and timeline: holds until end_ms, records samples up to
+    // end_ms, and emits no unjudged dither grid writes at t >= end_ms.
+    {
+        const Scenario s = read(kDitherHead + "end_ms: 60\n"
+                                              "inputs:\n"
+                                              "  Body.level: { dither: { square: { amplitude: 1, period_ms: 20 } } }\n"
+                                              "steps:\n"
+                                              "  - at_ms: 0\n"
+                                              "    set: { Body.level: 50 }\n"
+                                              "  - at_ms: 20\n"
+                                              "    expect: { Body.level: 51 }\n");
+        World world;
+        world.tick = 10ms;
+        TimelineRecord record(s);
+        world.record = &record;
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.over_at == std::optional<SimTime>(at(60ms)));
+        CHECK(record.recorded_to() == std::optional<SimTime>(at(60ms)));
+        // Grid writes stop strictly before end_ms (last grid write is at 50 ms, NOT 60 ms).
+        check_text(written_to(world, "Body.level", 80ms), "51@0>0 49@10>10 51@20>20 49@30>30 51@40>40 49@50>50 ");
+    }
+
+    // 5. Programmatic 0-step scenario with end_ms holds until end_ms; expect-only at 0ms with
+    // end_ms holds until end_ms too.
+    {
+        Scenario zero;
+        zero.end_ms = 40;
+        World w0;
+        w0.tick = 10ms;
+        const ScenarioRun r0 = w0.run(zero);
+        CHECK(r0.status == ScenarioStatus::Passed);
+        CHECK(r0.over_at == std::optional<SimTime>(at(40ms)));
+
+        const Scenario expOnly = read("vehicle_sil_scenario: 1\nend_ms: 40\nsteps:\n"
+                                      "  - at_ms: 0\n    expect: { Body.level: 0 }\n");
+        World w1;
+        w1.tick = 10ms;
+        const ScenarioRun r1 = w1.run(expOnly);
+        CHECK(r1.status == ScenarioStatus::Passed);
+        CHECK(r1.over_at == std::optional<SimTime>(at(40ms)));
+    }
+
+    // 6. stop_at_ms < end_ms ends incomplete even if all steps ran; stop_at_ms == end_ms passes if
+    // all steps completed (with no suppressed write at stop_at_ms).
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 60\nsteps:\n"
+                                "  - at_ms: 10\n    expect: { Body.level: 0 }\n");
+        World early;
+        early.tick = 10ms;
+        early.stop_at = at(40ms);
+        const ScenarioRun rEarly = early.run(s);
+        CHECK(rEarly.status == ScenarioStatus::Incomplete);
+
+        World exact;
+        exact.tick = 10ms;
+        exact.stop_at = at(60ms);
+        const ScenarioRun rExact = exact.run(s);
+        CHECK(rExact.status == ScenarioStatus::Passed);
+        CHECK(rExact.over_at == std::optional<SimTime>(at(60ms)));
+    }
+
+    // 7. Dither grid write failure after all steps have already Passed (in (last_step_at, end_ms]):
+    // fails at scenario level without mutating any Passed step or emitting a contradictory step event.
+    {
+        // 7a. Refused at once (taken_at_once): 97 +/- 5 -> 92 at 0 ms, 102 at 40 ms (out of range).
+        const Scenario s = read(kDitherHead + "end_ms: 80\n"
+                                              "inputs:\n"
+                                              "  Body.level: { dither: { square: { amplitude: 5, period_ms: 80, phase_deg: 180 } } }\n"
+                                              "steps:\n"
+                                              "  - at_ms: 0\n"
+                                              "    set: { Body.level: 97 }\n"
+                                              "  - at_ms: 0\n"
+                                              "    expect: { Body.level: 92 }\n");
+        World world;
+        world.tick = 10ms;
+        TimelineRecord record(s);
+        world.record = &record;
+        std::vector<std::pair<std::size_t, StepStatus>> events;
+        world.on_step = [&](const ScenarioStepRun& step) { events.emplace_back(step.index, step.status); };
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-write");
+        CHECK(run.message.find("wrote 102 at 40 ms") != std::string::npos);
+        CHECK(run.failed_at == std::optional<SimTime>(at(40ms)));
+        CHECK(run.failed_file.empty());
+        CHECK_EQ(run.failed_line, std::size_t{4});
+        CHECK(run.failed_name.empty());
+        CHECK(run.failed_call_stack.empty());
+        CHECK(run.over_at == std::optional<SimTime>(at(30ms)));
+        CHECK_EQ(run.steps.size(), std::size_t{2});
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(run.steps[1].code.empty());
+        CHECK(run.steps[1].message.empty());
+        CHECK(!std::any_of(events.begin(), events.end(), [](const auto& ev) { return ev.second == StepStatus::Failed; }));
+        CHECK(record.recorded_to() == std::optional<SimTime>(at(40ms)));
+        const auto& series = record.series();
+        const auto written_it = std::find_if(series.begin(), series.end(), [](const auto& sr) { return !sr.sampled; });
+        CHECK(written_it != series.end());
+        if (written_it != series.end())
+        {
+            CHECK(std::any_of(written_it->written.begin(), written_it->written.end(),
+                              [](const auto& p) { return p.at == at(40ms) && p.refused; }));
+        }
+    }
+    {
+        // 7b. Rejected in ECU step (judge): 12 +/- 1 -> 11 at 0 ms, 13 at 40 ms (setter throws).
+        const Scenario s = read(kDitherHead + "end_ms: 80\n"
+                                              "inputs:\n"
+                                              "  Body.level: { dither: { square: { amplitude: 1, period_ms: 80, phase_deg: 180 } } }\n"
+                                              "steps:\n"
+                                              "  - at_ms: 0\n"
+                                              "    set: { Body.level: 12 }\n"
+                                              "  - at_ms: 0\n"
+                                              "    expect: { Body.level: 11 }\n");
+        World world;
+        world.tick = 10ms;
+        std::vector<std::pair<std::size_t, StepStatus>> events;
+        world.on_step = [&](const ScenarioStepRun& step) { events.emplace_back(step.index, step.status); };
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-write");
+        CHECK(run.message.find("wrote 13 at 40 ms") != std::string::npos);
+        CHECK(run.failed_at == std::optional<SimTime>(at(40ms)));
+        CHECK(run.over_at == std::optional<SimTime>(at(50ms)));
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(!std::any_of(events.begin(), events.end(), [](const auto& ev) { return ev.second == StepStatus::Failed; }));
+    }
+    {
+        // 7c. Post-pass fail_grid from a named dither: step inside a template preserves failed_file,
+        // failed_line, failed_name, and failed_call_stack.
+        std::map<std::string, std::string> files;
+        files["templates/dither_step.yaml"] =
+            "vehicle_sil_scenario_template: 1\n"
+            "parameters:\n"
+            "  amp: { type: integer }\n"
+            "steps:\n"
+            "  - name: \"dither inject ${amp}\"\n"
+            "    at_ms: 0\n"
+            "    dither: { Body.level: { square: { amplitude: \"${amp}\", period_ms: 80, phase_deg: 180 } } }\n";
+        const std::string rootText =
+            kDitherHead +
+            "end_ms: 80\n"
+            "steps:\n"
+            "  - name: call dither\n"
+            "    template: templates/dither_step.yaml\n"
+            "    params: { amp: 5 }\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 97 }\n"
+            "  - at_ms: 0\n"
+            "    expect: { Body.level: 92 }\n";
+        ScenarioContext ctx;
+        ctx.read_template = [&](const std::string& p, std::string& prob) -> std::optional<std::string> {
+            const auto it = files.find(p);
+            if (it != files.end()) return it->second;
+            prob = "missing";
+            return std::nullopt;
+        };
+        const ScenarioRead r = read_scenario(rootText, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        World world;
+        world.tick = 10ms;
+        const ScenarioRun run = world.run(*r.scenario);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-write");
+        CHECK(run.failed_at == std::optional<SimTime>(at(40ms)));
+        CHECK(run.failed_file == "templates/dither_step.yaml");
+        CHECK_EQ(run.failed_line, std::size_t{5});
+        CHECK(run.failed_name == "dither inject 5");
+        CHECK_EQ(run.failed_call_stack.size(), std::size_t{1});
+        CHECK(run.failed_call_stack[0].file.empty());
+        CHECK_EQ(run.failed_call_stack[0].line, std::size_t{4});
+        CHECK(run.failed_call_stack[0].name == "call dither");
+    }
+}
+
+TEST_CASE(scenario_step_names_work_on_every_step_kind_with_interpolation)
+{
+    ScenarioCatalog cat = catalog();
+    cat[0].absent.push_back("absent");
+    ScenarioContext ctx;
+    ctx.params = {ParamValue{"load_pct", "50", false, ParamSource::CommandLine},
+                  ParamValue{"phase", "定格", true, ParamSource::Configuration},
+                  ParamValue{"unused_top", "ignored", true, ParamSource::Scenario}};
+    const std::string yaml =
+        "vehicle_sil_scenario: 1\n"
+        "name: \"literal ${unused}\"\n"
+        "params: { rpm: 1800, label: \"待機\", n: 5 }\n"
+        "steps:\n"
+        "  - name: \"電源ON ${load_pct}%\"\n"
+        "    set: { Body.level: 50, Body.ratio: 0.2 }\n"
+        "  - name: \"${phase}: ${rpm} rpm\"\n"
+        "    ramp: { Body.ratio: { to: 0.5, over_ms: 40 } }\n"
+        "    expect: { Body.level: 50 }\n"
+        "  - name: 1\n"
+        "    wave: { Body.ratio: { sine: { amplitude: 0.1, period_ms: 100 }, around: 0.5, for_ms: 100 } }\n"
+        "  - name: \"$${n} dither\"\n"
+        "    dither: { Body.ratio: none }\n"
+        "  - name: \"${label}\"\n"
+        "    wait_until: { Body.body.speed: { ge: 0 } }\n"
+        "    timeout_ms: 100\n"
+        "  - name: \"確認\"\n"
+        "    expect: { Body.level: 50 }\n"
+        "    hold_for_ms: 10\n"
+        "  - name: \"skipped step\"\n"
+        "    set: { Body.absent: 1 }\n";
+    ScenarioRead r = read_scenario(yaml, cat, ctx);
+    CHECK(r.usage_errors.empty());
+    CHECK(std::none_of(r.findings.begin(), r.findings.end(), [](const Finding& f) { return f.severity == Severity::Error; }));
+    CHECK(r.scenario.has_value());
+    const Scenario& s = *r.scenario;
+    CHECK(s.name == "literal ${unused}");
+    CHECK_EQ(s.steps.size(), std::size_t{7});
+    CHECK(s.steps[0].name == "電源ON 50%");
+    CHECK(s.steps[0].text == "set Body.level = 50; Body.ratio = 0.2");
+    CHECK(s.steps[0].file.empty());
+    CHECK(s.steps[0].call_stack.empty());
+    CHECK(s.steps[1].name == "定格: 1800 rpm");
+    CHECK(s.steps[2].name == "1");
+    CHECK(s.steps[3].name == "$5 dither");
+    CHECK(s.steps[4].name == "待機");
+    CHECK(s.steps[5].name == "確認");
+    CHECK(s.steps[6].name == "skipped step");
+    CHECK(!s.steps[6].skipped.empty());
+    // load_pct (CLI) was marked used even though only step name referenced it.
+    CHECK(std::any_of(r.params.begin(), r.params.end(), [](const ParamValue& p) { return p.name == "load_pct"; }));
+
+    // JSON input works identically.
+    const Scenario json = read(R"({"vehicle_sil_scenario": 1, "steps": [{"name": "json step", "set": {"Body.level": 1}}]})");
+    CHECK(json.steps.at(0).name == "json step");
+
+    // scenario_not_run and World::run preserve step names including skipped steps and on_step events.
+    const ScenarioRun notRun = scenario_not_run(s);
+    CHECK_EQ(notRun.steps.size(), std::size_t{7});
+    CHECK(notRun.steps[0].name == "電源ON 50%");
+    CHECK(notRun.steps[6].name == "skipped step");
+
+    World world;
+    std::vector<std::string> seenNames;
+    world.on_step = [&](const ScenarioStepRun& st) { seenNames.push_back(st.name); };
+    const ScenarioRun run = world.run(s);
+    CHECK(run.status == ScenarioStatus::Passed);
+    CHECK(run.steps[0].name == "電源ON 50%");
+    CHECK(run.steps[6].name == "skipped step");
+    CHECK(std::find(seenNames.begin(), seenNames.end(), "電源ON 50%") != seenNames.end());
+    CHECK(std::find(seenNames.begin(), seenNames.end(), "skipped step") != seenNames.end());
+}
+
+TEST_CASE(scenario_step_name_errors_reject_empty_whitespace_control_chars_and_bad_params)
+{
+    const auto errors = [](const std::string& text) { return lines(read_scenario(text, catalog()).findings); };
+    CHECK(errors(kHead + "  - name:\n    set: { Body.level: 1 }\n").find("step name must be a non-empty text") != std::string::npos);
+    CHECK(errors(kHead + "  - name: null\n    set: { Body.level: 1 }\n").find("step name must be a non-empty text") != std::string::npos);
+    CHECK(errors(kHead + "  - name: [a]\n    set: { Body.level: 1 }\n").find("step name must be a non-empty text") != std::string::npos);
+    CHECK(errors(kHead + "  - name: { a: 1 }\n    set: { Body.level: 1 }\n").find("step name must be a non-empty text") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"\"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"   \"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"\u3000\"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"\u00a0\"\n    set: { Body.level: 1 }\n").find("must not be empty or whitespace-only") != std::string::npos);
+    CHECK(errors("vehicle_sil_scenario: 1\nparams: { blank: \"  \" }\nsteps:\n  - name: \"${blank}\"\n    set: { Body.level: 1 }\n")
+              .find("must not be empty or whitespace-only") != std::string::npos);
+    CHECK(errors("vehicle_sil_scenario: 1\nparams: { u3000: \"\u3000\" }\nsteps:\n  - name: \"${u3000}\"\n    set: { Body.level: 1 }\n")
+              .find("must not be empty or whitespace-only") != std::string::npos);
+    const Scenario okUnicodeWs = read(kHead + "  - name: \"a\u3000b\"\n    set: { Body.level: 1 }\n");
+    CHECK(okUnicodeWs.steps.at(0).name == "a\u3000b");
+    CHECK(errors(kHead + "  - name: \"a\\nb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"a\\tb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"a\\x7fb\"\n    set: { Body.level: 1 }\n").find("control character") != std::string::npos);
+    CHECK(errors(kHead + "  - name: \"bad\x80\"\n    set: { Body.level: 1 }\n").find("not UTF-8") != std::string::npos);
+    CHECK(errors(kHead + "  - name: a\n    name: b\n    set: { Body.level: 1 }\n").find("duplicate-key") != std::string::npos);
+    for (const char* bad : {"\"${missing}\"", "\"$${missing}\"", "\"${a+1}\"", "\"${}\"", "\"${unclosed\"", "\"${a${b}}\""})
+    {
+        CHECK(errors(kHead + "  - name: " + bad + "\n    set: { Body.level: 1 }\n").find("scenario-param") != std::string::npos);
+    }
+}
+
+TEST_CASE(scenario_step_and_dither_file_provenance_flows_through_runs)
+{
+    Scenario s = read(kHead + "  - name: direct\n    set: { Body.level: 10 }\n"
+                              "  - at_ms: 10\n    expect: { Body.level: 10 }\n");
+    s.steps[0].file = "scenarios/templates/init.yaml";
+    s.steps[0].line = 7;
+    s.steps[0].name = "通信確立";
+    s.steps[0].call_stack = {SourceFrame{"scenarios/load.yaml", 20, "初期化",
+                                         {SourceParam{"comms_timeout_ms", "50", false, ParamSource::TemplateCall}}}};
+    const ScenarioRun notRun = scenario_not_run(s);
+    CHECK(notRun.steps[0].file == "scenarios/templates/init.yaml");
+    CHECK(notRun.steps[0].name == "通信確立");
+    CHECK(notRun.steps[0].call_stack == s.steps[0].call_stack);
+    CHECK(notRun.steps[1].file.empty());
+
+    World world;
+    std::vector<ScenarioStepRun> observed;
+    world.on_step = [&](const ScenarioStepRun& st) { observed.push_back(st); };
+    const ScenarioRun run = world.run(s);
+    CHECK(run.steps[0].file == "scenarios/templates/init.yaml");
+    CHECK(run.steps[0].name == "通信確立");
+    CHECK(run.steps[0].call_stack == s.steps[0].call_stack);
+    CHECK(!observed.empty());
+    CHECK(observed[0].file == "scenarios/templates/init.yaml");
+    CHECK(observed[0].call_stack == s.steps[0].call_stack);
+
+    // Dither grid failure formats template file:line when ScenarioOverlay::file is non-empty.
+    Scenario ditherFail = read(kDitherHead + "end_ms: 80\n"
+                                             "inputs:\n"
+                                             "  Body.level: { dither: { square: { amplitude: 5, period_ms: 80, phase_deg: 180 } } }\n"
+                                             "steps:\n"
+                                             "  - at_ms: 0\n    set: { Body.level: 97 }\n"
+                                             "  - at_ms: 0\n    expect: { Body.level: 92 }\n");
+    ditherFail.inputs[0].file = "scenarios/templates/dither.yaml";
+    ditherFail.inputs[0].line = 5;
+    World wFail;
+    wFail.tick = 10ms;
+    const ScenarioRun rFail = wFail.run(ditherFail);
+    CHECK(rFail.status == ScenarioStatus::Failed);
+    CHECK(rFail.message.find("(scenarios/templates/dither.yaml:5)") != std::string::npos);
+
+    // ScenarioLineText::file and after_wait_file are populated for inputs and steps.
+    ScenarioOverlay ov;
+    ov.variable = 0;
+    ov.file = "scenarios/templates/dither.yaml";
+    ov.line = 12;
+    ov.text = "Body.level triangle";
+    Scenario lineScenario = read(kHead + "  - set: { Body.level: 10 }\n");
+    lineScenario.inputs.push_back(ov);
+    const std::vector<ScenarioLineText> inLines = scenario_inputs_text(lineScenario);
+    CHECK_EQ(inLines.size(), std::size_t{1});
+    CHECK(inLines[0].file == "scenarios/templates/dither.yaml");
+    CHECK(inLines[0].line == 12);
+}
