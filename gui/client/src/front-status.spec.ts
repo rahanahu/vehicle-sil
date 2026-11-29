@@ -289,7 +289,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'completed',
             ok: true,
@@ -315,7 +315,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'completed',
             ok: true,
@@ -469,7 +469,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'completed',
             ok: true,
@@ -524,7 +524,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'stopped',
             end: 'stopped',
             ok: true,
@@ -576,7 +576,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'incomplete',
             end: 'stopped',
             ok: false,
@@ -610,7 +610,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'check_failed',
             end: null,
             ok: false,
@@ -640,7 +640,7 @@ describe('the front door: status, clock, controls, and problem', () => {
           seq: 50,
           t_ms: 50,
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'failed',
             end: 'failed',
             ok: false,

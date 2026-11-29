@@ -433,7 +433,7 @@ Top-level keys:
 
 | Key | Value |
 |---|---|
-| `vehicle_sil_check` | Format version (currently 1) |
+| `vehicle_sil_check` | Format version (currently 2) |
 | `vehicle_sil` | The vehicle-sil version of `vehicle_sil_launch` |
 | `file` | The configuration file (as given in the argument) |
 | `result` | `"passed"`, `"failed"`, `"unreadable"`, `"usage"` |
@@ -452,7 +452,7 @@ Top-level keys:
 | `hot_eligibility` | Object `{ "eligible": bool, "reason": string\|null, "message": string\|null }` for `vehicle_sil_launch serve` (`reason` is `"usage"`, `"config-unreadable"`, `"fixed-registry"`, `"manual-participants"`, `"trace-enabled"`, or `null` when eligible) |
 
 - If `--variant` is missing or names no variant (`result` is `"usage"`), `variant` is `null`, `variants` gives the names you can choose from, `participants` and `networks` are empty, `scenario` is omitted, and `hot_eligibility.reason` is `"usage"`.
-- If `--scenario` names a multi-case scenario and `--case` (or `case` in a request file) is missing or names no case (`result` is `"usage"`, exit code 4), `check --json` evaluates `hot_eligibility` for the configuration before setting `usage`, keeps `participants`, `networks`, `commands`, `time_lock`, and `scenario` (`"case": null`, `cases`, `case_details`, `params`, `param_meta`, `missing_params`), and preserves previously collected configuration and scenario `findings` (errors, warnings, and notes) alongside the `usage` error (counts reflect all findings). Human-readable output stays concise.
+- If `--scenario` names a multi-case scenario and `--case` (or `case` in a request file) is missing or names no case (`result` is `"usage"`, exit code 4), `check --json` evaluates `hot_eligibility` for the configuration before setting `usage`, keeps `participants`, `networks`, `commands`, `time_lock`, and `scenario` (`"case": null`, `cases`, `params`, `param_meta`, `missing_params`), and preserves previously collected configuration and scenario `findings` (errors, warnings, and notes) alongside the `usage` error (counts reflect all findings). Human-readable output stays concise.
 - Each element of `params` has `name`, `value` (`true`/`false`, a number or a string) and `from` (`configuration` or `variant`).
 - If Check cannot resolve a run plan, the run timing fields are `null`. Without a specified stop time, `stop_at_ms` is `null`.
 
@@ -562,7 +562,7 @@ participants:
 <!-- vehicle_sil_launch check engine-alone.yaml --json -->
 ```json
 {
-  "vehicle_sil_check": 1,
+  "vehicle_sil_check": 2,
   "vehicle_sil": "<version>",
   "file": "engine-alone.yaml",
   "result": "failed",

@@ -707,12 +707,15 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
     if (report.run && report.run->scenario.result)
     {
         // Only with --scenario: a result without one is as it was before scenarios.
-        detail::write_scenario_json(w, "scenario", *report.run->scenario.result, report.run->scenario.timeline);
+        detail::write_scenario_json(w, "scenario", *report.run->scenario.result);
     }
-    else if (report.run && !report.run->scenario.timeline.empty())
+    if (report.run && !report.run->scenario.timeline.empty())
     {
-        // Only when a manual run wrote a timeline: existing run --json without --timeline is unchanged.
         w.string("timeline", report.run->scenario.timeline);
+    }
+    else
+    {
+        w.null("timeline");
     }
     w.end_object();
 }
@@ -760,8 +763,7 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     detail::write_call_stack_json(w, "call_stack", step.call_stack);
 }
 
-void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario,
-                                 const std::string& timeline)
+void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario)
 {
     w.begin_object(key);
     w.string("file", scenario.file);
@@ -810,16 +812,6 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     if (!scenario.params.empty())
     {
         write_params_json(w, "params", scenario.params);
-    }
-    // Empty for a scenario without a dither (ScenarioRun::has_dither).
-    write_scenario_lines_json(w, scenario.inputs, scenario.lines);
-    if (timeline.empty())
-    {
-        w.null("timeline"); // without --timeline
-    }
-    else
-    {
-        w.string("timeline", timeline);
     }
     w.end_object();
 }

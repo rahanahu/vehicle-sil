@@ -47,7 +47,7 @@ class FakeLauncher(Launcher):
         self.version = {
             "vehicle_sil_launch": 1,
             "vehicle_sil": __version__,
-            "formats": {"check": 1, "run": 2, "events": 4, "describe": 1, "test": 1,
+            "formats": {"check": 2, "run": 3, "events": 4, "describe": 1, "test": 1,
                         "timeline": 2, "connections": 1, "control_metrics": 1},
             "features": list(features),
         }
@@ -60,7 +60,7 @@ def default_check_result(config: str = "simple.yaml",
                          participants: Sequence[str] = ("Engine",)) -> dict:
     """Minimal valid `check --json` result that allows a run to start."""
     return {
-        "vehicle_sil_check": 1,
+        "vehicle_sil_check": 2,
         "vehicle_sil": __version__,
         "file": config,
         "result": "passed",
@@ -86,8 +86,8 @@ def default_check_result(config: str = "simple.yaml",
 
 
 _VERSION_FORMATS = {
-    "check": 1,
-    "run": 2,
+    "check": 2,
+    "run": 3,
     "events": 4,
     "describe": 1,
     "test": 1,

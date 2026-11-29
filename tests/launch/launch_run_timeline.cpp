@@ -64,11 +64,15 @@ void timeline(const Options& o)
     require(!contains(lf(without.standard_error), "timeline"), "no word of a timeline without --timeline:\n" + lf(without.standard_error));
     const Captured json = launch(o, with({"--json", "--timeline", "second.json"}), dir);
     expect_code(json, 0, "run --json --timeline");
-    require(contains(lf(json.standard_output), "\n    \"lines\": [],\n    \"timeline\": \"second.json\"\n  }\n}\n"),
-            "the result names the timeline, last in its scenario:\n" + lf(json.standard_output));
+    require(contains(lf(json.standard_output), "\n  },\n  \"timeline\": \"second.json\"\n}\n") &&
+                !contains(scenario_json(lf(json.standard_output)), "\"timeline\"") &&
+                !contains(scenario_json(lf(json.standard_output)), "\"inputs\"") &&
+                !contains(scenario_json(lf(json.standard_output)), "\"lines\""),
+            "the result names the timeline at top level and omits scenario.timeline/inputs/lines:\n" + lf(json.standard_output));
     const Captured jsonWithout = launch(o, with({"--json"}), dir);
-    require(contains(lf(jsonWithout.standard_output), "\n    \"lines\": [],\n    \"timeline\": null\n  }\n}\n"),
-            "the timeline of the result is null without --timeline:\n" + lf(jsonWithout.standard_output));
+    require(contains(lf(jsonWithout.standard_output), "\n  },\n  \"timeline\": null\n}\n") &&
+                !contains(scenario_json(lf(jsonWithout.standard_output)), "\"timeline\""),
+            "top-level timeline of the result is null without --timeline:\n" + lf(jsonWithout.standard_output));
     // The same run gives the same file: nothing of the wall clock is in it, also at a speed.
     expect_text(read_text(dir / "second.json"), file, "the timeline of a second run");
     expect_code(launch(o, with({"--speed", "4", "--timeline", "third.json"}), dir), 0, "run --speed 4 --timeline");
@@ -652,7 +656,7 @@ void timeline(const Options& o)
                     "manual run --record without --timeline JSON:\n" + lf(manualNoTlCli.standard_output));
 
             // Without --timeline, recording settings from --request pass (even with --strict) and emit
-            // Note request-record-unused, omitting top-level "timeline"; standalone check emits no such note.
+            // Note request-record-unused, with top-level "timeline": null; standalone check emits no such note.
             write_file(exDir / "req_rec_only.json",
                        "{\"vehicle_sil_run_request\": 1, \"record\": [\"Engine.engine.speed\"], "
                        "\"record_events\": true, \"record_can\": true}\n");
@@ -662,7 +666,7 @@ void timeline(const Options& o)
                 exDir);
             expect_code(manualNoTlReq, 0, "manual run --request with record without --timeline passes with Note");
             const std::string noTlReqOut = lf(manualNoTlReq.standard_output);
-            require(!contains(noTlReqOut, "\"timeline\"") &&
+            require(contains(noTlReqOut, "\n  \"timeline\": null\n}\n") &&
                         contains(noTlReqOut, "\"severity\": \"note\"") &&
                         contains(noTlReqOut, "\"code\": \"request-record-unused\"") &&
                         contains(noTlReqOut, "record, record_events, record_can in req_rec_only.json"),

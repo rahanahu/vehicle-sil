@@ -344,7 +344,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
                 ctx.ctrl_server.stop()
             wrote_manual_tl = ctx.write_manual_timeline(None if has_manual_wait else ctx.sim_ms)
             res_hold: dict = {
-                "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+                "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
                 "result": "stopped", "end": "stopped", "ok": True,
                 "simulation": "not_started" if has_manual_wait else "ended",
                 "interrupted_by": "stop command", "message": "stopped by command",
@@ -352,9 +352,8 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
                 "participants": result_participants(ctx.started_parts), "findings": [],
                 "timing": {"speed": ctx.speed, "time_step_ms": ctx.time_step_ms, "wall_ms": 100, "paused_ms": 50,
                            "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "sim_ms": ctx.sim_ms},
+                "timeline": ctx.timeline_file if wrote_manual_tl else None,
             }
-            if wrote_manual_tl:
-                res_hold["timeline"] = ctx.timeline_file
             emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result=res_hold))
             return True, (0 if ctx.once else None)
         if ctx.holding and cname == "pause":
@@ -435,11 +434,12 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
         if ctx.ctrl_server is not None:
             ctx.ctrl_server.stop()
         emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result={
-            "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+            "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "failed", "end": "failed", "ok": False, "simulation": "ended",
             "interrupted_by": None, "message": "The run failed: Dashboard exited with code 3",
             "errors": 1, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
             "participants": result_participants(ctx.started_parts), "findings": [f_err],
+            "timeline": None,
         }))
         return True, (1 if ctx.once else None)
     elif fault == "bad-lines":
@@ -501,11 +501,12 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
         ctx.emit_state("ended")
         ctx.sleepers.cleanup()
         emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=True, status=ctx.settle_run_status(ends=True), result={
-            "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+            "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
             "interrupted_by": None, "message": "The run reached its end without errors",
             "errors": 0, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
             "participants": result_participants(ctx.started_parts), "findings": [],
+            "timeline": None,
         }))
         os._exit(0)
     elif fault == "result-then-wait":
@@ -513,11 +514,12 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
         emit(ctx.next_ev("phase", run=ctx.run_id, phase="ended"))
         ctx.emit_state("ended")
         emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=True, status=ctx.settle_run_status(ends=True), result={
-            "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+            "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
             "interrupted_by": None, "message": "The run reached its end without errors",
             "errors": 0, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
             "participants": result_participants(ctx.started_parts), "findings": [],
+            "timeline": None,
         }))
         while True:
             cmd = ctx.cmd_queue.get()
@@ -583,7 +585,6 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                 sc_res: dict = {
                     "file": scenario, "name": sc_title, "status": "incomplete",
                     "over_at_ms": None, "end_ms": None,
-                    "timeline": ctx.timeline_file,
                     "steps": [
                         {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
                         {**s2, "status": "incomplete", "start_ms": 500, "at_ms": None, "end_ms": 500, "code": None, "message": None},
@@ -591,12 +592,12 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                     ],
                 }
                 emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result={
-                    "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+                    "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
                     "result": "stopped", "end": "stopped", "ok": True, "simulation": "ended",
                     "interrupted_by": "stop command", "message": "stopped by command",
                     "errors": 0, "warnings": 0, "notes": 0,
                     "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": [],
-                    "scenario": sc_res,
+                    "scenario": sc_res, "timeline": ctx.timeline_file,
                 }))
                 return True, (0 if ctx.once else None)
             if cname in ("pause", "resume", "step", "speed", "run_until"):
@@ -630,7 +631,6 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
         sc_res = {
             "file": scenario, "name": sc_title, "status": "failed",
             "over_at_ms": 500, "end_ms": None,
-            "timeline": ctx.timeline_file,
             "steps": [
                 {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
                 {**s2, "status": "failed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": "scenario-failed", "message": msg},
@@ -642,12 +642,12 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
         if ctx.chk_doc.get("scenario", {}).get("params"):
             sc_res["params"] = ctx.chk_doc["scenario"]["params"]
         emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result={
-            "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+            "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "failed", "end": "failed", "ok": False, "simulation": "ended",
             "interrupted_by": None, "message": f"The run failed: {msg}",
             "errors": 1, "warnings": 0, "notes": 0,
             "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": [f_sc],
-            "scenario": sc_res,
+            "scenario": sc_res, "timeline": ctx.timeline_file,
         }))
         return True, (1 if ctx.once else None)
 
@@ -703,7 +703,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
         ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
         ctx.ctrl_server.stop()
     res_stop: dict = {
-        "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+        "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
         "result": "stopped", "end": "stopped", "ok": True, "simulation": "ended",
         "interrupted_by": "stop command", "message": "stopped by command",
         "errors": 0, "warnings": len([f for f in res_findings if f["severity"] == "warning"]),
@@ -717,6 +717,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
             "slipped_ms": 200 if ctx.fault == "late" else 0,
             "sim_ms": ctx.sim_ms,
         },
+        "timeline": None,
     }
     if ctx.has_scenario:
         s1, s2, s3 = _scenario_step_meta("fails" in str(ctx.scenario or ""))
@@ -725,7 +726,6 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
             "status": "passed" if ctx.handed_over else "incomplete",
             "over_at_ms": ctx.scenario_over_at_ms if ctx.handed_over else None,
             "end_ms": None,
-            "timeline": ctx.timeline_file,
             "steps": [
                 {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
                 {**s2, "status": "passed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": None, "message": None},
@@ -736,6 +736,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
             res_stop["scenario"]["case"] = ctx.req_dict["case"]
         if ctx.chk_doc.get("scenario", {}).get("params"):
             res_stop["scenario"]["params"] = ctx.chk_doc["scenario"]["params"]
+        res_stop["timeline"] = ctx.timeline_file
     elif ctx.write_manual_timeline(ctx.sim_ms):
         res_stop["timeline"] = ctx.timeline_file
     emit(ctx.next_ev("result", run=ctx.run_id, launcher_ends=ctx.once, status=ctx.settle_run_status(), result=res_stop))
@@ -779,7 +780,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
         ctx.ctrl_server.set_time(ctx.sim_ms, False, running=False, ended=True)
         ctx.ctrl_server.stop()
     res_obj: dict = {
-        "vehicle_sil_run": 2, "vehicle_sil": version(), "file": ctx.cfg,
+        "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
         "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
         "interrupted_by": None, "message": "The run reached its end without errors",
         "errors": 0, "warnings": len(end_findings), "notes": 0,
@@ -788,6 +789,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
             "speed": ctx.speed, "time_step_ms": ctx.time_step_ms, "wall_ms": 1000,
             "paused_ms": ctx.paused_ms_total, "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "sim_ms": ctx.sim_ms,
         },
+        "timeline": None,
     }
     if ctx.has_scenario:
         s1, s2, s3 = _scenario_step_meta("fails" in str(ctx.scenario or ""))
@@ -795,7 +797,6 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
             "file": ctx.scenario, "name": ctx.chk_doc.get("scenario", {}).get("name") or "throttle up", "status": "passed",
             "over_at_ms": ctx.scenario_over_at_ms if ctx.handed_over else ctx.sim_ms,
             "end_ms": None,
-            "timeline": ctx.timeline_file,
             "steps": [
                 {**s1, "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None},
                 {**s2, "status": "passed", "start_ms": 500, "at_ms": 500, "end_ms": 500, "code": None, "message": None},
@@ -807,6 +808,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
         if ctx.chk_doc.get("scenario", {}).get("params"):
             sc_pass["params"] = ctx.chk_doc["scenario"]["params"]
         res_obj["scenario"] = sc_pass
+        res_obj["timeline"] = ctx.timeline_file
     elif ctx.write_manual_timeline(ctx.sim_ms):
         res_obj["timeline"] = ctx.timeline_file
     if ctx.fault == "large-result":

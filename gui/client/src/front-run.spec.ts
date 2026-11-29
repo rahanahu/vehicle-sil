@@ -418,7 +418,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       });
       checkReq.flush({
         check: {
-          vehicle_sil_check: 1,
+          vehicle_sil_check: 2,
           file: 'sim.yaml',
           result: 'passed',
           errors: 0,

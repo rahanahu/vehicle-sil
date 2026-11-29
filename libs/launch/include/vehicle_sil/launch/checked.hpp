@@ -18,7 +18,7 @@ namespace vehicle_sil::launch {
 struct RunRequest; // request.hpp
 
 /// The version of the JSON that format_json() writes (its "vehicle_sil_check" key).
-inline constexpr int kCheckFormat = 1;
+inline constexpr int kCheckFormat = 2;
 
 /// Whether a checked configuration can run inside the resident launcher.
 struct HotEligibility

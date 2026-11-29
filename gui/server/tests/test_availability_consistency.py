@@ -191,7 +191,7 @@ def test_cold_mode_projects_external_stop_skips_redundant_writes_and_preserves_p
                 stop={"requests": 0, "by": None},
                 allowed={},
             )
-            run2.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "end": "completed", "ok": True})
+            run2.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "end": "completed", "ok": True})
             _, sess_post = await app.client.get("api/session")
             assert sess_post["allowed"]["stop"]["ok"] is True
             assert sess_post["allowed"]["force"]["ok"] is True
@@ -247,7 +247,7 @@ def test_hot_can_send_turns_false_immediately_on_result_while_cold_stays_true(tm
             "seq": 5,
             "t_ms": 100,
             "run": "run-hot-1",
-            "result": {"vehicle_sil_run": 2, "result": "passed", "ok": True},
+            "result": {"vehicle_sil_run": 3, "result": "passed", "ok": True},
             "status": {
                 "instance": "inst-hot",
                 "status_rev": 2,
@@ -287,7 +287,7 @@ def test_hot_can_send_turns_false_immediately_on_result_while_cold_stays_true(tm
             "seq": 5,
             "t_ms": 100,
             "run": "run-cold-1",
-            "result": {"vehicle_sil_run": 2, "result": "passed", "ok": True},
+            "result": {"vehicle_sil_run": 3, "result": "passed", "ok": True},
             "status": {
                 "instance": "inst-cold",
                 "status_rev": 2,

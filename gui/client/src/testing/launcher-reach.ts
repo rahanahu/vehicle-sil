@@ -50,11 +50,9 @@ export const PASSED_THROUGH: readonly string[] = [
   // connected (empty without --connect); screens read them from raw
   'run result: participants[].for_network',
   'run result: outside',
-  'run result: scenario.inputs',
-  'run result: scenario.lines',
   // The file of --timeline as the launcher was given it (the GUI server's temporary file): screens use the summary's
   // top-level timeline_url instead
-  'run result: scenario.timeline',
+  'run result: timeline',
   // Events v4 persistent serve envelope fields passed through in raw on launcher events
   'event check: run',
   'event command: run',

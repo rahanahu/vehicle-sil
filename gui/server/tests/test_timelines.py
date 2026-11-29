@@ -50,7 +50,8 @@ def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: 
         async def talk(c: Client) -> None:
             session, run_start = await run_to_end(c, {"file": "simulation.yaml", "scenario": FAIL})
             assert "timeline" not in run_start
-            path = Path(session["result"]["scenario"]["timeline"])
+            assert "timeline" not in session["result"]["scenario"]
+            path = Path(session["result"]["timeline"])
             assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
             where.append(path.parent)
             assert "timeline_url" not in session["scenario"]

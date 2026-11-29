@@ -41,7 +41,6 @@ SCENARIO_STEP_FIELDS = (
 MAX_CALL_STACK_FRAMES = 64
 MAX_CALL_STACK_PARAMS = 256
 MAX_SCENARIO_PARAMS = 256
-MAX_PARAM_VALUES = 256
 # The summary's `variables` of a run without any (variables.Variables.summary makes the others).
 NO_VARIABLES = {"state": "off", "reason": None, "peers": [], "peers_omitted": 0, "variables_omitted": 0,
                 "operations": [], "operations_from_seq": 0, "operations_open_omitted": 0}
@@ -306,43 +305,10 @@ def sanitize_scenario_params(raw: object, message_chars: int) -> list[dict[str, 
             "value": kept_val,
             "from": cut_text(clean_utf8(from_val), message_chars),
         }
-        if isinstance(item.get("type"), str):
-            entry["type"] = cut_text(clean_utf8(item["type"]), message_chars)
-        if isinstance(item.get("values"), list):
-            vals = [
-                cut_text(clean_utf8(v), message_chars)
-                for v in item["values"][: MAX_PARAM_VALUES]
-                if isinstance(v, str)
-            ]
-            if vals:
-                entry["values"] = vals
-        if isinstance(item.get("description"), str):
-            entry["description"] = cut_text(clean_utf8(item["description"]), message_chars)
         kept.append(entry)
         if len(kept) >= MAX_SCENARIO_PARAMS:
             break
     return kept
-
-
-def merge_scenario_params(
-    current: list[dict[str, Any]] | None,
-    incoming: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    if not current:
-        return incoming
-    prev_by_name = {p["name"]: p for p in current}
-    merged: list[dict[str, Any]] = []
-    for entry in incoming:
-        prev = prev_by_name.get(entry["name"])
-        if prev is None:
-            merged.append(entry)
-            continue
-        out = dict(entry)
-        for meta_key in ("type", "values", "description"):
-            if meta_key not in out and meta_key in prev:
-                out[meta_key] = prev[meta_key]
-        merged.append(out)
-    return merged
 
 
 def build_scenario_summary(

@@ -29,7 +29,6 @@ from .session_projection import (
     MAX_CALL_STACK_FRAMES,
     MAX_CALL_STACK_PARAMS,
     MAX_COUNT,
-    MAX_PARAM_VALUES,
     MAX_SCENARIO_PARAMS,
     NO_VARIABLES,
     SCENARIO_STEP_FIELDS,
@@ -52,7 +51,6 @@ from .session_projection import (
     is_count as _is_count,
     is_int as _is_int,
     json_size as _size,
-    merge_scenario_params,
     now_iso,
     sanitize_call_stack,
     sanitize_scenario_params,
@@ -67,7 +65,6 @@ __all__ = [
     "MAX_CALL_STACK_FRAMES",
     "MAX_CALL_STACK_PARAMS",
     "MAX_COUNT",
-    "MAX_PARAM_VALUES",
     "MAX_SCENARIO_PARAMS",
     "NO_VARIABLES",
     "SCENARIO_STEP_FIELDS",
@@ -456,9 +453,6 @@ class Session:
     def _keep_scenario_params(self, raw: object) -> list[dict[str, Any]] | None:
         return sanitize_scenario_params(raw, self.limits.message_chars)
 
-    def _merge_scenario_params(self, incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return merge_scenario_params(self.scenario_params, incoming)
-
     def _scenario_of_check(self, check: dict) -> None:
         found = check.get("scenario")
         if self.scenario is None or not isinstance(found, dict):
@@ -492,7 +486,7 @@ class Session:
         if "params" in found:
             params = self._keep_scenario_params(found.get("params"))
             if params is not None:
-                self.scenario_params = self._merge_scenario_params(params)
+                self.scenario_params = params
         steps = found.get("steps")
         if isinstance(steps, list):
             for step in steps:

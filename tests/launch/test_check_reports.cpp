@@ -319,7 +319,7 @@ TEST_CASE(the_json_report_has_every_key_in_a_fixed_order)
     r.participants[1].ecu->variables_reported = true;
     const std::string v = version();
     check_text(format_json(r), R"({
-  "vehicle_sil_check": 1,
+  "vehicle_sil_check": 2,
   "vehicle_sil": ")" + v + R"(",
   "file": "dir/simulation.yaml",
   "result": "failed",
@@ -565,7 +565,7 @@ TEST_CASE(the_json_report_of_a_file_that_cannot_be_read)
     r.file = "x.yaml";
     r.findings = {Finding{Severity::Error, "file", "the file does not exist: check the path", 0, "", ""}};
     check_text(format_json(r), R"({
-  "vehicle_sil_check": 1,
+  "vehicle_sil_check": 2,
   "vehicle_sil": ")" + std::string(version()) +
                                    R"(",
   "file": "x.yaml",
@@ -1556,7 +1556,8 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
     CHECK(missingJson.find("\"eligible\": true") != std::string::npos);
     CHECK(missingJson.find("\"name\": \"Engine\"") != std::string::npos);
     CHECK(missingJson.find("\"case\": null") != std::string::npos);
-    CHECK(missingJson.find("\"case_details\": [") != std::string::npos);
+    CHECK(missingJson.find("\"cases\": [\n      {\n        \"name\": \"無負荷\",\n        \"only\": null\n      },") != std::string::npos);
+    CHECK(missingJson.find("\"case_details\"") == std::string::npos);
     // Human-readable text output stays concise on usage (does not dump participant/scenario tables),
     // while preserving the prior executable error alongside the usage error.
     const std::string missingText = format_text(missingCase);
@@ -1907,14 +1908,21 @@ TEST_CASE(check_json_emits_param_metadata_case_details_missing_params_and_hex_in
     CHECK(json.find("\"value\": \"0x1F\"") == std::string::npos);
     // CLI --param tag=123 bound to type: string is emitted as string "123".
     CHECK(json.find("\"value\": \"123\"") != std::string::npos);
-    // Template parameter metadata fields.
-    CHECK(json.find("\"type\": \"integer\"") != std::string::npos);
-    CHECK(json.find("\"values\": [") != std::string::npos);
-    CHECK(json.find("\"description\": \"Target level\"") != std::string::npos);
-    // case_details with per-case only / null.
-    CHECK(json.find("\"case_details\": [") != std::string::npos);
-    CHECK(json.find("\"name\": \"hex_case\"") != std::string::npos);
-    CHECK(json.find("\"only\": null") != std::string::npos);
+    // scenario.params[] contains only {name, value, from}; type/values/description live solely in param_meta[].
+    const auto paramsPos = json.find("\"params\": [");
+    const auto paramMetaPos = json.find("\"param_meta\": [");
+    CHECK(paramsPos != std::string::npos && paramMetaPos != std::string::npos && paramsPos < paramMetaPos);
+    const std::string paramsSection = json.substr(paramsPos, paramMetaPos - paramsPos);
+    CHECK(paramsSection.find("\"type\":") == std::string::npos);
+    CHECK(paramsSection.find("\"values\":") == std::string::npos);
+    CHECK(paramsSection.find("\"description\":") == std::string::npos);
+    const std::string paramMetaSection = json.substr(paramMetaPos);
+    CHECK(paramMetaSection.find("\"type\": \"integer\"") != std::string::npos);
+    CHECK(paramMetaSection.find("\"values\": [") != std::string::npos);
+    CHECK(paramMetaSection.find("\"description\": \"Target level\"") != std::string::npos);
+    // Unified cases array with per-case {name, only} (case_details removed in check v2).
+    CHECK(json.find("\"case_details\"") == std::string::npos);
+    CHECK(json.find("\"cases\": [\n      {\n        \"name\": \"hex_case\",\n        \"only\": [\n          \"small\"\n        ]\n      },\n      {\n        \"name\": \"other_case\",\n        \"only\": null\n      }\n    ],") != std::string::npos);
     CHECK(json.find("\"missing_params\":") == std::string::npos);
 
     // Missing parameter in a caseless scenario surfaces missing_params in check --json.

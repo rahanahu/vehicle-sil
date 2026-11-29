@@ -553,8 +553,7 @@ void detail::write_param_scalar(vehicle_sil::json::JsonWriter& w, std::string_vi
     }
 }
 
-void detail::write_params_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<config::ParamValue>& params,
-                               const std::vector<scenario::ScenarioParamMeta>* meta)
+void detail::write_params_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::vector<config::ParamValue>& params)
 {
     w.begin_array(key);
     for (const config::ParamValue& param : params)
@@ -563,31 +562,6 @@ void detail::write_params_json(vehicle_sil::json::JsonWriter& w, std::string_vie
         w.string("name", param.name);
         write_param_scalar(w, "value", param.text, param.quoted);
         w.string("from", config::param_source_name(param.source));
-        if (meta != nullptr)
-        {
-            const auto it = std::find_if(meta->begin(), meta->end(),
-                                         [&](const scenario::ScenarioParamMeta& m) { return m.name == param.name; });
-            if (it != meta->end())
-            {
-                if (!it->type.empty())
-                {
-                    w.string("type", it->type);
-                }
-                if (!it->values.empty())
-                {
-                    w.begin_array("values");
-                    for (const std::string& v : it->values)
-                    {
-                        w.string({}, v);
-                    }
-                    w.end_array();
-                }
-                if (!it->description.empty())
-                {
-                    w.string("description", it->description);
-                }
-            }
-        }
         w.end_object();
     }
     w.end_array();
@@ -965,26 +939,18 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
         w.begin_object("scenario");
         w.string("file", scenario->file);
         optional_text("name", scenario->name);
+        const bool has_cases = !scenario->case_details.empty() || !scenario->cases.empty();
         if (!scenario->case_name.empty())
         {
             w.string("case", scenario->case_name);
         }
-        else if (!scenario->cases.empty())
+        else if (has_cases)
         {
             w.null("case");
         }
-        if (!scenario->cases.empty())
-        {
-            w.begin_array("cases");
-            for (const std::string& c : scenario->cases)
-            {
-                w.string({}, c);
-            }
-            w.end_array();
-        }
         if (!scenario->case_details.empty())
         {
-            w.begin_array("case_details");
+            w.begin_array("cases");
             for (const scenario::ScenarioCaseDetail& detail : scenario->case_details)
             {
                 w.begin_object();
@@ -1006,6 +972,18 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
             }
             w.end_array();
         }
+        else if (!scenario->cases.empty())
+        {
+            w.begin_array("cases");
+            for (const std::string& c : scenario->cases)
+            {
+                w.begin_object();
+                w.string("name", c);
+                w.null("only");
+                w.end_object();
+            }
+            w.end_array();
+        }
         w.integer("steps", static_cast<std::int64_t>(scenario->steps));
         // Each only if the scenario has it.
         if (scenario->only)
@@ -1019,7 +997,7 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
         }
         if (!scenario->params.empty())
         {
-            write_params_json(w, "params", scenario->params, &scenario->param_meta);
+            write_params_json(w, "params", scenario->params);
         }
         if (!scenario->param_meta.empty())
         {

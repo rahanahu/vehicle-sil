@@ -448,7 +448,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         "operations_open_omitted": 0,
     }
     check_payload = {
-        "vehicle_sil_check": 1, "vehicle_sil": "0.1.0", "file": "simulation.yaml", "result": "passed",
+        "vehicle_sil_check": 2, "vehicle_sil": "0.1.0", "file": "simulation.yaml", "result": "passed",
         "strict": False, "errors": 0, "warnings": 0, "notes": 0, "stop_at_ms": None, "time_step_ms": 5,
         "participants": [], "networks": [], "findings": [], "scenario": None,
     }
@@ -474,7 +474,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             "initial_file": None,
             "launcher": {"path": "/path/to/vehicle_sil_launch", "usable": True, "problems": [],
                          "version": {"vehicle_sil_launch": 1, "vehicle_sil": "0.1.0",
-                                     "formats": {"check": 1, "run": 2, "events": 4}, "features": ["events"]}},
+                                     "formats": {"check": 2, "run": 3, "events": 4}, "features": ["events"]}},
             "variables": {"available": True, "reason": None},
             "limits": {
                 "log_lines_per_source": 2000, "check_timeout_s": 120, "speed_min": 1e-6, "speed_max": 1000000.0,
@@ -902,7 +902,11 @@ def test_scenario_provenance_and_case_contracts() -> None:
             "file": "scenarios/cases.yaml",
             "name": "load cases",
             "case": "定格",
-            "cases": ["無負荷", "定格", "上限直前"],
+            "cases": [
+                {"name": "無負荷", "only": None},
+                {"name": "定格", "only": ["medium"]},
+                {"name": "上限直前", "only": None},
+            ],
             "steps": 3,
             "only": ["medium"],
             "params": [{"name": "target_throttle", "value": 50, "from": "case"}],
@@ -913,7 +917,11 @@ def test_scenario_provenance_and_case_contracts() -> None:
     })
     assert chk.scenario is not None
     assert chk.scenario.case == "定格"
-    assert chk.scenario.cases == ["無負荷", "定格", "上限直前"]
+    assert [(c.name, c.only) for c in (chk.scenario.cases or [])] == [
+        ("無負荷", None),
+        ("定格", ["medium"]),
+        ("上限直前", None),
+    ]
     assert chk.scenario.params is not None and chk.scenario.params[0].from_ == "case"
 
     # 4. Session.summary() + Session.message() validation with template call_stack & case

@@ -31,7 +31,7 @@ namespace vehicle_sil::launch {
 struct ExecutionStatus;
 
 /// The version of the JSON that format_run_json() writes (its "vehicle_sil_run" key).
-inline constexpr int kRunFormat = 2;
+inline constexpr int kRunFormat = 3;
 
 /// The exit code of a run that was interrupted (a signal, a console event, or the program that ran
 /// the launcher went away: its input ended or its output closed): 128 + SIGINT, as shells report

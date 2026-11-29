@@ -1418,7 +1418,8 @@ TEST_CASE(serve_rejects_multi_case_scenario_intent_without_case)
     CHECK(res->raw.find("low, high") != std::string::npos);
     // Preserved check metadata on multi-case usage: case is null, cases and participants are kept.
     CHECK(res->raw.find(R"("case":null)") != std::string::npos);
-    CHECK(res->raw.find(R"("cases":["low","high"])") != std::string::npos);
+    CHECK(res->raw.find(R"("cases":[{"name":"low","only":null},{"name":"high","only":null}])") != std::string::npos);
+    CHECK(res->raw.find(R"("case_details")") == std::string::npos);
     CHECK(res->raw.find(R"("eligible":true)") != std::string::npos);
 }
 

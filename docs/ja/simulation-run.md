@@ -1187,7 +1187,7 @@ passed: 0 errors, 1 warning, 1 note
 
 | キー | 値 |
 |---|---|
-| `vehicle_sil_run` | 形式のバージョン（今は 2） |
+| `vehicle_sil_run` | 形式のバージョン（今は 3） |
 | `vehicle_sil` | `vehicle_sil_launch` の vehicle-sil のバージョン |
 | `file` | 設定ファイル（引数に書いたとおり） |
 | `result` | `"passed"`、`"stopped"`、`"incomplete"`、`"failed"`、`"interrupted"`、`"check_failed"`（照合のエラーで何も起動しなかった）、`"unreadable"`、`"setup_failed"`、`"usage"`（[終了コード](#終了コード)を参照） |
@@ -1204,8 +1204,9 @@ passed: 0 errors, 1 warning, 1 note
 | `findings[]` | 実行の指摘（照合の `findings[]` と同じ形） |
 | `check` | 照合の結果（`check --json` と同じオブジェクト） |
 | `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
+| `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
 
-選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`）があります。どちらの `scenario` にも `inputs[]`（`inputs` に宣言した揺れ）と `lines[]`（文面が入力に置くものの一覧）があります。`dither` のないシナリオでは空で、シナリオを読めなかったときは `null` です。
+選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
 
 `simulation` の値:
 
@@ -1217,7 +1218,7 @@ passed: 0 errors, 1 warning, 1 note
 | `"interrupted"` | 止める要求（Ctrl+C、`stop` コマンドなど）で止めた（どの種類かは `end`） |
 | `"not_started"` | 始まらなかった |
 
-`--scenario` を付けた実行で、`"ended"` がどちらの意味かを見分けるには、`scenario.status` を見ます。`"passed"` か `"failed"` なら、シナリオが終わって止めた実行です（`after_scenario: "pause"` で引き継いだ後は、`scenario.status` はすでに `"passed"` になっているため、後から participant が終了させたときは `"passed"`、停止コマンドで止めたときは `incomplete`（終了コード 5）ではなく `"stopped"`（終了コード 0）になります）。飛ばした手順があれば、`scenario.skipped_steps` にその数があります（`status` は `"passed"` のまま）。飛ばした手順の `at_ms` は null です。`--timeline` を付けた実行では、`scenario.timeline` に、時間の軸のファイルの名前（引数のとおり）があります。付けなければ `null` です（[シナリオの実行を時間の軸で記録する](#シナリオの実行を時間の軸で記録する--timeline)）。
+`--scenario` を付けた実行で、`"ended"` がどちらの意味かを見分けるには、`scenario.status` を見ます。`"passed"` か `"failed"` なら、シナリオが終わって止めた実行です（`after_scenario: "pause"` で引き継いだ後は、`scenario.status` はすでに `"passed"` になっているため、後から participant が終了させたときは `"passed"`、停止コマンドで止めたときは `incomplete`（終了コード 5）ではなく `"stopped"`（終了コード 0）になります）。飛ばした手順があれば、`scenario.skipped_steps` にその数があります（`status` は `"passed"` のまま）。飛ばした手順の `at_ms` は null です。`--timeline` を付けた実行では、最上位の `timeline` に時間の軸のファイルの名前（引数のとおり）があります。付けなければ `null` です（[シナリオの実行を時間の軸で記録する](#シナリオの実行を時間の軸で記録する--timeline)）。
 
 `participants[]` のキー:
 
@@ -1310,7 +1311,7 @@ passed: 0 errors, 1 warning, 1 note
 <!-- vehicle_sil_launch run simulation.yaml --json -->
 ```json
 {
-  "vehicle_sil_run": 2,
+  "vehicle_sil_run": 3,
   "vehicle_sil": "<version>",
   "file": "simulation.yaml",
   "result": "passed",
@@ -1417,7 +1418,7 @@ passed: 0 errors, 1 warning, 1 note
   },
   "findings": [],
   "check": {
-    "vehicle_sil_check": 1,
+    "vehicle_sil_check": 2,
     "vehicle_sil": "<version>",
     "file": "simulation.yaml",
     "result": "passed",
@@ -1614,7 +1615,8 @@ passed: 0 errors, 1 warning, 1 note
       "reason": null,
       "message": null
     }
-  }
+  },
+  "timeline": null
 }
 ```
 
@@ -1628,7 +1630,7 @@ passed: 0 errors, 1 warning, 1 note
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
 ```
 
-- ファイルは実行の後に書き、標準エラーに `[vehicle_sil_launch] timeline: <file>` の 1 行を出します（`serve [--once]` では `log` のイベント）。`run --json` と `serve [--once]` の結果では、シナリオ実行の `scenario.timeline` にファイルの名前（引数のとおり、`--timeline` がなければ `null`）が入り、手動実行でタイムラインを書いたときは最上位の `timeline` にファイルの名前が入ります（それ以外は省略）。**`--timeline` を付けない実行の出力は、ほかに何も変わりません。**
+- ファイルは実行の後に書き、標準エラーに `[vehicle_sil_launch] timeline: <file>` の 1 行を出します（`serve [--once]` では `log` のイベント）。`run --json` と `serve [--once]` の結果では、`--scenario` の有無にかかわらず最上位の `timeline` にファイルの名前（引数のとおり、`--timeline` がなければ `null`）が入ります。**`--timeline` を付けない実行の出力は、ほかに何も変わりません。**
 - ファイルは、何かを起動する前に開きます（ディレクトリがなければ作ります）。開けなければエラー `setup`（終了コード 3）で、何も起動しません。実行の後に書けなかったとき（ディスクがいっぱい、など）は、エラー `timeline-write` です。シナリオの結果（`scenario.status`）は変わりませんが、エラーの指摘なので、シナリオが通っていても実行は失敗です（終了コード 1）。
 - 上限で点・ECU イベント・CAN フレームを捨てたとき（または仮想時刻のない CAN フレームを破棄したとき）は、`timeline:` の行に捨てた件数を足し、注記 `timeline-limit` を出します（下の「上限」。終了コードは変わりません）。
 - 実行が通っても、失敗しても、途中で終わっても書きます。照合のエラーで何も起動しなかったときは書きません。

@@ -55,7 +55,7 @@ PARTICIPANT_KEYS = (
     "control_link",
 )
 FINDING_KEYS = ("severity", "code", "participant", "network", "message", "detail")
-SCENARIO_KEYS = ("name", "status", "over_at_ms", "steps", "inputs", "lines")
+SCENARIO_KEYS = ("name", "status", "over_at_ms", "steps")
 TIMELINE_KEYS = (
     "vehicle_sil_timeline",
     "variant",

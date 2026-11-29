@@ -670,7 +670,7 @@ describe('applyEvents', () => {
     const steps = [step(1, 'passed'), step(2, 'failed'), step(3, 'not_run')];
     const result = {
       ...(summary().result ?? {}),
-      vehicle_sil_run: 2,
+      vehicle_sil_run: 3,
       result: 'failed',
       end: 'completed',
       ok: false,
@@ -1496,7 +1496,7 @@ describe('addProblem', () => {
         {
           event: 'result',
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'stopped',
             ok: true,
@@ -1686,7 +1686,7 @@ describe('addProblem', () => {
         {
           event: 'result',
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'incomplete',
             end: 'stopped',
             ok: false,
@@ -1786,7 +1786,7 @@ describe('addProblem', () => {
         {
           event: 'result',
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'completed',
             ok: true,
@@ -1816,7 +1816,7 @@ describe('addProblem', () => {
     expect(ended.scenario?.steps[0]?.call_stack).toEqual(callStack);
   });
 
-  it('preserves session.intent and merges scenario.params metadata from check into result', () => {
+  it('preserves session.intent and tracks scenario.params across check and result', () => {
     const initial = sessionFromSummary(
       summary({
         file: 'sub/simulation.yaml',
@@ -1892,15 +1892,25 @@ describe('addProblem', () => {
                 name: 'target_rpm',
                 value: 1200,
                 from: 'cli',
-                type: 'integer',
-                description: 'target rpm',
               },
               {
                 name: 'mode',
                 value: 'eco',
                 from: 'default',
+              },
+            ],
+            param_meta: [
+              {
+                name: 'target_rpm',
+                type: 'integer',
+                values: null,
+                description: 'target rpm',
+              },
+              {
+                name: 'mode',
                 type: 'enum',
                 values: ['eco', 'sport'],
+                description: null,
               },
             ],
           },
@@ -1912,15 +1922,11 @@ describe('addProblem', () => {
         name: 'target_rpm',
         value: 1200,
         from: 'cli',
-        type: 'integer',
-        description: 'target rpm',
       },
       {
         name: 'mode',
         value: 'eco',
         from: 'default',
-        type: 'enum',
-        values: ['eco', 'sport'],
       },
     ]);
 
@@ -1930,7 +1936,7 @@ describe('addProblem', () => {
         {
           event: 'result',
           result: {
-            vehicle_sil_run: 2,
+            vehicle_sil_run: 3,
             result: 'passed',
             end: 'completed',
             ok: true,
@@ -1953,17 +1959,11 @@ describe('addProblem', () => {
                   name: 'target_rpm',
                   value: 1200,
                   from: 'cli',
-                  type: null,
-                  values: null,
-                  description: null,
                 },
                 {
                   name: 'mode',
                   value: 'eco',
                   from: 'default',
-                  type: null,
-                  values: null,
-                  description: null,
                 },
               ],
               status: 'passed',
@@ -1979,17 +1979,11 @@ describe('addProblem', () => {
         name: 'target_rpm',
         value: 1200,
         from: 'cli',
-        type: 'integer',
-        values: null,
-        description: 'target rpm',
       },
       {
         name: 'mode',
         value: 'eco',
         from: 'default',
-        type: 'enum',
-        values: ['eco', 'sport'],
-        description: null,
       },
     ]);
 

@@ -432,7 +432,7 @@ function makeStandardCheck(opts?: {
     },
   ];
   return {
-    vehicle_sil_check: 1,
+    vehicle_sil_check: 2,
     vehicle_sil: '<version>',
     file,
     file_sha256: CONFIG_STAMP,
@@ -578,13 +578,14 @@ function makeRunResult(opts?: {
   check?: JsonObject | null;
   scenario?: JsonObject | null;
   withTraffic?: boolean;
+  timeline?: string | null;
 }): JsonObject {
   const file = opts?.file ?? 'simulation.yaml';
   const result = opts?.result ?? 'passed';
   const ok = opts?.ok ?? result === 'passed';
   const findings = opts?.findings ?? [];
   const res: JsonObject = {
-    vehicle_sil_run: 2,
+    vehicle_sil_run: 3,
     vehicle_sil: '<version>',
     file,
     result,
@@ -613,6 +614,7 @@ function makeRunResult(opts?: {
         ? opts.check
         : makeStandardCheck({ file, stopAtMs: opts?.stopAtMs ?? 1000 }),
     scenario: opts?.scenario ?? null,
+    timeline: opts?.timeline ?? null,
   };
   if (opts?.withTraffic) {
     res['traffic'] = {
@@ -1264,11 +1266,9 @@ export function buildProtocolExamples(): Map<string, unknown> {
       status: 'failed',
       over_at_ms: 101,
       end_ms: null,
-      inputs: ['Engine.engine.demand'],
-      lines: [5, 7, 9],
-      timeline: '/path/to/vehicle-sil-gui-timelines/run.timeline.json',
       steps: scenarioRunSteps,
     },
+    timeline: '/path/to/vehicle-sil-gui-timelines/run.timeline.json',
   });
 
   const controlTroubleCheck = makeStandardCheck({
@@ -1338,8 +1338,8 @@ export function buildProtocolExamples(): Map<string, unknown> {
             vehicle_sil_launch: 1,
             vehicle_sil: '<version>',
             formats: {
-              check: 1,
-              run: 2,
+              check: 2,
+              run: 3,
               events: 4,
               describe: 1,
               test: 1,
@@ -3006,7 +3006,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
               ],
               findingsOmitted: 1800,
               result: {
-                vehicle_sil_run: 2,
+                vehicle_sil_run: 3,
                 vehicle_sil: '<version>',
                 file: 'large-result.yaml',
                 result: 'passed',

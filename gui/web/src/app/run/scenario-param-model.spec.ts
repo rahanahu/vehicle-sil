@@ -39,7 +39,13 @@ describe('scenario-param-model', () => {
             result: 'usage',
             variant: 'small',
             variants: ['small', 'big'],
-            scenario: { file: 'scenarios/a.yaml', name: null, case: null, cases: ['c1'], steps: 0 },
+            scenario: {
+              file: 'scenarios/a.yaml',
+              name: null,
+              case: null,
+              cases: [{ name: 'c1', only: null }],
+              steps: 0,
+            },
           }),
         ),
       ).toBe('case');
@@ -58,8 +64,7 @@ describe('scenario-param-model', () => {
         file: 'scenarios/cases.yaml',
         name: null,
         steps: 0,
-        cases: ['all', 'big_only', 'small_or_quiet'],
-        case_details: [
+        cases: [
           { name: 'all', only: null },
           { name: 'big_only', only: ['big'] },
           { name: 'small_or_quiet', only: ['small', 'quiet'] },
@@ -129,19 +134,15 @@ describe('scenario-param-model', () => {
         name: null,
         steps: 2,
         params: [
-          { name: 'throttle', value: 50, from: 'case', type: 'integer' },
-          {
-            name: 'mode',
-            value: 'eco',
-            from: 'scenario',
-            type: 'string',
-            values: ['eco', 'sport'],
-          },
-          { name: 'flag', value: true, from: 'variant', type: 'boolean' },
+          { name: 'throttle', value: 50, from: 'case' },
+          { name: 'mode', value: 'eco', from: 'scenario' },
+          { name: 'flag', value: true, from: 'variant' },
         ],
         param_meta: [
           { name: 'req_code', type: 'string', description: 'required tag' },
           { name: 'throttle', type: 'integer' },
+          { name: 'mode', type: 'string', values: ['eco', 'sport'] },
+          { name: 'flag', type: 'boolean' },
         ],
         missing_params: ['req_code'],
       };
@@ -174,20 +175,12 @@ describe('scenario-param-model', () => {
         name: null,
         steps: 1,
         params: [
-          {
-            name: 'gain',
-            value: 1,
-            from: 'default',
-            type: 'number',
-            values: ['0.0', '1.0', '2.5'],
-          },
-          {
-            name: 'tag',
-            value: '',
-            from: 'default',
-            type: 'string',
-            values: ['', '0123', '50'],
-          },
+          { name: 'gain', value: 1, from: 'default' },
+          { name: 'tag', value: '', from: 'default' },
+        ],
+        param_meta: [
+          { name: 'gain', type: 'number', values: ['0.0', '1.0', '2.5'] },
+          { name: 'tag', type: 'string', values: ['', '0123', '50'] },
         ],
       };
       const initial = buildParamRows(scenario, {}, {});

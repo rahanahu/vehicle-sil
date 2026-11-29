@@ -162,7 +162,7 @@ long long stat_of(const fs::path& log, const std::string& key)
 std::string run_counts(const std::string& result)
 {
     std::smatch match;
-    const std::regex head("\"result\":\\{\"vehicle_sil_run\":2,\"vehicle_sil\":\"[^\"]*\","
+    const std::regex head("\"result\":\\{\"vehicle_sil_run\":3,\"vehicle_sil\":\"[^\"]*\","
                           "\"file\":\"[^\"]*\",(\"result\":\"[a-z_]+\"),\"end\":[a-z_\"]+,\"ok\":(?:true|false),\"message\":\"[^\"]*\","
                           "(\"strict\":(?:true|false),\"errors\":[0-9]+,\"warnings\":[0-9]+,\"notes\":[0-9]+)");
     return std::regex_search(result, match, head) ? match[1].str() + "," + match[2].str() : std::string{};

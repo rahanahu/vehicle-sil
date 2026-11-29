@@ -10,7 +10,7 @@ from serve_digest import deterministic, differences, digest, first_points_ms, fi
 from serve_support import asan_built, slope
 
 RESULT = {
-    "vehicle_sil_run": 2, "vehicle_sil": "0.0.0", "file": "sim.yaml", "result": "passed", "end": "completed", "ok": True,
+    "vehicle_sil_run": 3, "vehicle_sil": "0.0.0", "file": "sim.yaml", "result": "passed", "end": "completed", "ok": True,
     "message": "The run reached its end without errors", "strict": False, "errors": 0, "warnings": 1, "notes": 0,
     "simulation": "reached_stop_at", "interrupted_by": None, "registry_uri": "silkit://127.0.0.1:40001", "stop_at_ms": 500,
     "timing": {"speed": "max", "time_step_ms": 10, "ecu_step_ms": 10, "step_delay_ms": 0, "late_tolerance_ms": 10,
@@ -22,8 +22,8 @@ RESULT = {
     "outside": [], "traffic": {"networks": []}, "findings": [],
     "check": {"result": "passed", "findings": [], "participants": [{"name": "T1", "status": "described"}],
               "registry_uri": None},
-    "scenario": {"file": "vt0.yaml", "name": "vt0", "status": "passed", "over_at_ms": 510, "steps": [], "inputs": [],
-                 "lines": [], "timeline": "/tmp/a/tl-0001.json"},
+    "scenario": {"file": "vt0.yaml", "name": "vt0", "status": "passed", "over_at_ms": 510, "steps": []},
+    "timeline": "/tmp/a/tl-0001.json",
 }
 TIMELINE = {"vehicle_sil_timeline": 2, "vehicle_sil": "0.0.0", "file": "/tmp/a/sim.yaml",
             "variant": None, "params": {}, "time_step_ms": 10, "scenario": {"file": "/tmp/a/vt0.yaml", "name": "vt0"},
@@ -39,7 +39,7 @@ class DigestTest(unittest.TestCase):
         other["timing"]["wall_ms"] = 900
         other["timing"]["actual_speed"] = 0.5
         other["participants"][0]["log"] = "/tmp/b/T1.log"
-        other["scenario"]["timeline"] = "/tmp/b/tl-0002.json"
+        other["timeline"] = "/tmp/b/tl-0002.json"
         other_tl = copy.deepcopy(TIMELINE)
         other_tl["file"] = "/tmp/b/sim.yaml"
         other_tl["scenario"]["file"] = "/tmp/b/vt0.yaml"

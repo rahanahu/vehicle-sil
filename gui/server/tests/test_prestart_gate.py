@@ -149,7 +149,7 @@ def test_staged_session_bounds_logs_bytes_sources_markers_stderr_and_bad_stdout(
     # Critical check + finding + result + exit + finish are never evicted.
     push({"event": "finding", "run": "r1", "severity": "warning", "message": "important warning"})
     push({"event": "check", "run": "r1", "check": default_check_result("simple.yaml")})
-    push({"event": "result", "run": "r1", "result": {"vehicle_sil_run": 2, "result": "passed", "ok": True}})
+    push({"event": "result", "run": "r1", "result": {"vehicle_sil_run": 3, "result": "passed", "ok": True}})
     s.stage_exit(0)
     s.stage_finish(False, False)
 
@@ -219,7 +219,7 @@ def test_heavy_prestart_logs_bound_memory_and_preserve_check_diagnostics_and_end
                 run.emit_stderr(f"stderr-line-{i:02d}")
             run.emit("finding", severity="warning", message="prestart diagnostic finding")
             run.emit("check", check=default_check_result("simple.yaml"))
-            run.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "end": "completed", "ok": True})
+            run.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "end": "completed", "ok": True})
             run.exit_process(0)
             await run.finish(returncode=0, process_exited=False)
 
@@ -652,7 +652,7 @@ def test_oversized_and_multi_source_staged_markers_fold_once_without_double_repo
             run.emit("log_dropped", count=3, sources={"S0": 1, "S1": 2})  # kept
             run.emit("log_dropped", count=5, sources={"S0": 2, "S1": 3})  # kept
             run.emit("check", check=default_check_result("simple.yaml"))
-            run.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "ok": True})
+            run.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "ok": True})
             run.exit_process(0)
             await run.finish(returncode=0, process_exited=False)
 
@@ -726,7 +726,7 @@ def test_step1_initial_session_clean_and_one_by_one_state_and_bad_event_isolatio
             )
             # Subsequent staged event must still dispatch cleanly after the isolated bad-event.
             run.emit("log", source="Engine", line="after-bad-nan")
-            run.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "ok": True})
+            run.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "ok": True})
             run.exit_process(0)
             await run.finish(returncode=0, process_exited=False)
 
@@ -818,7 +818,7 @@ def test_duplicate_seq_after_dropped_prestart_log_emits_seq_order(tmp_path: Path
             sink.on_stdout_event(dup, _event_size(dup))
             run._seq = 2
             run.emit("check", check=default_check_result("simple.yaml"))
-            run.emit("result", result={"vehicle_sil_run": 2, "result": "passed", "ok": True})
+            run.emit("result", result={"vehicle_sil_run": 3, "result": "passed", "ok": True})
             run.exit_process(0)
             await run.finish(returncode=0, process_exited=False)
 

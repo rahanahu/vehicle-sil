@@ -606,8 +606,6 @@ describe('the front door: connect, watch, until, and initial sync', () => {
                   name: 'target_rpm',
                   value: 3000,
                   from: 'cli',
-                  type: 'integer',
-                  description: 'target rpm',
                 },
               ],
               step_count: 1,
@@ -633,8 +631,6 @@ describe('the front door: connect, watch, until, and initial sync', () => {
             name: 'target_rpm',
             value: 3000,
             from: 'cli',
-            type: 'integer',
-            description: 'target rpm',
           },
         ],
       });
@@ -654,7 +650,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       });
       checkReq.flush({
         check: {
-          vehicle_sil_check: 1,
+          vehicle_sil_check: 2,
           file: 'sub/simulation.yaml',
           result: 'passed',
           errors: 0,
@@ -667,7 +663,10 @@ describe('the front door: connect, watch, until, and initial sync', () => {
             file: 'sub/scenarios/cases.yaml',
             name: 'cases',
             case: 'idle',
-            cases: ['idle', 'full_load'],
+            cases: [
+              { name: 'idle', only: null },
+              { name: 'full_load', only: null },
+            ],
             steps: 1,
           },
         },

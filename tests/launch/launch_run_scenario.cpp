@@ -471,8 +471,11 @@ void scenario_dither(const Options& o)
             "the inputs and the lines in check --json:\n" + lf(checkedJson.standard_output));
     const Captured ranJson = launch(o, {"run", "--json", "simulation.yaml", "--stop-at-ms", "1000", "--scenario", "scenarios/throttle_dither.yaml"}, o.example_dir);
     expect_code(ranJson, 0, "run --json --scenario scenarios/throttle_dither.yaml");
-    require(contains(scenario_json(lf(ranJson.standard_output)), "    ],\n" + lists),
-            "the inputs and the lines in the scenario of run --json:\n" + scenario_json(lf(ranJson.standard_output)));
+    const std::string ranScenario = scenario_json(lf(ranJson.standard_output));
+    require(!contains(ranScenario, "\"inputs\"") && !contains(ranScenario, "\"lines\""),
+            "result.scenario does not duplicate static inputs/lines from check:\n" + ranScenario);
+    require(contains(lf(ranJson.standard_output), "\"inputs\": ["),
+            "check.scenario inside run --json still carries inputs and lines:\n" + lf(ranJson.standard_output));
     // The run's output for people begins with the check's part, and has the same list there.
     const Captured ran = launch(o, {"run", "simulation.yaml", "--stop-at-ms", "1000", "--scenario", "scenarios/throttle_dither.yaml"}, o.example_dir);
     expect_code(ran, 0, "run --scenario scenarios/throttle_dither.yaml");
@@ -481,8 +484,8 @@ void scenario_dither(const Options& o)
                                         "<!-- vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_dither.yaml: the lines -->") +
                          "\n"),
             "the lines in the output of run --scenario scenarios/throttle_dither.yaml:\n" + lf(ran.standard_output));
-    // A scenario without a dither has none of it: empty lists in the check, in the run's result
-    // and in its events, and no list in the output for people (whose text the test "scenario"
+    // A scenario without a dither has none of it: empty lists in check.scenario (and not duplicated in
+    // result.scenario), and no list in the output for people (whose text the test "scenario"
     // compares with docs/scenario.md).
     const std::vector<std::vector<std::string>> without = {
         {"check", "--json", "simulation.yaml", "--scenario", "scenarios/throttle_step.yaml"},
@@ -498,12 +501,24 @@ void scenario_dither(const Options& o)
         // (Keys that only the lists have: other parts of the result have "inputs" and "timing" of their own.)
         require(!contains(out, "\"after_line\"") && !contains(out, "\"dither\"") && !contains(out, "first_write") && !contains(out, "\ninput "),
                 "a scenario without a dither has no inputs and no lines (" + args[0] + " " + args[1] + "):\n" + out);
-        const bool json = args[1] == "--json";
-        const bool events = args[0] == "serve";
-        require(!json || contains(out, "\n    \"inputs\": [],\n    \"lines\": []"),
-                "the lists are there, empty (" + args[0] + " " + args[1] + "):\n" + out);
-        require(!events || contains(out, "\"inputs\":[],\"lines\":[]"),
-                "the lists are in the events, empty:\n" + out);
+        if (args[0] == "check" && args[1] == "--json")
+        {
+            require(contains(out, "\n    \"inputs\": [],\n    \"lines\": []"),
+                    "the lists are there, empty (check --json):\n" + out);
+        }
+        else if (args[0] == "run" && args[1] == "--json")
+        {
+            require(contains(out, "\n      \"inputs\": [],\n      \"lines\": []"),
+                    "check.scenario lists are empty in run --json:\n" + out);
+            const std::string sc = scenario_json(out);
+            require(!contains(sc, "\"inputs\"") && !contains(sc, "\"lines\""),
+                    "result.scenario omits inputs and lines in run --json:\n" + sc);
+        }
+        else if (args[0] == "serve")
+        {
+            require(contains(out, "\"inputs\":[],\"lines\":[]"),
+                    "the lists are in the check event, empty:\n" + out);
+        }
     }
     // A scenario that cannot be read has no lists to give: both are null.
     const fs::path copy = example_copy(o);

@@ -510,7 +510,7 @@ def _assert_check(
         resp = example["response"]
         assert (resp["file"], resp["exit_code"]) == (file, exit_code), resp
         chk = resp["check"]
-        assert (chk["vehicle_sil_check"], chk["file"], chk["result"]) == (1, file, result), chk
+        assert (chk["vehicle_sil_check"], chk["file"], chk["result"]) == (2, file, result), chk
         assert chk["errors"] >= min_errors, chk
         if parts is not None:
             assert [(p["name"], p["enabled"], p["manual"]) for p in chk["participants"]] == parts, chk["participants"]
@@ -1846,15 +1846,15 @@ def _sample_ended_session(*, with_scenario: bool = False) -> dict:
         "stop": "none", "phase": "ended", "last_seq": 10, "last_t_ms": 100,
         "time": {"event": "time", "seq": 9, "t_ms": 90, "sim_ms": 1000, "actual_speed": None,
                  "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "late_ms": 0},
-        "check": {"vehicle_sil_check": 1, "vehicle_sil": "<version>", "file": "simulation.yaml", "result": "passed",
+        "check": {"vehicle_sil_check": 2, "vehicle_sil": "<version>", "file": "simulation.yaml", "result": "passed",
                   "strict": False, "errors": 0, "warnings": 0, "notes": 0, "stop_at_ms": 1000, "time_step_ms": 5,
                   "participants": [], "networks": [], "findings": [], "scenario": None},
         "registry": {"event": "registry", "seq": 2, "t_ms": 20, "uri": "silkit://127.0.0.1:8501"},
         "participants": [], "participants_omitted": 0, "findings": [], "findings_omitted": 0,
-        "result": {"vehicle_sil_run": 2, "vehicle_sil": "<version>", "result": "passed", "end": "completed",
+        "result": {"vehicle_sil_run": 3, "vehicle_sil": "<version>", "result": "passed", "end": "completed",
                    "ok": True, "message": "ok", "errors": 0, "warnings": 0, "notes": 0, "simulation": "ended",
                    "interrupted_by": None, "timing": None, "participants": [], "findings": [], "check": None,
-                   "scenario": None},
+                   "scenario": None, "timeline": None},
         "log": {}, "problems": [], "problems_omitted": 0, "scenario": scenario,
         "timeline_url": "api/timeline/1" if with_scenario else None,
         "last_command": None, "launcher_state": _sample_launcher_state(), "allowed": _sample_allowed(),
