@@ -326,6 +326,9 @@ def shown(path: Path) -> str:
 
 def main(argv: list[str]) -> int:
     global ROOT
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("files", nargs="*", type=Path, help="Markdown files (default: every tracked *.md)")
     parser.add_argument("--require-english", action="store_true",

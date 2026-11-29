@@ -99,6 +99,9 @@ def case(name: str, expect_exit: int, expect: str, *args: str, **kwargs) -> None
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     case("a pair that agrees", 0, "check-docs: ok")
     case("a Japanese page without its English page", 0, "1 Japanese pages have no English page yet",
          english=None)
@@ -185,6 +188,23 @@ def main() -> int:
         check(p.returncode == 1, f"single-file check catches forbidden mirror: exit 1 (got {p.returncode}): {out}")
         check("docs/ja/internals/core.md: docs/internals/core.md is English-only" in out,
               f"single-file check output: {out}")
+    # Non-UTF-8 console/pipe locales (e.g. Windows cp1252) must still emit UTF-8 diagnostics without crashing.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tree(root,
+             english=ENGLISH + "\nSee [core](internals/core.md#run-loop).\n",
+             japanese=JAPANESE + "\n[core](../internals/core.md#run-loop) の「実行ループ」を見ます。\n",
+             **{"docs/internals/core.md": "# Core\n\n## Run loop\n"})
+        files = sorted(str(p) for p in root.rglob("*.md"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        env["PYTHONIOENCODING"] = "cp1252"
+        p = subprocess.run([sys.executable, str(CHECK_DOCS), "--root", str(root), *files],
+                           env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL)
+        out = p.stdout + p.stderr
+        check(p.returncode == 1, f"cp1252 stdio emits UTF-8 diagnostic: exit 1 (got {p.returncode}): {out}")
+        check("「実行ループ」 not found in docs/internals/core.md" in out,
+              f"cp1252 stdio output: {out}")
     print(f"test_check_docs: {'FAILED' if failures else 'ok'} - {len(failures)} failures")
     return 1 if failures else 0
 
