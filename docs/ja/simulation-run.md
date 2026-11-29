@@ -2358,7 +2358,7 @@ v0.6.0 以降、コマンド解釈の厳格化と日常的な `run` の使いや
 | 項目 | v0.6.0 の挙動 | 現在の挙動と移行方法 |
 |---|---|---|
 | コマンド前のオプション | `<command>` より前のオプション（例: `vehicle_sil_launch --json run sim.yaml`）を受理していた。 | 終了コード 4 で拒否されます。オプションはすべて `<command>` の後ろに置いてください（`vehicle_sil_launch run --json sim.yaml`）。先頭の `--help`・`-h`・`--version [--json]` は引き続き使えます。 |
-| `--late-tolerance-ms` | `check`・`run`・`test` の CLI で受理していた。 | CLI から廃止されました（終了コード 4）。`--request` の JSON ファイル（または `serve` `intent`）で `"late_tolerance_ms"` を指定してください。Python の `Launch(arguments=...)` は SDK 互換のため引き続き `--late-tolerance-ms` を `intent.late_tolerance_ms` へ変換します。 |
+| `--late-tolerance-ms` | `check`・`run`・`test` の CLI で受理していた。 | CLI から廃止されました（終了コード 4）。`--request` の JSON ファイル（または `serve` `intent`）で `"late_tolerance_ms"` を指定してください。 |
 | `--timeline` なしの `run` 記録オプション | `--timeline` なしの `--record`・`--record-after-fail-ms`・`--record-events`・`--record-can` は黙って無視されていた（終了コード 0）。 | `run` の CLI で `--timeline` なしに指定すると使い方の誤り（終了コード 4）になります。`--timeline <file>` を付けるか、要求ファイル由来のフラグを `--record-events=false` / `--record-can=false` で無効にしてください。`--request` 由来のみの記録設定は引き続き許可され、注記 `request-record-unused` を出力します。 |
 | `--events` とエラー時の標準エラー出力 | `--events` は専用の移行エラーを出し、引数エラー時はヘルプ全文を標準エラー出力に出していた。 | `--events` は通常の未知オプション（終了コード 4。`serve --once` または `serve` を使用）になり、引数エラー時は `vehicle_sil_launch <command> --help` を案内する 1 行ヒントを出力します（`--json` の `result: "usage"` と終了コード 4 は不変です）。 |
 | `--key=value`、`--flag=true\|false`、`--after-scenario` | `--key value` と加算のみの真偽フラグのみで、`after_scenario` は要求ファイル専用だった。 | `--key=value`、`--flag=true\|false`（`--strict=false`・`--start-paused=false`・`--record-events=false`・`--record-can=false` などの双方向 `--request` 上書き）、および `run`/`check` での `--after-scenario stop\|pause` が使えるようになりました。 |

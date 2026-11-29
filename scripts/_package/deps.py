@@ -8,7 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import ModuleContext, default_runtime
+from . import common
 from .common import Step, StepFailed
 
 # The license files of the gRPC source tree that FetchContent builds (Linux): gRPC and what it compiles in.
@@ -51,9 +51,8 @@ MINGW_STATIC = {
 }
 
 
-def license_comments(path: Path, *, ctx: ModuleContext | None = None) -> str:
+def license_comments(path: Path) -> str:
     """The comment blocks of a source file that state a copyright or a license (the notices of amalgamated code)."""
-    _ = ctx
     blocks, current, in_block = [], [], False
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         s = line.strip()
@@ -75,20 +74,17 @@ def license_comments(path: Path, *, ctx: ModuleContext | None = None) -> str:
     return "\n\n".join(keep) + "\n"
 
 
-def elf_needed(s: Step, path: Path, *, ctx: ModuleContext | None = None) -> list[str]:
-    _ = ctx
+def elf_needed(s: Step, path: Path) -> list[str]:
     out = s.run(["readelf", "-d", path], capture=True).stdout
     return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 
 
-def stage_linux_libraries(s: Step, executables: list[Path], build: Path, bin_dir: Path,
-                          *, ctx: ModuleContext | None = None) -> list[str]:
+def stage_linux_libraries(s: Step, executables: list[Path], build: Path, bin_dir: Path) -> list[str]:
     """Copies the vehicle-sil libraries the executables need (libSilKit.so) from the build tree next to them."""
-    rt = ctx or default_runtime()
     copied: list[str] = []
     for executable in executables:
-        for name in rt.elf_needed(s, executable):
-            if name in rt.LINUX_SYSTEM_LIBRARIES or name.startswith(("libstdc++.so", "libgcc_s.so")) or name in copied:
+        for name in elf_needed(s, executable):
+            if name in LINUX_SYSTEM_LIBRARIES or name.startswith(("libstdc++.so", "libgcc_s.so")) or name in copied:
                 continue
             found = sorted(build.glob(f"**/{name}"))
             if not found:
@@ -99,32 +95,28 @@ def stage_linux_libraries(s: Step, executables: list[Path], build: Path, bin_dir
     return copied
 
 
-def pe_imports(s: Step, path: Path, *, ctx: ModuleContext | None = None) -> list[str]:
-    _ = ctx
+def pe_imports(s: Step, path: Path) -> list[str]:
     out = s.run(["objdump", "-p", path], capture=True).stdout
     return re.findall(r"DLL Name: (\S+)", out)
 
 
-def windows_system_dll(name: str, *, ctx: ModuleContext | None = None) -> bool:
-    _ = ctx
+def windows_system_dll(name: str) -> bool:
     system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     return name.lower().startswith(("api-ms-win-", "ext-ms-")) or (system / name).is_file()
 
 
-def stage_windows_dlls(s: Step, executables: list[Path], bin_dir: Path,
-                       *, ctx: ModuleContext | None = None) -> list[Path]:
+def stage_windows_dlls(s: Step, executables: list[Path], bin_dir: Path) -> list[Path]:
     """Copies every DLL the executables load, directly or through other DLLs, that is not Windows' own: from an
     executable's build directory (SilKit.dll and the imported libraries' DLLs) or the MinGW bin directory (the GCC
     runtime, gRPC and its dependencies from MSYS2). Returns the DLLs taken from MinGW (for their licenses).
     The portable step then fails on any DLL in bin/: with VEHICLE_SIL_STATIC there is none."""
-    rt = ctx or default_runtime()
-    mingw_bin = Path(rt.need("gcc", "the MinGW bin directory")).resolve().parent
+    mingw_bin = Path(common.need("gcc", "the MinGW bin directory")).resolve().parent
     from_mingw: list[Path] = []
     todo = [bin_dir / e.name for e in executables]
     build_dirs = list(dict.fromkeys(e.parent for e in executables))
     seen: set[str] = set()
     while todo:
-        for dll in rt.pe_imports(s, todo.pop()):
+        for dll in pe_imports(s, todo.pop()):
             key = dll.lower()
             if key in seen:
                 continue
@@ -137,39 +129,36 @@ def stage_windows_dlls(s: Step, executables: list[Path], bin_dir: Path,
                         from_mingw.append(where / dll)
                     break
             else:
-                if not rt.windows_system_dll(dll):
+                if not windows_system_dll(dll):
                     raise StepFailed(f"a DLL that the executables load is nowhere: {dll} (not in "
                                      f"{', '.join(map(str, build_dirs))}, {mingw_bin} or Windows' System32)")
     s.notes.append(f"{len(from_mingw)} DLLs from {mingw_bin}")
     return from_mingw
 
 
-def stage_grpc_licenses(build: Path, into: Path, *, ctx: ModuleContext | None = None) -> None:
-    rt = ctx or default_runtime()
+def stage_grpc_licenses(build: Path, into: Path) -> None:
     grpc = build / "_deps" / "grpc-src"
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
     given = re.search(r"(?m)^FETCHCONTENT_SOURCE_DIR_GRPC:[A-Z]+=(.+)$", cache)
     if given:  # a gRPC source tree given to the configure
         grpc = Path(given.group(1).strip())
-    missing = [rel for rel in rt.GRPC_LICENSES if not (grpc / rel).is_file()]
+    missing = [rel for rel in GRPC_LICENSES if not (grpc / rel).is_file()]
     if missing:
         raise StepFailed(f"license files missing in {grpc}: {', '.join(missing)} (the gRPC version changed: update "
                          "GRPC_LICENSES in scripts/_package/deps.py and THIRD_PARTY_NOTICES.md)")
-    for rel in rt.GRPC_LICENSES:
+    for rel in GRPC_LICENSES:
         target = into / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(grpc / rel, target)
 
 
-def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: bool,
-                         *, ctx: ModuleContext | None = None) -> None:
+def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: bool) -> None:
     """The license files that MSYS2 installs for each package whose code is in the archive: the packages of the
     DLLs taken from MinGW, and of the runtime libraries linked statically into every MinGW executable. A package
     without license files fails the step (allow_missing: only noted), so no code goes out without its text."""
-    rt = ctx or default_runtime()
     into.mkdir(parents=True, exist_ok=True)
     parts: list[tuple[Path, str]] = [(dll, dll.name) for dll in dlls]
-    for name, what in rt.MINGW_STATIC.items():
+    for name, what in MINGW_STATIC.items():
         found = s.run(["gcc", f"-print-file-name={name}"], capture=True).stdout.strip()
         if not Path(found).is_absolute():
             raise StepFailed(f"gcc does not find {name} ({what}): is this the MSYS2 UCRT64 shell?")
@@ -205,29 +194,27 @@ def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: b
 
 
 def stage_licenses(s: Step, build: Path, licenses: Path, web_licenses: Path, bundled: list,
-                   allow_missing: bool, prebuilt: Path | None = None,
-                   *, ctx: ModuleContext | None = None) -> None:
-    rt = ctx or default_runtime()
+                   allow_missing: bool, prebuilt: Path | None = None) -> None:
     licenses.mkdir()
-    silkit = rt.ROOT / "external" / "sil-kit"
-    for rel in rt.SILKIT_LICENSES:
+    silkit = common.ROOT / "external" / "sil-kit"
+    for rel in SILKIT_LICENSES:
         target = licenses / "sil-kit" / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(silkit / rel, target)
     (licenses / "sil-kit" / "ThirdParty" / "rapidyaml-notices.txt").write_text(
         "The notices in rapidyaml.hpp, the amalgamated rapidyaml of SIL Kit (also used by vehicle_sil_launch):\n\n"
-        + rt.license_comments(silkit / rt.RAPIDYAML), encoding="utf-8")
+        + license_comments(silkit / RAPIDYAML), encoding="utf-8")
     web_dir = licenses / "web"
     web_dir.mkdir()
     shutil.copy2(web_licenses, web_dir / "3rdpartylicenses.txt")
     if prebuilt is not None:
-        if rt.WINDOWS:
+        if common.WINDOWS:
             shutil.copytree(prebuilt / "licenses" / "msys2", licenses / "msys2")
         shutil.copytree(prebuilt / "licenses" / "grpc", licenses / "grpc")
         return
-    if rt.WINDOWS:
-        rt.stage_msys2_licenses(s, licenses / "msys2", bundled, allow_missing)
-    rt.stage_grpc_licenses(build, licenses / "grpc")
+    if common.WINDOWS:
+        stage_msys2_licenses(s, licenses / "msys2", bundled, allow_missing)
+    stage_grpc_licenses(build, licenses / "grpc")
 
 
 __all__ = [

@@ -71,11 +71,11 @@ Run `scripts/verify-web.py` from the top of the repository. It runs the followin
 
 While you work on the end-to-end tests, narrow the run with these options:
 
-| Option                        | What it does                                                           |
-| ----------------------------- | ---------------------------------------------------------------------- |
-| `--skip-checks`               | Skips formatting, lint, unit tests and the translation file comparison |
-| `--e2e-grep <part of a name>` | Runs only the end-to-end tests whose names match                       |
-| `--e2e-repeat <count>`        | Repeats the end-to-end tests                                           |
+| Option                        | What it does                                                                      |
+| ----------------------------- | --------------------------------------------------------------------------------- |
+| `--only <steps>`              | Runs only the named steps (for example `--only build,bundle,e2e` or `--only e2e`) |
+| `--e2e-grep <part of a name>` | Runs only the end-to-end tests whose names match                                  |
+| `--e2e-repeat <count>`        | Repeats the end-to-end tests                                                      |
 
 ### Run on the development server
 
@@ -395,7 +395,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 1. Mark the text ("Writing UI text" above).
 2. Update the translation files with `scripts/verify-web.py --i18n-update`. New text goes in with `"target": null`, and old text is removed (the removed texts and their translations are printed, so if you only reworded a text you can reuse its translation).
 3. Replace each `null` in each file with a translation. The i18n stage fails while any `null` remains (while a translation is unfinished, you can run locally with `--allow-untranslated`).
-4. Check with `scripts/verify-web.py --i18n-only`.
+4. Check with `scripts/verify-web.py --only i18n`.
 
 #### Add a language
 

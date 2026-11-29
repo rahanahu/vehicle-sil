@@ -78,139 +78,18 @@ from __future__ import annotations
 import argparse
 import os
 import platform
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
-import job_summary
-from _package import ModuleContext, bind_context
-from _package import common as _common
-from _package import deps as _deps
-from _package import templates as _templates
-from _package import tools as _tools
-from _package import verify as _verify
-from _package import version as _version
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-# Re-exported constants and exceptions (bound live via _CTX so monkeypatching works seamlessly).
-ROOT = _common.ROOT
-LOG_DIR = _common.LOG_DIR
-DIST = _common.DIST
-WINDOWS = _common.WINDOWS
-PLATFORM = _common.PLATFORM
-EXE = _common.EXE
-LAUNCHER = _common.LAUNCHER
-ETHERNET_BRIDGE = _common.ETHERNET_BRIDGE
-SOCKETCAN_BRIDGE = _common.SOCKETCAN_BRIDGE
-PCAP_LIBRARY = _common.PCAP_LIBRARY
-LINE_CHARS = _common.LINE_CHARS
-MAX_ERROR_LINES = _common.MAX_ERROR_LINES
-ERROR = _common.ERROR
-IMPLICIT_EXCLUDE = _common.IMPLICIT_EXCLUDE
-UV_MANAGED = _common.UV_MANAGED
-
-TIMELINE_PAGE = _common.TIMELINE_PAGE
-TIMELINE_ELEMENT = _common.TIMELINE_ELEMENT
-CLIENT_BUNDLES = _common.CLIENT_BUNDLES
-PROTOCOL_SPECS = _common.PROTOCOL_SPECS
-# Canonical schemas staged into schema/ of the tools archive (used by tools staging and archive verification).
-ARCHIVE_SCHEMAS: dict[str, Path] = {
-    "schema/dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
-    "schema/simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
-    "schema/scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
-    "schema/scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
-    "schema/run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
-    "schema/timeline.schema.json": ROOT / "schema" / "timeline.schema.json",
-    "schema/control-metrics.schema.json": ROOT / "schema" / "control-metrics.schema.json",
-}
-# Canonical schemas copied into schema/ of the project template archive (and during `package.py verify`).
-TEMPLATE_SCHEMAS: dict[str, Path] = {
-    "simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
-    "scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
-    "scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
-    "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
-    "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
-}
-
-GRPC_LICENSES = _deps.GRPC_LICENSES
-SILKIT_LICENSES = _deps.SILKIT_LICENSES
-RAPIDYAML = _deps.RAPIDYAML
-LINUX_SYSTEM_LIBRARIES = _deps.LINUX_SYSTEM_LIBRARIES
-MINGW_STATIC = _deps.MINGW_STATIC
-
-PRERELEASE = _version.PRERELEASE
-VERSION_IN_TEXT = _version.VERSION_IN_TEXT
-WORKSPACE_LOCK_PACKAGES = _version.WORKSPACE_LOCK_PACKAGES
-_LOCK_TABLE_HEADER_RE = _version._LOCK_TABLE_HEADER_RE
-_LOCK_PACKAGE_HEADER_RE = _version._LOCK_PACKAGE_HEADER_RE
-_LOCK_NAME_RE = _version._LOCK_NAME_RE
-_LOCK_VERSION_RE = _version._LOCK_VERSION_RE
-
-SH_WRAPPER = _templates.SH_WRAPPER
-CMD_WRAPPER = _templates.CMD_WRAPPER
-SOCKETCAN_ROW = _templates.SOCKETCAN_ROW
-README_PYTHON_POSIX = _templates.README_PYTHON_POSIX
-README_PYTHON_WINDOWS = _templates.README_PYTHON_WINDOWS
-README = _templates.README
-
-Usage = _common.Usage
-StepFailed = _common.StepFailed
-
-_CTX = ModuleContext(globals())
-
-
-class Step(_common.Step):
-    _ctx = _CTX
-
-
-# Common helpers
-first_errors = bind_context(_common.first_errors, _CTX)
-run_steps = bind_context(_common.run_steps, _CTX)
-python_versions = bind_context(_common.python_versions, _CTX)
-client_package_path = bind_context(_common.client_package_path, _CTX)
-names = bind_context(_common.names, _CTX)
-need = bind_context(_common.need, _CTX)
-sha256_of = bind_context(_common.sha256_of, _CTX)
-copy_tree = bind_context(_common.copy_tree, _CTX)
-built_with = bind_context(_common.built_with, _CTX)
-minimal_path = bind_context(_common.minimal_path, _CTX)
-run_json = bind_context(_common.run_json, _CTX)
-
-# Version helpers and subcommand
-project_version = bind_context(_version.project_version, _CTX)
-text_versions = bind_context(_version.text_versions, _CTX)
-pep440_version = bind_context(_version.pep440_version, _CTX)
-uv_lock_problems = bind_context(_version.uv_lock_problems, _CTX)
-_sync_uv_lock_text = bind_context(_version._sync_uv_lock_text, _CTX)
-version_problems = bind_context(_version.version_problems, _CTX)
-sync_versions = bind_context(_version.sync_versions, _CTX)
-changelog_problems = bind_context(_version.changelog_problems, _CTX)
-check_version = bind_context(_version.check_version, _CTX)
-version_command = bind_context(_version.version_command, _CTX)
-
-# ELF/PE dependency analysis and license collection
-license_comments = bind_context(_deps.license_comments, _CTX)
-elf_needed = bind_context(_deps.elf_needed, _CTX)
-stage_linux_libraries = bind_context(_deps.stage_linux_libraries, _CTX)
-pe_imports = bind_context(_deps.pe_imports, _CTX)
-windows_system_dll = bind_context(_deps.windows_system_dll, _CTX)
-stage_windows_dlls = bind_context(_deps.stage_windows_dlls, _CTX)
-stage_grpc_licenses = bind_context(_deps.stage_grpc_licenses, _CTX)
-stage_licenses = bind_context(_deps.stage_licenses, _CTX)
-stage_msys2_licenses = bind_context(_deps.stage_msys2_licenses, _CTX)
-
-# Tools and template subcommands
-copy_template = bind_context(_tools.copy_template, _CTX)
-tools_command = bind_context(_tools.tools_command, _CTX)
-template_command = bind_context(_tools.template_command, _CTX)
-
-# Verification helpers and subcommand
-check_bridge_alone = bind_context(_verify.check_bridge_alone, _CTX)
-check_socketcan_bridge_alone = bind_context(_verify.check_socketcan_bridge_alone, _CTX)
-check_client_package_manifest = bind_context(_verify.check_client_package_manifest, _CTX)
-verify_gui = bind_context(_verify.verify_gui, _CTX)
-stop = bind_context(_verify.stop, _CTX)
-verify_command = bind_context(_verify.verify_command, _CTX)
+import job_summary  # noqa: E402
+from _package.common import DIST, PLATFORM, ROOT, Usage  # noqa: E402
+from _package.tools import template_command, tools_command  # noqa: E402
+from _package.verify import verify_command  # noqa: E402
+from _package.version import version_command  # noqa: E402
 
 
 def main() -> int:

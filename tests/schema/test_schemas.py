@@ -1309,18 +1309,18 @@ class SchemaFiles(unittest.TestCase):
             tracked = [ln for ln in git_ls.stdout.splitlines() if ln.strip()]
             self.assertEqual(tracked, [], f"template/schema must not hold tracked copies: {tracked}")
 
-        pkg_script = ROOT / "scripts" / "package.py"
-        spec = importlib.util.spec_from_file_location("vehicle_sil_test_package", pkg_script)
-        assert spec and spec.loader
-        pkg = importlib.util.module_from_spec(spec)
-        sys.path.insert(0, str(pkg_script.parent))
+        scripts_dir = str(ROOT / "scripts")
+        added = scripts_dir not in sys.path
+        if added:
+            sys.path.insert(0, scripts_dir)
         try:
-            spec.loader.exec_module(pkg)
+            from _package import common as pkg_common
         finally:
-            sys.path.remove(str(pkg_script.parent))
+            if added and scripts_dir in sys.path:
+                sys.path.remove(scripts_dir)
 
         expected = {name: (ROOT / rel).resolve() for name, rel in TEMPLATE_SCHEMA_SOURCES.items()}
-        actual = {name: Path(src).resolve() for name, src in pkg.TEMPLATE_SCHEMAS.items()}
+        actual = {name: Path(src).resolve() for name, src in pkg_common.TEMPLATE_SCHEMAS.items()}
         self.assertEqual(actual, expected)
         for name, src in actual.items():
             self.assertTrue(src.is_file(), f"canonical template schema source for {name} is missing: {src}")
@@ -1341,7 +1341,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertTrue(referenced, "expected at least one template YAML modeline referencing template/schema/")
         self.assertTrue(
             referenced <= set(actual),
-            f"scripts/package.py TEMPLATE_SCHEMAS is missing template YAML targets: {sorted(referenced - set(actual))}",
+            f"scripts/_package/common.py TEMPLATE_SCHEMAS is missing template YAML targets: {sorted(referenced - set(actual))}",
         )
 
     def test_the_first_line_of_each_example_names_its_schema(self):
@@ -2889,15 +2889,19 @@ class BenchmarkReportSchema(unittest.TestCase):
         self.assertNotEqual(mutate(lambda d: d.update(extra_field=123)), [])
 
     def test_generated_report_from_benchmark_vtime_is_valid(self):
-        import importlib.util
+        scripts_dir = str(ROOT / "scripts")
+        added = scripts_dir not in sys.path
+        if added:
+            sys.path.insert(0, scripts_dir)
+        try:
+            from _benchmark_vtime import cases as bv_cases
+            from _benchmark_vtime import provenance as bv_prov
+            from _benchmark_vtime import report as bv_report
+        finally:
+            if added and scripts_dir in sys.path:
+                sys.path.remove(scripts_dir)
 
-        spec = importlib.util.spec_from_file_location("benchmark_vtime_schema_check", ROOT / "scripts" / "benchmark-vtime.py")
-        assert spec is not None and spec.loader is not None
-        bv = importlib.util.module_from_spec(spec)
-        sys.modules["benchmark_vtime_schema_check"] = bv
-        spec.loader.exec_module(bv)
-
-        case = bv.ALL_CASES["case_a_1ecu_1ms"]
+        case = bv_cases.ALL_CASES["case_a_1ecu_1ms"]
         ecu_summary = {
             "name": "ecu0",
             "configured_sample_period_ms": 10,
@@ -2982,7 +2986,7 @@ class BenchmarkReportSchema(unittest.TestCase):
                 },
             }
 
-        case_rep = bv.build_case_report(
+        case_rep = bv_report.build_case_report(
             case,
             50,
             200,
@@ -2991,17 +2995,17 @@ class BenchmarkReportSchema(unittest.TestCase):
             measured_records=[make_iter("measured", 0), make_iter("measured", 1)],
             last_ecu_summaries={"ecu0": ecu_summary},
         )
-        build_prov, _ = bv.extract_build_provenance(None, None, is_windows=False)
+        build_prov, _ = bv_prov.extract_build_provenance(None, None, is_windows=False)
         generated = {
             "$schema": "../schema/benchmark-report.schema.json",
-            "vehicle_sil_benchmark": bv.BENCHMARK_FORMAT_VERSION,
+            "vehicle_sil_benchmark": bv_cases.BENCHMARK_FORMAT_VERSION,
             "generated_at_utc": "2026-11-27T01:00:00Z",
             "execution_backend": "silkit_coordinated_multiprocess",
             "interpretation_contract": {
                 "local_bench_substitutable": False,
                 "process_count_equals_participant_count_assumed": False,
                 "wall_cpu_handler_summable": False,
-                "notes": list(bv.INTERPRETATION_NOTES),
+                "notes": list(bv_cases.INTERPRETATION_NOTES),
             },
             "provenance": {
                 "repo": {"git_commit": None, "git_dirty": None, "vehicle_sil_version": "0.4.0", "launcher_features": []},
@@ -3010,7 +3014,7 @@ class BenchmarkReportSchema(unittest.TestCase):
                     "sil_kit": {"submodule_commit": None, "tag": None, "patches": [], "static_linked": None},
                     "control_server_built": False,
                 },
-                "host": bv._collect_host_provenance(),
+                "host": bv_prov._collect_host_provenance(),
             },
             "run_options": {
                 "profile": "smoke",
@@ -3035,7 +3039,7 @@ class BenchmarkReportSchema(unittest.TestCase):
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_partial), encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
-            partial_prov, _ = bv.extract_build_provenance(bdir, None, is_windows=False)
+            partial_prov, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(partial_prov["flags_source"], "compile_commands.json")
             self.assertIsNotNone(partial_prov["flags_warning"])
             partial_report = copy.deepcopy(generated)
@@ -3051,7 +3055,7 @@ class BenchmarkReportSchema(unittest.TestCase):
                 {"directory": tmp, "file": f"{tmp}/tools/bench_ecu/main.cpp", "command": "/usr/bin/g++ -O0 -c main.cpp"},
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_all_ambiguous), encoding="utf-8")
-            all_amb_prov, _ = bv.extract_build_provenance(bdir, None, is_windows=False)
+            all_amb_prov, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(all_amb_prov["flags_source"], "unavailable")
             self.assertIsNotNone(all_amb_prov["flags_warning"])
             all_amb_report = copy.deepcopy(generated)
@@ -3069,7 +3073,7 @@ class BenchmarkReportSchema(unittest.TestCase):
                 {"directory": tmp, "file": f"{tmp}/tools/bench_ecu/main.cpp", "command": "/usr/bin/g++ @release.rsp -c main.cpp"},
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_all_unreadable_rsp), encoding="utf-8")
-            all_rsp_prov, _ = bv.extract_build_provenance(bdir, None, is_windows=False)
+            all_rsp_prov, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(all_rsp_prov["flags_source"], "unavailable")
             self.assertIsNotNone(all_rsp_prov["flags_warning"])
             all_rsp_report = copy.deepcopy(generated)
@@ -3082,7 +3086,7 @@ class BenchmarkReportSchema(unittest.TestCase):
                 {"directory": tmp, "file": f"{tmp}/tools/bench_ecu/main.cpp", "command": "/usr/bin/g++ -O3 -DNDEBUG -c main.cpp"},
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_partial_unreadable_rsp), encoding="utf-8")
-            partial_rsp_prov, _ = bv.extract_build_provenance(bdir, None, is_windows=False)
+            partial_rsp_prov, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(partial_rsp_prov["flags_source"], "compile_commands.json")
             self.assertIsNotNone(partial_rsp_prov["flags_warning"])
             partial_rsp_report = copy.deepcopy(generated)

@@ -1964,6 +1964,69 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(protocol.EXIT_CONTAMINATED, exit_codes["contaminated"])
         self.assertEqual(protocol.EXIT_INTERRUPTED, exit_codes["interrupted"])
         self.assertEqual(grpc_helpers.SCENARIO_CLIENT, manifest["scenario_client"])
+        self.assertFalse(hasattr(protocol, "REASON_LAUNCHER_ENDING"))
+        self.assertEqual(protocol.MAX_ID, protocol.MAX_COMMAND_ID)
+        self.assertEqual(protocol.REASON_RUN_CHANGED, "run-changed")
+        self.assertEqual(grpc_helpers.REASON_METADATA, "vehicle-sil-reason")
+        self.assertEqual(grpc_helpers.REASON_RUN_CHANGED, "run-changed")
+
+    def test_removed_legacy_sdk_shims_and_cli_metadata(self) -> None:
+        # --late-tolerance-ms is no longer translated into intent by Launch/_split_once_arguments.
+        host, cmd = _split_once_arguments(["--late-tolerance-ms", "25"], start_paused=False)
+        self.assertEqual(host, ["--late-tolerance-ms", "25"])
+        self.assertEqual(cmd, {"command": "run"})
+
+        # RunHandle exposes .id without the removed .run_id alias.
+        self.assertTrue(hasattr(RunHandle, "id"))
+        self.assertFalse(hasattr(RunHandle, "run_id"))
+
+        # __main__.py uses `python -m vehicle_sil_control` for prog and default stop reason.
+        import importlib
+        import io
+
+        stopped_reasons: list[str] = []
+
+        class _FakeSim:
+            def stop(self, reason: str) -> Any:
+                stopped_reasons.append(reason)
+                return types.SimpleNamespace(available=False)
+
+        class _FakeControl:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.sim = _FakeSim()
+
+            def __enter__(self) -> "_FakeControl":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                pass
+
+        fake_client = types.ModuleType("vehicle_sil_control.client")
+        fake_client.Control = _FakeControl  # type: ignore[attr-defined]
+        fake_client.ControlError = RuntimeError  # type: ignore[attr-defined]
+        fake_client.EventInfo = object  # type: ignore[attr-defined]
+        fake_client.Operation = object  # type: ignore[attr-defined]
+        fake_client.Peer = object  # type: ignore[attr-defined]
+        fake_client.Values = object  # type: ignore[attr-defined]
+        fake_client.ms = lambda x: int(round(x * 1_000_000))  # type: ignore[attr-defined]
+
+        with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}):
+            sys.modules.pop("vehicle_sil_control.__main__", None)
+            cli_mod = importlib.import_module("vehicle_sil_control.__main__")
+            help_buf = io.StringIO()
+            with mock.patch("sys.stdout", help_buf):
+                with self.assertRaises(SystemExit) as help_exit:
+                    cli_mod.main(["--help"])
+            self.assertEqual(help_exit.exception.code, 0)
+            self.assertIn("usage: python -m vehicle_sil_control", help_buf.getvalue())
+            self.assertNotIn("vsil", help_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc = cli_mod.main(["stop"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stopped_reasons, ["stopped from python -m vehicle_sil_control"])
+            sys.modules.pop("vehicle_sil_control.__main__", None)
 
 
 if __name__ == "__main__":

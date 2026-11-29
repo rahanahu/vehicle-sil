@@ -35,17 +35,27 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "scripts" / "benchmark-vtime.py"
 
+if str(SCRIPT_PATH.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
 
-def _load_module():
-    spec = importlib.util.spec_from_file_location("benchmark_vtime", SCRIPT_PATH)
+from _benchmark_vtime import cases as bv_cases  # noqa: E402
+from _benchmark_vtime import compile_flags as bv_flags  # noqa: E402
+from _benchmark_vtime import provenance as bv_prov  # noqa: E402
+from _benchmark_vtime import report as bv_report  # noqa: E402
+from _benchmark_vtime import runner as bv_runner  # noqa: E402
+from _benchmark_vtime import verification as bv_verify  # noqa: E402
+
+
+def _load_cli_module():
+    spec = importlib.util.spec_from_file_location("benchmark_vtime_cli", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["benchmark_vtime"] = mod
+    sys.modules["benchmark_vtime_cli"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-BV = _load_module()
+BV_CLI = _load_cli_module()
 
 
 def _make_payload_hex(ecu_id: int, frame_idx: int, seq: int, word: int = 0x11223344) -> str:
@@ -63,7 +73,7 @@ def _make_payload_hex(ecu_id: int, frame_idx: int, seq: int, word: int = 0x11223
 
 
 def _synthesize_valid_traces(
-    case: BV.CaseSpec,
+    case: bv_cases.CaseSpec,
     warmup_ms: int,
     measure_ms: int,
 ) -> tuple[dict[str, dict], dict[str, list]]:
@@ -77,11 +87,11 @@ def _synthesize_valid_traces(
         while t < measure_end_ms:
             for f_idx in range(ecu.can_frames):
                 tx_list.append(
-                    BV.TraceEvent(
+                    bv_cases.TraceEvent(
                         direction="T",
                         tx_ms=t,
                         rx_ms=None,
-                        can_id=BV.CAN_BASE_ID + ecu.ecu_id,
+                        can_id=bv_cases.CAN_BASE_ID + ecu.ecu_id,
                         seq=seq & 0xFFFF,
                         payload_hex=_make_payload_hex(ecu.ecu_id, f_idx, seq & 0xFFFF, word=0xABC000 + t),
                     )
@@ -100,7 +110,7 @@ def _synthesize_valid_traces(
             for tx_ev in tx_by_ecu[sender.name]:
                 rx_ms = ((tx_ev.tx_ms // ecu.step_ms) + 1) * ecu.step_ms
                 rx_list.append(
-                    BV.TraceEvent(
+                    bv_cases.TraceEvent(
                         direction="R",
                         tx_ms=tx_ev.tx_ms,
                         rx_ms=rx_ms,
@@ -110,7 +120,7 @@ def _synthesize_valid_traces(
                     )
                 )
         rx_list.sort(
-            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, BV._payload_u64_le(ev.payload_hex, ecu.name))
+            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, bv_verify._payload_u64_le(ev.payload_hex, ecu.name))
         )
         traces[ecu.name] = [*tx_by_ecu[ecu.name], *rx_list]
         summaries[ecu.name] = {
@@ -168,8 +178,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             launch = build_info["targets"]["vehicle_sil_launch"]
@@ -192,18 +202,18 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 "VEHICLE_SIL_STATIC:BOOL=ON\n",
                 encoding="utf-8",
             )
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, cache = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, cache = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "cmake_cache")
             self.assertEqual(build_info["targets"]["vehicle_sil_bench_ecu"]["effective_opt_level"], "-O3")
             self.assertIsNone(build_info["flags_warning"])
-            self.assertTrue(BV._cache_bool(cache, "VEHICLE_SIL_STATIC"))
+            self.assertTrue(bv_prov._cache_bool(cache, "VEHICLE_SIL_STATIC"))
 
     def test_unavailable_when_no_build_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
-            build_info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            build_info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(build_info["flags_source"], "unavailable")
             for target in build_info["targets"].values():
                 self.assertIsNone(target["optimization_flags"])
@@ -240,8 +250,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 seen_compilers.append(path)
                 return f"banner:{path}"
 
-            with mock.patch.object(BV, "_compiler_banner", side_effect=fake_banner):
-                build_info, _ = BV.extract_build_provenance(
+            with mock.patch.object(bv_flags, "_compiler_banner", side_effect=fake_banner):
+                build_info, _ = bv_prov.extract_build_provenance(
                     bdir,
                     {"compiler_id": "GNU", "ndebug": True, "optimize_macro": 1, "sanitizers": []},
                     is_windows=True,
@@ -273,7 +283,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 "CMAKE_CONFIGURATION_TYPES:STRING=Debug;Release\nCMAKE_BUILD_TYPE:STRING=\n",
                 encoding="utf-8",
             )
-            build_info, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            build_info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(build_info["flags_source"], "unavailable")
 
             # Partial compile_commands.json + bench_ecu_build_info conflict + external binary override.
@@ -286,8 +296,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
             outside = Path(tmp).parent / "outside_launcher"
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info2, _ = BV.extract_build_provenance(
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info2, _ = bv_prov.extract_build_provenance(
                     bdir,
                     {"compiler_id": "Clang", "ndebug": False, "optimize_macro": 0, "sanitizers": ["thread"]},
                     is_windows=False,
@@ -329,11 +339,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
-            self.assertEqual(build_info["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(build_info["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertEqual(build_info["targets"]["vehicle_sil_core"]["effective_opt_level"], "-O3")
             self.assertEqual(build_info["targets"]["vehicle_sil_bench_ecu"]["effective_opt_level"], "-O3")
             warn = build_info["flags_warning"] or ""
@@ -343,8 +353,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
             # Ambiguous target alongside a genuinely missing target: do not duplicate ambiguous target in missing list.
             cc_partial = [e for e in cc if "participant_runtime.cpp" not in e["file"]]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_partial), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info2, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info2, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
             warn2 = build_info2["flags_warning"] or ""
             self.assertIn("ambiguous compile_commands.json entries for vehicle_sil_launch", warn2)
             self.assertIn("missing target TU(s) in compile_commands.json: vehicle_sil_core", warn2)
@@ -393,12 +403,12 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "unavailable")
             for target_flags in build_info["targets"].values():
-                self.assertEqual(target_flags, BV._empty_target_flags())
+                self.assertEqual(target_flags, bv_flags._empty_target_flags())
             warn = build_info["flags_warning"] or ""
             self.assertIn("ambiguous compile_commands.json entries for", warn)
             self.assertIn("vehicle_sil_launch", warn)
@@ -419,19 +429,19 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_compiler_conflict), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value=None):
-                build_info2, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value=None):
+                build_info2, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
             self.assertEqual(build_info2["flags_source"], "unavailable")
             for target_flags in build_info2["targets"].values():
-                self.assertEqual(target_flags, BV._empty_target_flags())
+                self.assertEqual(target_flags, bv_flags._empty_target_flags())
             self.assertIn("ambiguous compile_commands.json entries for vehicle_sil_launch", build_info2["flags_warning"] or "")
 
             # Even when flags_source == "unavailable" due to all-targets ambiguity, external binary path
             # warnings and Release vs bench_ecu ndebug=False warnings must still be emitted alongside ambiguity.
             outside_launcher = Path(tmp).parent / "outside_launcher"
             outside_bench = Path(tmp).parent / "outside_bench_ecu"
-            with mock.patch.object(BV, "_compiler_banner", return_value=None):
-                build_info3, _ = BV.extract_build_provenance(
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value=None):
+                build_info3, _ = bv_prov.extract_build_provenance(
                     bdir,
                     {"ndebug": False},
                     is_windows=False,
@@ -473,8 +483,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             self.assertEqual(build_info["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -526,12 +536,12 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "unavailable")
             for target_flags in build_info["targets"].values():
-                self.assertEqual(target_flags, BV._empty_target_flags())
+                self.assertEqual(target_flags, bv_flags._empty_target_flags())
                 self.assertIsNone(target_flags["optimization_flags"])
             warn = build_info["flags_warning"] or ""
             self.assertIn("unreadable response file(s)", warn)
@@ -564,11 +574,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
 
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
-            self.assertEqual(build_info["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(build_info["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertEqual(build_info["targets"]["vehicle_sil_core"]["effective_opt_level"], "-O3")
             self.assertEqual(build_info["targets"]["vehicle_sil_bench_ecu"]["effective_opt_level"], "-O3")
             warn = build_info["flags_warning"] or ""
@@ -600,9 +610,9 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_both), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                build_info2, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
-            self.assertEqual(build_info2["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                build_info2, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=False)
+            self.assertEqual(build_info2["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             warn2 = build_info2["flags_warning"] or ""
             self.assertIn("ambiguous compile_commands.json entries for vehicle_sil_launch", warn2)
             self.assertIn("unreadable response file(s)", warn2)
@@ -618,7 +628,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
             (bdir / "d.rsp").write_text("@e.rsp\n", encoding="utf-8")
             (bdir / "e.rsp").write_text("-O3 -DNDEBUG\n", encoding="utf-8")
 
-            expanded, unreadable = BV._expand_response_files(["@a.rsp", "-c", "main.cpp"], bdir, windows=False)
+            expanded, unreadable = bv_flags._expand_response_files(["@a.rsp", "-c", "main.cpp"], bdir, windows=False)
             self.assertEqual(unreadable, ["@e.rsp"])
             self.assertIn("@e.rsp", expanded)
 
@@ -641,8 +651,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                build_info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             self.assertEqual(build_info["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
             self.assertIsNone(build_info["flags_warning"])
@@ -657,7 +667,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 return orig_read_bytes(self_path, *args, **kwargs)
 
             with mock.patch.object(Path, "read_bytes", failing_read_bytes):
-                _, unreadable_os = BV._expand_response_files(["@unreadable.rsp"], bdir, windows=False)
+                _, unreadable_os = bv_flags._expand_response_files(["@unreadable.rsp"], bdir, windows=False)
             self.assertEqual(unreadable_os, ["@unreadable.rsp"])
 
     def test_windows_mid_token_quotes_spaces_in_rsp_and_embedded_at_macros(self):
@@ -684,8 +694,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                build_info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=True)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             self.assertEqual(build_info["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -694,7 +704,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
 
             # Unclosed quote inside a Windows .rsp must fail closed as unreadable.
             (bdir / "broken.rsp").write_text('"-O3 -DNDEBUG\n', encoding="utf-8")
-            _, unreadable = BV._expand_response_files(["@broken.rsp"], bdir, windows=True)
+            _, unreadable = bv_flags._expand_response_files(["@broken.rsp"], bdir, windows=True)
             self.assertEqual(unreadable, ["@broken.rsp"])
 
     def test_nested_response_file_resolves_relative_to_entry_dir(self):
@@ -722,8 +732,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                build_info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             self.assertEqual(build_info["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -754,8 +764,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_valid), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="cl"):
-                info_valid, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="cl"):
+                info_valid, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_valid["flags_source"], "compile_commands.json")
             self.assertEqual(info_valid["targets"]["vehicle_sil_launch"]["effective_opt_level"], "/O2")
             self.assertTrue(info_valid["targets"]["vehicle_sil_launch"]["ndebug"])
@@ -767,8 +777,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 {"directory": tmp, "file": f"{tmp}\\tools\\launch\\main.cpp", "command": "cl.exe @release_utf16.rsp -c main.cpp"},
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_conflict), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="cl"):
-                info_conflict, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="cl"):
+                info_conflict, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_conflict["flags_source"], "unavailable")
             self.assertIn("ambiguous", info_conflict["flags_warning"] or "")
 
@@ -780,10 +790,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 {"directory": tmp, "file": f"{tmp}/tools/launch/main.cpp", "command": "/usr/bin/g++ @corrupt_bin.rsp -c main.cpp"},
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_bad), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_bad, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_bad, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_bad["flags_source"], "unavailable")
-            self.assertEqual(info_bad["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_bad["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             warn_bad = info_bad["flags_warning"] or ""
             self.assertIn("unreadable response file(s)", warn_bad)
             self.assertIn("@bomless_utf16.rsp", warn_bad)
@@ -810,8 +820,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                build_info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                build_info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
 
             self.assertEqual(build_info["flags_source"], "compile_commands.json")
             self.assertEqual(build_info["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -829,10 +839,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CXX_FLAGS_RELEASE:STRING=-O3 -DNDEBUG\n",
                 encoding="utf-8",
             )
-            p_corrupt, _ = BV.extract_build_provenance(b_corrupt, None, is_windows=False)
+            p_corrupt, _ = bv_prov.extract_build_provenance(b_corrupt, None, is_windows=False)
             self.assertEqual(p_corrupt["flags_source"], "unavailable")
             self.assertIn("unreadable or invalid compile_commands.json", p_corrupt["flags_warning"] or "")
-            self.assertEqual(p_corrupt["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(p_corrupt["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
 
             # 2. CMakeCache.txt expands @response_file and fails closed on missing @rsp or unclosed quotes.
             b_cache = bdir / "cache_rsp"
@@ -842,14 +852,14 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CXX_FLAGS_RELEASE:STRING=-O3 -DNDEBUG @override_O0.rsp\n",
                 encoding="utf-8",
             )
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                p_cache, _ = BV.extract_build_provenance(b_cache, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                p_cache, _ = bv_prov.extract_build_provenance(b_cache, None, is_windows=False)
             self.assertEqual(p_cache["flags_source"], "cmake_cache")
             self.assertEqual(p_cache["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O0")
             self.assertFalse(p_cache["targets"]["vehicle_sil_launch"]["ndebug"])
 
             (b_cache / "override_O0.rsp").unlink()
-            p_cache_missing, _ = BV.extract_build_provenance(b_cache, None, is_windows=False)
+            p_cache_missing, _ = bv_prov.extract_build_provenance(b_cache, None, is_windows=False)
             self.assertEqual(p_cache_missing["flags_source"], "unavailable")
             self.assertIn("unreadable response file(s) in CMakeCache.txt", p_cache_missing["flags_warning"] or "")
 
@@ -857,7 +867,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 'CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CXX_FLAGS_RELEASE:STRING=-DSTR="unclosed -O3\n',
                 encoding="utf-8",
             )
-            p_cache_quote, _ = BV.extract_build_provenance(b_cache, None, is_windows=False)
+            p_cache_quote, _ = bv_prov.extract_build_provenance(b_cache, None, is_windows=False)
             self.assertEqual(p_cache_quote["flags_source"], "unavailable")
             self.assertIn("malformed CMAKE_CXX_FLAGS", p_cache_quote["flags_warning"] or "")
 
@@ -885,11 +895,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            p_mal, _ = BV.extract_build_provenance(b_mal, None, is_windows=False)
+            p_mal, _ = bv_prov.extract_build_provenance(b_mal, None, is_windows=False)
             self.assertEqual(p_mal["flags_source"], "unavailable")
             self.assertIn("malformed compile_commands.json command", p_mal["flags_warning"] or "")
-            self.assertEqual(p_mal["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
-            self.assertEqual(p_mal["targets"]["vehicle_sil_core"], BV._empty_target_flags())
+            self.assertEqual(p_mal["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
+            self.assertEqual(p_mal["targets"]["vehicle_sil_core"], bv_flags._empty_target_flags())
 
     def test_windows_gnu_rsp_quoting_multi_token_wrappers_and_literal_at_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,8 +926,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_win_gnu), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", side_effect=lambda cp, _: f"banner:{cp}"):
-                info, _ = BV.extract_build_provenance(bdir, {"ndebug": True}, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", side_effect=lambda cp, _: f"banner:{cp}"):
+                info, _ = bv_prov.extract_build_provenance(bdir, {"ndebug": True}, is_windows=True)
 
             self.assertEqual(info["flags_source"], "compile_commands.json")
             self.assertIsNone(info["flags_warning"])
@@ -926,7 +936,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 info["targets"]["vehicle_sil_core"]["compiler_banner"],
                 f"banner:{bdir / '@tools/g++.exe'}",
             )
-            for name in BV.TARGET_TU_SUFFIXES:
+            for name in bv_cases.TARGET_TU_SUFFIXES:
                 self.assertEqual(info["targets"][name]["effective_opt_level"], "-O3")
                 self.assertTrue(info["targets"][name]["ndebug"])
 
@@ -972,11 +982,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_chdir), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info["flags_source"], "compile_commands.json")
             self.assertIsNone(info["flags_warning"])
-            for name in BV.TARGET_TU_SUFFIXES:
+            for name in bv_cases.TARGET_TU_SUFFIXES:
                 self.assertEqual(info["targets"][name]["optimization_flags"], ["-O3"])
                 self.assertEqual(info["targets"][name]["effective_opt_level"], "-O3")
                 self.assertTrue(info["targets"][name]["ndebug"])
@@ -1002,8 +1012,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_chained), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_chain, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_chain, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_chain["flags_source"], "compile_commands.json")
             self.assertEqual(info_chain["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O2")
             self.assertEqual(info_chain["targets"]["vehicle_sil_core"]["effective_opt_level"], "-O2")
@@ -1033,11 +1043,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_missing_in_alt), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_missing, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_missing, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_missing["flags_source"], "unavailable")
             for target_flags in info_missing["targets"].values():
-                self.assertEqual(target_flags, BV._empty_target_flags())
+                self.assertEqual(target_flags, bv_flags._empty_target_flags())
             warn_missing = info_missing["flags_warning"] or ""
             self.assertIn("unreadable response file(s)", warn_missing)
             self.assertIn("@flags.rsp", warn_missing)
@@ -1083,10 +1093,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 with self.subTest(posix_cmd=cmd):
                     cc = [{"directory": tmp, "file": f"{tmp}/tools/launch/main.cpp", "command": cmd}]
                     (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-                    with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                        info, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+                    with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                        info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
                     self.assertEqual(info["flags_source"], "unavailable")
-                    self.assertEqual(info["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+                    self.assertEqual(info["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
                     self.assertIn("malformed compile_commands.json command", info["flags_warning"] or "")
 
             win_cases = [
@@ -1099,10 +1109,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 with self.subTest(win_cmd=cmd):
                     cc = [{"directory": tmp, "file": f"{tmp}\\tools\\launch\\main.cpp", "command": cmd}]
                     (bdir / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
-                    with mock.patch.object(BV, "_compiler_banner", return_value="cl"):
-                        info, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+                    with mock.patch.object(bv_flags, "_compiler_banner", return_value="cl"):
+                        info, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
                     self.assertEqual(info["flags_source"], "unavailable")
-                    self.assertEqual(info["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+                    self.assertEqual(info["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
                     self.assertIn("malformed compile_commands.json command", info["flags_warning"] or "")
 
             # Legitimately quoted shell metacharacters, single-quoted/escaped $, and arguments[] with $ must pass.
@@ -1124,8 +1134,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_safe_quotes), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_safe, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_safe, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_safe["flags_source"], "compile_commands.json")
             self.assertIsNone(info_safe["flags_warning"])
             for target_flags in info_safe["targets"].values():
@@ -1157,10 +1167,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_partial_null), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_null, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_null, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_null["flags_source"], "compile_commands.json")
-            self.assertEqual(info_null["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_null["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertIsNone(info_null["targets"]["vehicle_sil_launch"]["optimization_flags"])
             self.assertEqual(info_null["targets"]["vehicle_sil_core"]["effective_opt_level"], "-O3")
             self.assertEqual(info_null["targets"]["vehicle_sil_bench_ecu"]["effective_opt_level"], "-O3")
@@ -1183,11 +1193,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_compilerless), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_cl, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_cl, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_cl["flags_source"], "compile_commands.json")
-            self.assertEqual(info_cl["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
-            self.assertEqual(info_cl["targets"]["vehicle_sil_core"], BV._empty_target_flags())
+            self.assertEqual(info_cl["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
+            self.assertEqual(info_cl["targets"]["vehicle_sil_core"], bv_flags._empty_target_flags())
             self.assertEqual(info_cl["targets"]["vehicle_sil_bench_ecu"]["effective_opt_level"], "-O3")
             warn_cl = info_cl["flags_warning"] or ""
             self.assertIn("malformed compile_commands.json command for vehicle_sil_launch, vehicle_sil_core", warn_cl)
@@ -1224,11 +1234,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
             for label, entry, is_win in malformed_entries:
                 with self.subTest(case=label):
                     (bdir / "compile_commands.json").write_text(json.dumps([entry]), encoding="utf-8")
-                    with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                        info_m, _ = BV.extract_build_provenance(bdir, None, is_windows=is_win)
+                    with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                        info_m, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=is_win)
                     self.assertEqual(info_m["flags_source"], "unavailable")
                     for target_flags in info_m["targets"].values():
-                        self.assertEqual(target_flags, BV._empty_target_flags())
+                        self.assertEqual(target_flags, bv_flags._empty_target_flags())
                     self.assertIn("malformed compile_commands.json command for vehicle_sil_launch", info_m["flags_warning"] or "")
 
             # 4. Non-dict elements or null/empty/whitespace file entries must not fall back to CMakeCache.txt.
@@ -1240,11 +1250,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
             ]:
                 with self.subTest(corrupt=label):
                     (bdir / "compile_commands.json").write_text(json.dumps(payload), encoding="utf-8")
-                    info_bad, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+                    info_bad, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
                     self.assertEqual(info_bad["flags_source"], "unavailable")
                     self.assertIsNotNone(info_bad["flags_warning"])
                     for target_flags in info_bad["targets"].values():
-                        self.assertEqual(target_flags, BV._empty_target_flags())
+                        self.assertEqual(target_flags, bv_flags._empty_target_flags())
 
             # 5. Legitimate compiler invocation with no -O flag still records optimization_flags: [].
             cc_unopt = [
@@ -1266,8 +1276,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
             ]
             (bdir / "CMakeCache.txt").unlink()
             (bdir / "compile_commands.json").write_text(json.dumps(cc_unopt), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++"):
-                info_unopt, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++"):
+                info_unopt, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_unopt["flags_source"], "compile_commands.json")
             self.assertIsNone(info_unopt["flags_warning"])
             for target_flags in info_unopt["targets"].values():
@@ -1300,12 +1310,12 @@ class TestBuildFlagExtraction(unittest.TestCase):
                         "file": f"{tmp}/{suffix}",
                         "command": "env -C alt1 ./my-g++ @flags.rsp -c x.cpp",
                     }
-                    for suffix in BV.TARGET_TU_SUFFIXES.values()
+                    for suffix in bv_cases.TARGET_TU_SUFFIXES.values()
                 ]
                 (bdir / "compile_commands.json").write_text(json.dumps(cc_rel), encoding="utf-8")
 
                 # Must resolve ./my-g++ in alt1 regardless of caller cwd (repo root or bdir with poison binary).
-                info_root, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+                info_root, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
                 self.assertEqual(info_root["flags_source"], "compile_commands.json")
                 self.assertEqual(info_root["targets"]["vehicle_sil_launch"]["compiler_banner"], "g++ (GCC) 14.2.0")
                 self.assertEqual(info_root["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -1314,7 +1324,7 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 old_cwd = os.getcwd()
                 try:
                     os.chdir(bdir)
-                    info_bdir, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+                    info_bdir, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
                 finally:
                     os.chdir(old_cwd)
                 self.assertEqual(info_bdir["targets"]["vehicle_sil_launch"]["compiler_banner"], "g++ (GCC) 14.2.0")
@@ -1343,10 +1353,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_amb), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value=None):
-                info_amb, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value=None):
+                info_amb, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_amb["flags_source"], "compile_commands.json")
-            self.assertEqual(info_amb["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_amb["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertIn("ambiguous compile_commands.json entries for vehicle_sil_launch", info_amb["flags_warning"] or "")
 
             # Nonexistent effective_dir with a relative compiler must fail closed (never execute in caller cwd).
@@ -1358,10 +1368,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 }
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_missing_dir), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", side_effect=AssertionError("must not invoke banner")):
-                info_nonexist, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", side_effect=AssertionError("must not invoke banner")):
+                info_nonexist, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_nonexist["flags_source"], "unavailable")
-            self.assertEqual(info_nonexist["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_nonexist["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertIn("malformed compile_commands.json command for vehicle_sil_launch", info_nonexist["flags_warning"] or "")
 
     def test_compiler_token_real_world_names_and_windows_drive_relative_paths(self):
@@ -1381,11 +1391,11 @@ class TestBuildFlagExtraction(unittest.TestCase):
             ]
             for compiler, is_win in valid_compilers:
                 with self.subTest(compiler=compiler):
-                    self.assertTrue(BV._is_plausible_compiler_token(compiler, windows=is_win))
+                    self.assertTrue(bv_flags._is_plausible_compiler_token(compiler, windows=is_win))
 
             # Windows drive-relative paths (e.g. D:flags.rsp, C:alt) must fail closed and never escape base_dir.
-            self.assertIsNone(BV._resolve_path_in_dir(bdir, "D:flags.rsp", windows=True))
-            self.assertIsNone(BV._resolve_path_in_dir(bdir, "C:alt", windows=True))
+            self.assertIsNone(bv_flags._resolve_path_in_dir(bdir, "D:flags.rsp", windows=True))
+            self.assertIsNone(bv_flags._resolve_path_in_dir(bdir, "C:alt", windows=True))
             (bdir / "flags.rsp").write_text("-O0\n", encoding="utf-8")
             (bdir / "CMakeCache.txt").write_text(
                 "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CXX_FLAGS_RELEASE:STRING=-O3 -DNDEBUG\n",
@@ -1399,10 +1409,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 }
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_drive_rel_rsp), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="cl"):
-                info_dr, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="cl"):
+                info_dr, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_dr["flags_source"], "unavailable")
-            self.assertEqual(info_dr["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_dr["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertIn("unreadable response file(s)", info_dr["flags_warning"] or "")
             self.assertIn("@D:flags.rsp", info_dr["flags_warning"] or "")
 
@@ -1414,10 +1424,10 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 }
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_drive_rel_chdir), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="cl"):
-                info_dc, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="cl"):
+                info_dc, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_dc["flags_source"], "unavailable")
-            self.assertEqual(info_dc["targets"]["vehicle_sil_launch"], BV._empty_target_flags())
+            self.assertEqual(info_dc["targets"]["vehicle_sil_launch"], bv_flags._empty_target_flags())
             self.assertIn("malformed compile_commands.json command", info_dc["flags_warning"] or "")
 
     def test_windows_msys2_path_semantics_and_compiler_identity_normalization(self):
@@ -1454,17 +1464,17 @@ class TestBuildFlagExtraction(unittest.TestCase):
             # 1. Under simulated WindowsPath (where Path("/usr/bin/g++").is_absolute() is False),
             # is_windows=False must still recognize POSIX absolute paths in _validate_entry_dir,
             # _resolve_path_in_dir, and _resolve_compiler_path (even when effective_dir does not exist).
-            with mock.patch.object(BV, "Path", _MsysSimulatedPath):
-                self.assertIsNotNone(BV._validate_entry_dir("/tmp/posix-build", windows=False))
-                self.assertIsNone(BV._validate_entry_dir("rel/dir", windows=False))
+            with mock.patch.object(bv_flags, "Path", _MsysSimulatedPath):
+                self.assertIsNotNone(bv_flags._validate_entry_dir("/tmp/posix-build", windows=False))
+                self.assertIsNone(bv_flags._validate_entry_dir("rel/dir", windows=False))
                 self.assertIsNotNone(
-                    BV._resolve_path_in_dir(msys_bdir / "nonexistent", "/usr/bin/g++", windows=False)
+                    bv_flags._resolve_path_in_dir(msys_bdir / "nonexistent", "/usr/bin/g++", windows=False)
                 )
                 self.assertIsNone(
-                    BV._resolve_path_in_dir(msys_bdir / "nonexistent", "../flags.rsp", windows=False)
+                    bv_flags._resolve_path_in_dir(msys_bdir / "nonexistent", "../flags.rsp", windows=False)
                 )
                 self.assertEqual(
-                    BV._resolve_compiler_path("/usr/bin/g++", msys_bdir / "nonexistent", windows=False),
+                    bv_flags._resolve_compiler_path("/usr/bin/g++", msys_bdir / "nonexistent", windows=False),
                     "/usr/bin/g++",
                 )
 
@@ -1482,10 +1492,9 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 ]
                 (bdir / "compile_commands.json").write_text(json.dumps(cc_posix_missing), encoding="utf-8")
                 seen_posix: list[str] = []
-                with mock.patch.object(
-                    BV, "_compiler_banner", side_effect=lambda cp, _: seen_posix.append(cp) or "g++"
+                with mock.patch.object(bv_flags, "_compiler_banner", side_effect=lambda cp, _: seen_posix.append(cp) or "g++"
                 ):
-                    info_posix, _ = BV.extract_build_provenance(msys_bdir, None, is_windows=False)
+                    info_posix, _ = bv_prov.extract_build_provenance(msys_bdir, None, is_windows=False)
                 self.assertEqual(info_posix["flags_source"], "unavailable")
                 self.assertEqual(seen_posix, ["/usr/bin/g++", "/usr/bin/g++"])
                 warn_posix = info_posix["flags_warning"] or ""
@@ -1503,8 +1512,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                     }
                 ]
                 (bdir / "compile_commands.json").write_text(json.dumps(cc_rel_missing), encoding="utf-8")
-                with mock.patch.object(BV, "_compiler_banner", side_effect=AssertionError("must not invoke banner")):
-                    info_rel_missing, _ = BV.extract_build_provenance(msys_bdir, None, is_windows=False)
+                with mock.patch.object(bv_flags, "_compiler_banner", side_effect=AssertionError("must not invoke banner")):
+                    info_rel_missing, _ = bv_prov.extract_build_provenance(msys_bdir, None, is_windows=False)
                 self.assertEqual(info_rel_missing["flags_source"], "unavailable")
                 self.assertIn("malformed compile_commands.json command", info_rel_missing["flags_warning"] or "")
 
@@ -1529,14 +1538,13 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 ]
                 (bdir / "compile_commands.json").write_text(json.dumps(cc_win_preserve), encoding="utf-8")
                 seen_win: list[str] = []
-                with mock.patch.object(
-                    BV, "_compiler_banner", side_effect=lambda cp, _: seen_win.append(cp) or "g++ (GCC) 14.2.0"
+                with mock.patch.object(bv_flags, "_compiler_banner", side_effect=lambda cp, _: seen_win.append(cp) or "g++ (GCC) 14.2.0"
                 ):
-                    info_win, _ = BV.extract_build_provenance(msys_bdir, None, is_windows=True)
+                    info_win, _ = bv_prov.extract_build_provenance(msys_bdir, None, is_windows=True)
                 self.assertEqual(seen_win, [r"C:\msys64\ucrt64\bin\g++.exe"] * 3)
                 self.assertEqual(info_win["flags_source"], "compile_commands.json")
                 self.assertEqual(info_win["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
-                self.assertEqual(info_win["targets"]["vehicle_sil_core"], BV._empty_target_flags())
+                self.assertEqual(info_win["targets"]["vehicle_sil_core"], bv_flags._empty_target_flags())
                 warn_win = info_win["flags_warning"] or ""
                 self.assertIn("unreadable response file(s)", warn_win)
                 self.assertIn("@../flags.rsp", warn_win)
@@ -1567,8 +1575,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_win_equiv), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                info_win_eq, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                info_win_eq, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_win_eq["flags_source"], "compile_commands.json")
             self.assertIsNone(info_win_eq["flags_warning"])
             self.assertEqual(info_win_eq["targets"]["vehicle_sil_launch"]["effective_opt_level"], "-O3")
@@ -1596,8 +1604,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_posix_equiv), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
-                info_posix_eq, _ = BV.extract_build_provenance(bdir, None, is_windows=False)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value="g++ (GCC) 14.2.0"):
+                info_posix_eq, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=False)
             self.assertEqual(info_posix_eq["flags_source"], "compile_commands.json")
             self.assertIsNone(info_posix_eq["flags_warning"])
 
@@ -1614,8 +1622,8 @@ class TestBuildFlagExtraction(unittest.TestCase):
                 },
             ]
             (bdir / "compile_commands.json").write_text(json.dumps(cc_win_diff), encoding="utf-8")
-            with mock.patch.object(BV, "_compiler_banner", return_value=None):
-                info_win_diff, _ = BV.extract_build_provenance(bdir, None, is_windows=True)
+            with mock.patch.object(bv_flags, "_compiler_banner", return_value=None):
+                info_win_diff, _ = bv_prov.extract_build_provenance(bdir, None, is_windows=True)
             self.assertEqual(info_win_diff["flags_source"], "unavailable")
             self.assertIn("ambiguous compile_commands.json entries for vehicle_sil_launch", info_win_diff["flags_warning"] or "")
 
@@ -1669,7 +1677,7 @@ class TestDependencyProvenance(unittest.TestCase):
             silkit_dir = parent / "external" / "sil-kit"
             silkit_dir.mkdir(parents=True)
 
-            repo_info, deps_info = BV._collect_repo_and_dependency_provenance(
+            repo_info, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=parent,
@@ -1681,7 +1689,7 @@ class TestDependencyProvenance(unittest.TestCase):
             # Even if a bogus empty .git directory exists inside external/sil-kit (causing git to climb to parent),
             # --show-toplevel verification must prevent attributing parent's HEAD/tag to SIL Kit.
             (silkit_dir / ".git").mkdir()
-            _, deps_info2 = BV._collect_repo_and_dependency_provenance(
+            _, deps_info2 = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=parent,
@@ -1692,7 +1700,7 @@ class TestDependencyProvenance(unittest.TestCase):
             # Degenerate .git file pointing back to parent's .git must also be rejected via --git-dir comparison.
             (silkit_dir / ".git").rmdir()
             (silkit_dir / ".git").write_text(f"gitdir: {(parent / '.git').as_posix()}\n", encoding="utf-8")
-            _, deps_info3 = BV._collect_repo_and_dependency_provenance(
+            _, deps_info3 = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=parent,
@@ -1714,7 +1722,7 @@ class TestDependencyProvenance(unittest.TestCase):
                 os.environ,
                 {"GIT_DIR": str(parent / ".git"), "GIT_WORK_TREE": str(parent)},
             ):
-                repo_info, deps_info = BV._collect_repo_and_dependency_provenance(
+                repo_info, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent,
@@ -1731,7 +1739,7 @@ class TestDependencyProvenance(unittest.TestCase):
                 os.environ,
                 {"GIT_DIR": str(parent_uninit / ".git"), "GIT_WORK_TREE": str(parent_uninit)},
             ):
-                repo_info2, deps_info2 = BV._collect_repo_and_dependency_provenance(
+                repo_info2, deps_info2 = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent_uninit,
@@ -1748,7 +1756,7 @@ class TestDependencyProvenance(unittest.TestCase):
             silkit_sha = self._init_repo_with_commit(silkit_dir, "CMakeLists.txt", "v5.0.8-silkit")
 
             self.assertNotEqual(parent_sha, silkit_sha)
-            repo_info, deps_info = BV._collect_repo_and_dependency_provenance(
+            repo_info, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": ["control-server"]},
                 {"VEHICLE_SIL_STATIC": "ON"},
                 root=parent,
@@ -1769,7 +1777,7 @@ class TestDependencyProvenance(unittest.TestCase):
             )
             self.assertTrue((silkit_dir2 / ".git").is_file())
             self.assertNotEqual(parent2_sha, silkit_sha2)
-            repo_info2, deps_info2 = BV._collect_repo_and_dependency_provenance(
+            repo_info2, deps_info2 = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=parent2,
@@ -1790,7 +1798,7 @@ class TestDependencyProvenance(unittest.TestCase):
             silkit_dir = wt_dir / "external" / "sil-kit"
             silkit_dir.mkdir(parents=True)
             (silkit_dir / ".git").write_text(f"gitdir: {(main_repo / '.git').as_posix()}\n", encoding="utf-8")
-            repo_info, deps_info = BV._collect_repo_and_dependency_provenance(
+            repo_info, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=wt_dir,
@@ -1806,7 +1814,7 @@ class TestDependencyProvenance(unittest.TestCase):
                 silkit_dir, "CMakeLists.txt", "v5.0.8-wt-submod", separate_git_dir=submod_gitdir
             )
             self.assertNotEqual(main_sha, silkit_sha)
-            _, deps_info2 = BV._collect_repo_and_dependency_provenance(
+            _, deps_info2 = bv_prov._collect_repo_and_dependency_provenance(
                 {"vehicle_sil": "0.4.0", "features": []},
                 {},
                 root=wt_dir,
@@ -1824,15 +1832,15 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
         return text
 
     def test_msys_to_windows_path_rewrites_drive_paths_only(self):
-        self.assertEqual(BV._msys_to_windows_path("/c"), "C:/")
-        self.assertEqual(BV._msys_to_windows_path("/c/"), "C:/")
-        self.assertEqual(BV._msys_to_windows_path("/c/Users/runneradmin/repo"), "C:/Users/runneradmin/repo")
-        self.assertEqual(BV._msys_to_windows_path("/d/a/vehicle-sil/external/sil-kit"), "D:/a/vehicle-sil/external/sil-kit")
-        self.assertEqual(BV._msys_to_windows_path("C:/Users/dev/repo"), "C:/Users/dev/repo")
-        self.assertEqual(BV._msys_to_windows_path(".git"), ".git")
+        self.assertEqual(bv_prov._msys_to_windows_path("/c"), "C:/")
+        self.assertEqual(bv_prov._msys_to_windows_path("/c/"), "C:/")
+        self.assertEqual(bv_prov._msys_to_windows_path("/c/Users/runneradmin/repo"), "C:/Users/runneradmin/repo")
+        self.assertEqual(bv_prov._msys_to_windows_path("/d/a/vehicle-sil/external/sil-kit"), "D:/a/vehicle-sil/external/sil-kit")
+        self.assertEqual(bv_prov._msys_to_windows_path("C:/Users/dev/repo"), "C:/Users/dev/repo")
+        self.assertEqual(bv_prov._msys_to_windows_path(".git"), ".git")
         # Non-drive POSIX paths and UNC paths must stay untouched.
-        self.assertEqual(BV._msys_to_windows_path("/usr/bin/git"), "/usr/bin/git")
-        self.assertEqual(BV._msys_to_windows_path("//server/share/repo"), "//server/share/repo")
+        self.assertEqual(bv_prov._msys_to_windows_path("/usr/bin/git"), "/usr/bin/git")
+        self.assertEqual(bv_prov._msys_to_windows_path("//server/share/repo"), "//server/share/repo")
 
     def test_normalize_git_path_converts_msys_drive_and_cygpath_virtual_mounts_when_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1847,32 +1855,32 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
             drive_root = Path(drive_root_str) if os.name == "nt" else PureWindowsPath(drive_root_str)
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", return_value=None),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", return_value=None),
             ):
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path(msys_cwd, cwd)),
-                    BV._path_compare_key(cwd),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path(msys_cwd, cwd)),
+                    bv_prov._path_compare_key(cwd),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path(msys_cwd.swapcase(), cwd)),
-                    BV._path_compare_key(cwd),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path(msys_cwd.swapcase(), cwd)),
+                    bv_prov._path_compare_key(cwd),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path(msys_root, cwd)),
-                    BV._path_compare_key(drive_root),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path(msys_root, cwd)),
+                    bv_prov._path_compare_key(drive_root),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path(f"{msys_root}/", cwd)),
-                    BV._path_compare_key(drive_root),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path(f"{msys_root}/", cwd)),
+                    bv_prov._path_compare_key(drive_root),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path(".git", cwd)),
-                    BV._path_compare_key(cwd / ".git"),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path(".git", cwd)),
+                    bv_prov._path_compare_key(cwd / ".git"),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path("../../.git/modules/external/sil-kit", cwd)),
-                    BV._path_compare_key(base / ".git" / "modules" / "external" / "sil-kit"),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path("../../.git/modules/external/sil-kit", cwd)),
+                    bv_prov._path_compare_key(base / ".git" / "modules" / "external" / "sil-kit"),
                 )
 
             # MSYS2 virtual mounts (/tmp/..., /home/...) are resolved via cygpath -w when available.
@@ -1887,16 +1895,16 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
                 return None
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", side_effect=fake_cygpath),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", side_effect=fake_cygpath),
             ):
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path("/tmp/tmp123/repo/.git", cwd)),
-                    BV._path_compare_key(win_tmp_target),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path("/tmp/tmp123/repo/.git", cwd)),
+                    bv_prov._path_compare_key(win_tmp_target),
                 )
                 self.assertEqual(
-                    BV._path_compare_key(BV._normalize_git_path("/home/runner/repo/.git", cwd)),
-                    BV._path_compare_key(win_home_target),
+                    bv_prov._path_compare_key(bv_prov._normalize_git_path("/home/runner/repo/.git", cwd)),
+                    bv_prov._path_compare_key(win_home_target),
                 )
 
     def test_collect_dependency_provenance_handles_msys_tmp_and_drive_paths_under_mocked_nt(self):
@@ -1946,13 +1954,13 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
                 return orig_exists(self_path)
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", side_effect=fake_cygpath),
-                mock.patch.object(BV, "_git_output", side_effect=fake_git_output),
-                mock.patch.object(BV.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", side_effect=fake_cygpath),
+                mock.patch.object(bv_prov, "_git_output", side_effect=fake_git_output),
+                mock.patch.object(bv_prov.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
                 mock.patch.object(Path, "exists", fake_exists),
             ):
-                repo_info, deps_info = BV._collect_repo_and_dependency_provenance(
+                repo_info, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent,
@@ -1969,13 +1977,13 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
                 return fake_git_output(args, cwd=cwd)
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", side_effect=fake_cygpath),
-                mock.patch.object(BV, "_git_output", side_effect=fake_git_output_climbed),
-                mock.patch.object(BV.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", side_effect=fake_cygpath),
+                mock.patch.object(bv_prov, "_git_output", side_effect=fake_git_output_climbed),
+                mock.patch.object(bv_prov.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
                 mock.patch.object(Path, "exists", fake_exists),
             ):
-                _, deps_info_climbed = BV._collect_repo_and_dependency_provenance(
+                _, deps_info_climbed = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent,
@@ -1990,13 +1998,13 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
                 return fake_git_output(args, cwd=cwd)
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", side_effect=fake_cygpath),
-                mock.patch.object(BV, "_git_output", side_effect=fake_git_output_parent_leak),
-                mock.patch.object(BV.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", side_effect=fake_cygpath),
+                mock.patch.object(bv_prov, "_git_output", side_effect=fake_git_output_parent_leak),
+                mock.patch.object(bv_prov.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
                 mock.patch.object(Path, "exists", fake_exists),
             ):
-                _, deps_info_leak = BV._collect_repo_and_dependency_provenance(
+                _, deps_info_leak = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent,
@@ -2024,13 +2032,13 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
                 return None
 
             with (
-                mock.patch.object(BV.os, "name", "nt"),
-                mock.patch.object(BV, "_cygpath_to_windows", return_value=None),
-                mock.patch.object(BV, "_git_output", side_effect=fake_git_rel_parent_abs_silkit),
-                mock.patch.object(BV.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
+                mock.patch.object(bv_prov.os, "name", "nt"),
+                mock.patch.object(bv_prov, "_cygpath_to_windows", return_value=None),
+                mock.patch.object(bv_prov, "_git_output", side_effect=fake_git_rel_parent_abs_silkit),
+                mock.patch.object(bv_prov.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)),
                 mock.patch.object(Path, "exists", fake_exists),
             ):
-                _, deps_info_nocyg = BV._collect_repo_and_dependency_provenance(
+                _, deps_info_nocyg = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=parent,
@@ -2038,7 +2046,7 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
             self.assertIsNone(deps_info_nocyg["sil_kit"]["submodule_commit"])
             self.assertIsNone(deps_info_nocyg["sil_kit"]["tag"])
 
-            self.assertEqual(BV._msys_to_windows_path("/cygdrive/c/Users/dev/repo"), "C:/Users/dev/repo")
+            self.assertEqual(bv_prov._msys_to_windows_path("/cygdrive/c/Users/dev/repo"), "C:/Users/dev/repo")
 
     @unittest.skipUnless(shutil.which("git"), "git executable is required")
     def test_git_ceiling_directories_env_does_not_leak_ancestor_repo_into_silkit(self):
@@ -2051,7 +2059,7 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
             (silkit / ".git").write_text(f"gitdir: {(mono / '.git').as_posix()}\n", encoding="utf-8")
 
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(mono / "subprojects")}):
-                _, deps_info = BV._collect_repo_and_dependency_provenance(
+                _, deps_info = bv_prov._collect_repo_and_dependency_provenance(
                     {"vehicle_sil": "0.4.0", "features": []},
                     {},
                     root=vsil,
@@ -2062,33 +2070,33 @@ class TestWindowsMsysGitPathNormalization(unittest.TestCase):
 
 class TestAlignmentValidation(unittest.TestCase):
     def test_canonical_aligned_passes(self):
-        cases = BV.resolve_cases("canonical")
-        BV.validate_window_alignment(cases, warmup_ms=200, measure_ms=20000)
-        BV.validate_window_alignment(cases, warmup_ms=50, measure_ms=200)
-        BV.validate_window_alignment(cases, warmup_ms=0, measure_ms=10)
+        cases = bv_cases.resolve_cases("canonical")
+        bv_cases.validate_window_alignment(cases, warmup_ms=200, measure_ms=20000)
+        bv_cases.validate_window_alignment(cases, warmup_ms=50, measure_ms=200)
+        bv_cases.validate_window_alignment(cases, warmup_ms=0, measure_ms=10)
 
     def test_unaligned_warmup_or_measure_raises_usage_error(self):
-        cases = BV.resolve_cases("canonical")
-        with self.assertRaises(BV.UsageError):
-            BV.validate_window_alignment(cases, warmup_ms=55, measure_ms=200)
-        with self.assertRaises(BV.UsageError):
-            BV.validate_window_alignment(cases, warmup_ms=50, measure_ms=205)
-        with self.assertRaises(BV.UsageError):
-            BV.validate_window_alignment(cases, warmup_ms=-10, measure_ms=200)
-        with self.assertRaises(BV.UsageError):
-            BV.validate_window_alignment(cases, warmup_ms=0, measure_ms=0)
+        cases = bv_cases.resolve_cases("canonical")
+        with self.assertRaises(bv_cases.UsageError):
+            bv_cases.validate_window_alignment(cases, warmup_ms=55, measure_ms=200)
+        with self.assertRaises(bv_cases.UsageError):
+            bv_cases.validate_window_alignment(cases, warmup_ms=50, measure_ms=205)
+        with self.assertRaises(bv_cases.UsageError):
+            bv_cases.validate_window_alignment(cases, warmup_ms=-10, measure_ms=200)
+        with self.assertRaises(bv_cases.UsageError):
+            bv_cases.validate_window_alignment(cases, warmup_ms=0, measure_ms=0)
 
     def test_cli_exits_2_on_unaligned_args(self):
-        rc = BV.main(["--warmup-ms", "55", "--measure-ms", "200"])
+        rc = BV_CLI.main(["--warmup-ms", "55", "--measure-ms", "200"])
         self.assertEqual(rc, 2)
 
 
 class TestCausalTraceVerifier(unittest.TestCase):
     def test_valid_canonical_cases_including_case_c_rx_at_w_plus_m(self):
-        for cid in BV.CANONICAL_CASE_IDS:
-            case = BV.ALL_CASES[cid]
+        for cid in bv_cases.CANONICAL_CASE_IDS:
+            case = bv_cases.ALL_CASES[cid]
             summaries, traces = _synthesize_valid_traces(case, warmup_ms=50, measure_ms=200)
-            res = BV.verify_iteration_traces(case, 50, 200, summaries, traces)
+            res = bv_verify.verify_iteration_traces(case, 50, 200, summaries, traces)
             if cid == "case_a_1ecu_1ms":
                 self.assertEqual(res["tx_total"], 25)
                 self.assertEqual(res["rx_total"], 0)
@@ -2104,7 +2112,7 @@ class TestCausalTraceVerifier(unittest.TestCase):
                 self.assertEqual(len(ecu0_boundary), 4)
 
     def test_injected_faults_fail_verifier(self):
-        case = BV.ALL_CASES["case_c_5ecu_mixed"]
+        case = bv_cases.ALL_CASES["case_c_5ecu_mixed"]
         base_summaries, base_traces = _synthesize_valid_traces(case, warmup_ms=50, measure_ms=200)
 
         # 1. Off-by-1 ms rx_ms.
@@ -2113,31 +2121,31 @@ class TestCausalTraceVerifier(unittest.TestCase):
             if ev.direction == "R":
                 t["ecu1"][i] = dataclasses.replace(ev, rx_ms=ev.rx_ms + 1)
                 break
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 2. Missing boundary frame at rx_ms == W + M (250) on ecu0.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         t["ecu0"] = [ev for ev in t["ecu0"] if not (ev.direction == "R" and ev.rx_ms == 250)]
         s["ecu0"]["rx_total"] -= 4
         s["ecu0"]["rx_in_window"] -= 4
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 3. Extra TX at tx_ms == W + M (250).
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         t["ecu0"].append(
-            BV.TraceEvent("T", 250, None, 0x100, 25, _make_payload_hex(0, 0, 25))
+            bv_cases.TraceEvent("T", 250, None, 0x100, 25, _make_payload_hex(0, 0, 25))
         )
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 4. Duplicate RX frame.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         first_rx = next(ev for ev in t["ecu1"] if ev.direction == "R")
         t["ecu1"].append(first_rx)
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 5. Corrupted payload on receiver.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
@@ -2145,50 +2153,50 @@ class TestCausalTraceVerifier(unittest.TestCase):
             if ev.direction == "R":
                 t["ecu2"][i] = dataclasses.replace(ev, payload_hex="deadbeef00000000")
                 break
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 6. Wrong window_steps.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         s["ecu0"]["window_steps"] -= 1
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 7. Non-zero CAN drop counter.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         s["ecu1"]["can_stats"]["receive_overflows"] = 1
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 8. Missing can_stats or frames_sent / frames_received mismatch.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         del s["ecu1"]["can_stats"]
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         s["ecu0"]["can_stats"]["frames_sent"] += 1
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         s["ecu0"]["can_stats"]["frames_received"] += 5
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 9. Reversed/reordered RX trace in comm.tsv must fail!
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         tx_only = [ev for ev in t["ecu0"] if ev.direction == "T"]
         rx_only = [ev for ev in t["ecu0"] if ev.direction == "R"]
         t["ecu0"] = [*tx_only, *reversed(rx_only)]
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 10. Non-integer-ms CAN RX timestamp detected.
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
         s["ecu0"]["sub_ms_rx_timestamps"] = 1
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
         # 11. Malformed non-hex payload raises VerificationError (not ValueError).
         s, t = copy.deepcopy(base_summaries), copy.deepcopy(base_traces)
@@ -2196,84 +2204,84 @@ class TestCausalTraceVerifier(unittest.TestCase):
             if ev.direction == "T":
                 t["ecu0"][i] = dataclasses.replace(ev, payload_hex="zzzzzzzzzzzzzzzz")
                 break
-        with self.assertRaises(BV.VerificationError):
-            BV.verify_iteration_traces(case, 50, 200, s, t)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.verify_iteration_traces(case, 50, 200, s, t)
 
     def test_multi_frame_seq_wrap_canonical_order_passes(self):
         # Regression for asymmetric sort-key bug when can_frames > 1 crosses uint16 seq wrap (65535 -> 0).
-        case = BV.CaseSpec(
+        case = bv_cases.CaseSpec(
             case_id="multi_frame_wrap",
             description="2 ECUs with 3 frames/slot crossing seq wrap",
             ecus=(
-                BV.EcuSpec(ecu_id=0, name="ecu0", step_ms=1, can_period_ms=10, can_offset_ms=0, can_frames=3),
-                BV.EcuSpec(ecu_id=1, name="ecu1", step_ms=1, can_period_ms=10, can_offset_ms=1, can_frames=3),
+                bv_cases.EcuSpec(ecu_id=0, name="ecu0", step_ms=1, can_period_ms=10, can_offset_ms=0, can_frames=3),
+                bv_cases.EcuSpec(ecu_id=1, name="ecu1", step_ms=1, can_period_ms=10, can_offset_ms=1, can_frames=3),
             ),
         )
         # Force payload_u64_le ordering to differ from hex-string / seq order by varying high bytes.
         tx0 = [
-            BV.TraceEvent("T", 0, None, 0x100, 0, _make_payload_hex(0, 0, 0, word=0xFF000000)),
-            BV.TraceEvent("T", 0, None, 0x100, 1, _make_payload_hex(0, 1, 1, word=0x01000000)),
-            BV.TraceEvent("T", 0, None, 0x100, 2, _make_payload_hex(0, 2, 2, word=0x00000000)),
+            bv_cases.TraceEvent("T", 0, None, 0x100, 0, _make_payload_hex(0, 0, 0, word=0xFF000000)),
+            bv_cases.TraceEvent("T", 0, None, 0x100, 1, _make_payload_hex(0, 1, 1, word=0x01000000)),
+            bv_cases.TraceEvent("T", 0, None, 0x100, 2, _make_payload_hex(0, 2, 2, word=0x00000000)),
         ]
         tx1 = [
-            BV.TraceEvent("T", 1, None, 0x101, 0, _make_payload_hex(1, 0, 0, word=0x22)),
-            BV.TraceEvent("T", 1, None, 0x101, 1, _make_payload_hex(1, 1, 1, word=0x22)),
-            BV.TraceEvent("T", 1, None, 0x101, 2, _make_payload_hex(1, 2, 2, word=0x22)),
+            bv_cases.TraceEvent("T", 1, None, 0x101, 0, _make_payload_hex(1, 0, 0, word=0x22)),
+            bv_cases.TraceEvent("T", 1, None, 0x101, 1, _make_payload_hex(1, 1, 1, word=0x22)),
+            bv_cases.TraceEvent("T", 1, None, 0x101, 2, _make_payload_hex(1, 2, 2, word=0x22)),
         ]
         rx0 = sorted(
-            [BV.TraceEvent("R", e.tx_ms, e.tx_ms + 1, e.can_id, e.seq, e.payload_hex) for e in tx1],
-            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, BV._payload_u64_le(ev.payload_hex, "ecu0")),
+            [bv_cases.TraceEvent("R", e.tx_ms, e.tx_ms + 1, e.can_id, e.seq, e.payload_hex) for e in tx1],
+            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, bv_verify._payload_u64_le(ev.payload_hex, "ecu0")),
         )
         rx1 = sorted(
-            [BV.TraceEvent("R", e.tx_ms, e.tx_ms + 1, e.can_id, e.seq, e.payload_hex) for e in tx0],
-            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, BV._payload_u64_le(ev.payload_hex, "ecu1")),
+            [bv_cases.TraceEvent("R", e.tx_ms, e.tx_ms + 1, e.can_id, e.seq, e.payload_hex) for e in tx0],
+            key=lambda ev: (ev.rx_ms, ev.tx_ms, ev.can_id, bv_verify._payload_u64_le(ev.payload_hex, "ecu1")),
         )
         summaries, _ = _synthesize_valid_traces(case, warmup_ms=0, measure_ms=10)
         traces = {"ecu0": [*tx0, *rx0], "ecu1": [*tx1, *rx1]}
-        BV.verify_iteration_traces(case, 0, 10, summaries, traces)
+        bv_verify.verify_iteration_traces(case, 0, 10, summaries, traces)
 
 
 class TestBoundaryGuardsAndSummary(unittest.TestCase):
     def test_paused_or_paced_run_is_rejected(self):
-        case = BV.ALL_CASES["case_a_1ecu_1ms"]
+        case = bv_cases.ALL_CASES["case_a_1ecu_1ms"]
         good_report = {
             "result": "passed",
             "findings": [],
             "timing": {"sim_ms": 260, "time_step_ms": 1, "wall_ms": 15, "paused_ms": 0, "paced_steps": 0},
             "participants": [{"name": "ecu0", "exit_code": 0, "control_link": {"state": "connected", "late_messages": 0}}],
         }
-        BV.validate_launcher_report(case, good_report, 260, 1)
+        bv_verify.validate_launcher_report(case, good_report, 260, 1)
 
         paused = copy.deepcopy(good_report)
         paused["timing"]["paused_ms"] = 10
-        with self.assertRaises(BV.VerificationError):
-            BV.validate_launcher_report(case, paused, 260, 1)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.validate_launcher_report(case, paused, 260, 1)
 
         paced = copy.deepcopy(good_report)
         paced["timing"]["paced_steps"] = 1
-        with self.assertRaises(BV.VerificationError):
-            BV.validate_launcher_report(case, paced, 260, 1)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.validate_launcher_report(case, paced, 260, 1)
 
         # Extra unexpected participant (e.g. NetworkSimulator) must be rejected.
         extra = copy.deepcopy(good_report)
         extra["participants"].append({"name": "NetworkSimulator", "exit_code": 0, "control_link": {"state": "connected", "late_messages": 0}})
-        with self.assertRaises(BV.VerificationError):
-            BV.validate_launcher_report(case, extra, 260, 1)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.validate_launcher_report(case, extra, 260, 1)
 
         # Missing required keys (no silent 0 default) must be rejected.
         for missing_key in ("paused_ms", "paced_steps"):
             missing = copy.deepcopy(good_report)
             del missing["timing"][missing_key]
-            with self.assertRaises(BV.VerificationError):
-                BV.validate_launcher_report(case, missing, 260, 1)
+            with self.assertRaises(bv_cases.VerificationError):
+                bv_verify.validate_launcher_report(case, missing, 260, 1)
 
         missing_late = copy.deepcopy(good_report)
         del missing_late["participants"][0]["control_link"]["late_messages"]
-        with self.assertRaises(BV.VerificationError):
-            BV.validate_launcher_report(case, missing_late, 260, 1)
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_verify.validate_launcher_report(case, missing_late, 260, 1)
 
     def test_warmup_excluded_from_summary_and_sha_mismatch_rejected(self):
-        case = BV.ALL_CASES["case_a_1ecu_1ms"]
+        case = bv_cases.ALL_CASES["case_a_1ecu_1ms"]
         summaries, _ = _synthesize_valid_traces(case, 50, 200)
 
         def make_iter(phase: str, idx: int, wall_ms: float, sha: str) -> dict:
@@ -2300,7 +2308,7 @@ class TestBoundaryGuardsAndSummary(unittest.TestCase):
 
         sha = "a" * 64
         # Huge warm-up wall_ms (999.0) must NOT contaminate summary median!
-        report = BV.build_case_report(
+        report = bv_report.build_case_report(
             case,
             50,
             200,
@@ -2314,8 +2322,8 @@ class TestBoundaryGuardsAndSummary(unittest.TestCase):
         self.assertEqual(report["summary"]["steady_state_wall_ms"]["max"], 12.0)
 
         # Cross-iteration SHA mismatch must raise VerificationError.
-        with self.assertRaises(BV.VerificationError):
-            BV.build_case_report(
+        with self.assertRaises(bv_cases.VerificationError):
+            bv_report.build_case_report(
                 case,
                 50,
                 200,
@@ -2341,13 +2349,13 @@ class TestCrossPlatformProcessCpu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             with (
-                mock.patch.object(BV.subprocess, "Popen", FakePopen),
-                mock.patch.object(BV.os, "name", "posix"),
-                mock.patch.object(BV.os, "wait4", return_value=(4242, 0, fake_ru), create=True) as mock_w4,
-                mock.patch.object(BV.os, "waitstatus_to_exitcode", return_value=0, create=True),
-                mock.patch.object(BV.sys, "platform", "darwin"),
+                mock.patch.object(bv_runner.subprocess, "Popen", FakePopen),
+                mock.patch.object(bv_runner.os, "name", "posix"),
+                mock.patch.object(bv_runner.os, "wait4", return_value=(4242, 0, fake_ru), create=True) as mock_w4,
+                mock.patch.object(bv_runner.os, "waitstatus_to_exitcode", return_value=0, create=True),
+                mock.patch.object(bv_runner.sys, "platform", "darwin"),
             ):
-                rc, _wall, cpu = BV.run_launcher_with_rusage(
+                rc, _wall, cpu = bv_runner.run_launcher_with_rusage(
                     ["fake"], tdir, tdir / "out.json", tdir / "err.log"
                 )
             mock_w4.assert_called_once_with(4242, 0)
@@ -2373,10 +2381,10 @@ class TestCrossPlatformProcessCpu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             with (
-                mock.patch.object(BV.subprocess, "Popen", FakePopen),
-                mock.patch.object(BV.os, "name", "nt"),
+                mock.patch.object(bv_runner.subprocess, "Popen", FakePopen),
+                mock.patch.object(bv_runner.os, "name", "nt"),
             ):
-                rc, _wall, cpu = BV.run_launcher_with_rusage(
+                rc, _wall, cpu = bv_runner.run_launcher_with_rusage(
                     ["fake"], tdir, tdir / "out.json", tdir / "err.log"
                 )
             self.assertEqual(rc, 0)
@@ -2396,27 +2404,27 @@ class TestCrossPlatformProcessCpu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             with (
-                mock.patch.object(BV.subprocess, "Popen", FakePopen),
-                mock.patch.object(BV.os, "name", "posix"),
-                mock.patch.object(BV.os, "wait4", side_effect=KeyboardInterrupt, create=True),
-                mock.patch.object(BV.verify_common, "stop_group") as mock_stop,
+                mock.patch.object(bv_runner.subprocess, "Popen", FakePopen),
+                mock.patch.object(bv_runner.os, "name", "posix"),
+                mock.patch.object(bv_runner.os, "wait4", side_effect=KeyboardInterrupt, create=True),
+                mock.patch.object(bv_runner.verify_common, "stop_group") as mock_stop,
             ):
                 with self.assertRaises(KeyboardInterrupt):
-                    BV.run_launcher_with_rusage(
+                    bv_runner.run_launcher_with_rusage(
                         ["fake"], tdir, tdir / "out.json", tdir / "err.log"
                     )
             mock_stop.assert_called_once()
 
     def test_schema_ref_cross_drive_value_error_falls_back(self):
-        with mock.patch.object(BV.os.path, "relpath", side_effect=ValueError("different mounts")):
-            ref = BV.schema_ref_for_output(Path("/other/drive/report.json"))
+        with mock.patch.object(bv_report.os.path, "relpath", side_effect=ValueError("different mounts")):
+            ref = bv_report.schema_ref_for_output(Path("/other/drive/report.json"))
         self.assertTrue(ref.endswith("schema/benchmark-report.schema.json"))
 
 
 class TestControlMetricsIntegration(unittest.TestCase):
     def test_feature_detection(self):
-        self.assertTrue(BV.launcher_supports_control_metrics({"features": ["control-metrics"], "formats": {"control_metrics": 1}}))
-        self.assertFalse(BV.launcher_supports_control_metrics({"features": ["control-server"], "formats": {"run": 2}}))
+        self.assertTrue(bv_verify.launcher_supports_control_metrics({"features": ["control-metrics"], "formats": {"control_metrics": 1}}))
+        self.assertFalse(bv_verify.launcher_supports_control_metrics({"features": ["control-server"], "formats": {"run": 2}}))
 
     def test_valid_available_and_all_unavailable_reasons_including_stopped_before_setup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2446,11 +2454,11 @@ class TestControlMetricsIntegration(unittest.TestCase):
                 },
             }
             p.write_text(json.dumps(good), encoding="utf-8")
-            parsed = BV.parse_and_validate_control_metrics(p, require_available=True)
+            parsed = bv_verify.parse_and_validate_control_metrics(p, require_available=True)
             self.assertEqual(parsed["status"], "available")
             self.assertEqual(parsed["counters"]["handler_time_ns"], 500000)
 
-            for reason in BV.ISSUE1_UNAVAILABLE_REASONS:
+            for reason in bv_cases.ISSUE1_UNAVAILABLE_REASONS:
                 unavail = {
                     "vehicle_sil_control_metrics": 1,
                     "status": "unavailable",
@@ -2464,40 +2472,36 @@ class TestControlMetricsIntegration(unittest.TestCase):
                     "counters": None,
                 }
                 p.write_text(json.dumps(unavail), encoding="utf-8")
-                res = BV.parse_and_validate_control_metrics(p, require_available=False)
+                res = bv_verify.parse_and_validate_control_metrics(p, require_available=False)
                 self.assertEqual(res["status"], "unavailable")
                 self.assertEqual(res["unavailable_reason"], reason)
                 self.assertIsNone(res["counters"])
-                with self.assertRaises(BV.VerificationError):
-                    BV.parse_and_validate_control_metrics(p, require_available=True)
+                with self.assertRaises(bv_cases.VerificationError):
+                    bv_verify.parse_and_validate_control_metrics(p, require_available=True)
 
             # Invariant violation: max_handler_time_ns > handler_time_ns.
             bad = copy.deepcopy(good)
             bad["counters"]["max_handler_time_ns"] = 600000
             p.write_text(json.dumps(bad), encoding="utf-8")
-            with self.assertRaises(BV.VerificationError):
-                BV.parse_and_validate_control_metrics(p, require_available=True)
+            with self.assertRaises(bv_cases.VerificationError):
+                bv_verify.parse_and_validate_control_metrics(p, require_available=True)
 
             # Invariant violation: late_messages > 0.
             bad2 = copy.deepcopy(good)
             bad2["counters"]["late_messages"] = 1
             p.write_text(json.dumps(bad2), encoding="utf-8")
-            with self.assertRaises(BV.VerificationError):
-                BV.parse_and_validate_control_metrics(p, require_available=True)
+            with self.assertRaises(bv_cases.VerificationError):
+                bv_verify.parse_and_validate_control_metrics(p, require_available=True)
 
 
 class BenchmarkVtimeModularizationTest(unittest.TestCase):
-    def test_direct_submodule_default_runtime_works(self) -> None:
-        sys.path.insert(0, str(SCRIPT_PATH.parent))
-        try:
-            from _benchmark_vtime import cases as bv_cases
-            from _benchmark_vtime import compile_flags as bv_flags
-            from _benchmark_vtime import report as bv_report
-            from _benchmark_vtime import verification as bv_verify
-        finally:
-            sys.path.remove(str(SCRIPT_PATH.parent))
+    def test_direct_submodule_imports_have_no_proxy_context_layer(self) -> None:
+        import _benchmark_vtime
 
-        self.assertEqual([c.case_id for c in bv_cases.resolve_cases("canonical")], list(BV.CANONICAL_CASE_IDS))
+        self.assertFalse(hasattr(_benchmark_vtime, "ModuleContext"))
+        self.assertFalse(hasattr(_benchmark_vtime, "bind_context"))
+        self.assertFalse(hasattr(_benchmark_vtime, "default_runtime"))
+        self.assertEqual([c.case_id for c in bv_cases.resolve_cases("canonical")], list(bv_cases.CANONICAL_CASE_IDS))
         parsed = bv_flags.parse_flag_tokens(["-O2", "-O3", "-DNDEBUG"])
         self.assertEqual(parsed["effective_opt_level"], "-O3")
         self.assertTrue(parsed["ndebug"])
@@ -2506,24 +2510,11 @@ class BenchmarkVtimeModularizationTest(unittest.TestCase):
         self.assertTrue(
             bv_verify.launcher_supports_control_metrics({"features": ["control-metrics"], "formats": {"control_metrics": 1}})
         )
-
-    def test_multiple_facade_loads_isolate_root_overrides(self) -> None:
-        spec_a = importlib.util.spec_from_file_location("benchmark_vtime_iso_a", SCRIPT_PATH)
-        spec_b = importlib.util.spec_from_file_location("benchmark_vtime_iso_b", SCRIPT_PATH)
-        assert spec_a and spec_a.loader and spec_b and spec_b.loader
-        mod_a = importlib.util.module_from_spec(spec_a)
-        mod_b = importlib.util.module_from_spec(spec_b)
-        spec_a.loader.exec_module(mod_a)
-        spec_b.loader.exec_module(mod_b)
-
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp) / "fake-root"
-            mod_a.ROOT = fake_root
-            ref_a = mod_a.schema_ref_for_output(fake_root / "build" / "logs" / "out.json")
-            ref_b = mod_b.schema_ref_for_output(ROOT / "build" / "logs" / "out.json")
-            self.assertEqual(ref_a, "../../schema/benchmark-report.schema.json")
-            self.assertEqual(ref_b, "../../schema/benchmark-report.schema.json")
-            self.assertNotEqual(mod_a.ROOT, mod_b.ROOT)
+            with mock.patch.object(bv_cases, "ROOT", fake_root):
+                ref = bv_report.schema_ref_for_output(fake_root / "build" / "logs" / "out.json")
+            self.assertEqual(ref, "../../schema/benchmark-report.schema.json")
 
 
 # Needed for dataclasses.replace in trace fault tests.

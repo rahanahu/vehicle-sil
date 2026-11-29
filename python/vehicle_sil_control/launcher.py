@@ -159,9 +159,6 @@ def _split_once_arguments(
         elif arg == "--stop-at-ms" and i + 1 < n:
             intent["stop_at_ms"] = int(arguments[i + 1])
             i += 2
-        elif arg == "--late-tolerance-ms" and i + 1 < n:
-            intent["late_tolerance_ms"] = int(arguments[i + 1])
-            i += 2
         elif arg == "--speed" and i + 1 < n:
             val = arguments[i + 1]
             intent["speed"] = "max" if val == "max" else float(val)

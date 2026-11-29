@@ -10,8 +10,6 @@ from pathlib import Path
 
 import verify_common
 
-from . import ModuleContext, default_runtime
-
 ROOT = verify_common.ROOT
 DEFAULT_OUT = ROOT / "build" / "logs" / "benchmark-vtime.json"
 
@@ -133,20 +131,17 @@ ALL_CASES: dict[str, CaseSpec] = {
 CANONICAL_CASE_IDS = ("case_a_1ecu_1ms", "case_b_5ecu_1ms", "case_c_5ecu_mixed")
 
 
-def case_alignment_ms(case: CaseSpec, *, ctx: ModuleContext | None = None) -> int:
-    _ = ctx
+def case_alignment_ms(case: CaseSpec) -> int:
     periods = [e.step_ms for e in case.ecus]
     periods.extend(e.can_period_ms for e in case.ecus if e.can_period_ms > 0)
     return math.lcm(*periods)
 
 
-def case_time_step_ms(case: CaseSpec, *, ctx: ModuleContext | None = None) -> int:
-    _ = ctx
+def case_time_step_ms(case: CaseSpec) -> int:
     return math.gcd(*(e.step_ms for e in case.ecus))
 
 
-def case_tail_sim_ms(case: CaseSpec, *, ctx: ModuleContext | None = None) -> int:
-    _ = ctx
+def case_tail_sim_ms(case: CaseSpec) -> int:
     return max(10, max(e.step_ms for e in case.ecus))
 
 
@@ -154,16 +149,13 @@ def validate_window_alignment(
     cases: list[CaseSpec],
     warmup_ms: int,
     measure_ms: int,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> None:
-    rt = ctx or default_runtime()
     if warmup_ms < 0:
         raise UsageError(f"--warmup-ms must be >= 0 (got {warmup_ms})")
     if measure_ms <= 0:
         raise UsageError(f"--measure-ms must be > 0 (got {measure_ms})")
     for case in cases:
-        align_ms = rt.case_alignment_ms(case)
+        align_ms = case_alignment_ms(case)
         if warmup_ms % align_ms != 0:
             raise UsageError(
                 f"{case.case_id}: --warmup-ms ({warmup_ms}) must be a multiple of "
@@ -174,11 +166,11 @@ def validate_window_alignment(
                 f"{case.case_id}: --measure-ms ({measure_ms}) must be a multiple of "
                 f"lcm(step_ms, can_period_ms) = {align_ms}"
             )
-        tail_ms = rt.case_tail_sim_ms(case)
+        tail_ms = case_tail_sim_ms(case)
         max_step = max(e.step_ms for e in case.ecus)
         if tail_ms < max_step:
             raise UsageError(f"{case.case_id}: tail_sim_ms ({tail_ms}) must be >= max(step_ms) ({max_step})")
-        step_gcd = rt.case_time_step_ms(case)
+        step_gcd = case_time_step_ms(case)
         stop_at_ms = warmup_ms + measure_ms + tail_ms
         if stop_at_ms % step_gcd != 0:
             raise UsageError(f"{case.case_id}: stop_at_ms ({stop_at_ms}) must be a multiple of time_step_ms ({step_gcd})")
@@ -186,25 +178,24 @@ def validate_window_alignment(
             raise UsageError(f"{case.case_id}: --measure-ms must be >= 40 when running the scenario case")
 
 
-def resolve_cases(selector: str, *, ctx: ModuleContext | None = None) -> list[CaseSpec]:
-    rt = ctx or default_runtime()
+def resolve_cases(selector: str) -> list[CaseSpec]:
     token = selector.strip()
     if token == "canonical":
-        return [rt.ALL_CASES[cid] for cid in rt.CANONICAL_CASE_IDS]
+        return [ALL_CASES[cid] for cid in CANONICAL_CASE_IDS]
     if token == "all":
-        return [rt.ALL_CASES[cid] for cid in (*rt.CANONICAL_CASE_IDS, "case_d_5ecu_1ms_scenario")]
+        return [ALL_CASES[cid] for cid in (*CANONICAL_CASE_IDS, "case_d_5ecu_1ms_scenario")]
     chosen: list[CaseSpec] = []
     seen: set[str] = set()
     for part in token.split(","):
         cid = part.strip()
         if not cid:
             continue
-        if cid not in rt.ALL_CASES:
-            valid = ", ".join(["canonical", "all", *rt.ALL_CASES.keys()])
+        if cid not in ALL_CASES:
+            valid = ", ".join(["canonical", "all", *ALL_CASES.keys()])
             raise UsageError(f"unknown case {cid!r} (valid: {valid})")
         if cid not in seen:
             seen.add(cid)
-            chosen.append(rt.ALL_CASES[cid])
+            chosen.append(ALL_CASES[cid])
     if not chosen:
         raise UsageError("--cases must select at least one case")
     return chosen
@@ -218,11 +209,8 @@ def write_case_files(
     measure_ms: int,
     tail_ms: int,
     ecu_out_dir: Path,
-    *,
-    ctx: ModuleContext | None = None,
 ) -> tuple[Path, Path | None]:
     """Generate simulation.yaml (format 2) and optional deterministic scenario.yaml."""
-    rt = ctx or default_runtime()
     sim_path = work_dir / "simulation.yaml"
     participants = []
     for ecu in case.ecus:
@@ -246,7 +234,7 @@ def write_case_files(
     # Format 2 YAML is a superset of JSON; writing JSON syntax keeps stdlib-only YAML emission exact.
     sim_doc = {
         "vehicle_sil_simulation": 2,
-        "networks": [{"name": rt.CAN_NETWORK_NAME, "kind": "can"}],
+        "networks": [{"name": CAN_NETWORK_NAME, "kind": "can"}],
         "participants": participants,
     }
     sim_path.write_text(json.dumps(sim_doc, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -257,7 +245,7 @@ def write_case_files(
         t1 = warmup_ms + 10
         t2 = warmup_ms + (measure_ms // 2)
         t3 = warmup_ms + measure_ms - 10
-        t_end = warmup_ms + measure_ms + tail_ms - rt.case_time_step_ms(case)
+        t_end = warmup_ms + measure_ms + tail_ms - case_time_step_ms(case)
         steps = [
             {
                 "at_ms": t1,

@@ -184,7 +184,7 @@ Where to change:
 | The GUI server: `--timeline` for a scenario run, the files it keeps, the page and the file it serves | `gui/server/src/vehicle_sil_gui/timelines.py`, and `_start()`, `_keep_timeline()`, `get_timeline()` (`GET /api/timeline/<run_id>`) and `get_timeline_page()` in `server.py` |
 | The **Timeline** link of the sample screen | `ScenarioPanel` and `timelinePageUrl()` in `gui/web/src/app/run/scenario-panel.ts` |
 | The timeline inside the sample screen (the model for Angular) | `TimelineView` in `gui/web/src/app/run/timeline-view.ts` |
-| The element in the npm package and the tools archive | `gui/client/pack.mjs` (`@vehicle-sil/gui-client/timeline`), `TIMELINE_ELEMENT` in `scripts/package.py` (`client/`) |
+| The element in the npm package and the tools archive | `gui/client/pack.mjs` (`@vehicle-sil/gui-client/timeline`), `TIMELINE_ELEMENT` in `scripts/_package/common.py` (`client/`) |
 | A new kind of lane, or a new state of a sent value | `laneKind()` (`layout.ts`) and the branch in `variableLane()` (`waveform-svg.ts`), the state in `pointState()` and `holdSegments()` (`layout.ts`), a CSS class in `timeline.css` (then `npm run bundle:timeline`), and `KNOWN` (`types.ts`) for a value the page should draw instead of naming |
 
 What to update together:

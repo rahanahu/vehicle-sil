@@ -477,11 +477,8 @@ class VerifyWebFilteringTest(unittest.TestCase):
 
         for conflict in (
             "--skip-install",
-            "--skip-checks",
             "--skip-e2e",
-            "--skip-build",
             "--e2e-dev",
-            "--i18n-only",
             "--i18n-update",
             "--workbench",
         ):
@@ -506,13 +503,8 @@ class VerifyWebFilteringTest(unittest.TestCase):
         self.assertIn("uv", err)
         self.assertEqual(ran, [])
 
-    def test_skip_checks_omits_package_while_default_keeps_package(self) -> None:
-        # --skip-checks drops format..i18n AND package (keeps build, bundle, e2e)
-        code, _out, err, ran, _ = self._run_main(["--skip-install", "--skip-checks", "--no-wait"])
-        self.assertEqual(code, 0, err)
-        self.assertEqual([name for name, _ in ran], ["build", "bundle", "e2e"])
-
-        # Release / CI invocation (--skip-install --skip-e2e, without --skip-checks) still runs package and consumers
+    def test_default_pipeline_and_only_package_consumers(self) -> None:
+        # Release / CI invocation (--skip-install --skip-e2e) runs all checks, build, bundle, package and consumers
         code, _out, err, ran, _ = self._run_main(["--skip-install", "--skip-e2e", "--no-wait"])
         self.assertEqual(code, 0, err)
         self.assertEqual(
@@ -526,30 +518,18 @@ class VerifyWebFilteringTest(unittest.TestCase):
         self.assertEqual([name for name, _ in ran], ["package", "consumers"])
         self.assertEqual(waits, ["verify-web"])
 
-    def test_skip_build_and_all_skipped_and_conflicts(self) -> None:
-        code, _out, err, ran, _ = self._run_main(["--skip-install", "--skip-checks", "--skip-build", "--no-wait"])
-        self.assertEqual(code, 0, err)
-        self.assertEqual([name for name, _ in ran], ["e2e"])
+    def test_removed_flags_rejected_and_workbench_i18n_update_conflict(self) -> None:
+        for removed in ("--skip-checks", "--skip-build", "--i18n-only"):
+            code, _out, err, ran, _ = self._run_main([removed])
+            self.assertEqual(code, 2, (removed, err))
+            self.assertEqual(ran, [])
+            self.assertIn("unrecognized arguments", err)
 
-        # Missing dist/browser with --skip-build -> exit 2
-        code, _out, err, ran, _ = self._run_main(
-            ["--skip-install", "--skip-checks", "--skip-build", "--no-wait"], has_dist=False
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("dist/browser", err)
+        # Conflict between --workbench and --i18n-update -> exit 2
+        code, _out, err, ran, _ = self._run_main(["--workbench", "--i18n-update"])
+        self.assertEqual(code, 2, err)
         self.assertEqual(ran, [])
-
-        # All skipped -> exit 2
-        code, _out, err, ran, _ = self._run_main(
-            ["--skip-install", "--skip-checks", "--skip-build", "--skip-e2e"]
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("nothing to run", err)
-
-        # Conflict with --workbench / --i18n-only -> exit 2
-        for flag in ("--workbench", "--i18n-only"):
-            code, _out, err, _ran, _ = self._run_main(["--skip-build", flag])
-            self.assertEqual(code, 2, (flag, err))
+        self.assertIn("--i18n-update", err)
 
     def test_e2e_spec_forwarding_and_validation(self) -> None:
         code, _out, err, ran, _ = self._run_main([

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""vsil: command line of the vehicle-sil Control API.
+"""Command line of the vehicle-sil Control API.
 
     python -m vehicle_sil_control [--server HOST:PORT] <command> ...
 
@@ -50,7 +50,7 @@ def _print_time(t) -> None:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="vsil", description="vehicle-sil Control API command line")
+    parser = argparse.ArgumentParser(prog="python -m vehicle_sil_control", description="vehicle-sil Control API command line")
     parser.add_argument("--server", default=os.environ.get("VEHICLE_SIL_CONTROL_SERVER", "127.0.0.1:8510"))
     parser.add_argument("--token", default=os.environ.get("VEHICLE_SIL_CONTROL_TOKEN"),
                         help="bearer token (default: $VEHICLE_SIL_CONTROL_TOKEN)")
@@ -84,7 +84,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("forget", help="remove a disconnected peer from the server")
     p.add_argument("peer")
     p = sub.add_parser("stop", help="stop the simulation")
-    p.add_argument("--reason", default="stopped from vsil")
+    p.add_argument("--reason", default="stopped from python -m vehicle_sil_control")
     p = sub.add_parser("watch", help="print updates until Ctrl+C or --count")
     p.add_argument("--peer", action="append", default=[])
     p.add_argument("--no-values", action="store_true")

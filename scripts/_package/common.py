@@ -14,8 +14,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import ModuleContext, default_runtime
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 LOG_DIR = ROOT / "build" / "logs"
 DIST = ROOT / "build" / "dist"
@@ -87,13 +85,10 @@ class StepFailed(Exception):
 class Step:
     """One step: its log, the commands it runs (output to the log), notes for the summary."""
 
-    _ctx: ModuleContext | None = None
-
     def __init__(self, tag: str, name: str):
-        rt = self._ctx or default_runtime()
         self.name = name
-        rt.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        self.log = rt.LOG_DIR / f"{tag}-{name}.log"
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.log = LOG_DIR / f"{tag}-{name}.log"
         self.file = self.log.open("w", encoding="utf-8", errors="backslashreplace")
         self.notes: list[str] = []
 
@@ -103,12 +98,11 @@ class Step:
 
     def run(self, command: list[Any], cwd: Path | None = None, env: dict | None = None, check: bool = True,
             capture: bool = False, timeout: float | None = None) -> subprocess.CompletedProcess:
-        rt = self._ctx or default_runtime()
         self.write(f"$ {' '.join(str(c) for c in command)}" + (f"   (in {cwd})" if cwd else ""))
         try:
-            p = rt.subprocess.run([str(c) for c in command], cwd=cwd, env=env, timeout=timeout, text=True,
-                                  encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE if capture else self.file, stderr=subprocess.STDOUT)
+            p = subprocess.run([str(c) for c in command], cwd=cwd, env=env, timeout=timeout, text=True,
+                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE if capture else self.file, stderr=subprocess.STDOUT)
         except FileNotFoundError:
             raise StepFailed(f"{command[0]} not found: install it, or put it on PATH")
         except subprocess.TimeoutExpired:
@@ -124,17 +118,15 @@ class Step:
         self.file.close()
 
 
-def first_errors(log: Path, *, ctx: ModuleContext | None = None) -> list[str]:
-    rt = ctx or default_runtime()
+def first_errors(log: Path) -> list[str]:
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    picked = [line for line in lines if rt.ERROR.search(line)] or lines[-rt.MAX_ERROR_LINES:]
-    return [line[:rt.LINE_CHARS] for line in picked[:rt.MAX_ERROR_LINES]]
+    picked = [line for line in lines if ERROR.search(line)] or lines[-MAX_ERROR_LINES:]
+    return [line[:LINE_CHARS] for line in picked[:MAX_ERROR_LINES]]
 
 
-def run_steps(tag: str, steps: list[tuple[str, Any]], *, ctx: ModuleContext | None = None) -> bool:
-    rt = ctx or default_runtime()
+def run_steps(tag: str, steps: list[tuple[str, Any]]) -> bool:
     for name, body in steps:
-        step = rt.Step(tag, name)
+        step = Step(tag, name)
         start = time.monotonic()
         try:
             body(step)
@@ -154,47 +146,42 @@ def run_steps(tag: str, steps: list[tuple[str, Any]], *, ctx: ModuleContext | No
             print(f"  {name:<10} ok, {seconds:.0f} s{note}", flush=True)
             continue
         print(f"  {name:<10} FAILED after {seconds:.0f} s: {why}", flush=True)
-        for line in rt.first_errors(step.log):
+        for line in first_errors(step.log):
             print(f"    {line}")
-        print(f"    log: {step.log.relative_to(rt.ROOT) if step.log.is_relative_to(rt.ROOT) else step.log}")
+        print(f"    log: {step.log.relative_to(ROOT) if step.log.is_relative_to(ROOT) else step.log}")
         return False
     return True
 
 
-def python_versions(*, ctx: ModuleContext | None = None) -> str:
+def python_versions() -> str:
     """The Pythons the pinned packages are used with: from the lowest supported (3.11) to the one of
     .python-version, which the tests run on. A newer one may have no wheels of them yet (uv would then try to
     compile them, and fail without a C compiler)."""
-    rt = ctx or default_runtime()
-    m = re.match(r"3\.(\d+)", (rt.ROOT / ".python-version").read_text(encoding="utf-8").strip())
+    m = re.match(r"3\.(\d+)", (ROOT / ".python-version").read_text(encoding="utf-8").strip())
     if not m:
         raise Usage(".python-version does not name a Python 3.x")
     return f">=3.11,<3.{int(m.group(1)) + 1}"
 
 
-def client_package_path(version: str, *, ctx: ModuleContext | None = None) -> Path:
+def client_package_path(version: str) -> Path:
     """The client library's npm package that gui/web's npm run pack:client makes."""
-    rt = ctx or default_runtime()
-    return rt.ROOT / "build" / "gui-client" / f"vehicle-sil-gui-client-{version}.tgz"
+    return ROOT / "build" / "gui-client" / f"vehicle-sil-gui-client-{version}.tgz"
 
 
-def names(version: str, *, ctx: ModuleContext | None = None) -> tuple[str, str]:
+def names(version: str) -> tuple[str, str]:
     """The tools archive's top directory and file name for this platform."""
-    rt = ctx or default_runtime()
-    top = f"vehicle-sil-tools-{version}-{rt.PLATFORM}"
-    return top, top + (".zip" if rt.WINDOWS else ".tar.gz")
+    top = f"vehicle-sil-tools-{version}-{PLATFORM}"
+    return top, top + (".zip" if WINDOWS else ".tar.gz")
 
 
-def need(tool: str, why: str, *, ctx: ModuleContext | None = None) -> str:
-    rt = ctx or default_runtime()
-    found = rt.shutil.which(tool)
+def need(tool: str, why: str) -> str:
+    found = shutil.which(tool)
     if not found:
         raise Usage(f"{tool} not found ({why}): install it, or put it on PATH")
     return found
 
 
-def sha256_of(path: Path, *, ctx: ModuleContext | None = None) -> str:
-    _ = ctx
+def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -202,14 +189,12 @@ def sha256_of(path: Path, *, ctx: ModuleContext | None = None) -> str:
     return digest.hexdigest()
 
 
-def copy_tree(src: Path, dst: Path, *, ctx: ModuleContext | None = None) -> None:
-    _ = ctx
+def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_generated"))
 
 
-def built_with(build: Path, *, ctx: ModuleContext | None = None) -> str | None:
+def built_with(build: Path) -> str | None:
     """The C++ compiler of a configured build directory, as CMake names it (GNU, Clang, ...), or None."""
-    _ = ctx
     for found in sorted(build.glob("CMakeFiles/*/CMakeCXXCompiler.cmake")):
         m = re.search(r'(?m)^set\(CMAKE_CXX_COMPILER_ID "([^"]*)"\)', found.read_text(encoding="utf-8", errors="replace"))
         if m:
@@ -217,23 +202,20 @@ def built_with(build: Path, *, ctx: ModuleContext | None = None) -> str | None:
     return None
 
 
-def minimal_path(*, ctx: ModuleContext | None = None) -> str:
+def minimal_path() -> str:
     """A PATH of the system's directories only: what a user's PATH has for sure."""
-    rt = ctx or default_runtime()
-    if rt.WINDOWS:
+    if WINDOWS:
         root = os.environ.get("SystemRoot", r"C:\Windows")
         return os.pathsep.join([str(Path(root) / "System32"), root, str(Path(root) / "System32" / "Wbem")])
     return "/usr/bin:/bin"
 
 
-def run_json(s: Step, command: list[Any], env: dict, codes: tuple[int, ...] = (0,),
-             *, ctx: ModuleContext | None = None) -> dict:
+def run_json(s: Step, command: list[Any], env: dict, codes: tuple[int, ...] = (0,)) -> dict:
     """Runs a command whose stdout is one JSON object (stderr only to the log) and returns the object."""
-    rt = ctx or default_runtime()
     s.write(f"$ {' '.join(str(c) for c in command)}")
     try:
-        p = rt.subprocess.run([str(c) for c in command], env=env, timeout=60, text=True, encoding="utf-8",
-                              errors="replace", stdin=subprocess.DEVNULL, capture_output=True)
+        p = subprocess.run([str(c) for c in command], env=env, timeout=60, text=True, encoding="utf-8",
+                           errors="replace", stdin=subprocess.DEVNULL, capture_output=True)
     except subprocess.TimeoutExpired:
         raise StepFailed(f"{Path(str(command[0])).name} {' '.join(map(str, command[1:]))} did not end within 60 s")
     s.write(p.stdout + p.stderr)
