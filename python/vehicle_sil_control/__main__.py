@@ -20,13 +20,19 @@ def _parse_value(text: str):
     try:
         return int(text, 0)
     except ValueError:
-        return float(text)
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite value: {text!r}") from None
+        return value
 
 
 def _parse_ms(value: float, label: str) -> int:
     if not math.isfinite(value):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
-    return ms(value)
+    try:
+        return ms(value)
+    except OverflowError:
+        raise ValueError(f"{label} is out of range, got {value!r}") from None
 
 
 def _fmt_ms(ns_value) -> str:
@@ -129,7 +135,7 @@ def main(argv=None) -> int:
                         variables[name] = _parse_value(text)
                     except ValueError:
                         print(
-                            f"error: invalid value {text!r} for {name}: expected a number or true/false "
+                            f"error: invalid value {text!r} for {name}: expected a finite number or true/false "
                             f"(enum values are written numerically; run `show {args.peer}` to list items)",
                             file=sys.stderr,
                         )

@@ -2465,17 +2465,18 @@ class ServeUnitTest(unittest.TestCase):
             sys.modules.pop("vehicle_sil_control.__main__", None)
             cli_mod = importlib.import_module("vehicle_sil_control.__main__")
             try:
-                # 1. Invalid set value (e.g. enum name instead of integer) gives enum + `show <peer>` hint.
-                err_buf = io.StringIO()
-                with mock.patch("sys.stderr", err_buf):
-                    rc = cli_mod.main(["set", "Engine", "engine.mode=drive"])
-                self.assertNotEqual(rc, 0)
-                stderr_text = err_buf.getvalue()
-                self.assertIn("error:", stderr_text)
-                self.assertIn("engine.mode", stderr_text)
-                self.assertIn("enum", stderr_text)
-                self.assertIn("show Engine", stderr_text)
-                self.assertNotIn("Traceback", stderr_text)
+                # 1. Invalid set values (enum name or non-finite float) give enum + `show <peer>` hint.
+                for bad_val in ("drive", "NaN", "inf", "-inf", "1e999"):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc = cli_mod.main(["set", "Engine", f"engine.mode={bad_val}"])
+                    self.assertNotEqual(rc, 0, bad_val)
+                    stderr_text = err_buf.getvalue()
+                    self.assertIn("error:", stderr_text)
+                    self.assertIn("engine.mode", stderr_text)
+                    self.assertIn("enum", stderr_text)
+                    self.assertIn("show Engine", stderr_text)
+                    self.assertNotIn("Traceback", stderr_text)
 
                 # 2. Invalid speed factor gives clean error without traceback.
                 for bad_speed in ("fast", "nan", "inf"):
@@ -2488,13 +2489,15 @@ class ServeUnitTest(unittest.TestCase):
                     self.assertIn("max", stderr_text)
                     self.assertNotIn("Traceback", stderr_text)
 
-                # 3. Non-finite millisecond arguments in step, run-until, pause, and set --at-ms.
-                for argv in (
-                    ["step", "nan"],
-                    ["step", "inf"],
-                    ["run-until", "nan"],
-                    ["pause", "--at-ms", "nan"],
-                    ["set", "Engine", "engine.throttle=10", "--at-ms", "inf"],
+                # 3. Non-finite or overflowing millisecond arguments in step, run-until, pause, and set --at-ms.
+                for argv, expected_word in (
+                    (["step", "nan"], "finite"),
+                    (["step", "inf"], "finite"),
+                    (["step", "1e305"], "out of range"),
+                    (["run-until", "nan"], "finite"),
+                    (["pause", "--at-ms", "nan"], "finite"),
+                    (["set", "Engine", "engine.throttle=10", "--at-ms", "inf"], "finite"),
+                    (["set", "Engine", "engine.throttle=10", "--at-ms", "1e305"], "out of range"),
                 ):
                     err_buf = io.StringIO()
                     with mock.patch("sys.stderr", err_buf):
@@ -2502,7 +2505,7 @@ class ServeUnitTest(unittest.TestCase):
                     self.assertNotEqual(rc, 0, argv)
                     stderr_text = err_buf.getvalue()
                     self.assertIn("error:", stderr_text)
-                    self.assertIn("finite", stderr_text)
+                    self.assertIn(expected_word, stderr_text)
                     self.assertNotIn("Traceback", stderr_text)
 
                 self.assertEqual(rpc_calls, [])

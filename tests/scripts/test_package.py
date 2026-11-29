@@ -1168,7 +1168,18 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             empty_cache.mkdir()
             env = dict(os.environ, UV_CACHE_DIR=str(empty_cache))
             proc = subprocess.run(
-                [uv, "build", "--wheel", "--package", "vehicle-sil-control", "--out-dir", str(wheel_out), "--offline"],
+                [
+                    uv,
+                    "build",
+                    "--wheel",
+                    "--package",
+                    "vehicle-sil-control",
+                    "--python",
+                    sys.executable,
+                    "--out-dir",
+                    str(wheel_out),
+                    "--offline",
+                ],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,
