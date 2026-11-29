@@ -186,9 +186,9 @@ def watch_to_the_end(c: Control):
 
 
 class LauncherTest(unittest.TestCase):
-    def launch(self, name, *, stop_at_ms=1000, start_paused=False, arguments=(), address="0"):
+    def launch(self, name, *, stop_at_ms=1000, start_paused=None, address="0", **kwargs):
         return Launch(LAUNCH, config(name), start_paused=start_paused,
-                      arguments=[*arguments, "--stop-at-ms", str(stop_at_ms)], address=address)
+                      stop_at_ms=stop_at_ms, address=address, **kwargs)
 
     def test_a_write_in_the_hold_and_the_commands_of_both_sources(self):
         with self.launch("hold", start_paused=True) as launch:
@@ -290,7 +290,7 @@ class LauncherTest(unittest.TestCase):
                                "      powertrain.krpm: { from: engine.speed, scale: 0.001 }\n")
         self.assertNotEqual(mapped, plain)
         path.write_text(mapped)
-        with Launch(LAUNCH, path, start_paused=True, arguments=["--stop-at-ms", "1000"], address="0") as launch:
+        with Launch(LAUNCH, path, start_paused=True, stop_at_ms=1000, address="0") as launch:
             with Control(launch.address) as c:
                 self.assertEqual(c.sim.wait_paused(30).now, 0)
                 schema = {v.name: v for v in c.peer("Engine").schema}
@@ -430,7 +430,7 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(paused.code, (grpc.StatusCode.FAILED_PRECONDITION, grpc.StatusCode.CANCELLED))
 
     def test_calls_that_wait_end_with_the_run(self):
-        with self.launch("end", stop_at_ms=1500, start_paused=True, arguments=["--speed", "1"]) as launch:
+        with self.launch("end", stop_at_ms=1500, start_paused=True, speed=1) as launch:
             with Control(launch.address) as c:
                 c.sim.wait_paused(60)
                 calls = Calls()
@@ -445,7 +445,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_calls_that_wait_end_on_a_timeout(self):
         with self.launch("timeout", stop_at_ms=600000, start_paused=True,
-                         arguments=["--speed", "1", "--timeout-ms", "4000"]) as launch:
+                         speed=1, timeout_ms=4000) as launch:
             with Control(launch.address) as c:
                 c.sim.wait_paused(60)
                 calls = Calls()
@@ -455,7 +455,7 @@ class LauncherTest(unittest.TestCase):
         self.assertIn(("error", "timeout", None), findings_of(result))
 
     def test_calls_that_wait_end_when_a_participant_fails(self):
-        with self.launch("fails", stop_at_ms=600000, start_paused=True, arguments=["--speed", "1"]) as launch:
+        with self.launch("fails", stop_at_ms=600000, start_paused=True, speed=1) as launch:
             with Control(launch.address) as c:
                 c.sim.wait_paused(60)
                 calls = Calls()
@@ -503,10 +503,10 @@ class LauncherTest(unittest.TestCase):
         credentials = self.credentials(f"admin tester {TOKEN}\nviewer v {viewer}\noperator o {operator}\n")
         audit = SCRATCH / "audit.log"
         audit.unlink(missing_ok=True)
-        arguments = ["--control-credentials", str(credentials), "--control-tls-cert", str(TESTDATA / "server.crt"),
-                     "--control-tls-key", str(TESTDATA / "server.key"), "--control-audit-log", str(audit)]
         roots = (TESTDATA / "server.crt").read_bytes()
-        with Launch(LAUNCH, config("tls"), start_paused=True, arguments=arguments, address="localhost:0",
+        with Launch(LAUNCH, config("tls"), start_paused=True, address="localhost:0",
+                    credentials=credentials, tls_cert=TESTDATA / "server.crt",
+                    tls_key=TESTDATA / "server.key", audit_log=audit,
                     stderr=subprocess.PIPE) as launch:
             server = launch.wait_for_event("control_server")
             self.assertEqual((server["tls"], server["credentials"]), (True, True))
@@ -573,7 +573,7 @@ class LauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="vsil-") as directory:
             path = pathlib.Path(directory) / "control.sock"
             with Launch(LAUNCH, config("unix"), start_paused=True, address=f"unix:{path}",
-                        arguments=["--stop-at-ms", "1000"]) as launch:
+                        stop_at_ms=1000) as launch:
                 self.assertEqual(launch.address, f"unix:{path}")
                 with Control(launch.address) as c:
                     self.assertEqual(c.sim.wait_paused(60).now, 0)
@@ -598,11 +598,11 @@ class LauncherTest(unittest.TestCase):
         self.assertGreater(len(alone["steps"]), 5)
 
         # With one, and nobody there.
-        with self.launch("scenario_same", stop_at_ms=5000, arguments=["--scenario", str(play)]) as launch:
+        with self.launch("scenario_same", stop_at_ms=5000, scenario=play) as launch:
             self.assertEqual(played(launch.wait()), alone)
 
-        for speed in ("max", "1"):
-            with self.launch("scenario_same", stop_at_ms=5000, arguments=["--scenario", str(play), "--speed", speed]) as launch:
+        for speed in ("max", 1):
+            with self.launch("scenario_same", stop_at_ms=5000, scenario=play, speed=speed) as launch:
                 address = launch.address
                 # The server closes with the run and the run does not wait for clients: as fast as
                 # possible, it can be over before a reader has asked anything. So it stands still
@@ -683,7 +683,7 @@ class LauncherTest(unittest.TestCase):
             # The readers sent no command: the pause and the resume are the test's own.
             self.assertEqual(commands_of(launch), [("pause", "control_server", True, None, None),
                                                    ("resume", "control_server", True, None, None)])
-            if speed == "1":
+            if speed == 1:
                 # In real time the readers were there while it played: they saw the time go on
                 # and the scenario's own writes (the throttle it sets, on its way up or down).
                 self.assertGreater(seen["moving"], 0)
@@ -701,7 +701,7 @@ class LauncherTest(unittest.TestCase):
         # first pause comes before the simulation runs (it stands still at 0), a step and a run_until move it
         # on from where it stands, and the pause at a time is sent while it goes so slowly that the scenario
         # is seconds from its end.
-        with self.launch("scenario_time", stop_at_ms=5000, arguments=["--scenario", str(play), "--speed", "0.5"]) as launch:
+        with self.launch("scenario_time", stop_at_ms=5000, scenario=play, speed=0.5) as launch:
             with Control(launch.address) as c:
                 c.sim.pause()
                 self.assertEqual(c.sim.wait_paused(60).now, 0)
@@ -735,7 +735,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_during_a_scenario_a_client_moves_the_time_and_does_not_write(self):
         play = scenario("long", LONG)
-        with self.launch("scenario_no_write", stop_at_ms=3_600_000, arguments=["--scenario", str(play), "--speed", "1"]) as launch:
+        with self.launch("scenario_no_write", stop_at_ms=3_600_000, scenario=play, speed=1) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
                 wait_until(self, "the engine's values", lambda: c.values("Engine") is not None and c.sim.time().now > ms(50))
@@ -801,7 +801,7 @@ class LauncherTest(unittest.TestCase):
     def test_the_scenario_writes_as_the_client_scenario_which_a_watch_can_leave_out(self):
         # The name is fixed (docs/control-api.md): the GUI server's watch leaves the scenario's operations out by it.
         play = scenario("ramp", RAMP)
-        with self.launch("scenario_client", stop_at_ms=3_600_000, arguments=["--scenario", str(play), "--speed", "1"]) as launch:
+        with self.launch("scenario_client", stop_at_ms=3_600_000, scenario=play, speed=1) as launch:
             launch.wait_for_event("phase", phase="running")
             with grpc.insecure_channel(launch.address) as channel:
                 stub = rpc.ControlServiceStub(channel)
@@ -828,7 +828,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(operations, [])
 
     def test_a_run_that_is_connected_outside_refuses_what_moves_its_time_away_from_real_time(self):
-        with Launch(LAUNCH, bridged_config("time_locked"), arguments=["--stop-at-ms", "3600000"]) as launch:
+        with Launch(LAUNCH, bridged_config("time_locked"), stop_at_ms=3600000) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
                 wait_until(self, "the engine's values", lambda: c.values("Engine") is not None and c.sim.time().now > ms(50))
@@ -889,8 +889,7 @@ class LauncherTest(unittest.TestCase):
         self.assertNotIn("outside-time-changed", [f["code"] for f in result["findings"]])
 
     def test_with_the_time_policy_free_a_run_that_is_connected_outside_takes_the_time_commands(self):
-        arguments = ["--time-policy", "free", "--speed", "1"]
-        with Launch(LAUNCH, bridged_config("time_free"), arguments=[*arguments, "--stop-at-ms", "3600000"]) as launch:
+        with Launch(LAUNCH, bridged_config("time_free"), time_policy="free", speed=1, stop_at_ms=3600000) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
                 wait_until(self, "the time goes", lambda: c.sim.time().now > ms(50))
@@ -1047,9 +1046,14 @@ class LauncherTest(unittest.TestCase):
         # events after it are read (Python runs the script "serve" of the working directory).
         SCRATCH.mkdir(parents=True, exist_ok=True)
         (SCRATCH / "serve").write_text(
-            "print('no json')\n"
-            "print('{\"event\":\"control_server\",\"seq\":0,\"address\":\"127.0.0.1:1\"}')\n"
-            "print('{\"event\":\"result\",\"seq\":1,\"result\":{\"result\":\"passed\"}}')\n")
+            "import json, sys\n"
+            "print('no json', flush=True)\n"
+            "print('{\"event\":\"hello\",\"seq\":0,\"vehicle_sil_events\":4,\"launcher\":\"fake-1\"}', flush=True)\n"
+            "print('{\"event\":\"status\",\"seq\":1,\"launcher_state\":\"unprepared\"}', flush=True)\n"
+            "cmd = json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'event':'run_start','seq':2,'run':'r-1','id':cmd['id']}), flush=True)\n"
+            "print('{\"event\":\"control_server\",\"seq\":3,\"run\":\"r-1\",\"address\":\"127.0.0.1:1\"}', flush=True)\n"
+            "print('{\"event\":\"result\",\"seq\":4,\"run\":\"r-1\",\"launcher_ends\":true,\"result\":{\"result\":\"passed\"}}', flush=True)\n")
         with Launch(sys.executable, "x.yaml", cwd=str(SCRATCH)) as launch:
             self.assertEqual(launch.address, "127.0.0.1:1")
             self.assertEqual(launch.wait(60)["result"], "passed")
@@ -1070,7 +1074,7 @@ class LauncherTest(unittest.TestCase):
             "after_scenario": "pause",
             "speed": 0.02,
         }))
-        with Launch(LAUNCH, cfg, arguments=["--request", str(req)]) as launch:
+        with Launch(LAUNCH, cfg, request=req) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
                 wait_until(self, "scenario running before end_ms", lambda: c.sim.time().now < ms(500))
@@ -1132,7 +1136,7 @@ class LauncherTest(unittest.TestCase):
             "after_scenario": "pause",
             "speed": 0.02,
         }))
-        with Launch(LAUNCH, cfg, arguments=["--request", str(req)]) as launch:
+        with Launch(LAUNCH, cfg, request=req) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
                 with self.assertRaises(ControlError) as refused:

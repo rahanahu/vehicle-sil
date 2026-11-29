@@ -24,10 +24,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-from .launcher import LaunchError, _participant_pids, _why
 from .protocol import (
     MAX_COMMAND_ID,
     MAX_COMMAND_LINE,
@@ -45,8 +44,175 @@ if TYPE_CHECKING:
     from .client import Control
 
 _MAX_BAD_LINES = 64
+_MAX_FINDING_DETAIL_CHARS = 500
 _MAX_STDERR_CHARS = 64 * 1024
 _STATUS_ENVELOPE_KEYS = frozenset(("event", "seq", "t_ms", "id"))
+
+
+class LaunchError(Exception):
+    """The launcher did not get as far as asked (the message says what it wrote)."""
+
+
+def _format_finding(finding: Mapping) -> str:
+    msg = str(finding.get("message") or "")
+    raw_detail = finding.get("detail")
+    if isinstance(raw_detail, str):
+        detail = raw_detail.strip()
+        if detail:
+            if len(detail) > _MAX_FINDING_DETAIL_CHARS:
+                head_len = _MAX_FINDING_DETAIL_CHARS * 2 // 5
+                tail_len = _MAX_FINDING_DETAIL_CHARS - head_len
+                detail = f"{detail[:head_len]} ... {detail[-tail_len:]}"
+            return f"{msg} ({detail})" if msg else detail
+    return msg
+
+
+def _why(result_event: Mapping) -> str:
+    result = result_event.get("result") or {}
+    findings = list(result.get("findings") or []) + list((result.get("check") or {}).get("findings") or [])
+    errors = [text for f in findings if f.get("severity") == "error" for text in (_format_finding(f),) if text]
+    return f"result {result.get('result')!r}" + (": " + "; ".join(errors) if errors else "")
+
+
+def _participant_pids(events: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+    """Participant name -> PID from Events v4 `participant`/`started` events seen so far."""
+    pids: Dict[str, int] = {}
+    for e in events:
+        if e.get("event") == "participant" and e.get("state") == "started":
+            name = e.get("name")
+            pid = e.get("pid")
+            if isinstance(name, str) and isinstance(pid, int) and not isinstance(pid, bool):
+                pids[name] = pid
+    return pids
+
+
+def _build_run_intent(
+    *,
+    request: Optional[Union[str, os.PathLike]] = None,
+    intent: Optional[Mapping[str, Any]] = None,
+    variant: Optional[str] = None,
+    params: Optional[Mapping[str, Union[bool, int, float, str]]] = None,
+    scenario: Optional[Union[str, os.PathLike]] = None,
+    case: Optional[str] = None,
+    disable: Sequence[str] = (),
+    enable: Sequence[str] = (),
+    manual: Sequence[str] = (),
+    record: Sequence[str] = (),
+    record_after_fail_ms: Optional[int] = None,
+    record_events: Optional[bool] = None,
+    record_can: Optional[bool] = None,
+    connect: Optional[Mapping[str, str]] = None,
+    time_policy: Optional[str] = None,
+    speed: Optional[Union[float, int, str]] = None,
+    start_paused: Optional[bool] = None,
+    strict: Optional[bool] = None,
+    stop_at_ms: Optional[int] = None,
+    late_tolerance_ms: Optional[int] = None,
+    after_scenario: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validates execution-condition arguments and builds the inline `intent` dict (or `None`)."""
+    disable_list = validate_name_sequence(disable, "disable")
+    enable_list = validate_name_sequence(enable, "enable")
+    manual_list = validate_name_sequence(manual, "manual")
+    record_list = list(dict.fromkeys(validate_name_sequence(record, "record", kind="signal names")))
+
+    has_request = request is not None
+    has_intent = intent is not None
+    has_kwargs = (
+        any(
+            v is not None
+            for v in (
+                variant,
+                params,
+                scenario,
+                case,
+                connect,
+                time_policy,
+                speed,
+                start_paused,
+                strict,
+                stop_at_ms,
+                late_tolerance_ms,
+                after_scenario,
+                record_after_fail_ms,
+                record_events,
+                record_can,
+            )
+        )
+        or bool(disable_list or enable_list or manual_list or record_list)
+    )
+    if int(has_request) + int(has_intent) + int(has_kwargs) > 1:
+        raise ValueError("pass at most one of request, intent, or intent keyword arguments (variant, scenario, ...)")
+
+    if has_intent:
+        if not isinstance(intent, Mapping):
+            raise TypeError("intent must be a mapping")
+        return dict(intent)
+    if not has_kwargs:
+        return None
+
+    intent_dict: Dict[str, Any] = {}
+    if variant is not None:
+        intent_dict["variant"] = variant
+    if scenario is not None:
+        intent_dict["scenario"] = os.fspath(scenario)
+    if case is not None:
+        if not isinstance(case, str):
+            raise TypeError("case must be a str")
+        intent_dict["case"] = case
+    if params is not None:
+        if not isinstance(params, Mapping):
+            raise TypeError("params must be a mapping")
+        intent_dict["params"] = dict(params)
+    if disable_list:
+        intent_dict["disable"] = disable_list
+    if enable_list:
+        intent_dict["enable"] = enable_list
+    if manual_list:
+        intent_dict["manual"] = manual_list
+    if record_list:
+        intent_dict["record"] = record_list
+    if record_after_fail_ms is not None:
+        intent_dict["record_after_fail_ms"] = validate_record_after_fail_ms(record_after_fail_ms)
+    if record_events is not None:
+        if not isinstance(record_events, bool):
+            raise TypeError("record_events must be a bool")
+        intent_dict["record_events"] = record_events
+    if record_can is not None:
+        if not isinstance(record_can, bool):
+            raise TypeError("record_can must be a bool")
+        intent_dict["record_can"] = record_can
+    if connect is not None:
+        if not isinstance(connect, Mapping):
+            raise TypeError("connect must be a mapping")
+        intent_dict["connect"] = dict(connect)
+    if time_policy is not None:
+        intent_dict["time_policy"] = time_policy
+    if speed is not None:
+        if isinstance(speed, bool):
+            raise TypeError("speed cannot be a bool")
+        intent_dict["speed"] = speed
+    if start_paused is not None:
+        if not isinstance(start_paused, bool):
+            raise TypeError("start_paused must be a bool")
+        intent_dict["start_paused"] = start_paused
+    if strict is not None:
+        if not isinstance(strict, bool):
+            raise TypeError("strict must be a bool")
+        intent_dict["strict"] = strict
+    if stop_at_ms is not None:
+        if isinstance(stop_at_ms, bool) or not isinstance(stop_at_ms, int):
+            raise TypeError("stop_at_ms must be an int")
+        intent_dict["stop_at_ms"] = stop_at_ms
+    if late_tolerance_ms is not None:
+        if isinstance(late_tolerance_ms, bool) or not isinstance(late_tolerance_ms, int):
+            raise TypeError("late_tolerance_ms must be an int")
+        intent_dict["late_tolerance_ms"] = late_tolerance_ms
+    if after_scenario is not None:
+        if not isinstance(after_scenario, str):
+            raise TypeError("after_scenario must be a str")
+        intent_dict["after_scenario"] = after_scenario
+    return intent_dict
 
 
 class _PendingCommand:
@@ -743,106 +909,30 @@ class Serve:
     ) -> RunHandle:
         """Start one simulation run (`run` command) and return its `RunHandle`."""
         self._check_not_reader_thread("start()")
-        disable_list = validate_name_sequence(disable, "disable")
-        enable_list = validate_name_sequence(enable, "enable")
-        manual_list = validate_name_sequence(manual, "manual")
-        record_list = list(dict.fromkeys(validate_name_sequence(record, "record", kind="signal names")))
-
         has_request = request is not None
-        has_intent = intent is not None
-        has_kwargs = (
-            any(
-                v is not None
-                for v in (
-                    variant,
-                    params,
-                    scenario,
-                    case,
-                    connect,
-                    time_policy,
-                    speed,
-                    start_paused,
-                    strict,
-                    stop_at_ms,
-                    late_tolerance_ms,
-                    after_scenario,
-                    record_after_fail_ms,
-                    record_events,
-                    record_can,
-                )
-            )
-            or bool(disable_list or enable_list or manual_list or record_list)
+        intent_dict = _build_run_intent(
+            request=request,
+            intent=intent,
+            variant=variant,
+            params=params,
+            scenario=scenario,
+            case=case,
+            disable=disable,
+            enable=enable,
+            manual=manual,
+            record=record,
+            record_after_fail_ms=record_after_fail_ms,
+            record_events=record_events,
+            record_can=record_can,
+            connect=connect,
+            time_policy=time_policy,
+            speed=speed,
+            start_paused=start_paused,
+            strict=strict,
+            stop_at_ms=stop_at_ms,
+            late_tolerance_ms=late_tolerance_ms,
+            after_scenario=after_scenario,
         )
-        if int(has_request) + int(has_intent) + int(has_kwargs) > 1:
-            raise ValueError("pass at most one of request, intent, or intent keyword arguments (variant, scenario, ...)")
-
-        intent_dict: Optional[Dict[str, Any]] = None
-        if has_intent:
-            if not isinstance(intent, Mapping):
-                raise TypeError("intent must be a mapping")
-            intent_dict = dict(intent)
-        elif has_kwargs:
-            intent_dict = {}
-            if variant is not None:
-                intent_dict["variant"] = variant
-            if scenario is not None:
-                intent_dict["scenario"] = os.fspath(scenario)
-            if case is not None:
-                if not isinstance(case, str):
-                    raise TypeError("case must be a str")
-                intent_dict["case"] = case
-            if params is not None:
-                if not isinstance(params, Mapping):
-                    raise TypeError("params must be a mapping")
-                intent_dict["params"] = dict(params)
-            if disable_list:
-                intent_dict["disable"] = disable_list
-            if enable_list:
-                intent_dict["enable"] = enable_list
-            if manual_list:
-                intent_dict["manual"] = manual_list
-            if record_list:
-                intent_dict["record"] = record_list
-            if record_after_fail_ms is not None:
-                intent_dict["record_after_fail_ms"] = validate_record_after_fail_ms(record_after_fail_ms)
-            if record_events is not None:
-                if not isinstance(record_events, bool):
-                    raise TypeError("record_events must be a bool")
-                intent_dict["record_events"] = record_events
-            if record_can is not None:
-                if not isinstance(record_can, bool):
-                    raise TypeError("record_can must be a bool")
-                intent_dict["record_can"] = record_can
-            if connect is not None:
-                if not isinstance(connect, Mapping):
-                    raise TypeError("connect must be a mapping")
-                intent_dict["connect"] = dict(connect)
-            if time_policy is not None:
-                intent_dict["time_policy"] = time_policy
-            if speed is not None:
-                if isinstance(speed, bool):
-                    raise TypeError("speed cannot be a bool")
-                intent_dict["speed"] = speed
-            if start_paused is not None:
-                if not isinstance(start_paused, bool):
-                    raise TypeError("start_paused must be a bool")
-                intent_dict["start_paused"] = start_paused
-            if strict is not None:
-                if not isinstance(strict, bool):
-                    raise TypeError("strict must be a bool")
-                intent_dict["strict"] = strict
-            if stop_at_ms is not None:
-                if isinstance(stop_at_ms, bool) or not isinstance(stop_at_ms, int):
-                    raise TypeError("stop_at_ms must be an int")
-                intent_dict["stop_at_ms"] = stop_at_ms
-            if late_tolerance_ms is not None:
-                if isinstance(late_tolerance_ms, bool) or not isinstance(late_tolerance_ms, int):
-                    raise TypeError("late_tolerance_ms must be an int")
-                intent_dict["late_tolerance_ms"] = late_tolerance_ms
-            if after_scenario is not None:
-                if not isinstance(after_scenario, str):
-                    raise TypeError("after_scenario must be a str")
-                intent_dict["after_scenario"] = after_scenario
 
         with self._changed:
             cmd_id = self._next_command_id() if id is None else id
@@ -949,6 +1039,10 @@ class Serve:
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
+            if self._reader is not None:
+                self._reader.join(10.0)
+            if self._stderr_reader is not None:
+                self._stderr_reader.join(10.0)
             raise ServeError(f"vehicle_sil_launch serve did not end within {timeout} s: it was killed") from None
         if self._reader is not None:
             self._reader.join(10.0)

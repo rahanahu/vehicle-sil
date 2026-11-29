@@ -309,23 +309,29 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(res2["scenario"]["case"], "high")
                 self.assertEqual(run2.status["launcher_state"], "ready")
 
-        # 2. Launch: typed params vs CLI --param (cli_params) precedence, leading-zero "0123",
-        #    numeric-looking string "50" for type: string, and hex integer "0x10".
+        # 2. Launch: typed kwargs (scenario, case, params) and inline intent.cli_params precedence,
+        #    leading-zero "0123", numeric-looking string "50" for type: string, and hex integer "0x10".
         with Launch(
             LAUNCH,
             cfg,
+            scenario=scn.as_posix(),
             case="low",
-            params={"throttle": 40, "min_rpm": 500, "code": "9999", "tag": "99"},
-            arguments=[
-                "--scenario",
-                scn.as_posix(),
-                "--param",
-                "min_rpm=0x10",
-                "--param",
-                "code=0123",
-                "--param",
-                "tag=50",
-            ],
+            params={"throttle": 25, "min_rpm": 50, "code": "0123", "tag": "50"},
+        ) as launch_kw:
+            res_kw = launch_kw.wait(timeout=scaled(120.0))
+            self.assertEqual(res_kw["result"], "passed", res_kw)
+            self.assertEqual(res_kw["scenario"]["case"], "low")
+            self.assertEqual(res_kw["scenario"]["steps"][0]["name"], "Run 0123-50")
+
+        with Launch(
+            LAUNCH,
+            cfg,
+            intent={
+                "scenario": scn.as_posix(),
+                "case": "low",
+                "params": {"throttle": 40, "min_rpm": 500, "code": "9999", "tag": "99"},
+                "cli_params": {"min_rpm": "0x10", "code": "0123", "tag": "50"},
+            },
         ) as launch:
             res = launch.wait(timeout=scaled(120.0))
             self.assertEqual(res["result"], "passed", res)

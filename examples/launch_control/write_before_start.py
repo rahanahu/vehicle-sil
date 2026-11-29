@@ -38,7 +38,7 @@ def main() -> int:
             problems.append(what)
 
     # --start-paused with the control server: the simulation stands still before its first step.
-    with Launch(args.launch, args.config, start_paused=True, arguments=["--stop-at-ms", "1000"]) as launch:
+    with Launch(args.launch, args.config, start_paused=True, stop_at_ms=1000) as launch:
         print(f"control server at {launch.address}")
         with Control(launch.address) as c:
             stands = c.sim.wait_paused()

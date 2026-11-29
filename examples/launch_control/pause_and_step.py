@@ -38,7 +38,7 @@ def main() -> int:
         if not ok:
             problems.append(what)
 
-    with Launch(args.launch, args.config, start_paused=True, arguments=["--speed", "0.25", "--stop-at-ms", "1000"]) as launch:
+    with Launch(args.launch, args.config, start_paused=True, speed=0.25, stop_at_ms=1000) as launch:
         with Control(launch.address) as c:
             c.sim.wait_paused()
             c.sim.resume()

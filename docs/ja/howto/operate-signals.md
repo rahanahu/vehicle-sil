@@ -464,7 +464,7 @@ paused_at = stands.now
 - 値は `Values` のオブジェクトで、`.values` が dict、`.time` がその値の時刻です。
 - 受信するのは最新の値で、すべての値の記録ではありません。
 - シミュレーションが終わると、`for` も終わります。
-- 最速（既定）で動かすと、一時停止する前にシミュレーションが終わることがあります。途中で一時停止するときは、速度を下げる（例は `Launch(..., arguments=["--speed", "0.25"])`）か、時刻 0 で一時停止した状態で起動して `c.sim.run_until()` で進めます。
+- 最速（既定）で動かすと、一時停止する前にシミュレーションが終わることがあります。途中で一時停止するときは、速度を下げる（例は `Launch(..., speed=0.25)`）か、時刻 0 で一時停止した状態で起動して `c.sim.run_until()` で進めます。
 
 `watch()` の引数と、返すものの一覧は、[control-api.md](../control-api.md) の「Python」にあります。
 
@@ -516,7 +516,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 - 途中で停止するときは、`launch.stop()` を呼びます。
 - `with Launch(...)` を抜けるときも、動いていれば停止します。
 - 実行が終わると、`vehicle_sil_launch` は Control Server を閉じ、待っている呼び出し（`watch()`、`wait()`、`wait_paused()`）は、そこで終わります。
-- `run` のほかの引数（`--speed`、`--disable` など）は、`Launch(..., arguments=[...])` で渡します。
+- 実行ごとのほかの指定（`speed`、`disable`、`stop_at_ms` など）は `Launch(...)` のキーワード引数で渡します（`arguments=[...]` は `serve --once` のホスト側 CLI 引数専用です）。
 
 結果の dict の読み方は、[simulation-run.md](../simulation-run.md) の「JSON（`run --json`）」にあります。
 

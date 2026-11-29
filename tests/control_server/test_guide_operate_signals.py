@@ -110,7 +110,7 @@ class TheGuide(unittest.TestCase):
         commands = [(name, text) for name, text in blocks() if name.startswith("vehicle_sil_control ")]
         self.assertGreaterEqual(len(commands), 1)
         normal = lambda text: re.sub(r"seq \d+", "seq <n>", "\n".join(" ".join(line.split()) for line in text.splitlines()))
-        with Launch(LAUNCH, CONFIG, start_paused=True, arguments=["--stop-at-ms", str(STOP_AT_MS)]) as launch:
+        with Launch(LAUNCH, CONFIG, start_paused=True, stop_at_ms=STOP_AT_MS) as launch:
             for name, expected in commands:
                 with self.subTest(command=name):
                     first_lines = name.endswith(": the first lines")

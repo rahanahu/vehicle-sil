@@ -71,7 +71,7 @@ class LaunchedTest(unittest.TestCase):
         config.write_text("vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
                           f"participants:\n  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
                           f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n")
-        cls.launch = Launch(os.environ["VEHICLE_SIL_LAUNCH_EXE"], config, start_paused=True, arguments=["--stop-at-ms", "600000"])
+        cls.launch = Launch(os.environ["VEHICLE_SIL_LAUNCH_EXE"], config, start_paused=True, stop_at_ms=600000)
         cls.addClassCleanup(cls.launch.close)
         cls.address = cls.launch.address
         cls.c = Control(cls.address)
