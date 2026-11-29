@@ -118,7 +118,7 @@ module.exports = defineConfig([
   {
     // 本番のコードは、ライブラリの公開の入口だけを使う（internal は互換の約束の外、testing は試験の部品）
     files: ['src/**/*.ts'],
-    ignores: ['src/**/*.spec.ts'],
+    ignores: ['src/**/*.spec.ts', 'src/**/*-test-harness.ts'],
     rules: {
       'no-restricted-imports': ['error', { patterns: [CLIENT_SOURCES, PUBLIC_ENTRY_ONLY] }],
     },
@@ -126,14 +126,14 @@ module.exports = defineConfig([
   {
     // A screen takes its decisions from the front door, not from the launcher's low-level fields
     files: ['src/**/*.ts'],
-    ignores: ['src/**/*.spec.ts', ...DISPLAY_ONLY_FILES],
+    ignores: ['src/**/*.spec.ts', 'src/**/*-test-harness.ts', ...DISPLAY_ONLY_FILES],
     rules: { 'no-restricted-syntax': ['error', ...FRONT_DOOR_TS] },
   },
   {
     // The widgets (widgets/) and the wrappers (core/) do not depend on the screens (run/, variables/) or the app shell,
     // so that they stay usable on their own
     files: ['src/app/widgets/**/*.ts', 'src/app/core/**/*.ts'],
-    ignores: ['src/**/*.spec.ts'],
+    ignores: ['src/**/*.spec.ts', 'src/**/*-test-harness.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
@@ -143,7 +143,7 @@ module.exports = defineConfig([
   },
   {
     files: ['src/app/core/**/*.ts'],
-    ignores: ['src/**/*.spec.ts'],
+    ignores: ['src/**/*.spec.ts', 'src/**/*-test-harness.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
