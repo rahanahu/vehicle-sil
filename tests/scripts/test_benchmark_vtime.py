@@ -2486,6 +2486,46 @@ class TestControlMetricsIntegration(unittest.TestCase):
                 BV.parse_and_validate_control_metrics(p, require_available=True)
 
 
+class BenchmarkVtimeModularizationTest(unittest.TestCase):
+    def test_direct_submodule_default_runtime_works(self) -> None:
+        sys.path.insert(0, str(SCRIPT_PATH.parent))
+        try:
+            from _benchmark_vtime import cases as bv_cases
+            from _benchmark_vtime import compile_flags as bv_flags
+            from _benchmark_vtime import report as bv_report
+            from _benchmark_vtime import verification as bv_verify
+        finally:
+            sys.path.remove(str(SCRIPT_PATH.parent))
+
+        self.assertEqual([c.case_id for c in bv_cases.resolve_cases("canonical")], list(BV.CANONICAL_CASE_IDS))
+        parsed = bv_flags.parse_flag_tokens(["-O2", "-O3", "-DNDEBUG"])
+        self.assertEqual(parsed["effective_opt_level"], "-O3")
+        self.assertTrue(parsed["ndebug"])
+        summary = bv_report.summarize_with_iqr([10.0, 20.0, 30.0])
+        self.assertEqual(summary["median"], 20.0)
+        self.assertTrue(
+            bv_verify.launcher_supports_control_metrics({"features": ["control-metrics"], "formats": {"control_metrics": 1}})
+        )
+
+    def test_multiple_facade_loads_isolate_root_overrides(self) -> None:
+        spec_a = importlib.util.spec_from_file_location("benchmark_vtime_iso_a", SCRIPT_PATH)
+        spec_b = importlib.util.spec_from_file_location("benchmark_vtime_iso_b", SCRIPT_PATH)
+        assert spec_a and spec_a.loader and spec_b and spec_b.loader
+        mod_a = importlib.util.module_from_spec(spec_a)
+        mod_b = importlib.util.module_from_spec(spec_b)
+        spec_a.loader.exec_module(mod_a)
+        spec_b.loader.exec_module(mod_b)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / "fake-root"
+            mod_a.ROOT = fake_root
+            ref_a = mod_a.schema_ref_for_output(fake_root / "build" / "logs" / "out.json")
+            ref_b = mod_b.schema_ref_for_output(ROOT / "build" / "logs" / "out.json")
+            self.assertEqual(ref_a, "../../schema/benchmark-report.schema.json")
+            self.assertEqual(ref_b, "../../schema/benchmark-report.schema.json")
+            self.assertNotEqual(mod_a.ROOT, mod_b.ROOT)
+
+
 # Needed for dataclasses.replace in trace fault tests.
 import dataclasses  # noqa: E402
 
