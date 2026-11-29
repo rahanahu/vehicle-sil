@@ -480,7 +480,7 @@ def _validate_pydantic_models(name: str, example: dict) -> None:
 
 def _assert_http_error(
     status: int, code: str, *, detail_keys: set[str] | None = None,
-    detail_is_none: bool = False, error_finding_codes: set[str] | None = None,
+    detail_is_none: bool = False,
 ):
     def check(example: dict) -> None:
         assert example["status"] == status, example
@@ -494,9 +494,6 @@ def _assert_http_error(
             assert detail is None, example
         if detail_keys is not None:
             assert isinstance(detail, dict) and detail_keys <= set(detail.keys()), example
-        if error_finding_codes is not None:
-            got = {f["code"] for f in detail["findings"] if f["severity"] == "error"}
-            assert error_finding_codes <= got, (got, error_finding_codes)
     return check
 
 
