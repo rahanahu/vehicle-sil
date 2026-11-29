@@ -62,7 +62,9 @@ import { TimelineView } from './timeline-view';
 /** 「使う」を切り替えてから照合を頼むまでの間（ミリ秒）。続けて切り替えたら、最後の組み合わせで 1 回だけ照合する。 */
 export const CHECK_DELAY_MS = 300;
 /** 失敗後の追加記録（仮想時間 ms）の上限。 */
-const RECORD_AFTER_FAIL_MS_MAX = 600_000;
+export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
+/** 自動停止（仮想時間 ms）の上限。 */
+export const STOP_AT_MS_MAX = 1_000_000_000_000;
 
 /** 画面に出すサーバーの知らせの種類（code）の数。 */
 const MAX_PROBLEM_GROUPS = 50;
@@ -75,7 +77,7 @@ const LAUNCHER_SOURCE = 'vehicle_sil_launch';
  * ランチャーのログの行で、自分で起動した participant が終わった後もシミュレーションに残っていると知らせるもの
  * （`<name>` の後に続く部分。ランチャーの英語のまま）。
  */
-const MANUAL_STAYS = ' (started by you, manual) has not left the simulation';
+export const MANUAL_STAYS = ' (started by you, manual) has not left the simulation';
 
 /**
  * 言語を変えて読み込み直すときに持ち越す、この画面の選択（サーバーにまだ送っていないもの）。外す participant と
@@ -459,8 +461,7 @@ export class RunPage {
   protected readonly stopAtInvalid = computed(() => {
     const value = this.stopAt().trim();
     return (
-      value !== '' &&
-      (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 1_000_000_000_000)
+      value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > STOP_AT_MS_MAX)
     );
   });
   /**

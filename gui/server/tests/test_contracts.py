@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 from vehicle_sil_control import protocol
 
-from vehicle_sil_gui import config_save, contracts as C, runtime
+from vehicle_sil_gui import config_save, config_service, contracts as C, control, runtime, variables
 from vehicle_sil_gui.launcher import InvalidRequest
 from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.server import route_specs
@@ -809,3 +809,30 @@ def test_scenario_provenance_contracts_reject_lone_surrogates() -> None:
         step = {"index": 1, "status": "passed", field: "bad\ud800"}
         with pytest.raises(ValidationError):
             C.ScenarioStepSummary.model_validate(step)
+
+
+def test_gui_server_constants_match_schemas_and_shared_manifest() -> None:
+    schema_dir = REPOSITORY / "schema"
+    sim_schema = json.loads((schema_dir / "simulation.schema.json").read_text(encoding="utf-8"))
+    req_schema = json.loads((schema_dir / "run-request.schema.json").read_text(encoding="utf-8"))
+    manifest = json.loads((schema_dir / "shared-constants.json").read_text(encoding="utf-8"))
+
+    max_millis = sim_schema["definitions"]["millis"]["maximum"]
+    speed_range = req_schema["properties"]["speed"]["oneOf"][0]
+    raf = req_schema["properties"]["record_after_fail_ms"]
+    exit_codes = manifest["exit_codes"]
+
+    assert C.SPEED_MIN == speed_range["minimum"]
+    assert C.SPEED_MAX == speed_range["maximum"]
+    assert C.STEP_MS_MAX == max_millis
+    assert C.RECORD_AFTER_FAIL_MS_MIN == raf["minimum"]
+    assert C.RECORD_AFTER_FAIL_MS_MAX == raf["maximum"]
+    assert variables.AT_MS_MAX == max_millis
+    assert control.SCENARIO_CLIENT == manifest["scenario_client"]
+    assert config_service.USAGE_EXIT_CODE == exit_codes["usage"]
+    assert runtime._FILE_ONLY_EXIT_CODES == {
+        exit_codes["ok"],
+        exit_codes["failed"],
+        exit_codes["setup_failed"],
+        exit_codes["usage"],
+    }

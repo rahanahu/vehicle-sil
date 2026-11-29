@@ -2,6 +2,7 @@
 #include "run_participants.hpp"
 
 #include "vehicle_sil/runner/detail/run_words.hpp"
+#include "vehicle_sil/runner/run_events.hpp"
 
 #include "vehicle_sil/core/participant_runtime.hpp"
 
@@ -749,7 +750,7 @@ void RunParticipants::end_manual(SimulationController& controller, bool ran, int
     {
         if (!gone(i))
         {
-            out_.say(outcome_.participants[i].name + " (started by you, manual) has not left the simulation " +
+            out_.say(outcome_.participants[i].name + std::string(kManualStaysLine) + " " +
                 std::to_string(ctx_.plan.stop_timeout_ms) +
                 " ms after it ended: the launcher cannot end it, so end it yourself");
         }

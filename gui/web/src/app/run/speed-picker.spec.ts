@@ -1,6 +1,7 @@
-import { Component, signal } from '@angular/core';
+import { Component, signal, viewChild } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Speed } from '@vehicle-sil/gui-client';
+import { repoSchemas } from '@vehicle-sil/gui-client/testing';
 import { SpeedPicker } from './speed-picker';
 
 @Component({
@@ -15,6 +16,15 @@ import { SpeedPicker } from './speed-picker';
 class Host {
   readonly speed = signal<Speed>(null);
   readonly invalid = signal(false);
+}
+
+@Component({
+  imports: [SpeedPicker],
+  template: `<app-speed-picker [(speed)]="speed" />`,
+})
+class DefaultBoundsHost {
+  readonly speed = signal<Speed>(null);
+  readonly picker = viewChild.required(SpeedPicker);
 }
 
 describe('SpeedPicker', () => {
@@ -101,5 +111,14 @@ describe('SpeedPicker', () => {
     expect(fixture.componentInstance.speed()).toBe(1.5);
     expect(fixture.componentInstance.invalid()).toBe(false);
     expect(factorInput()?.value).toBe('１．５');
+  });
+
+  it('defaults min and max to run-request.schema.json speed bounds', async () => {
+    const { runRequest } = await repoSchemas();
+    const defaultFixture = TestBed.createComponent(DefaultBoundsHost);
+    await defaultFixture.whenStable();
+    const picker = defaultFixture.componentInstance.picker();
+    expect(picker.min()).toBe(runRequest.properties.speed.oneOf[0].minimum);
+    expect(picker.max()).toBe(runRequest.properties.speed.oneOf[0].maximum);
   });
 });

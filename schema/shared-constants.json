@@ -1,0 +1,13 @@
+{
+  "exit_codes": {
+    "ok": 0,
+    "failed": 1,
+    "setup_failed": 3,
+    "usage": 4,
+    "incomplete": 5,
+    "contaminated": 6,
+    "interrupted": 130
+  },
+  "manual_stays_line": " (started by you, manual) has not left the simulation",
+  "scenario_client": "scenario"
+}

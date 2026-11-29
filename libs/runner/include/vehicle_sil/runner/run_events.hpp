@@ -27,6 +27,14 @@ class Hub;
 
 namespace vehicle_sil::runner {
 
+/// Substring written after `<participant>` in a launcher log line when a manual participant stays
+/// in the simulation past stop_timeout_ms (shared with GUI log detection; schema/shared-constants.json).
+inline constexpr std::string_view kManualStaysLine = " (started by you, manual) has not left the simulation";
+
+/// Fixed control client name attached to scenario writes (excluded from Watch in-flight counts;
+/// docs/control-api.md, schema/shared-constants.json).
+inline constexpr std::string_view kScenarioClient = "scenario";
+
 /// The event "time": the virtual time and how it keeps up. Whether the simulation stands still and
 /// the speed set are in the event "state" (RunState), not here.
 struct TimeEvent

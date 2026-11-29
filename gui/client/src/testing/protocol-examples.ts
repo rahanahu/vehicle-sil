@@ -23,7 +23,7 @@ export interface WebSocketExample {
 
 interface NodeFs {
   readdirSync(path: string): string[];
-  readFileSync(path: string, encoding: 'utf8'): string;
+  readFileSync(path: string | URL, encoding: 'utf8'): string;
 }
 
 interface NodeProcess {
@@ -104,5 +104,58 @@ export async function protocolSchemas(protocolDir?: string): Promise<ProtocolSch
     wsClient: readJson('schemas/ws-client.schema.json'),
     wsCommandEvent: readJson('schemas/ws-command-event.schema.json'),
     cliJson: readJson('schemas/cli-json.schema.json'),
+  };
+}
+
+export interface RepoSchemas {
+  simulation: {
+    definitions: {
+      millis: { minimum: number; maximum: number };
+    };
+  };
+  runRequest: {
+    properties: {
+      speed: {
+        oneOf: [{ minimum: number; maximum: number }, ...unknown[]];
+      };
+      stop_at_ms: { minimum: number; maximum: number };
+      late_tolerance_ms: { minimum: number; maximum: number };
+      record_after_fail_ms: { minimum: number; maximum: number };
+    };
+  };
+  sharedConstants: {
+    exit_codes: Record<string, number>;
+    manual_stays_line: string;
+    scenario_client: string;
+  };
+}
+
+/**
+ * Loads the shared repository JSON Schemas and constants manifest (`schema/simulation.schema.json`,
+ * `schema/run-request.schema.json`, `schema/shared-constants.json`) in both Node and browser tests.
+ */
+export async function repoSchemas(): Promise<RepoSchemas> {
+  if (!(globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node) {
+    const { commands } = (await import('vitest/browser')) as unknown as {
+      commands: Record<
+        'readRepoSchemas',
+        () => Promise<{ simulation: string; runRequest: string; sharedConstants: string }>
+      >;
+    };
+    const raw = await commands.readRepoSchemas();
+    return {
+      simulation: JSON.parse(raw.simulation) as RepoSchemas['simulation'],
+      runRequest: JSON.parse(raw.runRequest) as RepoSchemas['runRequest'],
+      sharedConstants: JSON.parse(raw.sharedConstants) as RepoSchemas['sharedConstants'],
+    };
+  }
+  const fsName = 'node:fs';
+  const fs = (await import(/* @vite-ignore */ fsName)) as NodeFs;
+  const read = (file: string): unknown =>
+    JSON.parse(fs.readFileSync(new URL(`../../../../schema/${file}`, import.meta.url), 'utf8'));
+  return {
+    simulation: read('simulation.schema.json') as RepoSchemas['simulation'],
+    runRequest: read('run-request.schema.json') as RepoSchemas['runRequest'],
+    sharedConstants: read('shared-constants.json') as RepoSchemas['sharedConstants'],
   };
 }

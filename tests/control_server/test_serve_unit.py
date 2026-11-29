@@ -1919,6 +1919,52 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(run_cmds[0]["intent"], {"record_can": True})
         self.assertEqual(run_cmds[1]["intent"], {"record_can": False})
 
+    def test_shared_constants_match_schemas_and_manifest(self) -> None:
+        from vehicle_sil_control import grpc_helpers, protocol
+
+        schema_dir = _REPO_ROOT / "schema"
+        sim_schema = json.loads((schema_dir / "simulation.schema.json").read_text(encoding="utf-8"))
+        req_schema = json.loads((schema_dir / "run-request.schema.json").read_text(encoding="utf-8"))
+        scn_schema = json.loads((schema_dir / "scenario.schema.json").read_text(encoding="utf-8"))
+        manifest = json.loads((schema_dir / "shared-constants.json").read_text(encoding="utf-8"))
+
+        # Validate shared-constants.json structure and types.
+        self.assertIsInstance(manifest, dict)
+        self.assertEqual(set(manifest.keys()), {"exit_codes", "manual_stays_line", "scenario_client"})
+        exit_codes = manifest["exit_codes"]
+        self.assertIsInstance(exit_codes, dict)
+        self.assertEqual(
+            set(exit_codes.keys()),
+            {"ok", "failed", "setup_failed", "usage", "incomplete", "contaminated", "interrupted"},
+        )
+        for name, code in exit_codes.items():
+            self.assertIsInstance(code, int, f"exit_codes.{name} must be int")
+            self.assertNotIsInstance(code, bool, f"exit_codes.{name} must not be bool")
+        self.assertIsInstance(manifest["manual_stays_line"], str)
+        self.assertTrue(manifest["manual_stays_line"])
+        self.assertIsInstance(manifest["scenario_client"], str)
+        self.assertTrue(manifest["scenario_client"])
+
+        # Cross-schema parity for MAX_MILLIS.
+        max_millis = sim_schema["definitions"]["millis"]["maximum"]
+        self.assertEqual(req_schema["properties"]["stop_at_ms"]["maximum"], max_millis)
+        self.assertEqual(req_schema["properties"]["late_tolerance_ms"]["maximum"], max_millis)
+        self.assertEqual(scn_schema["properties"]["end_ms"]["maximum"], max_millis)
+
+        # Compare vehicle_sil_control constants against schemas and manifest.
+        speed_range = req_schema["properties"]["speed"]["oneOf"][0]
+        raf = req_schema["properties"]["record_after_fail_ms"]
+        self.assertEqual(protocol.SPEED_MIN, speed_range["minimum"])
+        self.assertEqual(protocol.SPEED_MAX, speed_range["maximum"])
+        self.assertEqual(protocol.STEP_MS_MAX, max_millis)
+        self.assertEqual(protocol.RECORD_AFTER_FAIL_MS_MIN, raf["minimum"])
+        self.assertEqual(protocol.RECORD_AFTER_FAIL_MS_MAX, raf["maximum"])
+        self.assertEqual(protocol.EXIT_IDLE_EOF, exit_codes["ok"])
+        self.assertEqual(protocol.EXIT_USAGE, exit_codes["usage"])
+        self.assertEqual(protocol.EXIT_CONTAMINATED, exit_codes["contaminated"])
+        self.assertEqual(protocol.EXIT_INTERRUPTED, exit_codes["interrupted"])
+        self.assertEqual(grpc_helpers.SCENARIO_CLIENT, manifest["scenario_client"])
+
 
 if __name__ == "__main__":
     unittest.main()

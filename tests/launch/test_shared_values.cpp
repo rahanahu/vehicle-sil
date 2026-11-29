@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: MIT
 //
-// The values that vehicle_sil_launch, ecu_main, the other tools and the GUI (its server in Python,
-// its client and its pages in TypeScript) each write down: the longest duration in milliseconds,
-// the range of a speed, the exit codes. The C++ ones are compared at build time; the GUI's are read
-// from its sources, so that changing one side without the other fails here, with the file to fix.
+// Cross-layer shared numeric bounds, exit codes, and protocol strings: C++ constants are verified
+// directly against the JSON Schemas (schema/simulation.schema.json, schema/run-request.schema.json,
+// schema/scenario.schema.json) and the schema-external manifest (schema/shared-constants.json).
+// Python and TypeScript unit tests independently verify their own constants against the same files.
 #include "launch_test_util.hpp"
 
 #include "vehicle_sil/cli/args.hpp"
-#include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/config/detail/yaml_tree.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
+#include "vehicle_sil/launch/execution_runtime.hpp"
 #include "vehicle_sil/launch/run.hpp"
+#include "vehicle_sil/runner/run_events.hpp"
 
-#include <algorithm>
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <optional>
 #include <string>
-#include <system_error>
+#include <string_view>
 
 using namespace vehicle_sil;
 
@@ -34,7 +37,7 @@ namespace {
 
 const std::filesystem::path kSource = VEHICLE_SIL_SOURCE_DIR;
 
-std::string read_source(const std::string& relative)
+std::string read_file(const std::string& relative)
 {
     std::ifstream in(kSource / relative, std::ios::binary);
     if (!in)
@@ -44,178 +47,220 @@ std::string read_source(const std::string& relative)
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-/// A number as Python or TypeScript writes a constant: "0.000001", "1e12", "60_000", "10 ** 12".
-std::optional<double> number(std::string text)
+ryml::id_type root_map(const config::detail::YamlDocument& doc, const std::string& relative)
 {
-    std::erase(text, '_');
-    while (!text.empty() && (text.back() == ' ' || text.back() == '\r'))
+    if (doc.empty() || doc.root() == ryml::NONE || !doc.tree().is_map(doc.root()))
     {
-        text.pop_back();
+        throw unit::Failure(relative + ": expected a JSON object at the root");
     }
-    if (const auto power = text.find("**"); power != std::string::npos)
-    {
-        const auto base = number(text.substr(0, power));
-        const auto exponent = number(text.substr(power + 2));
-        if (!base || !exponent)
-        {
-            return std::nullopt;
-        }
-        double out = 1;
-        for (int i = 0; i < static_cast<int>(*exponent); ++i)
-        {
-            out *= *base;
-        }
-        return out;
-    }
-    const auto first = text.find_first_not_of(' ');
-    if (first == std::string::npos)
-    {
-        return std::nullopt;
-    }
-    double out = 0;
-    const char* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data() + first, end, out);
-    return ec == std::errc{} && ptr == end ? std::optional<double>(out) : std::nullopt;
+    return doc.root();
 }
 
-/// The number after `before` in the file `relative`, up to `until`; with `after`, inside the
-/// object that starts there (up to its first "};").
-double value_in(const std::string& relative, const std::string& before, const std::string& until,
-                const std::string& after = {})
-{
-    const std::string text = read_source(relative);
-    std::size_t from = 0;
-    std::size_t to = text.size();
-    if (!after.empty())
-    {
-        from = text.find(after);
-        if (from == std::string::npos)
-        {
-            throw unit::Failure(relative + ": \"" + after + "\" is not there any more; change this test with it");
-        }
-        to = std::min(text.find("};", from), text.size());
-    }
-    const std::size_t at = text.find(before, from);
-    if (at == std::string::npos || at >= to)
-    {
-        throw unit::Failure(relative + ": \"" + before + "\" is not there any more" +
-                            (after.empty() ? std::string() : " (in " + after + ")") + "; change this test with it");
-    }
-    const std::size_t start = at + before.size();
-    const std::size_t end = text.find_first_of(until, start);
-    const auto out = number(text.substr(start, end - start));
-    if (!out)
-    {
-        throw unit::Failure(relative + ": the value after \"" + before + "\" is not a number this test reads: " +
-                            text.substr(start, end - start));
-    }
-    return *out;
-}
-
-/// `actual` (in `where`) must be `expected` (the C++ value `name`).
-void same(double actual, double expected, const std::string& where, const std::string& name)
+void check_string_eq(std::string_view actual, std::string_view expected, const std::string& what)
 {
     if (actual != expected)
     {
-        throw unit::Failure(where + " is " + std::to_string(actual) + ", but " + name + " is " + std::to_string(expected) +
-                            ": make them the same (one of them changed without the other)");
+        throw unit::Failure(what + ": expected \"" + std::string(expected) + "\", got \"" + std::string(actual) + "\"");
     }
+}
+
+ryml::id_type map_child(const ryml::Tree& tree, ryml::id_type node, std::string_view key, const std::string& where)
+{
+    if (node == ryml::NONE || !tree.is_map(node))
+    {
+        throw unit::Failure(where + ": expected a JSON object");
+    }
+    const ryml::id_type child = tree.find_child(node, ryml::csubstr(key.data(), key.size()));
+    if (child == ryml::NONE)
+    {
+        throw unit::Failure(where + ": missing key \"" + std::string(key) + "\"");
+    }
+    return child;
+}
+
+ryml::id_type seq_index(const ryml::Tree& tree, ryml::id_type node, std::size_t index, const std::string& where)
+{
+    if (node == ryml::NONE || !tree.is_seq(node))
+    {
+        throw unit::Failure(where + ": expected a JSON array");
+    }
+    std::size_t current = 0;
+    for (ryml::id_type item = tree.first_child(node); item != ryml::NONE; item = tree.next_sibling(item), ++current)
+    {
+        if (current == index)
+        {
+            return item;
+        }
+    }
+    throw unit::Failure(where + ": missing index " + std::to_string(index));
+}
+
+std::int64_t read_int64(const ryml::Tree& tree, ryml::id_type node, const std::string& where)
+{
+    if (node == ryml::NONE || !tree.has_val(node) || tree.is_container(node) || tree.is_val_quoted(node) ||
+        tree.val_is_null(node))
+    {
+        throw unit::Failure(where + ": expected an integer");
+    }
+    const std::string text = config::detail::to_string(tree.val(node));
+    std::int64_t out = 0;
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, out);
+    if (ec != std::errc{} || ptr != end)
+    {
+        throw unit::Failure(where + ": expected an integer, got \"" + text + "\"");
+    }
+    return out;
+}
+
+double read_double(const ryml::Tree& tree, ryml::id_type node, const std::string& where)
+{
+    if (node == ryml::NONE || !tree.has_val(node) || tree.is_container(node) || tree.is_val_quoted(node) ||
+        tree.val_is_null(node))
+    {
+        throw unit::Failure(where + ": expected a number");
+    }
+    const std::string text = config::detail::to_string(tree.val(node));
+    double out = 0;
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, out);
+    if (ec != std::errc{} || ptr != end)
+    {
+        throw unit::Failure(where + ": expected a number, got \"" + text + "\"");
+    }
+    return out;
+}
+
+std::string read_string(const ryml::Tree& tree, ryml::id_type node, const std::string& where)
+{
+    if (node == ryml::NONE || !tree.has_val(node) || tree.is_container(node) || !tree.is_val_quoted(node) ||
+        tree.val_is_null(node))
+    {
+        throw unit::Failure(where + ": expected a string");
+    }
+    return config::detail::to_string(tree.val(node));
 }
 
 } // namespace
 
-TEST_CASE(the_gui_takes_the_launchers_limits)
+TEST_CASE(shared_values_numeric_bounds_match_schemas)
 {
-    const auto max_millis = static_cast<double>(config::kMaxMillis);
-    // The GUI server checks what it passes to the launcher (vehicle_sil_control/protocol.py, re-exported by
-    // launcher.py) and tells the pages (api/app's limits).
-    const std::string control_protocol = "python/vehicle_sil_control/protocol.py";
-    same(value_in(control_protocol, "\nSPEED_MIN: float =", "\n#"), config::kMinSpeed,
-         control_protocol + " SPEED_MIN", "launch::kMinSpeed");
-    same(value_in(control_protocol, "\nSPEED_MAX: float =", "\n#"), config::kMaxSpeed,
-         control_protocol + " SPEED_MAX", "launch::kMaxSpeed");
-    same(value_in(control_protocol, "\nSTEP_MS_MAX: int =", "\n#"), max_millis,
-         control_protocol + " STEP_MS_MAX", "launch::kMaxMillis");
-    const auto max_record_after_fail = static_cast<double>(config::kMaxRecordAfterFailMs);
-    same(value_in(control_protocol, "\nRECORD_AFTER_FAIL_MS_MAX: int =", "\n#"), max_record_after_fail,
-         control_protocol + " RECORD_AFTER_FAIL_MS_MAX", "config::kMaxRecordAfterFailMs");
-    const std::string variables = "gui/server/src/vehicle_sil_gui/variables.py";
-    same(value_in(variables, "\nAT_MS_MAX =", "\n#"), max_millis, variables + " AT_MS_MAX", "launch::kMaxMillis");
-    // The client's values before the server's answer, and those it takes from an older server.
-    const std::string client = "gui/client/src/client.ts";
-    const std::string limits = "export const DEFAULT_LIMITS";
-    same(value_in(client, "speed_min:", ",\n", limits), config::kMinSpeed, client + " speed_min", "launch::kMinSpeed");
-    same(value_in(client, "speed_max:", ",\n", limits), config::kMaxSpeed, client + " speed_max", "launch::kMaxSpeed");
-    same(value_in(client, "step_ms_max:", ",\n", limits), max_millis, client + " step_ms_max", "launch::kMaxMillis");
-    same(value_in(client, "write_at_ms_max:", ",\n", limits), max_millis, client + " write_at_ms_max", "launch::kMaxMillis");
-    const std::string protocol = "gui/client/src/protocol/server.ts";
-    same(value_in(protocol, "'step_ms_max', optional(number,", ")"), max_millis, protocol + " step_ms_max",
-         "launch::kMaxMillis");
-    same(value_in(protocol, "'write_at_ms_max', optional(number,", ")"), max_millis, protocol + " write_at_ms_max",
-         "launch::kMaxMillis");
-    // The speed picker's range before the page has the server's limits.
-    const std::string picker = "gui/web/src/app/run/speed-picker.ts";
-    same(value_in(picker, "readonly min = input(", ")"), config::kMinSpeed, picker + " min", "launch::kMinSpeed");
-    same(value_in(picker, "readonly max = input(", ")"), config::kMaxSpeed, picker + " max", "launch::kMaxSpeed");
-    const std::string run_page = "gui/web/src/app/run/run-page.ts";
-    same(value_in(run_page, "\nconst RECORD_AFTER_FAIL_MS_MAX =", ";\n"), max_record_after_fail,
-         run_page + " RECORD_AFTER_FAIL_MS_MAX", "config::kMaxRecordAfterFailMs");
+    const config::detail::YamlDocument sim_doc(read_file("schema/simulation.schema.json"));
+    const config::detail::YamlDocument req_doc(read_file("schema/run-request.schema.json"));
+    const config::detail::YamlDocument scn_doc(read_file("schema/scenario.schema.json"));
+
+    const ryml::Tree& sim_t = sim_doc.tree();
+    const ryml::id_type sim_root = root_map(sim_doc, "schema/simulation.schema.json");
+    const ryml::id_type sim_millis = map_child(
+        sim_t, map_child(sim_t, sim_root, "definitions", "simulation.schema.json"), "millis",
+        "simulation.schema.json#/definitions");
+    const std::int64_t max_millis =
+        read_int64(sim_t, map_child(sim_t, sim_millis, "maximum", "simulation.schema.json#/definitions/millis"),
+                   "simulation.schema.json#/definitions/millis/maximum");
+
+    const ryml::Tree& req_t = req_doc.tree();
+    const ryml::id_type req_root = root_map(req_doc, "schema/run-request.schema.json");
+    const ryml::id_type req_props = map_child(req_t, req_root, "properties", "run-request.schema.json");
+    const std::int64_t stop_at_max = read_int64(
+        req_t,
+        map_child(req_t, map_child(req_t, req_props, "stop_at_ms", "run-request.schema.json#/properties"), "maximum",
+                  "run-request.schema.json#/properties/stop_at_ms"),
+        "run-request.schema.json#/properties/stop_at_ms/maximum");
+    const std::int64_t late_tol_max = read_int64(
+        req_t,
+        map_child(req_t, map_child(req_t, req_props, "late_tolerance_ms", "run-request.schema.json#/properties"),
+                  "maximum", "run-request.schema.json#/properties/late_tolerance_ms"),
+        "run-request.schema.json#/properties/late_tolerance_ms/maximum");
+
+    const ryml::Tree& scn_t = scn_doc.tree();
+    const ryml::id_type scn_root = root_map(scn_doc, "schema/scenario.schema.json");
+    const ryml::id_type scn_props = map_child(scn_t, scn_root, "properties", "scenario.schema.json");
+    const std::int64_t scenario_end_max = read_int64(
+        scn_t,
+        map_child(scn_t, map_child(scn_t, scn_props, "end_ms", "scenario.schema.json#/properties"), "maximum",
+                  "scenario.schema.json#/properties/end_ms"),
+        "scenario.schema.json#/properties/end_ms/maximum");
+
+    // Cross-schema parity for MAX_MILLIS.
+    CHECK_EQ(stop_at_max, max_millis);
+    CHECK_EQ(late_tol_max, max_millis);
+    CHECK_EQ(scenario_end_max, max_millis);
+
+    // C++ MAX_MILLIS constants.
+    CHECK_EQ(ecu_executable::kMaxMillis, max_millis);
+    CHECK_EQ(config::kMaxMillis, max_millis);
+    CHECK_EQ(cli::Args::kMaxMillis, static_cast<std::uint64_t>(max_millis));
+
+    // Speed bounds.
+    const ryml::id_type speed_branch = seq_index(
+        req_t,
+        map_child(req_t, map_child(req_t, req_props, "speed", "run-request.schema.json#/properties"), "oneOf",
+                  "run-request.schema.json#/properties/speed"),
+        0, "run-request.schema.json#/properties/speed/oneOf");
+    const double speed_min = read_double(
+        req_t, map_child(req_t, speed_branch, "minimum", "run-request.schema.json#/properties/speed/oneOf/0"),
+        "run-request.schema.json#/properties/speed/oneOf/0/minimum");
+    const double speed_max = read_double(
+        req_t, map_child(req_t, speed_branch, "maximum", "run-request.schema.json#/properties/speed/oneOf/0"),
+        "run-request.schema.json#/properties/speed/oneOf/0/maximum");
+    CHECK_EQ(config::kMinSpeed, speed_min);
+    CHECK_EQ(config::kMaxSpeed, speed_max);
+
+    // record_after_fail_ms bounds.
+    const ryml::id_type raf = map_child(req_t, req_props, "record_after_fail_ms", "run-request.schema.json#/properties");
+    const std::int64_t raf_min = read_int64(
+        req_t, map_child(req_t, raf, "minimum", "run-request.schema.json#/properties/record_after_fail_ms"),
+        "run-request.schema.json#/properties/record_after_fail_ms/minimum");
+    const std::int64_t raf_max = read_int64(
+        req_t, map_child(req_t, raf, "maximum", "run-request.schema.json#/properties/record_after_fail_ms"),
+        "run-request.schema.json#/properties/record_after_fail_ms/maximum");
+    CHECK_EQ(raf_min, std::int64_t{1});
+    CHECK_EQ(config::kMaxRecordAfterFailMs, raf_max);
+    CHECK_EQ(launch::kMaxRecordAfterFailMs, raf_max);
 }
 
-TEST_CASE(the_gui_reads_the_launchers_manual_stays_line)
+TEST_CASE(shared_values_exit_codes_and_strings_match_manifest)
 {
-    // The standard GUI shows that a participant the user started has not left, by the start of the
-    // launcher's log line (after the name): the text it looks for must be the launcher's.
-    const std::string page = "gui/web/src/app/run/run-page.ts";
-    const std::string text = read_source(page);
-    const std::string before = "const MANUAL_STAYS = '";
-    const std::size_t at = text.find(before);
-    if (at == std::string::npos)
-    {
-        throw unit::Failure(page + ": \"" + before + "\" is not there any more; change this test with it");
-    }
-    const std::size_t start = at + before.size();
-    const std::size_t end = text.find('\'', start);
-    const std::string gui = text.substr(start, end - start);
-    // The launcher writes the line as <name> + this text + the rest (run_participants.cpp).
-    const std::string writer = "libs/runner/src/run_participants.cpp";
-    if (read_source(writer).find("\"" + gui) == std::string::npos)
-    {
-        throw unit::Failure(page + " looks for MANUAL_STAYS \"" + gui + "\", but " + writer +
-                            " no longer writes a line with that text: make them the same (one of them changed "
-                            "without the other)");
-    }
-}
+    const config::detail::YamlDocument doc(read_file("schema/shared-constants.json"));
+    const ryml::Tree& t = doc.tree();
+    const ryml::id_type root = root_map(doc, "schema/shared-constants.json");
+    const ryml::id_type exit_codes = map_child(t, root, "exit_codes", "schema/shared-constants.json");
 
-TEST_CASE(the_gui_and_the_launcher_name_the_scenario_client_alike)
-{
-    // A scenario's writes carry one client name: the GUI leaves its own operations out of the
-    // "in flight" count by that name, and the launcher sets it on the writes (docs/control-api.md).
-    const std::string gui_file = "gui/server/src/vehicle_sil_gui/control.py";
-    const std::string gui_text = read_source(gui_file);
-    const std::string gui_before = "SCENARIO_CLIENT = \"";
-    const std::size_t gui_at = gui_text.find(gui_before);
-    if (gui_at == std::string::npos)
-    {
-        throw unit::Failure(gui_file + ": \"" + gui_before + "\" is not there any more; change this test with it");
-    }
-    const std::size_t gui_start = gui_at + gui_before.size();
-    const std::string gui = gui_text.substr(gui_start, gui_text.find('"', gui_start) - gui_start);
+    const auto exit_code = [&](std::string_view key) {
+        const std::string where = "schema/shared-constants.json#/exit_codes/" + std::string(key);
+        return static_cast<int>(read_int64(t, map_child(t, exit_codes, key, "schema/shared-constants.json#/exit_codes"), where));
+    };
 
-    const std::string writer = "libs/runner/src/run_scenario.cpp";
-    const std::string launcher_text = read_source(writer);
-    const std::string launcher_before = "request.client = \"";
-    const std::size_t launcher_at = launcher_text.find(launcher_before);
-    if (launcher_at == std::string::npos)
-    {
-        throw unit::Failure(writer + ": \"" + launcher_before + "\" is not there any more; change this test with it");
-    }
-    const std::size_t launcher_start = launcher_at + launcher_before.size();
-    const std::string launcher =
-        launcher_text.substr(launcher_start, launcher_text.find('"', launcher_start) - launcher_start);
-    if (gui != launcher)
-    {
-        throw unit::Failure(gui_file + " names the scenario's client \"" + gui + "\", but " + writer + " sets \"" +
-                            launcher + "\": make them the same (one of them changed without the other)");
-    }
+    const int ok = exit_code("ok");
+    const int failed = exit_code("failed");
+    const int setup_failed = exit_code("setup_failed");
+    const int usage = exit_code("usage");
+    const int incomplete = exit_code("incomplete");
+    const int contaminated = exit_code("contaminated");
+    const int interrupted = exit_code("interrupted");
+
+    CHECK_EQ(static_cast<int>(cli::kExitOk), ok);
+    CHECK_EQ(static_cast<int>(cli::kExitFailed), failed);
+    CHECK_EQ(static_cast<int>(cli::kExitSetupFailed), setup_failed);
+    CHECK_EQ(static_cast<int>(cli::kExitUsage), usage);
+
+    CHECK_EQ(ecu_executable::kExitOk, ok);
+    CHECK_EQ(ecu_executable::kExitFailed, failed);
+    CHECK_EQ(ecu_executable::kExitSetupFailed, setup_failed);
+    CHECK_EQ(ecu_executable::kExitUsage, usage);
+    CHECK_EQ(ecu_executable::kExitInterrupted, interrupted);
+
+    CHECK_EQ(launch::kExitIncomplete, incomplete);
+    CHECK_EQ(launch::kExitContaminated, contaminated);
+    CHECK_EQ(launch::kExitInterrupted, interrupted);
+
+    const std::string manual_stays_line = read_string(
+        t, map_child(t, root, "manual_stays_line", "schema/shared-constants.json"),
+        "schema/shared-constants.json#/manual_stays_line");
+    const std::string scenario_client = read_string(
+        t, map_child(t, root, "scenario_client", "schema/shared-constants.json"),
+        "schema/shared-constants.json#/scenario_client");
+
+    check_string_eq(runner::kManualStaysLine, manual_stays_line, "runner::kManualStaysLine");
+    check_string_eq(runner::kScenarioClient, scenario_client, "runner::kScenarioClient");
 }

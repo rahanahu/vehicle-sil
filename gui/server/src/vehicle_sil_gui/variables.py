@@ -39,6 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from pydantic import ValidationError
+from vehicle_sil_control.protocol import STEP_MS_MAX as AT_MS_MAX
 
 from .contracts import (
     DEFAULT_PERIOD_MS_MAX,
@@ -56,7 +57,6 @@ OFF, CONNECTING, READY, FAILED, ENDED = "off", "connecting", "ready", "failed", 
 NS_PER_MS = 1_000_000
 INT64_MIN, INT64_MAX = -2 ** 63, 2 ** 63 - 1
 EXACT = 2 ** 53  # whole numbers that a JSON number carries exactly
-AT_MS_MAX = 10 ** 12  # the latest time a write may name (as a step command's milliseconds)
 TYPES = ("bool", "integer", "real", "enum")
 ROLES = ("input", "output", "parameter")
 FINAL = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
