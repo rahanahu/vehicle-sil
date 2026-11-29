@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+//
+// The "networks" section of a simulation configuration (name, kind, external CAN/Ethernet settings).
+#include "config_reader.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vehicle_sil::config::reader {
+
+namespace {
+
+const std::vector<std::string> kNetworkKeys = {"name", "kind", "external"};
+/// The keys of a network's "external", for each kind of network that can be connected outside.
+const std::vector<std::string> kExternalCanKeys = {"bitrate"};
+const std::vector<std::string> kExternalEthernetKeys = {"ethertypes", "all_frames"};
+/// The highest bit rate of a CAN network that is connected outside (bit/s).
+constexpr std::uint32_t kMaxCanBitrate = 1'000'000;
+
+} // namespace
+
+std::string kinds_text(const std::string& before, const std::string& after)
+{
+    std::vector<std::string> names;
+    for (const NetworkKind kind : kNetworkKinds)
+    {
+        names.push_back(before + to_string(kind) + after);
+    }
+    return detail::or_list(names);
+}
+
+void Reader::read_networks(ryml::id_type node, SimulationConfig& config)
+{
+    if (!tree().is_seq(node))
+    {
+        error("value", doc().line(node),
+              "networks must be a list of networks (\"- name: <name>\" and " + kinds_text("\"kind: ", "\"") + "), not " +
+                  shown_value(node));
+        return;
+    }
+    std::map<std::string, std::size_t> names;
+    std::size_t index = 0;
+    for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+    {
+        const std::string at = "networks[" + std::to_string(index) + "]";
+        if (!tree().is_map(item))
+        {
+            error("value", doc().line(item),
+                  at + " must be a network with name and kind (" + kinds_text() + "), not " + shown_value(item));
+            continue;
+        }
+        NetworkConfig network;
+        network.line = doc().line(item);
+        const auto nameNode = tree().find_child(item, "name");
+        const auto name = nameNode == ryml::NONE ? std::nullopt : this->name(nameNode, at + ": ", "network");
+        const std::string prefix = name ? "network '" + *name + "': " : at + ": ";
+        bool kindRead = false;
+        bool hasKind = false;
+        ryml::id_type externalNode = ryml::NONE;
+        std::map<std::string, std::size_t> seen;
+        for (auto child = tree().first_child(item); child != ryml::NONE; child = tree().next_sibling(child))
+        {
+            const std::string key = detail::to_string(tree().key(child));
+            if (!first_occurrence(seen, key, child, prefix))
+            {
+                continue;
+            }
+            if (key == "kind")
+            {
+                if (const auto kind = read_kind(child, prefix, name.value_or("")))
+                {
+                    network.kind = *kind;
+                    kindRead = true;
+                }
+                hasKind = true;
+            }
+            else if (key == "external")
+            {
+                externalNode = child; // read below: its keys depend on the kind, which may come after it
+            }
+            else if (key == "connect")
+            {
+                connect_in_file(child, prefix + "unknown key 'connect'", kNetworkKeys, name.value_or(""));
+            }
+            else if (is_external_key(key))
+            {
+                error("unknown-key", doc().line(child),
+                      prefix + "unknown key '" + key + "': move it into external (external: { " + key +
+                          ": ... }), which says how the network behaves when it is connected outside (the keys "
+                          "here: " + join(kNetworkKeys) + ")",
+                      "", name.value_or(""));
+            }
+            else if (key != "name")
+            {
+                unknown_key(child, key, prefix, kNetworkKeys);
+            }
+        }
+        if (externalNode != ryml::NONE && kindRead)
+        {
+            network.external = read_external(externalNode, prefix, network.kind, name.value_or(""));
+        }
+        if (nameNode == ryml::NONE)
+        {
+            error("missing-key", network.line, at + " has no name: add name: <the network's name>");
+        }
+        if (!hasKind)
+        {
+            error("missing-key", network.line, prefix + "no kind: add " + kinds_text("kind: "), "", name.value_or(""));
+        }
+        if (!name)
+        {
+            continue;
+        }
+        const auto [it, inserted] = names.emplace(*name, network.line);
+        if (!inserted)
+        {
+            error("duplicate-name", network.line,
+                  "network '" + *name + "' is listed twice (first at line " + std::to_string(it->second) +
+                      "); remove one, or give it another name",
+                  "", *name);
+            continue;
+        }
+        // A network without a valid kind stays in the list, so that the ECUs on it are not
+        // reported again as on an unknown network; it is not checked.
+        network.name = *name;
+        network.valid = kindRead;
+        config.networks.push_back(std::move(network));
+    }
+}
+
+std::optional<NetworkKind> Reader::read_kind(ryml::id_type node, const std::string& prefix, const std::string& network)
+{
+    const std::string text = is_scalar(node) && !is_null(node) ? detail::to_string(tree().val(node)) : std::string{};
+    if (const auto kind = network_kind_named(text))
+    {
+        return kind;
+    }
+    const std::string low = lower(text);
+    error("value", doc().line(node),
+          prefix + "kind is " + shown_value(node) + ": write " +
+              (network_kind_named(low) ? low + " (lower case)" : kinds_text() + " (the kinds of network there are)"),
+          "", network);
+    return std::nullopt;
+}
+
+std::optional<NetworkExternal> Reader::read_external(ryml::id_type node, const std::string& prefix, NetworkKind kind,
+                                                     const std::string& network)
+{
+    if (kind != NetworkKind::Can && kind != NetworkKind::Ethernet)
+    {
+        error("value", doc().line(node),
+              prefix + "external is for a network that can be connected outside (can, ethernet); there is no bridge "
+                       "for a " + to_string(kind) + " network, so it runs on SIL Kit only: remove external",
+              "", network);
+        return std::nullopt;
+    }
+    const bool can = kind == NetworkKind::Can;
+    const std::vector<std::string>& keys = can ? kExternalCanKeys : kExternalEthernetKeys;
+    const std::vector<std::string>& otherKeys = can ? kExternalEthernetKeys : kExternalCanKeys;
+    const std::string example = can ? "external: { bitrate: 500000 }" : "external: { ethertypes: [0x88b5] }";
+    if (!tree().is_map(node))
+    {
+        error("value", doc().line(node),
+              prefix + "external must be a mapping (the keys of " + (can ? "a can" : "an ethernet") +
+                  " network: " + join(keys) + "), e.g. " + example + ", not " + shown_value(node),
+              "", network);
+        return std::nullopt;
+    }
+    const std::string at = prefix + "external.";
+    NetworkExternal external;
+    external.line = doc().line(node);
+    bool ok = true;
+    ryml::id_type allFramesNode = ryml::NONE;
+    std::map<std::string, std::size_t> seen;
+    for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+    {
+        const std::string key = detail::to_string(tree().key(child));
+        if (!first_occurrence(seen, key, child, prefix + "external: "))
+        {
+            ok = false;
+            continue;
+        }
+        if (key == "connect")
+        {
+            connect_in_file(child, at + "connect", keys, network);
+            ok = false;
+        }
+        else if (std::find(keys.begin(), keys.end(), key) == keys.end())
+        {
+            if (std::find(otherKeys.begin(), otherKeys.end(), key) != otherKeys.end())
+            {
+                error("unknown-key", doc().line(child),
+                      prefix + "external: unknown key '" + key + "': it is for " + (can ? "an ethernet" : "a can") +
+                          " network, and this one is " + to_string(kind) + " (the keys here: " + join(keys) + ")",
+                      "", network);
+            }
+            else
+            {
+                unknown_key(child, key, prefix + "external: ", keys);
+            }
+            ok = false;
+        }
+        else if (key == "bitrate")
+        {
+            const auto value = whole_number(child, kMaxCanBitrate);
+            if (!value || *value == 0)
+            {
+                error("value", doc().line(child),
+                      at + "bitrate must be the bit rate in bit/s, a whole number from 1 to " +
+                          std::to_string(kMaxCanBitrate) + " (e.g. 500000), not " + shown_value(child),
+                      "", network);
+                ok = false;
+                continue;
+            }
+            external.bitrate = *value;
+        }
+        else if (key == "ethertypes")
+        {
+            ok = read_ethertypes(child, at, network, external.ethertypes) && ok;
+        }
+        else // all_frames
+        {
+            const auto value = boolean(child, at, key, "");
+            if (!value)
+            {
+                ok = false;
+                continue;
+            }
+            external.all_frames = *value;
+            allFramesNode = child;
+        }
+    }
+    if (external.all_frames && !external.ethertypes.empty())
+    {
+        error("value", doc().line(allFramesNode),
+              at + "all_frames: true passes every frame, so it cannot go with ethertypes: keep one or the other",
+              "", network);
+        ok = false;
+    }
+    return ok ? std::optional(std::move(external)) : std::nullopt;
+}
+
+void Reader::connect_in_file(ryml::id_type node, const std::string& what, const std::vector<std::string>& keys,
+                             const std::string& network)
+{
+    error("unknown-key", doc().line(node),
+          what + ": where a network is connected is not written in the file, since it differs from PC to PC: "
+                 "remove connect, and give it when you start: vehicle_sil_launch check|run --connect " +
+              (network.empty() ? std::string("<network>") : network) +
+              "=<target> <file> (the keys here: " + join(keys) + ")",
+          "", network);
+}
+
+bool Reader::is_external_key(const std::string& key)
+{
+    return std::find(kExternalCanKeys.begin(), kExternalCanKeys.end(), key) != kExternalCanKeys.end() ||
+           std::find(kExternalEthernetKeys.begin(), kExternalEthernetKeys.end(), key) != kExternalEthernetKeys.end();
+}
+
+bool Reader::read_ethertypes(ryml::id_type node, const std::string& at, const std::string& network,
+                             std::vector<std::uint16_t>& out)
+{
+    constexpr const char* kForms = "0x88b5, 34997, or \"0x88b5\" in quotes";
+    if (!tree().is_seq(node))
+    {
+        error("value", doc().line(node),
+              at + "ethertypes must be a list of EtherTypes (" + kForms + "), e.g. ethertypes: [0x88b5, 0x0800], not " +
+                  shown_value(node),
+              "", network);
+        return false;
+    }
+    if (tree().first_child(node) == ryml::NONE)
+    {
+        error("value", doc().line(node),
+              at + "ethertypes is empty: list the EtherTypes to pass, e.g. ethertypes: [0x88b5], or remove ethertypes",
+              "", network);
+        return false;
+    }
+    bool ok = true;
+    std::size_t index = 0;
+    for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+    {
+        const auto value = ethertype(item);
+        if (!value)
+        {
+            error("value", doc().line(item),
+                  at + "ethertypes[" + std::to_string(index) + "] must be an EtherType from 0 to 0xFFFF (" + kForms +
+                      "), not " + shown_value(item),
+                  "", network);
+            ok = false;
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), *value) != out.end())
+        {
+            char text[8];
+            std::snprintf(text, sizeof(text), "0x%04x", static_cast<unsigned>(*value));
+            error("value", doc().line(item), at + "ethertypes lists " + text + " twice: keep one", "", network);
+            ok = false;
+            continue;
+        }
+        out.push_back(*value);
+    }
+    return ok;
+}
+
+std::optional<std::uint16_t> Reader::ethertype(ryml::id_type node) const
+{
+    if (is_scalar(node) && tree().is_val_quoted(node))
+    {
+        const std::string text = detail::to_string(tree().val(node));
+        const Hex hex = read_hex(text);
+        return hex.kind == Hex::Kind::Read && text.size() <= 6 ? std::optional(static_cast<std::uint16_t>(hex.magnitude))
+                                                               : std::nullopt;
+    }
+    const auto value = whole_number(node, 0xFFFF);
+    return value ? std::optional(static_cast<std::uint16_t>(*value)) : std::nullopt;
+}
+
+} // namespace vehicle_sil::config::reader
