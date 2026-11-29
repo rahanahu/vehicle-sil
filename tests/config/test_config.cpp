@@ -2134,3 +2134,97 @@ TEST_CASE(manual_describe_false_participant_may_omit_command_only_when_both_are_
     CHECK(compare_commands(omitA, omitA, "other.yaml").result == CommandsCompared::Same);
     CHECK(compare_commands(omitA, withCmd, "other.yaml").result == CommandsCompared::Changed);
 }
+
+TEST_CASE(scenario_or_template_passed_as_config_emits_dedicated_first_finding)
+{
+    {
+        const ConfigRead r = read_config("vehicle_sil_scenario: 1\n"
+                                         "steps:\n"
+                                         "  - set: { Body.level: 1 }\n");
+        CHECK(r.config.has_value());
+        CHECK(!r.findings.empty());
+        CHECK(r.findings[0].severity == Severity::Error);
+        check_text(r.findings[0].code, "not-a-configuration");
+        CHECK_EQ(r.findings[0].line, std::size_t{0});
+        CHECK(r.findings[0].message.find("a scenario (vehicle_sil_scenario)") != std::string::npos);
+        CHECK(r.findings[0].message.find("pass the simulation configuration file first") != std::string::npos);
+        // Existing findings (missing-key and unknown-key) are preserved.
+        const bool hasMissing = std::any_of(r.findings.begin(), r.findings.end(), [](const Finding& f) {
+            return f.code == "missing-key" && f.message.find("vehicle_sil_simulation") != std::string::npos;
+        });
+        const bool hasUnknown = std::any_of(r.findings.begin(), r.findings.end(), [](const Finding& f) {
+            return f.code == "unknown-key" && f.message.find("vehicle_sil_scenario") != std::string::npos;
+        });
+        CHECK(hasMissing);
+        CHECK(hasUnknown);
+    }
+    {
+        const ConfigRead r = read_config("vehicle_sil_scenario_template: 1\n"
+                                         "steps:\n"
+                                         "  - set: { Body.level: 1 }\n");
+        CHECK(r.config.has_value());
+        CHECK(!r.findings.empty());
+        check_text(r.findings[0].code, "not-a-configuration");
+        CHECK(r.findings[0].message.find("a scenario template (vehicle_sil_scenario_template)") != std::string::npos);
+        CHECK(r.findings[0].message.find("pass the simulation configuration file first") != std::string::npos);
+    }
+    // Does not emit not-a-configuration when vehicle_sil_simulation is already present.
+    {
+        const ConfigRead r = read_config("vehicle_sil_simulation: 2\n"
+                                         "vehicle_sil_scenario: 1\n"
+                                         "networks: []\n"
+                                         "participants:\n"
+                                         "  - name: A\n"
+                                         "    command: [a]\n");
+        CHECK(std::none_of(r.findings.begin(), r.findings.end(),
+                           [](const Finding& f) { return f.code == "not-a-configuration"; }));
+    }
+}
+
+TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_hint)
+{
+    const std::string broken =
+        "vehicle_sil_simulation: 2\n"
+        "networks: []\n"
+        "participants:\n"
+        "  - name: A\n"
+        "    params: { x: 1\n"
+        "  - at_ms: 2000\n";
+    const ConfigRead r = read_config(broken);
+    CHECK(!r.config.has_value());
+    CHECK_EQ(r.findings.size(), std::size_t{1});
+    check_text(r.findings[0].code, "syntax");
+    // Uncorrupted original line is shown (never mutated into "- at_msms: 2000").
+    CHECK(r.findings[0].detail.find("- at_ms: 2000") != std::string::npos);
+    CHECK(r.findings[0].detail.find("at_msms") == std::string::npos);
+    // Generic parse error gets the concise preceding-lines hint.
+    CHECK(r.findings[0].message.find("parse error") != std::string::npos);
+    CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
+          std::string::npos);
+
+    // Lines longer than 80 characters are NOT truncated before the error column, and UTF-8 stays intact.
+    const std::string long_line =
+        "    command: [very_long_executable_name_for_testing_columns_past_eighty_characters, --arg={bad}]";
+    const ConfigRead long_err = read_config(with_participants("  - name: A\n" + long_line + "\n"));
+    CHECK(!long_err.config.has_value());
+    CHECK_EQ(long_err.findings.size(), std::size_t{1});
+    CHECK(long_err.findings[0].detail.find("--arg={bad}]") != std::string::npos);
+
+    const std::string utf8_80 =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    params: { x: 1\n  - " +
+        std::string(75, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86: 2000\n";
+    const ConfigRead utf8_err = read_config(utf8_80);
+    CHECK(!utf8_err.config.has_value());
+    CHECK_EQ(utf8_err.findings.size(), std::size_t{1});
+    CHECK(utf8_err.findings[0].detail.find("\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86: 2000") != std::string::npos);
+
+    // Extreme single-line truncation (>256 bytes past column) backs off to a UTF-8 codepoint boundary.
+    const std::string utf8_cap =
+        "vehicle_sil_simulation: 2\nnetworks: []\nparticipants:\n  - name: A\n    command: [a, --x={y}, \"" +
+        std::string(230, 'b') + "\xE3\x81\x82" + std::string(40, 'c') + "\"]\n";
+    const ConfigRead cap_err = read_config(utf8_cap);
+    CHECK(!cap_err.config.has_value());
+    CHECK_EQ(cap_err.findings.size(), std::size_t{1});
+    CHECK(vehicle_sil::detail::is_utf8(cap_err.findings[0].detail));
+    CHECK(cap_err.findings[0].detail.find("...") != std::string::npos);
+}

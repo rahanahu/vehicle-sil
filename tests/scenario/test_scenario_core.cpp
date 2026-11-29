@@ -391,7 +391,7 @@ TEST_CASE(scenario_conditions_look_at_every_sample)
         hold.policy = policy;
         check_text(text_of(hold.run(read(kHead + "  - at_ms: 150\n    expect: { Body.pulse: false }\n    hold_for_ms: 100\n"))),
                    "failed over=210\n"
-                   "3 failed start=150 at=200 end=250 scenario-failed: not true for 100 ms (from 150 ms): at 200 ms Body.pulse eq "
+                   "3 failed start=150 at=200 end=250 scenario-failed: not true for 100 ms (from 150 ms to 250 ms): at 200 ms Body.pulse eq "
                    "false, but it was true (its sample of 200 ms)\n",
                    name.c_str());
         World between;
@@ -1139,4 +1139,23 @@ TEST_CASE(scenario_step_and_dither_file_provenance_flows_through_runs)
     CHECK_EQ(inLines.size(), std::size_t{1});
     CHECK(inLines[0].file == "scenarios/templates/dither.yaml");
     CHECK(inLines[0].line == 12);
+}
+
+TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint)
+{
+    const std::string broken =
+        "vehicle_sil_scenario: 1\n"
+        "steps:\n"
+        "  - at_ms: 1000\n"
+        "    set: { Body.level: 10\n"
+        "  - at_ms: 2000\n"
+        "    expect: { Body.level: 10 }\n";
+    const ScenarioRead r = read_scenario(broken, catalog());
+    CHECK(!r.scenario.has_value());
+    CHECK_EQ(r.findings.size(), std::size_t{1});
+    check_text(r.findings[0].code, "syntax");
+    CHECK(r.findings[0].detail.find("- at_ms: 2000") != std::string::npos);
+    CHECK(r.findings[0].detail.find("at_msms") == std::string::npos);
+    CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
+          std::string::npos);
 }

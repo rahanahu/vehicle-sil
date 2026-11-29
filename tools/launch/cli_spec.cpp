@@ -221,6 +221,8 @@ constexpr const char* kTestHelp =
     "  --help, -h                          Show this help\n"
     "  --                                  End of options (<config> and <scenario-or-dir>... follow, even if starting with '-')\n"
     "\n"
+    "Note: Timeline recording (--timeline, --record*) and interactive options (--control, --manual, --start-paused) are for 'run', not 'test'.\n"
+    "\n"
     "Exit codes: 0 all passed, 1 any run failed/left out (or --strict nothing run), 3 unreadable file, 4 usage error, 130 interrupted\n"
     "Docs: docs/simulation-run.md, docs/scenario.md\n";
 
@@ -609,6 +611,159 @@ std::vector<std::string_view> build_features(bool control_server_enabled)
         return {launch::kControlServerFeature, launch::kScenarioControlFeature, launch::kScenarioTimeFeature};
     }
     return {};
+}
+
+std::optional<std::string> test_run_only_option_error(std::string_view option_name)
+{
+    if (option_name == "timeline")
+    {
+        return "test does not accept --timeline: test does not write --timeline files; "
+               "run one simulation with vehicle_sil_launch run --timeline <file>";
+    }
+    if (option_name == "record")
+    {
+        return "test does not accept --record: test does not write --timeline files; "
+               "run one simulation with vehicle_sil_launch run --timeline <file>";
+    }
+    if (option_name == "record-events")
+    {
+        return "test does not accept --record-events: test does not write --timeline files; "
+               "run one simulation with vehicle_sil_launch run --timeline <file> --record-events";
+    }
+    if (option_name == "record-can")
+    {
+        return "test does not accept --record-can: test does not write --timeline files; "
+               "run one simulation with vehicle_sil_launch run --timeline <file> --record-can";
+    }
+    if (option_name == "record-after-fail-ms")
+    {
+        return "test does not accept --record-after-fail-ms: test does not write --timeline files; "
+               "run one scenario with vehicle_sil_launch run --scenario <file> --timeline <file> --record-after-fail-ms <ms>";
+    }
+    if (option_name == "scenario")
+    {
+        return "test does not accept --scenario: test selects scenarios from positional arguments "
+               "(or <config_dir>/scenarios); run one scenario with vehicle_sil_launch run --scenario <file>";
+    }
+    if (option_name == "manual")
+    {
+        return "test does not accept --manual: test runs scenarios non-interactively and cannot wait for manual "
+               "participants; run one scenario with vehicle_sil_launch run --scenario <file>";
+    }
+    if (option_name == "start-paused")
+    {
+        return "test does not accept --start-paused: test runs scenarios non-interactively without pausing before "
+               "virtual time 0; run one simulation with vehicle_sil_launch run --start-paused";
+    }
+    if (option_name == "after-scenario")
+    {
+        return "test does not accept --after-scenario: test runs scenarios to completion; "
+               "run one scenario with vehicle_sil_launch run --scenario <file> --after-scenario pause";
+    }
+    if (option_name == "stdin-commands")
+    {
+        return "test does not accept --stdin-commands: test runs scenarios non-interactively; "
+               "run one simulation with vehicle_sil_launch run --stdin-commands";
+    }
+    if (option_name == "log-dir")
+    {
+        return "test does not accept --log-dir: test does not write per-run log directories; "
+               "run one simulation with vehicle_sil_launch run --log-dir <dir>";
+    }
+    if (option_name == "control" || option_name == "control-credentials" || option_name == "control-tls-cert" ||
+        option_name == "control-tls-key" || option_name == "control-audit-log")
+    {
+        return "test does not accept --" + std::string(option_name) +
+               ": test runs scenarios non-interactively without a control server; "
+               "run one simulation with vehicle_sil_launch run --control <address>";
+    }
+    if (option_name == "control-metrics")
+    {
+        return "test does not accept --control-metrics: test runs multiple simulations into one summary; "
+               "run one simulation with vehicle_sil_launch run --control-metrics <file>";
+    }
+    if (option_name == "speed")
+    {
+        return "test does not accept --speed: test runs as fast as possible (or speed 1 when time-locked); "
+               "set speed in --request <file>, or run one simulation with vehicle_sil_launch run --speed <speed>";
+    }
+    if (option_name == "connect")
+    {
+        return "test does not accept --connect: use --request <file> for shared real-bus connections, "
+               "or run one simulation with vehicle_sil_launch run --connect <network>=<target>";
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> find_test_run_only_option_error(const std::vector<std::string>& rest)
+{
+    const CommandSpec spec = command_spec(Subcommand::Test);
+    const auto is_repeatable = [&spec](std::string_view key) {
+        return std::find(spec.repeatable.begin(), spec.repeatable.end(), key) != spec.repeatable.end();
+    };
+    const auto is_value = [&spec](std::string_view key) {
+        return std::find(spec.value_options.begin(), spec.value_options.end(), key) != spec.value_options.end();
+    };
+    const auto is_flag = [&spec](std::string_view key) {
+        return std::find(spec.flags.begin(), spec.flags.end(), key) != spec.flags.end();
+    };
+    std::vector<std::string_view> seen_single;
+    for (std::size_t i = 0; i < rest.size(); ++i)
+    {
+        const std::string& arg = rest[i];
+        if (arg == "--")
+        {
+            break;
+        }
+        if (arg.empty() || arg[0] != '-')
+        {
+            continue;
+        }
+        if (arg.size() <= 2 || arg.substr(0, 2) != "--")
+        {
+            return std::nullopt;
+        }
+        const std::string_view body = std::string_view(arg).substr(2);
+        const std::size_t eq = body.find('=');
+        const bool has_eq = eq != std::string_view::npos;
+        const std::string_view key = has_eq ? body.substr(0, eq) : body;
+        const bool repeatable = is_repeatable(key);
+        const bool value = is_value(key);
+        const bool flag = is_flag(key);
+        if (repeatable || value || flag)
+        {
+            if (!repeatable)
+            {
+                if (std::find(seen_single.begin(), seen_single.end(), key) != seen_single.end())
+                {
+                    return std::nullopt;
+                }
+                seen_single.push_back(key);
+            }
+            if (repeatable || value)
+            {
+                if (!has_eq)
+                {
+                    if (i + 1 >= rest.size() || rest[i + 1].substr(0, 2) == "--")
+                    {
+                        return std::nullopt;
+                    }
+                    ++i;
+                }
+            }
+            else if (has_eq)
+            {
+                const std::string_view val = body.substr(eq + 1);
+                if (val != "true" && val != "false")
+                {
+                    return std::nullopt;
+                }
+            }
+            continue;
+        }
+        return test_run_only_option_error(key);
+    }
+    return std::nullopt;
 }
 
 } // namespace vehicle_sil::launch_cli

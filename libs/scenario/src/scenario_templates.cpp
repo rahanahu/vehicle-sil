@@ -131,7 +131,15 @@ std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const
 
 std::string Reader::shown_path_for(const std::string& normalized_rel) const
 {
-    return scenario_dir_prefix_.empty() ? normalized_rel : scenario_dir_prefix_ + "/" + normalized_rel;
+    if (scenario_dir_prefix_.empty())
+    {
+        return normalized_rel;
+    }
+    if (scenario_dir_prefix_ == "/")
+    {
+        return "/" + normalized_rel;
+    }
+    return scenario_dir_prefix_ + "/" + normalized_rel;
 }
 
 bool Reader::validate_and_report_param(config::ParamValue& val, ParamType type, std::size_t line,

@@ -593,11 +593,51 @@ void test_command(const Options& o)
             "(docs/simulation-config.md)",
             "test --variant with a file without variants");
     refused({"test", "sim.yaml", "--scenario", "scn/b_fill.yaml"},
-            "unknown option --scenario",
+            "test does not accept --scenario: test selects scenarios from positional arguments "
+            "(or <config_dir>/scenarios); run one scenario with vehicle_sil_launch run --scenario <file>",
             "test --scenario");
     refused({"test", "sim.yaml", "--speed", "2", "scn"},
-            "unknown option --speed",
+            "test does not accept --speed: test runs as fast as possible (or speed 1 when time-locked); "
+            "set speed in --request <file>, or run one simulation with vehicle_sil_launch run --speed <speed>",
             "test --speed");
+    refused({"test", "sim.yaml", "--timeline", "out.json", "scn"},
+            "test does not accept --timeline: test does not write --timeline files; "
+            "run one simulation with vehicle_sil_launch run --timeline <file>",
+            "test --timeline");
+    refused({"test", "sim.yaml", "--record", "Body.body.fill", "scn"},
+            "test does not accept --record: test does not write --timeline files; "
+            "run one simulation with vehicle_sil_launch run --timeline <file>",
+            "test --record");
+    refused({"test", "sim.yaml", "--record-events", "scn"},
+            "test does not accept --record-events: test does not write --timeline files; "
+            "run one simulation with vehicle_sil_launch run --timeline <file> --record-events",
+            "test --record-events");
+    refused({"test", "sim.yaml", "--record-can", "scn"},
+            "test does not accept --record-can: test does not write --timeline files; "
+            "run one simulation with vehicle_sil_launch run --timeline <file> --record-can",
+            "test --record-can");
+    refused({"test", "sim.yaml", "--record-after-fail-ms", "100", "scn"},
+            "test does not accept --record-after-fail-ms: test does not write --timeline files; "
+            "run one scenario with vehicle_sil_launch run --scenario <file> --timeline <file> --record-after-fail-ms <ms>",
+            "test --record-after-fail-ms");
+    // Passing a scenario file as <config> fails with exit 4, prints the scenario-as-config finding,
+    // and does NOT print a scenario table or inverted run_alone command.
+    {
+        const Captured swapped = launch(o, {"test", "scn/b_fill.yaml", "sim.yaml"}, dir);
+        expect_code(swapped, 4, "test with scenario passed as config");
+        require(swapped.standard_output.empty() &&
+                    contains(lf(swapped.standard_error), "this file looks like a scenario (vehicle_sil_scenario)") &&
+                    contains(lf(swapped.standard_error), "[not-a-configuration]") &&
+                    !contains(lf(swapped.standard_error), "to see a failed run in full"),
+                "test with scenario passed as config:\nout:\n" + lf(swapped.standard_output) + "\nerr:\n" +
+                    lf(swapped.standard_error));
+        const Captured swappedJson = launch(o, {"test", "--json", "scn/b_fill.yaml", "sim.yaml"}, dir);
+        expect_code(swappedJson, 4, "test --json with scenario passed as config");
+        require(contains(lf(swappedJson.standard_output), "  \"file\": \"scn/b_fill.yaml\",\n  \"result\": \"usage\",\n") &&
+                    contains(lf(swappedJson.standard_output), "\"runs\": [],\n  \"findings\": [\n    {\n      \"severity\": \"error\",\n"
+                                                              "      \"code\": \"not-a-configuration\",\n"),
+                "test --json with scenario passed as config:\n" + lf(swappedJson.standard_output));
+    }
     // A participant that someone starts by hand: refused before the first run (each run would
     // wait for a person); left out with --disable, the test runs.
     write_file(dir / "manual.yaml", participants + "  - name: Hil\n    command: [" + ecu(o) + "]\n    manual: true\n");

@@ -374,7 +374,7 @@ files_beside(const std::filesystem::path& scenario, std::string_view file_kind)
         std::error_code ec;
         if (!std::filesystem::exists(path, ec))
         {
-            problem = "does not exist (looked for " + process::utf8_from_path(path) +
+            problem = "does not exist (looked for " + process::shown_path(path) +
                       "): the path is from the scenario file's directory; check it";
             return std::nullopt;
         }
