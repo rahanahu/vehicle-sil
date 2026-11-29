@@ -1683,3 +1683,75 @@ TEST_CASE(control_hub_busy_decision_does_not_depend_on_the_finished_operations_k
         engine.step(at(t + 9ms));
     }
 }
+
+TEST_CASE(control_hub_reports_diagnostic_reasons_for_empty_and_invalid_writes)
+{
+    Hub hub;
+    // Empty write throws a user-facing message without internal C++ symbols.
+    CHECK(vehicle_sil::unit::throws_if<std::invalid_argument>([&] { hub.write(req({})); }, [](const std::invalid_argument& e) {
+        const std::string msg = e.what();
+        return msg == "write requires at least one variable" && msg.find("Hub::write") == std::string::npos;
+    }));
+
+    // Unknown peer when no peers have connected yet.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Engine", "engine.throttle", 10.0}})));
+        CHECK(target(op, "Engine").status == TargetStatus::Invalid);
+        CHECK(target(op, "Engine").reason == "unknown peer 'Engine' (no peers connected)");
+    }
+
+    FakePeer engine("Engine", "e1", hub);
+    double throttle = 0.0;
+    engine.agent->input("engine.throttle", &throttle, {.unit = "%", .min = 0.0, .max = 100.0});
+    engine.connect();
+
+    FakePeer dashboard("Dashboard", "d1", hub);
+    dashboard.connect();
+
+    // Unknown peer with typo suggests the close match and lists connected peers.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Engne", "engine.throttle", 10.0}})));
+        CHECK(target(op, "Engne").status == TargetStatus::Invalid);
+        CHECK(target(op, "Engne").reason == "unknown peer 'Engne': did you mean 'Engine'? (connected peers: Dashboard, Engine)");
+    }
+    // Unknown peer without typo lists connected peers.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Nobody", "level", 1.0}})));
+        CHECK(target(op, "Nobody").status == TargetStatus::Invalid);
+        CHECK(target(op, "Nobody").reason == "unknown peer 'Nobody' (connected peers: Dashboard, Engine)");
+    }
+
+    // Disconnected peer is clearly distinguished from an unknown peer.
+    hub.agent_disconnected(dashboard.connection);
+    {
+        const auto op = *hub.operation(hub.write(req({{"Dashboard", "level", 1.0}})));
+        CHECK(target(op, "Dashboard").status == TargetStatus::Invalid);
+        CHECK(target(op, "Dashboard").reason == "peer 'Dashboard' is disconnected");
+    }
+    // Unknown peer when some peers are connected and others disconnected lists both.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Nobody", "level", 1.0}})));
+        CHECK(target(op, "Nobody").status == TargetStatus::Invalid);
+        CHECK(target(op, "Nobody").reason == "unknown peer 'Nobody' (connected peers: Engine; disconnected peers: Dashboard)");
+    }
+
+    // Unknown variable with <peer>. prefix matching a schema variable shows the {<peer>: {<var>: ...}} hint.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Engine", "Engine.engine.throttle", 10.0}})));
+        CHECK(target(op, "Engine").status == TargetStatus::Invalid);
+        CHECK(target(op, "Engine").reason ==
+              "unknown variable 'Engine.engine.throttle': omit the peer prefix (use {Engine: {engine.throttle: ...}})");
+    }
+    // Unknown variable with a typo suggests similar schema variables.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Engine", "engine.throttel", 10.0}})));
+        CHECK(target(op, "Engine").status == TargetStatus::Invalid);
+        CHECK(target(op, "Engine").reason == "unknown variable 'engine.throttel': did you mean 'engine.throttle'?");
+    }
+    // Unknown variable with no close match produces no spurious suggestion.
+    {
+        const auto op = *hub.operation(hub.write(req({{"Engine", "zzzz_unrelated", 10.0}})));
+        CHECK(target(op, "Engine").status == TargetStatus::Invalid);
+        CHECK(target(op, "Engine").reason == "unknown variable 'zzzz_unrelated'");
+    }
+}

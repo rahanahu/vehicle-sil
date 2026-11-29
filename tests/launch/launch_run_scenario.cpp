@@ -405,7 +405,7 @@ void scenario_dither(const Options& o)
     expect_code(failed, 1, "a dither that leaves the range");
     const std::string why = scenario_json(lf(failed.standard_output));
     require(contains(why, "\"code\": \"scenario-write\"") &&
-                contains(why, "the dither of Body.level (line 3) wrote 102 at 20 ms, above its range 0 to 100 (level: 102 is out of range): lower "
+                contains(why, "the dither of Body.level (line 3) wrote 102 at 20 ms, above its range 0 to 100 (level: 102 is out of range (allowed: 0 to 100)): lower "
                               "its amplitude, or keep the value further from the end of the range") &&
                 contains(why, "        \"line\": 5,\n        \"kind\": \"set\",\n        \"text\": \"set Body.level = 97\",\n        \"status\": \"passed\","),
             "the failure of the dither:\n" + why);

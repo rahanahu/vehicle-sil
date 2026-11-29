@@ -1259,3 +1259,69 @@ TEST_CASE(control_agent_availability_does_not_touch_the_samples)
     CHECK(with.first == without.first);
     CHECK(with.second == without.second);
 }
+
+TEST_CASE(control_agent_reports_diagnostic_reasons_for_invalid_writes)
+{
+    Fixture f;
+    std::int32_t max_only = 0;
+    std::int32_t pct = 0;
+    double wheel_speed = 0.0;
+    f.agent.input("limit.max_only", &max_only, {.max = 10.0});
+    f.agent.input("engine.load", &pct, {.unit = "%", .min = 0.0, .max = 100.0});
+    f.agent.input("wheel.speed", &wheel_speed, {.unit = "km/h"});
+
+    // Out-of-range real with min, max, and unit.
+    {
+        const auto r = f.write("engine.coolant", 300.0);
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason.find("is out of range (allowed: -40 to 210 degC)") != std::string::npos);
+    }
+    // Out-of-range real with min only and unit.
+    {
+        const auto r = f.write("vehicle.mass", 100.0);
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason.find("is out of range (allowed: >= 500 kg)") != std::string::npos);
+    }
+    // Out-of-range integer with max only and no unit.
+    {
+        const auto r = f.write("limit.max_only", std::int64_t{11});
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "limit.max_only: 11 is out of range (allowed: <= 10)");
+    }
+    // Out-of-range integer with both bounds and unit.
+    {
+        const auto r = f.write("engine.load", std::int64_t{105});
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "engine.load: 105 is out of range (allowed: 0 to 100 %)");
+    }
+    // Invalid enum value lists allowed items as name (value).
+    {
+        const auto r = f.write("trans.gear", std::int64_t{7});
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "trans.gear: 7 is not one of its values (allowed: P (0), R (1), N (2), D (3))");
+    }
+    // Unknown variable with close typo.
+    {
+        const auto r = f.write("engine.coolnt", 50.0);
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "unknown variable 'engine.coolnt': did you mean 'engine.coolant'?");
+    }
+    // Unknown variable matching a single leaf name.
+    {
+        const auto r = f.write("gear", std::int64_t{1});
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "unknown variable 'gear': did you mean 'trans.gear'?");
+    }
+    // Unknown variable matching multiple leaf names.
+    {
+        const auto r = f.write("speed", 10.0);
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "unknown variable 'speed': did you mean one of 'vehicle.speed' or 'wheel.speed'?");
+    }
+    // Unknown variable with no close match produces no spurious suggestion.
+    {
+        const auto r = f.write("zzzz_unrelated", 1.0);
+        CHECK(r.status == SubmitStatus::Invalid);
+        CHECK(r.reason == "unknown variable 'zzzz_unrelated'");
+    }
+}

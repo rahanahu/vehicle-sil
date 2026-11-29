@@ -283,3 +283,208 @@ TEST_CASE(control_server_time_operations_at_the_edges)
     }
     CHECK(audit.count("stop (line one?line two") == 1);
 }
+
+TEST_CASE(control_server_wait_operation_paused_timeout_diagnostic)
+{
+    class MutableTime final : public control_grpc::TimeControl
+    {
+    public:
+        mutable std::mutex mutex;
+        control_grpc::TimeView view{.available = true, .now = SimTime{}, .paused = true, .running = true, .ended = false};
+        bool throw_on_state = false;
+
+        void set(control_grpc::TimeView next, bool fail = false)
+        {
+            const std::lock_guard lock(mutex);
+            view = next;
+            throw_on_state = fail;
+        }
+
+        [[nodiscard]] control_grpc::TimeView state() const override
+        {
+            const std::lock_guard lock(mutex);
+            if (throw_on_state)
+            {
+                throw std::runtime_error("time unavailable");
+            }
+            return view;
+        }
+        void pause(std::optional<SimTime>) override {}
+        void resume() override {}
+        void run_until(SimTime) override {}
+        void step(SimDuration) override {}
+        void set_speed(std::optional<double>) override {}
+        std::optional<SimTime> wait_paused(std::chrono::milliseconds) override { return std::nullopt; }
+        void stop(const std::string&) override {}
+        [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override { return {}; }
+        [[nodiscard]] std::optional<LeftParticipant> left_participant() const override { return std::nullopt; }
+    };
+
+    class HoldingLink final : public control::AgentLink
+    {
+    public:
+        bool send(const control::Command&) override { return true; }
+    };
+
+    MutableTime time;
+    control_grpc::ServerOptions o;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    control_grpc::ControlServer server(std::move(o));
+    auto stub = v1::ControlService::NewStub(channel(server));
+
+    const auto make_throttle_info = [] {
+        control::VariableInfo info;
+        info.name = "engine.throttle";
+        info.type = control::ValueType::Real;
+        info.causality = control::Causality::Input;
+        return info;
+    };
+
+    control::PeerHello hello;
+    hello.participant = "Engine";
+    hello.incarnation = "e1";
+    hello.schema.push_back(make_throttle_info());
+    const auto conn = server.hub().agent_connected(std::move(hello), std::make_shared<HoldingLink>());
+
+    // Empty write returns INVALID_ARGUMENT with user-facing wording (no internal symbol).
+    {
+        grpc::ClientContext ctx;
+        v1::WriteRequest empty;
+        v1::WriteReply reply;
+        const auto status = stub->Write(&ctx, empty, &reply);
+        CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK(status.error_message() == "write requires at least one variable");
+        CHECK(status.error_message().find("Hub::write") == std::string::npos);
+    }
+
+    // Queue an operation that stays open (never applied while paused).
+    v1::WriteRequest write_req;
+    auto* w = write_req.add_writes();
+    w->set_peer("Engine");
+    w->set_name("engine.throttle");
+    w->mutable_value()->set_d(50.0);
+    v1::WriteReply write_reply;
+    {
+        grpc::ClientContext ctx;
+        CHECK(stub->Write(&ctx, write_req, &write_reply).ok());
+    }
+
+    const auto wait_op = [&](std::uint64_t seq, v1::WaitFor until, std::uint32_t timeout_ms) {
+        grpc::ClientContext ctx;
+        v1::WaitOperationRequest req;
+        req.set_seq(seq);
+        req.set_until(until);
+        req.set_timeout_ms(timeout_ms);
+        v1::Operation reply;
+        return stub->WaitOperation(&ctx, req, &reply);
+    };
+
+    // WAIT_FOR_QUEUED timeout while paused does NOT tell the caller to wait with until="queued".
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_QUEUED, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() == "the operation did not get there in time");
+    }
+
+    // Mark it queued, then WAIT_FOR_DONE while paused at 0 ms includes paused time and guidance.
+    server.hub().agent_submitted(conn, write_reply.seq(), control::SubmitResult{control::SubmitStatus::Queued, {}, std::nullopt});
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() ==
+              "the operation did not get there in time: the simulation is paused at 0 ms; "
+              "the result is decided when time advances (step/run_until/resume), or wait with until=\"queued\"");
+    }
+
+    // Sub-millisecond paused time formats cleanly.
+    time.set({.available = true, .now = SimTime{} + 12500us, .paused = true, .running = true, .ended = false});
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message().find("the simulation is paused at 12.5 ms;") != std::string::npos);
+    }
+
+    // Running (not paused) keeps the plain timeout message.
+    time.set({.available = true, .now = SimTime{} + 100ms, .paused = false, .running = true, .ended = false});
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() == "the operation did not get there in time");
+    }
+
+    // Ended simulation keeps the plain timeout message.
+    time.set({.available = true, .now = SimTime{} + 100ms, .paused = true, .running = false, .ended = true});
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() == "the operation did not get there in time");
+    }
+
+    // Exception from TimeControl::state() does not mask DEADLINE_EXCEEDED.
+    time.set({.available = true, .now = SimTime{}, .paused = true, .running = true, .ended = false}, /*fail=*/true);
+    {
+        const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 40);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() == "the operation did not get there in time");
+    }
+
+    // Concurrent WaitOperation timeouts while TimeControl state toggles (TSan check).
+    time.set({.available = true, .now = SimTime{} + 50ms, .paused = true, .running = true, .ended = false});
+    std::atomic<bool> flip_done{false};
+    std::thread flipper([&] {
+        for (int i = 0; i < 40 && !flip_done.load(); ++i)
+        {
+            time.set({.available = true,
+                      .now = SimTime{} + std::chrono::milliseconds(i * 10),
+                      .paused = (i % 2 == 0),
+                      .running = true,
+                      .ended = false});
+            std::this_thread::sleep_for(2ms);
+        }
+    });
+    std::vector<std::thread> waiters;
+    std::atomic<int> deadline_count{0};
+    for (int i = 0; i < 4; ++i)
+    {
+        waiters.emplace_back([&] {
+            const auto status = wait_op(write_reply.seq(), v1::WAIT_FOR_DONE, 30);
+            if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED)
+            {
+                deadline_count.fetch_add(1);
+            }
+        });
+    }
+    for (auto& t : waiters)
+    {
+        t.join();
+    }
+    flip_done.store(true);
+    flipper.join();
+    CHECK_EQ(deadline_count.load(), 4);
+
+    // Server without TimeControl keeps the plain timeout message.
+    {
+        control_grpc::ControlServer no_time_server(control_grpc::ServerOptions{});
+        auto no_time_stub = v1::ControlService::NewStub(channel(no_time_server));
+        control::PeerHello h;
+        h.participant = "Engine";
+        h.incarnation = "e1";
+        h.schema.push_back(make_throttle_info());
+        no_time_server.hub().agent_connected(std::move(h), std::make_shared<HoldingLink>());
+        v1::WriteReply wr;
+        {
+            grpc::ClientContext ctx;
+            CHECK(no_time_stub->Write(&ctx, write_req, &wr).ok());
+        }
+        grpc::ClientContext ctx;
+        v1::WaitOperationRequest req;
+        req.set_seq(wr.seq());
+        req.set_until(v1::WAIT_FOR_DONE);
+        req.set_timeout_ms(40);
+        v1::Operation reply;
+        const auto status = no_time_stub->WaitOperation(&ctx, req, &reply);
+        CHECK(status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(status.error_message() == "the operation did not get there in time");
+    }
+}
