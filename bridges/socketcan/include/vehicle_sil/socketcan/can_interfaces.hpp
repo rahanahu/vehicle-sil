@@ -2,7 +2,7 @@
 //
 // The CAN interfaces of this computer as the kernel's netlink (RTM_GETLINK, readable without
 // privileges) tells them, what the bridge makes of them before it opens one, and the lists that
-// --list-channels prints.
+// --list-targets prints.
 #pragma once
 
 #include <cstddef>
@@ -92,16 +92,16 @@ struct InterfaceCheck
 /// function: none anywhere.
 using InterfaceInUse = std::function<bridge_runtime::DevicePeers(const CanInterfaceInfo&)>;
 
-/// Human readable list, as --list-channels prints it.
+/// Human readable list, as --list-targets prints it.
 [[nodiscard]] std::string format_interface_list(const std::vector<CanInterfaceInfo>& interfaces, const InterfaceInUse& in_use = {});
 
-/// --list-channels --json, for programs (vehicle_sil_launch, the GUI): one target per interface,
+/// --list-targets --json, for programs (vehicle_sil_launch, the GUI): one target per interface,
 /// "value" the interface name, "usable" true also for an interface that is down ("detail" says
 /// down), "in_use", "in_use_by" and "in_use_count" as the lists of the other bridges have them, and
 /// "can": {"kind", "up", "bitrate", "state", "restart_ms"}. Ends with a newline.
 [[nodiscard]] std::string interfaces_json(const std::vector<CanInterfaceInfo>& interfaces, const InterfaceInUse& in_use = {});
 
-/// --list-channels --json when the list could not be made: no targets, and "error" with `code`
+/// --list-targets --json when the list could not be made: no targets, and "error" with `code`
 /// ("failed") and `message`. Ends with a newline.
 [[nodiscard]] std::string interfaces_error_json(std::string_view code, std::string_view message);
 

@@ -481,7 +481,7 @@ J1939 では、2 つの実行のノードが互いのアドレスの要求にも
 vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
 ```
 
-`connections` は、ファイルの `can` と `ethernet` のネットワークごとに、この PC でどこにつなげるかを出します。ネットワークのブリッジに一覧を聞き（`vehicle_sil_ethernet_bridge --list-interfaces --backend <backend> --json`、`vehicle_sil_socketcan_bridge --list-channels --json`、`vehicle_sil_vector_xl_bridge --list-channels --json`）、ブリッジは `--connect` と同じように探します（`vehicle_sil_launch` の隣、次に `PATH` の絶対パスのディレクトリ）。どこにもつなぎません。SIL Kit も participant も起動せず、ブリッジはアダプターもチャンネルも開きません。ネットワークは、この OS で一覧にできる backend ごとに出します（Linux の Ethernet は `packet` と `tap`、CAN は `socketcan`。Windows は `npcap` と `xl`）。同じ種類のネットワークが 2 つあっても、backend ごとにブリッジに聞くのは 1 回です。既定の backend の先は接頭辞なし、ほかの backend の先は接頭辞つきで書くので、`--connect` の行はそのまま写せます。
+`connections` は、ファイルの `can` と `ethernet` のネットワークごとに、この PC でどこにつなげるかを出します。ネットワークのブリッジに一覧を聞き（`vehicle_sil_ethernet_bridge --list-targets --backend <backend> --json`、`vehicle_sil_socketcan_bridge --list-targets --json`、`vehicle_sil_vector_xl_bridge --list-targets --json`）、ブリッジは `--connect` と同じように探します（`vehicle_sil_launch` の隣、次に `PATH` の絶対パスのディレクトリ）。どこにもつなぎません。SIL Kit も participant も起動せず、ブリッジはアダプターもチャンネルも開きません。ネットワークは、この OS で一覧にできる backend ごとに出します（Linux の Ethernet は `packet` と `tap`、CAN は `socketcan`。Windows は `npcap` と `xl`）。同じ種類のネットワークが 2 つあっても、backend ごとにブリッジに聞くのは 1 回です。既定の backend の先は接頭辞なし、ほかの backend の先は接頭辞つきで書くので、`--connect` の行はそのまま写せます。
 
 - `--network <name>` は、そのネットワークだけを出します。ファイルにない名前は使い方の誤りです。
 - ファイルは機種なしで読みます。どの機種もファイルのネットワークを持つからです。`--variant` は使い方の誤りです。

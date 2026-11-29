@@ -28,7 +28,7 @@
 手順 2 のコマンドと、表示の形です。`--xl-channel` に続く番号を、手順 3 で使います。
 
 ```sh
-vehicle_sil_vector_xl_bridge --list-channels
+vehicle_sil_vector_xl_bridge --list-targets
 ```
 
 ```
@@ -70,28 +70,27 @@ vehicle_sil_vector_xl_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 |---|---|---|
 | `error: ...` と表示され、終了コード 4 で終わる | 引数のエラーです。 | 「[引数](#引数)」を見て直します。 |
 | `FAIL setup: cannot connect to the SIL Kit registry ...` | registry に接続できません。 | メッセージが示すとおりにします（「[registry に接続できないときのメッセージ](bridge-contract.md#registry-に接続できないときのメッセージ)」）。 |
-| 使えるチャネルの一覧が表示され、終了コード 3 で終わる | `--xl-channel` の番号のチャネルがありません。 | `--list-channels` の番号を指定します。 |
+| 使えるチャネルの一覧が表示され、終了コード 3 で終わる | `--xl-channel` の番号のチャネルがありません。 | `--list-targets` の番号を指定します。 |
 | `--bitrate` を付けると起動に失敗する | ほかのアプリケーションが init 権限を持っています。 | `--bitrate` を指定しなければ、チャネルの設定を変えずに接続します。 |
 
 ## 引数
 
 ```
-vehicle_sil_vector_xl_bridge --list-channels [--json]
+vehicle_sil_vector_xl_bridge --list-targets [--json]
 vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
 vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|physical> --xl-channel <n> [options]
 ```
 
 | 引数 | 意味 |
 |---|---|
-| `--list-channels` | XL ドライバが提供する CAN チャネルを、接続先ごとに番号付きで表示して終わります。 |
-| `--json` | `--list-channels` と一緒のときだけ使えます。一覧を JSON で標準出力に書きます。プログラムが読むためのものです（「[チャネルの一覧の JSON](#チャネルの一覧の-json--json)」）。 |
+| `--list-targets` | XL ドライバが提供する CAN チャネルを、接続先ごとに番号付きで表示して終わります。 |
+| `--json` | `--list-targets` と一緒のときだけ使えます。一覧を JSON で標準出力に書きます。プログラムが読むためのものです（「[チャネルの一覧の JSON](#チャネルの一覧の-json--json)」）。 |
 | `--registry-uri <uri>` | SIL Kit の registry のアドレスです（必須）。 |
 | `--xl-target <virtual\|physical>` | `virtual` は Vector Virtual CAN（`XL_HWTYPE_VIRTUAL`）、`physical` はそれ以外のハードウェアの CAN チャネル（CANcase、VN16xx など）を選びます（必須）。 |
 | `--xl-channel <n>` | そのターゲットの CAN 対応チャネルの中での、1 始まりの番号です（必須）。 |
 | `--bitrate <bit/s>` | XL のチャネルのビットレートを 15000〜1000000 bit/s（`xlCanSetChannelBitrate` の範囲）で設定します。 |
 | `--network <name>` | SIL Kit の CAN ネットワークの名前です（必須。既定はありません。思わぬネットワークに参加しないためです）。 |
 | `--name <name>` | participant の名前です（既定 `VectorXlBridge`）。 |
-| `--participant <name>` | `--name` と同じです（どちらか 1 つを書きます）。 |
 | `--start-timeout-ms <ms>` | SIL Kit で participant が Running になるのを待つ上限です（1〜10^12、既定 15000）。なれなければ終了コード 3 で終わります。 |
 | `--stats-every-ms <ms>` | 動いている間にも統計の行を出します。最初の間隔で 1 回、その後は数が変わった間隔ごとに出します（100〜3600000）。指定しなければ、終わるときに 1 回だけです（「[統計](#統計)」）。 |
 | `--describe` | ブリッジが何かを JSON で標準出力に書いて終わります（「[設定ファイルから起こす](#設定ファイルから起こす)」を参照）。 |
@@ -103,7 +102,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 
 引数ごとの補足です。
 
-- `--xl-channel` の番号の並びはドライバの設定順で、`--list-channels` の表示と同じです。CAN に対応していないチャネル（LIN 専用など）は数えません。
+- `--xl-channel` の番号の並びはドライバの設定順で、`--list-targets` の表示と同じです。CAN に対応していないチャネル（LIN 専用など）は数えません。
 - `--bitrate` を指定するときは、init 権限が必要です。ほかのアプリケーションが init 権限を持っている場合は、黙って別のビットレートで動かずに、起動を失敗させます。指定しなければ、チャネルの設定を変えません。
 - `--rx-queue-size` でドライバが実際に保持できるのは、指定した値から 1 を引いたイベント数です。
 - `--tx-timeout-ms` と `--bus-off-restart-ms` は、init 権限（`--bitrate`）があるときだけ使います。init 権限がないのに指定すると、ブリッジは起動時に `warning:` を出力します。
@@ -113,7 +112,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 
 ### チャネルの一覧の JSON（`--json`）
 
-`--list-channels --json` は、チャネルを bridge-contract.md の「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形で書きます。ここには違う所だけを書きます。
+`--list-targets --json` は、チャネルを bridge-contract.md の「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形で書きます。ここには違う所だけを書きます。
 
 ```json
 {

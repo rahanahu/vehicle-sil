@@ -999,7 +999,13 @@ TEST_CASE(a_command_is_a_json_object_with_the_command_stop)
                c->message;
     };
     check_text(read(R"({"command":"stop"})"), "accepted 'stop': ");
-    check_text(read(R"(  { "command" : "stop", "later": [1, {"x": null}] }  )" "\r"), "accepted 'stop': ");
+    check_text(read(R"(  { "command" : "stop" }  )" "\r"), "accepted 'stop': ");
+    check_text(read(R"({"command":"stop","later":[1,{"x":null}]})"),
+               "refused 'stop': stop: unknown key \"later\": allowed keys are \"command\", \"id\"");
+    check_text(read(R"({"command":"stop","run":"r-1"})"),
+               "refused 'stop': stop: unknown key \"run\": allowed keys are \"command\", \"id\"");
+    check_text(read(R"({"command":"stop","force":true})"),
+               "refused 'stop': stop: unknown key \"force\": allowed keys are \"command\", \"id\"");
     CHECK(parse_command(R"({"command":"stop"})")->is_stop());
     check_text(read(""), "(skipped)");
     check_text(read(" \t\r"), "(skipped)");
@@ -1029,6 +1035,9 @@ TEST_CASE(a_command_is_a_json_object_with_the_command_stop)
     check_text(reason(R"({"command":"jump"})"), "unknown-command");
     check_text(reason(R"({"command":"step"})"), "invalid-argument");
     check_text(reason(R"({"command":"speed","value":0})"), "invalid-argument");
+    check_text(reason(R"({"command":"pause","at_ms":50})"), "invalid-argument");
+    check_text(reason(R"({"command":"stop","run":"r-1"})"), "invalid-argument");
+    check_text(reason(R"({"command":"stop","force":true})"), "invalid-argument");
 }
 
 TEST_CASE(a_command_may_carry_the_senders_number_which_comes_back_in_its_event)
@@ -1090,7 +1099,15 @@ TEST_CASE(the_time_commands_are_read_with_their_values)
                c->message;
     };
     check_text(read(R"({"command":"pause"})"), "accepted pause: ");
-    check_text(read(R"({"command":"resume","ms":5})"), "accepted resume: "); // other keys are ignored
+    check_text(read(R"({"command":"pause","at_ms":50})"),
+               "refused pause: pause: unknown key \"at_ms\": allowed keys are \"command\", \"id\"");
+    {
+        const Command c = *parse_command(R"({"command":"pause","id":5,"at_ms":50})");
+        CHECK(!c.accepted && c.id == std::optional<std::int64_t>(5));
+        check_text(c.reason, "invalid-argument");
+    }
+    check_text(read(R"({"command":"resume","ms":5})"),
+               "refused resume: resume: unknown key \"ms\": allowed keys are \"command\", \"id\"");
     check_text(read(R"({"command":"step","ms":100})"), "accepted step ms 100: ");
     check_text(read(R"({"command":"step","ms":1000000000000})"), "accepted step ms 1000000000000: ");
     check_text(read(R"({"command":"run_until","at_ms":5000})"), "accepted run_until at_ms 5000: ");

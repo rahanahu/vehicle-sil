@@ -148,34 +148,20 @@ void check_test_on_bridged_network(const Rules& rules, const NetworkConfig& netw
     const auto bridge_words = [](const std::vector<std::string>& names) {
         return (names.size() == 1 ? "the bridge " : "the bridges ") + and_list(names) + " (role: bridge)";
     };
-    // Without role: bridge anywhere, `maybe` are participants that may be bridges (and `on` is empty).
     std::string where;
     if (!on.empty())
     {
         where = bridge_words(on) + (on.size() == 1 ? " is" : " are") + " on it too";
     }
-    else if (rules.bridges_marked)
+    else
     {
         where = bridge_words(maybe) + " may carry it (describe: false, so the check cannot see " +
                 (maybe.size() == 1 ? "its" : "their") + " networks)";
     }
-    else
-    {
-        where = and_list(maybe) +
-                (maybe.size() == 1 ? " has describe: false and no role, so it may be a bridge that carries"
-                                   : " have describe: false and no role, so they may be bridges that carry") +
-                " this network to a real bus";
-    }
     const std::string fix = "--disable " + (on.empty() ? maybe : on).front();
     rules.add(Severity::Warning, "test-participant-talks-on-bridged-network", p.line,
         participant_prefix(p.name) + "it has role: test and J1939 nodes on network " + talked_on() + ", and " +
-            where + consequence + "leave the bridge out of runs with it (" + fix + ", or enabled: false in a variant)" +
-            (rules.bridges_marked
-                 ? std::string{}
-                 : "; if " + and_list(maybe) +
-                       (maybe.size() == 1 ? " is not a bridge, write role: ecu for it"
-                                          : " are not bridges, write role: ecu for them") +
-                       " (and role: bridge for a bridge)"),
+            where + consequence + "leave the bridge out of runs with it (" + fix + ", or enabled: false in a variant)",
         p.name, network.name);
 }
 

@@ -33,7 +33,7 @@ std::string joined(std::span<const std::string> names)
 
 std::string list_command(PcapFlavor flavor)
 {
-    return "--list-interfaces --backend " + std::string(backend_name(flavor));
+    return "--list-targets --backend " + std::string(backend_name(flavor));
 }
 
 /// What to do about a library that is missing or too old.
@@ -42,7 +42,7 @@ std::string how_to_install(PcapFlavor flavor)
     if (flavor == PcapFlavor::Npcap)
     {
         return "Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits "
-               "of the free edition), then run --list-interfaces.";
+               "of the free edition), then run --list-targets.";
     }
     return "libpcap is not part of vehicle-sil: install your distribution's package (Debian and Ubuntu: 'sudo apt install "
            "libpcap0.8'; Fedora: 'sudo dnf install libpcap'), or use --backend packet, which needs no library.";

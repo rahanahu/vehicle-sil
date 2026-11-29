@@ -71,7 +71,6 @@ constexpr const char* kTopLevelHelp =
     "  --strict[=true|false]               Fail on warnings as well as errors\n"                                      \
     "  --json[=true|false]                 Write the run report as JSON to stdout\n"                                  \
     "  --help, -h                          Show this help\n"                                                          \
-    "  --version                           Show vehicle_sil_launch version\n"                                         \
     "\n"                                                                                                              \
     "Advanced & host options:\n"                                                                                      \
     "  --disable <name>                    Disable a participant for this run (repeatable)\n"                         \
@@ -145,7 +144,6 @@ constexpr const char* kCheckHelp =
     "  --participant-start-timeout-ms <ms> Validate participant start wait in ms (default: 30000)\n"
     "  --participant-stop-timeout-ms <ms>  Validate participant stop wait in ms (default: 10000)\n"
     "  --help, -h                          Show this help\n"
-    "  --version                           Show vehicle_sil_launch version\n"
     "  --                                  End of options (<file> follows, even if it starts with '-')\n"
     "\n"
     "Exit codes: 0 passed, 1 errors (or --strict warnings), 3 unreadable file, 4 usage error\n"
@@ -176,7 +174,6 @@ constexpr const char* kCheckHelp =
     "  --control-tls-key <file>            PEM private key for --control\n"                                           \
     "  --control-audit-log <file>          Append Control API change audit log to <file>\n"                           \
     "  --help, -h                          Show this help\n"                                                          \
-    "  --version                           Show vehicle_sil_launch version\n"                                         \
     "  --                                  End of options (<file> follows, even if it starts with '-')\n"             \
     "\n"                                                                                                              \
     "Exit codes: 0 stdin EOF while idle (or --once passed), 4 startup usage error, 6 unclean end, 130 interrupted\n"  \
@@ -222,7 +219,6 @@ constexpr const char* kTestHelp =
     "  --participant-start-timeout-ms <ms> Timeout waiting for required participants to start in ms (default: 30000)\n"
     "  --participant-stop-timeout-ms <ms>  Timeout per participant shutdown stage in ms (default: 10000)\n"
     "  --help, -h                          Show this help\n"
-    "  --version                           Show vehicle_sil_launch version\n"
     "  --                                  End of options (<config> and <scenario-or-dir>... follow, even if starting with '-')\n"
     "\n"
     "Exit codes: 0 all passed, 1 any run failed/left out (or --strict nothing run), 3 unreadable file, 4 usage error, 130 interrupted\n"
@@ -243,7 +239,6 @@ constexpr const char* kConnectionsHelp =
     "  --request <file>                    Check usability of targets in <file>'s \"connect\" mapping\n"
     "  --connect <network>=<target>        Check usability of <target> for <network> ('none' clears --request; repeatable)\n"
     "  --help, -h                          Show this help\n"
-    "  --version                           Show vehicle_sil_launch version\n"
     "  --                                  End of options (<file> follows, even if it starts with '-')\n"
     "\n"
     "Exit codes: 0 listed, 1 bridge list failed / config errors / target unusable / unknown --connect network, 3 unreadable file, 4 usage error\n"
@@ -446,11 +441,6 @@ CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::st
             out.help = true;
             continue;
         }
-        if (arg == "--version")
-        {
-            out.version = true;
-            continue;
-        }
         if (arg.size() > 2 && arg.substr(0, 2) == "--")
         {
             const std::string_view body = std::string_view(arg).substr(2);
@@ -571,7 +561,7 @@ std::vector<std::string> format_usage_stderr_lines(const std::vector<config::Fin
     return lines;
 }
 
-VersionPrecheck scan_version_precheck(const std::vector<std::string>& rest)
+bool scan_version_help(const std::vector<std::string>& rest)
 {
     for (const auto& argument : rest)
     {
@@ -581,14 +571,10 @@ VersionPrecheck scan_version_precheck(const std::vector<std::string>& rest)
         }
         if (argument == "--help" || argument == "-h")
         {
-            return VersionPrecheck::Help;
-        }
-        if (argument == "--version")
-        {
-            return VersionPrecheck::Version;
+            return true;
         }
     }
-    return VersionPrecheck::None;
+    return false;
 }
 
 VersionArgs parse_version_args(const std::vector<std::string>& rest)

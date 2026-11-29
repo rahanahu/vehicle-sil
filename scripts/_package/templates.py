@@ -69,7 +69,7 @@ exit /b 2
 
 SOCKETCAN_ROW = ("| `bin/vehicle_sil_socketcan_bridge` | the SocketCAN bridge between a SIL Kit CAN network and a CAN interface of this "
                  "computer (a CAN adapter, or a virtual one such as `vcan0`); it needs no privileges and sets nothing on the "
-                 "interface: `vehicle_sil_launch run --connect <network>=<interface>` starts it from here (`--interface <name>`, `--list-channels` by hand) |\n")
+                 "interface: `vehicle_sil_launch run --connect <network>=<interface>` starts it from here (`--interface <name>`, `--list-targets` by hand) |\n")
 
 README_PYTHON_POSIX = """The Control API client (`Control`, gRPC) from Python: put `<tools>/python` on `PYTHONPATH` and run with
 `python/requirements-control.txt`:

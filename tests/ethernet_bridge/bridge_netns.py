@@ -34,11 +34,11 @@ pcap    the same veth pair with --backend pcap, which loads the libpcap of this 
         with no VLAN tag, one tag and two tags pass both ways with their tags; a frame another
         socket sends on the bridge's own interface reaches the SIL Kit peer, and counts as from a
         device unless it is from the address of an interface (libpcap lists them); what the bridge sends
-        does not come back to it. --promiscuous, --list-interfaces. The messages for an interface
+        does not come back to it. --promiscuous, --list-targets. The messages for an interface
         that is missing, not Ethernet, down, and (with the capability dropped) not allowed to be
         opened. The link down and up: the monitor lines and the link lines. A bridge with --backend
         packet on the same interface: each finds the other's mark (the link lines' shared and
-        peers, a warning), and --list-interfaces says the interface is in use; once it stops, the
+        peers, a warning), and --list-targets says the interface is in use; once it stops, the
         first one's shared is 0 again. The interface removed: exit code 1.
 launch  vehicle_sil_launch run --connect ETH_EXT=va starts the bridge itself (found on PATH, with
         --backend packet, the default on Linux) on one end of a veth pair; this script answers at
@@ -400,7 +400,7 @@ class World:
 
     def bridge_argv(self, backend: str, interface: str, more: list[str], participant: str,
                     registry_uri: str = REGISTRY_URI) -> list[str]:
-        return [self.bridge_path, "--registry-uri", registry_uri, "--participant", participant, "--network", NETWORK,
+        return [self.bridge_path, "--registry-uri", registry_uri, "--name", participant, "--network", NETWORK,
                 "--backend", backend, "--interface", interface, *more]
 
     def bridge(self, backend: str, interface: str, more: list[str], participant: str = "EthernetBridge",
@@ -537,7 +537,7 @@ def tap(world: World) -> None:
                   "--tap-create to attach to it, or choose another name.", "Refused3")
     world.refused("tap", "an-interface-name-too-long", [],
                   "interface name 'an-interface-name-too-long' cannot be used: Linux interface names have 1 to 15 characters. "
-                  "Give the name as --list-interfaces prints it.", "Refused4")
+                  "Give the name as --list-targets prints it.", "Refused4")
     without = no_capability("net_admin")
     if without is None:
         not_checked("tap", "setpriv", "the message when the TAP device may not be made")
@@ -637,11 +637,11 @@ def packet(world: World) -> None:
     os_stack_checksums(world, far)
 
     world.refused("packet", "nope0", ["--all-frames"],
-                  f"no interface 'nope0' for --backend packet. Interfaces here: {interfaces_here()} (run --list-interfaces).",
+                  f"no interface 'nope0' for --backend packet. Interfaces here: {interfaces_here()} (run --list-targets).",
                   "Refused1")
     world.refused("packet", "lo", ["--all-frames"],
                   "interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. Choose an "
-                  "Ethernet interface (run --list-interfaces).", "Refused2")
+                  "Ethernet interface (run --list-targets).", "Refused2")
     without = no_capability("net_raw")
     if without is None:
         not_checked("packet", "setpriv", "the message when the packet socket may not be opened")
@@ -746,19 +746,19 @@ def refused_like(world: World, interface: str, participant: str, pattern: str, w
 
 def pcap(world: World) -> None:
     # Is libpcap here? The bridge says so itself, before it touches anything.
-    listing = world.run([world.bridge_path, "--list-interfaces", "--backend", "pcap"])
+    listing = world.run([world.bridge_path, "--list-targets", "--backend", "pcap"])
     code = listing.wait()
     if code == 3 and "libpcap is not installed: cannot load " in listing.text():
         skip_no_libpcap(listing.text().strip())
     make("ip", "link", "add", "va", "type", "veth", "peer", "name", "vb")
     make("ip", "link", "set", "va", "up")
     make("ip", "link", "set", "vb", "up")
-    listing = world.run([world.bridge_path, "--list-interfaces", "--backend", "pcap"])
+    listing = world.run([world.bridge_path, "--list-targets", "--backend", "pcap"])
     code = listing.wait()
     check(code == 0 and re.search(r"^interfaces libpcap offers \(libpcap version .*\); --backend pcap takes the Ethernet ones:$",
                                   listing.text(), re.M) is not None
           and re.search(r"^  --interface va +up", listing.text(), re.M) is not None,
-          f"--list-interfaces --backend pcap lists what libpcap offers, va among it (exit code {code}):\n{listing.text()}")
+          f"--list-targets --backend pcap lists what libpcap offers, va among it (exit code {code}):\n{listing.text()}")
     say("pcap: " + listing.text().splitlines()[0])
     far = Wire("vb")  # the device at the other end of the cable
     near = Wire("va")  # another program on the bridge's own interface
@@ -836,10 +836,10 @@ def pcap(world: World) -> None:
 
     refused_like(world, "nope0", "Refused1",
                  r"no interface 'nope0' for --backend pcap\. Interfaces libpcap offers here: .*\bva\b.* "
-                 r"\(run --list-interfaces --backend pcap\)\.", "an interface that is missing")
+                 r"\(run --list-targets --backend pcap\)\.", "an interface that is missing")
     refused_like(world, "any", "Refused2",
                  r"interface 'any' is not Ethernet \(pcap link type [0-9]+\): --backend pcap carries Ethernet frames only\. "
-                 r"Choose an Ethernet interface \(run --list-interfaces --backend pcap\)\.", "libpcap's device for all interfaces")
+                 r"Choose an Ethernet interface \(run --list-targets --backend pcap\)\.", "libpcap's device for all interfaces")
     without = no_capability("net_raw")
     if without is None:
         not_checked("pcap", "setpriv", "the message when libpcap may not open the interface")
@@ -868,10 +868,10 @@ def pcap(world: World) -> None:
           is not None, f"the second bridge finds the first (process {first}) at its start:\n" + sharing.text())
     last_bridge.wait_for(f" marked=1 shared=1 peers={second}")
     last_bridge.wait_for(f"[eth-bridge] warning: interface 'va' is also used by another vehicle-sil bridge (process {second}): ")
-    listing = world.run([world.bridge_path, "--list-interfaces", "--backend", "pcap"])
+    listing = world.run([world.bridge_path, "--list-targets", "--backend", "pcap"])
     check(listing.wait() == 0 and re.search(rf"^  --interface va +up.*; in use by 2 vehicle-sil bridges \(processes "
                                             rf"{min(first, second)}, {max(first, second)}\)$", listing.text(), re.M) is not None,
-          "--list-interfaces says that two bridges use va:\n" + listing.text())
+          "--list-targets says that two bridges use va:\n" + listing.text())
     check(sharing.stop() == 0, "the second bridge stops with exit code 0:\n" + sharing.text())
     def _shared_cleared(lines: list[str]) -> bool:
         links = [line for line in lines if line.startswith("[eth-bridge] link ")]

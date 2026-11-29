@@ -53,13 +53,11 @@ struct Rules
     bool incomplete = false;
     bool unchecked = false;
     std::string not_counted{};
-    /// The enabled participants (indexes) that may carry networks to real buses: those with
-    /// role: bridge if there are any (`bridges_marked`), otherwise those with describe: false and
-    /// no role. One that described itself carries the networks it uses; one with describe: false
-    /// may carry any of them. A role: bridge whose description failed or was not saved
-    /// (NotDescribed) is left out (its error or note says why): it has describe: true.
+    /// The enabled participants (indexes) with role: bridge. One that described itself carries the
+    /// networks it uses; one with describe: false may carry any of them. A role: bridge whose
+    /// description failed or was not saved (NotDescribed) is left out (its error or note says
+    /// why): it has describe: true.
     std::vector<std::size_t> bridges{};
-    bool bridges_marked = false;
     /// The networks of each participant that counts (is_on_any()) as the simulation sees them
     /// (seen_networks()); empty for the others. Every rule reads the networks from here.
     std::vector<std::vector<SeenNetwork>> seen{};

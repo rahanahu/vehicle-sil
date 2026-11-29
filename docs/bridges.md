@@ -28,7 +28,7 @@ With the launcher you need no registry of your own: `vehicle_sil_launch connecti
 The command for step 2 prints a list of this form. In step 3, use the number shown after `--xl-channel`.
 
 ```sh
-vehicle_sil_vector_xl_bridge --list-channels
+vehicle_sil_vector_xl_bridge --list-targets
 ```
 
 ```
@@ -70,28 +70,27 @@ If something goes wrong, find the symptom in this table.
 |---|---|---|
 | Prints `error: ...` and exits with code 4 | An argument is wrong. | Correct it as described in "[Arguments](#arguments)". |
 | `FAIL setup: cannot connect to the SIL Kit registry ...` | The bridge cannot connect to the registry. | Do what the message says (see "[Message when the registry is unreachable](bridge-contract.md#message-when-the-registry-is-unreachable)"). |
-| Prints the list of available channels and exits with code 3 | No channel has the number given to `--xl-channel`. | Give a number from the `--list-channels` output. |
+| Prints the list of available channels and exits with code 3 | No channel has the number given to `--xl-channel`. | Give a number from the `--list-targets` output. |
 | Startup fails when you add `--bitrate` | Another application holds init access. | Leave out `--bitrate`. The bridge then connects without changing the channel configuration. |
 
 ## Arguments
 
 ```
-vehicle_sil_vector_xl_bridge --list-channels [--json]
+vehicle_sil_vector_xl_bridge --list-targets [--json]
 vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
 vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|physical> --xl-channel <n> [options]
 ```
 
 | Argument | Meaning |
 |---|---|
-| `--list-channels` | Prints the CAN channels that the XL driver offers, numbered per target, and exits. |
-| `--json` | With `--list-channels` only: writes the list as JSON to stdout, for programs (see "[The channel list as JSON](#the-channel-list-as-json---json)"). |
+| `--list-targets` | Prints the CAN channels that the XL driver offers, numbered per target, and exits. |
+| `--json` | With `--list-targets` only: writes the list as JSON to stdout, for programs (see "[The channel list as JSON](#the-channel-list-as-json---json)"). |
 | `--registry-uri <uri>` | Address of the SIL Kit registry (required). |
 | `--xl-target <virtual\|physical>` | `virtual` selects Vector Virtual CAN (`XL_HWTYPE_VIRTUAL`); `physical` selects the CAN channels of all other hardware, such as CANcase and VN16xx (required). |
 | `--xl-channel <n>` | 1-based channel number among the CAN channels of that target (required). |
 | `--bitrate <bit/s>` | Sets the bit rate of the XL channel, 15000–1000000 bit/s (the range of `xlCanSetChannelBitrate`). |
 | `--network <name>` | Name of the SIL Kit CAN network (required; there is no default, so that the bridge never joins a network by mistake). |
 | `--name <name>` | Participant name (default `VectorXlBridge`). |
-| `--participant <name>` | The same as `--name` (give one of them). |
 | `--start-timeout-ms <ms>` | How long the bridge waits for its participant to reach Running in SIL Kit (1–10^12, default 15000). If it does not, the bridge exits with code 3. |
 | `--stats-every-ms <ms>` | Also prints the statistics line while the bridge runs: at the first interval, then at each interval where a count changed (100–3600000). Without it, the line comes once, when the bridge ends (see "[Statistics](#statistics)"). |
 | `--describe` | Writes what the bridge is as JSON to stdout and exits (see "[Starting from a configuration file](#starting-from-a-configuration-file)"). |
@@ -103,7 +102,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 
 Notes on the arguments:
 
-- The channels for `--xl-channel` are numbered in the order of the driver configuration, the same order as the `--list-channels` output. Channels without CAN support (LIN only, for example) are not counted.
+- The channels for `--xl-channel` are numbered in the order of the driver configuration, the same order as the `--list-targets` output. Channels without CAN support (LIN only, for example) are not counted.
 - `--bitrate` needs init access. If another application holds init access, startup fails; the bridge does not silently run at a different bit rate. Without `--bitrate`, the bridge leaves the channel configuration as it is.
 - With `--rx-queue-size`, the driver actually holds 1 event fewer than the value you give.
 - `--tx-timeout-ms` and `--bus-off-restart-ms` take effect only with init access (`--bitrate`). If you give them without init access, the bridge prints a `warning:` at startup.
@@ -113,7 +112,7 @@ When you start the bridge by hand, you choose the channel and the device on this
 
 ### The channel list as JSON (`--json`)
 
-`--list-channels --json` writes the channels in the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" in bridge-contract.md; this section gives what differs.
+`--list-targets --json` writes the channels in the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" in bridge-contract.md; this section gives what differs.
 
 ```json
 {

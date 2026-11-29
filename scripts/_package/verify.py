@@ -28,7 +28,7 @@ from .common import Step, StepFailed, Usage
 def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the Ethernet bridge as a user's computer does, with a PATH of the system's directories only and maybe
     without Npcap or libpcap: what vehicle_sil_launch check --connect and connections ask it (--describe,
-    --list-interfaces --json). Opens no adapter. Returns a note for the summary."""
+    --list-targets --json). Opens no adapter. Returns a note for the summary."""
     env = dict(os.environ, PATH=common.minimal_path())
     # The arguments vehicle_sil_launch check --connect ETH=<interface> gives it (the interface is not opened).
     described = common.run_json(s, [bridge, "--network", "ETH", "--interface", "vsil-verify0", "--all-frames", "--describe",
@@ -42,7 +42,7 @@ def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     # The default backend (npcap on Windows, packet on Linux), and on Linux pcap too: a list, or, where the pcap
     # library is not installed, the error library-missing in the JSON with exit code 3.
     for backend in [None] + ([] if common.WINDOWS else ["pcap"]):
-        command = [bridge, "--list-interfaces", "--json"] + (["--backend", backend] if backend else [])
+        command = [bridge, "--list-targets", "--json"] + (["--backend", backend] if backend else [])
         listed = common.run_json(s, command, env, codes=(0, 3))
         error = listed.get("error")
         if listed.get("tool") != "vehicle_sil_ethernet_bridge" or (
@@ -52,12 +52,12 @@ def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
         count = len(listed.get("targets") or [])
         found.append(f"{listed.get('backend')}: " + (f"{count} interface{'' if count == 1 else 's'}" if error is None
                                                       else "library-missing"))
-    return f"{bridge.name} --describe and --list-interfaces --json ({', '.join(found)})"
+    return f"{bridge.name} --describe and --list-targets --json ({', '.join(found)})"
 
 
 def check_socketcan_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the SocketCAN bridge as a user's computer does, with a PATH of the system's directories only: --describe
-    and --list-channels --json, which open no interface. Returns a note for the summary."""
+    and --list-targets --json, which open no interface. Returns a note for the summary."""
     env = dict(os.environ, PATH=common.minimal_path())
     described = common.run_json(s, [bridge, "--network", "CAN", "--interface", "vsil-verify0", "--describe",
                                     "--name", "bridge.CAN"], env)
@@ -66,11 +66,11 @@ def check_socketcan_bridge_alone(s: Step, bridge: Path, version: str) -> str:
             or networks[0].get("name") != "CAN" or networks[0].get("kind") != "can"):
         raise StepFailed(f"{bridge.name} --describe does not describe bridge.CAN on the CAN network CAN of "
                          f"vehicle-sil {version}: {described}")
-    listed = common.run_json(s, [bridge, "--list-channels", "--json"], env)
+    listed = common.run_json(s, [bridge, "--list-targets", "--json"], env)
     if listed.get("tool") != "vehicle_sil_socketcan_bridge" or listed.get("error") is not None:
-        raise StepFailed(f"{bridge.name} --list-channels --json answers no list: {json.dumps(listed)[:300]}")
+        raise StepFailed(f"{bridge.name} --list-targets --json answers no list: {json.dumps(listed)[:300]}")
     count = len(listed.get("targets") or [])
-    return f"{bridge.name} --describe and --list-channels --json ({count} CAN interface{'' if count == 1 else 's'})"
+    return f"{bridge.name} --describe and --list-targets --json ({count} CAN interface{'' if count == 1 else 's'})"
 
 
 def check_client_package_manifest(client_pkg: Path, version: str) -> None:

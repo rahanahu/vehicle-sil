@@ -969,7 +969,7 @@ public:
 #endif
         process_ = std::make_unique<vehicle_sil::process::Process>(
             bridge,
-            std::vector<std::string>{"--registry-uri", registry_uri, "--participant", "OutsideBridge", "--network", "OUTSIDE_CAN",
+            std::vector<std::string>{"--registry-uri", registry_uri, "--name", "OutsideBridge", "--network", "OUTSIDE_CAN",
                                      "--xl-target", "virtual", "--xl-channel", "1"},
             std::move(options));
     }

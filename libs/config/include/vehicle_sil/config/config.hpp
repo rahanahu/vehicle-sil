@@ -227,9 +227,6 @@ struct ParticipantConfig
     bool manual = false;
     /// What it is for (its "role" key; ParticipantRole::Ecu if it has none or an error there).
     ParticipantRole role = ParticipantRole::Ecu;
-    /// true: the entry has a role key (even role: ecu). A participant with describe: false and no
-    /// role may be a bridge to the check, unless another participant has role: bridge.
-    bool role_written = false;
     /// The step the executable must report, in milliseconds; empty: any.
     std::optional<std::int64_t> step_ms{};
     /// Its variable map (its "variables" key): the names and values under which the simulation

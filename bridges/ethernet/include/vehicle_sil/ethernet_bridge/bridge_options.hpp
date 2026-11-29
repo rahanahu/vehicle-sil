@@ -47,15 +47,15 @@ inline constexpr std::uint64_t kMaxStatisticsIntervalMs = 3'600'000;
 struct BridgeOptions
 {
     bool help = false;
-    bool list_interfaces = false;
-    /// --json (with --list-interfaces only): write the list as JSON (interface_list_json()).
+    bool list_targets = false;
+    /// --json (with --list-targets only): write the list as JSON (interface_list_json()).
     bool json = false;
     /// --describe: write the bridge's description (describe_json()) and exit; nothing is opened,
     /// and --registry-uri is not needed.
     bool describe = false;
 
     std::string registry_uri;
-    /// --name, or --participant (the same option).
+    /// --name: SIL Kit participant name.
     std::string participant = "EthernetBridge";
     /// --start-timeout-ms: how long ParticipantRuntime::start() waits for Running.
     std::chrono::milliseconds start_timeout = kDefaultStartTimeout;

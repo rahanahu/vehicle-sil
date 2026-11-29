@@ -929,10 +929,10 @@ TEST_CASE(a_participant_has_a_role_that_only_the_check_reads)
     const ConfigRead r = read_config(text);
     check_text(lines(r.findings), "");
     const auto& p = r.config->participants;
-    CHECK(p[0].role == ParticipantRole::Ecu && !p[0].role_written);
-    CHECK(p[1].role == ParticipantRole::Ecu && p[1].role_written);
-    CHECK(p[2].role == ParticipantRole::Test && p[2].role_written);
-    CHECK(p[3].role == ParticipantRole::Bridge && p[3].role_written);
+    CHECK(p[0].role == ParticipantRole::Ecu);
+    CHECK(p[1].role == ParticipantRole::Ecu);
+    CHECK(p[2].role == ParticipantRole::Test);
+    CHECK(p[3].role == ParticipantRole::Bridge);
     CHECK(std::string(to_string(ParticipantRole::Test)) == "test");
     CHECK(participant_role_named("bridge") == ParticipantRole::Bridge && !participant_role_named("Bridge"));
 
@@ -949,8 +949,7 @@ TEST_CASE(a_participant_has_a_role_that_only_the_check_reads)
                "E 12 value: participant 'Logger': role is a list: write ecu, test or bridge (ecu: an ECU of the vehicle, "
                "the default; test: a participant for testing, such as a spy or a tool that talks to the ECUs, not counted "
                "as an ECU; bridge: it carries networks to real buses)\n");
-    CHECK(bad.config->participants[0].valid && bad.config->participants[0].role == ParticipantRole::Ecu &&
-          !bad.config->participants[0].role_written);
+    CHECK(bad.config->participants[0].valid && bad.config->participants[0].role == ParticipantRole::Ecu);
 
     // A variant cannot change it (like describe and required).
     EnabledOverrides chosen;

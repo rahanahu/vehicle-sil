@@ -1043,15 +1043,10 @@ int main(int argc, char** argv)
     std::vector<std::string> rest(arguments.begin() + 1, arguments.end());
     if (subcommand == Subcommand::Version)
     {
-        switch (launch_cli::scan_version_precheck(rest))
+        if (launch_cli::scan_version_help(rest))
         {
-        case launch_cli::VersionPrecheck::Help:
             return write_stdout(launch_cli::help_text(Subcommand::Version, kControlServerEnabled)) ? cli::kExitOk
                                                                                                    : cli::kExitSetupFailed;
-        case launch_cli::VersionPrecheck::Version:
-            return write_stdout(launch::format_version_text()) ? cli::kExitOk : cli::kExitSetupFailed;
-        case launch_cli::VersionPrecheck::None:
-            break;
         }
         return version(rest);
     }
@@ -1061,10 +1056,6 @@ int main(int argc, char** argv)
     {
         return write_stdout(launch_cli::help_text(subcommand, kControlServerEnabled)) ? cli::kExitOk
                                                                                       : cli::kExitSetupFailed;
-    }
-    if (scan.version)
-    {
-        return write_stdout(launch::format_version_text()) ? cli::kExitOk : cli::kExitSetupFailed;
     }
     const bool isRun = subcommand == Subcommand::Run;
     const bool isServe = subcommand == Subcommand::Serve;

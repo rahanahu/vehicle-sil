@@ -148,7 +148,7 @@
 | `no-required-participant` | エラー | 無効にしていない participant がどれも `required: false` か、すべてを無効にしました（シミュレーションが待つ participant がない）。 | 必須（`required: true`）の participant を、1 つ以上有効にします。 |
 | `describe-start` | エラー | 実行ファイルを起動できません。 | そのファイルが、この PC で動く実行ファイルかを確認します。 |
 | `describe-timeout` | エラー | `--describe` が時間内に終わりません。 | ECU の組み立ての中で待っている処理（接続、入力）を直すか、`--describe-timeout-ms` を長くします。 |
-| `describe-failed` | エラー | `--describe` の終了コードが 0 ではありません。4 は、ecu_main でない実行ファイルの見込みが高い。`role: bridge` の participant では、ブリッジが引数を断ったことを表します。Windows の終了状態 `0xC0000135` か `0xC0000139` は、要る DLL がない（または版が合わない）ため、実行ファイルが起動できなかったことを表します。 | 添えられた標準エラーの原因を直すか、`ecu_main` で作っていない実行ファイルなら `describe: false` を書きます。ブリッジなら `command` を直します（ランチャーが `--name` を足すので、`--participant` も `--name` も書きません）。DLL がないなら、実行ファイルの隣か `PATH` のフォルダーに置きます。この PC で使わないブリッジは `--disable <name>` で外せます。 |
+| `describe-failed` | エラー | `--describe` の終了コードが 0 ではありません。4 は、ecu_main でない実行ファイルの見込みが高い。`role: bridge` の participant では、ブリッジが引数を断ったことを表します。Windows の終了状態 `0xC0000135` か `0xC0000139` は、要る DLL がない（または版が合わない）ため、実行ファイルが起動できなかったことを表します。 | 添えられた標準エラーの原因を直すか、`ecu_main` で作っていない実行ファイルなら `describe: false` を書きます。ブリッジなら `command` を直します（ランチャーが `--name` を足すので、`--name` は書きません）。DLL がないなら、実行ファイルの隣か `PATH` のフォルダーに置きます。この PC で使わないブリッジは `--disable <name>` で外せます。 |
 | `describe-output` | エラー | `--describe` の出力が、`--describe` の JSON ではありません。 | ほかのものが標準出力に書かないようにするか、`ecu_main` で作っていない実行ファイルなら `describe: false` を書きます。 |
 | `describe-version` | エラー | `--describe` の出力の形式のバージョン（`vehicle_sil_ecu`）を読めません。 | 指摘の文が言うほう（ECU か `vehicle_sil_launch`）を、新しくします。 |
 | `describe-unknown-value` | エラー | `--describe` の出力の、決まった値をとるキー（`kind`、`use`、`type`、`causality`）に、この `vehicle_sil_launch` が知らない値があります（新しい vehicle-sil の ECU）。 | `vehicle_sil_launch` を、ECU と同じか、それより新しい vehicle-sil のものにします。 |
@@ -245,7 +245,7 @@
 | `describe-unknown-value` | その participant だけのエラーで、ほかの participant は照合を続けます。 |
 | `address-conflict` | 重大度の条件は、下の「J1939 のアドレスの重なり」にあります。 |
 | `address-conflict`、`address-shared`、`name-conflict` | 1 つのネットワークの所見の直し方は、互いに違う空きのアドレスと identity number を勧めます。全部を一度に書けます。そのノードの `j1939_nodes` の行がすでにあれば（何も変えない行も）、直し方は、その行のほかの設定を残して値を書く形です。 |
-| `test-participant-talks-on-bridged-network` | ブリッジとして扱うのは `role: bridge` の participant で、1 つもなければ、`role` を書いていない `describe: false` の participant です。 |
+| `test-participant-talks-on-bridged-network` | ブリッジとして扱うのは明示的に `role: bridge` を書いた participant だけです。 |
 | `test-participant-talks-on-bridged-network` | その participant の送信とアドレスの要求（Address Claimed）が、実機のバスに出ます。 |
 | `test-participant-talks-on-bridged-network` | 指摘の文は、ブリッジが確かにいるのか、いるかもしれないのかと、直し方を言います（[テスト用の participant とブリッジ](simulation-config.md#テスト用の-participant-とブリッジrole)）。 |
 | `test-participant-talks-on-bridged-network` | `--connect` でつなぐネットワークにも、ブリッジがいます。そのときの指摘の文は、その participant を使う実行では `--connect` を外すように言います。 |

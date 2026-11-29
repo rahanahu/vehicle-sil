@@ -474,16 +474,13 @@ passed: 0 errors, 0 warnings, 1 note
 
 `role: test` の participant が、J1939 のノードを `--describe` に出力していて、ブリッジがいるかもしれないネットワークにいると、警告 `test-participant-talks-on-bridged-network` です。
 
-照合がブリッジとして扱う participant は、次のとおりです。
+照合がブリッジとして扱うのは、明示的に `role: bridge` を書いた participant（および `--connect` で接続したネットワーク）だけです。
 
-| 設定ファイル | ブリッジとして扱うもの |
+| participant | ブリッジとしての扱い |
 |---|---|
-| `role: bridge` の participant がいる | その participant だけです。 |
 | `role: bridge` で `describe: true` | `--describe` に出力したネットワークだけを中継するとみなします。 |
 | `role: bridge` で `describe: false` | どのネットワークを中継するかが照合にはわからないので、どのネットワークも中継するかもしれないとみなします。 |
-| `role: bridge` の participant が 1 つもない | `role` を書いていない `describe: false` の participant を「ブリッジかもしれない」とみなします（警告の文もそう言い分けます）。 |
-
-ブリッジでないツールには `role: ecu` か `role: test` を書くと、ブリッジかもしれないとはみなしません。
+| それ以外の participant（`role: bridge` のない `describe: false` を含む） | ブリッジとはみなしません。 |
 
 このリポジトリのブリッジ（`vehicle_sil_ethernet_bridge`、`vehicle_sil_vector_xl_bridge`）は `--describe` に答え、`run` が足す引数を受けるので、`describe: true`（既定）と `required: false` で書きます。`--describe` が `--network` のネットワークを報告するので、検査はブリッジが何を中継するかを知っています。
 
@@ -974,7 +971,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--manual <name>` | | participant `<name>` を自分で起動します（`manual: true` と同じ。繰り返せます）。 |
 | `--` | | これより後はファイル名です（`-` で始まる名前のとき）。 |
 | `--help`、`-h` | | 全体またはコマンドごとの使い方を標準出力に書いて 0 で終わります（`--` より前）。 |
-| `--version` | | `version` と同じです（先頭の `--version [--json]` または `<command>` の後ろ、`--` より前）。 |
+| `--version` | | `version` と同じです（先頭の `--version [--json]` のみ）。 |
 
 引数ごとの補足です。
 

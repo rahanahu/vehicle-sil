@@ -1045,11 +1045,30 @@ TEST_CASE(serve_parse_command_reads_prepare_status_force_and_inline_intent)
     CHECK(prep->enable.empty());
     CHECK((prep->manual == std::vector<std::string>{"Dash"}));
 
-    // prepare rejects explicit "config" key and invalid types.
+    // prepare rejects unknown keys (including "config") and invalid types.
     const auto prep_cfg = parse_serve_command(R"({"command":"prepare","config":"other.yaml"})");
     CHECK(prep_cfg.has_value());
     CHECK(!prep_cfg->command.accepted);
     CHECK(prep_cfg->command.reason == runner::reason::kInvalidArgument);
+    CHECK(prep_cfg->command.message.find("unknown key \"config\"") != std::string::npos);
+
+    const auto prep_run = parse_serve_command(R"({"command":"prepare","run":"r-1"})");
+    CHECK(prep_run.has_value() && !prep_run->command.accepted &&
+          prep_run->command.reason == runner::reason::kInvalidArgument);
+
+    const auto st_run = parse_serve_command(R"({"command":"status","run":"r-1"})");
+    CHECK(st_run.has_value() && !st_run->command.accepted &&
+          st_run->command.reason == runner::reason::kInvalidArgument);
+
+    const auto run_run = parse_serve_command(R"({"command":"run","run":"r-1"})");
+    CHECK(run_run.has_value() && !run_run->command.accepted &&
+          run_run->command.reason == runner::reason::kInvalidArgument);
+
+    const auto pause_at = parse_serve_command(R"({"command":"pause","run":"r-1","id":7,"at_ms":50})");
+    CHECK(pause_at.has_value() && !pause_at->command.accepted);
+    CHECK(pause_at->command.reason == runner::reason::kInvalidArgument);
+    CHECK(pause_at->run == "r-1");
+    CHECK(pause_at->command.id == 7);
 
     const auto prep_bad_var = parse_serve_command(R"({"command":"prepare","variant":123})");
     CHECK(prep_bad_var.has_value());

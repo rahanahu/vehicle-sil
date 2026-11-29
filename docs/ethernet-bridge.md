@@ -24,7 +24,7 @@ These steps connect the bridge to a TAP device inside the computer, on Linux. Wi
 
 | Step | What you do | What you see |
 |---|---|---|
-| 1 | Create a TAP device owned by your user and bring it up. | `--list-interfaces` shows `vsil0  Ethernet, up, disconnected` (a TAP device has no carrier until a program opens it). |
+| 1 | Create a TAP device owned by your user and bring it up. | `--list-targets` shows `vsil0  Ethernet, up, disconnected` (a TAP device has no carrier until a program opens it). |
 | 2 | Start the SIL Kit registry. | The registry listens on `silkit://127.0.0.1:8500`. |
 | 3 | Start the bridge in another terminal. | The line `bridging SIL Kit network ...` appears. |
 | 4 | Stop the bridge with Ctrl+C. | `stopping`, the statistics and `stopped` appear in that order, and the bridge exits with code 0. |
@@ -34,7 +34,7 @@ The commands for step 1:
 ```sh
 sudo ip tuntap add dev vsil0 mode tap user $USER
 sudo ip link set vsil0 up
-vehicle_sil_ethernet_bridge --list-interfaces
+vehicle_sil_ethernet_bridge --list-targets
 ```
 
 The command for step 2:
@@ -82,10 +82,10 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 
 ### Connect to a network adapter (Windows)
 
-Install Npcap first (see "[`npcap` and `pcap`](#npcap-and-pcap)"). Write the `--interface` name exactly as `--list-interfaces` shows it.
+Install Npcap first (see "[`npcap` and `pcap`](#npcap-and-pcap)"). Write the `--interface` name exactly as `--list-targets` shows it.
 
 ```bat
-vehicle_sil_ethernet_bridge --list-interfaces
+vehicle_sil_ethernet_bridge --list-targets
 vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH1 --backend npcap --interface "Ethernet 2" ^
     --ethertype 0x88b5
 ```
@@ -93,7 +93,7 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 ## Arguments
 
 ```
-vehicle_sil_ethernet_bridge --list-interfaces [--backend <backend>] [--json]
+vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]
 vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] --interface <name> [options]
 vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --interface <name> [options]
 ```
@@ -103,7 +103,6 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--registry-uri <uri>` | Address of the SIL Kit registry (required). |
 | `--network <name>` | Name of the SIL Kit Ethernet network (required; there is no default name). |
 | `--name <name>` | Participant name (default `EthernetBridge`). |
-| `--participant <name>` | The same as `--name` (give one of them). |
 | `--start-timeout-ms <ms>` | How long the bridge waits for its participant to reach Running in SIL Kit (1–10^12, default 15000). If it does not, the bridge exits with code 3. |
 | `--stats-every-ms <ms>` | Also prints the statistics line while the bridge runs: at the first interval, then at each interval where a count changed (100–3600000). Without it, the line comes once, when the bridge stops (see "[Statistics](#statistics)"). |
 | `--describe` | Writes what the bridge is as JSON to stdout and exits (see "[Starting from a configuration file](#starting-from-a-configuration-file)"). |
@@ -119,8 +118,8 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--tap-create` | Creates the TAP device for as long as the bridge runs (`tap` only). |
 | `--no-mac-guard` | Does not use the MAC rules (see "[Loop prevention](#loop-prevention-macsidetable)"). |
 | `--mac-table-size <n>` | Size of the MAC table (16–65536, default 1024). |
-| `--list-interfaces` | Prints the interfaces for the backend and exits (needs no other arguments; see "[Listing interfaces](#listing-interfaces---list-interfaces)"). |
-| `--json` | With `--list-interfaces` only: writes the list as JSON to stdout, for programs (see "[The list as JSON](#the-list-as-json---json)"). |
+| `--list-targets` | Prints the interfaces for the backend and exits (needs no other arguments; see "[Listing interfaces](#listing-interfaces---list-targets)"). |
+| `--json` | With `--list-targets` only: writes the list as JSON to stdout, for programs (see "[The list as JSON](#the-list-as-json---json)"). |
 | `--help` | Prints the usage. |
 
 Notes on the arguments:
@@ -129,8 +128,8 @@ Notes on the arguments:
 - Without `--promiscuous` and `--no-promiscuous`, the bridge uses promiscuous mode where the interface accepts it, and runs without it, with one warning, where it refuses (see "[Promiscuous mode](#promiscuous-mode)").
 - The `tap` backend is treated as a virtual interface inside the computer; the others are treated as able to put frames on a physical adapter. `tap`, `packet` and `pcap` are available on Linux, `npcap` on Windows.
 - The minimum of `--max-frame-bytes` is 60 because SIL Kit does not pass on frames shorter than 60 bytes.
-- Without `--backend`, the bridge uses the backend of its OS: `packet` on Linux, `npcap` on Windows. The list of `--list-interfaces` and the bridge itself use the same backend.
-- `--list-interfaces` with `--backend npcap` or `--backend pcap` prints the list that the pcap library returns.
+- Without `--backend`, the bridge uses the backend of its OS: `packet` on Linux, `npcap` on Windows. The list of `--list-targets` and the bridge itself use the same backend.
+- `--list-targets` with `--backend npcap` or `--backend pcap` prints the list that the pcap library returns.
 - On Windows, the bridge reads its arguments as UTF-8 from the wide-character command line. `--name`, `--network` and `--interface` can therefore contain non-ASCII characters.
 
 With a backend that can put frames on a physical adapter (`packet`, `npcap`, `pcap`), given with `--backend` or by default, you must say what may pass: one of `--ethertype`, `--src-mac` or `--all-frames`. Without it, the bridge reports this error, with the name of the backend:
@@ -167,7 +166,7 @@ A veth pair stands in for the cable: the bridge opens one end (`vsil0`), and `tc
 
 | Step | What you do | What you see |
 |---|---|---|
-| 1 | Create a veth pair and bring both ends up. | `vehicle_sil_ethernet_bridge --list-interfaces` lists `vsil0` and `vsil1` as `Ethernet, up, connected`. |
+| 1 | Create a veth pair and bring both ends up. | `vehicle_sil_ethernet_bridge --list-targets` lists `vsil0` and `vsil1` as `Ethernet, up, connected`. |
 | 2 | Give the bridge `CAP_NET_RAW` (see "[`packet`](#packet)"). | Nothing. |
 | 3 | In another terminal, watch the other end. | `tcpdump` waits. |
 | 4 | Run the example at speed 1 with `--connect ETH=vsil0`. | The line `outside: ETH -> vsil0 (bridge.ETH)`, `bridge.ETH` in the participant table with `stopped (SIGTERM), exit code 0`, and `passed: 0 errors, 0 warnings, 0 notes`. |
@@ -180,7 +179,7 @@ The commands for steps 1 and 2:
 sudo ip link add vsil0 type veth peer name vsil1
 sudo ip link set vsil0 up
 sudo ip link set vsil1 up
-build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge --list-interfaces
+build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge --list-targets
 sudo setcap cap_net_raw+ep build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge
 ```
 
@@ -350,9 +349,9 @@ The bridge neither sets an IP address on the interface nor brings it up. If the 
 interface 'vsil0' is down: no frame passes until it is up. Bring it up with 'sudo ip link set vsil0 up'.
 ```
 
-### Listing interfaces (`--list-interfaces`)
+### Listing interfaces (`--list-targets`)
 
-`--list-interfaces` prints the interfaces for the backend. For `packet` (the default on Linux) and `tap`, these are the interfaces of this computer, with whether each is Ethernet and whether it is up.
+`--list-targets` prints the interfaces for the backend. For `packet` (the default on Linux) and `tap`, these are the interfaces of this computer, with whether each is Ethernet and whether it is up.
 
 ```
 interfaces of this computer (--backend packet and --backend pcap take the Ethernet ones; --backend tap takes a TAP device):
@@ -382,7 +381,7 @@ interfaces Npcap offers (Npcap version 1.80, based on libpcap version 1.10.5); -
 
 #### The list as JSON (`--json`)
 
-`--list-interfaces --json` writes the same list in the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" in bridge-contract.md; this section gives what differs and an example.
+`--list-targets --json` writes the same list in the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" in bridge-contract.md; this section gives what differs and an example.
 
 ```json
 {
@@ -520,8 +519,8 @@ The bridge sends and receives frames unchanged through a packet socket bound to 
 The messages when the interface cannot be opened (exit code 3):
 
 ```
-no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-interfaces).
-interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. Choose an Ethernet interface (run --list-interfaces).
+no interface 'eth9' for --backend packet. Interfaces here: lo, enp3s0, vsil0 (run --list-targets).
+interface 'lo' is not Ethernet (link type 772): --backend packet carries Ethernet frames only. Choose an Ethernet interface (run --list-targets).
 cannot open a packet socket on 'enp3s0': Operation not permitted. A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once, or run as root.
 interface 'wlp2s0' does not accept promiscuous mode (Operation not supported), and --promiscuous asks for it: leave out --promiscuous to let the bridge run without it (it then says so).
 ```
@@ -586,7 +585,7 @@ The tests load a fake library, but the means to do so exists only in a separate 
 | Name | Example | OS |
 |---|---|---|
 | pcap name | On Linux, the interface name itself; on Windows, `\Device\NPF_{...}` | Linux, Windows |
-| Network connection name (the start of a `--list-interfaces` line) | `Ethernet 2` | Windows |
+| Network connection name (the start of a `--list-targets` line) | `Ethernet 2` | Windows |
 | Adapter identifier | `{4D36E972-...}` | Windows |
 
 - The adapter identifier can be given with or without braces, in upper or lower case.
@@ -626,14 +625,14 @@ The bridge asks the library for promiscuous mode as "[Promiscuous mode](#promisc
 | When the adapter disappears | Detected only when a read from the library fails. |
 | Frames the bridge sends | Do not come back to the bridge (`ExternalLink::echoes_own_transmissions()` is false). |
 | Disabled adapters | Not in the Npcap list, so giving one to `--interface` gives the "no interface" error (`no interface ...`). |
-| Npcap installed for administrators only, used by a process that does not run as administrator | Windows shows an elevation prompt (UAC), and the bridge waits until it is answered (`--list-interfaces` too). Before it opens Npcap, the bridge says so in one line: `Npcap was installed for administrators only: Windows asks to allow it (an elevation prompt, UAC), and the bridge waits for the answer` (on stderr with `--list-interfaces`). |
+| Npcap installed for administrators only, used by a process that does not run as administrator | Windows shows an elevation prompt (UAC), and the bridge waits until it is answered (`--list-targets` too). Before it opens Npcap, the bridge says so in one line: `Npcap was installed for administrators only: Windows asks to allow it (an elevation prompt, UAC), and the bridge waits for the answer` (on stderr with `--list-targets`). |
 | Frames with VLAN tags | Whether they pass depends on the adapter driver and its settings (neither the bridge nor Npcap changes tags). |
 
 Frames the bridge sends: Npcap passes a program that has an adapter open the frames that the program itself sent. The bridge opens the adapter with the option that stops this (`PCAP_OPENFLAG_NOCAPTURE_LOCAL` of `pcap_open()`). It still receives frames sent by other programs that have the same adapter open. A `wpcap.dll` without `pcap_open` is refused when it is loaded (see the messages below).
 
 Disabled adapters: the error is "no interface", not "down". The error message says that disabled adapters are not in the list.
 
-Npcap installed for administrators only: if you close or decline the elevation prompt, the list contains only `\Device\NPF_Loopback`, and the adapter gives the "no interface" error. Npcap does not report missing privileges, so when the list contains no network adapter, the bridge names this case in the last line of the `--list-interfaces` output and at the start of the "no interface" error message, where `vehicle_sil_launch` still quotes it (see the messages below). Allow Npcap in the elevation prompt, run the bridge from a console started as administrator, or install Npcap again without that limit.
+Npcap installed for administrators only: if you close or decline the elevation prompt, the list contains only `\Device\NPF_Loopback`, and the adapter gives the "no interface" error. Npcap does not report missing privileges, so when the list contains no network adapter, the bridge names this case in the last line of the `--list-targets` output and at the start of the "no interface" error message, where `vehicle_sil_launch` still quotes it (see the messages below). Allow Npcap in the elevation prompt, run the bridge from a console started as administrator, or install Npcap again without that limit.
 
 VLAN tags: with its default settings, a driver may not pass frames with VLAN tags. Disabling the driver's priority and VLAN handling makes them arrive, but then the outer tag may be stripped from frames that the bridge sends. Transmitting still reports success, and neither the statistics nor a warning shows it. Before you use VLAN tags, verify both directions on that adapter.
 
@@ -652,9 +651,9 @@ libpcap does not tell when frames arrive on interface 'va': the bridge finds the
 The messages when the library cannot be used (exit code 3; printed before the bridge connects to SIL Kit):
 
 ```
-Npcap is not installed: cannot load C:\Windows\System32\Npcap\wpcap.dll (Windows error 126). Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-interfaces.
+Npcap is not installed: cannot load C:\Windows\System32\Npcap\wpcap.dll (Windows error 126). Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-targets.
 libpcap is not installed: cannot load libpcap.so.1 or libpcap.so.0.8 (libpcap.so.0.8: cannot open shared object file: No such file or directory). libpcap is not part of vehicle-sil: install your distribution's package (Debian and Ubuntu: 'sudo apt install libpcap0.8'; Fedora: 'sudo dnf install libpcap'), or use --backend packet, which needs no library.
-C:\Windows\System32\Npcap\wpcap.dll (WinPcap version 4.1.3) lacks the function pcap_set_immediate_mode, which the bridge needs: it is too old, or it is not Npcap. Install a current one. Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-interfaces.
+C:\Windows\System32\Npcap\wpcap.dll (WinPcap version 4.1.3) lacks the function pcap_set_immediate_mode, which the bridge needs: it is too old, or it is not Npcap. Install a current one. Npcap is not part of vehicle-sil: install it yourself from https://npcap.com (see its licence for the limits of the free edition), then run --list-targets.
 ```
 
 The third shows the form for one missing function. If `pcap_open` is missing, the text is the same with only the function name changed.
@@ -662,14 +661,14 @@ The third shows the form for one missing function. If `pcap_open` is missing, th
 The messages when the interface cannot be opened (exit code 3):
 
 ```
-no interface 'Ethernet 9' for --backend npcap. Interfaces Npcap offers here: "Ethernet 2", Ethernet (run --list-interfaces --backend npcap). Npcap does not offer an adapter that is disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter of a Hyper-V external switch: give the switch's adapter, "vEthernet (<switch>)", as --interface instead.
-no interface 'Ethernet 2' for --backend npcap: Npcap offers no network adapter here (only \Device\NPF_Loopback). If Npcap was installed for administrators only, allow it in the elevation prompt (UAC) that Windows shows when the bridge starts, run the bridge from a console started as administrator, or install Npcap again without that limit. Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-interfaces --backend npcap).
+no interface 'Ethernet 9' for --backend npcap. Interfaces Npcap offers here: "Ethernet 2", Ethernet (run --list-targets --backend npcap). Npcap does not offer an adapter that is disabled: enable it in Windows. It does not offer one it is not bound to either, such as the physical adapter of a Hyper-V external switch: give the switch's adapter, "vEthernet (<switch>)", as --interface instead.
+no interface 'Ethernet 2' for --backend npcap: Npcap offers no network adapter here (only \Device\NPF_Loopback). If Npcap was installed for administrators only, allow it in the elevation prompt (UAC) that Windows shows when the bridge starts, run the bridge from a console started as administrator, or install Npcap again without that limit. Npcap does not offer an adapter that is disabled either: enable it in Windows (run --list-targets --backend npcap).
 'Ethernet' is the name of 2 interfaces for --backend npcap: \Device\NPF_{4D36E972-E325-11CE-BFC1-08002BE10318}, \Device\NPF_{0A1B2C3D-0000-1111-2222-333344445555}. Give one of these names as --interface instead.
-interface 'any' is not Ethernet (pcap link type 113): --backend pcap carries Ethernet frames only. Choose an Ethernet interface (run --list-interfaces --backend pcap).
+interface 'any' is not Ethernet (pcap link type 113): --backend pcap carries Ethernet frames only. Choose an Ethernet interface (run --list-targets --backend pcap).
 cannot open 'enp3s0' with libpcap (pcap_activate: result -8, socket: Operation not permitted). A network interface needs CAP_NET_RAW: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once, or run as root.
 cannot open 'va' with libpcap (pcap_activate: result -9, va: That device is not up). The interface is down: bring it up with 'sudo ip link set va up'.
-cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-interfaces --backend npcap to see whether Npcap still offers the adapter.
-cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-interfaces --backend npcap to see whether Npcap still offers the adapter. The adapter may not accept promiscuous mode: try without --promiscuous.
+cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-targets --backend npcap to see whether Npcap still offers the adapter.
+cannot open 'Ethernet 2' with Npcap (pcap_open: the reason the library gives). Run --list-targets --backend npcap to see whether Npcap still offers the adapter. The adapter may not accept promiscuous mode: try without --promiscuous.
 interface 'va' does not accept promiscuous mode (result 2, not supported), and --promiscuous asks for it: leave out --promiscuous to let the bridge run without it (it then says so), or use an adapter that accepts promiscuous mode (a wired one usually does).
 this user may not open 'va' in promiscuous mode with libpcap (result -11, the reason the library gives), and --promiscuous asks for it: run 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge' once or run as root, or leave out --promiscuous to let the bridge run without it (it then says so).
 ```
@@ -704,7 +703,7 @@ Programs that use ordinary OS sockets (UDP, TCP) on the same computer: frames th
 --backend tap cannot be used here: vehicle_sil_ethernet_bridge has no backend for this operating system (tap, packet and pcap are for Linux; npcap is for Windows). Run the bridge on a Linux or Windows computer that reaches the same SIL Kit registry.
 ```
 
-The third is the message on an OS that is neither Linux nor Windows. There, `--list-interfaces` also exits with code 3 for the same reason (`there is no interface to list here: ...`).
+The third is the message on an OS that is neither Linux nor Windows. There, `--list-targets` also exits with code 3 for the same reason (`there is no interface to list here: ...`).
 
 ## Statistics
 
@@ -960,7 +959,7 @@ The external links of `os_links.hpp`:
 The external link of `pcap_link.hpp`:
 
 - Loads the library when it is created, and throws `LinkError` (`LibraryMissing`) if the library is missing. `start()` opens the interface.
-- `pcap_interface_list()` returns the text of `--list-interfaces`.
+- `pcap_interface_list()` returns the text of `--list-targets`.
 - If `PcapLinkOptions::library` is empty, the library installed on the computer is loaded; otherwise the given file is. The option exists so that tests can pass a fake library; the executable passes an empty value.
 
 The fake external link for tests is `tests/eth_link/fake_link` (`FakeLink`, and `FakeSegment`, which connects fake external links to each other). It has a receive thread and simulates transmit congestion, lost frames, `Fault`, the link going up and down, and an interface that echoes its own transmissions.
@@ -1030,8 +1029,8 @@ The tests `ethernet_bridge.netns.*` verify the following against the real execut
 - Untagged frames, frames with 1 VLAN tag and frames with 2 tags pass in both directions with their tags.
 - A frame that another socket on the same interface sends is received by a peer on the SIL Kit side. It counts in `ext_from_devices` (libpcap does not tell that it was sent here), but frames from the address of the interface or of another interface of the namespace do not.
 - Frames that the bridge sends do not come back to the bridge.
-- `--promiscuous`, `--list-interfaces`, and health lines for the link going up and down.
-- A `packet` bridge on the same interface: the two find each other through their device marks (`shared`, `peers`, the warning), `--list-interfaces` says that 2 bridges use the interface, and the first one's `shared` goes back to 0 once the second stops.
+- `--promiscuous`, `--list-targets`, and health lines for the link going up and down.
+- A `packet` bridge on the same interface: the two find each other through their device marks (`shared`, `peers`, the warning), `--list-targets` says that 2 bridges use the interface, and the first one's `shared` goes back to 0 once the second stops.
 - The messages when the interface cannot be opened (missing, not Ethernet, down, privileges dropped).
 - CI runs the same tests with the libpcap of the Ubuntu package `libpcap0.8` and fails if they are skipped (`VEHICLE_SIL_REQUIRE_ETHERNET_NETNS=1`).
 
@@ -1119,7 +1118,7 @@ Run them with `ctest -R '^(eth_link|ethernet_bridge)\.'`. Except for the namespa
 |---|---|---|
 | `eth_link.*` | All | MAC addresses, the filter, the MAC table, the fake external link |
 | `ethernet_bridge.*` | All | Forwarding with a fake controller and a fake external link, statistics, health and link lines, argument error texts |
-| `eth_link.os_link_*` | All | The messages and kinds when an OS external link cannot be opened, the `--list-interfaces` output |
+| `eth_link.os_link_*` | All | The messages and kinds when an OS external link cannot be opened, the `--list-targets` output |
 | `ethernet_bridge.app_*` | All | The backends available on each OS and the message when one is not, the startup line, the promiscuous mode hint |
 | `ethernet_bridge.integration.*` | All | The behavior of an executable linked with a fake external link, run as a process |
 | `eth_link.pcap_*` | All | Messages of the pcap external link, the way of opening, name matching, the list, and sending, receiving and failures with the fake library |
@@ -1149,7 +1148,7 @@ Run them with `ctest -R '^(eth_link|ethernet_bridge)\.'`. Except for the namespa
 These tests run, as processes, the executable linked with a fake external link (`vehicle_sil_ethernet_bridge_on_fake`, `tests/ethernet_bridge/fake_link_factory.cpp`), together with a registry and a peer on the SIL Kit side. The peer is `eth_bridge_it_peer`, which uses SIL Kit's `IEthernetController` directly.
 
 - They check round trips and statistics, the startup line, argument errors (4), an interface that cannot be opened (3), `Fault` (1) and a stop request (statistics, `stopped`, 0).
-- `device-shared` starts two bridges on `fake0`: with the default scope of the fake devices (one per process, so that tests that run at the same time do not find each other) they do not find each other; with one scope (`VEHICLE_SIL_FAKE_DEVICE_SCOPE`) the second finds the first at its start, the first finds the second while it runs and warns, both run on, `--list-interfaces --json` says `fake0` is in use by 2 bridges, and once the first ends the second's `shared` is 0 again.
+- `device-shared` starts two bridges on `fake0`: with the default scope of the fake devices (one per process, so that tests that run at the same time do not find each other) they do not find each other; with one scope (`VEHICLE_SIL_FAKE_DEVICE_SCOPE`) the second finds the first at its start, the first finds the second while it runs and warns, both run on, `--list-targets --json` says `fake0` is in use by 2 bridges, and once the first ends the second's `shared` is 0 again.
 - `backend-not-here` uses the real executable and checks the message for a backend not available on that OS, and the pcap list. If the library is on that computer, the output is the list; otherwise it is the message that says how to install the library.
 
 ### `eth_link.pcap_*` and `ethernet_bridge.integration.pcap-*`

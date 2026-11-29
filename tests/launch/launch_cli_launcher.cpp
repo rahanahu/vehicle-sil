@@ -346,8 +346,7 @@ void docs(const Options& o)
     expect_text(without_versions(features),
                 without_versions(block_after(o.docs, "<!-- vehicle_sil_launch version --json -->")), "version --json");
     for (const std::vector<std::string>& args :
-         {std::vector<std::string>{"version"}, {"--version"}, {"check", "--version"}, {"run", "--version"},
-          {"serve", "--version"}, {"test", "--version"}, {"connections", "--version"}, {"version", "--version"}})
+         {std::vector<std::string>{"version"}, {"--version"}})
     {
         const Captured text = launch(o, args);
         expect_code(text, 0, args.front() + " (text)");
@@ -360,11 +359,19 @@ void docs(const Options& o)
     expect_code(topVersionJson, 0, "--version --json");
     expect_text(topVersionJson.standard_output, version.standard_output, "--version --json matches version --json");
     for (const std::vector<std::string>& badVersion :
-         {std::vector<std::string>{"version", "--strict"}, {"--version", "--strict"}})
+         {std::vector<std::string>{"version", "--strict"}, {"--version", "--strict"}, {"version", "--version"},
+          {"--version", "--version"}, {"check", "--version"}, {"run", "--version"}, {"test", "--version"},
+          {"connections", "--version"}})
     {
         const Captured wrong = launch(o, badVersion);
-        expect_code(wrong, 4, badVersion.front() + " --strict");
-        require(wrong.standard_output.empty(), badVersion.front() + " --strict stdout:\n" + wrong.standard_output);
+        expect_code(wrong, 4, badVersion.front() + " " + badVersion.back());
+        require(wrong.standard_output.empty(), badVersion.front() + " " + badVersion.back() + " stdout:\n" + wrong.standard_output);
+    }
+    {
+        const Captured serveVersion = launch(o, {"serve", "--version"});
+        expect_code(serveVersion, 4, "serve --version");
+        require(contains(serveVersion.standard_error, "unknown option --version"),
+                "serve --version stderr:\n" + serveVersion.standard_error);
     }
     howto_copies_agree(o.docs, "check");
 }

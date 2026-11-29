@@ -22,10 +22,11 @@ inline constexpr std::size_t kMaxCommandLine = 64 * 1024;
 
 /// Reads `line` (without its line end; a "\r" at its end is ignored) as a command: {"command":
 /// "stop"}, {"command":"pause"}, {"command":"resume"}, {"command":"step","ms":<1 to kMaxMillis>},
-/// {"command":"speed","value":<a speed, parse_speed()>}, each with or without "id":<0 to
-/// kMaxCommandId> (other keys are ignored). A line that is not accepted has its `reason`. Only the form
-/// is read: whether the command can be done now is TimeCommands' part. Empty for a line of white
-/// space only (it is skipped).
+/// {"command":"run_until","at_ms":<0 to kMaxMillis>}, {"command":"speed","value":<a speed,
+/// parse_speed()>}, each with or without "id":<0 to kMaxCommandId>. Unknown keys (including
+/// serve-only keys such as "run" and "force") are rejected with `invalid-argument`. A line that is
+/// not accepted has its `reason`. Only the form is read: whether the command can be done now is
+/// TimeCommands' part. Empty for a line of white space only (it is skipped).
 [[nodiscard]] std::optional<runner::Command> parse_command(std::string_view line);
 
 /// A line of standard input as serve reads it: the command, and what serve adds to it.
@@ -53,8 +54,9 @@ struct ServeCommand
 
 /// Reads `line` as serve does: as parse_command(), plus {"command":"run"} (with optional
 /// "request"/"intent" and "timeline"), {"command":"prepare"} (with optional "variant",
-/// "disable", "enable", "manual"; rejects "config"), {"command":"status"}, {"command":"stop"}
-/// with optional boolean "force", and "run" (a non-empty string) on any command.
+/// "disable", "enable", "manual"), {"command":"status"}, {"command":"stop"} with optional boolean
+/// "force", and "run" (a non-empty string) on run-targeted commands (`stop`, `pause`, `resume`,
+/// `step`, `run_until`, `speed`). Unknown keys are rejected with `invalid-argument`.
 /// A line that is not accepted has its `reason` (its "run" too, if it could be read).
 [[nodiscard]] std::optional<ServeCommand> parse_serve_command(std::string_view line);
 

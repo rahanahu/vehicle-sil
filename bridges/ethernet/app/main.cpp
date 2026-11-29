@@ -4,7 +4,7 @@
 // Ethernet network and an Ethernet interface outside SIL Kit (a TAP device, a network interface).
 //
 // Exit codes: 0 stopped normally (Ctrl+C / Ctrl+Break / SIGTERM / console closed) or
-//               --list-interfaces/--describe/--help done,
+//               --list-targets/--describe/--help done,
 //             1 failed while running: the SIL Kit participant stopped or ended on its own (e.g.
 //               connection lost) or the interface stopped working (e.g. removed),
 //             3 setup failed (the backend cannot be used here, the interface, SIL Kit),
@@ -152,7 +152,7 @@ ParticipantRuntime connect_to_registry(const ParticipantRuntimeOptions& options)
 
 int run(const BridgeOptions& options)
 {
-    if (options.list_interfaces)
+    if (options.list_targets)
     {
         std::string list;
         try

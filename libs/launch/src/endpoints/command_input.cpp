@@ -6,10 +6,12 @@
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/control_rules.hpp"
 
+#include <algorithm>
 #include <charconv>
-#include <utility>
+#include <span>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace vehicle_sil::launch {
 
@@ -20,6 +22,55 @@ bool whole_number(const std::string& text, std::int64_t& value)
     const char* const end = text.data() + text.size();
     const auto parsed = std::from_chars(text.data(), end, value);
     return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+std::span<const std::string_view> allowed_keys(std::string_view name, bool single_run)
+{
+    if (single_run)
+    {
+        static constexpr std::string_view kPlain[] = {"command", "id"};
+        static constexpr std::string_view kStep[] = {"command", "id", "ms"};
+        static constexpr std::string_view kRunUntil[] = {"command", "id", "at_ms"};
+        static constexpr std::string_view kSpeed[] = {"command", "id", "value"};
+        if (name == "stop" || name == "pause" || name == "resume") return kPlain;
+        if (name == "step") return kStep;
+        if (name == "run_until") return kRunUntil;
+        if (name == "speed") return kSpeed;
+        return {};
+    }
+    static constexpr std::string_view kRun[] = {"command", "id", "request", "intent", "timeline"};
+    static constexpr std::string_view kPrepare[] = {"command", "id", "variant", "disable", "enable", "manual"};
+    static constexpr std::string_view kStatus[] = {"command", "id"};
+    static constexpr std::string_view kStop[] = {"command", "id", "run", "force"};
+    static constexpr std::string_view kTimePlain[] = {"command", "id", "run"};
+    static constexpr std::string_view kStep[] = {"command", "id", "run", "ms"};
+    static constexpr std::string_view kRunUntil[] = {"command", "id", "run", "at_ms"};
+    static constexpr std::string_view kSpeed[] = {"command", "id", "run", "value"};
+    if (name == "run") return kRun;
+    if (name == "prepare") return kPrepare;
+    if (name == "status") return kStatus;
+    if (name == "stop") return kStop;
+    if (name == "pause" || name == "resume") return kTimePlain;
+    if (name == "step") return kStep;
+    if (name == "run_until") return kRunUntil;
+    if (name == "speed") return kSpeed;
+    return {};
+}
+
+std::string quoted_key_list(std::span<const std::string_view> keys)
+{
+    std::string out;
+    for (const std::string_view key : keys)
+    {
+        if (!out.empty())
+        {
+            out += ", ";
+        }
+        out += '"';
+        out += key;
+        out += '"';
+    }
+    return out;
 }
 
 std::optional<ServeCommand> parse(std::string_view line, bool single_run)
@@ -84,6 +135,11 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
             value = got->first;
             return true;
         };
+        const std::span<const std::string_view> allowed = allowed_keys(*out.name, single_run);
+        const bool allows_run =
+            !single_run &&
+            (allowed.empty() || std::find(allowed.begin(), allowed.end(), "run") != allowed.end());
+        if (allows_run)
         {
             // The run it is for, before anything else: a refusal of it says the run too.
             std::string run;
@@ -116,7 +172,27 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
             }
             out.id = value;
         }
-        if (*out.name == "run" && !single_run)
+        if (allowed.empty())
+        {
+            // The name as far as it is worth showing.
+            const std::string shown = out.name->size() > 64 ? out.name->substr(0, 64) + "..." : *out.name;
+            out.message = "unknown command '" + shown + "': the commands are " +
+                          (!single_run ? "run, prepare, status, " : "") + "stop, pause, resume, step, run_until and speed";
+            out.reason = runner::reason::kUnknownCommand;
+            return serve;
+        }
+        for (auto child = tree.first_child(root); child != ryml::NONE; child = tree.next_sibling(child))
+        {
+            const std::string key = config::detail::to_string(tree.key(child));
+            if (std::find(allowed.begin(), allowed.end(), key) == allowed.end())
+            {
+                const std::string shown = key.size() > 64 ? key.substr(0, 64) + "..." : key;
+                out.message = *out.name + ": unknown key \"" + shown + "\": allowed keys are " + quoted_key_list(allowed);
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+        }
+        if (*out.name == "run")
         {
             bool request_given = false;
             bool timeline_given = false;
@@ -159,15 +235,8 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
                 serve.intent_json = std::move(emitted);
             }
         }
-        else if (*out.name == "prepare" && !single_run)
+        else if (*out.name == "prepare")
         {
-            if (tree.find_child(root, ryml::csubstr("config", 6)) != ryml::NONE)
-            {
-                out.message =
-                    "prepare: \"config\" cannot be changed in serve; start a new serve process for another configuration file";
-                out.reason = runner::reason::kInvalidArgument;
-                return serve;
-            }
             std::string variant;
             bool variant_given = false;
             if (!text("variant", variant, variant_given))
@@ -210,7 +279,7 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
                 }
             }
         }
-        else if (*out.name == "stop")
+        else if (*out.name == "stop" && !single_run)
         {
             if (tree.find_child(root, ryml::csubstr("force", 5)) != ryml::NONE)
             {
@@ -269,18 +338,6 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
     {
         out.message = "the line is not valid JSON: " + kExpected;
         out.reason = runner::reason::kInvalidCommand;
-        return serve;
-    }
-    static constexpr std::string_view kNames[] = {"stop", "pause", "resume", "step", "run_until", "speed"};
-    static constexpr std::string_view kServeNames[] = {"run", "prepare", "status"};
-    if (std::find(std::begin(kNames), std::end(kNames), *out.name) == std::end(kNames) &&
-        (single_run || std::find(std::begin(kServeNames), std::end(kServeNames), *out.name) == std::end(kServeNames)))
-    {
-        // The name as far as it is worth showing.
-        const std::string shown = out.name->size() > 64 ? out.name->substr(0, 64) + "..." : *out.name;
-        out.message = "unknown command '" + shown + "': the commands are " +
-                      (!single_run ? "run, prepare, status, " : "") + "stop, pause, resume, step, run_until and speed";
-        out.reason = runner::reason::kUnknownCommand;
         return serve;
     }
     runner::Command accepted = runner::Command::make(std::move(*out.name), out.id);

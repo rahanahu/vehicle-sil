@@ -24,7 +24,7 @@ std::uint64_t parse_unsigned(std::string_view key, std::string_view text, std::u
 std::string bridge_usage()
 {
     return "usage:\n"
-           "  vehicle_sil_vector_xl_bridge --list-channels [--json]\n"
+           "  vehicle_sil_vector_xl_bridge --list-targets [--json]\n"
            "  vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name>\n"
            "                               --xl-target <virtual|physical> --xl-channel <n> [options]\n"
            "  vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|physical>\n"
@@ -33,20 +33,19 @@ std::string bridge_usage()
            "Forwards classic CAN frames in both directions between a SIL Kit CAN network and a\n"
            "Vector XL CAN channel until Ctrl+C.\n"
            "\n"
-           "  --list-channels          print the CAN channels the XL driver offers and exit\n"
-           "  --json                   with --list-channels: write the list as JSON to stdout (for programs)\n"
+           "  --list-targets           print the CAN channels the XL driver offers and exit\n"
+           "  --json                   with --list-targets: write the list as JSON to stdout (for programs)\n"
            "  --describe               write what the bridge is (its name and network) as JSON to stdout,\n"
            "                           as an ecu_main executable does for vehicle_sil_launch, and exit\n"
            "                           without opening the XL driver or joining SIL Kit\n"
            "  --registry-uri <uri>     SIL Kit registry\n"
            "  --name <name>            SIL Kit participant name (VectorXlBridge)\n"
-           "  --participant <name>     the same as --name\n"
            "  --start-timeout-ms <ms>  how long to wait for the participant to run in SIL Kit (15000)\n"
            "  --stats-every-ms <ms>    also print the statistics line while running, at this interval\n"
            "                           where it changed, 100..3600000 (without it: once, when stopping)\n"
            "  --network <name>         SIL Kit CAN network (no default)\n"
            "  --xl-target <target>     virtual: Vector Virtual CAN, physical: CAN hardware (CANcase, VN16xx)\n"
-           "  --xl-channel <n>         1-based channel number within the target, see --list-channels\n"
+           "  --xl-channel <n>         1-based channel number within the target, see --list-targets\n"
            "  --bitrate <bit/s>        configure the XL channel bit rate, 15000..1000000 (needs init access);\n"
            "                           without it the channel keeps its configuration\n"
            "  --rx-queue-size <n>      XL receive queue size in events, power of two, 16..32768 (16384)\n"
@@ -67,7 +66,6 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
     BridgeOptions options;
     bool haveTarget = false;
     bool haveChannel = false;
-    std::string_view named; // "name" or "participant", whichever was given
 
     for (std::size_t i = 0; i < args.size(); ++i)
     {
@@ -77,9 +75,9 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
             options.help = true;
             return options;
         }
-        if (arg == "--list-channels")
+        if (arg == "--list-targets")
         {
-            options.list_channels = true;
+            options.list_targets = true;
             continue;
         }
         if (arg == "--describe")
@@ -102,6 +100,14 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
             throw BridgeUsageError("unexpected argument: " + std::string(arg));
         }
         const std::string_view key = arg.substr(2);
+        const bool known = key == "registry-uri" || key == "name" || key == "start-timeout-ms" ||
+                           key == "stats-every-ms" || key == "network" || key == "xl-target" ||
+                           key == "xl-channel" || key == "bitrate" || key == "rx-queue-size" ||
+                           key == "bus-off-restart-ms" || key == "tx-timeout-ms";
+        if (!known)
+        {
+            throw BridgeUsageError("unknown option: " + std::string(arg));
+        }
         if (i + 1 >= args.size())
         {
             throw BridgeUsageError("missing value for " + std::string(arg));
@@ -112,13 +118,8 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
         {
             options.registry_uri = value;
         }
-        else if (key == "participant" || key == "name")
+        else if (key == "name")
         {
-            if (!named.empty() && named != key)
-            {
-                throw BridgeUsageError("--name and --participant are the same option: give one of them");
-            }
-            named = key;
             options.participant = value;
         }
         else if (key == "start-timeout-ms")
@@ -210,15 +211,15 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
         }
     }
 
-    if (options.json && !options.list_channels)
+    if (options.json && !options.list_targets)
     {
-        throw BridgeUsageError("--json is for --list-channels: it writes the list as JSON");
+        throw BridgeUsageError("--json is for --list-targets: it writes the list as JSON");
     }
-    if (options.list_channels)
+    if (options.list_targets)
     {
         if (options.describe)
         {
-            throw BridgeUsageError("--describe and --list-channels exclude each other: give one of them");
+            throw BridgeUsageError("--describe and --list-targets exclude each other: give one of them");
         }
         return options;
     }
@@ -232,11 +233,11 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
     }
     if (!haveChannel)
     {
-        throw BridgeUsageError("missing --xl-channel (see --list-channels)");
+        throw BridgeUsageError("missing --xl-channel (see --list-targets)");
     }
     if (options.participant.empty())
     {
-        throw BridgeUsageError("--" + std::string(named) + " must not be empty");
+        throw BridgeUsageError("--name must not be empty");
     }
     if (options.network.empty())
     {

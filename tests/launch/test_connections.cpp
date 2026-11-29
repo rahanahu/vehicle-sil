@@ -61,7 +61,7 @@ const std::string kCanList = R"({"vehicle_sil_targets": 1, "tool": "vehicle_sil_
 DescribeRun run(std::optional<int> code, std::string out = "", std::string err = "")
 {
     DescribeRun r;
-    r.command_text = "vehicle_sil_ethernet_bridge --list-interfaces --json";
+    r.command_text = "vehicle_sil_ethernet_bridge --list-targets --json";
     r.exit_code = code;
     r.standard_output = std::move(out);
     r.standard_error = std::move(err);
@@ -121,9 +121,9 @@ struct FakeTools
 TEST_CASE(connections_list_arguments_of_each_kind)
 {
     CHECK(list_arguments(NetworkKind::Ethernet, "tap") ==
-          std::vector<std::string>({"--list-interfaces", "--backend", "tap", "--json"}));
-    CHECK(list_arguments(NetworkKind::Can, "socketcan") == std::vector<std::string>({"--list-channels", "--json"}));
-    CHECK(list_arguments(NetworkKind::Can, "xl") == std::vector<std::string>({"--list-channels", "--json"}));
+          std::vector<std::string>({"--list-targets", "--backend", "tap", "--json"}));
+    CHECK(list_arguments(NetworkKind::Can, "socketcan") == std::vector<std::string>({"--list-targets", "--json"}));
+    CHECK(list_arguments(NetworkKind::Can, "xl") == std::vector<std::string>({"--list-targets", "--json"}));
     CHECK(list_arguments(NetworkKind::Lin, "").empty());
 }
 
@@ -269,23 +269,23 @@ TEST_CASE(connections_make_a_list_for_a_bridge_that_gives_none)
     DescribeRun notStarted = run(std::nullopt);
     notStarted.start_error = "Permission denied";
     check_text(error_of(interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge", notStarted)),
-               "tool-cannot-start: vehicle_sil_ethernet_bridge --list-interfaces --json could not be started (Permission "
+               "tool-cannot-start: vehicle_sil_ethernet_bridge --list-targets --json could not be started (Permission "
                "denied): check that the bridge runs on this computer");
     check_text(error_of(interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge", run(std::nullopt))),
-               "tool-timeout: vehicle_sil_ethernet_bridge --list-interfaces --json did not end within 30000 ms, so it was "
+               "tool-timeout: vehicle_sil_ethernet_bridge --list-targets --json did not end within 30000 ms, so it was "
                "stopped: run that command yourself to see what it waits for");
     // Windows did not start it: its DLL (the same words as the check's).
     DescribeRun dll = run(static_cast<int>(0xC0000135u));
-    dll.command_text = "vehicle_sil_vector_xl_bridge --list-channels --json";
+    dll.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
     check_text(error_of(interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge", dll)),
-               "tool-cannot-start: vehicle_sil_vector_xl_bridge --list-channels --json could not start (exit status "
+               "tool-cannot-start: vehicle_sil_vector_xl_bridge --list-targets --json could not start (exit status "
                "0xC0000135): Windows did not find a DLL that it needs: vehicle_sil_vector_xl_bridge needs vxlapi64.dll of the "
                "Vector XL Driver Library: install the library, or put vxlapi64.dll next to the bridge; for another DLL, "
                "check DLLs next to the executable first and match the build toolchain (call "
                "vehicle_sil_copy_runtime_dlls(<target>) in CMake or do a clean rebuild), or put the matching DLL next to the "
                "executable or on PATH (inspect imports with ldd in MSYS2; where.exe <dll> only lists PATH candidates)");
     check_text(error_of(interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge", run(static_cast<int>(0xC0000139u)))),
-               "tool-cannot-start: vehicle_sil_ethernet_bridge --list-interfaces --json could not start (exit status "
+               "tool-cannot-start: vehicle_sil_ethernet_bridge --list-targets --json could not start (exit status "
                "0xC0000139): a DLL that it needs is of another version (a function in it is missing): check DLLs next to the "
                "executable first and match the build toolchain (call vehicle_sil_copy_runtime_dlls(<target>) in CMake or do "
                "a clean rebuild), or put the matching DLL next to the executable or on PATH (inspect imports with ldd in "
@@ -293,14 +293,14 @@ TEST_CASE(connections_make_a_list_for_a_bridge_that_gives_none)
     // A bridge of before the lists as JSON: its own line says why.
     const TargetList old = interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge",
                                           run(4, "", "[eth-bridge] error: unknown option --json\nusage: ...\n"));
-    check_text(error_of(old), "tool-bad-output: vehicle_sil_ethernet_bridge --list-interfaces --json wrote no list that "
+    check_text(error_of(old), "tool-bad-output: vehicle_sil_ethernet_bridge --list-targets --json wrote no list that "
                               "vehicle_sil_launch reads (the output is empty), and ended with exit code 4; it wrote: "
                               "[eth-bridge] error: unknown option --json: use the bridge built with the vehicle-sil of this "
                               "vehicle_sil_launch");
     DescribeRun killed = run(137, "{\"vehicle_sil_targets\": 1, \"tar");
     killed.signal = 9;
     const std::string cut = error_of(interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge", killed));
-    CHECK(cut.rfind("tool-bad-output: vehicle_sil_ethernet_bridge --list-interfaces --json wrote no list that "
+    CHECK(cut.rfind("tool-bad-output: vehicle_sil_ethernet_bridge --list-targets --json wrote no list that "
                     "vehicle_sil_launch reads (the output is not valid JSON (line ",
                     0) == 0);
     CHECK(cut.find("), and was ended by signal 9: use the bridge built with") != std::string::npos);
@@ -322,7 +322,7 @@ TEST_CASE(connections_ask_each_bridge_once_and_list_every_network)
     fake.lists["vehicle_sil_ethernet_bridge"] = kEthernetList;
     fake.found = {"vehicle_sil_ethernet_bridge"};
     const std::vector<NetworkConnections> all = connections_of(config, std::nullopt, fake.tools());
-    CHECK(fake.asked == std::vector<std::string>{"vehicle_sil_ethernet_bridge --list-interfaces --backend npcap --json"});
+    CHECK(fake.asked == std::vector<std::string>{"vehicle_sil_ethernet_bridge --list-targets --backend npcap --json"});
     CHECK(all.size() == 5);
     check_text(all[0].name + "|" + all[0].tool + "|" + all[0].backend + "|" + all[0].tool_path.generic_string(),
                "ETH_A|vehicle_sil_ethernet_bridge|npcap|/bin/vehicle_sil_ethernet_bridge");
@@ -345,9 +345,9 @@ TEST_CASE(connections_ask_each_bridge_once_and_list_every_network)
     linux_.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_socketcan_bridge", kCanList}};
     linux_.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_socketcan_bridge"};
     const std::vector<NetworkConnections> here = connections_of(config, std::nullopt, linux_.tools());
-    const std::vector<std::string> expected{"vehicle_sil_ethernet_bridge --list-interfaces --backend packet --json",
-                                            "vehicle_sil_ethernet_bridge --list-interfaces --backend tap --json",
-                                            "vehicle_sil_socketcan_bridge --list-channels --json"};
+    const std::vector<std::string> expected{"vehicle_sil_ethernet_bridge --list-targets --backend packet --json",
+                                            "vehicle_sil_ethernet_bridge --list-targets --backend tap --json",
+                                            "vehicle_sil_socketcan_bridge --list-targets --json"};
     CHECK(linux_.asked == expected);
     // ETH_A (packet, tap), CAN1 (socketcan), BODY_LIN, ETH_B (packet, tap), BROKEN.
     CHECK(here.size() == 7);
@@ -368,7 +368,7 @@ TEST_CASE(connections_ask_each_bridge_once_and_list_every_network)
     one.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}, {"vehicle_sil_vector_xl_bridge", kCanList}};
     one.found = {"vehicle_sil_ethernet_bridge", "vehicle_sil_vector_xl_bridge"};
     const std::vector<NetworkConnections> can = connections_of(config, std::string("CAN1"), one.tools());
-    CHECK(one.asked == std::vector<std::string>{"vehicle_sil_vector_xl_bridge --list-channels --json"});
+    CHECK(one.asked == std::vector<std::string>{"vehicle_sil_vector_xl_bridge --list-targets --json"});
     CHECK(can.size() == 1 && can[0].name == "CAN1" && can[0].list && can[0].list->targets.size() == 1);
     CHECK(connections_of(config, std::string("BODY_LIN"), one.tools()).size() == 1);
     CHECK(one.asked.size() == 1);
@@ -757,8 +757,8 @@ TEST_CASE(connections_cli_connect_without_request_uses_null_file_and_cli_advice)
     CHECK(ok.exit_code() == 0);
     CHECK(ok.per_network.size() == 2); // packet and tap for ETH only
     const std::vector<std::string> expectedEth{
-        "vehicle_sil_ethernet_bridge --list-interfaces --backend packet --json",
-        "vehicle_sil_ethernet_bridge --list-interfaces --backend tap --json"};
+        "vehicle_sil_ethernet_bridge --list-targets --backend packet --json",
+        "vehicle_sil_ethernet_bridge --list-targets --backend tap --json"};
     CHECK(fake.asked == expectedEth);
     const std::string okText = format_connections_text(ok);
     CHECK(has(okText, "  requested: --connect \"ETH=vEthernet (A)\"  usable\n"));
@@ -878,7 +878,7 @@ TEST_CASE(connections_cli_connect_overrides_request_and_none_skips_bridge)
         opt.connect = {{"ETH", "none"}};
         const ConnectionsReport rep = list_connections_for(config, "simulation.yaml", opt, fake.tools());
         CHECK(rep.exit_code() == 0);
-        CHECK(fake.asked == std::vector<std::string>{"vehicle_sil_vector_xl_bridge --list-channels --json"});
+        CHECK(fake.asked == std::vector<std::string>{"vehicle_sil_vector_xl_bridge --list-targets --json"});
         CHECK(rep.per_network.size() == 1 && rep.per_network[0].name == "CAN1");
         CHECK(rep.request && rep.request->connect.size() == 1 && rep.request->connect[0].network == "CAN1");
     }

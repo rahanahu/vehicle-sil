@@ -148,7 +148,6 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
             {
                 const auto role = read_role(child, prefix, who);
                 participant.role = role.value_or(ParticipantRole::Ecu);
-                participant.role_written = role.has_value();
             }
             else if (key == "variables")
             {

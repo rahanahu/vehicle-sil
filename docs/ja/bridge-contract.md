@@ -34,13 +34,13 @@ flowchart LR
 | 引数 | いつ | 意味 |
 |---|---|---|
 | `--network <name>` | `--connect` | ブリッジがつなぐ SIL Kit のネットワークです。`role: bridge` の participant には、ランチャーは足しません。`command` に書きます。 |
-| `--name <name>` | `--describe` と実行 | participant の名前です。`--connect` では `bridge.<network>`、`role: bridge` の participant ではファイルに書いた名前です。`--participant <name>` も同じです（どちらか一方を指定します）。 |
+| `--name <name>` | `--describe` と実行 | participant の名前です。`--connect` では `bridge.<network>`、`role: bridge` の participant ではファイルに書いた名前です。 |
 | `--registry-uri <uri>` | 実行 | SIL Kit の registry です。`--describe` と一覧には要りません。 |
 | `--start-timeout-ms <ms>` | 実行 | `start()` が participant の Running を待つ時間です（1 から 10^12、既定 15000）。過ぎると、ブリッジは終了コード 3 で、`FAIL setup: SIL Kit lifecycle of '<name>' did not reach Running within <ms> ms, state: <状態>` の行を出して終わります。「[実行中の participant の状態](#実行中の-participant-の状態)」の 15000 ms とは別で、そちらは固定です。 |
 | `--stats-every-ms <ms>` | `--connect` の実行（1000） | 動いている間も統計の行を出します（100 から 3600000）。「[統計の行](#統計の行)」。 |
 | `--describe` | `check` | ブリッジが何かを書いて終わります。「[`--describe`](#--describe)」。 |
-| `--list-interfaces --backend <backend> --json` | `connections`、Ethernet | デバイスの一覧です。手で動かすときの `--backend` は省略できます。省略すると OS の既定（Linux は `packet`、Windows は `npcap`）になります。ランチャーは必ず付けます。 |
-| `--list-channels --json` | `connections`、CAN | デバイスの一覧です。 |
+| `--list-targets --backend <backend> --json` | `connections`、Ethernet | デバイスの一覧です。手で動かすときの `--backend` は省略できます。省略すると OS の既定（Linux は `packet`、Windows は `npcap`）になります。ランチャーは必ず付けます。 |
+| `--list-targets --json` | `connections`、CAN | デバイスの一覧です。 |
 | デバイスを決める引数 | `--connect` | どのデバイスを開くかです。ブリッジごとに下の表のとおりです。各ブリッジのページと「[ランチャーがブリッジに渡す引数](simulation-config.md#--connect)」にもあります。 |
 
 `--connect` が、`--network <name>` に続けて各ブリッジに渡すデバイスの引数です。
@@ -93,7 +93,7 @@ flowchart LR
 
 ## デバイスの一覧
 
-`--list-interfaces`（Ethernet）と `--list-channels`（CAN）は、ブリッジが開けるデバイスを出して終わります。`--json` がなければ、文は人が読むためのもので、形が変わることがあります。`--json` を付けると、プログラムのために、1 つの JSON のオブジェクトを UTF-8 で標準出力に書き、最後に改行を付けます。`vehicle_sil_launch connections` がこの一覧を読みます（simulation-run.md の「[つなげる先の一覧](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)」）。`--request <file>` や `--connect <network>=<target>` を付けると、要求した先がこの一覧にあり、使えるかも答えます。
+`--list-targets` は、ブリッジが開けるデバイスを出して終わります。`--json` がなければ、文は人が読むためのもので、形が変わることがあります。`--json` を付けると、プログラムのために、1 つの JSON のオブジェクトを UTF-8 で標準出力に書き、最後に改行を付けます。`vehicle_sil_launch connections` がこの一覧を読みます（simulation-run.md の「[つなげる先の一覧](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)」）。`--request <file>` や `--connect <network>=<target>` を付けると、要求した先がこの一覧にあり、使えるかも答えます。
 
 ```json
 {
@@ -148,7 +148,7 @@ flowchart LR
 
 | 終了コード | 意味 |
 |---|---|
-| 0 | 止める要求（Ctrl+C、Ctrl+Break、SIGTERM、Windows ではコンソールのウィンドウを閉じたとき）による終了です。`--list-*`、`--describe`、`--help` が終わったときも 0 です。 |
+| 0 | 止める要求（Ctrl+C、Ctrl+Break、SIGTERM、Windows ではコンソールのウィンドウを閉じたとき）による終了です。`--list-targets`、`--describe`、`--help` が終わったときも 0 です。 |
 | 1 | 実行中の失敗です。 |
 | 3 | 準備の失敗です。 |
 | 4 | 引数のエラーです。 |
@@ -397,7 +397,7 @@ participants:
 | `check` | `--describe --name MyBridge` |
 | `run` | `--name MyBridge --registry-uri <URI> --start-timeout-ms <ms>` |
 
-- `command` に `--network <name>` を書きます。ランチャーは足しません。`--name`、`--participant`、`--registry-uri` は書きません。ランチャーが足します（この `command` の `{registry_uri}` と `{name}` はエラーです）。URI は本当のものです。ファイルの `registry_uri` のポートが 0 でも、実行が選んだポートに置き換わっています。
+- `command` に `--network <name>` を書きます。ランチャーは足しません。`--name`、`--registry-uri` は書きません。ランチャーが足します（この `command` の `{registry_uri}` と `{name}` はエラーです）。URI は本当のものです。ファイルの `registry_uri` のポートが 0 でも、実行が選んだポートに置き換わっています。
 - `--start-timeout-ms` は `start_timeout_ms` + `stop_timeout_ms` + 10000 です（最大 10^12）。ランチャーより先にブリッジが諦めないようにするためです。`--stats-every-ms` は足しません。
 - `check` は `--describe` を実行します。引数のエラー（終了コード 4）は、ブリッジの文を添えて `describe-failed` と報告します。`check` は出力から、ブリッジがどのネットワークを運ぶかを知ります（simulation-config.md の「[テスト用の participant とブリッジ（`role`）](simulation-config.md#テスト用の-participant-とブリッジrole)」）。ブリッジには自分の MAC アドレスがないので、注意 `ethernet-mac-unknown` の原因にはなりません。
 - `required: false`: シミュレーションはブリッジを待たず、実行が終わるとランチャーがブリッジに止める要求を送ります（上）。ブリッジが加わる前に送ったフレームについては、bridges.md の「[起動の順序](bridges.md#起動の順序)」を見てください。

@@ -52,7 +52,7 @@ TEST_CASE(options_minimal_tap_bridge_passes_every_frame)
 {
     const auto o = parse(with({}));
     CHECK(!o.help);
-    CHECK(!o.list_interfaces);
+    CHECK(!o.list_targets);
     CHECK_TEXT(o.registry_uri, "silkit://127.0.0.1:8500");
     CHECK_TEXT(o.network, "ETH1");
     CHECK_TEXT(o.participant, "EthernetBridge");
@@ -70,7 +70,7 @@ TEST_CASE(options_minimal_tap_bridge_passes_every_frame)
 
 TEST_CASE(options_every_option)
 {
-    const auto o = parse(with({"--participant", "Gateway", "--ethertype", "0x88B5,0x0800", "--ethertype", "0x0806",
+    const auto o = parse(with({"--name", "Gateway", "--ethertype", "0x88B5,0x0800", "--ethertype", "0x0806",
                                "--src-mac", "02:00:00:00:00:01,02-00-00-00-00-02", "--vlan-tpid", "0x9100",
                                "--max-frame-bytes", "9018", "--mac-table-size", "4096", "--no-mac-guard",
                                "--promiscuous"},
@@ -91,14 +91,14 @@ TEST_CASE(options_every_option)
     CHECK(parse(with({"--tap-create"})).tap_create);
 }
 
-TEST_CASE(options_help_and_list_interfaces_need_nothing_else)
+TEST_CASE(options_help_and_list_targets_need_nothing_else)
 {
     CHECK(parse({"--help"}).help);
     CHECK(parse({"--network", "ETH1", "-h"}).help);
-    const auto list = parse({"--list-interfaces"});
-    CHECK(list.list_interfaces);
+    const auto list = parse({"--list-targets"});
+    CHECK(list.list_targets);
     CHECK(!list.backend.has_value());
-    CHECK(parse({"--list-interfaces", "--backend", "pcap"}).backend == Backend::Pcap);
+    CHECK(parse({"--list-targets", "--backend", "pcap"}).backend == Backend::Pcap);
     CHECK(bridge_usage().find("--ethertype <hex>,...") != std::string::npos);
 }
 
@@ -136,8 +136,8 @@ TEST_CASE(options_missing_required_values)
     CHECK_TEXT(usage_error({"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--interface", "vsil0"}),
                "missing --backend: choose tap, packet, npcap or pcap");
     CHECK_TEXT(usage_error({"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--backend", "tap"}),
-               "missing --interface: name the interface to bridge (run --list-interfaces to see them)");
-    CHECK_TEXT(usage_error(with({"--participant", ""})), "--participant must not be empty");
+               "missing --interface: name the interface to bridge (run --list-targets to see them)");
+    CHECK_TEXT(usage_error(with({"--name", ""})), "--name must not be empty");
     CHECK_TEXT(usage_error(with({"--interface"})), "missing value for --interface");
 }
 
@@ -180,15 +180,14 @@ TEST_CASE(options_combinations_that_do_not_apply)
 TEST_CASE(options_unknown_and_unexpected_arguments)
 {
     CHECK_TEXT(usage_error(with({"--xl-channel", "1"})), "unknown option: --xl-channel (see --help)");
+    CHECK_TEXT(usage_error(with({"--participant", "EthBridge"})), "unknown option: --participant (see --help)");
+    CHECK_TEXT(usage_error({"--list-interfaces"}), "unknown option: --list-interfaces (see --help)");
     CHECK_TEXT(usage_error(with({"eth0"})), "unexpected argument: eth0 (options start with --; see --help)");
 }
 
-TEST_CASE(options_name_is_the_participant_name_and_participant_the_same_option)
+TEST_CASE(options_name_is_the_participant_name)
 {
     CHECK_TEXT(parse(with({"--name", "EthBridge"})).participant, "EthBridge");
-    CHECK_TEXT(parse(with({"--participant", "EthBridge"})).participant, "EthBridge");
-    CHECK_TEXT(usage_error(with({"--name", "A", "--participant", "B"})),
-               "--name and --participant are the same option: give one of them");
     CHECK_TEXT(usage_error(with({"--name", ""})), "--name must not be empty");
 }
 
@@ -234,8 +233,8 @@ TEST_CASE(options_describe_needs_no_registry_and_checks_the_rest_as_a_run_does)
                "bridge never joins a network by mistake)");
     CHECK_TEXT(usage_error({"--describe", "--network", "ETH1", "--backend", "packet", "--interface", "eth0"}),
                "--backend packet sends to a real adapter: say what may pass with --ethertype, --src-mac or --all-frames.");
-    CHECK_TEXT(usage_error({"--describe", "--list-interfaces"}),
-               "--describe and --list-interfaces exclude each other: give one of them");
+    CHECK_TEXT(usage_error({"--describe", "--list-targets"}),
+               "--describe and --list-targets exclude each other: give one of them");
 }
 
 TEST_CASE(options_promiscuous_mode_is_auto_unless_one_option_says_otherwise)
@@ -257,26 +256,26 @@ TEST_CASE(options_promiscuous_mode_is_auto_unless_one_option_says_otherwise)
     CHECK(parse(with({})).backend == Backend::Tap);
 }
 
-TEST_CASE(options_json_is_for_list_interfaces_only)
+TEST_CASE(options_json_is_for_list_targets_only)
 {
-    const auto list = parse({"--list-interfaces", "--json"}, Backend::Packet);
-    CHECK(list.list_interfaces);
+    const auto list = parse({"--list-targets", "--json"}, Backend::Packet);
+    CHECK(list.list_targets);
     CHECK(list.json);
-    CHECK(!parse({"--list-interfaces"}).json);
-    const std::string message = "--json is for --list-interfaces: it writes the list as JSON";
+    CHECK(!parse({"--list-targets"}).json);
+    const std::string message = "--json is for --list-targets: it writes the list as JSON";
     CHECK_TEXT(usage_error({"--json"}, Backend::Packet), message);
     CHECK_TEXT(usage_error(with({"--json"})), message);
     CHECK_TEXT(usage_error({"--describe", "--network", "ETH1", "--backend", "tap", "--interface", "vsil0", "--json"}), message);
-    CHECK(bridge_usage().find("--list-interfaces [--backend <backend>] [--json]") != std::string::npos);
+    CHECK(bridge_usage().find("--list-targets [--backend <backend>] [--json]") != std::string::npos);
 }
 
 TEST_CASE(options_without_backend_take_the_default_of_the_executable)
 {
     // The executable gives its default (bridges/ethernet/app/pcap_library.cpp); any backend can be
     // given here, so the default of Windows is tested on Linux too.
-    CHECK(parse({"--list-interfaces"}, Backend::Npcap).backend == Backend::Npcap);
-    CHECK(parse({"--list-interfaces"}, Backend::Packet).backend == Backend::Packet);
-    CHECK(parse({"--list-interfaces", "--backend", "pcap"}, Backend::Npcap).backend == Backend::Pcap);
+    CHECK(parse({"--list-targets"}, Backend::Npcap).backend == Backend::Npcap);
+    CHECK(parse({"--list-targets"}, Backend::Packet).backend == Backend::Packet);
+    CHECK(parse({"--list-targets", "--backend", "pcap"}, Backend::Npcap).backend == Backend::Pcap);
     const Args run = {"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--interface", "Ethernet 2",
                       "--ethertype", "0x88b5"};
     CHECK(parse(run, Backend::Npcap).backend == Backend::Npcap);

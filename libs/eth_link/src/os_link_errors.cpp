@@ -49,13 +49,13 @@ LinkError bad_interface_name(std::string_view name)
 {
     return {LinkErrorKind::NoSuchInterface, "interface name " + quoted(name) + " cannot be used: Linux interface names have 1 to " +
                                                 std::to_string(kMaxInterfaceNameBytes) +
-                                                " characters. Give the name as --list-interfaces prints it."};
+                                                " characters. Give the name as --list-targets prints it."};
 }
 
 LinkError no_packet_interface(std::string_view name, std::span<const std::string> names)
 {
     return {LinkErrorKind::NoSuchInterface, "no interface " + quoted(name) + " for --backend packet. Interfaces here: " +
-                                                join_names(names) + " (run --list-interfaces)."};
+                                                join_names(names) + " (run --list-targets)."};
 }
 
 LinkError no_tap_device(std::string_view name, std::span<const std::string> names)
@@ -70,7 +70,7 @@ LinkError not_ethernet(std::string_view name, unsigned link_type)
 {
     return {LinkErrorKind::NotEthernet, "interface " + quoted(name) + " is not Ethernet (link type " + std::to_string(link_type) +
                                             "): --backend packet carries Ethernet frames only. Choose an Ethernet "
-                                            "interface (run --list-interfaces)."};
+                                            "interface (run --list-targets)."};
 }
 
 LinkError packet_open_failed(std::string_view name, int error, std::string_view step, std::string_view executable)

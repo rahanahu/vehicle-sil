@@ -219,7 +219,6 @@ std::optional<std::string> describe_problem(const NetworkConfig& network, const 
         ParticipantConfig entry;
         entry.name = participant;
         entry.role = ParticipantRole::Bridge;
-        entry.role_written = true;
         std::vector<std::string> on;
         bool found = false;
         for (const SeenNetwork& seen : SeenEcu(entry, ecu).seen_networks())

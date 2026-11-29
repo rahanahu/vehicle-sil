@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// --list-interfaces --json: the JSON that vehicle_sil_launch and the GUI read, made from lists
+// --list-targets --json: the JSON that vehicle_sil_launch and the GUI read, made from lists
 // given by hand (the devices of a pcap library, the interfaces of the OS) and from errors.
 #include "check_text.hpp"
 #include "test_harness.hpp"

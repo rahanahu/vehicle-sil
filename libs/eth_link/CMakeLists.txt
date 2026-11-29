@@ -29,7 +29,7 @@ else()
   target_sources(vehicle_sil_eth_link PRIVATE src/os_links_none.cpp)
 endif()
 if(WIN32)
-  # iphlpapi: the names of the network connections for --list-interfaces and --interface.
+  # iphlpapi: the names of the network connections for --list-targets and --interface.
   target_sources(vehicle_sil_eth_link PRIVATE src/pcap/pcap_loader_win.cpp)
   target_link_libraries(vehicle_sil_eth_link PRIVATE iphlpapi)
 else()

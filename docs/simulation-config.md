@@ -476,16 +476,13 @@ passed: 0 errors, 0 warnings, 1 note
 
 If a `role: test` participant reports a J1939 node in its `--describe` output and is on a network that may have a bridge, the check reports the warning `test-participant-talks-on-bridged-network`.
 
-The check treats these participants as bridges:
+The check treats only explicit `role: bridge` participants (and networks connected with `--connect`) as bridges:
 
-| Configuration file | Treated as a bridge |
+| Participant | Treated as a bridge |
 |---|---|
-| Has a `role: bridge` participant | Only that participant. |
 | `role: bridge` with `describe: true` | The check assumes that it relays only the networks in its `--describe` output. |
 | `role: bridge` with `describe: false` | The check cannot tell which networks it relays, so it assumes that it may relay any network. |
-| Has no `role: bridge` participant | The check treats each `describe: false` participant without `role` as "may be a bridge" (the warning text makes the same distinction). |
-
-If you write `role: ecu` or `role: test` for a tool that is not a bridge, the check no longer treats it as a possible bridge.
+| Any other participant (including `describe: false` without `role: bridge`) | Not treated as a bridge. |
 
 The bridges of this repository (`vehicle_sil_ethernet_bridge`, `vehicle_sil_vector_xl_bridge`) answer `--describe` and take the arguments that `run` adds, so you write them with `describe: true` (the default) and `required: false`. Their `--describe` reports the network of `--network`, so the check knows what they relay:
 
@@ -976,7 +973,7 @@ The usage above shows which commands accept each option. The Condition column of
 | `--manual <name>` | | You start participant `<name>` yourself (same as `manual: true`; can be repeated). |
 | `--` | | Everything after it is the file name (for names that start with `-`). |
 | `--help`, `-h` | | Writes top-level or per-command usage to stdout and exits with 0 (before `--`). |
-| `--version` | | Same as `version` (top-level `--version [--json]` or after `<command>`, before `--`). |
+| `--version` | | Same as `version` (top-level `--version [--json]` only). |
 
 Notes on individual options:
 

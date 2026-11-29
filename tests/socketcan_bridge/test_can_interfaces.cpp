@@ -304,7 +304,7 @@ TEST_CASE(check_warns_where_the_kernel_never_restarts_after_bus_off)
 TEST_CASE(missing_interface_names_the_ones_there_are)
 {
     CHECK(missing_interface_message("can9", {vcan(), adapter(250000)}) ==
-          "there is no CAN interface 'can9' on this computer; there are: vcan0 can0 (--list-channels tells more)");
+          "there is no CAN interface 'can9' on this computer; there are: vcan0 can0 (--list-targets tells more)");
     CHECK(contains(missing_interface_message("can9", {}), "sudo modprobe vcan"));
 }
 

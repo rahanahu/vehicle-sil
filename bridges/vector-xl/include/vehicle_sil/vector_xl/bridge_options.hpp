@@ -27,15 +27,15 @@ inline constexpr std::uint64_t kMaxStatisticsIntervalMs = 3'600'000;
 struct BridgeOptions
 {
     bool help = false;
-    bool list_channels = false;
-    /// --json (with --list-channels only): write the list as JSON (channels_json()).
+    bool list_targets = false;
+    /// --json (with --list-targets only): write the list as JSON (channels_json()).
     bool json = false;
     /// --describe: write the bridge's description and exit, without the XL driver or SIL Kit;
     /// --registry-uri is not needed.
     bool describe = false;
 
     std::string registry_uri;
-    /// --name, or --participant (the same option).
+    /// --name: SIL Kit participant name.
     std::string participant = "VectorXlBridge";
     /// --start-timeout-ms: how long ParticipantRuntime::start() waits for Running.
     std::chrono::milliseconds start_timeout = kDefaultStartTimeout;

@@ -6,7 +6,7 @@
 // No SIL Kit.
 //
 // The messages of the LinkError name the options of vehicle_sil_ethernet_bridge where an option
-// is the fix (--list-interfaces, --backend).
+// is the fix (--list-targets, --backend).
 #pragma once
 
 #include "vehicle_sil/eth_link/external_link.hpp"
@@ -74,7 +74,7 @@ struct PcapDevice
     [[nodiscard]] std::optional<bool> connected() const noexcept;
 };
 
-/// What the pcap library offers: the data of --list-interfaces, which it prints as text
+/// What the pcap library offers: the data of --list-targets, which it prints as text
 /// (format_pcap_interface_list()) or as JSON (vehicle_sil_ethernet_bridge --json).
 struct PcapInterfaceList
 {
@@ -99,7 +99,7 @@ struct PcapInterfaceList
 /// cannot be read.
 [[nodiscard]] bool npcap_asks_for_elevation() noexcept;
 
-/// The text of --list-interfaces: a heading with the library's version, then one line per
+/// The text of --list-targets: a heading with the library's version, then one line per
 /// interface as --interface takes it ("  --interface <name>  <pcap_device_detail()>"), then the notes.
 /// `device_notes`: by position in list.devices, a text that ends the device's line ("; <note>");
 /// an empty one or none adds nothing.

@@ -38,22 +38,22 @@ vehicle_sil_socketcan_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 
 | 引数 | 意味 |
 |---|---|
-| `--registry-uri <uri>` | SIL Kit のレジストリ（必須。`--describe` と `--list-channels` では不要） |
+| `--registry-uri <uri>` | SIL Kit のレジストリ（必須。`--describe` と `--list-targets` では不要） |
 | `--interface <name>` | SocketCAN のインターフェース（必須） |
 | `--network <name>` | SIL Kit の CAN ネットワーク（必須。既定はありません） |
-| `--name <name>`、`--participant <name>` | SIL Kit の参加者の名前（`SocketCanBridge`） |
+| `--name <name>` | SIL Kit の参加者の名前（`SocketCanBridge`） |
 | `--bitrate <bit/s>` | インターフェースが動いているべき速さ（15000..1000000）。ブリッジは設定しません |
 | `--tx-timeout-ms <ms>` | バスがこの時間、1 つも受け取らないあいだはフレームを捨てる（100..60000） |
 | `--stats-every-ms <ms>` | 動いているあいだ統計の行を出す（100..3600000） |
 | `--start-timeout-ms <ms>` | 参加者が動くのを待つ時間（15000） |
 | `--describe` | ブリッジが何かを JSON で書いて終わる（インターフェースは開かない） |
-| `--list-channels [--json]` | CAN のインターフェースを一覧して終わる |
+| `--list-targets [--json]` | CAN のインターフェースを一覧して終わる |
 
 終了コード: 0 は通常の停止、1 は動いている最中の失敗（SIL Kit が終わった、またはインターフェースがなくなった）、3 は準備の失敗、4 はコマンドラインの誤りです（bridge-contract.md の「[終了コード](bridge-contract.md#終了コード)」）。統計の行のキーは Vector XL ブリッジと同じです（「[統計の行](bridge-contract.md#統計の行)」。外側は `ext_*`、ブリッジ自身のフレームの受領は `own_tx_dropped`）。監視の行と停止は Vector XL ブリッジと同じです（bridges.md の「[監視の行](bridges.md#監視の行)」）。
 
 ### インターフェースの一覧
 
-`--list-channels` は、リンクの種類が CAN のインターフェースを出します。`--json` は「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形です（インターフェース 1 つが 1 つの target、`value` はインターフェース名）。
+`--list-targets` は、リンクの種類が CAN のインターフェースを出します。`--json` は「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」の形です（インターフェース 1 つが 1 つの target、`value` はインターフェース名）。
 
 ```
 CAN interfaces (--interface):

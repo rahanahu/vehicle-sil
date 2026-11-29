@@ -45,13 +45,12 @@ struct CommandSpec
 struct CommandScan
 {
     bool help = false;
-    bool version = false;
     bool json = false;
     std::string file{};
 };
 
 /// Scans the arguments after `<command>` using that command's option schema: locates `--help`/`-h`,
-/// `--version`, `--json`/`--json=true|false`, and the target `<file>` (for usage-error JSON
+/// `--json`/`--json=true|false`, and the target `<file>` (for usage-error JSON
 /// and `serve` hello before `cli::Args` parses).
 [[nodiscard]] CommandScan scan_command_args(const CommandSpec& spec, const std::vector<std::string>& rest,
                                             bool allow_extra_positionals = false);
@@ -68,15 +67,8 @@ inline constexpr std::int64_t kMaxEventsStallMs = 86'400'000;
 [[nodiscard]] std::vector<std::string> format_usage_stderr_lines(const std::vector<config::Finding>& errors,
                                                                  Subcommand subcommand, const std::string& file = {});
 
-enum class VersionPrecheck
-{
-    None,
-    Help,
-    Version,
-};
-
-/// Scans arguments after `version` up to `--` for `--help`/`-h` or `--version`.
-[[nodiscard]] VersionPrecheck scan_version_precheck(const std::vector<std::string>& rest);
+/// Scans arguments after `version` up to `--` for `--help`/`-h`.
+[[nodiscard]] bool scan_version_help(const std::vector<std::string>& rest);
 
 struct VersionArgs
 {

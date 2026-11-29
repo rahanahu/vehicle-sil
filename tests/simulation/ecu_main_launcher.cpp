@@ -307,6 +307,28 @@ void usage(const Options& o)
             "engine with a --j1939-node that is not ASCII wrote:\n" + nodeOut);
     log("CHECK engine with a --j1939-node that is not ASCII (Windows): exit code 4 -> ok");
 #endif
+    {
+        const auto [helpCode, helpWritten] = run(o, o.controller, {"--help"}, "controller-help");
+        const std::string helpOut = lf(helpWritten);
+        require(helpCode == 0 && contains(helpOut, "--name <name>") && !contains(helpOut, "--participant"),
+                "sim_controller --help exited " + std::to_string(helpCode) + ":\n" + helpOut);
+        const auto [partCode, partWritten] =
+            run(o, o.controller, {"--registry-uri", "silkit://127.0.0.1:8500", "--required", "A", "--participant", "Ctrl"},
+                "controller-participant");
+        require(partCode == 4 && contains(partWritten, "unknown option --participant"),
+                "sim_controller --participant exited " + std::to_string(partCode) + ":\n" + partWritten);
+        const auto [unkCode, unkWritten] =
+            run(o, o.controller, {"--registry-uri", "silkit://127.0.0.1:8500", "--required", "A", "--bogus", "1"},
+                "controller-unknown");
+        require(unkCode == 4 && contains(unkWritten, "unknown option --bogus"),
+                "sim_controller --bogus exited " + std::to_string(unkCode) + ":\n" + unkWritten);
+        const auto [posCode, posWritten] =
+            run(o, o.controller, {"--registry-uri", "silkit://127.0.0.1:8500", "--required", "A", "extra"},
+                "controller-positional");
+        require(posCode == 4 && contains(posWritten, "unexpected argument: extra"),
+                "sim_controller extra positional exited " + std::to_string(posCode) + ":\n" + posWritten);
+        log("CHECK sim_controller --help, rejects --participant / unknown option / positional -> ok");
+    }
 }
 
 /// The engine with --registry-uri `uri` in a process group of its own, its lines collected.

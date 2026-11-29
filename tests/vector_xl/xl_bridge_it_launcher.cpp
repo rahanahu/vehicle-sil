@@ -10,8 +10,8 @@
 //   echo-roundtrip-physical   the same on a hardware CAN channel (fake "Test CAN Device Channel 1") selected
 //                             with --xl-target physical, including --bitrate: with init access the
 //                             receipts are switched off (own_tx_dropped == 0).
-//   list-channels             --list-channels prints the CAN channels by target, not the LIN one.
-//   list-channels-json        --list-channels --json: one JSON object on stdout with the channels
+//   list-channels             --list-targets prints the CAN channels by target, not the LIN one.
+//   list-channels-json        --list-targets --json: one JSON object on stdout with the channels
 //                             ("virtual:1" ...); with a driver that cannot be opened exit 3, the
 //                             error (driver-missing) in the JSON and the FAIL line on stderr.
 //   bad-channel               a channel number that does not exist: exit 3 with the available list.
@@ -158,7 +158,7 @@ int run_echo(const Options& options, bool forceReceipts, bool physical)
     const fs::path bridgeLog = options.workDir / "bridge.log";
     const fs::path peerLog = options.workDir / "peer.log";
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
-    std::vector<std::string> bridgeArgs{"--registry-uri", registry.uri(), "--participant", "VectorXlBridge",
+    std::vector<std::string> bridgeArgs{"--registry-uri", registry.uri(), "--name", "VectorXlBridge",
                                         "--network", "XL_IT_CAN", "--xl-target", physical ? "physical" : "virtual",
                                         "--xl-channel", "1"};
     if (physical)
@@ -272,7 +272,7 @@ int run_device_lost(const Options& options)
     RegistryProcess registry(options.registry, options.workDir);
     log("registry listening on " + registry.uri());
     return run_single(options,
-                      {"--registry-uri", registry.uri(), "--participant", "VectorXlBridge", "--network", "XL_IT_CAN",
+                      {"--registry-uri", registry.uri(), "--name", "VectorXlBridge", "--network", "XL_IT_CAN",
                        "--xl-target", "physical", "--xl-channel", "1"},
                       cli::kExitFailed,
                       {"FAIL: XL channel 'Test CAN Device Channel 1' stopped working (device removed?): "
@@ -376,7 +376,7 @@ long this_process_id()
 /// Bridges on the channels of Virtual CAN, which are one bus. With the default scope of the fake
 /// driver (this process's tests run at the same time as others on virtual:1), two bridges do not
 /// find each other. With one scope, a bridge on virtual:2 finds the one on virtual:1 at its start,
-/// the first finds the second while it runs and warns, both run on, --list-channels --json says
+/// the first finds the second while it runs and warns, both run on, --list-targets --json says
 /// both virtual channels are in use by 2 bridges and the physical ones by none, and once the first
 /// ends the second's shared is 0 again.
 int run_device_shared(const Options& options)
@@ -385,7 +385,7 @@ int run_device_shared(const Options& options)
     log("registry listening on " + registry.uri());
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
     const auto args = [&registry](const std::string& participant, const std::string& channel) {
-        return std::vector<std::string>{"--registry-uri", registry.uri(), "--participant", participant, "--network",
+        return std::vector<std::string>{"--registry-uri", registry.uri(), "--name", participant, "--network",
                                         "XL_IT_CAN",      "--xl-target",  "virtual",      "--xl-channel",  channel};
     };
     bool ok = true;
@@ -427,13 +427,13 @@ int run_device_shared(const Options& options)
 
     vehicle_sil::process::CaptureOptions capture;
     capture.timeout = options.timeout;
-    auto listed = vehicle_sil::process::run_captured(options.bridge, {"--list-channels", "--json"}, capture);
+    auto listed = vehicle_sil::process::run_captured(options.bridge, {"--list-targets", "--json"}, capture);
     std::erase(listed.standard_output, '\r');
     const std::string& json = listed.standard_output;
     log("list:\n" + json);
     ok = expect(listed.exit_code == 0 && count(json, "      \"in_use\": true,\n") == 2 && count(json, "      \"in_use_count\": 2,\n") == 2 &&
                     json.find("      \"in_use\": false,\n", json.find("\"value\": \"physical:1\"")) != std::string::npos,
-                "--list-channels --json: both virtual channels in use by 2 bridges, the physical ones by none") && ok;
+                "--list-targets --json: both virtual channels in use by 2 bridges, the physical ones by none") && ok;
 
     ok = expect(!first.process().poll() && !second.process().poll(), "both bridges run on") && ok;
     first.process().kill_tree();
@@ -478,7 +478,7 @@ int run_no_answers(const Options& options)
     RegistryProcess registry(options.registry, options.workDir);
     log("registry listening on " + registry.uri());
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
-    StoppableBridge bridge(options.bridge, {"--registry-uri", registry.uri(), "--participant", "VectorXlBridge", "--network",
+    StoppableBridge bridge(options.bridge, {"--registry-uri", registry.uri(), "--name", "VectorXlBridge", "--network",
                                             "XL_IT_CAN", "--xl-target", "virtual", "--xl-channel", "1", "--stats-every-ms", "100"});
     const fs::path peerLog = options.workDir / "peer.log";
     ChildProcess peer(options.peer,
@@ -546,7 +546,7 @@ int run_stop_request(const Options& options)
     RegistryProcess registry(options.registry, options.workDir);
     log("registry listening on " + registry.uri());
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
-    StoppableBridge bridge(options.bridge, {"--registry-uri", registry.uri(), "--participant", "VectorXlBridge", "--network",
+    StoppableBridge bridge(options.bridge, {"--registry-uri", registry.uri(), "--name", "VectorXlBridge", "--network",
                                             "XL_IT_CAN", "--xl-target", "virtual", "--xl-channel", "1"});
     // The bridge says "Ctrl+C to stop" once its stop handlers are in place.
     while (bridge.lines().find("Ctrl+C to stop") == std::string::npos)
@@ -617,7 +617,7 @@ int main(int argc, char** argv)
         }
         else if (options.scenario == "list-channels")
         {
-            result = run_single(options, {"--list-channels"}, cli::kExitOk,
+            result = run_single(options, {"--list-targets"}, cli::kExitOk,
                                 {"virtual CAN channels (--xl-target virtual):", "--xl-channel 1  Virtual Channel 1",
                                  "--xl-channel 2  Virtual Channel 2", "physical CAN channels (--xl-target physical):",
                                  "--xl-channel 1  Test CAN Device Channel 1", "--xl-channel 2  Test CAN Device Channel 2"},
@@ -649,14 +649,14 @@ int main(int argc, char** argv)
         }
         else if (options.scenario == "list-channels-json")
         {
-            result = run_json(options, {"--list-channels", "--json"}, cli::kExitOk,
+            result = run_json(options, {"--list-targets", "--json"}, cli::kExitOk,
                               {"  \"tool\": \"vehicle_sil_vector_xl_bridge\",\n",
                                "      \"value\": \"virtual:1\",\n      \"label\": \"Virtual Channel 1\",\n",
                                "      \"value\": \"virtual:2\",\n", "      \"value\": \"physical:1\",\n",
                                "      \"value\": \"physical:2\",\n", "        \"transceiver\": \"Virtual CAN\"\n",
                                "  \"error\": null\n}\n"});
             const ScopedEnv fail("VEHICLE_SIL_FAKE_XL_FAIL_OPEN", "1");
-            result |= run_json(options, {"--list-channels", "--json"}, cli::kExitSetupFailed,
+            result |= run_json(options, {"--list-targets", "--json"}, cli::kExitSetupFailed,
                                {"  \"targets\": [],\n", "    \"code\": \"driver-missing\",\n",
                                 "    \"message\": \"cannot open the Vector XL driver: "},
                                {"[bridge] FAIL setup: cannot open the Vector XL driver: "});
@@ -664,7 +664,7 @@ int main(int argc, char** argv)
         else if (options.scenario == "no-driver")
         {
             const ScopedEnv fail("VEHICLE_SIL_FAKE_XL_FAIL_OPEN", "1");
-            result = run_single(options, {"--list-channels"}, cli::kExitSetupFailed, {"cannot open the Vector XL driver"}, {});
+            result = run_single(options, {"--list-targets"}, cli::kExitSetupFailed, {"cannot open the Vector XL driver"}, {});
         }
         else if (options.scenario == "describe")
         {

@@ -38,22 +38,22 @@ vehicle_sil_socketcan_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 
 | Argument | Meaning |
 |---|---|
-| `--registry-uri <uri>` | SIL Kit registry (required, except for `--describe` and `--list-channels`) |
+| `--registry-uri <uri>` | SIL Kit registry (required, except for `--describe` and `--list-targets`) |
 | `--interface <name>` | The SocketCAN interface (required) |
 | `--network <name>` | SIL Kit CAN network (required; there is no default) |
-| `--name <name>`, `--participant <name>` | SIL Kit participant name (`SocketCanBridge`) |
+| `--name <name>` | SIL Kit participant name (`SocketCanBridge`) |
 | `--bitrate <bit/s>` | The bit rate the interface must run at (15000..1000000). The bridge does not set it |
 | `--tx-timeout-ms <ms>` | Drop frames while the bus took none for this long (100..60000) |
 | `--stats-every-ms <ms>` | Print the statistics line while running (100..3600000) |
 | `--start-timeout-ms <ms>` | How long to wait for the participant to run (15000) |
 | `--describe` | Write what the bridge is as JSON and exit, without opening the interface |
-| `--list-channels [--json]` | List the CAN interfaces and exit |
+| `--list-targets [--json]` | List the CAN interfaces and exit |
 
 Exit codes: 0 stopped normally, 1 failed while running (SIL Kit ended, or the interface is gone), 3 setup failed, 4 bad command line (see "[Exit codes](bridge-contract.md#exit-codes)"). The statistics line has the keys of the Vector XL bridge (see "[Statistics line](bridge-contract.md#statistics-line)": `ext_*` for the outside, `own_tx_dropped` for the receipts of the bridge's own frames), and the health lines and the shutdown are those of the Vector XL bridge (see "[Health lines](bridges.md#health-lines)" in [bridges.md](bridges.md)).
 
 ### The interface list
 
-`--list-channels` prints the interfaces of link type CAN, and `--json` the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" (one target per interface, `value` the interface name):
+`--list-targets` prints the interfaces of link type CAN, and `--json` the form of "[Lists of devices](bridge-contract.md#lists-of-devices)" (one target per interface, `value` the interface name):
 
 ```
 CAN interfaces (--interface):

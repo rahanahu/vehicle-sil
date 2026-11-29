@@ -4,7 +4,7 @@
 // CAN network and a SocketCAN interface of this computer (a CAN adapter such as can0, or a virtual
 // one such as vcan0). Linux only.
 //
-// Exit codes: 0 stopped normally (Ctrl+C / SIGTERM) or --list-channels/--describe/--help done,
+// Exit codes: 0 stopped normally (Ctrl+C / SIGTERM) or --list-targets/--describe/--help done,
 //             1 failed while running: the SIL Kit participant stopped or ended on its own (e.g.
 //               connection lost) or the interface went away (e.g. the adapter was unplugged),
 //             3 setup failed (the interface is missing or down, --bitrate differs, SIL Kit),
@@ -198,7 +198,7 @@ int run(const BridgeOptions& options)
         }
         return kExitOk;
     }
-    if (options.list_channels)
+    if (options.list_targets)
     {
         return list_channels(options);
     }

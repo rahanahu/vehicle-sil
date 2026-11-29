@@ -492,16 +492,15 @@ TEST_CASE(a_test_participant_with_j1939_nodes_where_a_bridge_may_be_is_a_warning
     on.config.participants[3].enabled = false; // a bridge that is left out carries nothing
     on.results[3] = ParticipantResult{ParticipantStatus::Disabled, std::nullopt};
     CHECK(on.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
-    // Nor does it mark the bridges: a participant with describe: false and no role may be one.
+    // A participant with describe: false and no role: bridge is not treated as a bridge.
     on.unchecked("Logger", 21);
-    CHECK(on.check().find("and Logger has describe: false and no role") != std::string::npos);
+    CHECK(on.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
 
     // A bridge with describe: false may carry any network.
     Setup marked = base;
     marked.unchecked("Gateway", 15);
     marked.config.participants.back().role = ParticipantRole::Bridge;
-    marked.config.participants.back().role_written = true;
-    marked.unchecked("Logger", 18); // no role, but there is a bridge: not one
+    marked.unchecked("Logger", 18); // describe: false without role: bridge is not a bridge
     check_text(marked.check(),
                "N 15 not-checked: participant 'Gateway': not checked (describe: false): vehicle_sil_launch cannot "
                "compare its name, step and networks with this file\n"
@@ -513,31 +512,22 @@ TEST_CASE(a_test_participant_with_j1939_nodes_where_a_bridge_may_be_is_a_warning
                "and a real ECU with the same address fights it for the address: let it only listen there (no J1939 "
                "nodes), or leave the bridge out of runs with it (--disable Gateway, or enabled: false in a variant)\n");
 
-    // Without role: bridge, a participant with describe: false and no role may be one.
-    Setup maybe = base;
-    maybe.unchecked("Logger", 15);
-    check_text(maybe.check(),
-               "N 15 not-checked: participant 'Logger': not checked (describe: false): vehicle_sil_launch cannot "
-               "compare its name, step and networks with this file\n"
-               "W 12 test-participant-talks-on-bridged-network: participant 'Tool': it has role: test and J1939 nodes on "
-               "network 'J1939_CAN', and Logger has describe: false and no role, so it may be a bridge that carries this "
-               "network to a real bus: what it sends there goes out on the real bus too, its address claims among it, "
-               "and a real ECU with the same address fights it for the address: let it only listen there (no J1939 "
-               "nodes), or leave the bridge out of runs with it (--disable Logger, or enabled: false in a variant); if "
-               "Logger is not a bridge, write role: ecu for it (and role: bridge for a bridge)\n");
-    // With a role written, it is not one.
-    maybe.config.participants.back().role_written = true;
-    CHECK(maybe.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
+    // Without role: bridge, a participant with describe: false is not treated as a bridge.
+    Setup plain = base;
+    plain.unchecked("Logger", 15);
+    CHECK(plain.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
 
     // A participant for testing without J1939 nodes there (it may only listen): no warning.
     Setup quiet = good_pair();
     quiet.described(with_role(participant("Spy", 12), ParticipantRole::Test),
                     ecu("Spy", 10ms, {NetworkDescription{"J1939_CAN", NetworkUse::Raw, {}}}));
-    quiet.unchecked("Logger", 15);
+    quiet.unchecked("Gateway", 15);
+    quiet.config.participants.back().role = ParticipantRole::Bridge;
     CHECK(quiet.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
     // An ECU with J1939 nodes beside a bridge is what a bridge is for: no warning.
     Setup ecus = good_pair();
-    ecus.unchecked("Logger", 15);
+    ecus.unchecked("Gateway", 15);
+    ecus.config.participants.back().role = ParticipantRole::Bridge;
     CHECK(ecus.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
 }
 
@@ -925,16 +915,14 @@ TEST_CASE(a_run_ended_by_a_signal_or_an_exception_says_so)
 
 TEST_CASE(a_bridge_that_refused_its_arguments_is_told_to_fix_its_command)
 {
-    DescribeRun refused = run(4, "", "error: EthBridge: --name and --participant are the same option: give one of them\n");
-    refused.command_text = "vehicle_sil_ethernet_bridge --participant EthBridge --describe --name EthBridge";
+    DescribeRun refused = run(4, "", "error: EthBridge: unknown option: --bad-opt (see --help)\n");
+    refused.command_text = "vehicle_sil_ethernet_bridge --bad-opt --describe --name EthBridge";
     const auto bridge = with_role(participant("EthBridge", 6), ParticipantRole::Bridge);
     check_text(lines({*interpret_describe(bridge, refused).error}),
-               "E 7 describe-failed: participant 'EthBridge': vehicle_sil_ethernet_bridge --participant EthBridge "
+               "E 7 describe-failed: participant 'EthBridge': vehicle_sil_ethernet_bridge --bad-opt "
                "--describe --name EthBridge ended with exit code 4; the bridge refused its arguments (its standard error "
-               "says why): fix the command; vehicle_sil_launch adds --name itself, so do not write --participant or "
-               "--name in the command\n"
-               "  | the end of its standard error:\nerror: EthBridge: --name and --participant are the same option: give "
-               "one of them\n");
+               "says why): fix the command; vehicle_sil_launch adds --name itself, so do not write --name in the command\n"
+               "  | the end of its standard error:\nerror: EthBridge: unknown option: --bad-opt (see --help)\n");
     // Another exit code of a bridge, and exit code 4 of an ECU (role: ecu), keep their words.
     const auto message = [](const ParticipantConfig& p, int code) { return interpret_describe(p, run(code)).error->message; };
     CHECK(message(bridge, 3).find("its set-up failed (see its standard error)") != std::string::npos);
@@ -1095,11 +1083,13 @@ TEST_CASE(a_participant_without_a_saved_description_is_not_a_bridge_that_may_car
     CHECK(s.check().find("N 15 not-described: participant 'Logger'") != std::string::npos);
     // With role: bridge it is no bridge that may carry the network either: its networks are not known.
     s.config.participants.back().role = ParticipantRole::Bridge;
-    s.config.participants.back().role_written = true;
     CHECK(s.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
-    // The same participant with describe: false is one.
+    // describe: false without role: bridge is not treated as a bridge.
     s.config.participants.back() = participant("Logger", 15, std::nullopt, false);
     s.results.back().status = ParticipantStatus::NotChecked;
+    CHECK(s.check().find("test-participant-talks-on-bridged-network") == std::string::npos);
+    // With role: bridge and describe: false, it may carry any network.
+    s.config.participants.back().role = ParticipantRole::Bridge;
     CHECK(s.check().find("W 12 test-participant-talks-on-bridged-network") != std::string::npos);
 }
 
@@ -2365,7 +2355,6 @@ TEST_CASE(a_role_bridge_participant_on_a_connected_network_is_a_loop)
     Setup maybe = connect_setup();
     maybe.unchecked("Gateway", 16);
     maybe.config.participants.back().role = ParticipantRole::Bridge;
-    maybe.config.participants.back().role_written = true;
     check_text(lines(check_participants(maybe.config, maybe.results, "1.0.0", outside)),
                "N 16 not-checked: participant 'Gateway': not checked (describe: false): vehicle_sil_launch cannot compare "
                "its name, step and networks with this file\n"

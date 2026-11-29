@@ -143,7 +143,7 @@ TEST_CASE(app_start_line_tells_what_is_bridged_and_what_passes)
                "bridging SIL Kit network 'ETH1' (participant 'EthernetBridge', silkit://127.0.0.1:8500) <-> packet 'enp3s0' "
                "(network interface): EtherType 0x88b5,0x0800 only, both ways; promiscuous off (only frames to the interface's "
                "own address and to group addresses arrive); MAC guard on; Ctrl+C to stop");
-    CHECK_TEXT(format_start_line(options_for(Backend::Packet, {"--all-frames", "--promiscuous", "--no-mac-guard", "--participant", "B"}),
+    CHECK_TEXT(format_start_line(options_for(Backend::Packet, {"--all-frames", "--promiscuous", "--no-mac-guard", "--name", "B"}),
                                  "packet 'enp3s0' (network interface)"),
                "bridging SIL Kit network 'ETH1' (participant 'B', silkit://127.0.0.1:8500) <-> packet 'enp3s0' (network "
                "interface): every frame, both ways; promiscuous on; MAC guard off; Ctrl+C to stop");

@@ -115,7 +115,7 @@ The JSON writer that the output of `--describe` and the JSON of `vehicle_sil_lau
 
 ### `libs/text`
 
-How many console columns UTF-8 text takes, which the tables of `vehicle_sil_launch` (`check`, `run`, `test`, `connections`) and the Ethernet bridge's `--list-interfaces` pad their columns with (target `vehicle_sil::text`, header only). A wide character (Japanese, Chinese, Korean, full-width forms) counts as 2. It links nothing, so `libs/eth_link`, which links no other library of vehicle-sil, uses it too.
+How many console columns UTF-8 text takes, which the tables of `vehicle_sil_launch` (`check`, `run`, `test`, `connections`) and the Ethernet bridge's `--list-targets` pad their columns with (target `vehicle_sil::text`, header only). A wide character (Japanese, Chinese, Korean, full-width forms) counts as 2. It links nothing, so `libs/eth_link`, which links no other library of vehicle-sil, uses it too.
 
 | Name | Location |
 |---|---|

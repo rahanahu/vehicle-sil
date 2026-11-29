@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // How many columns of a console a UTF-8 text takes: what the tables of vehicle_sil_launch and the
-// Ethernet bridge's --list-interfaces pad a column with, so that a name in Japanese does not put
+// Ethernet bridge's --list-targets pad a column with, so that a name in Japanese does not put
 // the next column out of line.
 #pragma once
 
