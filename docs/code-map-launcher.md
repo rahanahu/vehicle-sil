@@ -87,9 +87,9 @@ Implementation:
 | Reading the `--describe` JSON | `src/describe_read.cpp` |
 | An ECU as the simulation sees it (`SeenEcu`): what its executable described, with the participant's entry applied. The check, `run` and the scenario read a description only through it (its name, step, networks, variables, control offer, features) | `config/detail/seen_ecu.hpp`, `src/seen_ecu.cpp` (with `seen_variables()`) |
 | The reported networks under the names after `network_names` of the configuration file, with the J1939 nodes after `j1939_nodes` (`seen_networks()`) | `src/check_networks.cpp` |
-| The check rules that compare the file with the descriptions (one function per network kind). The errors that the file alone shows (`duplicate-name`, keys, value forms) are found while it is read (`src/config_reader.hpp` and `src/config*.cpp`) | `src/check_rules.cpp` |
+| The check rules that compare the file with the descriptions (one function per network kind). The errors that the file alone shows (`duplicate-name`, keys, value forms) are found while it is read (`src/config_reader.hpp` and `src/config*.cpp`) | `src/check_rules_internal.hpp`, split by subject into `src/check_rules.cpp` (`interpret_describe()`, shared helpers, `check_participants()`), `src/check_rules_participant.cpp` (per-participant checks, `network_names`, control link, variable map), `src/check_rules_j1939.cpp` (`j1939_nodes` overrides and CAN/J1939 address/NAME conflicts and fix generation) and `src/check_rules_network.cpp` (per-network membership, LIN, Ethernet, and bridge/`--connect` loop checks) |
 | Whether two configurations run the same commands (`compare_commands()`, `check --compare-commands`); it lays the variants over the common part with `detail::apply_variant()` of `src/config_variants.cpp` | `src/compare_commands.cpp` |
-| The check of `--connect` (`check_connections()`: the requests, the bridges found and their `--describe`); the rules that need the whole simulation (the bridge as a participant of its network, `connect-loop`) are in `check_rules.cpp` | `src/check_connect.cpp` |
+| The check of `--connect` (`check_connections()`: the requests, the bridges found and their `--describe`); the rules that need the whole simulation (the bridge as a participant of its network, `connect-loop`) are in `check_rules_network.cpp` | `src/check_connect.cpp` |
 | The forms of `--connect` and the bridges' arguments. `find_tool()` (next to the launcher, then `PATH`) and the search of `PATH` that it shares with `find_executable()` (`detail::find_on_path()`) are in `libs/launch/src/probe/probe.cpp` | `src/connect.cpp` |
 | Code shared by the readers of configuration files and scenarios | `config/detail/yaml_reader.hpp` |
 | The time lock and the planned speed, `detail::plan_time_step()` (the default time step of the controller), `detail::coarse_time_step()` and `RunTiming::actual_speed()` | `src/time_plan.cpp` |
@@ -320,7 +320,7 @@ For the markers and tests of each guide, see "[Documentation examples and tests]
 
 Where to change:
 
-- `libs/config/src/check_rules.cpp`
+- `libs/config/src/check_rules_internal.hpp` and `libs/config/src/check_rules*.cpp` (`check_rules.cpp`, `check_rules_participant.cpp`, `check_rules_j1939.cpp`, `check_rules_network.cpp`)
 - The code that reads configuration files is `libs/config/src/config_reader.hpp` and `libs/config/src/config*.cpp` (`config.cpp`, `config_match.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp`)
 
 Documentation to update:
@@ -427,7 +427,7 @@ Where to change:
 - Reading it, and the errors that the configuration file alone shows: `read_j1939_nodes()` and `check_j1939_nodes()` in `libs/config/src/config_j1939.cpp`
 - Merging the entries of a variant: `lay_j1939_nodes()` (`libs/config/src/config_variants.cpp`); turning them into arguments: `j1939_node_arguments()` (`libs/config/src/config_j1939.cpp`; the text of an entry is `ecu_executable::format_j1939_node_argument()`, which `ecu_main` reads back)
 - Applying the entries to the reported nodes: `seen_networks()` in `libs/config/src/check_networks.cpp`, with `j1939::apply_node_overrides()`
-- The findings about the entries, and how `address-conflict`, `address-shared` and `name-conflict` say to fix them: `check_j1939_node_entries()` and `conflict_fix()` in `libs/config/src/check_rules.cpp`
+- The findings about the entries, and how `address-conflict`, `address-shared` and `name-conflict` say to fix them: `check_j1939_node_entries()` and `conflict_fix()` in `libs/config/src/check_rules_j1939.cpp`
 - The `features` word that each setting needs: `kJ1939NodeSettingFeatures` in `vehicle_sil/config/config.hpp` (a setting added later gets its own word)
 
 Rules:
@@ -602,7 +602,7 @@ Code to update:
 
 - C++: `libs/ecu/include/vehicle_sil/ecu/executable.hpp`, `libs/config/include/vehicle_sil/config/config.hpp`, `libs/launch/include/vehicle_sil/launch/run.hpp`, `libs/launch/include/vehicle_sil/launch/execution_runtime.hpp`, `libs/runner/include/vehicle_sil/runner/run_events.hpp`, `tools/common/include/vehicle_sil/cli/args.hpp`
 - Python: `python/vehicle_sil_control/protocol.py`, `python/vehicle_sil_control/grpc_helpers.py`, `gui/server/src/vehicle_sil_gui/runtime.py` (`_FILE_ONLY_EXIT_CODES`; other GUI server modules import from `vehicle_sil_control`)
-- TypeScript: `gui/client/src/client.ts`, `gui/client/src/protocol/server.ts`, `gui/web/src/app/run/speed-picker.ts`, `gui/web/src/app/run/run-page.ts`
+- TypeScript: `gui/client/src/client.ts`, `gui/client/src/protocol/server-http.ts`, `gui/web/src/app/run/speed-picker.ts`, `gui/web/src/app/run/run-page.ts`
 
 Tests:
 

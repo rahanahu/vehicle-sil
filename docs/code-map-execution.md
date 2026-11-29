@@ -339,7 +339,7 @@ If you forget something in step 1, the build fails: a `switch` without `default`
 
 Places in step 2 where a `switch` requires it:
 
-- The rules per kind in `libs/config/src/check_rules.cpp` (`check_network()`)
+- The rules per kind in `libs/config/src/check_rules_network.cpp` (`check_network()`)
 - `put_on()` in `tests/simulation/test_network_kinds.cpp` (the Ecu calls)
 
 Places to add to in step 3:
