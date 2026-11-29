@@ -23,29 +23,32 @@ If you only need to pause and resume virtual time, you can also use the stdin of
 
 | Requirement | Details |
 |---|---|
-| vehicle-sil build | You have built with the `linux-gcc-control` preset, as described in "[Build from the repository](../../README.md#build-from-the-repository)" in the README. |
+| vehicle-sil | Either the prebuilt tools with a project made from the template (see [Create your first ECU](first-ecu.md)), or a build with the `linux-gcc-control` preset, as described in "[Build from the repository](../../README.md#build-from-the-repository)" in the README. |
 | [uv](https://docs.astral.sh/uv/) | Runs the Python client and the CLI. |
 
-Run every command in the root of the repository (the directory that contains `README.md`). The guide uses these 3 paths:
+The commands in this guide use the paths of a build from the repository, run in the root of the repository (the directory that contains `README.md`). With the template project and the prebuilt tools, read them as in the left-hand column. `$T` in the table is the tools directory, `tools/vehicle-sil-tools-<version>-linux-x86_64`. The 2 ECUs of the template have the same variables as the example in this guide.
 
-| Item | Path |
-|---|---|
-| `vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` |
-| Configuration file | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` |
-| Python client | `python/` (package `vehicle_sil_control`) |
-
-With the template project and the prebuilt tools, use the right-hand column of the table below instead. `$T` in the table is the tools directory, `tools/vehicle-sil-tools-<version>-linux-x86_64`. The 2 ECUs of the template have the same variables as the example in this guide.
-
-| Item | Built from the repository | Template project |
+| Item | Template project | Built from the repository |
 |---|---|---|
-| Directory to run in | The root of the repository | The project directory (the one that contains `simulation.yaml`) |
-| `vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` | `$T/bin/vehicle_sil_launch` |
-| Configuration file | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` | `simulation.yaml` |
-| Setup | The 3 lines in "Setup" below | Not needed. |
-| Running Python | `uv run python <arguments>` | `PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements $T/python/requirements-control.txt python <arguments>` |
-| Example scripts | `examples/launch_control/` | Not included. Save the full text in "Run the first script" to a file. |
+| Directory to run in | The project directory (the one that contains `simulation.yaml`) | The root of the repository |
+| `vehicle_sil_launch` | `$T/bin/vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` |
+| Configuration file | `simulation.yaml` | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` |
+| Python client | `$T/python` (package `vehicle_sil_control`, with its gRPC stubs) | `python/` (package `vehicle_sil_control`) |
+| Setup | "With the prebuilt tools" below | "From the repository" below |
+| Running Python | `PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements $T/python/requirements-control.txt python <arguments>` | `uv run python <arguments>` |
+| Example scripts | Not included. Save the full text in "Run the first script" to a file. | `examples/launch_control/` |
 
 ## Setup
+
+### With the prebuilt tools
+
+Nothing needs to be installed or generated: the client package and its generated gRPC stubs are in `$T/python`, and uv installs the pinned packages of `requirements-control.txt` the first time you run Python as in the table above. In the project directory, set `T` in each new shell:
+
+```sh
+T=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version>: as in the directory name under tools/
+```
+
+### From the repository
 
 Install the Python packages and generate the gRPC stubs.
 
@@ -57,13 +60,13 @@ uv run python -m vehicle_sil_control.generate    # generates the stubs in python
 
 ### Verify the setup
 
-`generate` prints one line with the directory it wrote the stubs to:
+From the repository, `generate` prints one line with the directory it wrote the stubs to:
 
 ```text
 generated into <repository root>/python/vehicle_sil_control/_generated
 ```
 
-To confirm that `vehicle_sil_launch` has the Control Server, run the command below. If it prints `control-server`, the Control Server is built in.
+To confirm that `vehicle_sil_launch` has the Control Server, run the command below (with the prebuilt tools, `$T/bin/vehicle_sil_launch`; it always has the Control Server). If it prints `control-server`, the Control Server is built in.
 
 ```sh
 build/linux-gcc-control/tools/launch/vehicle_sil_launch version --json | grep control-server
@@ -393,7 +396,7 @@ The simulation paused at 190 ms, so `at` is 191 ms. The engine ECU steps every 1
 5 rules apply when you write:
 
 - In both cases, wait with `c.wait(seq, until="queued")` until the ECU has received the write, then advance time.
-- While the simulation runs, if you give no `at`, or give the time at which the simulation is paused, the result can be `late`, or the step in which the value is applied can differ from run to run.
+- While the simulation runs, if you give no `at`, or give the time at which the simulation is paused, the result can be `late`, or the step in which the value is applied can differ from run to run. A write with an `at` is decided in the ECU's next step: if the ECU has already run a step at or after `at`, the write is `late`.
 - A value out of range and a write to an output variable do not raise an exception. The result is `invalid`.
 - A parameter (a variable that `show` lists as `parameter` instead of `input`) can be written only before the first simulation step.
 - If several clients write the same variable with the same time, the value that remains depends on the order in which the Control Server received the writes.
@@ -403,6 +406,8 @@ Disconnecting an ECU from the bus is also a write to a variable: write `False` t
 For all the rules on when a write is applied, see "Write before the start (`--start-paused`)" and "Python" in [control-api.md](../control-api.md).
 
 ## Wait for the result of a write
+
+`c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` seconds of wall-clock time:
 
 | Call | Waits until |
 |---|---|
@@ -435,7 +440,7 @@ The 6 main values of `status`:
 3 rules apply when you wait:
 
 - A rejected write does not raise an exception, so check `status`. An exception (`ControlError`) is raised only when the call itself fails.
-- For a write that the ECU has received, `c.wait(seq)` does not return until time advances to when the value is applied. If you call it while the simulation is paused, it raises `ControlError` when it times out (after 30 seconds by default).
+- For a write that the ECU has received, `c.wait(seq)` does not return until time advances to when the value is applied: the ECU decides the result in a step. If you call it while the simulation is paused, it raises `ControlError` (`code` `DEADLINE_EXCEEDED`) when `timeout` passes. While paused, wait with `until="queued"`, advance, then call `c.wait(seq)`.
 - `write()` does not retry on its own. A write whose connection broke before the response arrived may still have been accepted.
 
 For the definition of each `status` value, see "Control Agent (`vehicle_sil::control`)" and "Control Server core (`vehicle_sil::control::Hub`)" in [internals/control.md](../internals/control.md).
@@ -465,6 +470,7 @@ This code prints the first 2 lines of the output (`engine.speed 1000 rpm at 190 
 - You receive the latest values, not a record of every value.
 - When the simulation ends, the `for` loop ends too.
 - At the fastest speed (the default), the simulation can end before you pause it. To pause partway, lower the speed (in the example, `Launch(..., speed=0.25)`), or start paused at time 0 and advance with `c.sim.run_until()`.
+- Where a pause after `watch()` stops depends on how fast the computer is. To stop at the same virtual time in every run, start paused and advance in steps, reading each paused time with `snapshot()`: see "Wait for a condition in virtual time" in [control-api.md](../control-api.md#wait-for-a-condition-in-virtual-time).
 
 For the arguments of `watch()` and a list of what it returns, see "Python" in [control-api.md](../control-api.md#python).
 
@@ -492,10 +498,11 @@ expect(speed.speed is None and speed.paused, "the speed is max, and it still sta
 c.sim.resume()
 ```
 
-6 rules apply when you control time:
+7 rules apply when you control time:
 
 - After `step()` and `run_until()`, wait with `c.sim.wait_paused()` until the simulation is paused, then read values.
 - `step()` works only while the simulation is paused.
+- `run_until()` to a time at or before the time at which the simulation is paused is not an error: the simulation stays paused there, and the call returns the current time state.
 - The time at which `pause()` pauses and the length that `step()` advances are rounded up to a multiple of the time step chosen by `vehicle_sil_launch`. Because of this, read the time at which the simulation paused from the `now` that `wait_paused()` returns.
 - If you change the speed while the simulation is paused, it stays paused.
 - An operation that is not possible at the moment raises `ControlError` (with `code` `FAILED_PRECONDITION`); an argument error gives `INVALID_ARGUMENT`.
@@ -516,6 +523,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 - To stop partway, call `launch.stop()`.
 - Leaving `with Launch(...)` also stops the run if it is still running.
 - When the run ends, `vehicle_sil_launch` closes the Control Server, and calls that are waiting (`watch()`, `wait()`, `wait_paused()`) end there.
+- If a run aborts (an ECU fails, for example), the Control Server closes soon after, and a `watch()` can end before it shows the failure. Read why the run ended from the result of `launch.wait()` (`result` and `findings`).
 - Pass other per-run options (`speed`, `disable`, `stop_at_ms`, and others) as keyword arguments to `Launch(...)`; `arguments=[...]` is for host CLI flags of `serve --once`.
 
 For how to read the result dict, see "JSON (`run --json`)" in [simulation-run.md](../simulation-run.md#json-run---json).

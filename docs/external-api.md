@@ -8,6 +8,8 @@ Entry index for external tools, scripts, and custom screens that integrate with 
 
 Protocol v5 (`vehicle_sil_gui: 5`) requires both `instance` and `run_id` uniformly on `POST /api/stop-session`, `POST /api/time`, and `POST /api/write`.
 
+Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is the part after `#token=` of the URL that `vehicle-sil-gui` prints (the `url` of `--json`); the WebSocket sends it in its first message (`auth`). A server started with `--no-auth` needs neither. A `POST` and the WebSocket also send `Origin` (the server's own origin). For a `curl` check in CI (`GET /api/dashboard`), see "Dashboard files" in [gui.md](gui.md#dashboard-files).
+
 | Resource | Path | Contents |
 |---|---|---|
 | Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v5 (`vehicle_sil_gui: 5`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |

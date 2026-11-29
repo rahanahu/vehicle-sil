@@ -334,6 +334,8 @@ vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" simulation.ya
 
 先は `none` か `[<backend>:]<selector>` です。backend（`packet`、`tap`、`npcap`、`xl`、`socketcan`）はネットワークをつなぐ方式を選び、付けない先は、この OS の既定の方式を取ります（文法と表は、simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。Linux では、`--connect J1939_CAN1=can0` で CAN のネットワークを SocketCAN のインターフェース `can0` に、`--connect ETH_EXT=tap:vsil0` で Ethernet のネットワークを TAP デバイス `vsil0` につなぎます。
 
+`--connect` は、ネットワークをこの PC のバスやアダプターにつなぎます。ほかの PC で動く ECU に `--connect` は要りません。その ECU は registry を通じてシミュレーションに参加します（[複数の PC で動かす](howto/multi-pc.md)）。
+
 照合は、`check --connect` と同じように、ブリッジを探して `--describe` を走らせます（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。照合が通ると、`run` は次のように進めます。
 
 | 順 | `run` がすること |
@@ -1973,6 +1975,8 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
   | `dropped_before_ms` | そのネットワークで残ったフレームのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
   | `untimed_dropped` | SIL Kit が `event.timestamp < 0` で渡したため破棄した時刻なしフレーム数（仮想時刻を捏造しません） |
 
+- CAN フレームの上限は変えられません。長い手動の実行（CAN を記録してブラウザの GUI から始めた実行も、同じ上限です）では、新しいフレームだけが残ります。1 秒に 500 フレームが流れるネットワークなら残るのは最後の約 20 秒で、ほかのネットワークと 20,000 フレームを分け合うと、さらに短くなります。各ネットワークの実行全体のフレーム数は、結果の送受信の表にあります（[ネットワークの送受信](#ネットワークの送受信traffic)）。あるできごとの前後のフレームを残すには、そのできごとの少し後で実行を終えるか（記録は実行とともに終わります）、そのできごとの少し後で終わるシナリオにします（`--record-after-fail-ms` で、失敗の後も記録を続けられます）。ネットワークごとに残ったフレームがどこから始まるかは、`limits.can_dropped[].dropped_before_ms` でわかります。
+
 - 点だけを捨てた実行では、標準エラーの行が `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)` になります。ECU イベントや CAN フレームも（またはそれらだけ）捨てたとき、あるいは時刻なし CAN フレームを破棄したときは標準エラーの行に対応する `limits.*_dropped` と件数も示し、結果に注記 `timeline-limit` が入ります。ファイルを開かなくても、欠けたことがわかります。
 
 ## Control Hub トランスポートのメトリクスを記録する（`--control-metrics`）
@@ -2205,7 +2209,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - 機種のない設定ファイルでは、`variant` の列がありません。
 - 名前付きケースを持つ組が 1 つでもあるときは、`scenario` の後ろに `case` 列が表示されます（ケースなしの行は `-`）。
 
-1 組だけを実行し直すコマンド（`to see a failed run in full, ...`）は、最初に失敗した組のものです。`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。
+1 組だけを実行し直すコマンド（`to see a failed run in full, ...`）は、最初に失敗した組のものです。`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。PowerShell も `'...'` をそのままの文字列として扱うので、コマンドはほぼそのまま貼れます。例外は 2 つです。値の中の `'`（`'\''` と表示されます）は `''` と書きます。引用符なしで表示された値のうち、`,` を含むものと `@` で始まるものは `'...'` で囲みます（PowerShell が配列やスプラットとして読むためです）。
 
 最後の行は、`passed`、`FAILED`、`interrupted` のどれかと、組の数です。`interrupted` と `not run` の数は、あるときだけ書きます。
 

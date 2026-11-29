@@ -13,12 +13,23 @@ This is a project template for building ECUs with [vehicle-sil](https://github.c
 | Python 3.9 or later (to run `get_tools.py`) | Distribution package or `uv` | MSYS2 Python, standalone Python, or `uv run --no-project` |
 | Python 3.11 or later (for the GUI) | If you have [uv](https://docs.astral.sh/uv/), uv installs any missing Python and packages. | uv is required (`mingw-w64-ucrt-x86_64-uv` or Windows `uv`). |
 
+On Linux, install the requirements from the distribution's packages:
+
+```sh
+sudo dnf install gcc-c++ cmake ninja-build git python3    # Fedora
+sudo apt install g++ cmake ninja-build git python3        # Debian, Ubuntu
+```
+
+The `g++` of Ubuntu 22.04 is GCC 11: there, install `g++-12` and configure with `CXX=g++-12`.
+
 On Windows, the CI-verified environment is the MSYS2 "UCRT64" shell, though standalone MinGW-w64 (UCRT64) GCC with CMake, Ninja, and Git on `PATH` also works without MSYS2 (avoid placing another toolchain's MinGW/GCC DLLs ahead of it on `PATH`). MSVC (Visual Studio) is officially unsupported for building template ECUs. In MSYS2 UCRT64, install the requirements with:
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
   mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
 ```
+
+To see which GCC comes first on `PATH`, run `gcc -dumpmachine`: a 64-bit MinGW-w64 GCC prints `x86_64-w64-mingw32`. It prints the same for the UCRT and the older MSVCRT runtime; `echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` prints `#define _UCRT` only with a UCRT toolchain.
 
 Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.7.0`) and `GIT_TAG` in `CMakeLists.txt` (`v0.7.0`) on the same release, or `check` will fail with `version-mismatch`. On Windows, the GUI runs on a Python that uv downloads (with prebuilt wheels). The GUI packages cannot be installed into the Python of MSYS2. External executables or tools built with other compilers (including MSVC) can still connect across process boundaries via SIL Kit or gRPC.
 
@@ -127,6 +138,37 @@ The browser opens a screen where you check the configuration file, run the simul
 
 `simulation.live.yaml` configures the same 2 ECUs and their screen layout. Choose real-time speed in the GUI to watch and change values until you stop the run.
 
+On WSL, the GUI server listens on 127.0.0.1 inside WSL, and a browser on Windows opens it at the same address through WSL's localhost forwarding: open the printed `http://127.0.0.1:<port>/#token=...` URL there, including everything after `#token=`. Keep the shell that started the GUI server open: a server started in the background with `nohup` still ends when that WSL session exits (for example, when the `wsl.exe` that ran it returns).
+
+## Control the simulation from Python
+
+The prebuilt tools contain the Python client `vehicle_sil_control`, with its gRPC stubs, in `python/`; there is no package to install. Put that directory on `PYTHONPATH`, and let uv install the packages pinned in `python/requirements-control.txt`:
+
+```sh
+T=tools/vehicle-sil-tools-0.7.0-linux-x86_64
+PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
+    --with-requirements $T/python/requirements-control.txt python your_script.py
+```
+
+On Windows, use `tools/vehicle-sil-tools-0.7.0-windows-x86_64` and add `--managed-python` after `--no-build`, so that uv uses its own Python (MSYS2's Python cannot install these packages). The `README.md` of the tools shows the same for the Command Prompt. `Launch` and `Serve` alone use only the standard library: `PYTHONPATH=$T/python python3 -S your_script.py` needs no packages.
+
+To put your own modules on `PYTHONPATH` too, separate the directories as the Python's OS does:
+
+| Python | Separator | Example |
+|---|---|---|
+| Linux (WSL included) | `:` | `PYTHONPATH="$T/python:lib"` |
+| Windows (Command Prompt, PowerShell, MSYS2 bash and Git Bash alike) | `;` | Command Prompt: `set "PYTHONPATH=tools\vehicle-sil-tools-0.7.0-windows-x86_64\python;lib"`; bash: `PYTHONPATH="$T/python;lib"` (quoted, with relative or `C:/...` paths rather than `/c/...`) |
+
+To keep the packages in a virtual environment of the project instead (optional):
+
+```sh
+uv venv .venv --python '>=3.11,<3.15'
+uv pip install --python .venv --no-build --require-hashes -r $T/python/requirements-control.txt
+PYTHONPATH=$T/python .venv/bin/python your_script.py    # Windows: .venv\Scripts\python
+```
+
+On Windows, add `--managed-python` to `uv venv` as well. For scripts that start a run, write values before the first step, pause and step, see [examples/launch_control](https://github.com/rahanahu/vehicle-sil/tree/v0.7.0/examples/launch_control) of vehicle-sil; the API is in [Control API](https://github.com/rahanahu/vehicle-sil/blob/v0.7.0/docs/control-api.md#python).
+
 ## What the template contains
 
 | File | Contents |
@@ -161,11 +203,11 @@ For the complete procedure to add an ECU, see the guide "[Create your first ECU]
 
 ## Distribute a single executable
 
-To give an ECU executable to someone without any other files (`libSilKit.so`, `SilKit.dll`, MinGW DLLs), reconfigure with `VEHICLE_SIL_STATIC`:
+To give an ECU executable to someone without any other files (`libSilKit.so`, `SilKit.dll`, MinGW DLLs), reconfigure with `VEHICLE_SIL_STATIC`. Use the Release preset for executables that you copy to other computers (for example, ECUs started with `manual: true` on another host): a Debug executable with SIL Kit linked in is much larger. Both presets build into `bin/`.
 
 ```sh
-cmake --preset linux -DVEHICLE_SIL_STATIC=ON      # Windows: cmake --preset windows -DVEHICLE_SIL_STATIC=ON
-cmake --build --preset linux                      # Windows: cmake --build --preset windows
+cmake --preset linux-release -DVEHICLE_SIL_STATIC=ON    # Windows: cmake --preset windows-release -DVEHICLE_SIL_STATIC=ON
+cmake --build --preset linux-release                    # Windows: cmake --build --preset windows-release
 ```
 
 SIL Kit and the C++ runtime are then linked statically into the executable (glibc on Linux stays a shared library). On Linux, this needs a static libstdc++ (`libstdc++-static` on Fedora). To switch back, reconfigure with `-DVEHICLE_SIL_STATIC=OFF`.

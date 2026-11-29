@@ -14,10 +14,12 @@ Control API は、実行中のシミュレーションを外から操作・監�
 | 時間のコマンドの順序とルール | [標準入力とクライアントのコマンド](#標準入力とクライアントのコマンド) |
 | TLS、トークン、ロール | [認証](#認証) |
 | ECU のコードでの変数の宣言 | [ECU の変数](#ecu-の変数) |
+| ECU のコードから仮想時刻付きのイベントを送る | [ECU からのイベント（`log()`）](#ecu-からのイベントlog) |
 | gRPC の呼び出しと、Python、CLI、ロールの対応 | [呼び出しの一覧](#呼び出しの一覧) |
 | Python のクライアント | [Python](#python) |
 | 1 つのランチャーで順に実行する（`Serve`、`RunHandle`） | [1 つのランチャーで順に実行する（`Serve`、`RunHandle`）](#1-つのランチャーで順に実行するserverunhandle) |
 | 時刻と値を同じ瞬間のものとして読む | [時刻と値をまとめて読む（`snapshot()`）](#時刻と値をまとめて読むsnapshot) |
+| 値が条件を満たしたところで、毎回同じ仮想時刻に止める | [仮想時間で条件を待つ](#仮想時間で条件を待つ) |
 | コマンドラインから使う | [CLI](#cli) |
 | 状態コードと例外 | [エラー](#エラー) |
 | できないこと、上限 | [制限](#制限) |
@@ -328,6 +330,29 @@ private:
 
 型は、bool、整数、実数、列挙です（`vehicle_sil::control::Value` は `std::variant<bool, std::int64_t, double>`）。値は ECU のステップのスレッドで読み書きするので、モデルにロックは不要です。
 
+列挙の変数は、項目（`std::vector<vehicle_sil::control::EnumItem>`）の値だけを取ります。`EnumItem` は、`name`（`std::string`）と `value`（`std::int64_t`）を持ちます。C++ の型は、`enum` か、`bool` 以外の整数型です。
+
+```cpp
+enum class Gear : std::int8_t { Park, Reverse, Neutral, Drive };
+
+class Body {
+public:
+    explicit Body(vehicle_sil::Ecu& ecu) {
+        ecu.input_enum("body.gear", &gear_, {{"park", 0}, {"reverse", 1}, {"neutral", 2}, {"drive", 3}});
+        ecu.output_enum("body.lamp", [this] { return lamp_; }, {{"off", 0}, {"on", 1}, {"blink", 2}});
+    }
+private:
+    Gear gear_ = Gear::Park;
+    std::uint8_t lamp_ = 0;
+};
+```
+
+| 列挙のルール | 内容 |
+|---|---|
+| 項目 | 1 つ以上です。名前と値はそれぞれ重複せず、値は C++ の型に収まります。そうでなければ、宣言が `std::invalid_argument` を投げます。 |
+| 書き込み | クライアントは整数の値を書きます。項目にない値は `invalid` です。 |
+| 読み取り | クライアントは整数の値を読みます。Python では、`Variable.items`（`peers()` から）が名前から値への対応を持ち、`Values.text(name)` が読んだ値の名前を返します。 |
+
 | C++ の型 | 変数の型（`ValueType`） | `input()` / `output()` | `input_enum()` / `output_enum()` | 補足 |
 |---|---|---|---|---|
 | `bool` | `bool`（`Bool`） | 対応 | コンパイルエラー（`static_assert`） | — |
@@ -446,6 +471,30 @@ ecu.every(10ms, [this, &ecu](vehicle_sil::SimTime) {
 
 gRPC では、`ListPeers` と `Watch` の `PeerInfo` の `VariableInfo.availability` が宣言です。報告しない変数は `AVAILABILITY_UNSPECIFIED`、報告する変数は最初の状態です。`Watch` に `availability = true` を付けると、報告する変数のある参加者ごとに `PeerAvailability`（`Update` の `availability`）を送ります。`schema` の順で全変数の状態を持ち、報告しない変数は `AVAILABILITY_ACTIVE` です。`PeerInfo` の後に、最初の更新（`initial_done` の前）として、その後は状態が変わったときに届きます。新しい incarnation は宣言の状態から始まります。同じ incarnation の `PeerInfo` がまた届いても（つなぎ直し、SIL Kit の状態の変化）状態は戻らないので、別の incarnation が来るまで状態を持ち続け、今の incarnation と違う `PeerAvailability` は捨てます。購読は参加者ごとに最新だけを持つので、途中の変化を落とすことがあります。`peers` で絞れ、頼まない購読には届きません。利用状態は情報だけで、`Write`、`GetValues`、`GetSnapshot`、`Watch` の値は変わりません。Python の client は頼みません。
 
+### ECU からのイベント（`log()`）
+
+`ecu.log(level, text)`（`Ecu::log(control::EventLevel, std::string_view)`）は、ECU の今のステップの時刻を付けてイベントを記録します。ECU のステップの中（`on_step()`、`every()`、`at()`、ハンドラー）から呼びます。
+
+```cpp
+ecu.every(100ms, [this, &ecu](vehicle_sil::SimTime) {
+    if (rpm_ > 6000.0) {
+        ecu.log(vehicle_sil::control::EventLevel::Warning, "engine speed above 6000 rpm");
+    }
+});
+```
+
+| `vehicle_sil::control::EventLevel` | gRPC の `EventLevel` | Python の `EventInfo.level` |
+|---|---|---|
+| `Info` | `EVENT_LEVEL_INFO` | `"info"` |
+| `Warning` | `EVENT_LEVEL_WARNING` | `"warning"` |
+| `Error` | `EVENT_LEVEL_ERROR` | `"error"` |
+
+| 項目 | 内容 |
+|---|---|
+| イベントの行き先 | Control のつながりでランチャーに届きます。`Watch` が送り（Python では `watch()` が `peer`、`time`、`level`、`text` を持つ `EventInfo` を返します）、`--record-events` でタイムラインに記録されます（[simulation-run.md](simulation-run.md#仮想時刻付き-ecu-イベントevents) の「仮想時刻付き ECU イベント（`events[]`）」）。 |
+| キュー | ECU の中で待てるのは `AgentOptions::max_events` 個までです。それを超えた分は捨てて数えます（[Agent の設定](#agent-の設定set_agent_options)）。 |
+| 標準出力と標準エラー | 実時間の時刻しか持たず、イベントではありません。 |
+
 ### 接続のしかた
 
 | ECU の作り方 | Control Server との接続 |
@@ -484,6 +533,17 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 
 ## Python
 
+ビルド済みのツールのアーカイブ（`vehicle-sil-tools-*`。たとえばテンプレートから作ったプロジェクト）では、クライアントのパッケージと生成済みの gRPC のスタブが `<tools>/python` にあります。インストールも生成も要りません。`PYTHONPATH` を設定し、uv でスクリプトを実行します（各引数の意味は [howto/first-ecu.md](howto/first-ecu.md#手順-7-python-から変数を読み書きする) の「手順 7: Python から変数を読み書きする」）。
+
+```sh
+T=tools/vehicle-sil-tools-<version>-linux-x86_64     # ツールのディレクトリ
+PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
+    --with-requirements $T/python/requirements-control.txt python script.py
+PYTHONPATH=$T/python python -S script.py              # Launch と Serve だけなら、パッケージは要らない
+```
+
+リポジトリをチェックアウトして使うときは、代わりにパッケージを入れ、スタブを生成します。
+
 ```sh
 uv sync                                         # .venv に vehicle-sil-control（編集可能）、grpcio、grpcio-tools、protobuf を入れる
 source .venv/bin/activate                       # または、各コマンドの前に uv run を付ける
@@ -493,10 +553,8 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 | 項目 | 内容 |
 |---|---|
 | Python のバージョン | 3.11 以上です。 |
-| バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。 |
+| バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。ビルド済みのツールでは、`Control` に要るパッケージの版を `<tools>/python/requirements-control.txt` が固定しています。 |
 | 標準ライブラリのみと gRPC | `Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`run.control()`、CLI には `grpcio`、`protobuf`、生成されたスタブが必要です（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
-| ビルド済みツールアーカイブ（`Control` / gRPC） | `<tools>/python` に生成済みスタブが含まれています。`PYTHONPATH=<tools>/python uv run --no-project --no-build --python ">=3.11,<3.15" --with-requirements <tools>/python/requirements-control.txt python <script.py>` で実行します。 |
-| ビルド済みツールアーカイブ（`Launch` / `Serve` のみ） | 追加の依存はありません。`PYTHONPATH=<tools>/python python -S <script.py>`（または Python 3.11 以上）で実行できます。 |
 | `.venv` の外・`uv sync` なしの場合 | `python -m vehicle_sil_control.generate` やスクリプトを実行する前に `export PYTHONPATH=$PWD/python` を設定し、`pip install grpcio grpcio-tools protobuf` でインストールします。 |
 | uv を使わない場合（MSYS2 UCRT64） | `export PYTHONPATH=$PWD/python` を設定し、`pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools` でインストールします。 |
 
@@ -552,13 +610,15 @@ from vehicle_sil_control import Serve
 with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", control=True) as runner:
     prep = runner.prepare()
     with runner.start(start_paused=True, stop_at_ms=500) as run:
-        with run.control() as c:   # bound to run.id; an earlier Control raises ControlError ("run-changed")
+        with run.control() as c:   # bound to run.id: use it for this run only
             c.sim.wait_paused()
             c.sim.resume()
         print(run.wait()["result"])
     with runner.start(scenario="scenarios/smoke.yaml") as run2:
         print(run2.wait()["result"])
 ```
+
+実行ごとに、それぞれの Control Server があります。既定の `address="0"` では、実行ごとのサーバーがその実行のために選んだ空きポート（`run.address`）で待ち受けるので、前の実行の `Control` はどのサーバーにも届かず、呼び出しは `code` が `UNAVAILABLE` の `ControlError` になります。`Serve` に固定の `address` を渡したときだけ、その `Control` は次の実行のサーバーに届き、`reason` `run-changed` で断られます（[宛先の実行](#宛先の実行)）。どちらの場合も、`Control` は実行ごとに `run.control()` で作り直します。
 
 `Serve(launcher, config, *, once=False, control=False, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, arguments=(), cwd=None, env=None, stdout=subprocess.PIPE, stderr=None, keep_logs=True, on_event=None, start_new_session=False, wait_ready=True, startup_timeout=30.0)` では、`address`、`credentials`、`tls_cert`、`tls_key`、`audit_log` を指定するには `control=True` が必要です。
 
@@ -574,7 +634,7 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 
 | `RunHandle` のメンバー | 内容 |
 |---|---|
-| `id`、`run_id` | ランチャーが付けた不透明な実行 ID です。 |
+| `id` | ランチャーが付けた不透明な実行 ID です。 |
 | `address` | この実行の Control Server のアドレスです（この実行の `control_server` イベントを待って返します）。 |
 | `start_event`、`result_event`、`events`、`participant_pids`、`result`、`status`、`launcher_ends` | `run_start` イベント、終了後の `result` イベント、この実行のイベント一覧、この実行の `participant`/`started` イベントから participant 名を PID に写す `dict[str, int]`、`result` の dict と内包された確定済み `status`（`ExecutionStatus`）、この実行でランチャーが終わるかどうかです。 |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | この実行のイベントから、キーの値が合う最初のイベントを待ちます。 |
@@ -608,6 +668,15 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 ```
 
 時刻は、仮想時間のナノ秒です（`ms()`、`s()` で作ります）。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+
+`c.wait(seq, until="done", timeout=30.0)` は、操作 `seq` を最大 `timeout` 秒（実時間）待ち（gRPC の `WaitOperation`）、その操作を返します。
+
+| `until` | 返るとき | 一時停止中 |
+|---|---|---|
+| `"done"`（既定） | すべての宛先の状態が確定したとき（`applied`、`late`、`rejected`、`cancelled`、`invalid`、`busy`、`unknown`）。 | 宛先がキューに入れた書き込みでは返りません。宛先はステップの中で結果を決めるので、時間を進めないと待ちは終わりません。 |
+| `"queued"` | `sent` のままの宛先がなくなったとき（どの宛先も書き込みを受け取った（`queued`）か、ほかの状態になった）。 | 返ります。受け取るのにステップは要りません。 |
+
+先に `timeout` が過ぎると、`wait()` は `code` が `DEADLINE_EXCEEDED` の `ControlError` を出します。そのため一時停止中は、`until="queued"` で待ってから時間を進め、そのあとで `done` を待ちます。
 
 値の読み取り（`c.values()`、`c.snapshot()`、`c.watch()`）は `Values` を返し、`.values` dict に変数名と Python の値（`bool`、`int`、`float`）が入ります。列挙変数の整数値から宣言済みの項目名を得るには `vals.text(name)` を使います（変数が存在しない・列挙でない・一致する項目がないときは `None`）。`c.values(peer, builtin=False)` や `c.snapshot(peers=(), builtin=False)` は、アプリケーションが宣言した変数だけ（`not v.builtin`）に絞るフィルタです。`builtin=False` はアプリ宣言変数フィルタであり（`ecu.connected`、`peer.steps`、`j1939.*` などの決定的な組み込み変数も除かれます）、実行間の決定性を比較するときは `builtin=True` のまま、壁時計に依存する 2 変数（`peer.speed` と `peer.app_time_max_us`）だけを除外してください。
 
@@ -644,6 +713,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 | 複数のクライアントが、同じ変数に同じ時刻で書いた | 残る値は、Server が受け取った順で決まります。 |
 
 - 止まっている時刻のステップは、すでに実行した Peer があります。そのため、その時刻か `at` なしの書き込みは、`late` になるか、反映のステップが実行ごとに変わることがあります。
+- 書き込みが遅いかどうかは、Peer がその書き込みを取り出す次のステップで決まります。`at` 以降のステップをすでに実行していれば、既定の `late="reject"` では `late`、`late="apply_next"` ではその次のステップで反映です。止まっている時刻以前の `at` を持つ書き込みはこれに当たることがあり、その結果は時間を進めるまで出ません。
 - 例外は、ランチャーの `--start-paused` で最初のステップの前に止まっているときです（上の「始まる前に書く」）。
 - レスポンスを受け取る前に接続が切れた書き込みは、受け付けられているかもしれません（同じ書き込みを送り直すと、別の操作になります）。
 
@@ -660,6 +730,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 - 進んでいる途中なら、`paused` は偽で、`now` は進む前か途中の時刻です（速ければ、もう達して止まっていることもあります）。
 - `step()` の止まる時刻は、そのレスポンスにあります: 進んでいる途中なら `pause_target`、そこで止まった後なら `now`（`paused` は真）です。標準入力やほかのクライアントが同時に時間のコマンドを送ると、レスポンスはそのコマンドの後の状態のことがあります。ランチャーの `command` のイベントには、step ごとにその step の時刻（`at_ms`）があります。
 - 開始後の一時停止中に `sim.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新し、`sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `sim.run_until(T)` を使います。
+- 止まっている時刻以前の `T` を渡した `sim.run_until(T)` はエラーになりません。シミュレーションはそこで止まったままで、呼び出しは今の `TimeState` を返します。進んでいる途中にそのような `T` を渡すと、次のコントローラーのステップで止まります（最初のステップの前の待機では、`run_until(0)` は時刻 0 のステップを実行します。[始まる前に書く](#始まる前に書く--start-paused)）。
 - `TimeState.running` が偽のとき、`ended` が真なら終わっていて、偽ならまだ始まっていません。
 
 ### Peer と変数の情報（`peers()`、`watch()`）
@@ -714,8 +785,15 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 | `ended` | 終わったかです。 |
 | `error` | Server が状態を読めなかったときの理由です（状態は前の値のままです）。 |
 
-- クライアントが遅くて Server が途中の状態を保持しきれなかったときは、捨てた数が gRPC の `Update.dropped` に入ります。Python の `watch()` はこの数を返しません。失敗と終わりは後の状態に残るので、失われません。
+- クライアントが遅くて Server が途中の状態を保持しきれなかったときは、捨てた数が gRPC の `Update.dropped` に入ります。Python の `watch()` はこの数を返しません。失敗と終わりは後の状態に残るので、捨てられて失われることはありません（ただし、下の「実行が中断したとき」）。
 - `peers()` も、Server が状態を読めなかったときは、呼ぶたびに `ControlWarning` で通知します（同じ箇所からの 2 回目以降も通知します）。表示するか、例外にするか、無視するかは利用者の警告フィルターのとおりで、ライブラリはフィルターを変えません。
+
+| 項目 | 内容 |
+|---|---|
+| 購読を始める時点 | 見たい出来事より前です。たとえば、接続した直後、再開する前に始めます。購読は、まず今の状態を送り、その後は変化ごとに送ります。それより前の状態はさかのぼって送りません。 |
+| 遅れ | Server は実時間で約 50 ms ごとに状態を読み、購読はその変化を次の回（最大で約 100 ms 後）に送ります。そのため状態は遅れて届くことがあり、それより短く終わる状態は届かないことがあります。 |
+| 実行が中断したとき | ランチャーは participant を終わらせ、そのすぐ後に Server を閉じます（[実行が終わるとき](#実行が終わるとき)）。そのため、失敗を含む状態が届く前にストリームが終わることがあります。 |
+| 実行が終わった理由 | 結果から読みます: `Launch.wait()` か `RunHandle.wait()`（`findings`。たとえば `participant-failed`。[simulation-run.md](simulation-run.md#実行の指摘code) の「実行の指摘（`code`）」）。 |
 
 ### 時刻と値をまとめて読む（`snapshot()`）
 
@@ -770,6 +848,41 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 | ロール | `viewer` で呼べます。 |
 | 1 回に挙げられる名前 | 1024 個までです（超えると `INVALID_ARGUMENT`）。 |
 | レスポンスが 1 つのメッセージの上限（4 MiB）を超える | `RESOURCE_EXHAUSTED` です。メッセージのとおり、Peer を分けて呼びます（分けた呼び出しどうしの間に保証はありません）。 |
+
+### 仮想時間で条件を待つ
+
+値が条件を満たしたところで、毎回同じ仮想時刻に止めるには、ステップで進め、止まった時刻ごとに `snapshot()` で読みます。速度を決めて `watch()` で見張り、`pause()` で止めるやり方では、止まる時刻は一時停止が届いたときにシミュレーションがどこにいるかで決まり、コンピューターによって変わります。
+
+```python
+import time
+
+from vehicle_sil_control import ms
+
+
+def step_and_read(c, peer, duration):
+    """Advances by `duration`, then returns the paused time and the values of `peer` from its step at that time."""
+    c.sim.step(duration)
+    now = c.sim.wait_paused().now
+    while True:
+        values = c.snapshot([peer]).values.get(peer)
+        if values is not None and values.time >= now:   # the peer's step at `now` has sent its values
+            return now, values
+        time.sleep(0.001)                                # wall clock only: virtual time stands still
+
+
+c.sim.wait_paused()                                      # started with start_paused=True: stands at 0
+while True:
+    now, values = step_and_read(c, "Engine", ms(10))
+    if values.values["engine.speed"] >= 1000:
+        break
+print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")   # the same in every run
+```
+
+| ルール | 内容 |
+|---|---|
+| 内側のループの理由 | 止まった時刻ちょうどに始まるステップの値は、シミュレーションが止まっている間に届きます。`wait_paused()` が返った後のこともあります（上の保証）。`Values.time` が `now` に達するまで待つと、どの実行でも同じサンプルで判定できます。 |
+| ステップの長さ | Peer のステップと `sample_period`（既定は 10 ms）の倍数にし、Peer がサンプルを取る時刻から始めます。そうでないと、Peer は `now` でサンプルを取らず、内側のループが終わりません。 |
+| 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。条件にかかる時間より後の `stop_at_ms` を実行に渡すか、ループの回数に上限を付けます。 |
 
 ## CLI
 
@@ -827,7 +940,7 @@ python -m vehicle_sil_control stop
 | 値の購読 | 最新値です（読む前に来た新しい値で置き換えます）。 |
 
 - 速度を指定して遅れたときは、遅れた分だけ後ろにずれたまま、指定の速度で進みます（[internals/virtual-time.md](../internals/virtual-time.md#how-lateness-is-measured) の「How lateness is measured」）。
-- participant の失敗は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）で読みます。
+- participant の失敗は、実行の結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。実行が開いている間は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）にも出ます（[シミュレーションの状態](#シミュレーションの状態watchsimulationtrue)）。
 - CAN / J1939 の生フレームを取りこぼしなく記録するには、`ecu_main` の ECU では `spy::Scope::on_frame` または `ecu.can().on_frame()` を使います（同一プロセス内で `Peer` や `LocalBench` を直接使う場合は `Peer::tap()` / `TapPort` も利用できますが、`Ecu` からは呼べません）。SIL Kit の `TraceSinks` は CAN ではそのまま使えません。同梱の `PcapFile` / `PcapPipe` は Ethernet 専用で CAN フレームに対して例外を投げ、`Mdf4File` には vehicle-sil に同梱されていない Vector 外部拡張 `SilKitExtension_Mdf` が必要です。
 
 | 上限（Server の既定） | 値 |

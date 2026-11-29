@@ -23,29 +23,32 @@
 
 | 必要なもの | 条件 |
 |---|---|
-| vehicle-sil のビルド | README の「[リポジトリからビルドする](../../../README.ja.md#リポジトリからビルドする)」のとおりに、プリセット `linux-gcc-control` でビルドしてあること。 |
+| vehicle-sil | テンプレートから作ったプロジェクトとビルド済みのツール（[最初の ECU を作る](first-ecu.md)）か、README の「[リポジトリからビルドする](../../../README.ja.md#リポジトリからビルドする)」のとおりにプリセット `linux-gcc-control` でビルドしたもの。 |
 | [uv](https://docs.astral.sh/uv/) | Python のクライアントと CLI の実行に使います。 |
 
-コマンドは、すべてリポジトリのルート（`README.md` のある所）で実行します。このガイドに出てくるパスは、次の 3 つです。
+このガイドのコマンドは、リポジトリでビルドしたときのパスを使い、リポジトリのルート（`README.md` のある所）で実行します。テンプレートのプロジェクトとビルド済みのツールを使うときは、左の列のように読み替えます。表の `$T` は、ツールのディレクトリ `tools/vehicle-sil-tools-<version>-linux-x86_64` です。テンプレートの 2 つの ECU は、このガイドの例と同じ変数を持っています。
 
-| もの | パス |
-|---|---|
-| `vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` |
-| 設定ファイル | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` |
-| Python のクライアント | `python/`（パッケージ `vehicle_sil_control`） |
-
-テンプレートのプロジェクトとビルド済みのツールを使うときは、次のように読み替えます。表の `$T` は、ツールのディレクトリ `tools/vehicle-sil-tools-<version>-linux-x86_64` です。テンプレートの 2 つの ECU は、このガイドの例と同じ変数を持っています。
-
-| もの | リポジトリでビルドしたとき | テンプレートのプロジェクトのとき |
+| もの | テンプレートのプロジェクトのとき | リポジトリでビルドしたとき |
 |---|---|---|
-| 実行するディレクトリ | リポジトリのルート | プロジェクトのディレクトリ（`simulation.yaml` のある所） |
-| `vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` | `$T/bin/vehicle_sil_launch` |
-| 設定ファイル | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` | `simulation.yaml` |
-| 準備 | 下の「準備」の 3 行 | 不要です。 |
-| Python の実行 | `uv run python <引数>` | `PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements $T/python/requirements-control.txt python <引数>` |
-| 例のスクリプト | `examples/launch_control/` | 入っていません。「最初のスクリプトを実行する」の全文をファイルに保存します。 |
+| 実行するディレクトリ | プロジェクトのディレクトリ（`simulation.yaml` のある所） | リポジトリのルート |
+| `vehicle_sil_launch` | `$T/bin/vehicle_sil_launch` | `build/linux-gcc-control/tools/launch/vehicle_sil_launch` |
+| 設定ファイル | `simulation.yaml` | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` |
+| Python のクライアント | `$T/python`（パッケージ `vehicle_sil_control`。gRPC のスタブ付き） | `python/`（パッケージ `vehicle_sil_control`） |
+| 準備 | 下の「ビルド済みのツールのとき」 | 下の「リポジトリのとき」 |
+| Python の実行 | `PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements $T/python/requirements-control.txt python <引数>` | `uv run python <引数>` |
+| 例のスクリプト | 入っていません。「最初のスクリプトを実行する」の全文をファイルに保存します。 | `examples/launch_control/` |
 
 ## 準備
+
+### ビルド済みのツールのとき
+
+インストールも生成も要りません。クライアントのパッケージと生成済みの gRPC のスタブは `$T/python` にあり、上の表のとおりに Python を実行すると、初回に uv が `requirements-control.txt` で固定した版のパッケージを入れます。プロジェクトのディレクトリで、シェルを開くたびに `T` を設定します。
+
+```sh
+T=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version> は tools/ の下のディレクトリ名のとおり
+```
+
+### リポジトリのとき
 
 Python のパッケージをインストールし、gRPC のスタブを生成します。
 
@@ -57,13 +60,13 @@ uv run python -m vehicle_sil_control.generate    # スタブを python/vehicle_s
 
 ### 確認
 
-`generate` は、生成先を 1 行で表示します。
+リポジトリのとき、`generate` は、生成先を 1 行で表示します。
 
 ```text
 generated into <リポジトリのルート>/python/vehicle_sil_control/_generated
 ```
 
-`vehicle_sil_launch` が Control Server を持っていることは、次のコマンドで確認できます。`control-server` と表示されれば、持っています。
+`vehicle_sil_launch` が Control Server を持っていることは、次のコマンドで確認できます（ビルド済みのツールでは `$T/bin/vehicle_sil_launch` で、いつも持っています）。`control-server` と表示されれば、持っています。
 
 ```sh
 build/linux-gcc-control/tools/launch/vehicle_sil_launch version --json | grep control-server
@@ -393,7 +396,7 @@ stands = c.sim.wait_paused()
 書き込むときのルールは、次の 5 つです。
 
 - どちらの場合も、`c.wait(seq, until="queued")` で ECU が受信したのを待ってから、時間を進めます。
-- 動いている途中で、`at` を指定しないか、一時停止している時刻を指定すると、結果が `late` になるか、反映されるステップが実行ごとに変わることがあります。
+- 動いている途中で、`at` を指定しないか、一時停止している時刻を指定すると、結果が `late` になるか、反映されるステップが実行ごとに変わることがあります。`at` を指定した書き込みは、ECU の次のステップで決まります。ECU が `at` 以降のステップをすでに実行していれば、その書き込みは `late` です。
 - 範囲の外の値と、出力の変数への書き込みは、例外にならず、結果が `invalid` になります。
 - Parameter（`show` が `input` ではなく `parameter` と表示する変数）に書き込めるのは、最初のステップの前だけです。
 - 同じ変数に、複数のクライアントが同じ時刻を指定して書き込むと、残る値は Server が受信した順で決まります。
@@ -403,6 +406,8 @@ ECU をバスから切断するのも、変数への書き込みです。どの 
 反映される時刻のルールの全体は、[control-api.md](../control-api.md) の「始まる前に書く（`--start-paused`）」と「Python」にあります。
 
 ## 書き込みの結果を待つ
+
+`c.wait(seq, until="done", timeout=30.0)` は、最大 `timeout` 秒（実時間）待ちます。
 
 | 呼び出し | 待つもの |
 |---|---|
@@ -435,7 +440,7 @@ expect(done.target("Engine").status == "applied" and done.target("Engine").appli
 待つときのルールは、次の 3 つです。
 
 - 拒否された書き込みは例外になりません。`status` を確認します。例外（`ControlError`）になるのは、呼び出しそのものが失敗したときです。
-- ECU が受信した書き込みでは、`c.wait(seq)` は、値が反映される時刻まで時間が進まないと戻りません。一時停止している間に呼ぶと、タイムアウト（既定 30 秒）で `ControlError` になります。
+- ECU が受信した書き込みでは、`c.wait(seq)` は、値が反映される時刻まで時間が進まないと戻りません（ECU は結果をステップの中で決めます）。一時停止している間に呼ぶと、`timeout` が過ぎたところで `ControlError`（`code` は `DEADLINE_EXCEEDED`）になります。一時停止中は、`until="queued"` で待ってから時間を進め、その後で `c.wait(seq)` を呼びます。
 - `write()` は、自動では送信し直しません。レスポンスを受信する前に接続が切れた書き込みは、受け付けられているかもしれません。
 
 `status` の値ごとの定義は、[internals/control.md](../../internals/control.md) の「Control Agent (`vehicle_sil::control`)」と「Control Server core (`vehicle_sil::control::Hub`)」にあります。
@@ -465,6 +470,7 @@ paused_at = stands.now
 - 受信するのは最新の値で、すべての値の記録ではありません。
 - シミュレーションが終わると、`for` も終わります。
 - 最速（既定）で動かすと、一時停止する前にシミュレーションが終わることがあります。途中で一時停止するときは、速度を下げる（例は `Launch(..., speed=0.25)`）か、時刻 0 で一時停止した状態で起動して `c.sim.run_until()` で進めます。
+- `watch()` の後の一時停止がどこで止まるかは、コンピューターの速さで変わります。毎回同じ仮想時刻で止めるには、一時停止した状態で起動してステップで進め、止まった時刻ごとに `snapshot()` で読みます（[control-api.md](../control-api.md#仮想時間で条件を待つ) の「仮想時間で条件を待つ」）。
 
 `watch()` の引数と、返すものの一覧は、[control-api.md](../control-api.md) の「Python」にあります。
 
@@ -492,10 +498,11 @@ expect(speed.speed is None and speed.paused, "the speed is max, and it still sta
 c.sim.resume()
 ```
 
-時間を操作するときのルールは、次の 6 つです。
+時間を操作するときのルールは、次の 7 つです。
 
 - `step()` と `run_until()` の後は、`c.sim.wait_paused()` で一時停止するのを待ってから、値を読みます。
 - `step()` が使えるのは、一時停止している間だけです。
+- 一時停止している時刻以前の時刻への `run_until()` はエラーになりません。シミュレーションはそこで一時停止したままで、呼び出しは今の時間の状態を返します。
 - `pause()` で一時停止する時刻と、`step()` で進む長さは、`vehicle_sil_launch` が決めたタイムステップの倍数に切り上げられます。そのため、一時停止した時刻は、`wait_paused()` が返す `now` で読みます。
 - 一時停止している間に速度を変えても、一時停止したままです。
 - 今はできない操作は `ControlError`（`code` が `FAILED_PRECONDITION`）に、引数のエラーは `INVALID_ARGUMENT` になります。
@@ -516,6 +523,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 - 途中で停止するときは、`launch.stop()` を呼びます。
 - `with Launch(...)` を抜けるときも、動いていれば停止します。
 - 実行が終わると、`vehicle_sil_launch` は Control Server を閉じ、待っている呼び出し（`watch()`、`wait()`、`wait_paused()`）は、そこで終わります。
+- 実行が中断したとき（たとえば ECU が失敗したとき）は、Control Server がそのすぐ後に閉じるので、`watch()` は失敗を示す前に終わることがあります。実行が終わった理由は、`launch.wait()` の結果（`result` と `findings`）で読みます。
 - 実行ごとのほかの指定（`speed`、`disable`、`stop_at_ms` など）は `Launch(...)` のキーワード引数で渡します（`arguments=[...]` は `serve --once` のホスト側 CLI 引数専用です）。
 
 結果の dict の読み方は、[simulation-run.md](../simulation-run.md) の「JSON（`run --json`）」にあります。

@@ -14,6 +14,7 @@ vehicle-sil の J1939 スタックで ECU のノードを作り、メッセー�
 | Request に応答する | `Node::on_request` | [Request に応答する](#request-に応答する) |
 | Request を送信して応答を受信する | `Requester` | [Request を送信して応答を受信する](#request-を送信して応答を受信する) |
 | 最新の値を読み、受信の途絶を検出する | `Monitor` | [受信を監視する](#受信を監視する) |
+| ノード自身の故障コード（DM1）を送信する | `Diagnostics` | [ノードの故障コード（DM1）を送信する](#ノードの故障コードdm1を送信する) |
 | ほかのノードの故障コードを読む | `parse_dtc_list()` | [ほかのノードの故障コード（DM1、DM2）を読む](#ほかのノードの故障コードdm1dm2を読む) |
 | ほかのノードのアドレスを変える | `AddressCommander` | [ほかのノードのアドレスを変える](#ほかのノードのアドレスを変える) |
 | 周期的な処理を書く | `PeriodicSender`、`Ecu::every` など | [周期的な処理の使い分け](#周期的な処理の使い分け) |
@@ -393,6 +394,33 @@ if (const auto status = EngineStatus::decode(eec.data())) { use(status->speed.va
 ```cpp
 .accept = [](const j1939::Message& m) { return j1939::codec::decode<EngineStatus>(m).has_value(); }
 ```
+
+## ノードの故障コード（DM1）を送信する
+
+断片です（`node` はノード、`oil_pressure_low` は利用者のもの）。`Diagnostics` は `tests/j1939/test_j1939_diagnostics.cpp` がテストしています。
+
+```cpp
+#include "vehicle_sil/j1939/diagnostics.hpp"   // CMake のターゲット vehicle_sil::j1939_diagnostics
+
+auto& diag = node.attach<j1939::Diagnostics>();                   // ノードに 1 つ
+const j1939::Dtc lowOil{0x7F0, 1, j1939::Lamp::AmberWarning};     // SPN、FMI、点けるランプ
+diag.set_active(lowOil, oil_pressure_low);                        // 状態が変わったら true
+```
+
+利用者は、どの故障コードがアクティブかを伝えるだけです。メッセージはコンポーネントが送信します。
+
+| 項目 | 動作 |
+|---|---|
+| 周期的な DM1 | ノードがアドレスを持っている間、持った時から 1 秒ごとに、アクティブな故障コードを全ノードに送信します。アクティブな故障コードがなければ、故障コードのない DM1 です。 |
+| 故障コードが変わったとき | 状態を変える `set_active()` は、次の機会に DM1 を送信します。故障コードごとに 1 秒に 1 回までです（その 1 秒の中の後の変化は、次の DM1 に表れます）。 |
+| Request | DM1 と DM2 の Request に応答し、DM3、DM11、DM22 で故障コードを消去します。消去するかどうかは `DiagnosticsOptions::on_clear` が決めます（`Clear`、`Refuse`、または `Defer` の後で `complete_clear()`）。 |
+| DM13 | `BroadcastSuppression::of(node)` が停止している間は、DM1 を全ノードに送信しません。Request には応答します。 |
+| `set_active()` を呼べる場所 | ネットワークのステップを進めるスレッドで、ステップの中でも外でも呼べます。ほかのスレッドからは `Host::post()` を通します。 |
+| エラー | SPN が 19 ビットを超えるか FMI が 31 を超えると `std::invalid_argument`、`DiagnosticsOptions::dtc_capacity`（既定 32）個の故障コードをもう知っていると `std::length_error` です。 |
+| 状態を読む | `is_active()`、`is_previously_active()`、`occurrence_count()`、`statistics()` です。 |
+| タイマー | ネットワークのタイマーを 3 つ（`Diagnostics::kTimers`）と、コンポーネントが `BroadcastSuppression` を付けたときはその分を使います（[タイマーの枠](#タイマーの枠timer_capacity)）。 |
+
+データの形と詳しい規則は、[internals/j1939.md](../internals/j1939.md#diagnostics-diagnostics) の「Diagnostics (`Diagnostics`)」にあります。コンポーネントだけで作った ECU の組の全体は、[examples/j1939/ecu_pair](../../examples/j1939/ecu_pair) を見てください。
 
 ## ほかのノードの故障コード（DM1、DM2）を読む
 

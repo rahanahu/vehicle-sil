@@ -171,7 +171,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `params` | `template` | Arguments (`name: value`) passed to the template's declared `parameters`. |
 | `timeout_ms: <ms>` | `wait_until` (required) | If the condition does not hold within this time, the step fails. |
 | `within_ms: <ms>` | `expect` | The step passes if the condition holds at least once in `[T, T + within_ms]` (where `T` is this step's time). The scenario moves to the next step as soon as it holds. |
-| `hold_for_ms: <ms>` | `expect` | Checks that the condition holds for the whole of this time. |
+| `hold_for_ms: <ms>` | `expect` | Checks that the condition holds in every sample of `[T, T + hold_for_ms]`, both ends included (see [Values that conditions see](#values-that-conditions-see)). |
 | `expect: { <variable>: <condition>, ... }` | `ramp`, `wave` | Checks that the condition holds all the time the value moves (from the step's time to its end). |
 | `undersampled: ok` | `wave`, `dither` | The check does not report the step's waveform even if it is finer than the ECU step. |
 
@@ -265,6 +265,19 @@ The JSON Schema is [schema/scenario.schema.json](../schema/scenario.schema.json)
 | Template | `schema/` contains a copy. `get_tools.py` overwrites it with the schema of the tools version it downloads. |
 | Tools archive | The schema is in `schema/`. |
 
+### Paths to other files
+
+`template: <path>` and `file` of `points` name another file with a relative path. The same rules apply to both. The root is the directory of the scenario file given to `--scenario`.
+
+| Topic | Rule |
+|---|---|
+| Starting point | The directory of the file that has the step: the scenario file, or the template file for a step inside a template. |
+| Separator | `/` between directories, on every OS. A path with `\` is an error. |
+| `..` | Allowed while the path stays inside the root. A step in `templates/check.yaml` can name `../traces/drive.csv`. In a file that is in the root itself (the scenario file, or a template next to it), every `..` leaves the root and is an error. |
+| Other errors | An absolute path (`/...`, `C:...`), an empty path, `//`, a trailing `/`, a path that names a directory, and a control character. |
+| Parameters | `file` of `points` can contain `${name}`; a `template` path cannot. |
+| Finding code | `scenario-template-file` for `template`, `scenario-points-file` for `points`. |
+
 ## Timing
 
 The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`. Before the first step, the "end of the previous step" is 0.
@@ -309,10 +322,11 @@ In a run with a scenario, every ECU whose values the scenario reads sends a samp
 |---|---|
 | `expect` at one point (time T) | For each variable, the last sample of its ECU from an ECU step that started at or before T ("the value at time T"). |
 | `wait_until`, `within_ms` | The value at time T and every sample received after it. A change that holds for a single sample is not missed. |
-| `hold_for_ms` | The same samples. If any one of them does not satisfy the condition, the step fails at that sample's time. |
+| `hold_for_ms` | The same samples, up to and including the sample of T + `hold_for_ms` (the closed interval `[T, T + hold_for_ms]`). If any one of them does not satisfy the condition, the step fails at that sample's time. |
 | `expect` beside `ramp` and `wave` | See [Checking values during a ramp or wave](#checking-values-during-a-ramp-or-wave). |
 
 - A value that changes and changes back within one ECU step is invisible: the values are read at the end of the step. The step size of the ECU is the finest that a scenario can judge.
+- A `hold_for_ms` step ends at T + `hold_for_ms`, and a next step without `after_ms` starts at that same time. Writes at a time are applied before the conditions at that time are judged (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)), so the last sample of the hold already shows such a step's writes. To keep them out of the hold, give the next step an `after_ms` greater than 0.
 - An ECU must send its samples within its steps, as an `ecu_main` executable does. If an executable with its own Control API transport sends from another thread, a sample can arrive after the launcher has judged its time; that sample is not judged, and the run gets the warning `control-link-late-values`.
 - No condition holds for a variable that has no sample yet (the finding says `it had no value yet (no sample of its ECU had arrived)`). In a variable-to-variable comparison, if either side has no sample yet or has a non-finite floating-point value (`NaN` or `Inf`), every operator—including `ne`—evaluates to `false`.
 - When a condition compares two variables (`{ variable: ... }`), both the left-hand and right-hand ECUs are read by the scenario (`--sample-every-step` under `samples: every_step`, and `watched: true` with a `sampled` series in `--timeline`). At each virtual timestamp, all samples arriving for that timestamp across all participants are latched together before conditions are evaluated, so the result does not depend on participant order in `simulation.yaml`. When the right-hand variable is an input driven by the scenario (including with `dither`), the comparison uses the `sampled` value reported by the ECU rather than the scheduled `written` value.
@@ -349,7 +363,7 @@ With `samples: as_sent`, it depends on whether the ECU step that starts at T tak
 
 To check that a value was applied in such a scenario, use `expect` with `within_ms`; it holds on the next sample.
 
-- **Same-time evaluation order (`scenario-same-time-order`)**: At the same virtual time `T`, steps run in file order. If an `expect` or `wait_until` appears earlier in the file than a later same-time write (`set`, `ramp`, `wave`, and so on) to the same variable, the check sees the value before that write, and `check` warns with `scenario-same-time-order`. Write the `set` before checking the same variable (or place checks in later time steps).
+- **Same-time evaluation order (`scenario-same-time-order`)**: At the same virtual time `T`, every write at `T` is applied before any condition at `T` is judged, whatever the order of the steps in the file. An `expect` or `wait_until` written before a `set`, `ramp`, `wave` or `dither` at the same `T` therefore sees the written value, not the value before it. Because the file order suggests otherwise, `check` warns with `scenario-same-time-order`, but only when the condition and the write name the same variable (on the left-hand side, or as the `variable` of a comparison); a condition and a write on different variables at the same time get no warning. A `ramp` or `wave` whose value at `T` is the current value (such as a `ramp` without `from`, or a `sine` without `around` and `phase_deg`) does not change it at `T`, so it gets no warning either. Write the write first, or, to check the value before it, give the write a later time (`after_ms` or `at_ms`).
 - **Downstream / cross-ECU reactions**: An `expect` at time `T` only reads the ECU sample taken at `T`. It does **not** wait for another ECU's periodic step or CAN/LIN bus propagation after a `set` at `T` (use `expect` with `within_ms` or `wait_until` to check downstream responses).
 
 ### Participants with a variable map (`variables`)
@@ -514,7 +528,7 @@ The example below is line 15 of [examples/ecu_main/scenarios/throttle_trace.yaml
 
 | Key | Required | Meaning |
 |---|---|---|
-| `file` | Yes | The CSV file, as a path from the directory of the scenario file, with `/` between directories. An absolute path, a path with `..` and a path with `\` are errors: a scenario reads only files in its own directory and below. |
+| `file` | Yes | The CSV file, as a relative path from the directory of the file that has the step (the scenario file, or a template), with `/` between directories. See [Paths to other files](#paths-to-other-files). |
 | `value` | Yes | The name of the value column. |
 | `time` | No | The name of the time column. Without it, the first column. |
 | `time_unit` | No | The unit of the times: `ms` (the default) or `s`. Either way, a time is counted from the start of the step and must come to a whole number of ms (`0.25` in `s` is 250 ms). |
@@ -805,7 +819,7 @@ Each entry under `parameters` has:
 
 Templates are **lexically isolated**: steps inside a template only see parameters declared in that template's `parameters` (`TemplateDefault < TemplateCall`). Scenario, configuration, variant, and `--param` values do not leak into templates unless passed explicitly via `params:` on `- template:` (where `"${outer}"` forwards the outer value without adding YAML quotes). When the same scenario parameter `${p}` is forwarded to multiple template parameters or typed direct steps, compatible numeric constraints narrow (`integer` + `number` becomes `integer`) and `values` lists intersect (an empty intersection is a `scenario-param` error); mixing `string` with numeric/boolean uses or `boolean` with numeric uses is a static `scenario-param` error (string interpolation such as `name: "Run ${p}"` adds no type constraint). When CLI `--param p=123` is bound only to `type: string`, `check --json` and `run --json` emit `"123"` consistently with `call_stack[].params`.
 
-Relative paths in `template:` and `points: { file: ... }` resolve from the declaring template's directory and may use `..` segments as long as the normalized path stays inside the root scenario's directory. Nested calls enforce a cycle check (`scenario-template-cycle`), maximum depth of 16 (`scenario-template-depth`), and maximum of 10,000 expanded steps (`scenario-template-steps`). Findings and failed steps inside templates include their template `file:line` and `called from:` `call_stack` provenance.
+Relative paths in `template:` and `points: { file: ... }` start from the directory of the template that writes them (see [Paths to other files](#paths-to-other-files)). Nested calls enforce a cycle check (`scenario-template-cycle`), maximum depth of 16 (`scenario-template-depth`), and maximum of 10,000 expanded steps (`scenario-template-steps`). Findings and failed steps inside templates include their template `file:line` and `called from:` `call_stack` provenance.
 
 ### Comparing the 3 ways to write a scenario
 
@@ -1112,7 +1126,7 @@ The check lists every error; it does not stop at the first one. The exit code is
 | `scenario-samples-unsupported` | Warning | The scenario reads the values of a participant whose executable does not say that it accepts `--sample-every-step` (no `sample-every-step` in the `features` of its `--describe`), so the run cannot ask it for a sample of every step. Not given for a participant without a description. See [How often the ECUs send their values](#how-often-the-ecus-send-their-values-samples). |
 | `scenario-samples-as-sent` | Note | The scenario has `samples: as_sent` and reads a value: it judges with the samples as each ECU sends them. |
 | `scenario-nothing-checked` | Warning | Every checking step (`expect`, `wait_until`, and `expect` beside `ramp` and `wave`) is skipped, so the scenario checks nothing. |
-| `scenario-same-time-order` | Warning | An `expect` or `wait_until` appears earlier in the file than a later value-changing write (`set`, `ramp`, `wave`, etc.) to the same variable at the same virtual time, so the condition sees the value before that write. |
+| `scenario-same-time-order` | Warning | An `expect` or `wait_until` appears earlier in the file than a value-changing write (`set`, `ramp`, `wave`, `dither`) to the same variable at the same virtual time. The write is applied first, so the condition sees the written value, not the value before it (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)). |
 | `scenario-step-skipped` | Note | The step uses a variable with `absent: true` or a variable of a participant that the variant disables, so it is skipped in the run. If only the `expect` beside a `ramp` or `wave` uses it, only that `expect` is skipped. |
 
 How the check judges a `dither`:
