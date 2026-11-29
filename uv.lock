@@ -1245,7 +1245,7 @@ wheels = [
 
 [[package]]
 name = "vehicle-sil-control"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "python" }
 
 [package.optional-dependencies]
@@ -1332,7 +1332,7 @@ schema = [
 
 [[package]]
 name = "vehicle-sil-gui"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "gui/server" }
 dependencies = [
     { name = "aiohttp" },
