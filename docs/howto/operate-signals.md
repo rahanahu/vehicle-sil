@@ -464,7 +464,7 @@ This code prints the first 2 lines of the output (`engine.speed 1000 rpm at 190 
 - Values come as `Values` objects: `.values` is a dict, `.time` the time of those values.
 - You receive the latest values, not a record of every value.
 - When the simulation ends, the `for` loop ends too.
-- At the fastest speed (the default), the simulation can end before you pause it. To pause partway, lower the speed (in the example, `Launch(..., arguments=["--speed", "0.25"])`), or start paused at time 0 and advance with `c.sim.run_until()`.
+- At the fastest speed (the default), the simulation can end before you pause it. To pause partway, lower the speed (in the example, `Launch(..., speed=0.25)`), or start paused at time 0 and advance with `c.sim.run_until()`.
 
 For the arguments of `watch()` and a list of what it returns, see "Python" in [control-api.md](../control-api.md#python).
 
@@ -516,7 +516,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 - To stop partway, call `launch.stop()`.
 - Leaving `with Launch(...)` also stops the run if it is still running.
 - When the run ends, `vehicle_sil_launch` closes the Control Server, and calls that are waiting (`watch()`, `wait()`, `wait_paused()`) end there.
-- Pass other options of `run` (`--speed`, `--disable` and others) with `Launch(..., arguments=[...])`.
+- Pass other per-run options (`speed`, `disable`, `stop_at_ms`, and others) as keyword arguments to `Launch(...)`; `arguments=[...]` is for host CLI flags of `serve --once`.
 
 For how to read the result dict, see "JSON (`run --json`)" in [simulation-run.md](../simulation-run.md#json-run---json).
 

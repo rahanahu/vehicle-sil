@@ -24,7 +24,7 @@ if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
 
 from vehicle_sil_control import Launch, LaunchError, RunHandle, Serve, ServeError, __version__, control_address  # noqa: E402
-from vehicle_sil_control.launcher import _MAX_FINDING_DETAIL_CHARS, _split_once_arguments, _why  # noqa: E402
+from vehicle_sil_control.launcher import _MAX_FINDING_DETAIL_CHARS, _why  # noqa: E402
 from vehicle_sil_control.serve import MAX_COMMAND_ID, MAX_COMMAND_LINE, _MAX_BAD_LINES, _MAX_STDERR_CHARS  # noqa: E402
 
 
@@ -1371,21 +1371,37 @@ class ServeUnitTest(unittest.TestCase):
                 self.assertIn("/fake/launch serve -- sim.yaml", str(prep_ctx.exception))
                 self.assertIn("prepare crashed", str(prep_ctx.exception))
 
-        # 4. Launch crash without result includes command, exit code, and stderr tail.
-        def crash_launch(cmd, **kw):
+        # 4a. Launch startup crash without hello/result includes command, exit code, and stderr tail.
+        def crash_launch_startup(cmd, **kw):
             proc = _FakeProcess(cmd, auto_hello=False, stderr_pipe=True)
             assert proc.stderr is not None
             proc.stderr.push_raw(b"launch fatal stderr\n")
             proc.finish(5)
             return proc
 
-        with mock.patch("vehicle_sil_control.launcher.subprocess.Popen", side_effect=crash_launch):
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=crash_launch_startup):
+            with self.assertRaises(LaunchError) as l_ctx:
+                Launch("/fake/launch", "sim.yaml", stderr=subprocess.PIPE)
+            self.assertIn("exit code 5", str(l_ctx.exception))
+            self.assertIn("/fake/launch serve --once --control 0 -- sim.yaml", str(l_ctx.exception))
+            self.assertIn("launch fatal stderr", str(l_ctx.exception))
+
+        # 4b. Launch mid-run crash without result includes command, exit code, and stderr tail.
+        def crash_launch_mid_run(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-crash", "id": cmd["id"]})
+                assert proc.stderr is not None
+                proc.stderr.push_raw(b"launch mid-run crash\n")
+                proc.finish(7)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda cmd, **kw: _FakeProcess(cmd, crash_launch_mid_run, stderr_pipe=True)):
             with Launch("/fake/launch", "sim.yaml", stderr=subprocess.PIPE) as launch:
-                with self.assertRaises(LaunchError) as l_ctx:
+                with self.assertRaises(LaunchError) as m_ctx:
                     launch.wait()
-                self.assertIn("code 5", str(l_ctx.exception))
-                self.assertIn("/fake/launch serve --once --control 0 -- sim.yaml", str(l_ctx.exception))
-                self.assertIn("launch fatal stderr", str(l_ctx.exception))
+                self.assertIn("exit code 7", str(m_ctx.exception))
+                self.assertIn("/fake/launch serve --once --control 0 -- sim.yaml", str(m_ctx.exception))
+                self.assertIn("launch mid-run crash", str(m_ctx.exception))
 
     def test_idle_crash_between_commands_and_broken_pipe_include_exit_context(self) -> None:
         procs: list[_FakeProcess] = []
@@ -1439,29 +1455,57 @@ class ServeUnitTest(unittest.TestCase):
             self.assertEqual(str(closed_ctx.exception), "vehicle_sil_launch serve has ended")
 
     def test_launch_pid_and_participant_pids(self) -> None:
-        # 1. Launch.pid and Launch.participant_pids.
+        # 1. Launch.pid, Launch.participant_pids, and Launch.events (stream-wide).
+        def launch_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                run_id = "0123456789abcdef-1"
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": run_id, "id": cmd["id"]})
+                proc.stdout.push_event({"event": "control_server", "seq": 3, "run": run_id, "address": "127.0.0.1:5000"})
+                proc.stdout.push_event({"event": "participant", "seq": 4, "run": run_id, "name": "Engine", "state": "started", "pid": 8001})
+                proc.stdout.push_event({"event": "participant", "seq": 5, "run": run_id, "name": "Dashboard", "state": "started", "pid": 8002})
+                proc.stdout.push_event({"event": "participant", "seq": 6, "run": run_id, "name": "Engine", "state": "joined"})
+                proc.stdout.push_event({"event": "participant", "seq": 7, "run": run_id, "name": "Disabled", "state": "disabled"})
+                proc.stdout.push_event({"event": "participant", "seq": 8, "run": run_id, "name": "BadPid", "state": "started", "pid": True})
+                proc.stdout.push_event({"event": "log", "seq": 9, "run": run_id, "source": "Engine", "line": "hi"})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 10,
+                    "run": run_id,
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed"},
+                })
+                proc.finish(0)
+
         def launch_popen(cmd, **kw):
-            proc = _FakeProcess(cmd, auto_hello=False)
+            proc = _FakeProcess(cmd, launch_handler)
             proc.pid = 7777
-            proc.stdout.push_event({"event": "control_server", "seq": 1, "address": "127.0.0.1:5000"})
-            proc.stdout.push_event({"event": "participant", "seq": 2, "name": "Engine", "state": "started", "pid": 8001})
-            proc.stdout.push_event({"event": "participant", "seq": 3, "name": "Dashboard", "state": "started", "pid": 8002})
-            proc.stdout.push_event({"event": "participant", "seq": 4, "name": "Engine", "state": "joined"})
-            proc.stdout.push_event({"event": "participant", "seq": 5, "name": "Disabled", "state": "disabled"})
-            proc.stdout.push_event({"event": "participant", "seq": 6, "name": "BadPid", "state": "started", "pid": True})
-            proc.stdout.push_event({"event": "result", "seq": 7, "result": {"result": "passed"}})
-            proc.finish(0)
             return proc
 
-        with mock.patch("vehicle_sil_control.launcher.subprocess.Popen", side_effect=launch_popen):
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_popen):
             with Launch("/fake/launch", "sim.yaml") as launch:
                 self.assertEqual(launch.pid, 7777)
+                self.assertEqual(launch.address, "127.0.0.1:5000")
+                self.assertEqual(launch.wait_for_event("hello")["launcher"], "0123456789abcdef")
                 self.assertEqual(launch.wait()["result"], "passed")
+                self.assertEqual(launch.result, {"result": "passed"})
+                self.assertEqual(launch.returncode, 0)
                 pids = launch.participant_pids
                 self.assertEqual(pids, {"Engine": 8001, "Dashboard": 8002})
                 # Mutating the returned copy must not affect subsequent calls.
                 pids["Engine"] = 0
                 self.assertEqual(launch.participant_pids, {"Engine": 8001, "Dashboard": 8002})
+                # Launch.events includes stream-level events (hello, status) as well as run events.
+                event_names = [e["event"] for e in launch.events]
+                self.assertEqual(event_names[:4], ["hello", "status", "run_start", "control_server"])
+                self.assertIn("log", event_names)
+                self.assertEqual(event_names[-1], "result")
+
+        # keep_logs=False omits log events from Launch.events.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_popen):
+            with Launch("/fake/launch", "sim.yaml", keep_logs=False) as launch_no_logs:
+                self.assertEqual(launch_no_logs.wait()["result"], "passed")
+                self.assertNotIn("log", [e["event"] for e in launch_no_logs.events])
 
         # 2. RunHandle.participant_pids is isolated per run.
         run_num = [0]
@@ -1548,173 +1592,442 @@ class ServeUnitTest(unittest.TestCase):
                     runner.start(intent={"scenario": "s.yaml", "cli_params": {"pad": "x" * 70000}})
                 self.assertEqual(big_ctx.exception.reason, "invalid-command")
 
-    def test_launch_split_once_arguments_case_cli_params_and_kwargs(self) -> None:
-        # --param forwards raw strings verbatim under cli_params without type guessing.
-        host, cmd = _split_once_arguments(
-            [
-                "--scenario",
-                "scn.yaml",
-                "--case",
-                "cold",
-                "--after-scenario",
-                "pause",
-                "--param",
-                "code=0123",
-                "--param",
-                "tag=50",
-                "--param",
-                "hex=0x10",
-                "--param",
-                "eq=a=b",
-                "--log-dir",
-                "logs",
-            ],
-            start_paused=False,
-        )
-        self.assertEqual(host, ["--log-dir", "logs"])
-        self.assertEqual(
-            cmd,
-            {
-                "command": "run",
-                "intent": {
-                    "scenario": "scn.yaml",
-                    "case": "cold",
-                    "after_scenario": "pause",
-                    "cli_params": {"code": "0123", "tag": "50", "hex": "0x10", "eq": "a=b"},
-                },
-            },
-        )
+    def test_launch_kwargs_host_flags_and_legacy_argument_rejection(self) -> None:
+        captured: list[_FakeProcess] = []
 
-        # Typed params kwarg coexists with cli_params from --param alongside case and after_scenario kwargs.
-        _, merged = _split_once_arguments(
-            ["--scenario", "scn.yaml", "--param", "tag=50"],
-            start_paused=False,
-            case="kw_case",
-            params={"tag": 10, "keep": True, "ratio": 0.25},
-            after_scenario="pause",
-        )
-        self.assertEqual(
-            merged["intent"],
-            {
-                "scenario": "scn.yaml",
-                "case": "kw_case",
-                "params": {"tag": 10, "keep": True, "ratio": 0.25},
-                "after_scenario": "pause",
-                "cli_params": {"tag": "50"},
-            },
-        )
-
-        # Validation errors: malformed/duplicate --param, bad types, conflicting/duplicate case or
-        # after_scenario, and combining --request with any inline run option.
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--param", "missing_equals"], start_paused=False)
-        with self.assertRaises(ValueError) as dup_param:
-            _split_once_arguments(["--param", "n_thr=11", "--param", "n_thr=22"], start_paused=False)
-        self.assertIn("n_thr", str(dup_param.exception))
-        with self.assertRaises(TypeError):
-            _split_once_arguments([], start_paused=False, case=1)  # type: ignore[arg-type]
-        with self.assertRaises(TypeError):
-            _split_once_arguments([], start_paused=False, params=["a=1"])  # type: ignore[arg-type]
-        with self.assertRaises(TypeError):
-            _split_once_arguments([], start_paused=False, after_scenario=1)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--case", "cli_case"], start_paused=False, case="kw_case")
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--case", "c1", "--case", "c2"], start_paused=False)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--after-scenario", "stop"], start_paused=False, after_scenario="pause")
-        with self.assertRaises(ValueError):
-            _split_once_arguments(
-                ["--after-scenario", "pause", "--after-scenario", "stop"], start_paused=False
-            )
-        for bad_args, bad_kwargs in [
-            (["--request", "bench.json"], {"case": "c1"}),
-            (["--request", "bench.json"], {"params": {"k": 1}}),
-            (["--request", "bench.json"], {"after_scenario": "pause"}),
-            (["--request", "bench.json", "--case", "high"], {}),
-            (["--request", "bench.json", "--param", "n_thr=77"], {}),
-            (["--request", "bench.json", "--after-scenario", "pause"], {}),
-            (["--request", "bench.json", "--variant", "v1"], {}),
-            (["--request", "bench.json"], {"start_paused": True}),
-        ]:
-            with self.assertRaises(ValueError):
-                _split_once_arguments(
-                    bad_args,
-                    start_paused=bool(bad_kwargs.pop("start_paused", False)),
-                    **bad_kwargs,
-                )
-        # Host flags and --timeline still work alongside --request.
-        req_host, req_cmd = _split_once_arguments(
-            ["--request", "bench.json", "--timeline", "out.json", "--log-dir", "logs"],
-            start_paused=False,
-        )
-        self.assertEqual(req_host, ["--log-dir", "logs"])
-        self.assertEqual(req_cmd, {"command": "run", "request": "bench.json", "timeline": "out.json"})
-
-        # Launch constructor forwards case, params, after_scenario, and --param cli_params to stdin.
-        captured_procs: list[_FakeProcess] = []
+        def launch_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                run_id = "0123456789abcdef-1"
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": run_id, "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": run_id,
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed"},
+                })
+                proc.finish(0)
 
         def launch_popen(argv, **kw):
-            proc = _FakeProcess(argv, auto_hello=False)
-            proc.stdout.push_event({"event": "result", "seq": 1, "result": {"result": "passed"}})
-            proc.finish(0)
-            captured_procs.append(proc)
+            proc = _FakeProcess(argv, launch_handler)
+            captured.append(proc)
             return proc
 
-        with mock.patch("vehicle_sil_control.launcher.subprocess.Popen", side_effect=launch_popen):
+        # 1. All execution-condition kwargs and host-config kwargs are forwarded via Serve(once=True, control=True).
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_popen):
             with Launch(
-                "/fake/launch",
-                "sim.yaml",
+                pathlib.Path("/fake/launch"),
+                pathlib.Path("sim.yaml"),
+                address="127.0.0.1:8510",
+                credentials=pathlib.Path("c.txt"),
+                tls_cert="cert.pem",
+                tls_key="key.pem",
+                audit_log="audit.log",
+                log_dir="logs",
+                timeout_ms=5000,
+                describe_timeout_ms=1000,
+                participant_start_timeout_ms=2000,
+                participant_stop_timeout_ms=3000,
+                events_stall_ms=4000,
+                variant="hil",
+                params={"keep": 7, "code": "0123", "flag": True},
+                scenario=pathlib.Path("scn.yaml"),
                 case="nominal",
-                params={"keep": 7},
-                after_scenario="stop",
-                arguments=["--scenario", "scn.yaml", "--param", "code=0123"],
+                disable=["Aux"],
+                enable=["Extra"],
+                manual=["Bench"],
+                connect={"CAN1": "vcan0"},
+                time_policy="free",
+                speed=0.5,
+                start_paused=True,
+                strict=True,
+                stop_at_ms=2500,
+                late_tolerance_ms=25,
+                after_scenario="pause",
+                record=["Engine.mode", "Engine.throttle", "Engine.mode"],
+                record_after_fail_ms=300,
+                record_events=True,
+                record_can=True,
+                timeline=pathlib.Path("out.json"),
+                arguments=("--extra-host-flag",),
+                cwd=pathlib.Path("/work"),
             ) as launch:
                 self.assertEqual(launch.wait()["result"], "passed")
         self.assertEqual(
-            captured_procs[0].stdin.commands[0],
+            captured[0].command,
+            [
+                "/fake/launch",
+                "serve",
+                "--once",
+                "--control",
+                "127.0.0.1:8510",
+                "--control-credentials",
+                "c.txt",
+                "--control-tls-cert",
+                "cert.pem",
+                "--control-tls-key",
+                "key.pem",
+                "--control-audit-log",
+                "audit.log",
+                "--log-dir",
+                "logs",
+                "--timeout-ms",
+                "5000",
+                "--describe-timeout-ms",
+                "1000",
+                "--participant-start-timeout-ms",
+                "2000",
+                "--participant-stop-timeout-ms",
+                "3000",
+                "--events-stall-ms",
+                "4000",
+                "--extra-host-flag",
+                "--",
+                "sim.yaml",
+            ],
+        )
+        self.assertEqual(
+            captured[0].stdin.commands[0],
             {
                 "command": "run",
+                "id": 1,
+                "timeline": "out.json",
                 "intent": {
-                    "case": "nominal",
-                    "params": {"keep": 7},
-                    "after_scenario": "stop",
+                    "variant": "hil",
                     "scenario": "scn.yaml",
-                    "cli_params": {"code": "0123"},
+                    "case": "nominal",
+                    "params": {"keep": 7, "code": "0123", "flag": True},
+                    "disable": ["Aux"],
+                    "enable": ["Extra"],
+                    "manual": ["Bench"],
+                    "record": ["Engine.mode", "Engine.throttle"],
+                    "record_after_fail_ms": 300,
+                    "record_events": True,
+                    "record_can": True,
+                    "connect": {"CAN1": "vcan0"},
+                    "time_policy": "free",
+                    "speed": 0.5,
+                    "start_paused": True,
+                    "strict": True,
+                    "stop_at_ms": 2500,
+                    "late_tolerance_ms": 25,
+                    "after_scenario": "pause",
                 },
             },
         )
 
-    def test_record_signal_arguments_and_validation(self) -> None:
-        # _split_once_arguments merges record kwarg + repeatable --record preserving order and deduplicating.
-        host, cmd = _split_once_arguments(
-            ["--record", "Dashboard.speed", "--record", "Engine.mode", "--record", "Dashboard.speed"],
-            start_paused=False,
-            record=["Engine.mode", "Engine.throttle"],
-        )
-        self.assertEqual(host, [])
+        # 2. request + timeline + host arguments work together; no intent is sent when only request is passed.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_popen):
+            with Launch(
+                "/fake/launch",
+                "sim.yaml",
+                request="bench.json",
+                timeline="out.json",
+                arguments=["--log-dir", "logs"],
+            ) as launch:
+                self.assertEqual(launch.wait()["result"], "passed")
         self.assertEqual(
-            cmd,
+            captured[1].command,
+            ["/fake/launch", "serve", "--once", "--control", "0", "--log-dir", "logs", "--", "sim.yaml"],
+        )
+        self.assertEqual(
+            captured[1].stdin.commands[0],
+            {"command": "run", "id": 1, "request": "bench.json", "timeline": "out.json"},
+        )
+
+        # 3. Raw intent kwarg (including inline cli_params) forwards verbatim.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_popen):
+            with Launch(
+                "/fake/launch",
+                "sim.yaml",
+                intent={"scenario": "scn.yaml", "params": {"keep": 7}, "cli_params": {"code": "0123"}},
+            ) as launch:
+                self.assertEqual(launch.wait()["result"], "passed")
+        self.assertEqual(
+            captured[2].stdin.commands[0],
             {
                 "command": "run",
-                "intent": {"record": ["Engine.mode", "Engine.throttle", "Dashboard.speed"]},
+                "id": 1,
+                "intent": {"scenario": "scn.yaml", "params": {"keep": 7}, "cli_params": {"code": "0123"}},
             },
         )
 
-        # Reject non-sequence string/bytes with "signal names" wording, empty strings, and --request conflicts.
-        with self.assertRaises(TypeError) as str_err:
-            _split_once_arguments([], start_paused=False, record="Engine.speed")  # type: ignore[arg-type]
-        self.assertIn("signal names", str(str_err.exception))
-        with self.assertRaises(ValueError):
-            _split_once_arguments([], start_paused=False, record=[""])
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--record", ""], start_paused=False)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json"], start_paused=False, record=["Engine.speed"])
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json", "--record", "Engine.speed"], start_paused=False)
+        # 4. Validation errors (legacy per-run flags in arguments, request + inline conflicts, bad types)
+        #    fail before spawning any child process.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for bad_args, expected_kw in [
+                (["--speed", "0.25"], "speed="),
+                (["--speed=0.25"], "speed="),
+                (["--stop-at-ms", "1000"], "stop_at_ms="),
+                (["--scenario", "scn.yaml"], "scenario="),
+                (["--case", "cold"], "case="),
+                (["--variant", "v1"], "variant="),
+                (["--param", "code=0123"], "params="),
+                (["--disable", "Engine"], "disable="),
+                (["--enable", "Engine"], "enable="),
+                (["--manual", "Engine"], "manual="),
+                (["--connect", "CAN=vcan0"], "connect="),
+                (["--time-policy", "free"], "time_policy="),
+                (["--start-paused"], "start_paused="),
+                (["--strict"], "strict="),
+                (["--late-tolerance-ms", "25"], "late_tolerance_ms="),
+                (["--after-scenario", "pause"], "after_scenario="),
+                (["--record", "Engine.speed"], "record="),
+                (["--record-after-fail-ms", "300"], "record_after_fail_ms="),
+                (["--record-events"], "record_events="),
+                (["--record-can"], "record_can="),
+                (["--request", "bench.json"], "request="),
+                (["--timeline", "out.json"], "timeline="),
+            ]:
+                with self.assertRaises(ValueError) as err:
+                    Launch("/fake/launch", "sim.yaml", arguments=bad_args)
+                self.assertIn(expected_kw, str(err.exception))
 
-        # Serve.start(record=...) deduplicates and validates with aligned "signal names" wording.
+            with self.assertRaises(TypeError):
+                Launch("/fake/launch", "sim.yaml", arguments="--log-dir logs")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                Launch("/fake/launch", "sim.yaml", arguments=[123])  # type: ignore[list-item]
+            with self.assertRaises(TypeError):
+                Launch("/fake/launch", "sim.yaml", case=1)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                Launch("/fake/launch", "sim.yaml", params=["a=1"])  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                Launch("/fake/launch", "sim.yaml", after_scenario=1)  # type: ignore[arg-type]
+            for bad_kwargs in [
+                {"request": "bench.json", "case": "c1"},
+                {"request": "bench.json", "params": {"k": 1}},
+                {"request": "bench.json", "after_scenario": "pause"},
+                {"request": "bench.json", "variant": "v1"},
+                {"request": "bench.json", "start_paused": True},
+                {"request": "bench.json", "intent": {"scenario": "scn.yaml"}},
+                {"intent": {"scenario": "scn.yaml"}, "start_paused": True},
+            ]:
+                with self.assertRaises(ValueError):
+                    Launch("/fake/launch", "sim.yaml", **bad_kwargs)
+            popen_mock.assert_not_called()
+
+        # 5. If Serve.start() refuses the run, Launch closes the Serve process cleanly and raises LaunchError.
+        refused_procs: list[_FakeProcess] = []
+
+        def refuse_run(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "command",
+                    "seq": 2,
+                    "t_ms": 2,
+                    "id": cmd["id"],
+                    "command": "run",
+                    "accepted": False,
+                    "reason": "invalid-command",
+                    "message": "bad run request",
+                })
+
+        def refuse_popen(argv, **kw):
+            proc = _FakeProcess(argv, refuse_run)
+            refused_procs.append(proc)
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=refuse_popen):
+            with self.assertRaises(LaunchError) as ref_ctx:
+                Launch("/fake/launch", "sim.yaml")
+            self.assertIn("bad run request", str(ref_ctx.exception))
+        self.assertTrue(refused_procs[0].stdin.closed)
+        self.assertEqual(refused_procs[0].returncode, 0)
+
+        # 6. Launch.send() targets the active run, Launch.stop() stops it, and Launch.wait() timeout kills it.
+        sent_to_run: list[dict] = []
+
+        def hang_handler(proc: _FakeProcess, cmd: dict) -> None:
+            sent_to_run.append(cmd)
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-hang", "id": cmd["id"]})
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda argv, **kw: _FakeProcess(argv, hang_handler)):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                launch.send({"command": "pause"})
+                self.assertEqual(sent_to_run[-1], {"command": "pause", "run": "r-hang"})
+                with self.assertRaises(LaunchError) as to_ctx:
+                    launch.wait(timeout=0.05)
+                self.assertIn("killed", str(to_ctx.exception))
+            self.assertEqual(launch.returncode, -9)
+
+    def test_launch_events_participant_pids_and_result_atomic_visibility(self) -> None:
+        # Even in the window after Serve invokes on_event (Launch._record_event) and before
+        # Serve._dispatch_event acquires _changed to update RunHandle, Launch.events,
+        # Launch.participant_pids, and Launch.result must agree atomically.
+        pause_after_participant = threading.Event()
+        resume_participant = threading.Event()
+        pause_after_result = threading.Event()
+        resume_result = threading.Event()
+        procs: list[_FakeProcess] = []
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-vis", "id": cmd["id"]})
+
+        def make_proc(argv, **kw):
+            proc = _FakeProcess(argv, handler)
+            procs.append(proc)
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                orig_on_event = launch._serve._on_event
+                assert orig_on_event is not None
+
+                def gated_on_event(ev: dict) -> None:
+                    orig_on_event(ev)
+                    if ev.get("event") == "participant":
+                        pause_after_participant.set()
+                        resume_participant.wait(timeout=5.0)
+                    elif ev.get("event") == "result":
+                        pause_after_result.set()
+                        resume_result.wait(timeout=5.0)
+
+                launch._serve._on_event = gated_on_event
+                procs[0].stdout.push_event({
+                    "event": "participant",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": "r-vis",
+                    "name": "Engine",
+                    "state": "started",
+                    "pid": 4321,
+                })
+                self.assertTrue(pause_after_participant.wait(timeout=5.0))
+                try:
+                    # RunHandle has not processed this event yet, yet Launch.events and
+                    # Launch.participant_pids must already agree.
+                    self.assertTrue(any(e.get("event") == "participant" for e in launch.events))
+                    self.assertEqual(launch.participant_pids, {"Engine": 4321})
+                finally:
+                    resume_participant.set()
+
+                procs[0].stdout.push_event({
+                    "event": "result",
+                    "seq": 4,
+                    "t_ms": 4,
+                    "run": "r-vis",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed"},
+                })
+                self.assertTrue(pause_after_result.wait(timeout=5.0))
+                try:
+                    # RunHandle has not processed result yet, yet Launch.events and Launch.result must agree.
+                    self.assertTrue(any(e.get("event") == "result" for e in launch.events))
+                    self.assertEqual(launch.result, {"result": "passed"})
+                finally:
+                    resume_result.set()
+
+                procs[0].finish(0)
+                self.assertEqual(launch.wait(timeout=5.0), {"result": "passed"})
+
+    def test_launch_wait_timeout_vs_result_race_and_post_result_hang_cleanup(self) -> None:
+        # 1. Timeout-vs-result race: if RunHandle.wait() raises ServeError just as the result arrives,
+        #    Launch.wait() returns that result instead of falsely raising "ended without writing a result".
+        procs: list[_FakeProcess] = []
+
+        def run_only_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-race", "id": cmd["id"]})
+
+        def make_proc(argv, **kw):
+            proc = _FakeProcess(argv, run_only_handler)
+            procs.append(proc)
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                def racing_run_wait(timeout: float = 120.0) -> dict:
+                    procs[0].stdout.push_event({
+                        "event": "result",
+                        "seq": 3,
+                        "t_ms": 3,
+                        "run": "r-race",
+                        "launcher_ends": True,
+                        "status": {"launcher_state": "ended"},
+                        "result": {"result": "passed"},
+                    })
+                    deadline = time.monotonic() + 5.0
+                    while launch._run.result_event is None and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    raise ServeError(f"run r-race did not finish within {timeout} s")
+
+                with mock.patch.object(launch._run, "wait", side_effect=racing_run_wait):
+                    res = launch.wait(timeout=5.0)
+                self.assertEqual(res, {"result": "passed"})
+                self.assertEqual(launch.returncode, 0)
+
+        # 2. Post-result process-exit hang: Serve.wait() joins reader threads on kill, and Launch.wait()
+        #    closes pipes and raises LaunchError ("did not end within ... s: it was killed").
+        def hang_after_result(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-post", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": "r-post",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed"},
+                })
+
+        # Ignore EOF so the fake child stays alive past the wait timeout until killed.
+        hung_proc = _FakeProcess(
+            ["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"],
+            handler=hang_after_result,
+            stderr_pipe=True,
+            on_eof=lambda _p: None,
+        )
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=hung_proc):
+            launch = Launch("/fake/launch", "sim.yaml", stderr=subprocess.PIPE)
+            with self.assertRaises(LaunchError) as post_ctx:
+                launch.wait(timeout=0.05)
+            self.assertNotIsInstance(post_ctx.exception, ServeError)
+            self.assertIn("did not end within 0.05 s: it was killed", str(post_ctx.exception))
+            self.assertEqual(launch.returncode, -9)
+            self.assertFalse(launch._serve._reader is not None and launch._serve._reader.is_alive())
+            self.assertFalse(launch._serve._stderr_reader is not None and launch._serve._stderr_reader.is_alive())
+            self.assertTrue(hung_proc.stdout._closed)
+            assert hung_proc.stderr is not None
+            self.assertTrue(hung_proc.stderr._closed)
+            self.assertTrue(hung_proc.stdin.closed)
+
+        # 3. Serve.wait() itself also joins both reader threads when killing a hung child on timeout.
+        serve_hung = _FakeProcess(
+            ["/fake/launch", "serve", "--", "sim.yaml"],
+            stderr_pipe=True,
+            on_eof=lambda _p: None,
+        )
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=serve_hung):
+            srv = Serve("/fake/launch", "sim.yaml", stderr=subprocess.PIPE)
+            try:
+                with self.assertRaises(ServeError) as srv_ctx:
+                    srv.wait(timeout=0.05)
+                self.assertIn("killed", str(srv_ctx.exception))
+                self.assertEqual(srv.returncode, -9)
+                self.assertFalse(srv._reader is not None and srv._reader.is_alive())
+                self.assertFalse(srv._stderr_reader is not None and srv._stderr_reader.is_alive())
+            finally:
+                srv.close()
+
+    def test_record_signal_arguments_and_validation(self) -> None:
+        # Launch(record=...) and Serve.start(record=...) deduplicate and validate with "signal names" wording.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            with self.assertRaises(TypeError) as str_err:
+                Launch("/fake/launch", "sim.yaml", record="Engine.speed")  # type: ignore[arg-type]
+            self.assertIn("signal names", str(str_err.exception))
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", record=[""])
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", request="bench.json", record=["Engine.speed"])
+            popen_mock.assert_not_called()
+
         def handler(proc: _FakeProcess, c: dict) -> None:
             if c.get("command") == "run":
                 proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-1", "id": c["id"]})
@@ -1742,54 +2055,17 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(run_cmds[0]["intent"], {"record": ["Dashboard.speed", "Engine.mode"]})
 
     def test_record_after_fail_ms_arguments_and_validation(self) -> None:
-        # _split_once_arguments accepts record_after_fail_ms kwarg or --record-after-fail-ms CLI flag.
-        host, cmd = _split_once_arguments(
-            ["--scenario", "scn.yaml", "--record-after-fail-ms", "300"],
-            start_paused=False,
-        )
-        self.assertEqual(host, [])
-        self.assertEqual(
-            cmd,
-            {"command": "run", "intent": {"scenario": "scn.yaml", "record_after_fail_ms": 300}},
-        )
-
-        host2, cmd2 = _split_once_arguments(
-            ["--scenario", "scn.yaml"],
-            start_paused=False,
-            record_after_fail_ms=600000,
-        )
-        self.assertEqual(host2, [])
-        self.assertEqual(
-            cmd2,
-            {"command": "run", "intent": {"scenario": "scn.yaml", "record_after_fail_ms": 600000}},
-        )
-
-        # Duplicate specification is refused.
-        with self.assertRaises(ValueError):
-            _split_once_arguments(
-                ["--record-after-fail-ms", "200"],
-                start_paused=False,
-                record_after_fail_ms=100,
-            )
-        with self.assertRaises(ValueError):
-            _split_once_arguments(
-                ["--record-after-fail-ms", "100", "--record-after-fail-ms", "200"],
-                start_paused=False,
-            )
-
-        # Reject bool, non-int, 0, negative, and > 600000.
-        for bad_type in (True, False, 100.0, "100"):
-            with self.assertRaises(TypeError):
-                _split_once_arguments([], start_paused=False, record_after_fail_ms=bad_type)  # type: ignore[arg-type]
-        for bad_val in (0, -1, 600001):
+        # Launch(record_after_fail_ms=...) rejects bool, non-int, out-of-range, and request conflicts before spawn.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for bad_type in (True, False, 100.0, "100"):
+                with self.assertRaises(TypeError):
+                    Launch("/fake/launch", "sim.yaml", record_after_fail_ms=bad_type)  # type: ignore[arg-type]
+            for bad_val in (0, -1, 600001):
+                with self.assertRaises(ValueError):
+                    Launch("/fake/launch", "sim.yaml", record_after_fail_ms=bad_val)
             with self.assertRaises(ValueError):
-                _split_once_arguments([], start_paused=False, record_after_fail_ms=bad_val)
-            with self.assertRaises(ValueError):
-                _split_once_arguments(["--record-after-fail-ms", str(bad_val)], start_paused=False)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--record-after-fail-ms", "not-an-int"], start_paused=False)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json"], start_paused=False, record_after_fail_ms=300)
+                Launch("/fake/launch", "sim.yaml", request="bench.json", record_after_fail_ms=300)
+            popen_mock.assert_not_called()
 
         # Serve.start(record_after_fail_ms=...) validates and forwards inline.
         def handler(proc: _FakeProcess, c: dict) -> None:
@@ -1820,26 +2096,13 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(run_cmds[0]["intent"], {"scenario": "scn.yaml", "record_after_fail_ms": 300})
 
     def test_record_events_arguments_and_validation(self) -> None:
-        # _split_once_arguments accepts record_events kwarg and --record-events CLI flag.
-        host, cmd = _split_once_arguments(["--record-events"], start_paused=False)
-        self.assertEqual(host, [])
-        self.assertEqual(cmd, {"command": "run", "intent": {"record_events": True}})
-
-        host2, cmd2 = _split_once_arguments([], start_paused=False, record_events=True)
-        self.assertEqual(host2, [])
-        self.assertEqual(cmd2, {"command": "run", "intent": {"record_events": True}})
-
-        host3, cmd3 = _split_once_arguments([], start_paused=False, record_events=False)
-        self.assertEqual(host3, [])
-        self.assertEqual(cmd3, {"command": "run"})
-
-        for bad_type in (1, 0, "true", None):
-            with self.assertRaises(TypeError):
-                _split_once_arguments([], start_paused=False, record_events=bad_type)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json"], start_paused=False, record_events=True)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json", "--record-events"], start_paused=False)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for bad_type in (1, 0, "true"):
+                with self.assertRaises(TypeError):
+                    Launch("/fake/launch", "sim.yaml", record_events=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", request="bench.json", record_events=True)
+            popen_mock.assert_not_called()
 
         # Serve.start(record_events=...) validates bool and forwards inline.
         def handler(proc: _FakeProcess, c: dict) -> None:
@@ -1870,26 +2133,13 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(run_cmds[1]["intent"], {"record_events": False})
 
     def test_record_can_arguments_and_validation(self) -> None:
-        # _split_once_arguments accepts record_can kwarg and --record-can CLI flag.
-        host, cmd = _split_once_arguments(["--record-can"], start_paused=False)
-        self.assertEqual(host, [])
-        self.assertEqual(cmd, {"command": "run", "intent": {"record_can": True}})
-
-        host2, cmd2 = _split_once_arguments([], start_paused=False, record_can=True)
-        self.assertEqual(host2, [])
-        self.assertEqual(cmd2, {"command": "run", "intent": {"record_can": True}})
-
-        host3, cmd3 = _split_once_arguments([], start_paused=False, record_can=False)
-        self.assertEqual(host3, [])
-        self.assertEqual(cmd3, {"command": "run"})
-
-        for bad_type in (1, 0, "true", None):
-            with self.assertRaises(TypeError):
-                _split_once_arguments([], start_paused=False, record_can=bad_type)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json"], start_paused=False, record_can=True)
-        with self.assertRaises(ValueError):
-            _split_once_arguments(["--request", "bench.json", "--record-can"], start_paused=False)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for bad_type in (1, 0, "true"):
+                with self.assertRaises(TypeError):
+                    Launch("/fake/launch", "sim.yaml", record_can=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", request="bench.json", record_can=True)
+            popen_mock.assert_not_called()
 
         # Serve.start(record_can=...) validates bool and forwards inline.
         def handler(proc: _FakeProcess, c: dict) -> None:
@@ -1971,10 +2221,13 @@ class ServeUnitTest(unittest.TestCase):
         self.assertEqual(grpc_helpers.REASON_RUN_CHANGED, "run-changed")
 
     def test_removed_legacy_sdk_shims_and_cli_metadata(self) -> None:
-        # --late-tolerance-ms is no longer translated into intent by Launch/_split_once_arguments.
-        host, cmd = _split_once_arguments(["--late-tolerance-ms", "25"], start_paused=False)
-        self.assertEqual(host, ["--late-tolerance-ms", "25"])
-        self.assertEqual(cmd, {"command": "run"})
+        from vehicle_sil_control import launcher as launcher_mod
+
+        # _split_once_arguments is removed; per-run flags in arguments raise ValueError guiding to kwargs.
+        self.assertFalse(hasattr(launcher_mod, "_split_once_arguments"))
+        with self.assertRaises(ValueError) as err:
+            Launch("/fake/launch", "sim.yaml", arguments=["--late-tolerance-ms", "25"])
+        self.assertIn("late_tolerance_ms=", str(err.exception))
 
         # RunHandle exposes .id without the removed .run_id alias.
         self.assertTrue(hasattr(RunHandle, "id"))
