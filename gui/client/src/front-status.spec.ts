@@ -2,6 +2,7 @@ import { ActionError } from './front-types';
 import {
   alreadyRunning,
   commandEvent,
+  defaultRuntime,
   notRunning,
   ok,
   pausedState,
@@ -124,9 +125,10 @@ describe('the front door: status, clock, controls, and problem', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -157,9 +159,10 @@ describe('the front door: status, clock, controls, and problem', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -198,9 +201,10 @@ describe('the front door: status, clock, controls, and problem', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           stream_seq: 5,
           session: null,
           allowed: serverAllowed(5, startOk, notRunning),
@@ -346,7 +350,15 @@ describe('the front door: status, clock, controls, and problem', () => {
         type: 'session',
         session: summary({
           state: 'running',
-          launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: true,
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: null,
+          },
           stop: 'requested',
           allowed: serverAllowed(4, alreadyRunning, alreadyStopping, ok),
         }),
@@ -372,7 +384,15 @@ describe('the front door: status, clock, controls, and problem', () => {
         type: 'session',
         session: summary({
           state: 'running',
-          launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: true,
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: null,
+          },
           stop: 'forced',
           allowed: serverAllowed(
             5,
@@ -391,7 +411,15 @@ describe('the front door: status, clock, controls, and problem', () => {
         type: 'session',
         session: summary({
           state: 'ended',
-          launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
           stop: 'forced',
           allowed: serverAllowed(6, startOk, notRunning, notRunning),
         }),
@@ -513,7 +541,15 @@ describe('the front door: status, clock, controls, and problem', () => {
           type: 'session',
           session: summary({
             state: 'ended',
-            launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+            launcher: {
+              mode: 'direct',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
             allowed: serverAllowed(4, startOk, notRunning),
           }),
         },
@@ -621,7 +657,15 @@ describe('the front door: status, clock, controls, and problem', () => {
           type: 'session',
           session: summary({
             state: 'ended',
-            launcher: { pid: 1, running: false, exit_code: 1, signal: null, silent_s: null },
+            launcher: {
+              mode: 'direct',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: 1,
+              signal: null,
+              silent_s: null,
+            },
           }),
         },
       );
@@ -634,7 +678,15 @@ describe('the front door: status, clock, controls, and problem', () => {
         type: 'session',
         session: summary({
           state: 'ended',
-          launcher: { pid: 1, running: false, exit_code: null, signal: 9, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: null,
+            signal: 9,
+            silent_s: null,
+          },
         }),
       });
       expect(crashed.front.status.get()).toMatchObject({
@@ -691,7 +743,6 @@ describe('the front door: status, clock, controls, and problem', () => {
             steps_omitted: 0,
             status: null,
             over_at_ms: null,
-            timeline_url: null,
           },
         }),
       });
@@ -711,7 +762,15 @@ describe('the front door: status, clock, controls, and problem', () => {
         type: 'session',
         session: summary({
           state: 'ended',
-          launcher: { pid: 1, running: false, exit_code: null, signal: 9, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: null,
+            signal: 9,
+            silent_s: null,
+          },
           allowed: serverAllowed(4, startOk, notRunning),
         }),
       });

@@ -1,6 +1,6 @@
 // The Promise operations of the front door. A time command carries an `id` that this page chose, and its answer is the
-// launcher's `command` event with the same `id`; the answer timeout belongs to this file (not to `client.time`, which
-// stops waiting when any command event arrives). `step` and `runUntil` resolve when time has arrived and the run is
+// launcher's `command` event with the same `id`; the answer timeout belongs to this file (while `client.time` tracks
+// low-level pending state correlated by `id`). `step` and `runUntil` resolve when time has arrived and the run is
 // paused again.
 import type { GuiClient } from './client';
 import { HttpError, HttpTransport, errorMessage } from './http';

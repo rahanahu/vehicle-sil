@@ -165,7 +165,6 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
     };
     const baseSession = (
       (server('ws-pass')[3] ?? (server('ws-pass')[2] as unknown)) as {
@@ -179,7 +178,14 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       state: 'running',
       phase: 'running',
       result: null,
-      launcher: { running: true, exit_code: null, signal: null, silent_s: null },
+      launcher: {
+        mode: 'cold',
+        running: true,
+        process_alive: true,
+        exit_code: null,
+        signal: null,
+        silent_s: null,
+      },
       scenario: scenarioSummary,
       launcher_state: {
         seq: 5,
@@ -226,7 +232,14 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       session: {
         ...runningHandoverSummary,
         state: 'ended',
-        launcher: { running: false, exit_code: 1, signal: null, silent_s: null },
+        launcher: {
+          mode: 'cold',
+          running: false,
+          process_alive: false,
+          exit_code: 1,
+          signal: null,
+          silent_s: null,
+        },
       },
     });
     await advance(BATCH_MS);
@@ -520,8 +533,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         id: '42',
         file: 'bad-lines.yaml',
         state: 'ended',
-        launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
-        allowed: { start: { ok: true, reason: null, message: null } },
+        launcher: {
+          mode: 'cold',
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        allowed: {
+          ...(baseSession['allowed'] as Record<string, unknown>),
+          start: { ok: true, reason: null, message: null },
+        },
         intent: endedIntent,
         scenario: {
           file: firstScenario,
@@ -549,7 +572,6 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
           steps_omitted: 0,
           status: 'passed',
           over_at_ms: 100,
-          timeline_url: null,
         },
         result: {
           vehicle_sil_run: 2,
@@ -736,8 +758,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         id: '99',
         file: 'bad-lines.yaml',
         state: 'ended',
-        launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
-        allowed: { start: { ok: true, reason: null, message: null } },
+        launcher: {
+          mode: 'cold',
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        allowed: {
+          ...(baseSession['allowed'] as Record<string, unknown>),
+          start: { ok: true, reason: null, message: null },
+        },
         intent: {
           disable: [],
           manual: [],

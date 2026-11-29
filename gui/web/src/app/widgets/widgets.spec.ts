@@ -26,6 +26,7 @@ const variable = (name: string, fields: object) => ({
   role: 'input',
   writable: true,
   builtin: false,
+  availability: 'active',
   unit: '',
   min: null,
   max: null,
@@ -68,9 +69,12 @@ const variables = (state = 'ready', connected = true) => ({
   peers_omitted: 0,
   variables_omitted: 0,
   operations: [],
+  operations_from_seq: 0,
 });
 
 const TAKES = { ok: true, reason: null, message: null, caution: null };
+const ALLOWED = { start: TAKES, stop: TAKES, force: TAKES, save: { ...TAKES, caution: null } };
+const RUNTIME = { mode: 'cold', state: 'idle', config: null, reason: null, message: null };
 
 /** ランチャーの state（write: その `allowed.write`）。部品は、ランチャーが受けると言うまで書かない。 */
 const launcherState = (write: object = TAKES) => ({
@@ -89,14 +93,27 @@ const launcherState = (write: object = TAKES) => ({
 
 const hello = (state = 'ready', id: string | number = '1', write: object = TAKES) => ({
   type: 'hello',
-  vehicle_sil_gui: 4,
+  vehicle_sil_gui: 5,
   version: '0.1.0',
   instance: 'x',
+  runtime: RUNTIME,
+  allowed: ALLOWED,
   session: {
     id: String(id),
     state: 'running',
-    launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      mode: 'cold',
+      pid: 1,
+      running: true,
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
     stop: 'none',
+    allowed: ALLOWED,
+    timeline_url: null,
+    intent: {},
     variables: variables(state),
     launcher_state: launcherState(write),
   },
@@ -138,8 +155,11 @@ describe('variable widgets', () => {
   let fake: FakeWebSockets;
   let http: HttpTestingController;
 
+  let nextStreamSeq = 1;
+
   beforeEach(() => {
     vi.useFakeTimers();
+    nextStreamSeq = 1;
     sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
     fake = new FakeWebSockets();
     TestBed.configureTestingModule({
@@ -170,7 +190,26 @@ describe('variable widgets', () => {
   }
 
   async function deliver(fixture: ComponentFixture<unknown>, ...messages: unknown[]) {
-    for (const message of messages) fake.sockets[0].send(message);
+    for (const message of messages) {
+      if (message && typeof message === 'object' && !('stream_seq' in message)) {
+        const t = (message as { type?: string }).type;
+        if (
+          t === 'hello' ||
+          t === 'runtime' ||
+          t === 'allowed' ||
+          t === 'event' ||
+          t === 'synced' ||
+          t === 'session' ||
+          t === 'variables' ||
+          t === 'operation' ||
+          t === 'availability'
+        ) {
+          fake.sockets[0].send({ ...(message as object), stream_seq: nextStreamSeq++ });
+          continue;
+        }
+      }
+      fake.sockets[0].send(message);
+    }
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     fixture.detectChanges();
   }

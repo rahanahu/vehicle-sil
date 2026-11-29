@@ -653,7 +653,7 @@
           }
         </p>
       }
-      @if (runScenario()?.timeline_url; as url) {
+      @if (timelineUrl(); as url) {
         <vehicle-sil-timeline [attr.src]="url" lang="en" compact hide="help"></vehicle-sil-timeline>
       }
     }
@@ -749,7 +749,7 @@
             slip {{ timing.slipped_ms }} ms
           </p>
         }
-        @if (runScenario()?.timeline_url) {
+        @if (timelineUrl()) {
           <button (click)="tab.set('Scenario')">Open timeline</button>
         }
       } @else {

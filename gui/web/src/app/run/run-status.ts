@@ -245,7 +245,7 @@ export class RunStatus {
   );
   /** 仮想時刻の事象で、要約に入りきらずサーバーが省いた欄（あれば、その説明）。 */
   protected readonly timeOmitted = computed(() => {
-    const fields = this.session()?.timeOmittedFields ?? [];
+    const fields = this.session()?.time?.omittedFields ?? [];
     return fields.length === 0
       ? null
       : $localize`仮想時刻の事象の欄 ${this.list.format(fields)}:fields: は、大きすぎてサーバーが省きました`;

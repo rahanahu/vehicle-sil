@@ -178,7 +178,14 @@ test('a command the launcher refuses shows its reason', async ({ page }) => {
   });
   // 画面はステップ送りを押させない（動いている）。ほかの道具から送られた命令の結果も、同じ所に出る
   const headers = { Authorization: `Bearer ${guiToken()}`, Origin: new URL(page.url()).origin };
-  await page.request.post('api/time', { headers, data: { command: 'step', ms: 10 } });
+  const current = (await (await page.request.get('api/session', { headers })).json()) as {
+    instance: string;
+    session: { id: string };
+  };
+  await page.request.post('api/time', {
+    headers,
+    data: { instance: current.instance, run_id: current.session.id, command: 'step', ms: 10 },
+  });
   await expect(page.getByTestId('time-refused')).toContainText('受け付けられませんでした');
   await expect(page.getByTestId('time-refused')).toContainText(
     'step works while the simulation is paused',
@@ -505,10 +512,11 @@ test('a click meant for stop as the run ends does not start a new run', async ({
   route?.send(
     JSON.stringify({
       type: 'session',
+      stream_seq: 1_000_001,
       session: {
         ...now,
         state: 'ended',
-        launcher: { ...(now?.launcher ?? {}), running: false, exit_code: 0 },
+        launcher: { ...(now?.launcher ?? {}), running: false, process_alive: false, exit_code: 0 },
         phase: 'ended',
         result: ended['result'],
       },
@@ -518,6 +526,7 @@ test('a click meant for stop as the run ends does not start a new run', async ({
   route?.send(
     JSON.stringify({
       type: 'allowed',
+      stream_seq: 1_000_002,
       run_id: null,
       allowed: {
         start: { ok: true, reason: null, message: null },
@@ -718,11 +727,13 @@ test('a log read while lines keep coming does not move', async ({ page }) => {
   // 実行が終わってから、その続きの seq で行を足す（ランチャーの事象と seq が重ならない）
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   let seq = Number((await serverSession(page))?.['last_seq']) + 1;
+  let streamSeq = 1_000_000;
   const send = (count: number) => {
     for (let i = 0; i < count; i++, seq++) {
       route?.send(
         JSON.stringify({
           type: 'event',
+          stream_seq: ++streamSeq,
           run_id: session,
           event: { event: 'log', seq, t_ms: 1000, source: 'Engine', line: `injected ${seq}` },
         }),
@@ -757,6 +768,7 @@ test('a log read while lines keep coming does not move', async ({ page }) => {
   route?.send(
     JSON.stringify({
       type: 'event',
+      stream_seq: ++streamSeq,
       run_id: session,
       event: { event: 'log', seq: 1, t_ms: 0, source: 'Engine', line: 'late' },
     }),

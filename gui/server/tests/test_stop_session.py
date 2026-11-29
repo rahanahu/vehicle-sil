@@ -1,4 +1,4 @@
-"""A delayed stop must not affect a newer run (Protocol v4 targeted POST api/stop-session)."""
+"""A delayed stop must not affect a newer run (targeted POST api/stop-session)."""
 
 import asyncio
 from pathlib import Path

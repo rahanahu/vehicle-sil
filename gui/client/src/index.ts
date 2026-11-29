@@ -248,6 +248,7 @@ export type {
   SummaryParticipant,
   SummaryScenario,
   SummaryState,
+  SummaryTime,
   TimeAnswer,
   TimeCommand,
   TimeCommandName,

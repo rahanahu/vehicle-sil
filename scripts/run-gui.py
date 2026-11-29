@@ -316,7 +316,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, help="the GUI server's port on 127.0.0.1 (default: a free one)")
     parser.add_argument("--no-browser", action="store_true", help="do not open the browser (the URL is still printed)")
     parser.add_argument("--json", action="store_true", help="the GUI server prints the URL as one JSON line "
-                        '({"vehicle_sil_gui": 4, "url": ..., "port": ..., "pid": ..., "instance": ...}) '
+                        '({"vehicle_sil_gui": 5, "url": ..., "port": ..., "pid": ..., "instance": ...}) '
                         "instead of the bare URL")
     parser.add_argument("--no-auth", action="store_true", help="disable GUI server token authentication "
                         "(any local process on this computer can use the GUI API)")

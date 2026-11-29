@@ -162,6 +162,7 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
         socket!.send(
           JSON.stringify({
             type: 'variables',
+            stream_seq: 1_000_001,
             run_id: complete.run_id,
             variables: { ...complete.variables, state: 'connecting', peers: [] },
           }),
@@ -170,6 +171,7 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
         socket!.send(
           JSON.stringify({
             type: 'variables',
+            stream_seq: 1_000_002,
             run_id: complete.run_id,
             variables: {
               ...complete.variables,
@@ -183,6 +185,7 @@ for (const storage of ['available', 'blocked', 'corrupt'] as const) {
         socket!.send(
           JSON.stringify({
             type: 'variables',
+            stream_seq: 1_000_003,
             run_id: complete.run_id,
             variables: complete.variables,
           }),
@@ -748,7 +751,9 @@ test('workbench shows the active stop time and restores the next run input', asy
       (protocolExample(`session-${state}`) as { response: { session: Record<string, unknown> } })
         .response.session;
     const running = summary('running');
-    const send = (session: object) => socket!.send(JSON.stringify({ type: 'session', session }));
+    let streamSeq = 1_000_000;
+    const send = (session: object) =>
+      socket!.send(JSON.stringify({ type: 'session', stream_seq: ++streamSeq, session }));
 
     send({ ...running, check: null });
     await expect(page.getByText('Stop at (ms): Awaiting check', { exact: true })).toBeVisible();
@@ -811,7 +816,7 @@ test('workbench shows the overall failure when the scenario passed', async ({ pa
         steps: [],
       },
     };
-    socket!.send(JSON.stringify({ type: 'session', session }));
+    socket!.send(JSON.stringify({ type: 'session', stream_seq: 1_000_001, session }));
     await expect(page.getByText(/Run #\d+/)).toHaveCount(0);
     await page.getByRole('button', { name: 'Results', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'simulation.yaml · failed' })).toBeVisible();
@@ -1268,12 +1273,12 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
     };
 
     socket!.send(
       JSON.stringify({
         type: 'session',
+        stream_seq: 1_000_001,
         session: {
           ...runningSession,
           id: '50',
@@ -1285,6 +1290,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     socket!.send(
       JSON.stringify({
         type: 'variables',
+        stream_seq: 1_000_002,
         run_id: '50',
         variables: {
           state: 'ready',
@@ -1300,6 +1306,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
                   role: 'input',
                   writable: true,
                   builtin: false,
+                  availability: 'active',
                   unit: '%',
                   min: 0,
                   max: 100,
@@ -1313,6 +1320,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
           peers_omitted: 0,
           variables_omitted: 0,
           operations: [],
+          operations_from_seq: 0,
         },
       }),
     );
@@ -1327,6 +1335,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     socket!.send(
       JSON.stringify({
         type: 'event',
+        stream_seq: 1_000_003,
         run_id: '50',
         event: {
           ...baseState,
@@ -1361,6 +1370,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     socket!.send(
       JSON.stringify({
         type: 'event',
+        stream_seq: 1_000_004,
         run_id: '50',
         event: {
           ...baseState,
@@ -1390,11 +1400,19 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     socket!.send(
       JSON.stringify({
         type: 'session',
+        stream_seq: 1_000_005,
         session: {
           ...runningSession,
           id: '50',
           state: 'ended',
-          launcher: { running: false, exit_code: 1, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 1,
+            signal: null,
+            silent_s: null,
+          },
           result: null,
           launcher_state: {
             ...baseState,
@@ -1413,6 +1431,7 @@ test('workbench displays replay write lock, handover notice on pause, and hides 
     socket!.send(
       JSON.stringify({
         type: 'session',
+        stream_seq: 1_000_006,
         session: {
           ...endedSession,
           id: '51',

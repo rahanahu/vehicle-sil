@@ -58,7 +58,7 @@ class Host {
     const session = this.session();
     return (
       this.clockGiven() ?? {
-        sim_ms: session?.simMs ?? null,
+        sim_ms: session?.time?.simMs ?? null,
         speed: session?.launcherState?.speed ?? null,
         actual_speed: null,
         pacing: 'not-paced',
@@ -124,29 +124,42 @@ class Host {
   });
 }
 
+const okAllow = { ok: true, reason: null, message: null };
+const defaultAllowed = {
+  start: okAllow,
+  stop: okAllow,
+  force: okAllow,
+  save: { ...okAllow, caution: null },
+};
+
 function summary(extra: Partial<SessionSummary> = {}): SessionSummary {
   return {
     id: '1',
     file: 'sim.yaml',
-    disable: [],
-    manual: [],
     speed: null,
-    start_paused: false,
     state: 'running',
     phase: 'running',
     stop: 'none',
     last_seq: 3,
     last_t_ms: null,
     run_t0_ms: 0,
-    sim_ms: null,
-    time_omitted_fields: [],
     time: null,
     last_command: null,
     check: null,
     participants: [],
     findings: [],
     result: null,
-    launcher: { running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      mode: 'cold',
+      running: true,
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
+    allowed: defaultAllowed,
+    timeline_url: null,
+    intent: {},
     log: {},
     problems: [],
     problems_omitted: 0,
@@ -158,7 +171,14 @@ function summary(extra: Partial<SessionSummary> = {}): SessionSummary {
 
 const ENDED = {
   state: 'ended',
-  launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+  launcher: {
+    mode: 'cold' as const,
+    running: false,
+    process_alive: false,
+    exit_code: 0,
+    signal: null,
+    silent_s: null,
+  },
   result: {
     result: 'passed',
     end: 'completed',
@@ -303,7 +323,14 @@ describe('RunStatus', () => {
         summary({
           ...ENDED,
           stop: 'requested',
-          launcher: { running: false, exit_code: 130, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 130,
+            signal: null,
+            silent_s: null,
+          },
         }),
       ),
     );
@@ -335,9 +362,10 @@ describe('RunStatus', () => {
       max_late_ms: 0,
       slipped_ms: 0,
       late_ms: 0,
+      omitted_fields: [] as string[],
       ...extra,
     });
-    await show(sessionViewFrom(summary({ sim_ms: 0, time: time(), launcher_state: state(true) })));
+    await show(sessionViewFrom(summary({ time: time(), launcher_state: state(true) })));
     expect(query('outcome')?.textContent).toContain('一時停止中');
     expect(query('speed')?.textContent).toContain('等速');
     expect(query('sim-time')?.textContent).toContain('0.000');
@@ -349,7 +377,6 @@ describe('RunStatus', () => {
     await show(
       sessionViewFrom(
         summary({
-          sim_ms: 100,
           time: time({ sim_ms: 100, late_ms: 3 }),
           launcher_state: state(false),
         }),
@@ -360,7 +387,6 @@ describe('RunStatus', () => {
     await show(
       sessionViewFrom(
         summary({
-          sim_ms: 300,
           time: time({ sim_ms: 300, late_steps: 1, max_late_ms: 200, slipped_ms: 200 }),
           launcher_state: state(false),
         }),
@@ -374,7 +400,6 @@ describe('RunStatus', () => {
     await show(
       sessionViewFrom(
         summary({
-          sim_ms: 900,
           time: time({ sim_ms: 900, late_steps: 2, max_late_ms: 300, slipped_ms: 500 }),
           launcher_state: state(false),
         }),
@@ -386,7 +411,6 @@ describe('RunStatus', () => {
     await show(
       sessionViewFrom(
         summary({
-          sim_ms: 300,
           time: time({ late_steps: 1 }),
           launcher_state: state(false, 'max'),
         }),
@@ -453,7 +477,14 @@ describe('RunStatus', () => {
         sessionViewFrom(
           summary({
             state: 'ended',
-            launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              running: false,
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
             result: result as unknown as SessionSummary['result'],
           }),
         ),
@@ -471,7 +502,14 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: { running: false, exit_code: 1, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 1,
+            signal: null,
+            silent_s: null,
+          },
           result: {
             findings: [{ severity: 'error', code: 'participant-failed', message: 'it failed' }],
             participants: [],
@@ -531,7 +569,16 @@ describe('RunStatus', () => {
     expect(query('silent')?.getAttribute('role')).toBe('status');
     await show(
       sessionViewFrom(
-        summary({ launcher: { running: true, exit_code: null, signal: null, silent_s: 10 } }),
+        summary({
+          launcher: {
+            mode: 'cold',
+            running: true,
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: 10,
+          },
+        }),
       ),
     );
     expect(query('silent')?.textContent).toContain('10 秒以上、何も届いていません');
@@ -567,7 +614,14 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: { running: false, exit_code: 70, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 70,
+            signal: null,
+            silent_s: null,
+          },
         }),
       ),
     );
@@ -585,7 +639,14 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: { running: false, exit_code: 70, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 70,
+            signal: null,
+            silent_s: null,
+          },
         }),
       ),
     );
@@ -629,7 +690,6 @@ describe('RunStatus', () => {
       steps_omitted: 0,
       status,
       over_at_ms: 500,
-      timeline_url: null,
     });
 
     await show(
@@ -672,7 +732,14 @@ describe('RunStatus', () => {
       sessionViewFrom(
         summary({
           state: 'ended',
-          launcher: { running: false, exit_code: 1, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            running: false,
+            process_alive: false,
+            exit_code: 1,
+            signal: null,
+            silent_s: null,
+          },
           launcher_state: handoverState(true),
           scenario: scenarioSummary('passed'),
         }),

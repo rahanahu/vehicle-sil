@@ -141,7 +141,7 @@ def test_a_participant_that_the_user_starts(tmp_path: Path) -> None:
         status, reply = await c.post("api/run", {"file": "simulation.yaml", "manual": ["Dashboard"]})
         assert status == 200 and reply["run_id"]
         _, s_body = await c.get("api/session")
-        assert s_body["session"]["manual"] == ["Dashboard"]
+        assert s_body["session"]["intent"]["manual"] == ["Dashboard"]
         got = await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "participant"
                                and m["event"]["state"] == "manual")
         assert events(got, "run_start")
@@ -443,7 +443,7 @@ def test_a_launcher_that_runs_on_after_its_result_can_be_stopped(gui: Gui) -> No
         assert summary["launcher"]["running"] and summary["state"] == "running"  # so the screen offers Stop
         assert summary["launcher_state"]["allowed"]["pause"]["reason"] == "not-running"
         # a time command is refused with the launcher's own sentence (and not written: the replay has none)
-        status, body = await c.post("api/time", {"command": "resume"})
+        status, body = await c.post("api/time", {"command": "resume", "run_id": r1["run_id"], "instance": r1["instance"]})
         assert status == 409 and body["error"]["code"] == "not-running", body
         assert body["error"]["message"] == summary["launcher_state"]["allowed"]["resume"]["message"], body
         status, body = await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
@@ -714,19 +714,19 @@ def test_pause_step_resume_and_speed(tmp_path: Path) -> None:
             await sock.until_stands(25)
             step = next(e for e in events(sock.received, "command"))
             assert step["accepted"] and step["ms"] == 25  # whole steps of 5 ms
-            status, body = await c.post("api/time", {"command": "speed", "value": 2, "id": 7})
+            status, body = await c.post("api/time", {"command": "speed", "value": 2, "id": 7, **target})
             assert status == 200 and body["command"] == {"command": "speed", "value": 2.0, "id": 7}
             await sock.until_stands(speed=2)
             # the launcher returns the id in the answer to that line, and null in the others
             answers = {e["command"]: e["id"] for e in events(sock.received, "command")}
             assert answers == {"step": None, "speed": 7}, answers
-            await c.post("api/time", {"command": "resume"})
+            await c.post("api/time", {"command": "resume", **target})
             await sock.until(is_state(paused=False))
-            status, body = await c.post("api/time", {"command": "step", "ms": 10})
+            status, body = await c.post("api/time", {"command": "step", "ms": 10, **target})
             assert status == 200  # the server passes it on; the launcher refuses it
             got = await sock.until(is_command("step", False))
             assert "paused" in got[-1]["event"]["message"]
-            await c.post("api/time", {"command": "pause"})
+            await c.post("api/time", {"command": "pause", **target})
             await sock.until_stands()
             status, body = await c.get("api/session")
             summary = body["session"]
@@ -739,22 +739,27 @@ def test_pause_step_resume_and_speed(tmp_path: Path) -> None:
             assert end["result"]["result"] == "stopped" and end["launcher_state"]["paused"] is False
             timing = end["result"]["timing"]
             assert timing["speed"] == 2 and timing["time_step_ms"] == 5 and timing["paused_ms"] > 0
-            status, body = await c.post("api/time", {"command": "resume"})
+            status, body = await c.post("api/time", {"command": "resume", **target})
             assert status == 409 and body["error"]["code"] == "not-running"
         run_async(main, gui)
 
 
 def test_time_commands_are_checked(tmp_path: Path) -> None:
     async def main(c: Client) -> None:
-        status, body = await c.post("api/time", {"command": "pause"})
-        assert status == 409 and body["error"]["code"] == "not-running", body
-        for bad in ({}, {"command": "stop"}, {"command": "Pause"}, {"command": "step"}, {"command": "step", "ms": 0},
-                    {"command": "step", "ms": 1.5}, {"command": "step", "ms": True}, {"command": "step", "ms": "5"},
-                    {"command": "step", "ms": 10 ** 12 + 1}, {"command": "speed"}, {"command": "speed", "value": 0},
-                    {"command": "speed", "value": "fast"}, {"command": "speed", "value": 10 ** 7},
-                    {"command": "pause", "ms": 5}, {"command": "run_until"}, {"command": "run_until", "at_ms": -1},
-                    {"command": "run_until", "at_ms": 1.5}, {"command": "run_until", "at_ms": 10 ** 12 + 1},
-                    {"command": "run_until", "at_ms": 5, "ms": 5}, {"command": "pause", "id": -1},
+        _, app = await c.get("api/app")
+        t = {"run_id": "1", "instance": app["instance"]}
+        status, body = await c.post("api/time", {"command": "pause", **t})
+        assert status == 409 and body["error"]["code"] == "session-changed", body
+        for bad in ({}, {"command": "pause"}, {"command": "stop", **t}, {"command": "Pause", **t},
+                    {"command": "step", **t}, {"command": "step", "ms": 0, **t},
+                    {"command": "step", "ms": 1.5, **t}, {"command": "step", "ms": True, **t},
+                    {"command": "step", "ms": "5", **t}, {"command": "step", "ms": 10 ** 12 + 1, **t},
+                    {"command": "speed", **t}, {"command": "speed", "value": 0, **t},
+                    {"command": "speed", "value": "fast", **t}, {"command": "speed", "value": 10 ** 7, **t},
+                    {"command": "pause", "ms": 5, **t}, {"command": "run_until", **t},
+                    {"command": "run_until", "at_ms": -1, **t}, {"command": "run_until", "at_ms": 1.5, **t},
+                    {"command": "run_until", "at_ms": 10 ** 12 + 1, **t},
+                    {"command": "run_until", "at_ms": 5, "ms": 5, **t}, {"command": "pause", "id": -1, **t},
                     {"command": "pause", "run_id": "1"}, {"command": "pause", "instance": "x"},
                     {"command": "pause", "run_id": None, "instance": None},
                     {"command": "pause", "run_id": True, "instance": "x"},
@@ -762,13 +767,13 @@ def test_time_commands_are_checked(tmp_path: Path) -> None:
                     {"command": "pause", "session": 1, "instance": "x"}):
             status, body = await c.post("api/time", bad)
             assert status == 400 and body["error"]["code"] == "invalid-field", (bad, body)
-        status, body = await c.post("api/time", raw=b'{"command": "speed", "value": NaN}')
+        status, body = await c.post("api/time", raw=b'{"command": "speed", "value": NaN, "run_id": "1", "instance": "x"}')
         assert status == 400
         sock = await c.ws()
         await sock.until(is_synced)
         _, r1 = await c.post("api/run", {"file": "forever.yaml"})
         await sock.until(is_time(sim_ms=0))
-        status, body = await c.post("api/time", {"command": "step", "ms": 10 ** 12})
+        status, body = await c.post("api/time", {"command": "step", "ms": 10 ** 12, "run_id": r1["run_id"], "instance": r1["instance"]})
         assert status == 200
         await sock.until(is_command("step", False))  # not paused
         await c.post("api/stop-session", {"run_id": r1["run_id"], "instance": r1["instance"], "force": False})
@@ -967,9 +972,9 @@ def test_a_launcher_that_does_not_read_its_input_holds_no_request(tmp_path: Path
     async def main(c: Client) -> None:
         sock = await c.ws()
         await sock.until(is_synced)
-        await c.post("api/run", {"file": "deaf.yaml"})
+        _, r1 = await c.post("api/run", {"file": "deaf.yaml"})
         await sock.until(is_time(sim_ms=0))
-        body = {"command": "speed", "value": 0.000001}  # the longest line
+        body = {"command": "speed", "value": 0.000001, "run_id": r1["run_id"], "instance": r1["instance"]}  # the longest line
         for _ in range(200):  # until the input pipe and the server's own buffer (64 KiB) are full
             began = time.monotonic()
             replies = await asyncio.gather(*(c.post("api/time", body) for _ in range(100)))

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import ConfigDict, Field, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator, model_validator
+from pydantic import Field, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator
 
 from .base import (
     AtMs,
@@ -28,6 +28,7 @@ from .base import (
     OmitStepMs,
     OmitStr,
     ParamScalar,
+    RunTarget,
     SpeedValue,
     StampStr,
     StepMs,
@@ -76,24 +77,7 @@ TimeCommand = Annotated[
 ]
 
 
-class _TimeTargetMixin(ContractModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        strict=True,
-        json_schema_extra={"dependentRequired": {"run_id": ["instance"], "instance": ["run_id"]}},
-    )
-
-    run_id: OmitNonEmptyStr = None
-    instance: OmitNonEmptyStr = None
-
-    @model_validator(mode="after")
-    def _check_target_pair(self) -> _TimeTargetMixin:
-        if (self.run_id is None) != (self.instance is None):
-            if self.run_id is None:
-                raise ValueError("run_id must be a non-empty string")
-            raise ValueError("instance must be the server instance from the run or session answer")
-        return self
-
+class _TimeTargetMixin(RunTarget):
     def to_launcher_command(self) -> dict[str, Any]:
         data = self.model_dump(exclude={"run_id", "instance"}, exclude_none=True)
         if data["command"] == "speed" and data["value"] != "max":
@@ -139,7 +123,7 @@ class TimeCommandAck(ContractModel):
     command: TimeCommand
 
 
-def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any], str | None, str | None]:
+def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any], str, str]:
     """Validates `POST /api/time` body, returning `(normalized_command, run_id, instance)` or raising ValueError."""
     if not isinstance(body, Mapping):
         raise ValueError("the body must be a JSON object")
@@ -259,4 +243,4 @@ class WritePayload(ContractModel):
 
 class WriteRequest(WritePayload):
     run_id: NonEmptyStr
-    instance: OmitNonEmptyStr = None
+    instance: NonEmptyStr

@@ -254,10 +254,18 @@ describe('createClient', () => {
       fake.last().open();
       fake.last().send({
         type: 'hello',
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
+        stream_seq: 0,
         instance: 'i',
         session: null,
+        allowed: {
+          start: { ok: true, reason: null, message: null },
+          stop: { ok: false, reason: 'not-running', message: 'not running' },
+          force: { ok: false, reason: 'not-running', message: 'not running' },
+          save: { ok: true, reason: null, message: null, caution: null },
+        },
         replay: null,
+        runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
       });
       vi.advanceTimersByTime(BATCH_MS);
       client.close();
@@ -414,9 +422,21 @@ describe('createClient', () => {
       fake.last().open();
 
       // batchMs: 16 delivers non-immediate frames at 16 ms (not 15 ms)
-      fake
-        .last()
-        .send({ type: 'hello', vehicle_sil_gui: 4, instance: 'i', session: null, replay: null });
+      fake.last().send({
+        type: 'hello',
+        vehicle_sil_gui: 5,
+        stream_seq: 0,
+        instance: 'i',
+        session: null,
+        allowed: {
+          start: { ok: true, reason: null, message: null },
+          stop: { ok: false, reason: 'not-running', message: 'not running' },
+          force: { ok: false, reason: 'not-running', message: 'not running' },
+          save: { ok: true, reason: null, message: null, caution: null },
+        },
+        replay: null,
+        runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      });
       vi.advanceTimersByTime(15);
       expect(batches).toHaveLength(0);
       vi.advanceTimersByTime(1);

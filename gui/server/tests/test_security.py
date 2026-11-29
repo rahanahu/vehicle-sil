@@ -344,7 +344,7 @@ def test_no_auth_startup_output_json_and_stderr(tmp_path: Path) -> None:
     dev = "http://127.0.0.1:4200"
     with gui_server(tmp_path, args=("--no-auth", "--dev-origin", dev)) as gui:
         assert gui.info == {
-            "vehicle_sil_gui": 4,
+            "vehicle_sil_gui": 5,
             "url": f"http://127.0.0.1:{gui.port}/",
             "port": gui.port,
             "pid": gui.proc.pid,
@@ -397,7 +397,7 @@ def test_no_auth_allows_http_and_websocket_without_token(tmp_path: Path) -> None
             # HTTP API works without Authorization header (and ignores stale Authorization header).
             for auth_header in (None, "stale-token"):
                 status, app = await c.get("api/app", token=auth_header)
-                assert status == 200 and app["vehicle_sil_gui"] == 4
+                assert status == 200 and app["vehicle_sil_gui"] == 5
             status, configs = await c.get("api/configs", token=None)
             assert status == 200 and any(f["path"] == "simulation.yaml" for f in configs["files"])
             status, check = await c.post("api/check", {"file": "simulation.yaml"}, token=None)
@@ -406,7 +406,7 @@ def test_no_auth_allows_http_and_websocket_without_token(tmp_path: Path) -> None
             # Raw WebSocket without sending any auth message immediately receives hello + synced.
             raw_ws = await c.ws(auth=False)
             got = await raw_ws.until(is_synced)
-            assert got[0]["type"] == "hello" and got[0]["vehicle_sil_gui"] == 4
+            assert got[0]["type"] == "hello" and got[0]["vehicle_sil_gui"] == 5
             assert got[-1]["type"] == "synced"
             await raw_ws.close()
 

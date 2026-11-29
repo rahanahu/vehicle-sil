@@ -21,12 +21,12 @@ import {
 import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
 
 /**
- * The operations part of a summary: the list, the boundary (null from a server that does not say), and whether the
+ * The operations part of a summary: the list, the boundary (`operations_from_seq`), and whether the
  * server could not keep all unsettled operations.
  */
 export interface ListedOperations {
   operations: readonly OperationView[];
-  fromSeq: number | null;
+  fromSeq: number;
   openOmitted: boolean;
 }
 
@@ -93,7 +93,7 @@ interface QueuedTracker {
 }
 
 function lost(seq: number, summary: ListedOperations): WriteError | null {
-  if (summary.fromSeq === null || seq >= summary.fromSeq) return null;
+  if (seq >= summary.fromSeq) return null;
   if (summary.operations.some((o) => o.seq === seq)) return null;
   return new WriteError(
     'no-answer',
@@ -602,8 +602,9 @@ export class WriteTracker {
     }
     const defaultTimeoutMs = Math.min(options?.timeoutMs ?? WRITE_TIMEOUT_MS, TIMER_MAX_MS);
     const session = this.host.getState().session;
+    const instance = options?.instance ?? this.host.getInstanceId();
     const epoch = this.host.getEpoch();
-    if (session === null) {
+    if (session === null || instance === null || instance === '') {
       return Promise.reject(
         new WriteError('refused', 'there is no run to write to', 'not-running'),
       );
@@ -611,9 +612,7 @@ export class WriteTracker {
     const simMsAtEnqueue = this.currentSimMs(session);
     const targetPeers = isObject(writes) ? Object.keys(writes) : [];
 
-    const body: Fields = { run_id: session, writes };
-    const instance = options?.instance ?? this.host.getInstanceId() ?? undefined;
-    if (instance !== undefined) body['instance'] = instance;
+    const body: Fields = { run_id: session, instance, writes };
     if (options?.atMs !== undefined) body['at_ms'] = options.atMs;
     if (options?.late !== undefined) body['late'] = options.late;
 

@@ -123,9 +123,16 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     // 1. Record a real Engine throttle write and verify mid-run vs post-run end_ms
     await startRun(page, target, 'forever.yaml');
     const runId = await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+    const sessionInfo = (await (
+      await page.request.get(new URL('api/session', target.base).href, { headers })
+    ).json()) as { instance: string };
     const write = await page.request.post(new URL('api/write', target.base).href, {
       headers,
-      data: { run_id: runId, writes: { Engine: { 'engine.throttle': 60 } } },
+      data: {
+        instance: sessionInfo.instance,
+        run_id: runId,
+        writes: { Engine: { 'engine.throttle': 60 } },
+      },
     });
     expect(write.status(), await write.text()).toBe(200);
     await expect
@@ -949,14 +956,27 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
     expect(runBody['record']).toEqual(['Dashboard.dashboard.engine_speed', 'Engine.engine.speed']);
 
     await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+    const sessionInfo = (await (
+      await page.request.get(new URL('api/session', target.base).href, { headers })
+    ).json()) as { instance: string };
     const w1 = await page.request.post(new URL('api/write', target.base).href, {
       headers,
-      data: { run_id: runId, at_ms: 0, writes: { Engine: { 'engine.throttle': 60 } } },
+      data: {
+        instance: sessionInfo.instance,
+        run_id: runId,
+        at_ms: 0,
+        writes: { Engine: { 'engine.throttle': 60 } },
+      },
     });
     expect(w1.status(), await w1.text()).toBe(200);
     const w2 = await page.request.post(new URL('api/write', target.base).href, {
       headers,
-      data: { run_id: runId, at_ms: 350, writes: { Engine: { 'engine.throttle': 15 } } },
+      data: {
+        instance: sessionInfo.instance,
+        run_id: runId,
+        at_ms: 350,
+        writes: { Engine: { 'engine.throttle': 15 } },
+      },
     });
     expect(w2.status(), await w2.text()).toBe(200);
 

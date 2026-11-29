@@ -55,7 +55,7 @@ class VariableSpec(ContractModel):
     max: FiniteNumber | None
     step: FiniteNumber | None
     enum: list[VariableEnumItem] | None
-    availability: Annotated[Literal["active", "inactive", "unknown"] | None, OmitOnly] = None
+    availability: Literal["active", "inactive", "unknown"]
 
 
 class VariablePeer(ContractModel):
@@ -139,7 +139,6 @@ class SessionScenarioSummary(ContractModel):
     over_at_ms: FiniteNumber | None
     steps: list[ScenarioStepSummary]
     steps_omitted: NonNegInt
-    timeline_url: Utf8Str | None
     handed_over: StrictBool
 
 
@@ -162,7 +161,7 @@ class TimeSummary(OpenContractModel):
 
 
 class CommandSummary(OpenContractModel):
-    seq: NonNegInt | None = None
+    seq: NonNegInt
     command: StrictStr | None = None
     source: StrictStr | None = None
     accepted: StrictBool
@@ -251,10 +250,7 @@ class SessionWsSummary(ContractModel):
     id: NonEmptyStr
     run_t0_ms: NonNegInt | None
     file: NonEmptyStr
-    disable: list[StrictStr]
-    manual: list[StrictStr]
     speed: SpeedValue | None
-    start_paused: StrictBool
     started_at: NonEmptyStr
     ended_at: StrictStr | None
     state: Literal["running", "ended"]
@@ -278,9 +274,9 @@ class SessionWsSummary(ContractModel):
     problems: list[SessionProblem]
     problems_omitted: NonNegInt
     scenario: SessionScenarioSummary | None
-    timeline_url: Utf8Str | None = None
+    timeline_url: Utf8Str | None
     stop_at_ms: StepMs | None = None
-    intent: SessionIntentSummary | None = None
+    intent: SessionIntentSummary
 
 
 class SessionSummary(SessionWsSummary):

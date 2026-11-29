@@ -129,6 +129,7 @@ export class Workbench {
   readonly clock = signal<FrontClock | null>(null);
   readonly controls = signal<FrontControls | null>(null);
   readonly runScenario = signal<FrontScenario | null>(null);
+  readonly timelineUrl = signal<string | null>(null);
   readonly session = signal<SessionView | null>(null);
   readonly sessionReady = signal(false);
   readonly runActive = isRunActive;
@@ -421,6 +422,7 @@ export class Workbench {
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
         watch(front.scenario, (value) => this.runScenario.set(value)),
+        watch(front.timelineUrl, (value) => this.timelineUrl.set(value)),
         watch(front.low.session.session, (value) => this.session.set(value)),
         watch(front.low.session.ready, (value) => this.sessionReady.set(value)),
         watch(front.low.variables.state, (value) => this.variables.set(value)),

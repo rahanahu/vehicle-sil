@@ -1,4 +1,4 @@
-"""Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 4`).
+"""Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 5`).
 
 Zero `aiohttp` imports and zero I/O. Provides `OmitOnly` + `ContractJsonSchemaGenerator`,
 strictly typed HTTP (17 endpoints), WebSocket (16 frames), CLI (`--json`), and Events v4 models,
@@ -23,7 +23,7 @@ from .base import (
     DEFAULT_WRITES_PER_REQUEST,
     EVENTS_FORMAT,
     ExactLiteral1,
-    ExactLiteral4,
+    ExactLiteral5,
     ExactLiteralFalse,
     ExactLiteralTrue,
     FiniteFloat,
@@ -305,7 +305,7 @@ __all__ = [
     "ErrorCode",
     "ErrorResponse",
     "ExactLiteral1",
-    "ExactLiteral4",
+    "ExactLiteral5",
     "ExactLiteralFalse",
     "ExactLiteralTrue",
     "FindingEvent",

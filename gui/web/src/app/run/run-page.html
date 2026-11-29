@@ -105,7 +105,7 @@
 
   @if (session(); as session) {
     @if (session.scenario; as scenario) {
-      @if (scenario.timelineUrl) {
+      @if (session.timelineUrl; as url) {
         @let status = run.status();
         <mat-card appearance="outlined" class="wide-scenario-card" data-testid="scenario-card">
           <mat-card-header>
@@ -114,6 +114,7 @@
           <mat-card-content>
             <app-scenario-panel
               [scenario]="scenario"
+              [timelineUrl]="url"
               [running]="runActive(session) && !session.result"
               [paused]="status.run === 'paused'"
               [crashed]="status.run === 'crashed'"
@@ -586,7 +587,7 @@
           </mat-card>
         }
         @if (session.scenario; as scenario) {
-          @if (!scenario.timelineUrl) {
+          @if (!session.timelineUrl) {
             <mat-card appearance="outlined" data-testid="scenario-card">
               <mat-card-header>
                 <mat-card-title
@@ -596,6 +597,7 @@
               <mat-card-content>
                 <app-scenario-panel
                   [scenario]="scenario"
+                  [timelineUrl]="session.timelineUrl"
                   [running]="runActive(session) && !session.result"
                   [paused]="status.run === 'paused'"
                   [crashed]="status.run === 'crashed'"

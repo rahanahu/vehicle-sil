@@ -355,7 +355,6 @@ def build_scenario_summary(
     steps_omitted: int,
     status: str | None,
     over_at_ms: float | None,
-    timeline_url: str | None,
     handed_over: bool,
     params: list[dict[str, Any]] | None,
 ) -> dict | None:
@@ -366,7 +365,7 @@ def build_scenario_summary(
         "step_count": step_count,
         "steps": [steps[i] for i in sorted(steps)],
         "steps_omitted": steps_omitted, "status": status,
-        "over_at_ms": over_at_ms, "timeline_url": timeline_url,
+        "over_at_ms": over_at_ms,
         "handed_over": handed_over,
     }
     if params is not None:

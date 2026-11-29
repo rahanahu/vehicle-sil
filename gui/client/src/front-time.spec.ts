@@ -3,6 +3,7 @@ import {
   ANSWER_MS,
   alreadyRunning,
   commandEvent,
+  defaultRuntime,
   notRunning,
   pausedState,
   serverAllowed,
@@ -133,9 +134,10 @@ describe('the front door: time operations', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -209,7 +211,15 @@ describe('the front door: time operations', () => {
         type: 'session',
         session: summary({
           state: 'ended',
-          launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
         }),
       });
       expect(await pause).toMatchObject({ code: 'not-running', outcome: 'unknown' });
@@ -313,9 +323,10 @@ describe('the front door: time operations', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: summary(),
           allowed: serverAllowed(3, alreadyRunning),
           replay: null,
@@ -338,9 +349,10 @@ describe('the front door: time operations', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -360,9 +372,10 @@ describe('the front door: time operations', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,

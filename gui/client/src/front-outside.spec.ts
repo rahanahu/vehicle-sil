@@ -2,6 +2,7 @@ import { ActionError } from './front-types';
 import { httpExamples } from './testing/protocol-examples';
 import {
   alreadyRunning,
+  defaultRuntime,
   notRunning,
   serverAllowed,
   startOk,
@@ -333,12 +334,13 @@ describe('the front door: connecting outside', () => {
         };
         const hello = (save: object) => ({
           type: 'hello',
-          vehicle_sil_gui: 4,
-          version: '0.1.0',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
           instance: 'x',
           session: null,
           allowed: { ...serverAllowed(1, startOk, notRunning), save },
           replay: null,
+          runtime: defaultRuntime,
         });
         await rig.deliver(hello({ ...startOk, caution }), {
           type: 'synced',
@@ -528,7 +530,15 @@ describe('the front door: connecting outside', () => {
         type: 'session',
         session: summary({
           state: 'ended',
-          launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
         }),
       });
       expect(rig.front.outside.get()).toEqual([]);
@@ -548,9 +558,10 @@ describe('the front door: connecting outside', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: summary({ launcher_state: { ...stateEvent(4, { outside: [row()] }), seq: 14 } }),
           allowed: serverAllowed(3, alreadyRunning),
           replay: null,

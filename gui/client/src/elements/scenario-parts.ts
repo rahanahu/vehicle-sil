@@ -221,7 +221,6 @@ export class VsilTimelineElement extends Part {
       this.own(() => own.remove()); // only what the part made
     }
     const shown = timeline;
-    const sessionReadable = client.low?.session?.session;
     const apply = (url: string | null) => {
       shown.hidden = url === null;
       setData(this, 'timeline', url === null ? 'none' : 'shown');
@@ -229,13 +228,7 @@ export class VsilTimelineElement extends Part {
       if (url !== null && shown.getAttribute('src') !== `/${url}`)
         shown.setAttribute('src', `/${url}`);
     };
-    this.own(
-      sessionReadable
-        ? watch([sessionReadable, client.scenario] as const, (session, scenario) =>
-            apply(session?.timelineUrl ?? scenario?.timeline_url ?? null),
-          )
-        : watch(client.scenario, (scenario) => apply(scenario?.timeline_url ?? null)),
-    );
+    this.own(watch(client.timelineUrl, apply));
     this.own(() => setData(this, 'timeline', null));
   }
 }

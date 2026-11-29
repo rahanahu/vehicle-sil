@@ -15,7 +15,6 @@ import {
   nullable,
   number,
   object,
-  optional,
   record,
   soft,
   string,
@@ -128,10 +127,10 @@ export interface SummaryLauncher {
    * Whether the run is still active on its launcher (false once ended, even when a persistent launcher stays alive).
    */
   running: boolean;
-  /** Persistent `'hot'` or per-run `'cold'`. Omitted on older servers. */
-  mode?: LauncherMode;
-  /** Whether the underlying launcher process itself is still alive. Omitted on older servers. */
-  process_alive?: boolean;
+  /** Persistent `'hot'` or per-run `'cold'`. */
+  mode: LauncherMode;
+  /** Whether the underlying launcher process itself is still alive. */
+  process_alive: boolean;
   exit_code: number | null;
   /** Number of the signal that ended it (POSIX only). */
   signal: number | null;
@@ -144,15 +143,13 @@ export interface SummaryLauncher {
 
 const readSummaryLauncher: Reader<SummaryLauncher> = (value, path) => {
   const f = object(value, path);
-  const mode = field(f, path, 'mode', optional(string, undefined));
-  const processAlive = field(f, path, 'process_alive', optional(boolean, undefined));
   return {
     running: field(f, path, 'running', boolean),
-    ...(mode === undefined ? {} : { mode }),
-    ...(processAlive === undefined ? {} : { process_alive: processAlive }),
+    mode: field(f, path, 'mode', string),
+    process_alive: field(f, path, 'process_alive', boolean),
     exit_code: field(f, path, 'exit_code', nullable(integer)),
     signal: field(f, path, 'signal', nullable(integer)),
-    silent_s: field(f, path, 'silent_s', optional(nullable(integer), null)),
+    silent_s: field(f, path, 'silent_s', nullable(integer)),
   };
 };
 
@@ -279,6 +276,9 @@ const readSessionIntent = (value: unknown, path: string, u: Unreadable): Session
   return out;
 };
 
+/** The last time event as kept in the session summary, including any fields omitted for size. */
+export type SummaryTime = TimeReport & { omitted_fields: string[] };
+
 /**
  * Summary of a server session (one run of the launcher). The screen rebuilds its state from it (the summary is
  * authoritative).
@@ -289,16 +289,8 @@ export interface SessionSummary {
   run_t0_ms?: number | null;
   /** Path relative to root. */
   file: string;
-  disable: string[];
-  /**
-   * Participants the user chose on the screen to start themselves (`--manual`; `manual: true` in the configuration file
-   * is in the check result).
-   */
-  manual: string[];
   /** Speed requested at the start (null means no speed was requested). The current speed is `speed` of launcher_state. */
   speed: Speed;
-  /** Whether the run started paused. */
-  start_paused: boolean;
   /** State as the server sees it. `ended` means the launcher has exited and its output has been read to the end. */
   state: Open<'running' | 'ended'>;
   launcher: SummaryLauncher;
@@ -307,12 +299,8 @@ export interface SessionSummary {
   last_seq: number | null;
   /** t_ms of the last event received. */
   last_t_ms: number | null;
-  /** Virtual time of the last time event. */
-  sim_ms: number | null;
-  /** Names of the fields of the last time event too large to put in the summary. */
-  time_omitted_fields: string[];
-  /** The last time event (virtual time, actual speed, lateness figures; whether it is paused, where, and the speed set are in launcher_state). null until it arrives. */
-  time: TimeReport | null;
+  /** The last time event (virtual time, actual speed, lateness figures, and omitted fields; whether it is paused, where, and the speed set are in launcher_state). null until it arrives. */
+  time: SummaryTime | null;
   /** The last command event (whether it was accepted, and why not). null until it arrives. */
   last_command: SummaryCommand | null;
   /**
@@ -320,11 +308,8 @@ export interface SessionSummary {
    * parsers always set it; it may be absent in a summary built by hand.
    */
   launcher_state?: SummaryState | null;
-  /**
-   * What this server accepts now (start, stop, force). null from a server that does not say. The parsers always set
-   * it; it may be absent in a summary built by hand.
-   */
-  allowed?: ServerAllowed | null;
+  /** What this server accepts now (start, stop, force, save). */
+  allowed: ServerAllowed;
   /**
    * The check result of this run (the check event). null until it arrives.
    */
@@ -341,12 +326,13 @@ export interface SessionSummary {
   /** Progress of the scenario run (`scenario` of `api/run`). null for a run without a scenario. */
   scenario: SummaryScenario | null;
   /**
-   * Optional top-level URL where the server serves the run's timeline file (`api/timeline/<session id>`), set for both
-   * scenario runs and manual runs with recorded signals once the run ends with one. Omitted on older servers.
+   * Top-level URL where the server serves the run's timeline file (`api/timeline/<session id>`, relative to the
+   * server's URL; needs the token), set for both scenario runs and manual runs with recorded signals once the run ends
+   * with one; else null.
    */
-  timeline_url?: string | null;
-  /** Root-relative run intent suitable for re-running this session. Omitted on older servers. */
-  intent?: SessionIntent | null;
+  timeline_url: string | null;
+  /** Root-relative run intent suitable for re-running this session. */
+  intent: SessionIntent;
   /**
    * Names of the parts that could not be read (`result.participants`, `findings.code` and so on; set by the screen,
    * not a server field). The missing fields of a result shrunk to fit the limits go here too.
@@ -376,11 +362,6 @@ export interface SummaryScenario {
   over_at_ms: number | null;
   /** Whether the scenario passed and handed over to manual control. */
   handed_over?: boolean;
-  /**
-   * Where the server serves the run's timeline file (`api/timeline/<session id>`, relative to the server's URL; needs
-   * the token): set at the end of a run whose launcher wrote one, else null.
-   */
-  timeline_url: string | null;
 }
 
 const readSummaryScenario = (value: unknown, path: string, u: Unreadable): SummaryScenario => {
@@ -418,13 +399,13 @@ const readSummaryScenario = (value: unknown, path: string, u: Unreadable): Summa
     ...(f['handed_over'] === undefined
       ? {}
       : { handed_over: field(f, path, 'handed_over', soft(boolean, false, u)) }),
-    timeline_url: field(f, path, 'timeline_url', soft(nullable(string), null, u)),
   };
 };
 
 /**
- * Reads a session summary part by part. Throws if the core (id, state, launcher, stop) cannot be read. Any other part
- * that cannot be read gets its default value (null, empty) and its name goes into unreadable.
+ * Reads a session summary part by part. Throws if the core (id, state, launcher, stop, allowed, intent, timeline_url)
+ * cannot be read. Any other part that cannot be read gets its default value (null, empty) and its name goes into
+ * unreadable.
  */
 export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
   const f = object(value, path);
@@ -441,19 +422,22 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
     launcher: field(f, path, 'launcher', readSummaryLauncher),
     stop: field(f, path, 'stop', string),
     file: field(f, path, 'file', lenient(string, '', u)),
-    disable: field(f, path, 'disable', items(string, u)),
-    manual: field(f, path, 'manual', soft(items(string, u), [], u)),
     speed: field(f, path, 'speed', lenient(readSpeed, null, u)),
-    start_paused: field(f, path, 'start_paused', soft(boolean, false, u)),
     phase: field(f, path, 'phase', soft(nullable(string), null, u)),
     last_seq: field(f, path, 'last_seq', soft(nullable(integer), null, u)),
     last_t_ms: field(f, path, 'last_t_ms', soft(nullable(number), null, u)),
-    sim_ms: time ? field(time, timePath, 'sim_ms', lenient(number, null, u)) : null,
-    time_omitted_fields: time
-      ? field(time, timePath, 'omitted_fields', soft(items(string, u), [], u))
-      : [],
     time: time
-      ? lenient((v, p) => readTimeFields(object(v, p), p, u), null, u)(time, timePath)
+      ? lenient(
+          (v, p): SummaryTime => {
+            const t = object(v, p);
+            return {
+              ...readTimeFields(t, p, u),
+              omitted_fields: field(t, p, 'omitted_fields', soft(items(string, u), [], u)),
+            };
+          },
+          null,
+          u,
+        )(time, timePath)
       : null,
     last_command: field(
       f,
@@ -464,7 +448,7 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
           const c = object(v, p);
           return {
             ...readCommandFields(c, p, u),
-            seq: field(c, p, 'seq', soft(nullable(integer), null, u)),
+            seq: field(c, p, 'seq', integer),
           };
         }),
         null,
@@ -487,7 +471,7 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
         u,
       ),
     ),
-    allowed: field(f, path, 'allowed', soft(nullable(readServerAllowed), null, u)),
+    allowed: field(f, path, 'allowed', readServerAllowed),
     ...(stopAt === undefined ? {} : { stop_at_ms: stopAt }),
     check: field(
       f,
@@ -534,23 +518,8 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
         u,
       ),
     ),
-    ...(f['timeline_url'] === undefined
-      ? {}
-      : { timeline_url: field(f, path, 'timeline_url', soft(nullable(string), null, u)) }),
-    ...(f['intent'] === undefined
-      ? {}
-      : {
-          intent: field(
-            f,
-            path,
-            'intent',
-            soft(
-              nullable((v, p) => readSessionIntent(v, p, u)),
-              null,
-              u,
-            ),
-          ),
-        }),
+    timeline_url: field(f, path, 'timeline_url', nullable(string)),
+    intent: field(f, path, 'intent', (v, p) => readSessionIntent(v, p, u)),
   };
   return { ...summary, unreadable: u.parts };
 };
@@ -583,19 +552,9 @@ export const readRunResponse = (value: unknown): RunAck => {
 };
 
 /** What the server accepts, from `allowed` of an `api/session` response: also there when there is no run. */
-export const readSessionAllowed = (value: unknown): ServerAllowed | null =>
-  field(
-    object(value, 'response'),
-    'response',
-    'allowed',
-    optional(nullable(readServerAllowed), null),
-  );
+export const readSessionAllowed = (value: unknown): ServerAllowed =>
+  field(object(value, 'response'), 'response', 'allowed', readServerAllowed);
 
-/** Persistent runtime status carried alongside `api/session` (undefined on older servers). */
-export const readSessionRuntime = (value: unknown): RuntimeStatus | null | undefined =>
-  field(
-    object(value, 'response'),
-    'response',
-    'runtime',
-    optional(nullable(readRuntimeStatus), undefined),
-  );
+/** Persistent runtime status carried alongside `api/session`. */
+export const readSessionRuntime = (value: unknown): RuntimeStatus =>
+  field(object(value, 'response'), 'response', 'runtime', readRuntimeStatus);

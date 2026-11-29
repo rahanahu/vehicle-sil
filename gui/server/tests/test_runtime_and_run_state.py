@@ -214,24 +214,33 @@ def test_run_state_stop_time_write_and_control_validators() -> None:
     )
     assert cmd == {"command": "pause"}
 
+    # Missing instance on write is 400 invalid-field; missing run_id or instance on time is 400 invalid-field.
+    with pytest.raises(Refused) as bad_w:
+        run_state.validate_write_target(
+            {"run_id": "inst-1-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
+            session_state="running", launcher_running=True, launcher_state=None,
+            scenario=None, scenario_handed_over=False, features=(control.FEATURE,),
+        )
+    assert (bad_w.value.status, bad_w.value.code) == (400, "invalid-field")
+
     # Scenario handover clears launcher's stale scenario-running refusal; missing control feature is 400 unsupported.
     scenario_refusal = {"allowed": {"write": {"ok": False, "reason": "scenario-running", "message": "busy"}}}
     with pytest.raises(Refused) as sc_exc:
         run_state.validate_write_target(
-            {"run_id": "inst-1-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
+            {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
             session_state="running", launcher_running=True, launcher_state=scenario_refusal,
             scenario="sc.yaml", scenario_handed_over=False, features=(control.FEATURE,),
         )
     assert (sc_exc.value.status, sc_exc.value.code) == (409, "scenario-running")
 
     run_state.validate_write_target(
-        {"run_id": "inst-1-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
+        {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
         session_state="running", launcher_running=True, launcher_state=scenario_refusal,
         scenario="sc.yaml", scenario_handed_over=True, features=(control.FEATURE,),
     )
     with pytest.raises(Refused) as feat_exc:
         run_state.validate_write_target(
-            {"run_id": "inst-1-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
+            {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
             session_state="running", launcher_running=True, launcher_state=None,
             scenario=None, scenario_handed_over=False, features=(),
         )

@@ -85,6 +85,7 @@ export interface FakeFront extends Front {
     clock: Cell<FrontClock>;
     controls: Cell<FrontControls>;
     scenario: Cell<FrontScenario | null>;
+    timelineUrl: Cell<string | null>;
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
   };
@@ -133,6 +134,7 @@ export function fakeFront(): FakeFront {
     save: ok(),
   });
   const scenario = new Cell<FrontScenario | null>(null);
+  const timelineUrl = new Cell<string | null>(null);
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
   const variables = new Map<string, FakeVariable>();
@@ -155,6 +157,7 @@ export function fakeFront(): FakeFront {
     clock,
     controls,
     scenario,
+    timelineUrl,
     outside,
     scenarios: spies.scenarios,
     connections: spies.connections,
@@ -206,7 +209,7 @@ export function fakeFront(): FakeFront {
       return variable;
     },
     close: vi.fn(),
-    cells: { status, clock, controls, scenario, session, outside },
+    cells: { status, clock, controls, scenario, timelineUrl, session, outside },
     variables,
     spies,
     subscriptions: () =>
@@ -215,6 +218,7 @@ export function fakeFront(): FakeFront {
         clock,
         controls,
         scenario,
+        timelineUrl,
         session,
         outside,
         ...[...variables.values()].map((v) => v.cell),

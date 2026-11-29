@@ -131,9 +131,9 @@ export interface Variable extends FromLauncher {
   items?: (FromLauncher & { name: string; value: number })[] | null;
   /**
    * true for a variable vehicle-sil adds to every ECU (`ecu.connected` and so on), false for a variable the ECU
-   * declared. null from an older launcher that does not write it.
+   * declared.
    */
-  builtin: boolean | null;
+  builtin: boolean;
 }
 
 const readVariableEnumItem: Reader<FromLauncher & { name: string; value: number }> = (
@@ -159,7 +159,7 @@ const readVariable: Reader<Variable> = (value, path) => {
     step: field(f, path, 'step', optional(nullable(number), null)),
     description: field(f, path, 'description', optional(nullable(string), '')),
     items: field(f, path, 'items', optional(nullable(array(readVariableEnumItem)), [])),
-    builtin: field(f, path, 'builtin', optional(nullable(boolean), null)),
+    builtin: field(f, path, 'builtin', boolean),
   });
 };
 
@@ -1208,10 +1208,9 @@ export interface CommandReport {
 }
 
 /**
- * last_command of the summary: the event's fields and that event's seq (null from older servers, which do not write
- * it).
+ * last_command of the summary: the event's fields and that event's seq.
  */
-export type SummaryCommand = CommandReport & { seq: number | null };
+export type SummaryCommand = CommandReport & { seq: number };
 
 export function readCommandFields(f: Fields, path: string, u?: Unreadable): CommandReport {
   return {

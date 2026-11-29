@@ -24,7 +24,7 @@ import { Caution, Finding, readCaution, readFinding } from './launcher';
  * read a hello or an api/app of another version (their fields may mean something else). When to raise the version:
  * "Versioning and compatibility" in gui/protocol/README.md.
  */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 // --- Internal reader helpers (not re-exported by protocol/server.ts) -----------------------------
 

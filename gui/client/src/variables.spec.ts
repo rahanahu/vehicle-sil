@@ -4,6 +4,7 @@ import { HttpError } from './http';
 import { isHolding } from './session-state';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
+import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
 import { WebSocketExample, httpExamples, webSocketExamples } from './testing/protocol-examples';
 import {
   HISTORY_MAX,
@@ -32,9 +33,29 @@ function setup() {
   client.connect();
   const socket = () => sockets.sockets[sockets.sockets.length - 1];
   socket().open();
+  let nextStreamSeq = 1;
   /** Delivers a notification from the server (waits until the batch is passed on). */
   const deliver = async (...messages: unknown[]) => {
-    for (const message of messages) socket().send(message);
+    for (const message of messages) {
+      if (message && typeof message === 'object' && !('stream_seq' in message)) {
+        const t = (message as { type?: string }).type;
+        if (
+          t === 'hello' ||
+          t === 'runtime' ||
+          t === 'allowed' ||
+          t === 'event' ||
+          t === 'synced' ||
+          t === 'session' ||
+          t === 'variables' ||
+          t === 'operation' ||
+          t === 'availability'
+        ) {
+          socket().send({ ...(message as object), stream_seq: nextStreamSeq++ });
+          continue;
+        }
+      }
+      socket().send(message);
+    }
     await vi.advanceTimersByTimeAsync(BATCH_MS);
   };
   /** The watch and unwatch the client sent (authentication excluded). */
@@ -61,15 +82,28 @@ const holdingState = {
 const summary = (id: string | number, variables?: unknown) => ({
   id: String(id),
   state: 'running',
-  launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+  launcher: {
+    mode: 'cold',
+    pid: 1,
+    running: true,
+    process_alive: true,
+    exit_code: null,
+    signal: null,
+    silent_s: null,
+  },
   stop: 'none',
+  allowed: serverAllowed(1, alreadyRunning),
+  timeline_url: null,
+  intent: {},
   ...(variables === undefined ? {} : { variables }),
 });
 const hello = (id: string | number | null, variables?: unknown) => ({
   type: 'hello',
-  vehicle_sil_gui: 4,
+  vehicle_sil_gui: 5,
   version: '0.1.0',
   instance: 'x',
+  runtime: defaultRuntime,
+  allowed: serverAllowed(1, alreadyRunning),
   session: id === null ? null : summary(id, variables),
   replay: null,
 });
@@ -87,6 +121,7 @@ const ready = (operations: unknown[] = [], more: object = {}) => ({
           role: 'input',
           writable: true,
           builtin: false,
+          availability: 'active',
           unit: '%',
           min: 0,
           max: 100,
@@ -100,6 +135,7 @@ const ready = (operations: unknown[] = [], more: object = {}) => ({
   peers_omitted: 0,
   variables_omitted: 0,
   operations,
+  operations_from_seq: 0,
   ...more,
 });
 /** One entry of operations in a summary (an operation notification without type and session). */
@@ -115,7 +151,6 @@ const values = (
   session: string | number = '1',
 ) => ({
   type: 'values',
-  id,
   watch_id: id,
   run_id: String(session),
   sim_ms: simMs,
@@ -204,7 +239,15 @@ describe('variables', () => {
     await deliver({
       type: 'variables',
       run_id: '2',
-      variables: { state: 'off', reason: 'no control server' },
+      variables: {
+        state: 'off',
+        reason: 'no control server',
+        peers: [],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
     });
     expect(client.variables.state.get()).toMatchObject({
       session: '2',
@@ -260,7 +303,7 @@ describe('variables', () => {
           ],
         },
       ],
-      availability: new Map([['A', new Map([['x', 'active']])]]),
+      availability: new Map([['A', new Map([['x', 'unknown']])]]),
       peersOmitted: 0,
       variablesOmitted: 3,
     });
@@ -1296,6 +1339,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
             role: 'input',
             writable: true,
             builtin: false,
+            availability: 'active',
             unit: '%',
             min: 0,
             max: 100,
@@ -1315,6 +1359,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
             role: 'input',
             writable: true,
             builtin: false,
+            availability: 'active',
             unit: '%',
             min: 0,
             max: 100,
@@ -1328,6 +1373,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     peers_omitted: 0,
     variables_omitted: 0,
     operations: [],
+    operations_from_seq: 0,
   });
 
   const syncedRunHello = (
@@ -1338,17 +1384,29 @@ describe('four-stage write contract and virtual-time watchdog', () => {
   ) => [
     {
       type: 'hello',
-      vehicle_sil_gui: 4,
+      vehicle_sil_gui: 5,
       version: '0.1.0',
       instance: 'inst-1',
+      runtime: defaultRuntime,
+      allowed: serverAllowed(1, alreadyRunning),
       session: {
         id,
         state: 'running',
-        launcher: { pid: 10, running: true, exit_code: null, signal: null, silent_s: null },
+        launcher: {
+          mode: 'cold',
+          pid: 10,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
         stop: 'none',
+        allowed: serverAllowed(1, alreadyRunning),
+        timeline_url: null,
+        intent: { start_paused: false },
         phase: 'running',
         speed: 1,
-        start_paused: false,
         check: multiRateCheck,
         time: simMs === null ? null : { sim_ms: simMs, actual_speed: 1 },
         launcher_state: launcherState,
@@ -1543,6 +1601,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
               role: 'input',
               writable: true,
               builtin: false,
+              availability: 'active',
               unit: '',
               min: null,
               max: null,
@@ -1557,17 +1616,29 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
         version: '0.1.0',
         instance: 'inst-1',
+        runtime: defaultRuntime,
+        allowed: serverAllowed(1, alreadyRunning),
         session: {
           id: '1',
           state: 'running',
-          launcher: { pid: 10, running: true, exit_code: null, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            pid: 10,
+            running: true,
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: null,
+          },
           stop: 'none',
+          allowed: serverAllowed(1, alreadyRunning),
+          timeline_url: null,
+          intent: { start_paused: false },
           phase: 'running',
           speed: 0.02,
-          start_paused: false,
           check: slowCheck,
           time: { sim_ms: 0, actual_speed: 0.02 },
           launcher_state: makeState(1, { paused: false, speed: 0.02 }),
@@ -1732,17 +1803,29 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
         version: '0.1.0',
         instance: 'inst-1',
+        runtime: defaultRuntime,
+        allowed: serverAllowed(1, alreadyRunning),
         session: {
           id: '2',
           state: 'running',
-          launcher: { pid: 11, running: true, exit_code: null, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            pid: 11,
+            running: true,
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: null,
+          },
           stop: 'none',
+          allowed: serverAllowed(1, alreadyRunning),
+          timeline_url: null,
+          intent: { start_paused: false },
           phase: 'running',
           speed: 0.5,
-          start_paused: false,
           check: {
             ...multiRateCheck,
             time_step_ms: 5000,

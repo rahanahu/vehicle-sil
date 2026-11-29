@@ -45,9 +45,11 @@ import { SessionSummary, readSessionSummary } from './server-session';
  */
 export type VariableAvailability = 'unknown' | 'active' | 'inactive';
 
-/** Reads an availability. A value this library does not know, or none (an older server), is `active`. */
-export const readAvailability = (value: unknown): VariableAvailability =>
-  value === 'unknown' || value === 'inactive' ? value : 'active';
+/** Reads a required availability value (`'active'`, `'inactive'`, or `'unknown'`). */
+export const readAvailability: Reader<VariableAvailability> = (value, path) => {
+  if (value === 'active' || value === 'inactive' || value === 'unknown') return value;
+  throw new ProtocolError(path, '"active", "inactive", or "unknown"');
+};
 
 /** Definition of one variable (`variables.peers[].variables[]` of the summary). */
 export interface VariableSummary {
@@ -64,7 +66,7 @@ export interface VariableSummary {
   description: string;
   /** Items of an enum (when type is enum; null otherwise). */
   enum: { name: string; value: number }[] | null;
-  /** Whether the ECU uses it now (`active` from a server that does not say). */
+  /** Whether the ECU uses it now. */
   availability: VariableAvailability;
 }
 
@@ -98,8 +100,8 @@ export interface VariablesSummary {
   variables_omitted: number;
   /** Every unsettled operation (those the server keeps), and the recent operations. */
   operations: OperationReport[];
-  /** Every operation numbered at or above this is in operations (null from a server that does not say). */
-  operations_from_seq: number | null;
+  /** Every operation numbered at or above this is in operations. */
+  operations_from_seq: number;
   /** Number of unsettled operations the server could not keep (normally 0). */
   operations_open_omitted: number;
 }
@@ -173,7 +175,7 @@ const readVariableSummary = (value: unknown, path: string, u?: Unreadable): Vari
         u,
       ),
     ),
-    availability: readAvailability(f['availability']),
+    availability: field(f, path, 'availability', lenient(readAvailability, 'unknown', u)),
   };
 };
 
@@ -228,12 +230,7 @@ export const readVariablesReport = (
         u,
       ),
     ),
-    operations_from_seq: field(
-      f,
-      path,
-      'operations_from_seq',
-      soft(nullable(safeInteger), null, u),
-    ),
+    operations_from_seq: field(f, path, 'operations_from_seq', lenient(safeInteger, 0, u)),
     operations_open_omitted: field(
       f,
       path,
@@ -249,7 +246,6 @@ const readVariables = readVariablesReport;
 export interface ValuesMessage {
   type: 'values';
   /** id of the watch. */
-  id: number;
   watch_id: number;
   run_id: string;
   /** The controller's virtual time (ms; null if unknown). */
@@ -322,25 +318,25 @@ export type ServerMessage =
   | {
       type: 'hello';
       instance: string;
-      stream_seq?: number;
+      stream_seq: number;
       session: SessionSummary | null;
-      /** What the server accepts now; also there when `session` is null. null from a server that does not say. */
-      allowed: ServerAllowed | null;
+      /** What the server accepts now; also there when `session` is null. */
+      allowed: ServerAllowed;
       replay: Replay | null;
-      runtime?: RuntimeStatus | null;
+      runtime: RuntimeStatus;
     }
-  | { type: 'runtime'; stream_seq?: number; runtime: RuntimeStatus }
+  | { type: 'runtime'; stream_seq: number; runtime: RuntimeStatus }
   /**
    * What the server accepts changed with no `session` to carry it (a start begins or fails, the server begins to end).
    * run_id is the current run's id (null if none). Other changes arrive in the summary.
    */
-  | { type: 'allowed'; stream_seq?: number; run_id: string | null; allowed: ServerAllowed }
+  | { type: 'allowed'; stream_seq: number; run_id: string | null; allowed: ServerAllowed }
   /** A launcher event (resent log lines as well as new events). */
-  | { type: 'event'; stream_seq?: number; run_id: string; event: LauncherEvent }
+  | { type: 'event'; stream_seq: number; run_id: string; event: LauncherEvent }
   /** The resend has finished. */
-  | { type: 'synced'; stream_seq?: number; run_id: string | null; last_seq: number | null }
+  | { type: 'synced'; stream_seq: number; run_id: string | null; last_seq: number | null }
   /** The session summary changed (started, stop requested, the launcher exited, the run ended). */
-  | { type: 'session'; stream_seq?: number; session: SessionSummary }
+  | { type: 'session'; stream_seq: number; session: SessionSummary }
   /**
    * A server notice (a gap in seq, an invalid line from the launcher, an end without a result, failed authentication
    * and so on).
@@ -351,18 +347,18 @@ export type ServerMessage =
   /** The screen read too slowly and messages were dropped. Everything is sent again, starting with hello. */
   | { type: 'resync'; message: string }
   /** The state or the list of the variable API changed (also once right after a run starts). */
-  | { type: 'variables'; stream_seq?: number; run_id: string; variables: VariablesSummary }
+  | { type: 'variables'; stream_seq: number; run_id: string; variables: VariablesSummary }
   /** Values of the watched variables. */
   | ValuesMessage
   /** The result of a write changed. */
-  | ({ type: 'operation'; stream_seq?: number; run_id: string } & OperationReport)
+  | ({ type: 'operation'; stream_seq: number; run_id: string } & OperationReport)
   /**
    * Whether ECUs use their variables changed. For each participant listed, the state of every variable it reports
    * (replaces what came before for that participant; a variable not listed is `active`).
    */
   | {
       type: 'availability';
-      stream_seq?: number;
+      stream_seq: number;
       run_id: string;
       peers: Record<string, Record<string, VariableAvailability>>;
     };
@@ -375,44 +371,53 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
   const path = 'message';
   const f = object(value, path);
   const type = field(f, path, 'type', string);
-  const streamSeq =
-    f['stream_seq'] === undefined ? undefined : field(f, path, 'stream_seq', nonNegativeInteger);
-  const seqField = streamSeq === undefined ? {} : { stream_seq: streamSeq };
+  const readStreamSeq = () => field(f, path, 'stream_seq', nonNegativeInteger);
   switch (type) {
-    case 'hello': {
+    case 'hello':
       version(f, path, 'vehicle_sil_gui', PROTOCOL_VERSION);
-      const runtime = field(f, path, 'runtime', optional(nullable(readRuntimeStatus), undefined));
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         instance: field(f, path, 'instance', nonEmptyString),
         session: field(f, path, 'session', nullable(readSessionSummary)),
-        allowed: field(f, path, 'allowed', optional(nullable(readServerAllowed), null)),
+        allowed: field(f, path, 'allowed', readServerAllowed),
         replay: field(f, path, 'replay', nullable(readReplay)),
-        ...(runtime === undefined ? {} : { runtime }),
+        runtime: field(f, path, 'runtime', readRuntimeStatus),
       };
-    }
     case 'runtime':
-      return { type, ...seqField, runtime: field(f, path, 'runtime', readRuntimeStatus) };
+      return {
+        type,
+        stream_seq: readStreamSeq(),
+        runtime: field(f, path, 'runtime', readRuntimeStatus),
+      };
     case 'event': {
       const event = field(f, path, 'event', (v, p) => readLauncherEvent(v, p, true));
       return (
-        event && { type, ...seqField, run_id: field(f, path, 'run_id', nonEmptyString), event }
+        event && {
+          type,
+          stream_seq: readStreamSeq(),
+          run_id: field(f, path, 'run_id', nonEmptyString),
+          event,
+        }
       );
     }
     case 'synced':
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nullable(nonEmptyString)),
         last_seq: field(f, path, 'last_seq', nullable(integer)),
       };
     case 'session':
-      return { type, ...seqField, session: field(f, path, 'session', readSessionSummary) };
+      return {
+        type,
+        stream_seq: readStreamSeq(),
+        session: field(f, path, 'session', readSessionSummary),
+      };
     case 'error':
       return {
         type,
-        ...seqField,
+        ...(f['stream_seq'] === undefined ? {} : { stream_seq: readStreamSeq() }),
         run_id: field(f, path, 'run_id', nullable(nonEmptyString)),
         ...readServerProblem(value, path),
       };
@@ -428,7 +433,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
     case 'allowed':
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nullable(nonEmptyString)),
         allowed: field(f, path, 'allowed', readServerAllowed),
       };
@@ -437,19 +442,14 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
     case 'variables':
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nonEmptyString),
         variables: field(f, path, 'variables', readVariables),
       };
-    case 'values': {
-      const watchId =
-        f['watch_id'] !== undefined
-          ? field(f, path, 'watch_id', integer)
-          : field(f, path, 'id', integer);
+    case 'values':
       return {
         type,
-        id: watchId,
-        watch_id: watchId,
+        watch_id: field(f, path, 'watch_id', integer),
         run_id: field(f, path, 'run_id', nonEmptyString),
         sim_ms: field(f, path, 'sim_ms', nullable(number)),
         paused: field(f, path, 'paused', boolean),
@@ -474,24 +474,23 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
           }),
         ),
       };
-    }
     case 'operation':
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nonEmptyString),
         ...readOperationReport(value, path),
       };
     case 'availability':
       return {
         type,
-        ...seqField,
+        stream_seq: readStreamSeq(),
         run_id: field(f, path, 'run_id', nonEmptyString),
         peers: field(
           f,
           path,
           'peers',
-          record((v, p) => record((x) => readAvailability(x))(v, p)),
+          record((v, p) => record(readAvailability)(v, p)),
         ),
       };
     default:

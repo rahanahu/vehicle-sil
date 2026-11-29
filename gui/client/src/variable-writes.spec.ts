@@ -2,6 +2,7 @@ import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
+import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
 import { BoundVariable, VariableBinding } from './variable-binding';
 import { VariableRef } from './variables';
 
@@ -26,6 +27,7 @@ const variables = (state: string, more: object = {}) => ({
           role: 'input',
           writable: true,
           builtin: false,
+          availability: 'active',
           unit: 'rpm',
           min: null,
           max: null,
@@ -39,6 +41,7 @@ const variables = (state: string, more: object = {}) => ({
   peers_omitted: 0,
   variables_omitted: 0,
   operations: [],
+  operations_from_seq: 0,
   ...more,
 });
 
@@ -59,14 +62,27 @@ const TAKES_WRITES = {
 
 const hello = (id: string | number = '1', more: object = {}) => ({
   type: 'hello',
-  vehicle_sil_gui: 4,
+  vehicle_sil_gui: 5,
   version: '0.1.0',
   instance: 'x',
+  runtime: defaultRuntime,
+  allowed: serverAllowed(1, alreadyRunning),
   session: {
     id: String(id),
     state: 'running',
-    launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      mode: 'cold',
+      pid: 1,
+      running: true,
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
     stop: 'none',
+    allowed: serverAllowed(1, alreadyRunning),
+    timeline_url: null,
+    intent: {},
     variables: variables('ready', more),
     launcher_state: TAKES_WRITES,
   },
@@ -109,8 +125,11 @@ describe('the writes of a bound variable', () => {
   /** The last status delivered to the subscriber (if none yet, the status when bound). */
   let told: BoundVariable;
 
+  let nextStreamSeq = 1;
+
   beforeEach(async () => {
     vi.useFakeTimers();
+    nextStreamSeq = 1;
     fake = new FakeWebSockets();
     http = new FakeHttp();
     const client = createClient({
@@ -138,7 +157,26 @@ describe('the writes of a bound variable', () => {
   const socket = () => fake.sockets[fake.sockets.length - 1];
 
   async function deliver(...messages: unknown[]) {
-    for (const message of messages) socket().send(message);
+    for (const message of messages) {
+      if (message && typeof message === 'object' && !('stream_seq' in message)) {
+        const t = (message as { type?: string }).type;
+        if (
+          t === 'hello' ||
+          t === 'runtime' ||
+          t === 'allowed' ||
+          t === 'event' ||
+          t === 'synced' ||
+          t === 'session' ||
+          t === 'variables' ||
+          t === 'operation' ||
+          t === 'availability'
+        ) {
+          socket().send({ ...(message as object), stream_seq: nextStreamSeq++ });
+          continue;
+        }
+      }
+      socket().send(message);
+    }
     await vi.advanceTimersByTimeAsync(BATCH_MS);
   }
 

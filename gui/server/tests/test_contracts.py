@@ -30,13 +30,17 @@ def test_huge_int_and_non_finite_speed_raise_validation_error_not_overflow() -> 
     """`10**400`, `NaN`, `Inf`, `bool`, and out-of-range speeds produce ValidationError (never OverflowError)."""
     for bad in (10**400, -(10**400), math.nan, math.inf, -math.inf, 0, -1, 1e-7, 1_000_000.1, True, False, "fast", None):
         with pytest.raises(ValidationError):
-            C.TIME_COMMAND_REQUEST_ADAPTER.validate_python({"command": "speed", "value": bad})
+            C.TIME_COMMAND_REQUEST_ADAPTER.validate_python(
+                {"command": "speed", "value": bad, "run_id": "abc-1", "instance": "abc"}
+            )
         with pytest.raises(ValidationError):
             C.RunRequest.model_validate({"file": "simulation.yaml", "speed": bad})
 
     for good in ("max", 1, 1_000_000, 0.000001, 1.5, 1_000_000.0):
-        cmd, run_id, inst = C.parse_time_command_request({"command": "speed", "value": good})
-        assert cmd["command"] == "speed" and run_id is None and inst is None
+        cmd, run_id, inst = C.parse_time_command_request(
+            {"command": "speed", "value": good, "run_id": "abc-1", "instance": "abc"}
+        )
+        assert cmd["command"] == "speed" and run_id == "abc-1" and inst == "abc"
         req = C.RunRequest.model_validate({"file": "simulation.yaml", "speed": good})
         assert req.speed == good
 
@@ -110,10 +114,10 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         (C.RunRequest, {"file": "a.yaml", "after_scenario": None}),
         (C.StopSessionRequest, {"run_id": "r1", "instance": "i1", "force": None}),
         (C.WriteRequest, {"run_id": "r1", "instance": None, "writes": {"E": {"x": 1}}}),
-        (C.WriteRequest, {"run_id": "r1", "writes": {"E": {"x": 1}}, "late": None}),
+        (C.WriteRequest, {"run_id": "r1", "instance": "i1", "writes": {"E": {"x": 1}}, "late": None}),
         (C.WatchPayload, {"id": 1, "variables": "all", "period_ms": None}),
-        (C.CliReadyMessage, {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "dev_url": None}),
-        (C.CliReadyMessage, {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None}),
+        (C.CliReadyMessage, {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "dev_url": None}),
+        (C.CliReadyMessage, {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None}),
     ):
         with pytest.raises(ValidationError):
             model.model_validate(bad)
@@ -147,41 +151,42 @@ def test_time_command_and_ack_json_schemas_enforce_exact_contracts() -> None:
     ack_v = jsonschema.Draft202012Validator(ack_schema)
 
     for good in (
-        {"command": "pause"},
-        {"command": "resume", "id": 0},
+        {"command": "pause", "run_id": "abc-1", "instance": "abc"},
+        {"command": "resume", "id": 0, "run_id": "abc-1", "instance": "abc"},
         {"command": "step", "ms": 1, "id": 1 << 53, "run_id": "abc-1", "instance": "abc"},
-        {"command": "run_until", "at_ms": 0},
+        {"command": "run_until", "at_ms": 0, "run_id": "abc-1", "instance": "abc"},
         {"command": "run_until", "at_ms": 10**12, "run_id": "abc-1", "instance": "abc"},
-        {"command": "speed", "value": "max"},
-        {"command": "speed", "value": 0.000001},
+        {"command": "speed", "value": "max", "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": 0.000001, "run_id": "abc-1", "instance": "abc"},
         {"command": "speed", "value": 1000000, "id": 7, "run_id": "abc-1", "instance": "abc"},
     ):
         req_v.validate(good)
 
     for bad in (
+        {"command": "pause"},
         {"command": "pause", "run_id": "1"},
         {"command": "pause", "instance": "0123456789abcdef"},
         {"command": "pause", "run_id": "", "instance": "0123456789abcdef"},
         {"command": "pause", "run_id": "1", "instance": ""},
         {"command": "pause", "run_id": None, "instance": "0123456789abcdef"},
-        {"command": "stop"},
-        {"command": "pause", "ms": 10},
-        {"command": "pause", "extra": 1},
-        {"command": "step", "ms": 0},
-        {"command": "step", "ms": 10**12 + 1},
-        {"command": "step", "ms": True},
-        {"command": "step", "ms": 1.5},
-        {"command": "run_until", "at_ms": -1},
-        {"command": "run_until", "at_ms": 10**12 + 1},
-        {"command": "speed", "value": 0},
-        {"command": "speed", "value": 1e-7},
-        {"command": "speed", "value": 1_000_000.1},
-        {"command": "speed", "value": "fast"},
-        {"command": "speed", "value": True},
-        {"command": "pause", "id": -1},
-        {"command": "pause", "id": (1 << 53) + 1},
-        {"command": "pause", "id": True},
-        {"command": "pause", "id": "7"},
+        {"command": "stop", "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "ms": 10, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "extra": 1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 0, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 10**12 + 1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": True, "run_id": "abc-1", "instance": "abc"},
+        {"command": "step", "ms": 1.5, "run_id": "abc-1", "instance": "abc"},
+        {"command": "run_until", "at_ms": -1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "run_until", "at_ms": 10**12 + 1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": 0, "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": 1e-7, "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": 1_000_000.1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": "fast", "run_id": "abc-1", "instance": "abc"},
+        {"command": "speed", "value": True, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "id": -1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "id": (1 << 53) + 1, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "id": True, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", "id": "7", "run_id": "abc-1", "instance": "abc"},
     ):
         with pytest.raises(jsonschema.ValidationError):
             req_v.validate(bad)
@@ -362,10 +367,10 @@ def test_live_producer_edge_cases_match_contract_models() -> None:
     C.WS_SERVER_MESSAGE_ADAPTER.validate_python(sc_sess.message())
 
 
-# ------------------------------------------------------------ Protocol v4 input compatibility
+# ------------------------------------------------------------ Input compatibility
 
 
-def test_protocol_v4_input_compatibility_preserved() -> None:
+def test_input_compatibility_preserved() -> None:
     # POST /api/write accepts explicit at_ms: null (equivalent to omitting at_ms)
     v = Variables("r1", lambda _: None)
     v.on_peers([PeerInfo("Engine", "inc1", True, [
@@ -448,8 +453,8 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         "participants": [], "networks": [], "findings": [], "scenario": None,
     }
     session_summary = {
-        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "disable": [], "manual": [], "speed": 1,
-        "start_paused": False, "started_at": "2026-01-01T00:00:00.000Z", "ended_at": None, "state": "running",
+        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "speed": 1,
+        "started_at": "2026-01-01T00:00:00.000Z", "ended_at": None, "state": "running",
         "launcher": {"pid": 10001, "running": True, "exit_code": None, "signal": None, "silent_s": None,
                      "mode": "cold", "process_alive": True},
         "stop": "none", "phase": "running", "last_seq": 2, "last_t_ms": 20,
@@ -458,13 +463,14 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         "check": check_payload, "registry": {"event": "registry", "seq": 1, "t_ms": 10, "uri": "silkit://127.0.0.1:8501"},
         "participants": [], "participants_omitted": 0, "findings": [], "findings_omitted": 0, "result": None, "log": {},
         "problems": [], "problems_omitted": 0, "variables": variables_summary, "scenario": None,
+        "timeline_url": None, "intent": {},
         "last_command": None, "launcher_state": None, "allowed": allowed,
     }
     stamp = "a" * 64
 
     http_responses: dict[tuple[str, str], dict] = {
         ("GET", "/api/app"): {
-            "vehicle_sil_gui": 4, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
+            "vehicle_sil_gui": 5, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
             "initial_file": None,
             "launcher": {"path": "/path/to/vehicle_sil_launch", "usable": True, "problems": [],
                          "version": {"vehicle_sil_launch": 1, "vehicle_sil": "0.1.0",
@@ -504,7 +510,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     assert set(http_responses) == set(http_resp_models)
     for route, payload in http_responses.items():
         validated = http_resp_models[route].model_validate(payload)
-        http_resp_models[route].model_validate(validated.model_dump(mode="json"))
+        http_resp_models[route].model_validate(validated.model_dump(mode="json", exclude_unset=True))
 
     # 17th route: GET /api/timeline/{run_id} validated against schema/timeline.schema.json
     timeline_schema = json.loads((REPOSITORY / "schema" / "timeline.schema.json").read_text(encoding="utf-8"))
@@ -535,7 +541,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/run"): [{"file": "simulation.yaml", "disable": [], "speed": "max", "start_paused": True}],
         ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
         ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
-        ("POST", "/api/write"): [{"run_id": "1", "writes": {"Engine": {"engine.demand": 40}}}],
+        ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
     }
     assert set(http_requests) == set(http_req_models)
     for route, payloads in http_requests.items():
@@ -555,7 +561,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # All 13 WS server frames + WsCommandEventMessage
     ws_server_frames: list[dict] = [
-        {"type": "hello", "vehicle_sil_gui": 4, "version": "0.1.0", "instance": "0123456789abcdef",
+        {"type": "hello", "vehicle_sil_gui": 5, "version": "0.1.0", "instance": "0123456789abcdef",
          "stream_seq": 1, "session": session_summary, "allowed": allowed, "replay": None, "runtime": runtime_status},
         {"type": "synced", "stream_seq": 1, "run_id": "1", "last_seq": 2},
         {"type": "session", "stream_seq": 2, "session": {k: v for k, v in session_summary.items() if k != "variables"}},
@@ -565,7 +571,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         {"type": "allowed", "stream_seq": 4, "run_id": "1", "allowed": allowed},
         {"type": "runtime", "stream_seq": 5, "runtime": runtime_status},
         {"type": "variables", "stream_seq": 6, "run_id": "1", "variables": variables_summary},
-        {"type": "values", "id": 1, "watch_id": 1, "run_id": "1", "sim_ms": 25, "paused": True,
+        {"type": "values", "watch_id": 1, "run_id": "1", "sim_ms": 25, "paused": True,
          "peers": {"Engine": {"sample_ms": 25, "values": {"engine.demand": 40}}}},
         {"type": "operation", "stream_seq": 7, "run_id": "1", "seq": 1, "state": "applied", "done": True,
          "peers": {"Engine": {"state": "applied", "applied_at_ms": 25, "late": False, "reason": None,
@@ -600,7 +606,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # CliReadyMessage round-trip
     cli = C.CliReadyMessage.model_validate({
-        "vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1234, "instance": "0123456789abcdef",
+        "vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1234, "instance": "0123456789abcdef",
     })
     C.CliReadyMessage.model_validate(cli.model_dump(mode="json", exclude_none=True))
 
@@ -816,7 +822,6 @@ def test_after_scenario_recording_end_ms_and_handover_state_contracts() -> None:
         "over_at_ms": 100,
         "steps": [],
         "steps_omitted": 0,
-        "timeline_url": None,
     }
     assert C.SessionScenarioSummary.model_validate({**base_sc, "handed_over": True}).handed_over is True
     with pytest.raises(ValidationError):
@@ -882,7 +887,6 @@ def test_scenario_provenance_and_case_contracts() -> None:
         "over_at_ms": 100,
         "steps": [step_with.model_dump()],
         "steps_omitted": 0,
-        "timeline_url": None,
         "handed_over": False,
     }
     assert C.SessionScenarioSummary.model_validate(base_sc).case is None

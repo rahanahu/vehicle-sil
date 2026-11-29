@@ -23,10 +23,7 @@ function minimalSession(overrides: Partial<SessionView> = {}): SessionView {
   return {
     id: 'run-1',
     file: 'sim.yaml',
-    disable: ['Brake'],
-    manual: ['ManualEcu'],
     speed: 2,
-    startPaused: false,
     check: {
       result: 'passed',
       errors: 0,
@@ -40,6 +37,7 @@ function minimalSession(overrides: Partial<SessionView> = {}): SessionView {
     intent: {
       disable: ['Brake'],
       manual: ['ManualEcu'],
+      start_paused: false,
       variant: 'v1',
       scenario: 'scenarios/a.yaml',
       case: 'c1',

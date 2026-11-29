@@ -53,9 +53,9 @@ def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: 
             path = Path(session["result"]["scenario"]["timeline"])
             assert path.is_absolute() and path.parent.name.startswith("vehicle-sil-gui-timelines-")
             where.append(path.parent)
-            url = session["scenario"]["timeline_url"]
+            assert "timeline_url" not in session["scenario"]
+            url = session["timeline_url"]
             assert url == api_path(session["id"]) == f"api/timeline/{session['id']}"
-            assert session["timeline_url"] == url
 
             status, body, headers = await get_raw(c, url)
             assert status == 200, body

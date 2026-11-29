@@ -17,35 +17,46 @@ import {
   sessionFromSummary,
 } from './session-state';
 
+const defaultAllowed = {
+  start: { ok: false, reason: 'already-running', message: 'running' },
+  stop: { ok: true, reason: null, message: null },
+  force: { ok: false, reason: 'not-stopping', message: 'not stopping' },
+  save: { ok: true, reason: null, message: null, caution: null },
+};
+
 function summary(extra: Partial<SessionSummary> = {}): SessionSummary {
   return {
     id: '1',
     run_t0_ms: 0,
     file: 'sim.yaml',
-    disable: [],
-    manual: [],
     speed: null,
-    start_paused: false,
+    intent: {},
     state: 'running',
     phase: null,
     stop: 'none',
     last_seq: null,
     last_t_ms: null,
-    sim_ms: null,
-    time_omitted_fields: [],
     time: null,
     last_command: null,
     launcher_state: null,
-    allowed: null,
+    allowed: defaultAllowed,
     check: null,
     participants: [],
     findings: [],
     result: null,
-    launcher: { running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      running: true,
+      mode: 'cold',
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
     log: {},
     problems: [],
     problems_omitted: 0,
     scenario: null,
+    timeline_url: null,
     unreadable: [],
     ...extra,
   };
@@ -150,7 +161,7 @@ describe('applyEvents', () => {
     expect(session.phase).toBe('running');
     expect(session.lastSeq).toBe(7);
     expect(session.elapsedMs).toBe(70);
-    expect(session.simMs).toBe(300);
+    expect(session.time?.simMs).toBe(300);
     expect(session.participants).toEqual([
       {
         name: 'A',
@@ -488,13 +499,17 @@ describe('applyEvents', () => {
       maxLateMs: 200,
       slippedMs: 200,
       lateMs: 0,
+      omittedFields: [],
     });
     const later = sessionFromSummary(
       summary({
         last_seq: 9,
-        sim_ms: 300,
-        time: { ...time, event: undefined } as unknown as SessionSummary['time'],
-        start_paused: true,
+        time: {
+          ...time,
+          omitted_fields: [],
+          event: undefined,
+        } as unknown as SessionSummary['time'],
+        intent: { start_paused: true },
         last_command: {
           seq: 8,
           command: 'pause',
@@ -509,13 +524,14 @@ describe('applyEvents', () => {
       }),
     );
     expect(later.time).toEqual(session.time);
-    expect(later.startPaused).toBe(true);
+    expect(later.intent.start_paused).toBe(true);
     expect(later.lastCommand).toEqual({
       name: 'pause',
       accepted: true,
       message: null,
       ms: null,
       atMs: null,
+      id: null,
       seq: 8,
     });
   });
@@ -621,7 +637,6 @@ describe('applyEvents', () => {
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
     };
     // No scenario: its steps are not applied
     expect(
@@ -718,7 +733,14 @@ describe('applySummary', () => {
         phase: 'running',
         last_seq: 0,
         stop: 'requested',
-        launcher: { running: false, exit_code: 70, signal: null, silent_s: null },
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 70,
+          signal: null,
+          silent_s: null,
+        },
         problems: [{ code: 'no-result', message: 'no result' }],
       }),
     );
@@ -765,8 +787,15 @@ describe('applySummary', () => {
     const session = sessionFromSummary(
       summary({
         last_seq: 4,
-        sim_ms: 300,
-        time_omitted_fields: ['wall_clock'],
+        time: {
+          sim_ms: 300,
+          actual_speed: null,
+          late_steps: null,
+          max_late_ms: null,
+          slipped_ms: null,
+          late_ms: null,
+          omitted_fields: ['wall_clock'],
+        },
         participants: [
           {
             name: 'A',
@@ -787,7 +816,7 @@ describe('applySummary', () => {
       }),
     );
     expect(session.participants[0].omittedFields).toEqual(['command', 'environment']);
-    expect(session.timeOmittedFields).toEqual(['wall_clock']);
+    expect(session.time?.omittedFields).toEqual(['wall_clock']);
 
     const later = applyEvents(
       session,
@@ -797,7 +826,7 @@ describe('applySummary', () => {
       ]),
     );
     expect(later.participants[0].omittedFields).toEqual([]);
-    expect(later.timeOmittedFields).toEqual([]);
+    expect(later.time?.omittedFields).toEqual([]);
   });
 
   it('keeps a participant that was asked to stop out of the failure colour, also from a later summary', () => {
@@ -920,7 +949,14 @@ describe('runOutcome', () => {
       session,
       summary({
         state: 'ended',
-        launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
       }),
     );
     expect(runOutcome(ended)).toBe('ended');
@@ -1012,7 +1048,6 @@ describe('withStep provenance merging', () => {
         steps_omitted: 0,
         status: null,
         over_at_ms: null,
-        timeline_url: null,
         handed_over: false,
       },
     });
@@ -1137,7 +1172,6 @@ describe('withStep provenance merging', () => {
           steps_omitted: 0,
           status: null,
           over_at_ms: null,
-          timeline_url: null,
           handed_over: false,
         },
       }),
@@ -1279,7 +1313,16 @@ describe('addProblem', () => {
 
   it('knows when the launcher has been silent', () => {
     const session = sessionFromSummary(
-      summary({ launcher: { running: true, exit_code: null, signal: null, silent_s: 10 } }),
+      summary({
+        launcher: {
+          running: true,
+          mode: 'cold',
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: 10,
+        },
+      }),
     );
     expect(session.launcher.silentSeconds).toBe(10);
   });
@@ -1327,7 +1370,7 @@ describe('addProblem', () => {
     expect(session.participants[0]).toMatchObject({ state: 'ended', stopRequested: true });
   });
 
-  it('distinguishes run activity from resident launcher liveness and keeps legacy fallback', () => {
+  it('distinguishes run activity from resident launcher liveness', () => {
     const hotEnded = sessionFromSummary(
       summary({
         state: 'ended',
@@ -1368,15 +1411,22 @@ describe('addProblem', () => {
     expect(isLauncherAlive(coldFinishing)).toBe(true);
     expect(runOutcome(coldFinishing)).toBe('finishing');
 
-    // Legacy server omits `mode` and `process_alive`
-    const legacyRunning = sessionFromSummary(
+    // Cold launcher that exited has processAlive === false
+    const coldEnded = sessionFromSummary(
       summary({
-        state: 'running',
-        launcher: { running: true, exit_code: null, signal: null, silent_s: null },
+        state: 'ended',
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
       }),
     );
-    expect(isLauncherAlive(legacyRunning)).toBe(true);
-    expect(isRunActive(legacyRunning)).toBe(true);
+    expect(isLauncherAlive(coldEnded)).toBe(false);
+    expect(isRunActive(coldEnded)).toBe(false);
   });
 
   it('tracks scenario handover across state, result, and summary, and excludes non-handover outcomes', () => {
@@ -1388,7 +1438,6 @@ describe('addProblem', () => {
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
     };
     const stateBase = {
       event: 'state',
@@ -1508,7 +1557,14 @@ describe('addProblem', () => {
       const nonHandover = sessionFromSummary(
         summary({
           state: 'ended',
-          launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            running: false,
+            mode: 'cold',
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
           scenario: {
             ...scenarioSummary,
             status: outcomeStatus,
@@ -1526,7 +1582,14 @@ describe('addProblem', () => {
     const crashed = sessionFromSummary(
       summary({
         state: 'ended',
-        launcher: { running: false, exit_code: 1, signal: null, silent_s: null },
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 1,
+          signal: null,
+          silent_s: null,
+        },
         scenario: scenarioSummary,
       }),
     );
@@ -1544,7 +1607,6 @@ describe('addProblem', () => {
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
       handed_over: false,
     };
     const launcherHandedOver = {
@@ -1693,7 +1755,6 @@ describe('addProblem', () => {
           steps_omitted: 0,
           status: null,
           over_at_ms: null,
-          timeline_url: null,
         },
       }),
     );
@@ -1775,7 +1836,6 @@ describe('addProblem', () => {
           steps_omitted: 0,
           status: null,
           over_at_ms: null,
-          timeline_url: null,
         },
       }),
     );
@@ -1788,7 +1848,7 @@ describe('addProblem', () => {
     });
     expect(initial.timelineUrl).toBeNull();
 
-    // Top-level timeline_url on a manual run (scenario === null) and fallback on legacy scenario summary
+    // Top-level timeline_url works on both manual runs (scenario === null) and scenario runs
     const manualWithTimeline = sessionFromSummary(
       summary({
         id: 'manual-1',
@@ -1799,9 +1859,10 @@ describe('addProblem', () => {
     expect(manualWithTimeline.scenario).toBeNull();
     expect(manualWithTimeline.timelineUrl).toBe('api/timeline/manual-1');
 
-    const legacyScenario = sessionFromSummary(
+    const scenarioWithTimeline = sessionFromSummary(
       summary({
-        id: 'legacy-1',
+        id: 'scenario-1',
+        timeline_url: 'api/timeline/scenario-1',
         scenario: {
           file: 'scenarios/a.yaml',
           name: 'a',
@@ -1810,11 +1871,10 @@ describe('addProblem', () => {
           steps_omitted: 0,
           status: 'passed',
           over_at_ms: 100,
-          timeline_url: 'api/timeline/legacy-1',
         },
       }),
     );
-    expect(legacyScenario.timelineUrl).toBe('api/timeline/legacy-1');
+    expect(scenarioWithTimeline.timelineUrl).toBe('api/timeline/scenario-1');
 
     const checked = applyEvents(
       initial,

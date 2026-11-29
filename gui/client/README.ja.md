@@ -115,7 +115,7 @@ try {
 - **`run.stop()` / `run.forceStop(target?)`**: 実行を停止します。`await connect()` 直後の `link === 'connecting'` 中に `run.stop()`、`run.forceStop()`、`time.*()`、`variable().enqueue()` / `write()` を呼んだ場合、初回 WebSocket 同期の完了（上限 `answerTimeoutMs`）を自動で待ってから送出します。
 - **`time.pause()` / `resume()` / `step(ms)` / `runUntil(ms)` / `setSpeed(value)`**: `step` と `runUntil` は目標時刻へ到達して再び一時停止したときに解決します。到達前に別クライアントや標準入力から別のコマンドが入ると `ActionError('interrupted', ..., 'unknown')` で reject します。
 - **`until(source, test, { timeoutMs?, signal? })`**: `test` を満たす最初の値で解決し（現在値も即検査）、タイムアウトや中断では `ActionError('timeout' | 'aborted', ..., 'unknown')` で reject します（タイムアウト時は `(last observed: ...)` で最後に観測した値を含みます）。オプションは camelCase（`timeoutMs`、`signal`）のみで、未知キーは `unknown-field` で拒否されます。
-- **`scenario`（`timeline_url`）— 完了済み・`--speed max` 実行の調査**: `client.scenario.get()?.timeline_url`（またはセッションの `scenario.timelineUrl`）が `GET api/timeline/<run_id>` を指します（`--no-auth` 以外は `Authorization: Bearer <token>` を付けて取得）。ライブ変数ポーリングでは取りこぼす完了後のシナリオ実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
+- **`timelineUrl` — 完了済み・`--speed max` 実行の調査**: `client.timelineUrl.get()`（およびセッションの `session.timelineUrl`）が `GET api/timeline/<run_id>` を指します（シナリオ実行と、`record`・`record_events`・`record_can` を指定した手動実行の両方。`--no-auth` 以外は `Authorization: Bearer <token>` を付けて取得）。ライブ変数ポーリングでは取りこぼす完了後の実行や `--speed max` の高速実行を全ステップ精度で調べるには、このタイムライン JSON を取得してください（サーバーは `--keep-runs N` 件、既定 4 件を保持し、過去の成功 run より失敗 run を優先して残します）。
 
 ### 変数 1 つを扱う（`client.variable(ref)`）
 

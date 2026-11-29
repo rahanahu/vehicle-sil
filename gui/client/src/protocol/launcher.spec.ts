@@ -159,10 +159,11 @@ describe('raw of the launcher objects', () => {
                 builtin: false,
               },
               {
-                // Older launcher omitting step, description and items
+                // Optional step, description and items omitted; builtin is required
                 name: 'engine.legacy',
                 type: 'integer',
                 causality: 'output',
+                builtin: false,
               },
               {
                 // Explicit nulls
@@ -172,6 +173,7 @@ describe('raw of the launcher objects', () => {
                 step: null,
                 description: null,
                 items: null,
+                builtin: true,
               },
             ],
             control: null,
@@ -206,7 +208,7 @@ describe('raw of the launcher objects', () => {
         step: null,
         description: '',
         items: [],
-        builtin: null,
+        builtin: false,
       },
       {
         name: 'engine.nullable',
@@ -218,7 +220,7 @@ describe('raw of the launcher objects', () => {
         step: null,
         description: null,
         items: null,
-        builtin: null,
+        builtin: true,
       },
     ]);
 

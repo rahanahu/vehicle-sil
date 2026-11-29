@@ -32,7 +32,7 @@ from vehicle_sil_control.protocol import (
     TIME_COMMANDS,
 )
 
-PROTOCOL: int = 4
+PROTOCOL: int = 5
 STAMP_PATTERN: str = r"^[0-9a-f]{64}$"
 REQUEST_FIELDS: tuple[str, ...] = (
     "file",
@@ -220,7 +220,7 @@ def _check_unique_names(key: str, value: list[str] | None) -> list[str] | None:
 
 
 ExactLiteral1 = Annotated[Literal[1], BeforeValidator(_exact_int)]
-ExactLiteral4 = Annotated[Literal[4], BeforeValidator(_exact_int)]
+ExactLiteral5 = Annotated[Literal[5], BeforeValidator(_exact_int)]
 ExactLiteralTrue = Annotated[Literal[True], BeforeValidator(_exact_bool)]
 ExactLiteralFalse = Annotated[Literal[False], BeforeValidator(_exact_bool)]
 

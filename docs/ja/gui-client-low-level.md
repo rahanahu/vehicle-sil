@@ -51,7 +51,7 @@
 | --- | --- |
 | 関数 | `connect(options?)`、`createFront(options)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（`ClientOptions` の別名）、`UntilOptions`（`timeoutMs`、`signal`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`runtime`、`outside`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`、`FrontTime`、`FrontVariable`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（`ClientOptions` の別名）、`UntilOptions`（`timeoutMs`、`signal`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`、`FrontTime`、`FrontVariable`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
 
@@ -98,7 +98,7 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 型 | `ClientTime`（`state`、`answerTimeoutMs`、`pause`、`resume`、`step`、`runUntil?`、`setSpeed`、`send`） |
+| 型 | `ClientTime`（`state`、`answerTimeoutMs`、`pause`、`resume`、`step`、`runUntil`、`setSpeed`、`send`） |
 | 型 | `TimeState`、`TimeFailure`、`Lateness`、`SendResult`、`NotSentReason` |
 | 定数 | `ANSWER_TIMEOUT_MS`（`5000`） |
 
@@ -405,7 +405,7 @@ watch.close();
 - 書き込みは、指定した仮想時間（`atMs`。省くと次のステップ）のステップで反映されるので、止まっている間は確定しません。`enqueue()` が ECU キュー到達を待つため、`await client.variables.enqueue(...)` → `step()` / `runUntil()` → `await queued.applied()` の順で `sleep()` なしに決定論的に書けます。
 - `keepalive`（`WriteOptions.keepalive`、`HttpRequest.keepalive` を通じて `fetch(..., { keepalive })` へ転送）を使うと、ブラウザの `pagehide` ハンドラから送る解除書き込みに `Authorization` と `Origin` ヘッダーを付けたままページ離脱後も完了させられます。[docs/ja/gui.md](gui.md#保持入力切断復帰バス観測) の「保持入力・切断復帰・バス観測」を参照してください。
 - 最近の操作（ほかのクライアントの書き込みも。シナリオ自身の書き込みは除く）は `client.variables.operations` で読めます。
-- シナリオ実行の終了後（`--speed max` 実行を含む）に全ステップ精度の値を調べるには、ライブポーリングではなく `client.session.get().session?.scenario.timelineUrl`（`GET api/timeline/<run_id>`）を取得してください。
+- 時間の軸を記録した実行の終了後（`--speed max` 実行を含む）に全ステップ精度の値を調べるには、ライブポーリングではなく `client.session.session.get()?.timelineUrl`（または `front.timelineUrl.get()`）から `GET api/timeline/<run_id>` を取得してください。
 
 ### 最初のステップの前に書く
 

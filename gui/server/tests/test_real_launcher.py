@@ -657,9 +657,9 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
             and any(p["name"] == "Engine" and p["connected"] for p in m["variables"]["peers"]),
             timeout=30,
         )
-        st, w = await c.post("api/write", {"run_id": rid2, "writes": {"Engine": {"engine.throttle": 40}}})
+        st, w = await c.post("api/write", {"run_id": rid2, "instance": started2["instance"], "writes": {"Engine": {"engine.throttle": 40}}})
         assert st == 200, w
-        await c.post("api/time", {"command": "step", "ms": 20})
+        await c.post("api/time", {"command": "step", "ms": 20, "run_id": rid2, "instance": started2["instance"]})
         await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w["operation"] and m["done"], timeout=30)
         await c.post("api/stop-session", {"run_id": rid2, "instance": started2["instance"], "force": False})
         await ws.until(is_ended, timeout=30)

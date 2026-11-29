@@ -318,5 +318,5 @@ def build_values_message(
     moment = compute_watch_moment(plan, state=state, epoch=epoch, time=time)
     watch.sent = (run_id, state_version, moment, sum(peer.version for peer, _ in plan))
     paused, sim_ms = moment
-    return {"type": "values", "id": watch.id, "watch_id": watch.id, "run_id": run_id, "sim_ms": sim_ms,
+    return {"type": "values", "watch_id": watch.id, "run_id": run_id, "sim_ms": sim_ms,
             "paused": paused, "peers": out_peers}

@@ -184,11 +184,17 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
             handed_over: view.handedOver,
             over_at_ms: view.overAtMs,
             steps: view.steps,
-            timeline_url: view.timelineUrl,
           }
         : null;
     },
     sameData,
+    onError,
+  );
+
+  const timelineUrl: Readable<string | null> = derived(
+    [low.session.session],
+    () => low.session.session.get()?.timelineUrl ?? null,
+    Object.is,
     onError,
   );
 
@@ -203,6 +209,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     clock,
     controls,
     scenario,
+    timelineUrl,
     runtime: low.session.runtime,
     outside: outside.value,
     prepare: (prepareOptions = {}) => {

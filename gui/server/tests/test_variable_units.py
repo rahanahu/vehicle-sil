@@ -183,7 +183,7 @@ def test_paused_is_what_one_read_says_of_the_time_and_the_values(monkeypatch) ->
         v, source, _ = make()
         v.on_time(running(90))
         v.on_synced()
-        assert message(v) == {"type": "values", "id": 1, "watch_id": 1, "run_id": "7", "sim_ms": 90, "paused": False, "peers": {}}
+        assert message(v) == {"type": "values", "watch_id": 1, "run_id": "7", "sim_ms": 90, "paused": False, "peers": {}}
         # While it runs: the values with the time they were read with (they are not older than it).
         source.time, source.values["Engine"] = running(80), sample(80, 8, rpm=80)
         await v.refresh({"Engine"})

@@ -64,16 +64,32 @@ describe('SessionFeed', () => {
     return { run: view(client), socket };
   }
 
+  const defaultAllowed = {
+    start: { ok: true, reason: null, message: null },
+    stop: { ok: false, reason: 'not-running', message: 'not running' },
+    force: { ok: false, reason: 'not-running', message: 'not running' },
+    save: { ok: true, reason: null, message: null, caution: null },
+  };
+  const defaultRuntime = {
+    mode: 'cold',
+    state: 'idle',
+    config: null,
+    reason: null,
+    message: null,
+  };
+
   it('exposes the authenticated instance even when no run exists', () => {
     const { socket } = open();
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'new-server',
       stream_seq: 0,
       session: null,
+      allowed: defaultAllowed,
       replay: null,
+      runtime: defaultRuntime,
     });
     vi.advanceTimersByTime(BATCH_MS);
     expect(clientsLast().session.currentInstance()).toBe('new-server');
@@ -244,12 +260,14 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: '0123456789abcdef',
       stream_seq: 10,
       session: { ...summary, id: '1', last_seq: 2 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: null },
+      runtime: defaultRuntime,
     });
     socket.send({
       type: 'event',
@@ -295,12 +313,14 @@ describe('SessionFeed', () => {
     // Server responds with delta replay from after_stream_seq: 10
     again.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: '0123456789abcdef',
       stream_seq: 12,
       session: { ...summary, id: '1', last_seq: 3 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: 10 },
+      runtime: defaultRuntime,
     });
     again.send({
       type: 'event',
@@ -329,17 +349,18 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 5,
       session: { ...summary, id: 'run-1', last_seq: 1 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: null },
+      runtime: defaultRuntime,
     });
     socket.send({ type: 'synced', stream_seq: 5, run_id: 'run-1', last_seq: 1 });
     socket.send({
       type: 'values',
-      id: 1,
       watch_id: 1,
       run_id: 'run-1',
       sim_ms: 100,
@@ -369,12 +390,14 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'server-a',
       stream_seq: 3,
       session: { ...summary, id: '1', last_seq: 1 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: null },
+      runtime: defaultRuntime,
     });
     socket.send({
       type: 'event',
@@ -389,12 +412,14 @@ describe('SessionFeed', () => {
     // Server restarts with a new instance even if run_id happens to be '1'
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'server-b',
       stream_seq: 2,
       session: { ...summary, id: '1', last_seq: 1 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: null },
+      runtime: defaultRuntime,
     });
     socket.send({
       type: 'event',
@@ -415,12 +440,14 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 2,
       session: { ...summary, id: 'inst-1-1', run_t0_ms: 100, last_t_ms: 250, last_seq: 1 },
+      allowed: defaultAllowed,
       replay: { after_stream_seq: null },
+      runtime: defaultRuntime,
     });
     socket.send({ type: 'synced', stream_seq: 2, run_id: 'inst-1-1', last_seq: 1 });
     vi.advanceTimersByTime(BATCH_MS);

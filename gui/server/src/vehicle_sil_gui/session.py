@@ -106,10 +106,12 @@ class Session:
     scenario: str | None = None  # the scenario file given to --scenario (root-relative), or None
     manual: list[str] = field(default_factory=list)  # the names given to --manual (the user starts them)
     staged: bool = False  # pre-start buffering until the initial check settles on pass or fail
-    intent: dict[str, Any] | None = None  # root-relative GUI API intent for re-running this session
+    intent: dict[str, Any] = field(default_factory=dict)  # root-relative GUI API intent for re-running this session
 
     def __post_init__(self) -> None:
         self.id = str(self.id)
+        if self.intent is None:
+            self.intent = {}
         self.ended_at: str | None = None
         self.state = "running"  # until the run ends and its output is read
         self.launcher_running = True
@@ -508,7 +510,6 @@ class Session:
             steps_omitted=self.scenario_steps_omitted,
             status=self.scenario_status,
             over_at_ms=self.scenario_over_at_ms,
-            timeline_url=self.timeline_url,
             handed_over=self.scenario_handed_over,
             params=self.scenario_params,
         )
@@ -681,9 +682,8 @@ class Session:
 
     def summary(self, variables: bool = True, *, allowed: dict | None = None) -> dict:
         out = {
-            "id": self.id, "run_t0_ms": self.run_t0_ms, "file": self.file, "disable": self.disable,
-            "manual": self.manual, "speed": self.speed,
-            "start_paused": self.start_paused, "started_at": self.started_at, "ended_at": self.ended_at,
+            "id": self.id, "run_t0_ms": self.run_t0_ms, "file": self.file,
+            "speed": self.speed, "started_at": self.started_at, "ended_at": self.ended_at,
             "state": self.state,
             "launcher": {"pid": self.launcher_pid, "running": self.launcher_running, "exit_code": self.exit_code,
                          "signal": self.signal, "silent_s": self.silent_s,
@@ -697,12 +697,10 @@ class Session:
             "log": self._log_store.summary(),
             "problems": list(self.problems), "problems_omitted": self.problems_omitted,
             "scenario": self.scenario_summary(),
+            "timeline_url": self.timeline_url,
+            "intent": _copy_intent(self.intent),
             **self.check_timing,
         }
-        if self.timeline_url is not None:
-            out["timeline_url"] = self.timeline_url
-        if self.intent is not None:
-            out["intent"] = _copy_intent(self.intent)
         if variables:
             out["variables"] = self.variables() if self.variables is not None else dict(NO_VARIABLES)
         return out

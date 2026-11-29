@@ -163,7 +163,7 @@ class Normalizer:
             assert "event_seq" not in value, value
             out = {k: self(v, k) for k, v in value.items()}
             if "vehicle_sil_gui" in out and isinstance(out.get("version"), str):
-                assert out["vehicle_sil_gui"] == 4, out
+                assert out["vehicle_sil_gui"] == 5, out
                 assert out["version"] == __version__, out
                 out["version"] = "<version>"
             if "vehicle_sil" in out and isinstance(out["vehicle_sil"], str):
@@ -371,7 +371,7 @@ def _validate_ws_event_payload(name: str, ev: object, *, is_live: bool = False) 
         _validate_status_members(ev["status"], exact_keys=True)
 
 
-def _validate_protocol_v4_example(name: str, example: dict, *, is_live: bool = False) -> None:
+def _validate_protocol_v5_example(name: str, example: dict, *, is_live: bool = False) -> None:
     """Validates HTTP/WS structural contracts via generated schemas and behavioral invariants (ordering/replay)."""
     _validate_http_contracts(name, example)
     if "server" not in example:
@@ -533,7 +533,7 @@ def _assert_check(
 def _assert_app(example: dict) -> None:
     assert example["status"] == 200
     resp = example["response"]
-    assert resp["vehicle_sil_gui"] == 4 and resp["instance"] == "0123456789abcdef"
+    assert resp["vehicle_sil_gui"] == 5 and resp["instance"] == "0123456789abcdef"
     assert resp["root"] == "/path/to/root" and resp["initial_file"] is None
     launcher = resp["launcher"]
     assert launcher["usable"] is True and launcher["problems"] == []
@@ -672,7 +672,8 @@ def _assert_ws_scenario(example: dict) -> None:
     assert steps[-1]["code"] == "scenario-failed"
     s = last_session(example)
     assert s["scenario"]["file"] == "scenarios/fails.yaml" and s["scenario"]["status"] == "failed"
-    assert s["scenario"]["step_count"] == 3 and s["scenario"]["timeline_url"] == "api/timeline/1"
+    assert s["scenario"]["step_count"] == 3 and "timeline_url" not in s["scenario"]
+    assert s["timeline_url"] == "api/timeline/1"
 
 
 def _assert_ws_manual(example: dict) -> None:
@@ -922,7 +923,7 @@ def _atomic_export(export_dir: Path, name: str, example: dict) -> None:
 def check_example(name: str, example: dict, gui, paths: dict[str, str] | None = None) -> None:
     assert name in EXAMPLES, f"{name}: add it to EXAMPLES"
     example = Normalizer(gui, paths)(example)
-    _validate_protocol_v4_example(name, example, is_live=True)
+    _validate_protocol_v5_example(name, example, is_live=True)
     _validate_pydantic_models(name, example)
     if name in SHOWN:
         shown(name, example)
@@ -1031,8 +1032,6 @@ def test_http_examples(tmp_path: Path) -> None:
                      "A participant name that the check of the file does not have."),
                     ("invalid-field", "api/run", {"file": "simulation.yaml", "speed": 0}, {},
                      "A field of the wrong type or out of range."),
-                    ("not-running", "api/time", {"command": "pause"}, {},
-                     "A time command when no simulation is running."),
             ):
                 status, body = await c.post(path, req, **kw)
                 assert body["error"]["code"] == code, body
@@ -1087,6 +1086,11 @@ def test_http_examples(tmp_path: Path) -> None:
             status, body = await c.post("api/stop-session", stop_req)
             check_example("stop-ended", http("Stop when the run has ended: the summary, not an error.", "POST",
                                              "api/stop-session", stop_req, status, body), gui)
+            time_ended_req = {"command": "pause", "run_id": run_ack["run_id"], "instance": run_ack["instance"]}
+            status, body = await c.post("api/time", time_ended_req)
+            assert body["error"]["code"] == "not-running", body
+            check_example("error-not-running", http("A time command for a run that has ended.", "POST",
+                                                    "api/time", time_ended_req, status, body), gui)
         run_async(talk, gui)
 
 
@@ -1098,7 +1102,8 @@ def test_the_error_of_a_feature_that_the_launcher_lacks(tmp_path: Path) -> None:
             status, started = await c.post("api/run", {"file": "forever.yaml"})
             assert status == 200, started
             await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-            req = {"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 40}}}
+            req = {"run_id": started["run_id"], "instance": started["instance"],
+                   "writes": {"Engine": {"engine.demand": 40}}}
             status, body = await c.post("api/write", req)
             check_example("error-unsupported", http("A write to a run whose launcher was built without a control "
                                                     "server (it lacks the feature control-server).", "POST",
@@ -1373,20 +1378,21 @@ def test_ws_time_examples(tmp_path: Path) -> None:
             _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"], "speed": "max",
                                                   "start_paused": True})
             await sock.until_stands(0)
-            req = {"command": "step", "ms": 25, "run_id": started["run_id"], "instance": started["instance"]}
+            target = {"run_id": started["run_id"], "instance": started["instance"]}
+            req = {"command": "step", "ms": 25, **target}
             status, body = await c.post("api/time", req)
             check_example("time", http("A time command: passed on to the launcher at once (what it did comes as its "
                                        "command and time events).", "POST", "api/time", req, status, body), gui)
             await sock.until_stands(25)
-            await c.post("api/time", {"command": "speed", "value": 1})
+            await c.post("api/time", {"command": "speed", "value": 1, **target})
             await sock.until_stands(speed=1)
-            await c.post("api/time", {"command": "resume"})
+            await c.post("api/time", {"command": "resume", **target})
             await sock.until(is_state(paused=False))
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, **target})
             await sock.until(lambda m: m.get("event", {}).get("event") == "command")
-            await c.post("api/time", {"command": "pause"})
+            await c.post("api/time", {"command": "pause", **target})
             await sock.until_stands()
-            await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+            await c.post("api/stop-session", {**target, "force": False})
             await sock.until(is_ended)
             await sock.close()
             check_example("ws-time", ws("Started paused at the speed max: a step of 25 ms (the launcher rounds it up "
@@ -1415,14 +1421,14 @@ def test_variables_examples(tmp_path: Path, control_env: dict) -> None:
                              "variables": [{"peer": "Engine", "name": "engine.demand"},
                                            {"peer": "Engine", "name": "engine.speed"}]})
             await sock.until(lambda m: m["type"] == "values" and m["paused"])
-            req = {"run_id": sid, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}}
+            req = {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}}
             status, body = await c.post("api/write", req)
             check_example("write", http("A write: checked against the schema, given to the run's control server, "
                                         "and answered once every target ECU has queued or settled it (its final "
                                         "outcome comes as operation messages).", "POST", "api/write", req,
                                         status, body), gui)
             await sock.until(lambda m: m["type"] == "operation" and m["state"] == "queued")
-            await c.post("api/time", {"command": "step", "ms": 200})
+            await c.post("api/time", {"command": "step", "ms": 200, "run_id": sid, "instance": instance})
             await sock.until(lambda m: m["type"] == "values" and m["paused"] and m["sim_ms"] == 200)
             if not any(m["type"] == "operation" and m["done"] for m in sock.received):
                 await sock.until(lambda m: m["type"] == "operation" and m["done"])
@@ -1431,11 +1437,11 @@ def test_variables_examples(tmp_path: Path, control_env: dict) -> None:
                                             "server writes no file: the screen saves the text).", "GET",
                                             "api/recording", None, status, body), gui)
             for code, req, text in (
-                    ("unknown-variable", {"run_id": sid, "writes": {"Engine": {"engine.torque": 1}}},
+                    ("unknown-variable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.torque": 1}}},
                      "A variable the run does not have."),
-                    ("not-writable", {"run_id": sid, "writes": {"Engine": {"engine.speed": 900}}},
+                    ("not-writable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.speed": 900}}},
                      "An output cannot be written."),
-                    ("session-changed", {"run_id": f"{instance}-2", "writes": {"Engine": {"engine.demand": 1}}},
+                    ("session-changed", {"run_id": f"{instance}-2", "instance": instance, "writes": {"Engine": {"engine.demand": 1}}},
                      "A write meant for another run than the one that is running (it was sent while one run ended "
                      "and the next began): nothing is written.")):
                 status, body = await c.post("api/write", req)
@@ -1468,14 +1474,14 @@ def test_availability_example(tmp_path: Path, control_env: dict) -> None:
                       for v in p["variables"]}
             assert [engine[n]["availability"] for n in ("ecu.connected", "engine.demand", "engine.speed")] == \
                 ["active", "unknown", "unknown"]
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
             told = await sock.until(lambda m: m["type"] == "availability")
             assert told[-1]["peers"]["Engine"] == {"engine.demand": "inactive", "engine.speed": "active"}
             await sock.until_stands(100)
             # A variable that is not in use is written as any other.
-            status, _ = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.demand": 40}}})
+            status, _ = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40}}})
             assert status == 200
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
             done = await sock.until(lambda m: m["type"] == "operation" and m["done"])
             assert done[-1]["state"] == "applied"
             await c.post("api/stop-session", {"run_id": sid, "instance": instance, "force": False})
@@ -1516,8 +1522,8 @@ def test_scenario_examples(tmp_path: Path, control_env: dict) -> None:
             check_example("ws-scenario", ws("A run with a scenario whose second step fails: scenario_step events as "
                                             "the steps run and end, the finding scenario-failed with the scenario's "
                                             "file and line, the timeline file (--timeline: the launcher has the "
-                                            "feature timeline), the run's end; the summary's scenario keeps the "
-                                            "steps, and has timeline_url at the end.",
+                                            "feature timeline), the run's end; the summary keeps the steps in "
+                                            "scenario and has top-level timeline_url at the end.",
                                             sock.sent, sock.received), gui)
             tl_path = f"api/timeline/{started['run_id']}"
             status, body = await c.get(tl_path)
@@ -1534,7 +1540,8 @@ def test_scenario_examples(tmp_path: Path, control_env: dict) -> None:
             _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"],
                                                   "scenario": "scenarios/throttle.yaml", "speed": 0.001})
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
-            req = {"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 40}}}
+            req = {"run_id": started["run_id"], "instance": started["instance"],
+                   "writes": {"Engine": {"engine.demand": 40}}}
             status, body = await c.post("api/write", req)
             check_example("error-scenario-running", http("A write while the run plays a scenario (a launcher with "
                                                          "scenario-control reads the variables then, and nothing "
@@ -1552,7 +1559,8 @@ def test_variables_failed_examples(tmp_path: Path, control_env: dict) -> None:
             await sock.until(is_synced)
             _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"]})
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
-            req = {"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 40}}}
+            req = {"run_id": started["run_id"], "instance": started["instance"],
+                   "writes": {"Engine": {"engine.demand": 40}}}
             status, body = await c.post("api/write", req)
             check_example("error-variables-not-ready", http("A write while the variables cannot be read (the reason "
                                                             "is the summary's variables.reason).", "POST",
@@ -1824,13 +1832,13 @@ def _sample_ended_session(*, with_scenario: bool = False) -> dict:
     if with_scenario:
         scenario = {
             "file": "scenarios/fails.yaml", "name": "speed too high", "step_count": 1, "steps_omitted": 0,
-            "status": "failed", "over_at_ms": 100, "handed_over": False, "timeline_url": "api/timeline/1",
+            "status": "failed", "over_at_ms": 100, "handed_over": False,
             "steps": [{"index": 1, "line": 5, "kind": "set", "text": "set Engine.engine.demand = 50",
                        "status": "passed", "start_ms": 0, "at_ms": 0, "end_ms": 0, "code": None, "message": None}],
         }
     return {
-        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "disable": [], "manual": [], "speed": 1,
-        "start_paused": False, "started_at": "2026-01-01T00:00:00.000Z", "ended_at": "2026-01-01T00:00:01.000Z",
+        "id": "1", "run_t0_ms": 0, "file": "simulation.yaml", "speed": 1, "intent": {},
+        "started_at": "2026-01-01T00:00:00.000Z", "ended_at": "2026-01-01T00:00:01.000Z",
         "state": "ended",
         "launcher": {"pid": 10001, "running": False, "exit_code": 0, "signal": None, "silent_s": None,
                      "mode": "cold", "process_alive": False},
@@ -1847,12 +1855,13 @@ def _sample_ended_session(*, with_scenario: bool = False) -> dict:
                    "interrupted_by": None, "timing": None, "participants": [], "findings": [], "check": None,
                    "scenario": None},
         "log": {}, "problems": [], "problems_omitted": 0, "scenario": scenario,
+        "timeline_url": "api/timeline/1" if with_scenario else None,
         "last_command": None, "launcher_state": _sample_launcher_state(), "allowed": _sample_allowed(),
     }
 
 
-def test_protocol_v4_validators_catch_drift() -> None:
-    """Negative tests ensuring Protocol v4 validators detect unknown/missing types, bad order, and nested drift."""
+def test_protocol_v5_validators_catch_drift() -> None:
+    """Negative tests ensuring Protocol v5 validators detect unknown/missing types, bad order, and nested drift."""
     import copy
 
     allowed = _sample_allowed()
@@ -1860,7 +1869,7 @@ def test_protocol_v4_validators_catch_drift() -> None:
     allowed_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 4, "version": "<version>", "instance": "0123456789abcdef",
+            {"type": "hello", "vehicle_sil_gui": 5, "version": "<version>", "instance": "0123456789abcdef",
              "stream_seq": 0, "session": None, "allowed": allowed, "replay": None,
              "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
             {"type": "synced", "stream_seq": 0, "run_id": None, "last_seq": None},
@@ -1868,25 +1877,25 @@ def test_protocol_v4_validators_catch_drift() -> None:
             {"type": "allowed", "stream_seq": 2, "run_id": None, "allowed": allowed},
         ],
     }
-    _validate_protocol_v4_example("ws-allowed", allowed_ex)
+    _validate_protocol_v5_example("ws-allowed", allowed_ex)
 
     # Unknown message type
     bad_unknown = copy.deepcopy(allowed_ex)
     bad_unknown["server"].append({"type": "mystery_msg", "stream_seq": 99})
     with pytest.raises(AssertionError):
-        _validate_protocol_v4_example("ws-allowed", bad_unknown)
+        _validate_protocol_v5_example("ws-allowed", bad_unknown)
 
     # Non-monotonic stream_seq after synced
     bad_seq = copy.deepcopy(allowed_ex)
     bad_seq["server"][-1]["stream_seq"] = bad_seq["server"][-2]["stream_seq"]
     with pytest.raises(AssertionError):
-        _validate_protocol_v4_example("ws-allowed", bad_seq)
+        _validate_protocol_v5_example("ws-allowed", bad_seq)
 
     # Corrupted nested allowed.save.caution
     bad_nested = copy.deepcopy(allowed_ex)
     del bad_nested["server"][0]["allowed"]["save"]["caution"]
     with pytest.raises(AssertionError):
-        _validate_protocol_v4_example("ws-allowed", bad_nested)
+        _validate_protocol_v5_example("ws-allowed", bad_nested)
 
     # ws-allowed semantic check catches altered allowed payload values
     bad_allowed = copy.deepcopy(allowed_ex)
@@ -1899,7 +1908,7 @@ def test_protocol_v4_validators_catch_drift() -> None:
     replay_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 4, "version": "<version>", "instance": "0123456789abcdef",
+            {"type": "hello", "vehicle_sil_gui": 5, "version": "<version>", "instance": "0123456789abcdef",
              "stream_seq": 10, "session": {**ended_sess, "variables": {"state": "ended", "reason": None, "peers": [],
              "peers_omitted": 0, "variables_omitted": 0, "operations": [], "operations_from_seq": 0,
              "operations_open_omitted": 0}}, "allowed": allowed, "replay": {"after_stream_seq": None},
@@ -1909,14 +1918,14 @@ def test_protocol_v4_validators_catch_drift() -> None:
             {"type": "synced", "stream_seq": 10, "run_id": "1", "last_seq": 10},
         ],
     }
-    _validate_protocol_v4_example("ws-replay", replay_ex)
+    _validate_protocol_v5_example("ws-replay", replay_ex)
     bad_replay = copy.deepcopy(replay_ex)
     bad_replay["server"].insert(2, {
         "type": "error", "stream_seq": bad_replay["server"][1]["stream_seq"],
         "run_id": "1", "code": "bad-line", "message": "x", "detail": None,
     })
     with pytest.raises(AssertionError):
-        _validate_protocol_v4_example("ws-replay", bad_replay)
+        _validate_protocol_v5_example("ws-replay", bad_replay)
 
     # session.launcher_state missing nested caution is rejected
     pass_ex = {
@@ -1925,11 +1934,11 @@ def test_protocol_v4_validators_catch_drift() -> None:
             {"type": "session", "stream_seq": 10, "session": copy.deepcopy(ended_sess)},
         ],
     }
-    _validate_protocol_v4_example("ws-pass", pass_ex)
+    _validate_protocol_v5_example("ws-pass", pass_ex)
     bad_pass = copy.deepcopy(pass_ex)
     del bad_pass["server"][0]["session"]["launcher_state"]["allowed"]["pause"]["caution"]
     with pytest.raises(AssertionError):
-        _validate_protocol_v4_example("ws-pass", bad_pass)
+        _validate_protocol_v5_example("ws-pass", bad_pass)
 
 
 def test_openapi_and_schemas_have_no_drift(tmp_path: Path) -> None:
@@ -1980,12 +1989,13 @@ def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:
         validator.validate(gui.info)
         assert isinstance(gui.info.get("dev_url"), str) and gui.info["dev_url"].startswith("http://127.0.0.1:4200")
     for bad in (
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
+        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
     ):
         with pytest.raises(jsonschema.ValidationError):
             validator.validate(bad)
@@ -2023,45 +2033,47 @@ def test_protocol_contract_schemas_catch_drift() -> None:
     ack_v = validators["TimeCommandAck"]
     ws_v = validators["WsCommandEvent"]
 
-    # Valid TimeCommandRequest shapes: targeted (both) and untargeted (neither)
+    # Valid TimeCommandRequest shapes: targeted with required run_id & instance
+    t = {"run_id": "abc-1", "instance": "abc"}
     for good in (
-        {"command": "pause"},
-        {"command": "resume", "id": 0},
-        {"command": "step", "ms": 1, "id": 1 << 53, "run_id": "abc-1", "instance": "abc"},
-        {"command": "run_until", "at_ms": 0},
-        {"command": "run_until", "at_ms": 10**12, "run_id": "abc-1", "instance": "abc"},
-        {"command": "speed", "value": "max"},
-        {"command": "speed", "value": 0.000001},
-        {"command": "speed", "value": 1000000, "id": 7, "run_id": "abc-1", "instance": "abc"},
+        {"command": "pause", **t},
+        {"command": "resume", "id": 0, **t},
+        {"command": "step", "ms": 1, "id": 1 << 53, **t},
+        {"command": "run_until", "at_ms": 0, **t},
+        {"command": "run_until", "at_ms": 10**12, **t},
+        {"command": "speed", "value": "max", **t},
+        {"command": "speed", "value": 0.000001, **t},
+        {"command": "speed", "value": 1000000, "id": 7, **t},
     ):
         req_v.validate(good)
 
-    # Invalid TimeCommandRequest shapes: single target, bad ranges, bad types, extra fields
+    # Invalid TimeCommandRequest shapes: missing/single target, bad ranges, bad types, extra fields
     for bad in (
+        {"command": "pause"},
         {"command": "pause", "run_id": "1"},
         {"command": "pause", "instance": "0123456789abcdef"},
         {"command": "pause", "run_id": "", "instance": "0123456789abcdef"},
         {"command": "pause", "run_id": "1", "instance": ""},
         {"command": "pause", "run_id": None, "instance": "0123456789abcdef"},
-        {"command": "stop"},
-        {"command": "pause", "ms": 10},
-        {"command": "pause", "extra": 1},
-        {"command": "step", "ms": 0},
-        {"command": "step", "ms": -5},
-        {"command": "step", "ms": 10**12 + 1},
-        {"command": "step", "ms": True},
-        {"command": "step", "ms": 1.5},
-        {"command": "run_until", "at_ms": -1},
-        {"command": "run_until", "at_ms": 10**12 + 1},
-        {"command": "speed", "value": 0},
-        {"command": "speed", "value": 1e-7},
-        {"command": "speed", "value": 1_000_000.1},
-        {"command": "speed", "value": "fast"},
-        {"command": "speed", "value": True},
-        {"command": "pause", "id": -1},
-        {"command": "pause", "id": (1 << 53) + 1},
-        {"command": "pause", "id": True},
-        {"command": "pause", "id": "7"},
+        {"command": "stop", **t},
+        {"command": "pause", "ms": 10, **t},
+        {"command": "pause", "extra": 1, **t},
+        {"command": "step", "ms": 0, **t},
+        {"command": "step", "ms": -5, **t},
+        {"command": "step", "ms": 10**12 + 1, **t},
+        {"command": "step", "ms": True, **t},
+        {"command": "step", "ms": 1.5, **t},
+        {"command": "run_until", "at_ms": -1, **t},
+        {"command": "run_until", "at_ms": 10**12 + 1, **t},
+        {"command": "speed", "value": 0, **t},
+        {"command": "speed", "value": 1e-7, **t},
+        {"command": "speed", "value": 1_000_000.1, **t},
+        {"command": "speed", "value": "fast", **t},
+        {"command": "speed", "value": True, **t},
+        {"command": "pause", "id": -1, **t},
+        {"command": "pause", "id": (1 << 53) + 1, **t},
+        {"command": "pause", "id": True, **t},
+        {"command": "pause", "id": "7", **t},
     ):
         with pytest.raises(jsonschema.ValidationError, match="."):
             req_v.validate(bad)
@@ -2150,11 +2162,12 @@ def test_protocol_contract_schemas_catch_drift() -> None:
         with pytest.raises(jsonschema.ValidationError):
             ws_v.validate(bad_ws)
 
-    # Request schema precision: non-empty writes and unique participant lists
+    # Request schema precision: required instance, non-empty writes and unique participant lists
     write_v = validators["req:POST /api/write"]
     for bad_write in (
-        {"run_id": "abc-1", "writes": {}},
-        {"run_id": "abc-1", "writes": {"Engine": {}}},
+        {"run_id": "abc-1", "writes": {"Engine": {"engine.demand": 1}}},
+        {"run_id": "abc-1", "instance": "abc", "writes": {}},
+        {"run_id": "abc-1", "instance": "abc", "writes": {"Engine": {}}},
     ):
         with pytest.raises(jsonschema.ValidationError):
             write_v.validate(bad_write)

@@ -87,10 +87,10 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
         {{ notice }}
       </p>
     }
-    @if (s.timelineUrl) {
+    @if (timelineUrl(); as url) {
       <app-timeline-view
         #timeline
-        [timelineUrl]="s.timelineUrl"
+        [timelineUrl]="url"
         [autoExpand]="s.status === 'failed'"
         [initialStep]="failedStepIndex()"
       />
@@ -125,7 +125,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
             <th scope="col" i18n>手順</th>
             <th scope="col" i18n>状態</th>
             <th scope="col" i18n>仮想時刻</th>
-            @if (s.timelineUrl) {
+            @if (timelineUrl()) {
               <th scope="col" i18n>表示</th>
             }
           </tr>
@@ -167,7 +167,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
                 {{ stepState(step) }}
               </td>
               <td class="time">{{ timeText(step) }}</td>
-              @if (s.timelineUrl) {
+              @if (timelineUrl()) {
                 <td class="action">
                   <button
                     matButton
@@ -357,6 +357,8 @@ export class ScenarioPanel {
   private readonly timeline = viewChild<TimelineView>('timeline');
 
   readonly scenario = input.required<ScenarioView>();
+  /** 実行が残したタイムラインのパス（なければ null）。 */
+  readonly timelineUrl = input<string | null>(null);
   /** シナリオがまだ動いているか（ランチャーが動いていて、結果がまだ）。 */
   readonly running = input(false);
   /** 実行が一時停止中か。 */
@@ -388,7 +390,7 @@ export class ScenarioPanel {
 
   /** 時間の軸のページのアドレス。実行がファイルを残していなければ null（リンクを出さない）。 */
   protected readonly timelineHref = computed(() => {
-    const url = this.scenario().timelineUrl;
+    const url = this.timelineUrl();
     return url ? timelinePageUrl(url, this.language) : null;
   });
 
