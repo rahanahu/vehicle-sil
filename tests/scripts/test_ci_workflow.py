@@ -549,6 +549,14 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             else:
                 self.assertIn(path.name, gui_scripts, f"classify new script {rel} in ci.yml non_gui_scripts or gui_scripts")
 
+        for pkg_dir in sorted(p for p in (ROOT / "scripts").iterdir() if p.is_dir() and p.name.startswith("_")):
+            for path in sorted(pkg_dir.glob("*.py")):
+                rel = path.relative_to(ROOT).as_posix()
+                if pattern.search(rel):
+                    non_gui_modules.add(pkg_dir.name)
+                else:
+                    self.fail(f"classify internal script package module {rel} in ci.yml non_gui_scripts")
+
         for name in sorted(gui_scripts):
             text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
             for mod in sorted(non_gui_modules):
@@ -772,6 +780,28 @@ class ChangesTruthTable(unittest.TestCase):
                 {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "true",
                  "presets": debug, "ctest_filter": scripts_filter},
+            ),
+            (
+                "pure scripts/_package/*.py internal modules use the non-GUI scripts fast path",
+                "pull_request",
+                ["scripts/_package/__init__.py", "scripts/_package/version.py", "scripts/_package/tools.py"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "true",
+                 "presets": debug, "ctest_filter": scripts_filter},
+            ),
+            (
+                "scripts/_package/*.py mixed with C++ skips gui/gui-server and runs full C++",
+                "pull_request",
+                ["scripts/_package/deps.py", "libs/launch/src/run.cpp"],
+                {"docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
+            ),
+            (
+                "unlisted scripts/_other/*.py does not match non_gui_scripts fast path",
+                "pull_request",
+                ["scripts/_other/helper.py"],
+                {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
+                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "true", "windows": "true", "presets": std},
             ),
             (
                 "pure scripts/trace-report.py also runs launch_run.trace_files",

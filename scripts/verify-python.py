@@ -55,7 +55,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import job_summary
 import verify_common
@@ -83,6 +83,14 @@ def pinned_version() -> str | None:
         if line:
             return line
     return None
+
+
+def is_cli_script(rel_path: str) -> bool:
+    """Return True for tracked scripts/ entrypoints that support --help (excludes internal _* modules/packages)."""
+    parts = PurePosixPath(rel_path.replace("\\", "/")).parts
+    if len(parts) < 2 or parts[0] != "scripts":
+        return False
+    return not any(part.startswith("_") for part in parts[1:])
 
 
 def tracked_python_files() -> list[str]:
@@ -245,7 +253,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
         return s.run([python, "tests/schema/test_schemas.py"])
 
     def scripts(s: Step) -> bool:
-        return all([s.run([python, p, "--help"]) for p in files if p.startswith("scripts/")] +
+        return all([s.run([python, p, "--help"]) for p in files if is_cli_script(p)] +
                    [s.run([python, "tests/scripts/test_run_gui.py"]),
                     s.run([python, "tests/scripts/test_job_summary.py"]),
                     s.run([python, "tests/scripts/test_check_docs.py"]),
