@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/control/agent.hpp"
 
+#include "diagnostics.hpp"
 #include "vehicle_sil/trace/trace.hpp"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <exception>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace vehicle_sil::control {
@@ -54,6 +58,62 @@ std::int64_t integer_at_most(double bound)
         return std::numeric_limits<std::int64_t>::max();
     }
     return f <= -kTwoPow63 ? std::numeric_limits<std::int64_t>::lowest() : static_cast<std::int64_t>(f);
+}
+
+std::string number_text(double value)
+{
+    if (value == 0.0)
+    {
+        value = 0.0;
+    }
+    std::array<char, 32> text{};
+    const auto result = std::to_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc{} ? std::string(text.data(), result.ptr) : std::string("?");
+}
+
+std::string format_range(const VariableInfo& info, bool as_integer)
+{
+    const auto bound = [&](double value, bool is_min) {
+        if (as_integer)
+        {
+            return std::to_string(is_min ? integer_at_least(value) : integer_at_most(value));
+        }
+        return number_text(value);
+    };
+    const std::string suffix = info.unit.empty() ? std::string{} : " " + info.unit;
+    if (info.min && info.max)
+    {
+        return bound(*info.min, true) + " to " + bound(*info.max, false) + suffix;
+    }
+    if (info.min)
+    {
+        return ">= " + bound(*info.min, true) + suffix;
+    }
+    if (info.max)
+    {
+        return "<= " + bound(*info.max, false) + suffix;
+    }
+    return {};
+}
+
+std::string format_enum_items(const std::vector<EnumItem>& items)
+{
+    constexpr std::size_t kMaxShown = 16;
+    const std::size_t shown = std::min(items.size(), kMaxShown);
+    std::string out;
+    for (std::size_t i = 0; i < shown; ++i)
+    {
+        if (i > 0)
+        {
+            out += ", ";
+        }
+        out += items[i].name + " (" + std::to_string(items[i].value) + ")";
+    }
+    if (items.size() > kMaxShown)
+    {
+        out += ", ... (" + std::to_string(items.size() - kMaxShown) + " more)";
+    }
+    return out;
 }
 
 } // namespace
@@ -203,7 +263,7 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
     const auto it = index_.find(write.name);
     if (it == index_.end())
     {
-        return "unknown variable '" + write.name + "'";
+        return detail::unknown_variable_reason({}, write.name, infos_);
     }
     const auto& info = infos_[it->second];
     const auto& variable = variables_[it->second];
@@ -248,12 +308,12 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
         // Compared as integers: a double comparison loses precision above 2^53.
         if ((info.min && v < integer_at_least(*info.min)) || (info.max && v > integer_at_most(*info.max)))
         {
-            return fail(describe(value) + " is out of range");
+            return fail(describe(value) + " is out of range (allowed: " + format_range(info, true) + ")");
         }
         if (info.type == ValueType::Enum
             && std::none_of(info.items.begin(), info.items.end(), [v](const EnumItem& item) { return item.value == v; }))
         {
-            return fail(describe(value) + " is not one of its values");
+            return fail(describe(value) + " is not one of its values (allowed: " + format_enum_items(info.items) + ")");
         }
         break;
     }
@@ -270,7 +330,7 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
         }
         if ((info.min && d < *info.min) || (info.max && d > *info.max))
         {
-            return fail(describe(value) + " is out of range");
+            return fail(describe(value) + " is out of range (allowed: " + format_range(info, false) + ")");
         }
         value = d;
         break;

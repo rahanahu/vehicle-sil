@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/control/hub.hpp"
 
+#include "diagnostics.hpp"
 #include "vehicle_sil/trace/trace.hpp"
 
 #include <algorithm>
@@ -208,6 +209,26 @@ std::uint64_t default_first_seq()
 {
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch());
     return static_cast<std::uint64_t>(std::max<std::int64_t>(1, us.count()));
+}
+
+std::string join_peer_names(const std::vector<std::string>& names)
+{
+    constexpr std::size_t kMaxShown = 16;
+    const std::size_t shown = std::min(names.size(), kMaxShown);
+    std::string out;
+    for (std::size_t i = 0; i < shown; ++i)
+    {
+        if (i > 0)
+        {
+            out += ", ";
+        }
+        out += names[i];
+    }
+    if (names.size() > kMaxShown)
+    {
+        out += ", ... (" + std::to_string(names.size() - kMaxShown) + " more)";
+    }
+    return out;
 }
 
 } // namespace
@@ -926,7 +947,7 @@ std::uint64_t Hub::write(OperationRequest request)
 {
     if (request.writes.empty())
     {
-        throw std::invalid_argument("Hub::write() needs at least one write");
+        throw std::invalid_argument("write requires at least one variable");
     }
     // The profiling trace (docs/internals/trace.md): from the request to the commands sent.
     trace::Span traceWrite("hub.write", request.at ? to_ns(*request.at) : -1);
@@ -964,9 +985,50 @@ std::uint64_t Hub::write(OperationRequest request)
         const auto entry = peers_.find(t.result.peer);
         std::string why;
         auto status = TargetStatus::Invalid;
-        if (entry == peers_.end() || !entry->second.info.connected)
+        if (entry == peers_.end())
         {
-            why = "the peer is not connected";
+            std::vector<std::string> connected;
+            std::vector<std::string> disconnected;
+            std::vector<std::string> all_peers;
+            for (const auto& [name, peer_entry] : peers_)
+            {
+                all_peers.push_back(name);
+                if (peer_entry.info.connected)
+                {
+                    connected.push_back(name);
+                }
+                else
+                {
+                    disconnected.push_back(name);
+                }
+            }
+            const std::string guess = detail::closest_name(t.result.peer, all_peers);
+            why = "unknown peer '" + t.result.peer + "'";
+            if (!guess.empty())
+            {
+                why += ": did you mean '" + guess + "'?";
+            }
+            if (connected.empty() && disconnected.empty())
+            {
+                why += " (no peers connected)";
+            }
+            else if (disconnected.empty())
+            {
+                why += " (connected peers: " + join_peer_names(connected) + ")";
+            }
+            else if (connected.empty())
+            {
+                why += " (no peers connected; disconnected peers: " + join_peer_names(disconnected) + ")";
+            }
+            else
+            {
+                why += " (connected peers: " + join_peer_names(connected) + "; disconnected peers: "
+                       + join_peer_names(disconnected) + ")";
+            }
+        }
+        else if (!entry->second.info.connected)
+        {
+            why = "peer '" + t.result.peer + "' is disconnected";
         }
         else
         {
@@ -985,7 +1047,7 @@ std::uint64_t Hub::write(OperationRequest request)
                 const auto v = std::find_if(schema.begin(), schema.end(), [&](const VariableInfo& i) { return i.name == w.name; });
                 if (v == schema.end())
                 {
-                    why = "unknown variable '" + w.name + "'";
+                    why = detail::unknown_variable_reason(t.result.peer, w.name, schema);
                     break;
                 }
                 if (v->causality == Causality::Output)

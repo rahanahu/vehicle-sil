@@ -239,7 +239,7 @@ engine.speed     1800  rpm    output integer
 <!-- vehicle_sil_control set Engine engine.throttle=150 --wait done -->
 ```text
 seq 1794666759502164
-seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range)
+seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allowed: 0 to 100 %))
 ```
 
 いくつもの変数を書くと、行の終わりに、反映された数と、断られた書き込みが出ます。ここでは 2 つめの書き込み（出力の変数）を確認が断るので、どれも反映されません。

@@ -7,12 +7,15 @@
 #include "vehicle_sil/ecu/describe.hpp"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -35,6 +38,23 @@ grpc::Status error_status(const std::exception& e)
 std::string peer_of(const grpc::ServerContext& context)
 {
     return context.peer();
+}
+
+std::string format_sim_time(SimTime t)
+{
+    const std::int64_t ns = detail::ns_of(t);
+    if (ns % 1'000'000 == 0)
+    {
+        return std::to_string(ns / 1'000'000) + " ms";
+    }
+    const double ms = static_cast<double>(ns) / 1e6;
+    std::array<char, 32> buf{};
+    const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), ms);
+    if (res.ec == std::errc{})
+    {
+        return std::string(buf.data(), res.ptr) + " ms";
+    }
+    return std::to_string(ns) + " ns";
 }
 
 class ControlServiceImpl final : public v1::ControlService::Service
@@ -370,20 +390,40 @@ public:
     {
         return guarded(context, "WaitOperation", [&](const Call&) -> grpc::Status {
             const bool queued = request->until() == v1::WAIT_FOR_QUEUED;
-            return wait_in_slices(context, request->timeout_ms(), "the operation did not get there in time",
-                                  [&](std::chrono::milliseconds slice) -> std::optional<grpc::Status> {
-                                      const auto op = queued ? hub_.wait_queued(request->seq(), slice) : hub_.wait_done(request->seq(), slice);
-                                      if (op)
-                                      {
-                                          detail::to_proto(*op, *reply);
-                                          return grpc::Status::OK;
-                                      }
-                                      if (!hub_.operation(request->seq()))
-                                      {
-                                          return grpc::Status(grpc::StatusCode::NOT_FOUND, "no operation " + std::to_string(request->seq()));
-                                      }
-                                      return std::nullopt;
-                                  });
+            auto status = wait_in_slices(context, request->timeout_ms(), "the operation did not get there in time",
+                                         [&](std::chrono::milliseconds slice) -> std::optional<grpc::Status> {
+                                             const auto op = queued ? hub_.wait_queued(request->seq(), slice) : hub_.wait_done(request->seq(), slice);
+                                             if (op)
+                                             {
+                                                 detail::to_proto(*op, *reply);
+                                                 return grpc::Status::OK;
+                                             }
+                                             if (!hub_.operation(request->seq()))
+                                             {
+                                                 return grpc::Status(grpc::StatusCode::NOT_FOUND, "no operation " + std::to_string(request->seq()));
+                                             }
+                                             return std::nullopt;
+                                         });
+            // Checked outside Hub's lock and WaitOperation's slice loop so lock ordering stays
+            // leaf-only (TimeControl::state() is thread safe and non-blocking).
+            if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED && !queued && options_.time != nullptr && !stopping_.load())
+            {
+                try
+                {
+                    const TimeView time = options_.time->state();
+                    if (time.available && time.paused && !time.ended)
+                    {
+                        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
+                                            status.error_message() + ": the simulation is paused at " + format_sim_time(time.now) +
+                                                "; the result is decided when time advances (step/run_until/resume), or wait with until=\"queued\"");
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    // Best-effort diagnostic: keep the original DEADLINE_EXCEEDED status.
+                }
+            }
+            return status;
         });
     }
 

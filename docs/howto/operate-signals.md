@@ -239,7 +239,7 @@ A value out of range does not cause an error. The result is `invalid`.
 <!-- vehicle_sil_control set Engine engine.throttle=150 --wait done -->
 ```text
 seq 1794666759502164
-seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range)
+seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allowed: 0 to 100 %))
 ```
 
 When you write several variables, the line ends with how many of them took effect and which one was refused. Here the check refuses the second write (an output), so none takes effect:
