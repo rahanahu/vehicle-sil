@@ -405,16 +405,19 @@ test('timeline element: src with a token and headers; data before src; errors sa
   await set(page, 't', { src: '/api/timeline/1' });
   await expect(el.getByRole('heading', { level: 2 })).toHaveText('an ECU refuses a write');
 
-  // A file it cannot read, and an address on another server
-  await set(page, 't', { data: '{"vehicle_sil_timeline": 2}', fileName: 'next.json' });
-  await expect(el.getByRole('alert')).toContainText('"next.json" is timeline format 2');
+  // A file it cannot read (including legacy format 1), and an address on another server
+  await set(page, 't', { data: '{"vehicle_sil_timeline": 1}', fileName: 'next.json' });
+  await expect(el.getByRole('alert')).toContainText(
+    '"next.json" is timeline format 1, and this page reads format 2 only.',
+  );
   await expect(el.locator('#view')).toBeHidden();
   // The same file refused in another language, and not told again
   const refused = (await events(page)).length;
   await set(page, 't', { lang: 'ja' });
   await expect(el.getByRole('alert')).toContainText('「next.json」');
+  await expect(el.getByRole('alert')).toContainText('版 2 だけ');
   await set(page, 't', { lang: 'en' });
-  await expect(el.getByRole('alert')).toContainText('"next.json" is timeline format 2');
+  await expect(el.getByRole('alert')).toContainText('"next.json" is timeline format 1');
   expect((await events(page)).length).toBe(refused);
   await set(page, 't', { data: null, fileName: '', src: 'http://elsewhere.test/a.json' });
   await expect(el.getByRole('alert')).toContainText(

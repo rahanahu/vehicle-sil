@@ -145,11 +145,7 @@ export function appliedBefore(v: VariableModel, tl: RawTimeline): boolean {
 export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
   const sc = isObject(tl.scenario) ? tl.scenario : null;
   const isManual = sc === null;
-  const recordedTo = isNum(tl.recorded_to_ms)
-    ? tl.recorded_to_ms
-    : sc && isNum(sc.recorded_to_ms)
-      ? sc.recorded_to_ms
-      : null;
+  const recordedTo = isNum(tl.recorded_to_ms) ? Math.max(0, tl.recorded_to_ms) : null;
   const timeStep = isNum(tl.time_step_ms) && tl.time_step_ms > 0 ? tl.time_step_ms : null;
   const vars: VariableModel[] = [];
   const byName = new Map<string, VariableModel>();

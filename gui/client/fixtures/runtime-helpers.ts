@@ -101,9 +101,8 @@ export function recordResult(smoke: SmokeState, source: string, detail: WriteOut
 }
 
 export const SAMPLE_TIMELINE = {
-  vehicle_sil_timeline: 1,
+  vehicle_sil_timeline: 2,
   vehicle_sil: '0.5.0',
-  stage: 'run',
   file: 'simulation.yaml',
   variant: null,
   params: [],
@@ -113,9 +112,9 @@ export const SAMPLE_TIMELINE = {
     name: 'smoke',
     status: 'passed',
     over_at_ms: 8020,
-    recorded_to_ms: 8010,
     end_ms: null,
   },
+  recorded_to_ms: 8010,
   variables: [
     {
       name: 'Body.level',

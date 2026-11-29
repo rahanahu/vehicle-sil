@@ -27,11 +27,11 @@ const en: MessageDictionary = {
   'read.otherFormat': ({ label, format, by, known }) =>
     `${label} is timeline format ${format}${by}, and this page reads format ${known} only. ` +
     'Open it with the timeline page of the vehicle-sil version that wrote it.',
-  'read.otherStage': ({ label, stage }) =>
-    `${label} has stage ${stage}, and this page draws only "run" (the record of a run). ` +
-    'Open it with the timeline page of the vehicle-sil version that wrote it.',
   'read.noScenario': ({ label, how }) =>
     `${label} has no "scenario" object, so it is not a whole timeline file. ${how}`,
+  'read.badRecordedTo': ({ label, how }) =>
+    `${label} has a missing or invalid "recorded_to_ms" value (expected a non-negative number or null), ` +
+    `so it is not a whole timeline file. ${how}`,
   'read.noArray': ({ label, key, how }) =>
     `${label} has no "${key}" array, so it is not a whole timeline file. ${how}`,
   'read.notObject': ({ label, key, index, how }) =>
@@ -454,11 +454,10 @@ const ja: MessageDictionary = {
   'read.otherFormat': ({ label, format, by, known }) =>
     `${label}は時間の軸の形の版 ${format}${by}で、このページが読むのは版 ${known} だけです。` +
     'ファイルを書いた版の vehicle-sil の、時間の軸のページで開いてください。',
-  'read.otherStage': ({ label, stage }) =>
-    `${label}の stage は ${stage} で、このページが描くのは "run"（実行の記録）だけです。` +
-    'ファイルを書いた版の vehicle-sil の、時間の軸のページで開いてください。',
   'read.noScenario': ({ label, how }) =>
     `${label}にはオブジェクト "scenario" がないので、時間の軸のファイルの全体ではありません。${how}`,
+  'read.badRecordedTo': ({ label, how }) =>
+    `${label}の "recorded_to_ms" がないか不正な値です（0 以上の数か null が必要です）。時間の軸のファイルの全体ではありません。${how}`,
   'read.noArray': ({ label, key, how }) =>
     `${label}には配列 "${key}" がないので、時間の軸のファイルの全体ではありません。${how}`,
   'read.notObject': ({ label, key, index, how }) =>

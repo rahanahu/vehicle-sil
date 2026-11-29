@@ -73,7 +73,7 @@ export function PositiveReact18({ front }: { front: Front }) {
         compact={true}
         variables={['Body.*']}
         theme="dark"
-        data={{ vehicle_sil_timeline: 1 }}
+        data={{ vehicle_sil_timeline: 2 }}
         onload={(e) => {
           const status: string = e.detail.status;
           void status;

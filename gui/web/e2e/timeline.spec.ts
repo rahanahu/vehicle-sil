@@ -361,13 +361,20 @@ test('timeline page: text from the file stays text, and files it cannot read are
     0,
   );
 
+  const v1Data = {
+    ...data,
+    vehicle_sil_timeline: 1,
+    stage: 'run',
+    scenario: { ...data.scenario, recorded_to_ms: data.recorded_to_ms },
+  };
+  delete (v1Data as Record<string, unknown>)['recorded_to_ms'];
   await page.locator('#file').setInputFiles({
     name: 'next.timeline.json',
     mimeType: 'application/json',
-    buffer: Buffer.from(JSON.stringify({ ...data, vehicle_sil_timeline: 2 })),
+    buffer: Buffer.from(JSON.stringify(v1Data)),
   });
   await expect(page.getByRole('alert')).toContainText(
-    /"next\.timeline\.json" is timeline format 2 \(it was written by vehicle-sil [^)]+\), and this page reads format 1 only\./,
+    /"next\.timeline\.json" is timeline format 1 \(it was written by vehicle-sil [^)]+\), and this page reads format 2 only\./,
   );
   // Nothing of the file before is left to be taken for this one
   await expect(page.locator('#view')).toBeHidden();
@@ -519,9 +526,8 @@ test('timeline page: draws dynamic watch bands, both-side failure values, and ma
     { name: 'D', value: 2 },
   ];
   const data = {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '0.6.0',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: null,
     params: [],
@@ -531,9 +537,9 @@ test('timeline page: draws dynamic watch bands, both-side failure values, and ma
       name: 'dashboard tracks engine speed and gear',
       status: 'failed',
       over_at_ms: 140,
-      recorded_to_ms: 140,
       end_ms: null,
     },
+    recorded_to_ms: 140,
     variables: [
       {
         name: 'Engine.speed',
@@ -763,9 +769,8 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
 
   const xssVar = 'Peer.<img src=x onerror="window.__xss=3">';
   const xssData = {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '0.6.0',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: null,
     params: [],
@@ -775,9 +780,9 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
       name: 'xss compared',
       status: 'failed',
       over_at_ms: 40,
-      recorded_to_ms: 40,
       end_ms: null,
     },
+    recorded_to_ms: 40,
     variables: [
       {
         name: 'Body.level',
@@ -884,9 +889,8 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
 
   // Raw JSON with >2^53 integers: 9007199254740993 vs 9007199254740992.
   const rawInt64 = `{
-    "vehicle_sil_timeline": 1,
+    "vehicle_sil_timeline": 2,
     "vehicle_sil": "0.6.0",
-    "stage": "run",
     "file": "simulation.yaml",
     "variant": null,
     "params": [],
@@ -896,9 +900,9 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
       "name": "exact int64 failure",
       "status": "failed",
       "over_at_ms": 10,
-      "recorded_to_ms": 10,
       "end_ms": null
     },
+    "recorded_to_ms": 10,
     "variables": [
       { "name": "Engine.counter", "participant": "Engine", "type": "integer", "causality": "output", "unit": "", "min": null, "max": null, "items": [], "ecu_step_ms": 10, "written": false, "watched": true },
       { "name": "Dashboard.counter", "participant": "Dashboard", "type": "integer", "causality": "output", "unit": "", "min": null, "max": null, "items": [], "ecu_step_ms": 10, "written": false, "watched": true }
@@ -964,9 +968,8 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
 
   // Constant comparison bound >2^53 with a safe LHS sample also shows the rounding note.
   const rawConstInt64 = `{
-    "vehicle_sil_timeline": 1,
+    "vehicle_sil_timeline": 2,
     "vehicle_sil": "0.6.0",
-    "stage": "run",
     "file": "simulation.yaml",
     "variant": null,
     "params": [],
@@ -976,9 +979,9 @@ test('timeline page: sanitizes XSS in compared variables and notes >2^53 integer
       "name": "constant int64 bound",
       "status": "failed",
       "over_at_ms": 50,
-      "recorded_to_ms": 50,
       "end_ms": null
     },
+    "recorded_to_ms": 50,
     "variables": [
       { "name": "ECU.a", "participant": "ECU", "type": "integer", "causality": "output", "unit": "", "min": null, "max": null, "items": [], "ecu_step_ms": 10, "written": false, "watched": true }
     ],

@@ -1743,7 +1743,7 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "events": 4,
     "describe": 1,
     "test": 1,
-    "timeline": 1,
+    "timeline": 2,
     "connections": 1,
     "control_metrics": 1
   },

@@ -217,9 +217,8 @@ test('element DOM escapes XSS in scenario.case facts, multiline step.name, and m
 test('nested template 2nd-condition failure renders distinct failed_line and paren-filename call_stack', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = {
-      vehicle_sil_timeline: 1,
+      vehicle_sil_timeline: 2,
       vehicle_sil: '0.6.0',
-      stage: 'run',
       file: 'simulation.yaml',
       variant: null,
       params: [],
@@ -229,9 +228,9 @@ test('nested template 2nd-condition failure renders distinct failed_line and par
         name: 'cold check',
         status: 'failed',
         over_at_ms: 20,
-        recorded_to_ms: 20,
         end_ms: null,
       },
+      recorded_to_ms: 20,
       variables: [
         {
           name: 'Body.body.speed',

@@ -17,9 +17,8 @@ let base: string;
 /** Realistic multi-signal failed timeline with simultaneous events (540 ms ×3) and end-edge bool flip (640 ms). */
 function makeRepresentativeTimeline() {
   return {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '0.7.0',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: 'wet_road',
     params: [],
@@ -29,9 +28,9 @@ function makeRepresentativeTimeline() {
       name: 'AEB emergency braking with override disturbance',
       status: 'failed',
       over_at_ms: 650,
-      recorded_to_ms: 640,
       end_ms: null,
     },
+    recorded_to_ms: 640,
     variables: [
       {
         name: 'ADAS.aeb.active',
@@ -332,9 +331,8 @@ function makeRepresentativeTimeline() {
 /** Eventless timeline (steps: []) for verifying pure waveform mode without empty event lane. */
 function makeEventlessTimeline() {
   return {
-    vehicle_sil_timeline: 1,
+    vehicle_sil_timeline: 2,
     vehicle_sil: '0.7.0',
-    stage: 'run',
     file: 'simulation.yaml',
     variant: null,
     params: [],
@@ -344,9 +342,9 @@ function makeEventlessTimeline() {
       name: 'Passive cruise recording',
       status: 'passed',
       over_at_ms: 510,
-      recorded_to_ms: 500,
       end_ms: 500,
     },
+    recorded_to_ms: 500,
     variables: [
       {
         name: 'Chassis.veh.speed',
@@ -678,7 +676,7 @@ test('logic analyzer: switching to a new Run clears cursor, step, viewport, and 
 
   const run1Json = JSON.stringify(makeRepresentativeTimeline());
   const run2Data = makeEventlessTimeline();
-  run2Data.scenario.recorded_to_ms = 3000;
+  run2Data.recorded_to_ms = 3000;
   run2Data.scenario.over_at_ms = 3010;
   run2Data.scenario.end_ms = 3000;
   run2Data.series[0]!.last_ms = 3000;
@@ -789,7 +787,7 @@ test('logic analyzer: pre-failure -300 ms preset on a short run never shrinks na
   });
 
   const shortTl = makeRepresentativeTimeline();
-  shortTl.scenario.recorded_to_ms = 250;
+  shortTl.recorded_to_ms = 250;
   shortTl.scenario.over_at_ms = 260;
   shortTl.steps = [
     {

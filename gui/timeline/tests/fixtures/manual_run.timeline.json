@@ -1,7 +1,6 @@
 {
-  "vehicle_sil_timeline": 1,
+  "vehicle_sil_timeline": 2,
   "vehicle_sil": "0.1.0",
-  "stage": "run",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],

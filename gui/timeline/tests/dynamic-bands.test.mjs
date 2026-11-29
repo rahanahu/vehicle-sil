@@ -524,7 +524,7 @@ test('once timeout dashed line resolves dynamic limitValue when compare[0].value
         ),
       ],
     });
-    tl.scenario.recorded_to_ms = 30;
+    tl.recorded_to_ms = 30;
     tl.scenario.over_at_ms = 30;
 
     const m = model(tl);
@@ -730,9 +730,9 @@ test('failed variable comparison renders both-side values, sample times, both-la
         name: 'speed mismatch',
         status: 'failed',
         over_at_ms: 40,
-        recorded_to_ms: 40,
         end_ms: null,
       },
+      recorded_to_ms: 40,
       steps: [
         {
           index: 1,
@@ -871,9 +871,8 @@ test('over-2^53 64-bit integer comparison failure: browser Number rounds 9007199
   await withMockDom(async ({ Element: MockElement }) => {
     // Raw JSON text as C++ JsonWriter emits for exact int64_t 9007199254740993 vs 9007199254740992.
     const rawJson = `{
-      "vehicle_sil_timeline": 1,
+      "vehicle_sil_timeline": 2,
       "vehicle_sil": "0.6.0",
-      "stage": "run",
       "file": "simulation.yaml",
       "variant": null,
       "params": [],
@@ -883,9 +882,9 @@ test('over-2^53 64-bit integer comparison failure: browser Number rounds 9007199
         "name": "int64 above 2^53",
         "status": "failed",
         "over_at_ms": 10,
-        "recorded_to_ms": 10,
         "end_ms": null
       },
+      "recorded_to_ms": 10,
       "variables": [
         {
           "name": "Engine.counter",
@@ -1085,7 +1084,7 @@ test('ne-only dynamic band draws threshold.ne without allowed rect, and unobserv
       ],
     });
     tl.scenario.status = 'failed';
-    tl.scenario.recorded_to_ms = 60;
+    tl.recorded_to_ms = 60;
     tl.scenario.over_at_ms = 60;
 
     const m = model(tl);
@@ -1165,7 +1164,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
         makeSeries('Dashboard.speed', 'sampled', [[0, 50]], { last_ms: 40 }),
       ],
     });
-    onceJump.scenario.recorded_to_ms = 40;
+    onceJump.recorded_to_ms = 40;
     onceJump.scenario.over_at_ms = 40;
     const mOnceJump = model(onceJump);
     const bOnceJump = mOnceJump.byName.get('Dashboard.speed').bands[0];
@@ -1204,7 +1203,7 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
     const onceFirst = JSON.parse(JSON.stringify(onceJump));
     onceFirst.steps[0].at_ms = 50;
     onceFirst.steps[0].end_ms = 50;
-    onceFirst.scenario.recorded_to_ms = 50;
+    onceFirst.recorded_to_ms = 50;
     onceFirst.scenario.over_at_ms = 50;
     onceFirst.series[0] = makeSeries('Engine.speed', 'sampled', [[50, 80]], { last_ms: 50 });
     onceFirst.series[1] = makeSeries('Dashboard.speed', 'sampled', [[0, 10]], { last_ms: 50 });
@@ -1247,9 +1246,9 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
         name: 'during endpoint',
         status: 'failed',
         over_at_ms: 40,
-        recorded_to_ms: 40,
         end_ms: null,
       },
+      recorded_to_ms: 40,
       steps: [
         {
           index: 1,
@@ -1331,9 +1330,8 @@ test('terminal rhs sample at exact watch endpoint resolves slice, limitValue, an
 test('constant comparison bound above 2^53 triggers conditions-rounded-note while fractional tolerances do not', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
     const rawConstOver = `{
-      "vehicle_sil_timeline": 1,
+      "vehicle_sil_timeline": 2,
       "vehicle_sil": "0.6.0",
-      "stage": "run",
       "file": "simulation.yaml",
       "variant": null,
       "params": [],
@@ -1343,9 +1341,9 @@ test('constant comparison bound above 2^53 triggers conditions-rounded-note whil
         "name": "constant int64 bound",
         "status": "failed",
         "over_at_ms": 50,
-        "recorded_to_ms": 50,
         "end_ms": null
       },
+      "recorded_to_ms": 50,
       "variables": [
         { "name": "ECU.a", "participant": "ECU", "type": "integer", "causality": "output", "unit": "", "min": null, "max": null, "items": [], "ecu_step_ms": 10, "written": false, "watched": true }
       ],
@@ -1465,7 +1463,7 @@ test('multi-ne integer intersection omits slices when every integer in [intLo, i
     series: [makeSeries('ECU.count', 'sampled', [[0, 10]], { last_ms: 20 })],
   });
   tl.scenario.status = 'failed';
-  tl.scenario.recorded_to_ms = 20;
+  tl.recorded_to_ms = 20;
   tl.scenario.over_at_ms = 20;
 
   assert.deepEqual(model(tl).byName.get('ECU.count').bands[0].slices, []);

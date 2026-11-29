@@ -526,7 +526,7 @@ def test_templates_subdir_is_excluded_and_multicase_returns_clean_error(tmp_path
         "args = sys.argv[1:]\n"
         "if args[0] == 'version':\n"
         "    print(json.dumps({'vehicle_sil_launch': 1, 'vehicle_sil': VERSION,\n"
-        "        'formats': {'check': 1, 'run': 2, 'events': 4, 'timeline': 1},\n"
+        "        'formats': {'check': 1, 'run': 2, 'events': 4, 'timeline': 2},\n"
         "        'features': FEATURES}))\n"
         "    raise SystemExit(0)\n"
         "if args[0] == 'check':\n"

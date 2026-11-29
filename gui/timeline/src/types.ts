@@ -19,7 +19,7 @@ export type {
   VehicleSilTimelineWatchCondition,
 } from '../vehicle-sil-timeline.d.ts';
 
-export const FORMAT = 1;
+export const FORMAT = 2;
 
 /** The values this page knows. Anything else is shown by name and text, and not drawn (the format only adds). */
 export const KNOWN = {
@@ -291,7 +291,6 @@ export interface RawScenario {
   file?: string | null;
   case?: string | null;
   status: string;
-  recorded_to_ms?: number | null;
   over_at_ms?: number | null;
   [key: string]: unknown;
 }
@@ -299,11 +298,10 @@ export interface RawScenario {
 export interface RawTimeline {
   vehicle_sil_timeline: number;
   vehicle_sil?: string;
-  stage: string;
   file?: string | null;
   variant?: string | null;
   time_step_ms?: number | null;
-  recorded_to_ms?: number | null;
+  recorded_to_ms: number | null;
   scenario: RawScenario | null;
   params?: RawParam[];
   variables: RawVariable[];

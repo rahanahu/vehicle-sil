@@ -520,7 +520,7 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
     // Convert step 2 into a failed step at 300 ms so jumpToFailure() targets 300 ms while step 1 is at 0 ms
     tl.scenario.status = 'failed';
     tl.scenario.over_at_ms = 300;
-    tl.scenario.recorded_to_ms = 300;
+    tl.recorded_to_ms = 300;
     tl.steps[1].status = 'failed';
     tl.steps[1].code = 'scenario-failed';
     tl.steps[1].message = 'speed too low';

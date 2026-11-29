@@ -37,7 +37,8 @@ void timeline(const Options& o)
             "the line that says where the timeline is:\n" + lf(first.standard_error));
     const std::string file = read_text(dir / "out" / "first.json");
     require(!contains(file, "\r"), "the timeline has LF line ends on every system");
-    require(contains(file, "{\n  \"vehicle_sil_timeline\": 1,\n") && contains(file, "  \"stage\": \"run\",\n  \"file\": \"sim.yaml\",\n") &&
+    require(contains(file, "{\n  \"vehicle_sil_timeline\": 2,\n") && !contains(file, "\"stage\"") &&
+                contains(file, "  \"file\": \"sim.yaml\",\n") &&
                 contains(file, "  \"variant\": null,\n  \"params\": [],\n  \"time_step_ms\": 10,\n") &&
                 contains(file, "    \"file\": \"s.yaml\",\n    \"name\": \"square wave\",\n    \"status\": \"passed\",\n"),
             "the head of the timeline:\n" + file);
@@ -109,7 +110,7 @@ void timeline(const Options& o)
     const Captured failing = launch(o, with({"--timeline", "failed.json"}), dir);
     expect_code(failing, 1, "a failing scenario with --timeline");
     const std::string failed = read_text(dir / "failed.json");
-    require(contains(failed, "    \"status\": \"failed\",\n") && contains(failed, "    \"recorded_to_ms\": 50,\n"),
+    require(contains(failed, "    \"status\": \"failed\",\n") && contains(failed, "  \"recorded_to_ms\": 50,\n"),
             "the failed scenario's timeline ends at the failure:\n" + failed);
     require(contains(failed, "      \"failed\": {\n        \"at_ms\": 50,\n        \"code\": \"scenario-failed\",\n"
                              "        \"conditions\": [\n          {\n            \"condition\": 0,\n            \"value\": 20,\n"
@@ -158,11 +159,11 @@ void timeline(const Options& o)
                 "the samples have the mode that was applied:\n" + text);
     }
 
-    // The head of a timeline: its "scenario" object.
+    // The head of a timeline: its "scenario" object and top-level "recorded_to_ms".
     const auto head_of = [&dir](const std::string& name) {
         const std::string text = read_text(dir / name);
         const auto from = text.find("  \"scenario\": {");
-        const auto to = text.find("  },\n", from);
+        const auto to = text.find("  \"variables\":", from);
         require(from != std::string::npos && to != std::string::npos, name + " has no scenario:\n" + text);
         return text.substr(from, to - from);
     };
@@ -188,7 +189,7 @@ void timeline(const Options& o)
                                             "hang-at-ms 50");
         expect_code(launch(o, with({"--timeline", "hung.json", "--timeout-ms", "1500"}), hung), 1, "--timeout-ms with --timeline");
         const std::string head = head_of("hung.json");
-        require(contains(head, "    \"status\": \"incomplete\",\n    \"over_at_ms\": null,\n    \"recorded_to_ms\": ") &&
+        require(contains(head, "    \"status\": \"incomplete\",\n    \"over_at_ms\": null,\n    \"end_ms\": null\n  },\n  \"recorded_to_ms\": ") &&
                     !contains(head, "\"recorded_to_ms\": null") && contains(read_text(dir / "hung.json"), "        [0, 0],\n"),
                 "the timeline of a run that --timeout-ms ended:\n" + read_text(dir / "hung.json"));
     }
@@ -205,7 +206,7 @@ void timeline(const Options& o)
         const std::string whole = read_text(dir / "unstarted.json");
         expect_text(head_of("unstarted.json"),
                     "  \"scenario\": {\n    \"file\": \"s.yaml\",\n    \"name\": null,\n    \"status\": \"not_run\",\n"
-                    "    \"over_at_ms\": null,\n    \"recorded_to_ms\": null,\n    \"end_ms\": null\n",
+                    "    \"over_at_ms\": null,\n    \"end_ms\": null\n  },\n  \"recorded_to_ms\": null,\n",
                     "the timeline of a run that did not start");
         require(contains(whole, "  \"series\": [],\n") && contains(whole, "      \"status\": \"not_run\",\n"),
                 "no series, and the step not run:\n" + whole);
@@ -417,7 +418,7 @@ void timeline(const Options& o)
         expect_code(noTail, 1, "failing scenario without --record-after-fail-ms");
         const std::string noTailText = read_text(exDir / "no_tail.json");
         require(contains(noTailText, "    \"status\": \"failed\",\n") &&
-                    contains(noTailText, "    \"recorded_to_ms\": 200,\n") &&
+                    contains(noTailText, "  \"recorded_to_ms\": 200,\n") &&
                     contains(noTailText, "        \"at_ms\": 200,\n        \"code\": \"scenario-timeout\","),
                 "baseline failing timeline without tail:\n" + noTailText);
 
@@ -430,7 +431,7 @@ void timeline(const Options& o)
         expect_code(withTail, 1, "failing scenario with --record-after-fail-ms 300");
         const std::string tailText = read_text(exDir / "with_tail.json");
         require(contains(tailText, "    \"status\": \"failed\",\n") &&
-                    contains(tailText, "    \"recorded_to_ms\": 500,\n") &&
+                    contains(tailText, "  \"recorded_to_ms\": 500,\n") &&
                     contains(tailText, "        \"at_ms\": 200,\n        \"code\": \"scenario-timeout\",") &&
                     contains(tailText, "      \"index\": 3,\n      \"line\": 7,\n      \"kind\": \"set\",\n"
                                        "      \"text\": \"set Engine.engine.throttle = 0\",\n      \"status\": \"not_run\","),
@@ -521,9 +522,9 @@ void timeline(const Options& o)
             require(contains(stopTailText, "    \"status\": \"failed\",\n") &&
                         contains(stopTailText, "        \"at_ms\": 200,\n        \"code\": \"scenario-timeout\","),
                     "stop during tail preserves Failed verdict and failed step:\n" + stopTailText);
-            const auto recPos = stopTailText.find("    \"recorded_to_ms\": ");
+            const auto recPos = stopTailText.find("  \"recorded_to_ms\": ");
             require(recPos != std::string::npos, "missing recorded_to_ms:\n" + stopTailText);
-            const double recTo = std::stod(stopTailText.substr(recPos + 22));
+            const double recTo = std::stod(stopTailText.substr(recPos + 20));
             require(recTo >= 200.0 && recTo < 10000.0,
                     "recorded_to_ms after early stop during tail should be in [200, 10000), got " + std::to_string(recTo));
         }
@@ -554,7 +555,7 @@ void timeline(const Options& o)
             const std::string leakText = read_text(exDir / "phys_leak.json");
             require(contains(leakText, "    \"status\": \"failed\",\n") &&
                         contains(leakText, "    \"over_at_ms\": 105,\n") &&
-                        contains(leakText, "    \"recorded_to_ms\": 500,\n") &&
+                        contains(leakText, "  \"recorded_to_ms\": 500,\n") &&
                         contains(leakText, "\"text\": \"set Engine.engine.throttle = 100\",\n      \"status\": \"not_run\","),
                     "phys_leak timeline status and step 3 not_run:\n" + leakText);
             const std::string thrWritten = series_of(leakText, "Engine.engine.throttle", "written");
@@ -610,8 +611,8 @@ void timeline(const Options& o)
                     "manual run --json has top-level timeline and no scenario:\n" + lf(manualRun.standard_output));
 
             const auto checkManualTimeline = [&](const std::string& tl, const std::string& label) {
-                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 1,\n") &&
-                            contains(tl, "  \"stage\": \"run\",\n") &&
+                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 2,\n") &&
+                            !contains(tl, "\"stage\"") &&
                             contains(tl, "  \"params\": [],\n") &&
                             contains(tl, "  \"scenario\": null,\n  \"recorded_to_ms\": 200,\n") &&
                             contains(tl, "  \"steps\": [],\n") &&
@@ -966,7 +967,7 @@ void timeline(const Options& o)
                 exDir);
             expect_code(failNoTail, 1, "failing scenario --record-events without tail");
             const std::string failNoTailText = read_text(exDir / "fail_ev_notail.json");
-            require(contains(failNoTailText, "    \"recorded_to_ms\": 100,\n") &&
+            require(contains(failNoTailText, "  \"recorded_to_ms\": 100,\n") &&
                         !contains(failNoTailText, "\"at_ms\": 250,"),
                     "without tail, 250ms claim events are truncated past 100ms:\n" + failNoTailText);
 
@@ -978,7 +979,7 @@ void timeline(const Options& o)
             expect_code(failWithTail, 1, "failing scenario --record-events with 300ms tail");
             const std::string failWithTailText = read_text(exDir / "fail_ev_tail.json");
             require(contains(failWithTailText, "    \"status\": \"failed\",\n") &&
-                        contains(failWithTailText, "    \"recorded_to_ms\": 400,\n") &&
+                        contains(failWithTailText, "  \"recorded_to_ms\": 400,\n") &&
                         contains(failWithTailText, "  \"events\": [\n") &&
                         contains(failWithTailText, "\"at_ms\": 250,"),
                     "FailingTail captures virtual-time ECU events emitted after failure (at 250ms <= 400ms):\n" +
@@ -1003,7 +1004,7 @@ void timeline(const Options& o)
             expect_code(endFast1, 0, "end_ms: 250 --record-events --speed max (1)");
             const std::string endFast1Text = read_text(exDir / "end_claim_max1.json");
             require(contains(endFast1Text, "    \"status\": \"passed\",\n") &&
-                        contains(endFast1Text, "    \"recorded_to_ms\": 250,\n") &&
+                        contains(endFast1Text, "  \"recorded_to_ms\": 250,\n") &&
                         contains(endFast1Text, "\"at_ms\": 0,") &&
                         contains(endFast1Text, "claiming at address 0") &&
                         !contains(endFast1Text, "\"at_ms\": 250,") &&
@@ -1101,7 +1102,7 @@ void timeline(const Options& o)
             expect_code(canEndMax, 0, "end_ms: 250 --record-can --speed max");
             const std::string canEndMaxText = read_text(exDir / "end_can_max.json");
             require(contains(canEndMaxText, "    \"status\": \"passed\",\n") &&
-                        contains(canEndMaxText, "    \"recorded_to_ms\": 250,\n") &&
+                        contains(canEndMaxText, "  \"recorded_to_ms\": 250,\n") &&
                         contains(canEndMaxText, "\"network\": \"J1939_CAN\",") &&
                         !contains(canEndMaxText, "\"at_ms\": 250,"),
                     "end_ms: 250 --record-can observes only frames with t < 250ms:\n" + canEndMaxText);
@@ -1145,7 +1146,7 @@ void timeline(const Options& o)
                 exDir);
             expect_code(failCanNoTail, 1, "failing scenario --record-can without tail");
             const std::string failCanNoTailText = read_text(exDir / "fail_can_notail.json");
-            require(contains(failCanNoTailText, "    \"recorded_to_ms\": 100,\n") &&
+            require(contains(failCanNoTailText, "  \"recorded_to_ms\": 100,\n") &&
                         contains(failCanNoTailText, "\"id\": 419368960,") &&
                         !contains(failCanNoTailText, "\"at_ms\": 200,") &&
                         !contains(failCanNoTailText, "\"at_ms\": 300,") &&
@@ -1160,7 +1161,7 @@ void timeline(const Options& o)
             expect_code(failCanTail, 1, "failing scenario --record-can with 300ms tail");
             const std::string failCanTailText = read_text(exDir / "fail_can_tail.json");
             require(contains(failCanTailText, "    \"status\": \"failed\",\n") &&
-                        contains(failCanTailText, "    \"recorded_to_ms\": 400,\n") &&
+                        contains(failCanTailText, "  \"recorded_to_ms\": 400,\n") &&
                         contains(failCanTailText, "\"network\": \"J1939_CAN\",") &&
                         contains(failCanTailText, "\"id\": 419368960,") &&
                         contains(failCanTailText, "\"at_ms\": 200,") &&

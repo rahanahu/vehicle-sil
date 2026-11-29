@@ -1,17 +1,17 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 1",
-  "description": "What a scenario run or manual recorded run did over the virtual time of one run: its steps (empty for manual runs), the values it wrote and the values it saw. Written by vehicle_sil_launch, read by tools that draw or compare a run. Every time is in milliseconds of virtual time and may have a fraction. A variable is named \"<participant>.<name>\" everywhere. A reader ignores keys it does not know, and does not draw (but names) a series, a watch or a step whose source, encoding, mode, op, kind or status it does not know: this schema therefore lists the values written today in the descriptions and does not close them, and allows more keys everywhere. Every key this schema lists is in every file (all are required, except conditional keys such as top-level recorded_to_ms on manual runs, variables[].recorded, and provenance/expect_skipped fields); a key that does not apply has the value null. The manual is docs/simulation-run.md of vehicle-sil.",
+  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 2",
+  "description": "What a scenario run or manual recorded run did over the virtual time of one run: its steps (empty for manual runs), the values it wrote and the values it saw. Written by vehicle_sil_launch, read by tools that draw or compare a run. Every time is in milliseconds of virtual time and may have a fraction. A variable is named \"<participant>.<name>\" everywhere. A reader ignores keys it does not know, and does not draw (but names) a series, a watch or a step whose source, encoding, mode, op, kind or status it does not know: this schema therefore lists the values written today in the descriptions and does not close them, and allows more keys everywhere. Every key this schema lists is in every file (all are required, except conditional keys such as variables[].recorded, opt-in events/can_frames, and provenance/expect_skipped fields); a key that does not apply has the value null. The manual is docs/simulation-run.md of vehicle-sil.",
   "type": "object",
   "required": [
     "vehicle_sil_timeline",
     "vehicle_sil",
-    "stage",
     "file",
     "variant",
     "params",
     "time_step_ms",
     "scenario",
+    "recorded_to_ms",
     "variables",
     "steps",
     "series",
@@ -21,16 +21,12 @@
   ],
   "properties": {
     "vehicle_sil_timeline": {
-      "const": 1,
-      "description": "The format version. Always 1."
+      "const": 2,
+      "description": "The format version. Always 2."
     },
     "vehicle_sil": {
       "type": "string",
       "description": "The version of vehicle-sil that wrote the file."
-    },
-    "stage": {
-      "const": "run",
-      "description": "What the file is of: \"run\", a run that took place."
     },
     "file": {
       "type": "string",
@@ -83,13 +79,12 @@
         "object",
         "null"
       ],
-      "description": "The scenario and its result, as in `run --json`, and up to when the series go; null for a manual run (--record, --record-events or --record-can without --scenario).",
+      "description": "The scenario and its result, as in `run --json`; null for a manual run (--record, --record-events or --record-can without --scenario).",
       "required": [
         "file",
         "name",
         "status",
         "over_at_ms",
-        "recorded_to_ms",
         "end_ms"
       ],
       "properties": {
@@ -122,13 +117,6 @@
           ],
           "description": "The step of the controller at which the scenario was over; null if it was not (incomplete, not_run). Usually after recorded_to_ms; at or before it only where a write was refused at once."
         },
-        "recorded_to_ms": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "The right end of the series: no point is later. Failed: the at_ms of the failed step (extended up to at_ms + record_after_fail_ms when --record-after-fail-ms / \"record_after_fail_ms\" is set on a normal assertion or wait-timeout failure, or the actual early-stop time if cut short during the tail; or the failed dither write when all steps had already passed; the time of the stop, if stop_at_ms ended the run). Passed: the latest at_ms of its steps (or up to min(end_ms, now) when end_ms is set). Incomplete: the time of the last sample that was looked at; or, if a write was refused and then a participant's failure became the result of the run, the time of that write. null if the scenario did not begin (the series are empty). In a failed run a step that passed may have an at_ms after it (it was decided before the failure was seen): its points are not in the series."
-        },
         "end_ms": {
           "type": [
             "integer",
@@ -143,7 +131,8 @@
         "number",
         "null"
       ],
-      "description": "Manual runs only (when scenario is null): the right end of the recorded timeline in virtual time (ms) — stop_at_ms when the run ended at stop_at_ms, the latest recorded sample, event, or CAN frame time otherwise, or null if nothing was recorded. Omitted when scenario is an object (use scenario.recorded_to_ms)."
+      "minimum": 0,
+      "description": "The right end of the recorded timeline in virtual time (ms): no point is later. Scenario runs — Failed: the at_ms of the failed step (extended up to at_ms + record_after_fail_ms when --record-after-fail-ms / \"record_after_fail_ms\" is set on a normal assertion or wait-timeout failure, or the actual early-stop time if cut short during the tail; or the failed dither write when all steps had already passed; the time of the stop, if stop_at_ms ended the run); Passed: the latest at_ms of its steps (or up to min(end_ms, now) when end_ms is set); Incomplete: the time of the last sample that was looked at (or, if a write was refused and then a participant's failure became the result of the run, the time of that write); null if the scenario did not begin (the series are empty). In a failed run a step that passed may have an at_ms after it (it was decided before the failure was seen): its points are not in the series. Manual runs (scenario is null): stop_at_ms when the run ended at stop_at_ms, the latest recorded sample, event, or CAN frame time otherwise, or null if nothing was recorded."
     },
     "variables": {
       "type": "array",
@@ -384,7 +373,7 @@
           },
           "lines": {
             "type": "array",
-            "description": "Where the lines this step put are in the top-level lines[] (positions from 0); empty for a step that writes nothing, for one whose time is after scenario.recorded_to_ms, and for one that sent none of its writes.",
+            "description": "Where the lines this step put are in the top-level lines[] (positions from 0); empty for a step that writes nothing, for one whose time is after recorded_to_ms, and for one that sent none of its writes.",
             "items": {
               "type": "integer",
               "minimum": 0
@@ -720,7 +709,7 @@
     },
     "lines": {
       "type": "array",
-      "description": "The lines of the inputs: what each step put on the line of a variable it writes when its time came (a set its value, a ramp or a wave its motion), in the order put: by time, then by step, then in the order within the step. A dither is a line too (kind \"dither\"): from the first write that carried it, after the lines that the steps put at that time; the next dither line of its variable is where it ends. Only those put at or before scenario.recorded_to_ms of which a write was sent (also one that was refused): a line whose first write the scenario did not get to, because a write before it failed, is not here. Empty for a run that never began.",
+      "description": "The lines of the inputs: what each step put on the line of a variable it writes when its time came (a set its value, a ramp or a wave its motion), in the order put: by time, then by step, then in the order within the step. A dither is a line too (kind \"dither\"): from the first write that carried it, after the lines that the steps put at that time; the next dither line of its variable is where it ends. Only those put at or before recorded_to_ms of which a write was sent (also one that was refused): a line whose first write the scenario did not get to, because a write before it failed, is not here. Empty for a run that never began.",
       "items": {
         "type": "object",
         "required": [
@@ -769,7 +758,7 @@
               "number",
               "null"
             ],
-            "description": "The end of the motion as the text says it (from_ms and its length); of a set from_ms. A run that ended earlier wrote the points up to scenario.recorded_to_ms only. null for a dither: the text gives it no end, and it is there until the next dither line of its variable."
+            "description": "The end of the motion as the text says it (from_ms and its length); of a set from_ms. A run that ended earlier wrote the points up to recorded_to_ms only. null for a dither: the text gives it no end, and it is there until the next dither line of its variable."
           },
           "base": {
             "type": [

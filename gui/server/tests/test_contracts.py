@@ -516,10 +516,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     timeline_schema = json.loads((REPOSITORY / "schema" / "timeline.schema.json").read_text(encoding="utf-8"))
     timeline_validator = jsonschema.validators.validator_for(timeline_schema)(timeline_schema)
     timeline_validator.validate({
-        "vehicle_sil_timeline": 1, "vehicle_sil": "0.1.0", "stage": "run", "file": "simulation.yaml",
+        "vehicle_sil_timeline": 2, "vehicle_sil": "0.1.0", "file": "simulation.yaml",
         "variant": None, "params": [], "time_step_ms": 5,
         "scenario": {"file": "scenarios/a.yaml", "name": "a", "status": "passed", "over_at_ms": 100,
-                     "recorded_to_ms": 100, "end_ms": None},
+                     "end_ms": None},
+        "recorded_to_ms": 100,
         "variables": [], "steps": [], "series": [], "lines": [], "findings": [],
         "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
     })

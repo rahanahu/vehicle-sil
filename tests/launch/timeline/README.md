@@ -6,7 +6,7 @@ engine writes for it when it runs against the model ECUs of `tests/scenario/scen
 `launch.timeline_files_are_the_references` compares them, so a change of the engine or of the file's form
 shows as a difference of these files.
 
-- Compared: `scenario.status` and `scenario.recorded_to_ms`, `variables`, `steps`, `series`, `lines`,
+- Compared: `scenario.status` and `recorded_to_ms`, `variables`, `steps`, `series`, `lines`,
   `findings`, `limits`.
 - Not compared (they differ from build to build or with the controller's step): `vehicle_sil`, `file`,
   `scenario.file`, `scenario.over_at_ms`, `time_step_ms`.

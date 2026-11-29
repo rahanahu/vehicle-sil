@@ -25,8 +25,9 @@ RESULT = {
     "scenario": {"file": "vt0.yaml", "name": "vt0", "status": "passed", "over_at_ms": 510, "steps": [], "inputs": [],
                  "lines": [], "timeline": "/tmp/a/tl-0001.json"},
 }
-TIMELINE = {"vehicle_sil_timeline": 1, "vehicle_sil": "0.0.0", "stage": "run", "file": "/tmp/a/sim.yaml",
+TIMELINE = {"vehicle_sil_timeline": 2, "vehicle_sil": "0.0.0", "file": "/tmp/a/sim.yaml",
             "variant": None, "params": {}, "time_step_ms": 10, "scenario": {"file": "/tmp/a/vt0.yaml", "name": "vt0"},
+            "recorded_to_ms": 500,
             "variables": [], "steps": [], "series": [{"variable": "T1.ticks", "points": [[0, 1], [10, 2]]}],
             "lines": [], "findings": [], "limits": {}}
 
@@ -52,6 +53,7 @@ class DigestTest(unittest.TestCase):
                        lambda r, t: r["findings"].append({"severity": "warning", "code": "x", "message": "m"}),
                        lambda r, t: r["check"]["participants"][0].__setitem__("status", "describe-failed"),
                        lambda r, t: r["scenario"].__setitem__("over_at_ms", 520),
+                       lambda r, t: t.__setitem__("recorded_to_ms", 510),
                        lambda r, t: t["series"][0]["points"].__setitem__(0, [10, 1])):
             r, t = copy.deepcopy(RESULT), copy.deepcopy(TIMELINE)
             change(r, t)

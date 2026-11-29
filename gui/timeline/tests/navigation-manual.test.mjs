@@ -305,7 +305,7 @@ test('logic analyzer: pre-failure framing, zoom-preserving jump/focus, pan clamp
       ],
     });
     tl.scenario.status = 'failed';
-    tl.scenario.recorded_to_ms = 640;
+    tl.recorded_to_ms = 640;
     tl.scenario.over_at_ms = 650;
 
     const m = model(tl);
@@ -505,7 +505,7 @@ test('logic analyzer: short-run leadMs, non-sticky navigation, quiet restoration
       ],
     });
     shortTl.scenario.status = 'failed';
-    shortTl.scenario.recorded_to_ms = 250;
+    shortTl.recorded_to_ms = 250;
     shortTl.scenario.over_at_ms = 260;
 
     const m = model(shortTl);
@@ -657,7 +657,7 @@ test('stepFocusView preserves whole-run view when selecting steps at domain edge
       ),
     ],
   });
-  tl.scenario.recorded_to_ms = 940;
+  tl.recorded_to_ms = 940;
   tl.scenario.over_at_ms = 940;
   const m = model(tl);
   assert.equal(m.domain[0], 0);
@@ -759,7 +759,7 @@ test('modelMetadata keeps watched strictly from info.watched and exposes recorde
       ),
     ],
   });
-  tl.scenario.recorded_to_ms = 100;
+  tl.recorded_to_ms = 100;
   tl.scenario.over_at_ms = 100;
   const m = model(tl);
   const meta = modelMetadata(m, 'extra.timeline.json');
@@ -781,7 +781,7 @@ test('modelMetadata keeps watched strictly from info.watched and exposes recorde
   assert.equal(m.byName.get('Dashboard.dashboard.engine_speed').sampled.v[1], 1180);
 });
 
-test('post-failure tail: failureJumpView honors trailMs, variableChangedNear scans post-failure window, header shows tail span, and legacy v1 timelines stay unchanged', async () => {
+test('post-failure tail: failureJumpView honors trailMs, variableChangedNear scans post-failure window, header shows tail span, and plain failed timelines stay unchanged', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
     const tl = makeDynamicTimeline({
       scenario: {
@@ -789,9 +789,9 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
         name: 'post-failure tail',
         status: 'failed',
         over_at_ms: 210,
-        recorded_to_ms: 500,
         end_ms: null,
       },
+      recorded_to_ms: 500,
       variables: [
         {
           name: 'Engine.engine.speed',
@@ -929,9 +929,9 @@ test('post-failure tail: failureJumpView honors trailMs, variableChangedNear sca
     const factsJa = el._shadow.getElementById('facts').textContent;
     assert.ok(factsJa.includes('記録の終わり 500 ms（失敗後 +300 ms）'), factsJa);
 
-    // 4. Legacy v1 failed timeline (recorded_to_ms === failed.at_ms, no `recorded` key) shows plain recordedTo without post-failure suffix.
+    // 4. Plain failed timeline (recorded_to_ms === failed.at_ms, no `recorded` key) shows plain recordedTo without post-failure suffix.
     const legacy = JSON.parse(JSON.stringify(tl));
-    legacy.scenario.recorded_to_ms = 200;
+    legacy.recorded_to_ms = 200;
     legacy.variables = [legacy.variables[0]];
     legacy.series = [
       makeSeries(
@@ -1100,9 +1100,9 @@ test('multiple <vehicle-sil-timeline> instances keep language, messages, cursor,
         name: 'Scenario A',
         status: 'passed',
         over_at_ms: 100,
-        recorded_to_ms: 100,
         end_ms: null,
       },
+      recorded_to_ms: 100,
       series: [
         makeSeries('Engine.speed', 'sampled', [
           [0, 100],
@@ -1116,9 +1116,9 @@ test('multiple <vehicle-sil-timeline> instances keep language, messages, cursor,
         name: 'Scenario B',
         status: 'passed',
         over_at_ms: 200,
-        recorded_to_ms: 200,
         end_ms: null,
       },
+      recorded_to_ms: 200,
       series: [
         makeSeries('Engine.speed', 'sampled', [
           [0, 500],

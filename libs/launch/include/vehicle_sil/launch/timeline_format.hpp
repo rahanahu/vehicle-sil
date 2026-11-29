@@ -21,7 +21,7 @@ struct ScenarioRun;
 namespace vehicle_sil::launch {
 
 /// The version of the timeline file (its "vehicle_sil_timeline" key).
-inline constexpr int kTimelineFormat = 1;
+inline constexpr int kTimelineFormat = 2;
 
 /// What a timeline file is made of.
 struct TimelineInput
