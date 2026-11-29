@@ -291,6 +291,18 @@ TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)
         const cli::Args args = parse_args(Subcommand::Run, {"--param", "rpm=700", "--speed", "bad", "sim.yaml"});
         const std::string err = expect_usage_error([&] { static_cast<void>(build_run_request(args, env_with_control)); });
         CHECK(contains(err, "--param sets a parameter of a scenario"));
+
+        const cli::Args connect_args =
+            parse_args(Subcommand::Run, {"--param", "rpm=700", "--connect", "bad", "sim.yaml"});
+        const std::string connect_err =
+            expect_usage_error([&] { static_cast<void>(build_run_request(connect_args, env_with_control)); });
+        CHECK(contains(connect_err, "--param sets a parameter of a scenario"));
+
+        const cli::Args policy_args =
+            parse_args(Subcommand::Run, {"--param", "rpm=700", "--time-policy", "bad", "sim.yaml"});
+        const std::string policy_err =
+            expect_usage_error([&] { static_cast<void>(build_run_request(policy_args, env_with_control)); });
+        CHECK(contains(policy_err, "--param sets a parameter of a scenario"));
     }
 
     // Syntax and range errors.

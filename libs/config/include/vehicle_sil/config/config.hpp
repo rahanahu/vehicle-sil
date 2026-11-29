@@ -360,7 +360,7 @@ struct ParamValue
 [[nodiscard]] bool is_param_name(std::string_view name);
 
 /// What a variant changes of one participant of the common part. The keys a variant may write
-/// are these (kVariantParticipantKeys in config.cpp): a new one gets a member here, a line in that
+/// are these (kVariantParticipantKeys in config_variants.cpp): a new one gets a member here, a line in that
 /// list, in the reader and in apply_variant().
 struct VariantParticipant
 {
@@ -519,7 +519,7 @@ struct ConfigRead
 
 namespace detail {
 /// Lays `variant` over the common part `config` as --variant does (read_config()): every key a
-/// variant may write (kVariantParticipantKeys in config.cpp), and SimulationConfig::variant.
+/// variant may write (kVariantParticipantKeys in config_variants.cpp), and SimulationConfig::variant.
 void apply_variant(SimulationConfig& config, const VariantConfig& variant);
 /// The number of single-character edits between `a` and `b` (for "did you mean").
 [[nodiscard]] std::size_t edit_distance(std::string_view a, std::string_view b);
