@@ -259,6 +259,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     save: ok,
   });
   const scenario = makeCell(null);
+  const timelineUrl = makeCell<string | null>(null);
   const outside = makeCell([]);
 
   const initialViews: Record<string, Partial<VariableView>> = {
@@ -290,6 +291,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     clock,
     controls,
     scenario,
+    timelineUrl,
     outside,
     scenarios: async () => [],
     connections: async () => [],

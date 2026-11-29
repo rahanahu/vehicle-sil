@@ -43,6 +43,7 @@ const variable = (name: string, fields: object = {}) => ({
   role: 'output',
   writable: false,
   builtin: false,
+  availability: 'active',
   unit: '',
   min: null,
   max: null,
@@ -52,16 +53,38 @@ const variable = (name: string, fields: object = {}) => ({
   ...fields,
 });
 
+const okAllow = { ok: true, reason: null, message: null };
+const allowed = {
+  start: okAllow,
+  stop: okAllow,
+  force: okAllow,
+  save: { ...okAllow, caution: null },
+};
+
 const hello = {
   type: 'hello',
-  vehicle_sil_gui: 4,
+  stream_seq: 1,
+  vehicle_sil_gui: 5,
   version: '0.1.0',
   instance: 'x',
+  runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+  allowed,
   session: {
     id: '1',
     state: 'running',
-    launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      mode: 'cold',
+      pid: 1,
+      running: true,
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
     stop: 'none',
+    allowed,
+    timeline_url: null,
+    intent: {},
     variables: {
       state: 'ready',
       reason: null,
@@ -75,6 +98,7 @@ const hello = {
       peers_omitted: 0,
       variables_omitted: 0,
       operations: [],
+      operations_from_seq: 0,
     },
   },
   replay: null,

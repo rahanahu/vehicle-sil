@@ -1,5 +1,4 @@
 import type { HttpTransport } from './http';
-import { readAvailability } from './protocol';
 import type { VariableAvailability } from './protocol';
 import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 import {
@@ -275,11 +274,13 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
               ) {
                 const fromSeq = variables['operations_from_seq'];
                 const openOmitted = variables['operations_open_omitted'];
-                this.writes.forgetLost(id, {
-                  operations: listed,
-                  fromSeq: Number.isSafeInteger(fromSeq) ? (fromSeq as number) : null,
-                  openOmitted: typeof openOmitted === 'number' && openOmitted > 0,
-                });
+                if (Number.isSafeInteger(fromSeq)) {
+                  this.writes.forgetLost(id, {
+                    operations: listed,
+                    fromSeq: fromSeq as number,
+                    openOmitted: typeof openOmitted === 'number' && openOmitted > 0,
+                  });
+                }
               }
             }
           } else {
@@ -375,7 +376,16 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
       const told = peers[peer.name];
       if (!isObject(told)) continue;
       const before = state.availability.get(peer.name);
-      const states = new Map(peer.variables.map((v) => [v.name, readAvailability(told[v.name])]));
+      const states = new Map<string, VariableAvailability>(
+        peer.variables.map((v) => {
+          if (!Object.hasOwn(told, v.name)) return [v.name, 'active'];
+          const raw = told[v.name];
+          return [
+            v.name,
+            raw === 'active' || raw === 'inactive' || raw === 'unknown' ? raw : 'unknown',
+          ];
+        }),
+      );
       if (
         before?.size === states.size &&
         [...states].every(([name, value]) => before.get(name) === value)

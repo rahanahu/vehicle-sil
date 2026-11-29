@@ -242,7 +242,7 @@ def test_heavy_prestart_logs_bound_memory_and_preserve_check_diagnostics_and_end
             assert peak_logs == limits.log_lines_per_source
             assert peak_bytes <= limits.log_bytes
 
-            # Live WS client received accurate dropped notice WITHOUT stream_seq (Protocol v4).
+            # Live WS client received accurate dropped notice WITHOUT stream_seq.
             dropped_msgs = [m for m in sock.received if m.get("type") == "dropped"]
             assert len(dropped_msgs) == 1
             assert "stream_seq" not in dropped_msgs[0]

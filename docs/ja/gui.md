@@ -253,7 +253,7 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--external-registry <uri>` | 各実行を起動済みのループバック SIL Kit registry（`silkit://<loopback-host>:<port>`。ポートは 1 から 65535、パスなし。`--dashboard-uri` を付けた公式 `sil-kit-registry` など）へ接続する（「[Vector SIL Kit Dashboard で GUI の実行を観測する](#vector-sil-kit-dashboard-で-gui-の実行を観測する)」） |
 | `--web <dir>` | 自分の画面を配信する: そのビルドの出力のディレクトリ（`index.html` があること）。既定はサンプルの画面（「[`--web` で配信するファイル](#--web-で配信するファイル)」） |
 | `--dev-origin <origin>` | 画面の開発サーバー（`ng serve`、Vite など。`http://127.0.0.1:<port>` の形だけ）からのリクエストも受け付ける（「[開発サーバーを使う](#開発サーバーを使う)」） |
-| `--json` | URL の代わりに `{"vehicle_sil_gui": 4, "url": ..., "port": ..., "pid": ..., "instance": ...}` を 1 行で表示する（ツールから起動するとき。`--no-auth` のときは `"auth": false` も入り、`url`/`dev_url` に `#token=...` は付かない） |
+| `--json` | URL の代わりに `{"vehicle_sil_gui": 5, "url": ..., "port": ..., "pid": ..., "instance": ...}` を 1 行で表示する（ツールから起動するとき。`--no-auth` のときは `"auth": false` も入り、`url`/`dev_url` に `#token=...` は付かない） |
 | `--keep-runs <n>` | サーバーが保持する完了済みシナリオのタイムラインファイル数（既定 4、最小 1）。上限超過時は過去の成功 run より失敗 run を優先して残す |
 | `--stop-timeout <seconds>` | 終了するとき、実行中のシミュレーションが止まるのを待ち、ランチャーにシグナルを送るまでの時間。既定ではランチャーの終了を待つ |
 | `--participant-start-timeout-ms <ms>` | 起動時に必須 participant を待つ実時間（既定 30000 ms） |
@@ -565,9 +565,9 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 | `timeline` のないランチャー | サーバーは `--timeline` を渡さず、カードにリンクは出ません。 |
 | トークン | リンクにトークンは入れません。新しいタブは、GUI のタブの `sessionStorage`（GUI がトークンを持つ所）の写しを持って始まり、ページはそこからトークンを読んで `Authorization: Bearer` で送ります。ほかの開き方（アドレスのコピー、ブックマーク、ブラウザによっては中ボタンなど、開いたタブとのつながりのない開き方）ではトークンがなく、ページがそう言います（HTTP 401）。リンクを左クリックで開くか、サーバーが表示したアドレスの `#token=<トークン>` を、ページのアドレスの末尾に付けてください。ページはそれを読んでアドレスから消し、ファイルを読み込みます。 |
 
-- **完了済み・`--speed max` 実行の詳細調査**: ライブポーリング（`variables` / `watch`）は実時間間隔でサンプリングするため、完了後の実行や `--speed max` での実行は `timeline_url` / `scenario.timeline_url` / `GET api/timeline/<run_id>`（全ステップのサンプルを保持）で調査してください。
+- **完了済み・`--speed max` 実行の詳細調査**: ライブポーリング（`variables` / `watch`）は実時間間隔でサンプリングするため、完了後の実行や `--speed max` での実行は `timeline_url` / `GET api/timeline/<run_id>`（全ステップのサンプルを保持）で調査してください。
 - ファイルは `--keep-runs`（既定 4、失敗 run を優先保持）の件数まで保持され、サーバー停止時に削除されます。残したいときは、押し出される前にトークンを付けて `api/timeline/<run_id>` を取得するか、`vehicle_sil_launch run --scenario <シナリオ> --timeline <ファイル>` で直接実行してください。
-- サーバーの API は、要約のトップレベル `timeline_url`（シナリオ実行では `scenario.timeline_url` も）と `GET api/timeline/<run_id>`（[gui/protocol/README.md](../../gui/protocol/README.ja.md#シナリオの実行の時間の軸apitimeline) の「シナリオの実行の時間の軸（`api/timeline`）」）、ライブラリでは、セッションのコピーの `timelineUrl`（旧サーバーでは `scenario.timelineUrl` へフォールバック）です。
+- サーバーの API は、要約のトップレベル `timeline_url` と `GET api/timeline/<run_id>`（[gui/protocol/README.md](../../gui/protocol/README.ja.md#シナリオの実行の時間の軸apitimeline) の「シナリオの実行の時間の軸（`api/timeline`）」）、ライブラリでは `front.timelineUrl` とセッションのコピーの `session.timelineUrl` です。
 - 「シナリオ」のカードには「時間の軸をここに表示」もあり、時間の軸が利用可能になるとコンテンツ全幅で展開し、`<vehicle-sil-timeline>` 要素（`hide="header summary help tables toolbar"`。「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」）を表示します。シナリオが失敗終了したときは自動で展開し、単一のコンパクトな操作バー、波形上の失敗要約ストリップ、ズーム維持の「失敗時刻へ移動」ボタン、明示的な失敗前プリセット（`-150 ms`、`-300 ms`、失敗後の追加記録があるときは「失敗前後」、「全体」）、および信号フィルタバー（検索、「すべて」・「失敗に関係」・「失敗直前に変化」・「入力」・「出力」プリセット、participant チップ、レーンの `×` 非表示とインライン復元チップ）を備えます。仮想時刻付き ECU イベントが記録されているときは、埋め込み表示でも波形の下にコンパクトな重要度ティック帯（同時刻は `×N` で集約）と同期した「ECU イベント」表（participant・レベル・文字検索、「表示範囲のみ」切替、`Δt` 列、行クリックでカーソル固定。`limits.events_dropped` が空でないときは欠落通知も表示）が現れます。仮想時刻付き CAN フレームが記録されているときは、グラフへ SVG 要素を増やすことなく波形の下に同期した「CAN フレーム」表（ネットワーク選択、ID・PGN・16 進データ検索、「表示範囲のみ」切替、ステートレスな 29 ビット J1939 の `P`/`PGN`/`SA→DA` デコード、`Δt` 列、初回 500 件ページング、最寄りフレーム強調、行クリックでのカーソル固定、`limits.can_dropped` があるときの欠落・仮想時刻なし除外通知）も現れます。信号の検索・非表示・復元は表示のみを変え、ズーム・カーソル・選択イベントを維持します。別の実行へ切り替えると、選択・カーソル・表示範囲・フィルタ状態はすべて初期化されます。各手順行の「タイムラインで表示」を押すと展開して該当手順へジャンプします（拡大中はズーム幅を維持）。
 
 ### 操作をシナリオとして保存する
@@ -615,8 +615,8 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
 | 開始 | ランチャーが Control Server を持てば、GUI サーバーはランチャー（`serve --once`。常駐するランチャーなら `serve`）を `--control 0 --control-credentials <file>` 付きで起動し、ランチャーのイベント `control_server` が通知したアドレスへ接続します。 |
 | 状態 | 変数の機能の状態（`off`、`connecting`、`ready`、`failed`、`ended`）と理由は、要約の `variables` と `variables` の通知で届きます。 |
 | 一覧 | participant ごとの変数（名前、型、役割、単位、範囲、刻み幅、説明、列挙の項目、書き込めるか）です。 |
-| 値 | 画面が変数を選んで watch すると、選んだ間隔（20 ms 以上）で最後の値が `stream_seq` の外の遅延 `values` フレーム（`{id, watch_id, run_id, sim_ms, paused, peers}`）として届きます。 |
-| 書き込み | `POST api/write` に、書き込み先の `run_id`（と任意の `instance`）を付けて送り、`{run_id, operation}` を受け取ります。 |
+| 値 | 画面が変数を選んで watch すると、選んだ間隔（20 ms 以上）で最後の値が `stream_seq` の外の遅延 `values` フレーム（`{watch_id, run_id, sim_ms, paused, peers}`）として届きます。 |
+| 書き込み | `POST api/write` に、書き込み先の必須の `instance` と `run_id` を付けて送り、`{run_id, operation}` を受け取ります。 |
 | 終了の後 | 状態は `ended` になり、最後に読めた値が残ります（次の実行を開始するまで）。 |
 
 - **接続できないとき**: 接続できなくても、切断されても、実行はそのまま続きます。変数だけが `connecting` か `failed` になり、切断されたときは自動で再接続します。
@@ -1293,7 +1293,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。要素を定義し、何も export しません） |
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
-- GUI サーバーの実行: `src` は、`/` とセッションの要約の `scenario.timeline_url`（ライブラリでは `timelineUrl`）です。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が、実行のシナリオに合わせて要素の `src` と `hidden` を設定し、ほかの属性は自分で決められます。
+- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）です。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が、`client.timelineUrl` に合わせて要素の `src` と `hidden` を設定し、ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
 - 要素は、インラインのスタイルを許さない CSP（`style-src 'self'`。GUI サーバーのものはこれより緩い）の下でも動きます。CSS は `<style>` の要素ではなく、組み立てたスタイルシート（constructable stylesheet）で入れます。

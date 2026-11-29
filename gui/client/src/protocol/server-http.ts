@@ -45,9 +45,9 @@ export interface AppInfo {
   limits: {
     speed_min: number;
     speed_max: number;
-    /** Upper limit of the ms of a step. Older servers do not write it, so the launcher's limit (10^12). */
+    /** Upper limit of the ms of a step. */
     step_ms_max: number;
-    /** Time limit of a check (s; `--check-timeout`). Older servers do not write it, so its default (120). */
+    /** Time limit of a check (s; `--check-timeout`). */
     check_timeout_s: number;
     /**
      * Variable watches: lower and upper limit of the interval (ms), number per connection, variables that can be named
@@ -63,8 +63,7 @@ export interface AppInfo {
   };
   /**
    * Whether variables could be read and written if a run started now (the launcher has a Control Server and the GUI
-   * server has gRPC), and why not (shown in English, unchanged). Older servers do not write it (available is false,
-   * reason is null).
+   * server has gRPC), and why not (shown in English, unchanged).
    */
   variables: { available: boolean; reason: string | null };
 }
@@ -78,7 +77,7 @@ export const readAppInfo = (value: unknown): AppInfo => {
   const launcherVersion = field(launcher, lp, 'version', nullable(object));
   const limits = field(f, path, 'limits', object);
   const lim = `${path}.limits`;
-  const variables = field(f, path, 'variables', optional(object, null));
+  const variables = field(f, path, 'variables', object);
   return {
     version: field(f, path, 'version', string),
     instance: field(f, path, 'instance', string),
@@ -89,27 +88,25 @@ export const readAppInfo = (value: unknown): AppInfo => {
       usable: field(launcher, lp, 'usable', boolean),
       problems: field(launcher, lp, 'problems', array(readServerProblem)),
       features: launcherVersion
-        ? field(launcherVersion, `${lp}.version`, 'features', optional(array(string), []))
+        ? field(launcherVersion, `${lp}.version`, 'features', array(string))
         : [],
     },
     limits: {
-      speed_min: field(limits, `${path}.limits`, 'speed_min', number),
-      speed_max: field(limits, `${path}.limits`, 'speed_max', number),
-      step_ms_max: field(limits, `${path}.limits`, 'step_ms_max', optional(number, 1e12)),
-      check_timeout_s: field(limits, `${path}.limits`, 'check_timeout_s', optional(number, 120)),
-      watch_period_ms_min: field(limits, lim, 'watch_period_ms_min', optional(number, 20)),
-      watch_period_ms_max: field(limits, lim, 'watch_period_ms_max', optional(number, 60_000)),
-      write_at_ms_max: field(limits, lim, 'write_at_ms_max', optional(number, 1e12)),
-      watches: field(limits, lim, 'watches', optional(number, 16)),
-      watch_variables: field(limits, lim, 'watch_variables', optional(number, 2000)),
-      writes_per_request: field(limits, lim, 'writes_per_request', optional(number, 256)),
+      speed_min: field(limits, lim, 'speed_min', number),
+      speed_max: field(limits, lim, 'speed_max', number),
+      step_ms_max: field(limits, lim, 'step_ms_max', number),
+      check_timeout_s: field(limits, lim, 'check_timeout_s', number),
+      watch_period_ms_min: field(limits, lim, 'watch_period_ms_min', number),
+      watch_period_ms_max: field(limits, lim, 'watch_period_ms_max', number),
+      write_at_ms_max: field(limits, lim, 'write_at_ms_max', number),
+      watches: field(limits, lim, 'watches', number),
+      watch_variables: field(limits, lim, 'watch_variables', number),
+      writes_per_request: field(limits, lim, 'writes_per_request', number),
     },
-    variables: variables
-      ? {
-          available: field(variables, `${path}.variables`, 'available', boolean),
-          reason: field(variables, `${path}.variables`, 'reason', nullable(string)),
-        }
-      : { available: false, reason: null },
+    variables: {
+      available: field(variables, `${path}.variables`, 'available', boolean),
+      reason: field(variables, `${path}.variables`, 'reason', nullable(string)),
+    },
   };
 };
 
@@ -117,8 +114,8 @@ export const readAppInfo = (value: unknown): AppInfo => {
 export interface ConfigFile {
   /** Path relative to root (separator /). */
   path: string;
-  /** The server recognized a simulation configuration. Older servers may omit this flag. */
-  simulation?: boolean;
+  /** Whether the server recognized a simulation configuration. */
+  simulation: boolean;
 }
 
 /** GET api/configs: the configuration files under root. */
@@ -138,10 +135,9 @@ export const readConfigList = (value: unknown): ConfigList => {
       'files',
       array((item, p) => {
         const entry = object(item, p);
-        const simulation = field(entry, p, 'simulation', optional(boolean, undefined));
         return {
           path: field(entry, p, 'path', string),
-          ...(simulation === undefined ? {} : { simulation }),
+          simulation: field(entry, p, 'simulation', boolean),
         };
       }),
     ),

@@ -119,15 +119,33 @@ export const alreadyRunning = {
   message: 'a simulation is running: stop it before starting another',
 };
 
+export const defaultRuntime = {
+  mode: 'cold',
+  state: 'idle',
+  config: null,
+  reason: null,
+  message: null,
+};
+
 export const summary = (more: Record<string, unknown> = {}, id: string | number = '1') => ({
   id: String(id),
   file: 'sim.yaml',
   state: 'running',
-  launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+  launcher: {
+    pid: 1,
+    running: true,
+    mode: 'cold',
+    process_alive: true,
+    exit_code: null,
+    signal: null,
+    silent_s: null,
+  },
   stop: 'none',
   phase: 'running',
   launcher_state: null,
   allowed: serverAllowed(3, alreadyRunning),
+  timeline_url: null,
+  intent: {},
   ...more,
 });
 
@@ -163,6 +181,7 @@ export function useFrontHarness(): FrontHarness {
   let rigs: Rig[] = [];
   let appAnswerDefault: unknown;
   let lastSeq = 0;
+  let lastStreamSeq = 0;
 
   beforeAll(async () => {
     appAnswerDefault = (await httpExamples()).find((e) => e.name === 'app')?.response;
@@ -172,6 +191,7 @@ export function useFrontHarness(): FrontHarness {
     vi.useFakeTimers();
     rigs = [];
     lastSeq = 0;
+    lastStreamSeq = 0;
   });
 
   afterEach(() => {
@@ -181,6 +201,7 @@ export function useFrontHarness(): FrontHarness {
 
   const event = (e: unknown, session: string | number = '1') => ({
     type: 'event',
+    stream_seq: ++lastStreamSeq,
     run_id: String(session),
     event: { ...(e as object), seq: ++lastSeq },
   });
@@ -212,7 +233,27 @@ export function useFrontHarness(): FrontHarness {
       http,
       socket,
       deliver: async (...messages) => {
-        for (const message of messages) socket.send(message);
+        for (const message of messages) {
+          if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+            const m = message as Record<string, unknown>;
+            const type = m['type'];
+            const needsSeq =
+              type === 'hello' ||
+              type === 'runtime' ||
+              type === 'allowed' ||
+              type === 'event' ||
+              type === 'synced' ||
+              type === 'session' ||
+              type === 'variables' ||
+              type === 'operation' ||
+              type === 'availability';
+            if (needsSeq && m['stream_seq'] === undefined) {
+              socket.send({ ...m, stream_seq: ++lastStreamSeq });
+              continue;
+            }
+          }
+          socket.send(message);
+        }
         await vi.advanceTimersByTimeAsync(BATCH_MS);
       },
       timeBody: () => http.expectOne('api/time').request.body as ReturnType<Rig['timeBody']>,
@@ -229,16 +270,18 @@ export function useFrontHarness(): FrontHarness {
     await rig.deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
         version: '0.1.0',
         instance: 'x',
+        stream_seq: ++lastStreamSeq,
         session: summary(),
         allowed: serverAllowed(3, alreadyRunning),
         replay: null,
+        runtime: defaultRuntime,
       },
       event(state),
       event(timeEvent(30, 500)),
-      { type: 'synced', run_id: '1', last_seq: 40 },
+      { type: 'synced', stream_seq: ++lastStreamSeq, run_id: '1', last_seq: 40 },
     );
     return rig;
   };

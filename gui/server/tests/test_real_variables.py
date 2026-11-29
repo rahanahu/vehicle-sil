@@ -41,7 +41,7 @@ SPEED = {"peer": "Engine", "name": "engine.speed"}
 
 
 def is_values(watch: int, **fields):
-    return lambda m: m["type"] == "values" and m["id"] == watch and all(m.get(k) == v for k, v in fields.items())
+    return lambda m: m["type"] == "values" and m["watch_id"] == watch and all(m.get(k) == v for k, v in fields.items())
 
 
 def is_operation(seq: int, state: str):
@@ -112,18 +112,18 @@ def test_write_before_the_start_and_read_while_it_stands_still(tmp_path: Path) -
                 await ws.send({"type": "watch", "id": 1, "variables": [THROTTLE, SPEED], "period_ms": 20})
                 first = (await ws.until(is_values(1, paused=True)))[-1]
                 assert first["sim_ms"] == 0  # standing still before the first step
-                status, body = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 50}}})
+                status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 50}}})
                 assert status == 200, body
                 seq = body["operation"]
                 await ws.until(is_operation(seq, "queued"))
                 for bad, code in (({"Engine": {"engine.speed": 1}}, "not-writable"),
                                   ({"Engine": {"engine.throttle": 101}}, "invalid-field"),
                                   ({"Engine": {"engine.nothing": 1}}, "unknown-variable")):
-                    status, body = await c.post("api/write", {"run_id": sid, "writes": bad})
+                    status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": bad})
                     assert (status, body["error"]["code"]) == (400, code)
 
                 # The engine runs 50 rpm per 10 ms step towards 800 rpm + 20 rpm per percent: 1800 rpm at 500 ms.
-                await c.post("api/time", {"command": "step", "ms": 500})
+                await c.post("api/time", {"command": "step", "ms": 500, "run_id": sid, "instance": instance})
                 got = await ws.until(is_values(1, paused=True, sim_ms=500))
                 applied = next(m for m in ws.received if is_operation(seq, "applied")(m))
                 assert applied["peers"]["Engine"]["applied_at_ms"] == 0
@@ -137,7 +137,7 @@ def test_write_before_the_start_and_read_while_it_stands_still(tmp_path: Path) -
                 # the standstill has run is not promised for every ECU (docs/control-api.md says to write for a time
                 # after the standstill), so the other outcome, made in the step at 500, is taken too. The value
                 # written is the one the variable has, so the steps below read the same either way.
-                status, body = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 50}}, "at_ms": 500})
+                status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 50}}, "at_ms": 500})
                 assert status == 200, body
                 boundary = body["operation"]
                 await ws.until(lambda m: m["type"] == "operation" and m["seq"] == boundary
@@ -145,10 +145,10 @@ def test_write_before_the_start_and_read_while_it_stands_still(tmp_path: Path) -
 
                 # Step by step: each time it stands still, the values are those of the steps before that time. The
                 # engine's step is 10 ms; its speed falls 50 rpm per step towards 800 rpm once the throttle is 0.
-                status, body = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 0}}, "at_ms": 501})
+                status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 0}}, "at_ms": 501})
                 assert status == 200, body
                 for n in range(1, 13):
-                    await c.post("api/time", {"command": "step", "ms": 10})
+                    await c.post("api/time", {"command": "step", "ms": 10, "run_id": sid, "instance": instance})
                     got = await ws.until(is_values(1, paused=True, sim_ms=500 + 10 * n))
                     engine = got[-1]["peers"]["Engine"]
                     at = engine["sample_ms"]
@@ -219,7 +219,7 @@ def test_a_run_started_paused_stands_before_its_first_step_and_is_resumed(tmp_pa
         async def talk(c: Client) -> None:
             ws = await c.ws()
             await ws.until(is_synced)
-            await c.post("api/run", {"file": "simulation.yaml", "start_paused": True, "stop_at_ms": 1000})
+            _, started = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True, "stop_at_ms": 1000})
             await ws.until(is_variables("ready"))
             await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
             first = (await ws.until(is_values(1, paused=True)))[-1]
@@ -227,7 +227,7 @@ def test_a_run_started_paused_stands_before_its_first_step_and_is_resumed(tmp_pa
             _, body = await c.get("api/session")
             assert (body["session"]["phase"], body["session"]["time"]) == ("waiting", None)
             assert (first["sim_ms"], first["peers"]) == (0, {})
-            status, _ = await c.post("api/time", {"command": "resume"})
+            status, _ = await c.post("api/time", {"command": "resume", "run_id": started["run_id"], "instance": started["instance"]})
             assert status == 200
             got = await ws.until(is_ended)
             assert got[-1]["session"]["result"]["result"] == "passed"
@@ -255,7 +255,7 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
             await ws.until(lambda m: m["type"] == "variables" and len(m["variables"]["peers"]) == 2
                            and all(p["connected"] and p["variables"] for p in m["variables"]["peers"]))
             before = len(ws.received)
-            status, body = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 40}}})
+            status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.throttle": 40}}})
             assert status == 200, body
             # The time goes on by steps, not freely: a write is recorded with the virtual time it was applied at,
             # and at the speed "max" a free run would be anywhere by the second write (on a busy machine, beyond
@@ -264,7 +264,7 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
                 """Steps 100 ms; waits for the operation's end and for the standstill, whichever comes first, among
                 the messages from ws.received[first] on (from before the write: standing still at a time, an ECU
                 whose step at that time has not run yet applies a write there, before the next step command)."""
-                await c.post("api/time", {"command": "step", "ms": 100})
+                await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
                 wanted = (lambda m: m["type"] == "operation" and m["seq"] == operation and m["done"],
                           lambda m: m["type"] == "event" and m["event"]["event"] == "time"
                           and m["event"]["sim_ms"] == stands_at,
@@ -274,7 +274,7 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
                     await ws.until(lambda m: True)
             await step_and_wait(before, body["operation"], 100)
             before = len(ws.received)
-            status, body = await c.post("api/write", {"run_id": sid, "writes": {
+            status, body = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {
                 "Engine": {"engine.throttle": 12.5}, "Dashboard": {"ecu.connected": False}}, "late": "apply"})
             assert status == 200, body
             await step_and_wait(before, body["operation"], 200)
@@ -322,6 +322,7 @@ def test_real_hot_runs_reuse_resident_and_isolate_variables(tmp_path: Path) -> N
                            and all(p["connected"] and p["variables"] for p in m["variables"]["peers"]))
             st, w1 = await c.post("api/write", {
                 "run_id": r1["run_id"],
+                "instance": r1["instance"],
                 "writes": {"Engine": {"engine.throttle": 25}},
             })
             assert st == 200, w1
@@ -339,11 +340,13 @@ def test_real_hot_runs_reuse_resident_and_isolate_variables(tmp_path: Path) -> N
             # Stale write referencing Run 1 must be rejected
             st, stale = await c.post("api/write", {
                 "run_id": r1["run_id"],
+                "instance": r1["instance"],
                 "writes": {"Engine": {"engine.throttle": 50}},
             })
             assert st == 409 and stale["error"]["code"] == "session-changed"
             st, w2 = await c.post("api/write", {
                 "run_id": r2["run_id"],
+                "instance": r2["instance"],
                 "writes": {"Engine": {"engine.throttle": 75}},
             })
             assert st == 200, w2
@@ -753,9 +756,9 @@ def test_real_recording_mid_run_post_run_end_ms_and_replay_parity(tmp_path: Path
 
             # Write at 0 ms, step 100 ms
             before = len(ws.received)
-            st_w, w = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 50}}})
+            st_w, w = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.throttle": 50}}})
             assert st_w == 200, w
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": inst})
             while not (
                 any(m["type"] == "operation" and m["seq"] == w["operation"] and m["done"] for m in ws.received[before:])
                 and any(is_values(1, paused=True, sim_ms=100)(m) for m in ws.received[before:])
@@ -771,7 +774,7 @@ def test_real_recording_mid_run_post_run_end_ms_and_replay_parity(tmp_path: Path
             assert "expect:" not in mr["yaml"] and "hold_for_ms:" not in mr["yaml"]
 
             # Advance 400 ms more to 500 ms without any further writes
-            await c.post("api/time", {"command": "step", "ms": 400})
+            await c.post("api/time", {"command": "step", "ms": 400, "run_id": sid, "instance": inst})
             vals_500 = (await ws.until(is_values(1, paused=True, sim_ms=500)))[-1]
             rec_dash_speed = vals_500["peers"]["Dashboard"]["values"]["dashboard.engine_speed"]
             assert rec_dash_speed > 0
@@ -810,7 +813,7 @@ def test_real_recording_mid_run_post_run_end_ms_and_replay_parity(tmp_path: Path
             dash_samples = [
                 m["peers"]["Dashboard"]["values"]["dashboard.engine_speed"]
                 for m in ws.received[before_replay:]
-                if m["type"] == "values" and m["id"] == 2 and "Dashboard" in m["peers"]
+                if m["type"] == "values" and m["watch_id"] == 2 and "Dashboard" in m["peers"]
             ]
             assert dash_samples and max(dash_samples) == rec_dash_speed
             await ws.close()
@@ -875,10 +878,10 @@ def test_real_scenario_handover_holds_at_max_speed_and_unlocks_writes(tmp_path: 
 
             # Manual write while paused & handed over, followed by Step on the same Run
             before_step = len(ws.received)
-            st_w, w = await c.post("api/write", {"run_id": sid, "writes": {"Engine": {"engine.throttle": 0.0}}})
+            st_w, w = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.throttle": 0.0}}})
             assert st_w == 200, w
             await ws.until(lambda m: m in ws.received[before_step:] and is_operation(w["operation"], "queued")(m))
-            st_step, _ = await c.post("api/time", {"command": "step", "ms": 100})
+            st_step, _ = await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": inst})
             assert st_step == 200
             while not (
                 any(m["type"] == "operation" and m["seq"] == w["operation"] and m["state"] == "applied"
@@ -967,7 +970,7 @@ def test_real_scenario_negative_cases_never_hand_over(tmp_path: Path) -> None:
             if not any(step2(m) for m in ws.received[before:]):
                 await ws.until(step2)
             st_w, w_err = await c.post("api/write", {
-                "run_id": started["run_id"], "writes": {"Engine": {"engine.throttle": 0}},
+                "run_id": started["run_id"], "instance": started["instance"], "writes": {"Engine": {"engine.throttle": 0}},
             })
             assert (st_w, w_err["error"]["code"]) == (409, "scenario-running"), (st_w, w_err)
             await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"]})

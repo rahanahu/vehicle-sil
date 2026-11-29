@@ -6,12 +6,12 @@ Entry index for external tools, scripts, and custom screens that integrate with 
 
 ## GUI Server API (HTTP and WebSocket)
 
-Protocol v4 preserves omitting both `run_id` and `instance` on `POST /api/time` for compatibility, but new clients, AI agents, and CI automation should always send both `instance` and `run_id`.
+Protocol v5 (`vehicle_sil_gui: 5`) requires both `instance` and `run_id` uniformly on `POST /api/stop-session`, `POST /api/time`, and `POST /api/write`.
 
 | Resource | Path | Contents |
 |---|---|---|
-| Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v4 (`vehicle_sil_gui: 4`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
-| OpenAPI 3.1.0 (all 17 endpoints) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all 17 `/api/*` HTTP endpoints (`TimeCommandRequest` with `run_id` ↔ `instance` `dependentRequired`, `TimeCommandAck`, `ErrorResponse`, status codes); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
+| Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v5 (`vehicle_sil_gui: 5`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
+| OpenAPI 3.1.0 (all 17 endpoints) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all 17 `/api/*` HTTP endpoints (`TimeCommandRequest` with required `run_id` and `instance`, `TimeCommandAck`, `ErrorResponse`, status codes); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
 | WebSocket server frames schema | `build/gui-protocol/schemas/ws-server.schema.json` (generated) | Draft 2020-12 JSON Schema for all 13 server-to-client WebSocket frames (`hello`, `synced`, `session`, `event`, `allowed`, `runtime`, `variables`, `values`, `operation`, `availability`, `dropped`, `resync`, `error`) |
 | WebSocket client frames schema | `build/gui-protocol/schemas/ws-client.schema.json` (generated) | Draft 2020-12 JSON Schema for all 3 client-to-server WebSocket frames (`auth`, `watch`, `unwatch`) |
 | WebSocket `command` event schema | `build/gui-protocol/schemas/ws-command-event.schema.json` (generated) | Draft 2020-12 JSON Schema for asynchronous WebSocket `command` events (`accepted`, `reason`, `message`, `id`, `asked_run`) |

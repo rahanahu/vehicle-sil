@@ -6,12 +6,12 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 
 ## GUI サーバー API（HTTP と WebSocket）
 
-プロトコル v4 では `POST /api/time` で `run_id` と `instance` の両方を省略する呼び出しを互換性のため維持していますが、新規クライアント・AI エージェント・CI 自動化では常に `instance` と `run_id` の両方を指定してください。
+プロトコル v5（`vehicle_sil_gui: 5`）では `POST /api/stop-session`、`POST /api/time`、`POST /api/write` のすべてで `instance` と `run_id` の両方を必須としています。
 
 | リソース | パス | 内容 |
 |---|---|---|
-| プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v4（`vehicle_sil_gui: 4`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |
-| OpenAPI 3.1.0（全 17 エンドポイント） | `build/gui-protocol/openapi.yaml`（生成物） | 全 17 個の `/api/*` HTTP エンドポイントを網羅するオフライン生成の機械可読契約（`run_id` ↔ `instance` の `dependentRequired` を含む `TimeCommandRequest`、`TimeCommandAck`、`ErrorResponse`、ステータスコード）。ビルド済みツールアーカイブでは `protocol/openapi.yaml` として同梱 |
+| プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v5（`vehicle_sil_gui: 5`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |
+| OpenAPI 3.1.0（全 17 エンドポイント） | `build/gui-protocol/openapi.yaml`（生成物） | 全 17 個の `/api/*` HTTP エンドポイントを網羅するオフライン生成の機械可読契約（`run_id` と `instance` を必須とする `TimeCommandRequest`、`TimeCommandAck`、`ErrorResponse`、ステータスコード）。ビルド済みツールアーカイブでは `protocol/openapi.yaml` として同梱 |
 | WebSocket サーバーフレームスキーマ | `build/gui-protocol/schemas/ws-server.schema.json`（生成物） | サーバーからクライアントへの全 13 種類の WebSocket フレーム（`hello`、`synced`、`session`、`event`、`allowed`、`runtime`、`variables`、`values`、`operation`、`availability`、`dropped`、`resync`、`error`）の Draft 2020-12 JSON Schema |
 | WebSocket クライアントフレームスキーマ | `build/gui-protocol/schemas/ws-client.schema.json`（生成物） | クライアントからサーバーへの全 3 種類の WebSocket フレーム（`auth`、`watch`、`unwatch`）の Draft 2020-12 JSON Schema |
 | WebSocket `command` イベントスキーマ | `build/gui-protocol/schemas/ws-command-event.schema.json`（生成物） | 非同期 WebSocket `command` イベント（`accepted`、`reason`、`message`、`id`、`asked_run`）の Draft 2020-12 JSON Schema |

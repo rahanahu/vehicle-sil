@@ -144,7 +144,7 @@ export function resolveDisabledSource(
       activeCarried && activeCarried.file === file
         ? activeCarried.disable
         : session && session.file === file
-          ? session.disable
+          ? (session.intent.disable ?? [])
           : [],
   };
 }
@@ -161,7 +161,7 @@ export function resolveManualSource(
       activeCarried && activeCarried.file === file
         ? (activeCarried.manual ?? [])
         : session && session.file === file
-          ? session.manual
+          ? (session.intent.manual ?? [])
           : [],
   };
 }

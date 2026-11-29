@@ -2,7 +2,15 @@ import { BATCH_MS } from './connection';
 import { connect, createFront } from './front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
-import { ANSWER_MS, Rig, summary, useFrontHarness } from './testing/front-harness';
+import {
+  ANSWER_MS,
+  Rig,
+  alreadyRunning,
+  defaultRuntime,
+  serverAllowed,
+  summary,
+  useFrontHarness,
+} from './testing/front-harness';
 
 describe('the front door: live watch and batch period options', () => {
   const harness = useFrontHarness();
@@ -10,14 +18,12 @@ describe('the front door: live watch and batch period options', () => {
   describe('live watch and batch period options (WU-05)', () => {
     const varHello = (runId = '1') => ({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance: 'x',
+      stream_seq: 1,
       session: {
-        id: runId,
-        state: 'running',
-        launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
-        stop: 'none',
+        ...summary({}, runId),
         variables: {
           state: 'ready',
           reason: null,
@@ -31,24 +37,28 @@ describe('the front door: live watch and batch period options', () => {
                   type: 'real',
                   role: 'input',
                   writable: true,
+                  builtin: false,
                   unit: 'rpm',
                   min: null,
                   max: null,
                   step: null,
                   description: '',
                   enum: null,
+                  availability: 'active',
                 },
                 {
                   name: 'engine.speed',
                   type: 'real',
                   role: 'output',
                   writable: false,
+                  builtin: false,
                   unit: 'rpm',
                   min: null,
                   max: null,
                   step: null,
                   description: '',
                   enum: null,
+                  availability: 'active',
                 },
               ],
             },
@@ -56,9 +66,13 @@ describe('the front door: live watch and batch period options', () => {
           peers_omitted: 0,
           variables_omitted: 0,
           operations: [],
+          operations_from_seq: 0,
+          operations_open_omitted: 0,
         },
       },
+      allowed: serverAllowed(3, alreadyRunning),
       replay: null,
+      runtime: defaultRuntime,
     });
 
     const watchMessages = (socket: FakeSocket) =>
@@ -233,7 +247,7 @@ describe('the front door: live watch and batch period options', () => {
       // Both subscribers receive values delivered on the promoted 20 ms subscription
       await rig.deliver({
         type: 'values',
-        id: 2,
+        watch_id: 2,
         run_id: '1',
         sim_ms: 40,
         paused: false,
@@ -315,7 +329,7 @@ describe('the front door: live watch and batch period options', () => {
       // Duplicate listener reference subscribed twice receives value twice; unsubscribing mid leaves default active!
       rig.socket.send({
         type: 'values',
-        id: 3,
+        watch_id: 3,
         run_id: '1',
         sim_ms: 50,
         paused: false,
@@ -366,8 +380,8 @@ describe('the front door: live watch and batch period options', () => {
 
     it('handles unsubscribe inside listener callback, run switch, reconnect, and batchMs: 0 cleanly', async () => {
       const rig = await openWith({ batchMs: 0 });
-      rig.socket.send(varHello('1'));
-      rig.socket.send({ type: 'synced', run_id: '1', last_seq: null });
+      rig.socket.send({ ...varHello('1'), stream_seq: 1 });
+      rig.socket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: null });
       await Promise.resolve();
 
       const v = rig.front.variable('Engine.engine.offset');
@@ -397,7 +411,7 @@ describe('the front door: live watch and batch period options', () => {
       // batchMs: 0 delivers values on microtask without advancing timers; fast unsubscribes in callback -> restores 100 ms!
       rig.socket.send({
         type: 'values',
-        id: 1,
+        watch_id: 1,
         run_id: '1',
         sim_ms: 20,
         paused: false,
@@ -423,15 +437,16 @@ describe('the front door: live watch and batch period options', () => {
       expect(watchMessages(rig.socket).at(-1)).toMatchObject({ type: 'watch', period_ms: 20 });
 
       // Run switch to run 2: new run's values arrive and watch stays at 20 ms
-      rig.socket.send({ type: 'session', session: summary({}, '2') });
+      rig.socket.send({ type: 'session', stream_seq: 3, session: summary({}, '2') });
       rig.socket.send({
         type: 'variables',
+        stream_seq: 4,
         run_id: '2',
         variables: varHello('2').session.variables,
       });
       rig.socket.send({
         type: 'values',
-        id: 3,
+        watch_id: 3,
         run_id: '2',
         sim_ms: 10,
         paused: false,

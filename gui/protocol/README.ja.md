@@ -17,7 +17,7 @@ GUI サーバー（`gui/server`）の HTTP と WebSocket の API の、公開す
 
 ## バージョンと互換性
 
-API のバージョンは `vehicle_sil_gui`（今は 4）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
+API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
 
 | 変更 | バージョン | 読む側がすること |
 |---|---|---|
@@ -177,13 +177,13 @@ API のバージョンは `vehicle_sil_gui`（今は 4）です。サーバー�
 
 ### 実行の対象指定（`instance` と `run_id`）
 
-`instance` は `GET api/app`、`GET api/session`、`POST api/run`、または WebSocket の `hello` から取得し、`run_id` は `POST api/run`、`GET api/session`（`session.id`）、または WebSocket の `hello` / `session` / `event` から取得します。実行に対する 3 つの POST エンドポイントは、これら 2 つの扱い方が次のように異なります。
+`instance` は `GET api/app`、`GET api/session`、`POST api/run`、または WebSocket の `hello` から取得し、`run_id` は `POST api/run`、`GET api/session`（`session.id`）、または WebSocket の `hello` / `session` / `event` から取得します。実行に対する 3 つの POST エンドポイントは、いずれも同じ規則で両方を必須とします。
 
 | エンドポイント | `run_id` と `instance` の規則 | 不一致のとき |
 |---|---|---|
 | `POST api/stop-session` | `run_id` と `instance` の**両方必須**（どちらかが欠けるか空なら `400 invalid-field`） | `409 session-changed`（何も止めない） |
-| `POST api/time` | **両方指定するか、両方省略**: プロトコル v4 では互換性のため両方省略（現在の実行を対象）をそのまま維持しますが、新規クライアント・AI エージェント・CI 自動化では常に `instance` と `run_id` の両方を指定してください。片方だけ送ると `400 invalid-field` | `409 session-changed`（何も送らない） |
-| `POST api/write` | `run_id` は**必須**、`instance` は**任意**（指定時は照合し、空文字列や非文字列は `400 invalid-field`） | `409 session-changed`（何も書かない） |
+| `POST api/time` | `run_id` と `instance` の**両方必須**（どちらかが欠けるか空なら `400 invalid-field`） | `409 session-changed`（何も送らない） |
+| `POST api/write` | `run_id` と `instance` の**両方必須**（どちらかが欠けるか空なら `400 invalid-field`） | `409 session-changed`（何も書かない） |
 
 ### 停止（`api/stop-session`）
 
@@ -203,9 +203,9 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 ### 時間のコマンド（`api/time`）
 
-機械可読の契約定義: `openapi.yaml`（`run_id` ↔ `instance` の `dependentRequired` を含む `POST /api/time`、`TimeCommandAck`、`ErrorResponse` を含む全 17 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
+機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`ErrorResponse` を含む全 17 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 
-本文は次のいずれかのコマンドです。表の下で説明するフィールドも追加できます。
+本文は次のいずれかのコマンドに、必須の `instance` と `run_id`、および下の任意の `id` を合わせたものです。
 
 | 本文 | 値の範囲 |
 |---|---|
@@ -217,14 +217,14 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 どの本体にも `"id"`（0 から 2^53 までの整数）を付けられます。サーバーはそれをコマンドの行に入れてランチャーに渡し、ランチャーはその行に答える `command` イベントの `id` に返します（`id` のない行は `null`）。画面は、自分のコマンドへの答えを、ほかの画面やランチャーの標準入力のコマンドへの答えと見分けるのに使います。サーバーは `id` を読みません。レスポンスの `{run_id, command}` のコマンドにも `id` が入ります。そのような数でない `id` は 400 `invalid-field` です。
 
-特定の実行にコマンドを送るには、**`instance` と `run_id` の両方を指定**します（`api/run`、`api/session`、または WebSocket の `hello` で得た空でない文字列）。プロトコル v4 では互換性のため両方省略（サーバーが処理した時点の実行を対象にする動作）をそのまま維持しますが、**新規クライアント・AI エージェント・CI 自動化では常に `instance` と `run_id` の両方を指定してください**。サーバーはランチャーへ書く直前に両方をまとめて照合し、一致しない場合、実行がない場合、次の実行を開始中の場合は 409 `session-changed` を返します。2 つの値はランチャーへのコマンドや応答の `command` に含めません。**`run_id` か `instance` の片方だけを送ると 400 `invalid-field` になります**（空文字・`null`・未知のフィールドも同様）。
+**`instance` と `run_id` は両方必須です**（`api/run`、`api/session`、または WebSocket の `hello` で得た空でない文字列）。サーバーはランチャーへ書く直前に両方をまとめて照合し、一致しない場合、実行がない場合、次の実行を開始中の場合は 409 `session-changed` を返します。2 つの値はランチャーへのコマンドや応答の `command` に含めません。欠落・空文字・`null`・未知のフィールドは 400 `invalid-field` になります。
 
 サーバーは、動いている実行のランチャーの標準入力に 1 行で書き、ランチャーの判断を待たずに HTTP 200 を返します。**HTTP 200 はサーバーがランチャーの標準入力へ転送したことの応答であり、ランチャーがコマンドを受理・適用したことを意味しません。**
 
 - 受け付けたかどうかと理由は、WebSocket の `event` メッセージ（`event: "command"`。`accepted`、`message`、`reason`（`accepted: true` のときは常に `null`）、`id`、実行ウィンドウ外でのランチャー側拒否時に付く `asked_run`、受け付けた `step` の `ms` と `at_ms`、受け付けた `run_until` の `at_ms`）として非同期に届きます。コマンドが反映されたことは `time` と `state` のイベントで届きます。
 - **セットアップ完了前の区間**: `POST api/run` が 200 を返した直後は、`launcher_state` が `null` かセットアップ中（`allowed.<cmd>.ok === false`、`reason: "not-set-up"`）のことがあります。`launcher_state.allowed.<cmd>.reason` が `"not-running"` の場合（このときは HTTP 409 `not-running` を即時返却）を除き、`POST api/time` は HTTP 200 を返し、ランチャーがセットアップ完了までコマンドを待機させたうえで `command` イベントを返します。外部クライアントは `launcher_state.allowed.<cmd>.ok === true`（または `phase === "running"` / `holding === true`）を待ってから送るか、非同期の `command` 拒否を扱ってください。
 - **応答待ちの終了と `last_command` の注意**: HTTP 200 の直後に実行が終わった（`session.state === "ended"` または `!session.launcher.running`）場合、ランチャーが `result` の後に終了して `command` イベントが出ないことがあります。`event.id` で応答を待つクライアントは、実行終了やタイムアウトでも待ちを打ち切ってください（[examples/gui_client/time-and-stop.mjs](../../examples/gui_client/time-and-stop.mjs)）。また、`session.last_command` は最後の 1 件しか保持せず同時コマンドで上書きされるため、正確な対応づけには `id` で照合する WebSocket の `command` イベントを使ってください。
-- 対象の指定がないか照合が通った場合に、ランチャーがコマンドを受け取れなければ 409 `not-running` です。実行の終了や開始中、ランチャーの入力が閉じた場合、最後の `state` が `not-running` の場合が該当します。`allowed` にあるほかの理由はすでに変わっていることがあるため、ランチャーがコマンドに答えます。
+- 対象の照合が通った場合に、ランチャーがコマンドを受け取れなければ 409 `not-running` です。実行の終了や開始中、ランチャーの入力が閉じた場合、最後の `state` が `not-running` の場合が該当します。`allowed` にあるほかの理由はすでに変わっていることがあるため、ランチャーがコマンドに答えます。
 - ランチャーが入力を読まないままのときも、リクエストは長くて約 2 秒で返ります（コマンドはランチャーの入力に残ります）。
 - コマンドの意味（一時停止はステップの境目で反映される、ステップ実行は一時停止の間だけ、など）はランチャーのルールです（[docs/simulation-events.md](../../docs/ja/simulation-events.md) の「標準入力のコマンド」）。
 
@@ -263,7 +263,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
 | 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
-| 409 | `session-changed` | `api/stop-session` と対象を指定した `api/time` では、サーバーの識別子か実行が変わった。`api/write` では、指定した実行 ID が動いている実行と違う。操作は送られていない。例 `error-session-changed.json` |
+| 409 | `session-changed` | `api/stop-session`、`api/time`、`api/write`: サーバーの `instance` または現在の `run_id` が対象と一致しない。操作は送られていない。例 `error-session-changed.json` |
 | 409 | `config-changed` | `POST api/config`: ファイルの中身がもう `stamp` でない、または新しいファイル（`stamp` が `null`）がすでにある |
 | 409 | `config-busy` | `POST api/config`: ファイルを置き換えられなかった（理由はメッセージに） |
 | 409 | `variables-not-ready` | `api/write`: 変数の機能の状態が `ready` でない（文言に、要約の `variables.reason`） |
@@ -286,7 +286,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 504 | `write-timeout` | `api/write`: `limits.write_timeout_s` 以内に Control Server の応答または全対象 ECU のキュー投入が完了しなかった（操作番号の確定後は `detail` に `{operation, state: "sent"}`）。反映される可能性がある（送り直さない） |
 
 - `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
-- `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`run_id`、`instance`（`run_id` と `instance` の片方だけの指定を含む）、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
+- `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
 - `unsupported` の対象: `control-server` を持たないのに `api/write` を送った。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
 
 例のファイルは次のとおりです。ほかのコードは、GUI サーバーのテストの中で確認します。
@@ -352,7 +352,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | `dropped` | `{run_id, reason, log, at_least, events}`。この画面に送らなかったものの数（`stream_seq` の対象外） | `ws-dropped.json`、`ws-slow-client.json` |
 | `resync` | `{reason, message}`。画面の受信が遅く、落とせない通知まであふれた。すぐ後に `hello` から送り直す | `ws-resync.json` |
 | `variables` | `{stream_seq, run_id, variables}`。その実行の変数の機能の状態か一覧（要約の `variables` と同じ形） | `ws-variables.json`、`ws-variables-failed.json` |
-| `values` | `{id, watch_id, run_id, sim_ms, paused, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
+| `values` | `{watch_id, run_id, sim_ms, paused, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`。書き込みの結果が変わった（下の「ECU の変数」）。全部の接続へ送り、落とさない | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`。ECU が変数を使っているかが変わった（下の「ECU の変数」）。全部の接続へ送る | `ws-availability.json`（下の「利用状態」） |
 
@@ -362,7 +362,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 - 実行が終わったとき（`launcher.running` が `false`、`state` が `ended`。ランチャーの最後のイベントの後）。
 - ランチャーが何も書かなくなったとき（`launcher.silent_s` が変わったとき）と、また書き始めたとき。
 
-`variables` を送るのは、実行が始まった直後（その `session` の通知のすぐ後）と、変わったときです。WebSocket ストリームの順序付きの通知はすべてサーバーの `instance` 内で単調増加する `stream_seq` を持ち、`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`error` がチャネルごとの別々の revision カウンタなしに 1 つの全順序を共有します。**再送中の `stream_seq` 順序（`hello` → 再送 → `synced`）**: `hello.stream_seq` は現在のサーバー先頭位置である一方、`hello` と `synced` の間に再送される `event` は当時の過去の `stream_seq`（再送内では単調増加するが、`hello.stream_seq` より小さいことが多い）を持ちます。ライブ配信の単調増加は `synced.stream_seq`（`>= hello.stream_seq`）から再開するため、再送中の `event` を `stream_seq < hello.stream_seq` を理由に捨ててはいけません。`dropped`、`resync`、および遅延サンプリングの `values` は `stream_seq` の対象外です（`values` は `{id, watch_id, run_id}` を持ちます）。後の完全な変数要約には現在の利用状態が入り、差分は指定した participant だけを置き換えます。
+`variables` を送るのは、実行が始まった直後（その `session` の通知のすぐ後）と、変わったときです。WebSocket ストリームの順序付きの通知はすべてサーバーの `instance` 内で単調増加する `stream_seq` を持ち、`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`error` がチャネルごとの別々の revision カウンタなしに 1 つの全順序を共有します。**再送中の `stream_seq` 順序（`hello` → 再送 → `synced`）**: `hello.stream_seq` は現在のサーバー先頭位置である一方、`hello` と `synced` の間に再送される `event` は当時の過去の `stream_seq`（再送内では単調増加するが、`hello.stream_seq` より小さいことが多い）を持ちます。ライブ配信の単調増加は `synced.stream_seq`（`>= hello.stream_seq`）から再開するため、再送中の `event` を `stream_seq < hello.stream_seq` を理由に捨ててはいけません。`dropped`、`resync`、および遅延サンプリングの `values` は `stream_seq` の対象外です（`values` は `{watch_id, run_id}` を持ちます）。後の完全な変数要約には現在の利用状態が入り、差分は指定した participant だけを置き換えます。
 
 `dropped` のフィールドは次のとおりです（`ws-slow-client.json` の数は例）。画面は、その source のログのその位置に「ここで N 行が落ちた」を表示します。
 
@@ -422,7 +422,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 |---|---|
 | `id` | 実行の識別子（`"<instance>-<n>"` 形式の不透明な文字列。サーバーで始めた実行ごとに付与。同値比較のみに使用） |
 | `run_t0_ms` | 実行が始まった時点のランチャーの基準 `t_ms`（cold 実行では `0`） |
-| `file`、`disable`、`manual`、`speed`、`start_paused` | 始めたときの指定 |
+| `file`、`speed` | 構成ファイルと開始時に指定した速度（`disable`、`manual`、`start_paused` などの開始条件は `intent` に入る） |
 | `started_at`、`ended_at` | 時刻（UTC、ISO 8601）。`ended_at` は終わるまで `null` |
 | `state` | `running` か `ended` |
 | `launcher` | `{pid, running, exit_code, signal, silent_s, mode, process_alive}` |
@@ -444,14 +444,14 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 | `log` | source ごとの `{kept, dropped}`: サーバーが覚えている行の数と、落とした行の数 |
 | `problems`、`problems_omitted` | サーバーの通知（`error` と同じ `{code, message, detail}`）を起きた順に並べたものと、上限を超えて覚えていない数 |
 | `scenario` | シナリオの実行（`api/run` の `scenario`）の経過。シナリオのない実行では `null`（下の「シナリオ」） |
-| `timeline_url` | サーバーがその実行の時間の軸のファイルを配る先（`api/timeline/<run_id>`）の任意のトップレベルフィールド。時間の軸を記録して終わった実行で設定され、シナリオ実行（`scenario.timeline_url` と同じ値）と、`record`・`record_events: true`・`record_can: true` つき手動実行の両方で使える。利用可能になる前では省略 |
-| `intent` | この実行を開始したときの任意の条件（`variant`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms` など）。`scenario` は GUI API のルート相対パスで保持するため、`{"file": session.file, ...session.intent}` をそのまま `POST api/run` へ渡して再実行できる。旧サーバーでは省略または `null` |
+| `timeline_url` | サーバーがその実行の時間の軸のファイルを配る先（`api/timeline/<run_id>`）のトップレベルフィールド。時間の軸を記録して終わった実行（シナリオ実行および `record`・`record_events: true`・`record_can: true` つき手動実行）で設定され、利用可能になる前や時間の軸のない実行では `null` |
+| `intent` | この実行を開始したときの条件（未指定なら `{}`。`variant`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms` など）。`scenario` は GUI API のルート相対パスで保持するため、`{"file": session.file, ...session.intent}` をそのまま `POST api/run` へ渡して再実行できる |
 
 フィールドごとの補足です。
 
-- **始めたときの指定**: `manual` は `api/run` で指定したものだけです（設定ファイルの `manual: true` は `check` にあります）。`speed` の `null` は設定ファイルのままで、いまの速度は `launcher_state.speed` です。
+- **始めたときの指定**: `intent.manual` は `api/run` で指定したものだけです（設定ファイルの `manual: true` は `check` にあります）。`speed` の `null` は設定ファイルのままで、いまの速度は `launcher_state.speed` です。
 - **`state`**: `ended` は、実行が終わり、その出力を読み終えた（または `output-left-open` で打ち切った）状態です。1 回ごとの（`cold`）実行では、プロセス終了から出力読了までの間（長くて 2 秒）、`api/session` で `launcher.running: false` と `running` が見えることがあります。常駐（`hot`）実行では、次の実行に備えてプロセスが生き残る場合、`launcher.running: false` とともに `launcher.process_alive: true` のまま `ended` になります。
-- **`launcher`**: `running` はこの実行がランチャー上でまだ継続中かを示し、止められるかどうかはこれで決めます（常駐ランチャーが次の実行のため生き残る場合でも、実行が終われば `false` になります）。`mode` は常駐の `"hot"` か 1 回ごとの `"cold"`、`process_alive` はランチャープロセス自体が生きているかを示します（旧サーバーでは `mode` と `process_alive` は省略されます）。終わったら `exit_code` が入ります（シグナルで終わったら `null` で、`signal` にその番号。POSIX だけ）。`silent_s` は、動いているランチャーが何も書かない秒数です（`--silent-after` を超えたときだけ、その倍数ごとに更新。書けば `null`）。
+- **`launcher`**: `running` はこの実行がランチャー上でまだ継続中かを示し、止められるかどうかはこれで決めます（常駐ランチャーが次の実行のため生き残る場合でも、実行が終われば `false` になります）。`mode` は常駐の `"hot"` か 1 回ごとの `"cold"`、`process_alive` はランチャープロセス自体が生きているかを示します。終わったら `exit_code` が入ります（シグナルで終わったら `null` で、`signal` にその番号。POSIX だけ）。`silent_s` は、動いているランチャーが何も書かない秒数です（`--silent-after` を超えたときだけ、その倍数ごとに更新。書けば `null`）。
 - **`time`**: 仮想時間 `sim_ms`、実際の速度 `actual_speed`、遅れの数 `late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` です。途中から開いた画面も、これで今の時刻がわかります。一時停止しているか、その時刻、指定の速度は、`launcher_state` にあります（`paused`、`paused_at_ms`、`speed`）。一時停止している間、`time` は止まる前のものでありえます（ランチャーが次に見るまで `sim_ms` が前の時刻、`actual_speed` と `late_ms` が止まる前の値）。
 - **`check`**: participant の `required`、`enabled`、`variables` を含みます。
 - **`last_command`**: `seq`、`command`、`source`、`accepted`、`message`、`reason`、`id`、受け付けた `step` の `ms` と `at_ms`、受け付けた `run_until` の `at_ms` です（`event`、`t_ms`、`run`、`asked_run` は `last_command` から除かれますが、ランチャー側拒否の WebSocket `command` イベントには `asked_run` が含まれます）。`seq` で、新しいレスポンスか、前と同じレスポンスかがわかります。`last_command` は最後の 1 件だけを保持し、同時のコマンドでは上書きされます。`state` より前のランチャーは `reason` と `id` を書きません。
@@ -577,7 +577,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - 接続が切断されると、その接続の watch は全部なくなります（再接続したら送り直します）。
 - watch は実行をまたいで続きます。実行がないとき、変数の状態が `ready` と `ended` のどちらでもないとき、いまの実行にない変数（その分だけ）には、何も届きません。いまの実行にない名前を挙げてもエラーではありません（実行の前に watch できます）。
 
-サーバーは `{"type": "values", "id", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}` を送ります。
+サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}` を送ります。
 
 **いつ届くか**
 
@@ -631,12 +631,12 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 | フィールド | 内容 |
 |---|---|
 | `run_id`（必須） | 書き込みを向ける実行の id（要約の `id`） |
-| `instance`（任意） | `api/app`・`hello`・`api/run` のサーバー `instance`。指定されて一致しなければ 409 `session-changed` |
+| `instance`（必須） | `api/app`・`hello`・`api/run` のサーバー `instance`。一致しなければ 409 `session-changed` |
 | `writes` | 変数の型に合わせた値。1 回のリクエストは `limits.writes_per_request`（256）個まで |
 | `at_ms` | 反映する仮想時間（0 から `limits.write_at_ms_max`）。省くと次のステップ |
 | `late` | 届いたときにその時刻のステップがもう実行されていたときの扱い: `reject`（既定）か `apply` |
 
-- **`run_id` と `instance`**: 送られた `instance` が現在のサーバーの `instance` と違うとき、または `run_id` が動いている実行の id と違えば、409 `session-changed` で拒否し、何も書きません。空文字列や文字列でない `instance` は 400 `invalid-field` です。ある実行やサーバープロセスを見ながら送った書き込みが、切り替わり後に誤って書かれないようにするためです。拒否されたら、いまの実行の変数を見てから書き直します。
+- **`run_id` と `instance`**: 両方必須です（欠落・空文字列・非文字列は 400 `invalid-field`）。`instance` が現在のサーバーの `instance` と違うとき、または `run_id` が動いている実行の id と違えば、409 `session-changed` で拒否し、何も書きません。ある実行やサーバープロセスを見ながら送った書き込みが、切り替わり後に誤って書かれないようにするためです。拒否されたら、いまの実行の変数を見てから書き直します。
 - **`writes` の値**: `bool` は `true` / `false`、`integer` は整数（整数値の実数も可）、`real` は有限の数、`enum` は項目の値（数）か項目の名前（文字列）です。`min` と `max` があれば、その範囲（両端を含む）にします。
 - サーバーは、変数の一覧と照合して、合わないものを 400 で拒否します（`invalid-field`、`unknown-variable`、`not-writable`）。1 つでも合わなければ、全部を送りません。
 - **`at_ms`**: その時刻以後に始まる最初のステップで反映されます。
@@ -723,7 +723,7 @@ participant ごとの `state` は次のとおりです。
 - 手順の指摘（`scenario-failed` など）は、シナリオの `file` と `line` を持つ `finding` です。
 - シナリオで止まった実行の結果の `simulation` は `ended` です（結果の `scenario` があることで、participant が止めた `ended` と区別します）。
 
-要約の `scenario` は `{file, name, case, params, step_count, steps, steps_omitted, status, over_at_ms, timeline_url, handed_over}` です。途中から開いた画面も、これで手順の表を作れます。
+要約の `scenario` は `{file, name, case, params, step_count, steps, steps_omitted, status, over_at_ms, handed_over}` です。途中から開いた画面も、これで手順の表を作れます。
 
 | フィールド | 内容 |
 |---|---|
@@ -735,7 +735,6 @@ participant ごとの `state` は次のとおりです。
 | `steps_omitted` | 1000 手順を超えた数 |
 | `status`、`over_at_ms` | 結果の `scenario` から（結果が来るまで `null`、引き継ぎ時は `state` から設定） |
 | `handed_over` | シナリオが通って手動操作へ引き継いだときだけ `true`。それ以外（通常停止、失敗、未完了、異常終了）では `false` |
-| `timeline_url` | サーバーがその実行の時間の軸のファイルを配る所（`api/timeline/<run_id>`）。実行が終わるまでと、ファイルのない実行（下）では `null` |
 
 - `steps[]` のフィールドはイベントと同じです。`text` と `message` は 1000 文字で切ります。
 - 結果が来たら、`steps` は結果の手順（`not_run` を含む）になります。
@@ -744,7 +743,7 @@ participant ごとの `state` は次のとおりです。
 
 サーバーはシナリオつきの実行のすべてに `--timeline <ファイル>` を付け、`record` に 1 つ以上の記録対象信号を指定したか `record_events: true` または `record_can: true` を指定した手動実行（`scenario` 省略）にも `--timeline <ファイル>` を付けます。ファイルはサーバーの一時ディレクトリに置きます。実行の結果の `result.scenario.timeline`（シナリオ実行）またはトップレベルの `result.timeline`（手動実行）と、ランチャーの `log` の行 `timeline: <ファイル>` が、そのファイルを指します（[docs/ja/simulation-run.md](../../docs/ja/simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する」）。
 
-- 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（シナリオ実行では `scenario.timeline_url` も同じ値になります）。
+- 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（それまでや時間の軸のない実行では `null`）。
 - `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。
 - サーバーは、ファイルを書いた直近 `--keep-runs` 件（既定 4 件）の実行のファイルを残します。上限を超えると終了直後の run 以外から過去の成功 run を失敗 run より先に削除し、サーバー停止時に全部を消します。
 - ファイルを図にするページは、トークンなしで `timeline/` に配ります（`timeline/`、`timeline/timeline.html`、`timeline/page.js`、`timeline/vehicle-sil-timeline.js`。最後のものは要素 `<vehicle-sil-timeline>` で、サーバーの画面も読めます）。`Host` の確かめとヘッダーは、画面のファイルと同じです。ページは、画面と同じ所からトークンを読み（URL の `#token=`、なければタブの sessionStorage の、`takeToken` と同じ鍵）、`Authorization: Bearer` で送ります。開くときは `timeline/?src=/api/timeline/<run_id>` です。

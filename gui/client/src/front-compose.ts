@@ -151,7 +151,7 @@ export function statusOf(s: Snapshot, initialFile: string | null): Omit<FrontSta
  */
 export function simMsOf(session: SessionView | null): number | null {
   if (!session) return null;
-  const sim = session.time?.simMs ?? session.simMs;
+  const sim = session.time?.simMs ?? null;
   const state = session.launcherState;
   const stands = state?.paused === true ? state.paused_at_ms : null;
   if (stands === null || stands === undefined) return sim;

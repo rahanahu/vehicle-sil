@@ -12,7 +12,7 @@ from .base import (
     DEFAULT_PERIOD_MS_MAX,
     DEFAULT_PERIOD_MS_MIN,
     DEFAULT_WATCH_VARIABLES,
-    ExactLiteral4,
+    ExactLiteral5,
     ExactLiteralFalse,
     FiniteFloat,
     NonEmptyStr,
@@ -102,7 +102,7 @@ class ReplayInfo(ContractModel):
 
 class WsHelloMessage(ContractModel):
     type: Literal["hello"]
-    vehicle_sil_gui: ExactLiteral4
+    vehicle_sil_gui: ExactLiteral5
     version: NonEmptyStr
     instance: NonEmptyStr
     stream_seq: NonNegInt
@@ -159,7 +159,6 @@ class PeerValuesSnapshot(ContractModel):
 
 class WsValuesMessage(ContractModel):
     type: Literal["values"]
-    id: CommandId
     watch_id: CommandId
     run_id: NonEmptyStr
     sim_ms: StrictInt | None
@@ -230,7 +229,7 @@ WS_CLIENT_MESSAGE_ADAPTER: TypeAdapter[WsClientMessage] = TypeAdapter(WsClientMe
 
 
 class CliReadyMessage(ContractModel):
-    vehicle_sil_gui: ExactLiteral4
+    vehicle_sil_gui: ExactLiteral5
     url: NonEmptyStr
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
     pid: Annotated[StrictInt, Field(ge=1)]

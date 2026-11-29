@@ -26,11 +26,29 @@ export async function startRun(
   expect(response.status(), await response.text()).toBe(200);
 }
 
+/** サーバーのいまの `{ instance, run_id }` を読む（実行中であること）。 */
+export async function currentTarget(
+  page: Page,
+  target: Target,
+): Promise<{ instance: string; run_id: string }> {
+  const current = await page.request.get(new URL('api/session', target.base).href, {
+    headers: { Authorization: `Bearer ${target.token}` },
+  });
+  expect(current.status()).toBe(200);
+  const body = (await current.json()) as {
+    instance: string;
+    session: { id: string } | null;
+  };
+  expect(body.session).not.toBeNull();
+  return { instance: body.instance, run_id: body.session!.id };
+}
+
 /** 画面を通さずに時刻の命令を送る。 */
 export async function timeCommand(page: Page, target: Target, command: string): Promise<void> {
+  const runTarget = await currentTarget(page, target);
   const response = await page.request.post(new URL('api/time', target.base).href, {
     headers: headers(target),
-    data: { command },
+    data: { ...runTarget, command },
   });
   expect(response.status(), await response.text()).toBe(200);
 }

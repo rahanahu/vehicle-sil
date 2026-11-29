@@ -11,6 +11,7 @@ import { BATCH_MS } from './connection';
 import { isHolding } from './session-state';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
+import { alreadyRunning, defaultRuntime, serverAllowed } from './testing/front-harness';
 import { httpExamples } from './testing/protocol-examples';
 import { BoundVariable, DROPPED_MESSAGE, VariableBinding } from './variable-binding';
 import { VariableRef } from './variables';
@@ -25,6 +26,7 @@ const variable = (name: string, fields: object) => ({
   role: 'input',
   writable: true,
   builtin: false,
+  availability: 'active',
   unit: '',
   min: null,
   max: null,
@@ -56,6 +58,7 @@ const variables = (state = 'ready', connected = true, more: object = {}) => ({
   peers_omitted: 0,
   variables_omitted: 0,
   operations: [],
+  operations_from_seq: 0,
   ...more,
 });
 
@@ -86,14 +89,27 @@ const launcherEvent = (seq: number, state: object, session: string | number = '1
 
 const hello = (state = 'ready', id: string | number = '1', session: object = {}) => ({
   type: 'hello',
-  vehicle_sil_gui: 4,
+  vehicle_sil_gui: 5,
   version: '0.1.0',
   instance: 'x',
+  runtime: defaultRuntime,
+  allowed: serverAllowed(1, alreadyRunning),
   session: {
     id: String(id),
     state: 'running',
-    launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+    launcher: {
+      mode: 'cold',
+      pid: 1,
+      running: true,
+      process_alive: true,
+      exit_code: null,
+      signal: null,
+      silent_s: null,
+    },
     stop: 'none',
+    allowed: serverAllowed(1, alreadyRunning),
+    timeline_url: null,
+    intent: {},
     variables: variables(state),
     launcher_state: runningState,
     ...session,
@@ -114,7 +130,6 @@ const values = (
   session: string | number = '1',
 ) => ({
   type: 'values',
-  id: 1,
   watch_id: 1,
   run_id: String(session),
   sim_ms: sampleMs,
@@ -144,9 +159,11 @@ describe('client.variables.bind', () => {
   let http: FakeHttp;
   let client: GuiClient;
   let front: Front;
+  let nextStreamSeq = 1;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    nextStreamSeq = 1;
     fake = new FakeWebSockets();
     http = new FakeHttp();
     front = createFront({
@@ -171,7 +188,26 @@ describe('client.variables.bind', () => {
   const socket = () => fake.sockets[fake.sockets.length - 1];
 
   async function deliver(...messages: unknown[]) {
-    for (const message of messages) socket().send(message);
+    for (const message of messages) {
+      if (message && typeof message === 'object' && !('stream_seq' in message)) {
+        const t = (message as { type?: string }).type;
+        if (
+          t === 'hello' ||
+          t === 'runtime' ||
+          t === 'allowed' ||
+          t === 'event' ||
+          t === 'synced' ||
+          t === 'session' ||
+          t === 'variables' ||
+          t === 'operation' ||
+          t === 'availability'
+        ) {
+          socket().send({ ...(message as object), stream_seq: nextStreamSeq++ });
+          continue;
+        }
+      }
+      socket().send(message);
+    }
     await vi.advanceTimersByTimeAsync(BATCH_MS);
   }
 
@@ -320,19 +356,33 @@ describe('client.variables.bind', () => {
       peers_omitted: 0,
       variables_omitted: 0,
       operations: [],
+      operations_from_seq: 0,
     });
 
-    it('is active without the field (an older server) and for a value it does not know', async () => {
+    it('requires availability on variables frames and falls back to unknown (not active) in lenient reads', async () => {
       const demand = client.variables.bind(ref('engine.demand'));
       expect(demand.state.get().availability).toBe('unknown');
       await deliver(hello(), synced(), told({}));
       expect(demand.state.get().availability).toBe('active');
+      // Standalone variables frame with an invalid availability is rejected by readServerMessage (no 'active' fallback)
       await deliver({
         type: 'variables',
         run_id: '1',
         variables: withAvailability({ 'engine.demand': 'sometimes' }),
       });
-      expect(demand.state.get().availability).toBe('active');
+      expect(client.session.notices.get().length).toBeGreaterThan(0);
+      // Lenient hello.session.variables read degrades an unknown availability to 'unknown', never 'active'
+      await deliver(
+        {
+          ...hello(),
+          session: {
+            ...hello().session,
+            variables: withAvailability({ 'engine.demand': 'sometimes' }),
+          },
+        },
+        synced(),
+      );
+      expect(demand.state.get().availability).toBe('unknown');
       demand.close();
     });
 
@@ -555,7 +605,6 @@ describe('client.variables.bind', () => {
       steps_omitted: 0,
       status: null,
       over_at_ms: null,
-      timeline_url: null,
     };
     const playing =
       'this run plays a scenario, and until it ends only the scenario writes variables';
@@ -971,7 +1020,15 @@ describe('client.variables.bind', () => {
         hello('ended', 1, {
           state: 'ended',
           phase: 'ended',
-          launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
           launcher_state: { ...runningState, phase: 'ended' },
         }),
         synced(1),
@@ -1103,7 +1160,15 @@ describe('client.variables.bind', () => {
         hello('ended', 1, {
           state: 'ended',
           phase: 'ended',
-          launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
           launcher_state: { ...runningState, phase: 'ended' },
           result: {
             vehicle_sil_run: 2,
@@ -1146,8 +1211,19 @@ describe('client.variables.bind', () => {
             id: '2',
             state: 'running',
             phase: 'running',
-            launcher: { pid: 2, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 2,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(2, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: runningState,
           },
         },
@@ -1371,9 +1447,11 @@ describe('client.variables.bind', () => {
         { type: 'resync' },
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
+          allowed: serverAllowed(1, alreadyRunning),
           session: null,
           replay: null,
         },
@@ -1517,8 +1595,19 @@ describe('client.variables.bind', () => {
             id: '3',
             state: 'running',
             phase: 'running',
-            launcher: { pid: 3, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 3,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(3, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: runningState,
           },
         },
@@ -1578,8 +1667,19 @@ describe('client.variables.bind', () => {
             id: '3',
             state: 'running',
             phase: 'running',
-            launcher: { pid: 3, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 3,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(3, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: { ...runningState, paused: true },
           },
         },
@@ -1655,8 +1755,19 @@ describe('client.variables.bind', () => {
             id: '2',
             state: 'running',
             phase: 'running',
-            launcher: { pid: 2, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 2,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(2, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: runningState,
           },
         },
@@ -1754,14 +1865,27 @@ describe('client.variables.bind', () => {
       await deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
+          allowed: serverAllowed(1, alreadyRunning),
           session: {
             id: '1',
             state: 'running',
-            launcher: { pid: 1, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 1,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(1, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: runningState,
           },
           replay: null,
@@ -1781,8 +1905,19 @@ describe('client.variables.bind', () => {
         id,
         state: 'running',
         phase: 'running',
-        launcher: { pid: Number(id), running: true, exit_code: null, signal: null, silent_s: null },
+        launcher: {
+          mode: 'cold',
+          pid: Number(id),
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
         stop: 'none',
+        allowed: serverAllowed(Number(id), alreadyRunning),
+        timeline_url: null,
+        intent: {},
         launcher_state: runningState,
       });
 
@@ -1880,8 +2015,19 @@ describe('client.variables.bind', () => {
             id: '2',
             state: 'running',
             phase: 'running',
-            launcher: { pid: 2, running: true, exit_code: null, signal: null, silent_s: null },
+            launcher: {
+              mode: 'cold',
+              pid: 2,
+              running: true,
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
             stop: 'none',
+            allowed: serverAllowed(2, alreadyRunning),
+            timeline_url: null,
+            intent: {},
             launcher_state: runningState,
           },
         },
@@ -1946,8 +2092,19 @@ describe('client.variables.bind', () => {
         id,
         state: 'running',
         phase: 'running',
-        launcher: { pid: Number(id), running: true, exit_code: null, signal: null, silent_s: null },
+        launcher: {
+          mode: 'cold',
+          pid: Number(id),
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
         stop: 'none',
+        allowed: serverAllowed(Number(id), alreadyRunning),
+        timeline_url: null,
+        intent: {},
         launcher_state: runningState,
       });
 
@@ -1975,7 +2132,15 @@ describe('client.variables.bind', () => {
         hello('ended', 3, {
           state: 'ended',
           phase: 'ended',
-          launcher: { pid: 3, running: false, exit_code: 0, signal: null, silent_s: null },
+          launcher: {
+            mode: 'cold',
+            pid: 3,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
           launcher_state: { ...runningState, phase: 'ended' },
           variables: variables('ended', true, {
             operations: [

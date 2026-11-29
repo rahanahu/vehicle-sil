@@ -9,7 +9,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr
 from .base import (
     AtMs,
     ContractModel,
-    ExactLiteral4,
+    ExactLiteral5,
     FiniteFloat,
     NonEmptyStr,
     NonNegInt,
@@ -64,7 +64,7 @@ class ServerLimits(ContractModel):
 
 
 class AppResponse(ContractModel):
-    vehicle_sil_gui: ExactLiteral4
+    vehicle_sil_gui: ExactLiteral5
     version: NonEmptyStr
     instance: NonEmptyStr
     root: StrictStr

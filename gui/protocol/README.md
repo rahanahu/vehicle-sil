@@ -17,7 +17,7 @@ The public specification of the HTTP and WebSocket API of the GUI server (`gui/s
 
 ## Versioning and compatibility
 
-The API version is `vehicle_sil_gui` (currently 4). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
+The API version is `vehicle_sil_gui` (currently 5). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
 
 | Change | Version | What a reader does |
 |---|---|---|
@@ -177,13 +177,13 @@ The response is `{file, stamp}`, with the stamp of the saved content. A save tak
 
 ### Run targeting (`instance` and `run_id`)
 
-Obtain `instance` from `GET api/app`, `GET api/session`, `POST api/run`, or WebSocket `hello`, and `run_id` from `POST api/run`, `GET api/session` (`session.id`), or WebSocket `hello` / `session` / `event`. The three run-scoped POST endpoints differ in how they check these fields:
+Obtain `instance` from `GET api/app`, `GET api/session`, `POST api/run`, or WebSocket `hello`, and `run_id` from `POST api/run`, `GET api/session` (`session.id`), or WebSocket `hello` / `session` / `event`. All three run-scoped POST endpoints require both fields uniformly:
 
 | Endpoint | `run_id` and `instance` rule | On mismatch |
 |---|---|---|
 | `POST api/stop-session` | Both `run_id` and `instance` are **required** (`400 invalid-field` if either is missing or empty) | `409 session-changed` (nothing stopped) |
-| `POST api/time` | **Both or neither**: Protocol v4 preserves omitting both unchanged for compatibility (targeting whichever run is current), but new clients, AI agents, and CI automation should always send both `instance` and `run_id`. Sending only one returns `400 invalid-field` | `409 session-changed` (nothing sent) |
-| `POST api/write` | `run_id` is **required**; `instance` is **optional** (checked if present; empty/non-string returns `400 invalid-field`) | `409 session-changed` (nothing written) |
+| `POST api/time` | Both `run_id` and `instance` are **required** (`400 invalid-field` if either is missing or empty) | `409 session-changed` (nothing sent) |
+| `POST api/write` | Both `run_id` and `instance` are **required** (`400 invalid-field` if either is missing or empty) | `409 session-changed` (nothing written) |
 
 ### Stop (`api/stop-session`)
 
@@ -203,9 +203,9 @@ To stop a run, use `POST api/stop-session` with `{"run_id": <string>, "instance"
 
 ### Time commands (`api/time`)
 
-Machine-readable contracts: `openapi.yaml` (all 17 `/api/*` HTTP endpoints, including `POST /api/time` with `run_id` ↔ `instance` `dependentRequired`, `TimeCommandAck`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
+Machine-readable contracts: `openapi.yaml` (all 17 `/api/*` HTTP endpoints, including `POST /api/time` with required `run_id` and `instance`, `TimeCommandAck`, and `ErrorResponse`) and `schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event), alongside `schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, and `schemas/cli-json.schema.json`. All schemas are generated offline from `gui/server/src/vehicle_sil_gui/contracts/` and `server.route_specs()` into `build/gui-protocol/` without starting a server (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
 
-The body is one of the following commands, with the optional fields described below.
+The body is one of the following commands, together with required `instance` and `run_id` and the optional `id` field described below.
 
 | Body | Range |
 |---|---|
@@ -217,14 +217,14 @@ The body is one of the following commands, with the optional fields described be
 
 Each body may also have `"id"`, a whole number from 0 to 2^53. The server passes it to the launcher in the command line, and the launcher returns it as `id` in the `command` event that answers that line (`null` when the line had none). A screen uses it to tell the answer to its own command from the answers to the commands of other screens or of the launcher's stdin; the server does not read it. The response carries `{run_id, command}` with its `id`. An `id` that is not such a number gives 400 `invalid-field`.
 
-To target a specific run, **include both `instance` and `run_id`** (non-empty strings from `api/run`, `api/session`, or WebSocket `hello`). Protocol v4 preserves omitting both `run_id` and `instance` unchanged for compatibility (targeting whichever run is current when the server handles the request), but **new clients, AI agents, and CI automation should always send both `instance` and `run_id`**. The server checks both fields together before writing to the launcher; a mismatch, an absent run, or a run being replaced returns 409 `session-changed`. Neither field is passed to the launcher or included in the response's `command`. **Sending only one of `run_id` or `instance` returns 400 `invalid-field`** (as does an empty, null, or unknown field).
+**Both `instance` and `run_id` are required** (non-empty strings from `api/run`, `api/session`, or WebSocket `hello`). The server checks both fields together before writing to the launcher; a mismatch, an absent run, or a run being replaced returns 409 `session-changed`. Neither field is passed to the launcher or included in the response's `command`. Missing, empty, null, or unknown fields return 400 `invalid-field`.
 
 The server writes the command as one line to the stdin of the running run's launcher and returns HTTP 200 immediately without waiting for the launcher's decision. **HTTP 200 acknowledges forwarding to launcher stdin only—not that the launcher accepted or applied the command.**
 
 - Whether the command was accepted, and why not, arrives asynchronously in the launcher's WebSocket `event` message (`event: "command"` with `accepted`, `message`, `reason` (always `null` when `accepted` is `true`), `id`, optional `asked_run` on launcher-level refusals outside a run window, `ms` and `at_ms` for an accepted `step`, and `at_ms` for an accepted `run_until`). The `time` and `state` events show that the command took effect.
 - **Pre-setup window**: immediately after `POST api/run` returns 200, `launcher_state` may still be `null` or in setup (`allowed.<cmd>.ok === false`, `reason: "not-set-up"`). Except when `launcher_state.allowed.<cmd>.reason` is `"not-running"` (which returns HTTP 409 `not-running` immediately), `POST api/time` returns HTTP 200 and the launcher queues commands until setup finishes, then emits `command` events. External callers should wait for `launcher_state.allowed.<cmd>.ok === true` (or `phase === "running"` / `holding === true`) before sending commands, or handle async `command` refusals.
 - **Correlation termination and `last_command`**: if a run ends (`session.state === "ended"` or `!session.launcher.running`) right after HTTP 200, the launcher may exit after `result` without ever emitting a `command` event. Clients waiting on a WebSocket `command` event matching `event.id` must abort the wait when the run ends or on a timeout (see [examples/gui_client/time-and-stop.mjs](../../examples/gui_client/time-and-stop.mjs)). Prefer streaming WebSocket `command` events matched by `id` over polling `session.last_command`, because `last_command` keeps only the latest single command and overwrites earlier answers under concurrent commands.
-- If the request has no target or its target matches, but the launcher cannot take a command, the response is 409 `not-running`. This includes a run that ended or is starting, closed launcher input, and a launcher state of `not-running`. The server lets the launcher answer for any other reason in `allowed`, since it may have changed.
+- If the target matches, but the launcher cannot take a command, the response is 409 `not-running`. This includes a run that ended or is starting, closed launcher input, and a launcher state of `not-running`. The server lets the launcher answer for any other reason in `allowed`, since it may have changed.
 - Even if the launcher never reads its input, the request returns within about 2 seconds (the command stays in the launcher's input).
 - What the commands mean (a pause takes effect at a step boundary, stepping works only while paused and so on) is defined by the launcher (see "Stdin commands (`run --stdin-commands`)" in [docs/simulation-events.md](../../docs/simulation-events.md#stdin-commands-run---stdin-commands)).
 
@@ -263,7 +263,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 409 | `not-running` | `api/time`, `api/write`: no run is running |
 | 409 | `launcher-unsupported` | Reserved in the error code schema for launcher capability mismatches (same-version launchers support all standard `api/check` and `api/run` options) |
 | 409 | `scenario-running` | `api/write`: the running run is running a scenario before handover (not written, so that the scenario result does not change). Example: `error-scenario-running.json` |
-| 409 | `session-changed` | `api/stop-session` and targeted `api/time`: the server instance or current run changed. `api/write`: the requested run ID differs from the running run. No operation was sent. Example: `error-session-changed.json` |
+| 409 | `session-changed` | `api/stop-session`, `api/time`, and `api/write`: the server `instance` or current `run_id` does not match the targeted run. No operation was sent. Example: `error-session-changed.json` |
 | 409 | `config-changed` | `POST api/config`: the file's content no longer has `stamp`, or a new file (`stamp` `null`) is there already |
 | 409 | `config-busy` | `POST api/config`: the file could not be replaced (the message says why) |
 | 409 | `variables-not-ready` | `api/write`: the variable feature is not `ready` (the message includes `variables.reason` of the summary) |
@@ -286,7 +286,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 504 | `write-timeout` | `api/write`: the Control Server or target ECUs did not queue the write within `limits.write_timeout_s` (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`). It may still take effect (do not resend) |
 
 - `api/check` and `api/run` take the same fields: `file`, `$schema`, `vehicle_sil_run_request`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `variant`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms` and `late_tolerance_ms`. With `text`, `api/check` takes only `file`, `$schema`, `vehicle_sil_run_request`, `variant`, `strict` and `text`. `api/describe` takes `file` and `variant`. `POST api/config` takes `file`, `text` and `stamp` (`stamp` is required, and may be `null`). `api/connections` takes `file` and `network`. Any other field (a misspelled one, or a key of the launcher's side) and any `null` give 400 `invalid-field`, and the message names every unknown field and the fields the request takes, so that a field is never ignored without notice.
-- Fields covered by `invalid-field`: `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario` (also `"pause"` without `scenario` or together with `stop_at_ms`), `record`, `record_after_fail_ms`, `record_events`, `record_can`, `variant`, `params`, `enable`, `strict`, `connect`, `time_policy`, `network`, `force`, `disable`, `manual` (also the same name twice), `command`, `ms`, `at_ms`, `value`, `id`, `run_id` and `instance` of `api/time` (including sending only one of `run_id` or `instance`), `writes`, `at_ms` and `late` of `api/write`, and values that do not fit the variable's type or range. For a variable value, `detail` holds `{peer, name}`.
+- Fields covered by `invalid-field`: `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario` (also `"pause"` without `scenario` or together with `stop_at_ms`), `record`, `record_after_fail_ms`, `record_events`, `record_can`, `variant`, `params`, `enable`, `strict`, `connect`, `time_policy`, `network`, `force`, `disable`, `manual` (also the same name twice), `command`, `ms`, `at_ms`, `value`, `id`, `run_id` and `instance` of `api/stop-session`, `api/time`, and `api/write`, `writes`, `at_ms` and `late` of `api/write`, and values that do not fit the variable's type or range. For a variable value, `detail` holds `{peer, name}`.
 - Case of `unsupported`: `api/write` sent when the launcher lacks `control-server`. (The server requires `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` when it starts, so `api/time` has no such case.)
 
 The example files. The GUI server's tests check the other codes.
@@ -352,7 +352,7 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `dropped` | `{run_id, reason, log, at_least, events}`. Counts of what was not sent to this screen (outside `stream_seq`) | `ws-dropped.json`, `ws-slow-client.json` |
 | `resync` | `{reason, message}`. The screen receives too slowly, and even notifications that must not be dropped overflowed. Right after this, the server sends everything again from `hello` | `ws-resync.json` |
 | `variables` | `{stream_seq, run_id, variables}`. The state or list of that run's variable feature (same shape as `variables` in the summary) | `ws-variables.json`, `ws-variables-failed.json` |
-| `values` | `{id, watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
+| `values` | `{watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`. The result of a write changed ("ECU variables" below). Sent to every connection, never dropped | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`. Whether the ECUs use their variables changed ("ECU variables" below). Sent to every connection | `ws-availability.json` ("Availability" below) |
 
@@ -362,7 +362,7 @@ The server sends `session` at these times:
 - When a run ends (`launcher.running` is `false` and `state` is `ended`; after the launcher's last event).
 - When the launcher stops writing anything (when `launcher.silent_s` changes), and when it starts writing again.
 
-The server sends `variables` right after a run starts (immediately after that `session` notification) and whenever it changes. Every ordered notification on the WebSocket stream carries a monotonic `stream_seq` within the server `instance`, so `session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation` and `error` share one total order without separate per-channel revision counters. **Replay `stream_seq` ordering (`hello` → replay → `synced`)**: `hello.stream_seq` is the current server head, whereas replayed `event` messages sent between `hello` and `synced` carry their older historical `stream_seq` values (monotonically increasing within the replay, and often lower than `hello.stream_seq`). Live monotonic ordering resumes from `synced.stream_seq` (which is `>= hello.stream_seq`); clients must not discard replayed events for having `stream_seq < hello.stream_seq`. `dropped`, `resync`, and delayed `values` notifications are outside `stream_seq` (`values` carries `{id, watch_id, run_id}`). A later complete variable snapshot includes the current availability; a delta replaces only its named peers.
+The server sends `variables` right after a run starts (immediately after that `session` notification) and whenever it changes. Every ordered notification on the WebSocket stream carries a monotonic `stream_seq` within the server `instance`, so `session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation` and `error` share one total order without separate per-channel revision counters. **Replay `stream_seq` ordering (`hello` → replay → `synced`)**: `hello.stream_seq` is the current server head, whereas replayed `event` messages sent between `hello` and `synced` carry their older historical `stream_seq` values (monotonically increasing within the replay, and often lower than `hello.stream_seq`). Live monotonic ordering resumes from `synced.stream_seq` (which is `>= hello.stream_seq`); clients must not discard replayed events for having `stream_seq < hello.stream_seq`. `dropped`, `resync`, and delayed `values` notifications are outside `stream_seq` (`values` carries `{watch_id, run_id}`). A later complete variable snapshot includes the current availability; a delta replaces only its named peers.
 
 The fields of `dropped` (the numbers in `ws-slow-client.json` are examples). A screen shows "N lines dropped here" at that position in that source's log.
 
@@ -422,7 +422,7 @@ Notifications from the server.
 |---|---|
 | `id` | The run identifier (an opaque string formatted as `"<instance>-<n>"`, one per run started on the server; compare for equality only) |
 | `run_t0_ms` | Baseline launcher `t_ms` at the start of the run (`0` on cold runs) |
-| `file`, `disable`, `manual`, `speed`, `start_paused` | What was requested at the start |
+| `file`, `speed` | Configuration file and requested speed at the start (other start options such as `disable`, `manual`, and `start_paused` live in `intent`) |
 | `started_at`, `ended_at` | Times (UTC, ISO 8601). `ended_at` is `null` until the run ends |
 | `state` | `running` or `ended` |
 | `launcher` | `{pid, running, exit_code, signal, silent_s, mode, process_alive}` |
@@ -444,14 +444,14 @@ Notifications from the server.
 | `log` | `{kept, dropped}` per source: the number of lines the server keeps and the number it dropped |
 | `problems`, `problems_omitted` | The server's notifications (`{code, message, detail}`, as in `error`) in the order they happened, and the number not kept because the limit was exceeded |
 | `scenario` | The progress of the scenario run (`scenario` of `api/run`). `null` for a run without a scenario ("Scenarios" below) |
-| `timeline_url` | Optional top-level URL where the server serves the run's timeline file (`api/timeline/<run_id>`), set once the run ends with a recorded timeline — both for scenario runs (matching `scenario.timeline_url`) and for manual runs with `record`, `record_events: true`, or `record_can: true`. Omitted until available |
-| `intent` | Optional run options used to start this session (such as `variant`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`), with `scenario` preserved as the GUI API root-relative path so clients can re-run via `POST api/run` with `{"file": session.file, ...session.intent}`. Omitted or `null` on older servers |
+| `timeline_url` | Top-level URL where the server serves the run's timeline file (`api/timeline/<run_id>`), set once the run ends with a recorded timeline — both for scenario runs and for manual runs with `record`, `record_events: true`, or `record_can: true`; `null` until available or for runs without a timeline |
+| `intent` | Run options used to start this session (`{}` if none; keys such as `variant`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`), with `scenario` preserved as the GUI API root-relative path so clients can re-run via `POST api/run` with `{"file": session.file, ...session.intent}` |
 
 Notes on the fields:
 
-- **What was requested at the start**: `manual` holds only what `api/run` requested (`manual: true` in the configuration file is in `check`). A `speed` of `null` means no speed was requested; the current speed is `launcher_state.speed`.
+- **What was requested at the start**: `intent.manual` holds only what `api/run` requested (`manual: true` in the configuration file is in `check`). A `speed` of `null` means no speed was requested; the current speed is `launcher_state.speed`.
 - **`state`**: `ended` means the run has finished and its output has been read to the end (or cut off with `output-left-open`). In one-shot (`cold`) mode, `api/session` may show `launcher.running: false` together with `state: running` for up to 2 seconds between process exit and output end; in persistent (`hot`) mode, `ended` arrives with `launcher.running: false` while `launcher.process_alive` stays `true` when the launcher remains ready for the next run.
-- **`launcher`**: `running` tells whether the run is still active on its launcher (decides whether the run can be stopped; turns `false` when the run ends, even when a persistent launcher process stays alive for the next run). `mode` is `"hot"` for a persistent `serve` launcher or `"cold"` for a one-shot launcher, and `process_alive` tells whether the underlying launcher process is still alive (older servers omit `mode` and `process_alive`). When the launcher exits, `exit_code` is set (if it ended by a signal, `null`, with the signal number in `signal`; POSIX only). `silent_s` is the number of seconds a running launcher has written nothing (updated only past `--silent-after`, at each multiple of it; `null` once it writes).
+- **`launcher`**: `running` tells whether the run is still active on its launcher (decides whether the run can be stopped; turns `false` when the run ends, even when a persistent launcher process stays alive for the next run). `mode` is `"hot"` for a persistent `serve` launcher or `"cold"` for a one-shot launcher, and `process_alive` tells whether the underlying launcher process is still alive. When the launcher exits, `exit_code` is set (if it ended by a signal, `null`, with the signal number in `signal`; POSIX only). `silent_s` is the number of seconds a running launcher has written nothing (updated only past `--silent-after`, at each multiple of it; `null` once it writes).
 - **`time`**: virtual time `sim_ms`, actual speed `actual_speed`, and the lateness figures `late_steps`, `max_late_ms`, `slipped_ms` and `late_ms`. A screen opened midway learns the current time from this; whether the run is paused, where, and the speed set, are in `launcher_state` (`paused`, `paused_at_ms`, `speed`). While the run is paused, `time` can be from before the pause (an earlier `sim_ms` for up to one look of the launcher, and the `actual_speed` and `late_ms` from before it).
 - **`check`**: includes `required`, `enabled` and `variables` of each participant.
 - **`last_command`**: `seq`, `command`, `source`, `accepted`, `message`, `reason`, `id`, `ms` and `at_ms` of an accepted `step`, and `at_ms` of an accepted `run_until` (`event`, `t_ms`, `run` and `asked_run` are stripped from `last_command`, though `asked_run` appears on launcher-level refused `command` events over WebSocket). `seq` tells a new answer from the same answer as before. `last_command` keeps only the latest single command and overwrites earlier answers under concurrent commands. A launcher before `state` writes no `reason` and `id`.
@@ -577,7 +577,7 @@ After authentication, a screen sends:
 - When the connection drops, all its watches are gone (send them again after reconnecting).
 - A watch continues across runs. Nothing arrives while there is no run, while the variable state is neither `ready` nor `ended`, or for variables the current run does not have (only for those). Naming a variable the current run does not have is not an error (you can watch before the run).
 
-The server sends `{"type": "values", "id", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}`.
+The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "paused", "peers": {"<peer>": {"sample_ms", "values": {"<name>": <value>}}}}`.
 
 **When values arrive**
 
@@ -631,12 +631,12 @@ When reading does not go well:
 | Field | Contents |
 |---|---|
 | `run_id` (required) | The id of the run to write to (`id` of the summary) |
-| `instance` (optional) | The server `instance` from `api/app`, `hello` or `api/run`; if given and different, returns 409 `session-changed` |
+| `instance` (required) | The server `instance` from `api/app`, `hello` or `api/run`; if different, returns 409 `session-changed` |
 | `writes` | Values that match the variables' types. Up to `limits.writes_per_request` (256) per request |
 | `at_ms` | The virtual time to apply at (0 to `limits.write_at_ms_max`). If omitted, the next step |
 | `late` | What to do if the step for that time has already run when the write arrives: `reject` (default) or `apply` |
 
-- **`run_id` and `instance`**: if `instance` (when sent) differs from the current server's `instance`, or `run_id` differs from the id of the running run, the server rejects the request with 409 `session-changed` and writes nothing. An empty or non-string `instance` is rejected with 400 `invalid-field`. This keeps a write made while looking at one run or server process from being written after a transition. When rejected, look at the variables of the current run before writing again.
+- **`run_id` and `instance`**: both fields are required (missing, empty, or non-string returns 400 `invalid-field`). If `instance` differs from the current server's `instance`, or `run_id` differs from the id of the running run, the server rejects the request with 409 `session-changed` and writes nothing. This keeps a write made while looking at one run or server process from being written after a transition. When rejected, look at the variables of the current run before writing again.
 - **Values in `writes`**: `bool` is `true` / `false`; `integer` an integer (a real with an integral value is accepted); `real` a finite number; `enum` the value of an item (a number) or its name (a string). If `min` and `max` exist, the value must be within them (inclusive).
 - The server checks the writes against the variable list and rejects any that do not fit with 400 (`invalid-field`, `unknown-variable`, `not-writable`). If even one does not fit, none is sent.
 - **`at_ms`**: the write is applied in the first step that starts at or after that time.
@@ -723,7 +723,7 @@ What you can do while a scenario runs:
 - Step findings (`scenario-failed` and others) are `finding`s that have the scenario's `file` and `line`.
 - The `simulation` of the result of a run stopped by a scenario is `ended` (the presence of `scenario` in the result tells it from an `ended` caused by a participant).
 
-`scenario` of the summary is `{file, name, case, params, step_count, steps, steps_omitted, status, over_at_ms, timeline_url, handed_over}`. A screen opened midway can build the step table from it.
+`scenario` of the summary is `{file, name, case, params, step_count, steps, steps_omitted, status, over_at_ms, handed_over}`. A screen opened midway can build the step table from it.
 
 | Field | Contents |
 |---|---|
@@ -735,7 +735,6 @@ What you can do while a scenario runs:
 | `steps_omitted` | Number of steps beyond 1000 |
 | `status`, `over_at_ms` | From `scenario` of the result (`null` until the result arrives, or set on handover from `state`) |
 | `handed_over` | `true` only when the scenario passed and handed over to manual control; `false` otherwise (normal stop, failure, incomplete, or crash) |
-| `timeline_url` | Where the server serves the run's timeline file (`api/timeline/<run_id>`). `null` until the run has ended, and for a run without one (see below) |
 
 - The fields of `steps[]` are the same as in the event. `text` and `message` are cut at 1000 characters.
 - Once the result arrives, `steps` becomes the steps of the result (including `not_run`).
@@ -744,7 +743,7 @@ What you can do while a scenario runs:
 
 The server adds `--timeline <file>` to every run with a scenario, and to every manual run (`scenario` omitted) that requests one or more recorded signals (`record`), virtual-time ECU events (`record_events: true`), or virtual-time CAN frames (`record_can: true`). The file is in a temporary directory of the server. The run's `result.scenario.timeline` (scenario runs) or top-level `result.timeline` (manual runs) and the launcher's `log` line `timeline: <file>` name it (see "Recording a scenario run on a timeline" in [docs/simulation-run.md](../../docs/simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)).
 
-- When the run has ended, the server keeps the file if the launcher wrote a whole one: the file is not empty and the result has no `timeline-write` finding. Then the summary's top-level `timeline_url` is `api/timeline/<run_id>` (and `scenario.timeline_url` is set identically for scenario runs).
+- When the run has ended, the server keeps the file if the launcher wrote a whole one: the file is not empty and the result has no `timeline-write` finding. Then the summary's top-level `timeline_url` is `api/timeline/<run_id>` (`null` until then or for runs without a recorded timeline).
 - `GET api/timeline/<run_id>` returns the file as `application/json`, with `Content-Disposition: inline; filename="<scenario or config stem>.timeline.json"`. It needs the token, as every `api/` request does. A run that has no kept file (a manual run without `record`, `record_events`, or `record_can`, a run that is still running or wrote no whole file, an id the server never gave, a file removed) gets 404 `no-timeline`.
 - The server keeps the files of the last `--keep-runs` runs that wrote one (default 4). When exceeding the limit, it evicts older passing runs ahead of failed ones and never evicts the run that just ended. All of them are removed when the server stops.
 - The page that draws the file is served at `timeline/` without a token (`timeline/`, `timeline/timeline.html`, `timeline/page.js`, and `timeline/vehicle-sil-timeline.js`, the element `<vehicle-sil-timeline>` that screens of the server can load too), with the same `Host` check and headers as the screen's files. It reads the token as the screens do (`#token=` in its URL, else the tab's sessionStorage under the key of `takeToken`) and sends it with `Authorization: Bearer`. Open it as `timeline/?src=/api/timeline/<run_id>`.

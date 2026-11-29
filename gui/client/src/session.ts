@@ -365,7 +365,7 @@ export class SessionFeed implements ClientSession {
         message.type !== 'resync' &&
         message.type !== 'values' &&
         message.type !== 'dropped' &&
-        typeof message.stream_seq === 'number'
+        message.stream_seq !== undefined
       ) {
         if (!replaying && message.stream_seq <= streamSeq) {
           continue;
@@ -383,23 +383,9 @@ export class SessionFeed implements ClientSession {
           const sameRun = !!summary && sameInstance && session?.id === summary.id;
           const deltaResume = sameRun && !resyncing && replay?.after_stream_seq != null;
           resyncing = false;
-          if (typeof message.stream_seq === 'number') {
-            streamSeq = message.stream_seq;
-          } else if (!sameInstance) {
-            streamSeq = summary ? (summary.last_seq ?? 0) : -1;
-          } else if (summary) {
-            streamSeq = deltaResume
-              ? Math.max(streamSeq, summary.last_seq ?? 0)
-              : (summary.last_seq ?? 0);
-          } else {
-            streamSeq = -1;
-          }
-          takeAllowed(message.allowed ?? summary?.allowed ?? null);
-          if (message.runtime !== undefined) {
-            runtimeNow = message.runtime;
-          } else if (!sameInstance) {
-            runtimeNow = null;
-          }
+          streamSeq = message.stream_seq;
+          takeAllowed(message.allowed);
+          runtimeNow = message.runtime;
           const prevId = session?.id ?? null;
           const switchedInstance = instance !== null && instance !== message.instance;
           instance = message.instance;
@@ -459,9 +445,6 @@ export class SessionFeed implements ClientSession {
             session?.id === message.session.id
               ? applySummary(session, message.session)
               : sessionFromSummary(message.session);
-          if (typeof message.stream_seq !== 'number' && message.session.last_seq !== null) {
-            streamSeq = Math.max(streamSeq, message.session.last_seq);
-          }
           if (session.id !== prevId) {
             if (firstSwitchRawIndex < 0) firstSwitchRawIndex = selectedRaw.length;
             lastSwitchRawIndex = selectedRaw.length;
@@ -473,9 +456,6 @@ export class SessionFeed implements ClientSession {
         case 'event':
           if (session?.id === message.run_id) {
             events.push(message.event);
-            if (typeof message.stream_seq !== 'number') {
-              streamSeq = Math.max(streamSeq, message.event.seq);
-            }
             selectedBatch.push(message);
             selectedRaw.push(rawMessage);
           }

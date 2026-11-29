@@ -14,7 +14,7 @@
 // Use a configuration that keeps running until stopped (such as `simulation.live.yaml` or `forever.yaml`).
 // Exit codes: 0 passed, 1 failed, 2 usage error.
 
-const PROTOCOL = 4; // GUI protocol version (`vehicle_sil_gui`)
+const PROTOCOL = 5; // GUI protocol version (`vehicle_sil_gui`)
 const STEP_MS_MAX = 1_000_000_000_000;
 
 function usage(message) {

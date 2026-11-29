@@ -387,8 +387,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       sock.open();
       sock.send({
         type: 'hello',
-        vehicle_sil_gui: 4,
-        version: '0.4.0',
+        vehicle_sil_gui: 5,
+        version: '0.7.0',
         instance: 'inst-1',
         stream_seq: 1,
         session: {
@@ -424,7 +424,9 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       await client.connections({ file: 'connect.yaml', network: 'ETH' });
       await client.run.stop();
       expect(client.time.step(100)).toEqual({ sent: true });
-      // Clear waiting state via a command event so a second time command is emitted
+      const stepId = (recorded.at(-1)?.body as { id?: number } | undefined)?.id ?? null;
+      expect(typeof stepId).toBe('number');
+      // Clear waiting state via a matching command event so a second time command is emitted
       sock.send({
         type: 'event',
         stream_seq: 2,
@@ -439,7 +441,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           reason: null,
           ms: 100,
           at_ms: 100,
-          id: null,
+          id: stepId,
         },
       });
       vi.advanceTimersByTime(100);
@@ -571,8 +573,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       sock.open();
       sock.send({
         type: 'hello',
-        vehicle_sil_gui: 4,
-        version: '0.4.0',
+        vehicle_sil_gui: 5,
+        version: '0.7.0',
         instance: 'inst-1',
         stream_seq: 1,
         session: { ...runningResp.session, id: 'inst-1-1' },

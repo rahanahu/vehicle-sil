@@ -120,10 +120,19 @@ test('saves the writes of a run as a scenario', async ({ page }) => {
   const card = page.getByTestId('recording-card');
   await expect(card.getByTestId('recording-empty')).toBeVisible();
   // 画面を通さずに書く（部品の操作は variables.spec.ts が確かめる）。変数が書ける状態になってから
-  const session = await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+  await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+  const sessionResp0 = (await (
+    await page.request.get(new URL('api/session', target.base).href, {
+      headers: { Authorization: `Bearer ${target.token}` },
+    })
+  ).json()) as { instance: string; session: { id: string } };
   const write = await page.request.post(new URL('api/write', target.base).href, {
     headers: { Authorization: `Bearer ${target.token}`, Origin: new URL(target.base).origin },
-    data: { run_id: session, writes: { Engine: { 'engine.demand': 30 } } },
+    data: {
+      instance: sessionResp0.instance,
+      run_id: sessionResp0.session.id,
+      writes: { Engine: { 'engine.demand': 30 } },
+    },
   });
   expect(write.status(), await write.text()).toBe(200);
   await expect(card.getByTestId('recording-count')).toContainText('1 件', { timeout: RUN_TIMEOUT });

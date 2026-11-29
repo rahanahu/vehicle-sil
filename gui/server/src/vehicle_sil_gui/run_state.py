@@ -251,10 +251,9 @@ def validate_time_command(
         command, run_id, req_instance = parse_time_command_request(body)
     except ValueError as exc:
         raise Refused(400, "invalid-field", str(exc)) from None
-    targeted = run_id is not None
-    if targeted and (req_instance != instance or starting or current_run_id is None or run_id != current_run_id):
+    if req_instance != instance or starting or current_run_id is None or run_id != current_run_id:
         raise Refused(409, "session-changed", "the run has changed: no time command was sent")
-    if current_run_id is None or starting or session_state != "running" or not launcher_running or not can_send:
+    if session_state != "running" or not launcher_running or not can_send:
         raise Refused(409, "not-running", "no simulation is running: time commands go to the run that is "
                                           "running")
     said = launcher_refusal(launcher_state, command["command"])
@@ -280,22 +279,17 @@ def validate_write_target(
     if not isinstance(meant, str) or not meant:
         raise Refused(400, "invalid-field", "a write needs run_id: the id of the run it is meant for (the "
                                             "id of the summary of GET api/session, or of hello)")
-    if "instance" in body:
-        inst = body.get("instance")
-        if not isinstance(inst, str) or not inst:
-            raise Refused(400, "invalid-field",
-                          "instance must be the server instance from the run or session answer")
-        if inst != instance:
-            raise Refused(409, "session-changed",
-                          "the server instance has changed: nothing was written; look at the variables of "
-                          "this run before writing to it")
-    if current_run_id is None or starting or session_state != "running" or not launcher_running:
+    inst = body.get("instance") if isinstance(body, dict) else None
+    if not isinstance(inst, str) or not inst:
+        raise Refused(400, "invalid-field",
+                      "instance must be the server instance from the run or session answer")
+    if inst != instance or starting or current_run_id is None or meant != current_run_id:
+        raise Refused(409, "session-changed",
+                      "the run has changed: nothing was written; look at the variables of "
+                      "this run before writing to it")
+    if session_state != "running" or not launcher_running:
         raise Refused(409, "not-running", "no simulation is running: variables are written to the run that "
                                           "is running")
-    if meant != current_run_id:
-        raise Refused(409, "session-changed", f"the write is meant for the run {meant}, but the run that is "
-                                              f"running is {current_run_id}: nothing was written; look at "
-                                              "the variables of this run before writing to it")
     said = launcher_refusal(launcher_state, "write")
     if said is not None and said[0] == "scenario-running" and scenario_handed_over:
         said = None

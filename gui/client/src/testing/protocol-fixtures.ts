@@ -657,6 +657,8 @@ function makeSessionSummary(opts?: {
   log?: JsonObject;
   problems?: JsonObject[];
   scenario?: JsonObject | null;
+  timelineUrl?: string | null;
+  intent?: JsonObject;
   lastCommand?: JsonObject | null;
   launcherState?: JsonObject | null;
   includeVariables?: boolean;
@@ -668,14 +670,22 @@ function makeSessionSummary(opts?: {
   const running = state === 'running';
   const lastSeq = opts?.lastSeq ?? 20;
   const file = opts?.file ?? 'simulation.yaml';
+  const intent: JsonObject = { ...(opts?.intent ?? {}) };
+  if (opts?.disable && opts.disable.length > 0 && intent['disable'] === undefined) {
+    intent['disable'] = opts.disable;
+  }
+  if (opts?.manual && opts.manual.length > 0 && intent['manual'] === undefined) {
+    intent['manual'] = opts.manual;
+  }
+  if (opts?.startPaused && intent['start_paused'] === undefined) {
+    intent['start_paused'] = true;
+  }
   const summary: JsonObject = {
     id: opts?.id ?? '1',
     run_t0_ms: 0,
     file,
-    disable: opts?.disable ?? [],
-    manual: opts?.manual ?? [],
     speed: opts?.speed ?? null,
-    start_paused: opts?.startPaused ?? false,
+    intent,
     started_at: STARTED_AT,
     ended_at: running ? null : ENDED_AT,
     state,
@@ -728,6 +738,7 @@ function makeSessionSummary(opts?: {
     problems: opts?.problems ?? [],
     problems_omitted: 0,
     scenario: opts?.scenario ?? null,
+    timeline_url: opts?.timelineUrl ?? null,
     last_command: opts?.lastCommand ?? null,
     launcher_state:
       opts?.launcherState !== undefined
@@ -750,7 +761,7 @@ function makeHello(opts?: {
 }): JsonObject {
   return {
     type: 'hello',
-    vehicle_sil_gui: 4,
+    vehicle_sil_gui: 5,
     version: '<version>',
     instance: INSTANCE,
     stream_seq: opts?.streamSeq ?? 0,
@@ -1315,7 +1326,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
     [
       'app',
       httpEx('The server, the launcher it found, and the limits.', 'GET', 'api/app', 200, {
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
         version: '<version>',
         instance: INSTANCE,
         root: '/path/to/root',
@@ -1829,7 +1840,11 @@ export function buildProtocolExamples(): Map<string, unknown> {
         'api/write',
         200,
         { run_id: '1', operation: 1 },
-        { run_id: '1', writes: { Engine: { 'engine.demand': 40, 'engine.mode': 'on' } } },
+        {
+          run_id: '1',
+          instance: INSTANCE,
+          writes: { Engine: { 'engine.demand': 40, 'engine.mode': 'on' } },
+        },
       ),
     ],
     [
@@ -1937,7 +1952,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
           "Engine's engine.speed is an output: only inputs and parameters can be written",
           { peer: 'Engine', name: 'engine.speed' },
         ),
-        { run_id: '1', writes: { Engine: { 'engine.speed': 900 } } },
+        { run_id: '1', instance: INSTANCE, writes: { Engine: { 'engine.speed': 900 } } },
       ),
     ],
     [
@@ -1962,7 +1977,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
           'scenario-running',
           'this run plays a scenario, and until it ends only the scenario writes variables',
         ),
-        { run_id: '1', writes: { Engine: { 'engine.demand': 40 } } },
+        { run_id: '1', instance: INSTANCE, writes: { Engine: { 'engine.demand': 40 } } },
       ),
     ],
     [
@@ -1976,7 +1991,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
           'session-changed',
           'the write is meant for the run 2, but the run that is running is 1',
         ),
-        { run_id: '2', writes: { Engine: { 'engine.demand': 1 } } },
+        { run_id: '2', instance: INSTANCE, writes: { Engine: { 'engine.demand': 1 } } },
       ),
     ],
     [
@@ -2102,8 +2117,8 @@ export function buildProtocolExamples(): Map<string, unknown> {
             status: 'failed',
             over_at_ms: 101,
             handed_over: false,
-            timeline_url: 'api/timeline/1',
           },
+          timelineUrl: 'api/timeline/1',
         }),
       }),
     ],
@@ -2725,7 +2740,6 @@ export function buildProtocolExamples(): Map<string, unknown> {
           },
           {
             type: 'values',
-            id: 1,
             watch_id: 1,
             run_id: '1',
             sim_ms: 0,
@@ -2752,7 +2766,6 @@ export function buildProtocolExamples(): Map<string, unknown> {
           },
           {
             type: 'values',
-            id: 2,
             watch_id: 1,
             run_id: '1',
             sim_ms: 200,

@@ -157,10 +157,10 @@ export interface ParticipantView {
 export interface LauncherView {
   /** Whether the run is still active on its launcher (false once ended, even in hot mode). */
   running: boolean;
-  /** Persistent `'hot'` or per-run `'cold'`. Undefined from older servers. */
-  mode?: LauncherMode;
-  /** Whether the underlying launcher process itself is still alive. Undefined from older servers. */
-  processAlive?: boolean;
+  /** Persistent `'hot'` or per-run `'cold'`. */
+  mode: LauncherMode;
+  /** Whether the underlying launcher process itself is still alive. */
+  processAlive: boolean;
   exitCode: number | null;
   /** Number of the signal that ended it (POSIX only). */
   signal: number | null;
@@ -186,6 +186,8 @@ export interface TimeView {
   slippedMs: number | null;
   /** Lateness of a time step that is past its deadline and has not started yet (ms). */
   lateMs: number | null;
+  /** Names of fields of the last time event that the server left out because the summary was full. */
+  omittedFields: readonly string[];
 }
 
 /** The last command event received (stop included). */
@@ -199,11 +201,13 @@ export interface CommandView {
   ms: number | null;
   /** For an accepted step or run_until, the virtual time at which the simulation pauses after it (ms). */
   atMs: number | null;
-  /** seq of that event (-1 if unknown). Tells a new answer from the same answer arriving again in a summary. */
+  /** Correlation id echoed by the launcher (null if the command had none). */
+  id: number | null;
+  /** seq of that event. Tells a new answer from the same answer arriving again in a summary. */
   seq: number;
 }
 
-export function timeView(time: TimeReport): TimeView {
+export function timeView(time: TimeReport, omittedFields: readonly string[] = []): TimeView {
   return {
     simMs: time.sim_ms,
     actualSpeed: time.actual_speed,
@@ -211,6 +215,7 @@ export function timeView(time: TimeReport): TimeView {
     maxLateMs: time.max_late_ms,
     slippedMs: time.slipped_ms,
     lateMs: time.late_ms,
+    omittedFields,
   };
 }
 
@@ -221,6 +226,7 @@ function commandView(command: CommandReport, seq: number): CommandView {
     message: command.message,
     ms: command.ms,
     atMs: command.at_ms,
+    id: command.id,
     seq,
   };
 }
@@ -249,11 +255,6 @@ export interface ScenarioView {
   handedOver: boolean;
   /** Virtual time at which the scenario ended. */
   overAtMs: number | null;
-  /**
-   * Where the server serves the run's timeline file (`api/timeline/<session id>`), once the run has ended with one;
-   * else null. The page `timeline/` of the server draws it (see "Timeline of a scenario run" in docs/gui.md).
-   */
-  timelineUrl: string | null;
 }
 
 function mergeScenarioParams(
@@ -293,7 +294,6 @@ function scenarioView(
     handedOver,
     overAtMs:
       summary.over_at_ms ?? (handedOver ? (launcherState?.scenario_over_at_ms ?? null) : null),
-    timelineUrl: summary.timeline_url,
   };
 }
 
@@ -325,16 +325,8 @@ export interface SessionView {
   runT0Ms: number;
   /** The configuration file (relative to root). */
   file: string;
-  /** Participants left out. */
-  disable: readonly string[];
-  /**
-   * Participants the user chose on the screen to start themselves (manual: true in the configuration file is in check).
-   */
-  manual: readonly string[];
   /** Speed requested at the start (null means no speed was requested). The current speed is `speed` of launcherState. */
   speed: Speed;
-  /** Whether the run started paused. */
-  startPaused: boolean;
   phase: Phase | null;
   /** Position of the last known phase received (so an unknown phase never moves the phase backwards). */
   phaseRank: number;
@@ -350,13 +342,6 @@ export interface SessionView {
   findings: readonly Finding[];
   /** t_ms of the last event received (real time since the launcher started). */
   elapsedMs: number;
-  /** Virtual time (only once a time event has arrived). */
-  simMs: number | null;
-  /**
-   * Names of the fields of the last time that the server left out because the summary was full (empty once a later
-   * event arrives).
-   */
-  timeOmittedFields: readonly string[];
   /** Virtual time and how it advances (once a time event has arrived). */
   time: TimeView | null;
   /** Number of stop requests (1: "stopping"; 2: after "stop without waiting" was requested). */
@@ -391,12 +376,11 @@ export interface SessionView {
   scenario: ScenarioView | null;
   /**
    * Where the server serves the run's timeline file (`api/timeline/<session id>`), once the run has ended with one
-   * (both scenario runs and manual runs with recorded signals); else null. Falls back to `scenario.timelineUrl` on
-   * older servers.
+   * (both scenario runs and manual runs with recorded signals); else null.
    */
   timelineUrl: string | null;
-  /** Root-relative run intent suitable for re-running this session. Undefined on older servers. */
-  intent?: SessionIntent | null;
+  /** Root-relative run intent suitable for re-running this session. */
+  intent: SessionIntent;
 }
 
 /** Where the run stands now (used by the status bar and the result display). */
@@ -433,15 +417,9 @@ export function isLauncherFinishing(
   return !!session && isRunActive(session) && session.result !== null;
 }
 
-/** Whether the underlying launcher process is still alive (falls back to `launcher.running` on older servers). */
-export function isLauncherAlive(session: SessionView | SessionSummary | null | undefined): boolean {
-  if (!session) return false;
-  const launcher = session.launcher as {
-    processAlive?: boolean;
-    process_alive?: boolean;
-    running: boolean;
-  };
-  return launcher.processAlive ?? launcher.process_alive ?? launcher.running;
+/** Whether the underlying launcher process is still alive. */
+export function isLauncherAlive(session: SessionView | null | undefined): boolean {
+  return Boolean(session?.launcher.processAlive);
 }
 
 /**
@@ -454,26 +432,16 @@ export function isHolding(session: SessionView | null): boolean {
 }
 
 /** Whether the run's scenario has passed and handed over to manual control. */
-export function isScenarioHandedOver(
-  session: SessionView | SessionSummary | null | undefined,
-): boolean {
+export function isScenarioHandedOver(session: SessionView | null | undefined): boolean {
   if (!session?.scenario) return false;
-  const scenario = session.scenario as {
-    handedOver?: boolean;
-    handed_over?: boolean;
-    status?: ScenarioStatus | null;
-  };
-  if (scenario.status !== null && scenario.status !== undefined && scenario.status !== 'passed') {
+  if (session.scenario.status !== null && session.scenario.status !== 'passed') {
     return false;
   }
-  const launcher = 'launcherState' in session ? session.launcherState : session.launcher_state;
-  return (scenario.handedOver ?? scenario.handed_over) === true || launcher?.handed_over === true;
+  return session.scenario.handedOver || session.launcherState?.handed_over === true;
 }
 
 /** Whether the run's scenario is still actively executing (not handed over and no verdict yet). */
-export function isScenarioRunning(
-  session: SessionView | SessionSummary | null | undefined,
-): boolean {
+export function isScenarioRunning(session: SessionView | null | undefined): boolean {
   return (
     isRunActive(session) &&
     session!.result === null &&
@@ -499,10 +467,7 @@ export function sessionFromSummary(summary: SessionSummary): SessionView {
     lastSeq: -1,
     runT0Ms: summary.run_t0_ms ?? 0,
     file: summary.file,
-    disable: summary.disable,
-    manual: summary.manual,
     speed: summary.speed,
-    startPaused: summary.start_paused,
     state: summary.state,
     phase: null,
     phaseRank: -1,
@@ -512,8 +477,6 @@ export function sessionFromSummary(summary: SessionSummary): SessionView {
     logSources: {},
     findings: [],
     elapsedMs: 0,
-    simMs: null,
-    timeOmittedFields: [],
     time: null,
     stopRequests: 0,
     lastCommand: null,
@@ -527,6 +490,7 @@ export function sessionFromSummary(summary: SessionSummary): SessionView {
     droppedMarks: 0,
     scenario: null,
     timelineUrl: null,
+    intent: summary.intent,
   };
   return applySummary(blank, summary);
 }
@@ -569,10 +533,8 @@ function stopRequestsOf(stop: StopRequest): number {
 function launcherOf(summary: SessionSummary): LauncherView {
   return {
     running: summary.launcher.running,
-    ...(summary.launcher.mode === undefined ? {} : { mode: summary.launcher.mode }),
-    ...(summary.launcher.process_alive === undefined
-      ? {}
-      : { processAlive: summary.launcher.process_alive }),
+    mode: summary.launcher.mode,
+    processAlive: summary.launcher.process_alive,
     exitCode: summary.launcher.exit_code,
     signal: summary.launcher.signal,
     silentSeconds: summary.launcher.silent_s,
@@ -635,7 +597,6 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
           (handedOver
             ? (launcherState?.scenario_over_at_ms ?? session.scenario?.overAtMs ?? null)
             : null),
-        timelineUrl: summary.scenario.timeline_url ?? session.scenario?.timelineUrl ?? null,
       }
     : session.scenario;
   if (scenario && result?.scenario) {
@@ -656,14 +617,14 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
       overAtMs: result.scenario.over_at_ms ?? (resultHandedOver ? scenario.overAtMs : null),
     };
   }
-  const timelineUrl = summary.timeline_url ?? scenario?.timelineUrl ?? session.timelineUrl ?? null;
+  const timelineUrl = summary.timeline_url ?? session.timelineUrl ?? null;
   const problems = summary.problems.slice(0, MAX_PROBLEMS);
   const problemsOmitted =
     summary.problems_omitted + Math.max(0, summary.problems.length - problems.length);
   return {
     ...session,
     ...(summary.stop_at_ms === undefined ? {} : { stopAtMs: summary.stop_at_ms }),
-    ...(summary.intent === undefined ? {} : { intent: summary.intent }),
+    intent: summary.intent,
     runT0Ms,
     state: summary.state,
     launcher: launcherOf(summary),
@@ -675,12 +636,9 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
     phase: result ? 'ended' : phase,
     phaseRank: result ? phaseIndex('ended') : rank >= 0 ? rank : session.phaseRank,
     elapsedMs,
-    simMs: summary.sim_ms ?? session.simMs,
-    timeOmittedFields:
-      summary.sim_ms === null ? session.timeOmittedFields : summary.time_omitted_fields,
-    time: summary.time ? timeView(summary.time) : session.time,
+    time: summary.time ? timeView(summary.time, summary.time.omitted_fields) : session.time,
     lastCommand: summary.last_command
-      ? commandView(summary.last_command, summary.last_command.seq ?? -1)
+      ? commandView(summary.last_command, summary.last_command.seq)
       : session.lastCommand,
     launcherState,
     findings: summary.findings.slice(0, MAX_FINDINGS),
@@ -917,7 +875,7 @@ function applyOne(session: SessionView, event: LauncherEvent, logs: LogLine[]): 
             findings: [...next.findings, { ...event.finding }],
           };
     case 'time':
-      return { ...next, simMs: event.sim_ms, timeOmittedFields: [], time: timeView(event) };
+      return { ...next, time: timeView(event) };
     case 'command':
       return { ...next, lastCommand: commandView(event, event.seq) };
     case 'state': {

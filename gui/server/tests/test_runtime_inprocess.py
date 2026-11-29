@@ -159,13 +159,18 @@ def test_time_commands_order_and_input_errors(tmp_path: Path) -> None:
 
     async def main() -> None:
         async with in_process_gui(root) as app:
-            # No run active -> 409 not-running.
+            # Missing instance/run_id -> 400 invalid-field; no run active with target -> 409 session-changed.
             st, err = await app.client.post("api/time", {"command": "pause"})
-            assert st == 409 and err["error"]["code"] == "not-running"
+            assert st == 400 and err["error"]["code"] == "invalid-field"
+            st, err = await app.client.post("api/time", {
+                "command": "pause", "run_id": "1", "instance": app.server.instance,
+            })
+            assert st == 409 and err["error"]["code"] == "session-changed"
 
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml"})
             assert st == 200
             rid = run_body["run_id"]
+            target = {"run_id": rid, "instance": app.server.instance}
             run = app.runtime.runs[0]
 
             cmds = [
@@ -176,7 +181,7 @@ def test_time_commands_order_and_input_errors(tmp_path: Path) -> None:
                 {"command": "run_until", "at_ms": 500, "id": 5},
             ]
             for c in cmds:
-                st, ans = await app.client.post("api/time", c)
+                st, ans = await app.client.post("api/time", {**c, **target})
                 assert st == 200 and ans == {"run_id": rid, "command": c}
             assert run.time_commands == cmds
 
@@ -188,13 +193,13 @@ def test_time_commands_order_and_input_errors(tmp_path: Path) -> None:
 
             # Drain failure -> 409 not-running.
             run.drain_ok = False
-            st, err = await app.client.post("api/time", {"command": "pause"})
+            st, err = await app.client.post("api/time", {"command": "pause", **target})
             assert st == 409 and err["error"]["code"] == "not-running"
 
             # Closed input -> 409 not-running.
             run.drain_ok = True
             run.input_open = False
-            st, err = await app.client.post("api/time", {"command": "pause"})
+            st, err = await app.client.post("api/time", {"command": "pause", **target})
             assert st == 409 and err["error"]["code"] == "not-running"
 
             await run.finish(returncode=0)

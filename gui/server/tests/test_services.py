@@ -570,7 +570,8 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
 
             # 1. Before first state event (launcher_state is None): refused as scenario-running
             with pytest.raises(Refused) as exc_pre:
-                await runs.write_variables({"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 10}}})
+                await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
+                                            "writes": {"Engine": {"engine.demand": 10}}})
             assert (exc_pre.value.status, exc_pre.value.code) == (409, "scenario-running")
 
             # 2. During replay (launcher_state says scenario-running): refused
@@ -579,7 +580,8 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
                 "allowed": {"write": {"ok": False, "reason": "scenario-running", "message": "scenario running"}},
             }, 80)
             with pytest.raises(Refused) as exc_rep:
-                await runs.write_variables({"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 10}}})
+                await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
+                                            "writes": {"Engine": {"engine.demand": 10}}})
             assert (exc_rep.value.status, exc_rep.value.code) == (409, "scenario-running")
 
             # 3. Oversized handover state (> state_bytes) leaves launcher_state stale, yet unlocks writes
@@ -590,7 +592,8 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
             }, 600)
             assert run.session.scenario_handed_over is True
             assert run.session.launcher_state["rev"] == 1
-            wrote = await runs.write_variables({"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 25}}})
+            wrote = await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
+                                                "writes": {"Engine": {"engine.demand": 25}}})
             assert wrote == {"run_id": started["run_id"], "operation": 1}
 
             # 4. After normal state with not-running, still refused as not-running even when handed_over is True
@@ -599,7 +602,8 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
                 "allowed": {"write": {"ok": False, "reason": "not-running", "message": "not running"}},
             }, 80)
             with pytest.raises(Refused) as exc_nr:
-                await runs.write_variables({"run_id": started["run_id"], "writes": {"Engine": {"engine.demand": 10}}})
+                await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
+                                            "writes": {"Engine": {"engine.demand": 10}}})
             assert (exc_nr.value.status, exc_nr.value.code) == (409, "not-running")
         finally:
             await runs.shutdown_runtime()

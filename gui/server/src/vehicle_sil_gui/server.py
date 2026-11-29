@@ -162,17 +162,17 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "accepted or refused the command arrives asynchronously on `/ws` as an `event` message with "
                   "`event.event == \"command\"` (correlated by the optional numeric `id`; see "
                   "`schemas/ws-command-event.schema.json`).\n\n"
-                  "Targeting: Protocol v4 preserves omitting both `run_id` and `instance` unchanged for compatibility "
-                  "(targeting whichever run is current). However, new clients, AI agents, and CI automation should "
-                  "always send both `instance` and `run_id` so the server refuses with `409 session-changed` if another "
-                  "run has started or the server restarted. Sending only one of `run_id` or `instance` returns "
-                  "`400 invalid-field`."
+                  "Targeting: Requires both `instance` and `run_id` (missing or empty fields return "
+                  "`400 invalid-field`; mismatches return `409 session-changed`; targeting an ended run returns "
+                  "`409 not-running`)."
               )),
     RouteSpec("POST", "/api/write", "post_write", "writeVariables",
               "Write ECU variables in the running simulation",
               tags=("control",), request_model=WriteRequest, response_model=WriteResponse,
               error_statuses=(400, 401, 403, 409, 413, 415, 502, 503, 504),
               description=(
+                  "Requires both `instance` and `run_id` (missing or empty fields return `400 invalid-field`; "
+                  "mismatches return `409 session-changed`; targeting an ended run returns `409 not-running`). "
                   "Validates variable names, writability, and value bounds against the active run's schema, registers "
                   "the write with the launcher Control Server in arrival order, and waits until every target ECU has "
                   "left `sent` (`WAIT_FOR_QUEUED`, queued or immediately settled). HTTP 200 `{run_id, operation}` "

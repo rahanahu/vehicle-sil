@@ -5,17 +5,16 @@ import { FrontResult, RunResult, ScenarioView } from '@vehicle-sil/gui-client';
 import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 
-function scenario(timelineUrl: string | null, extra: Partial<ScenarioView> = {}): ScenarioView {
+function scenario(extra: Partial<ScenarioView> = {}): ScenarioView {
   return {
     file: 'scenarios/fails.yaml',
     name: 'fails',
     stepCount: 3,
     steps: [],
     stepsOmitted: 0,
-    status: timelineUrl ? 'failed' : null,
+    status: null,
     handedOver: false,
     overAtMs: null,
-    timelineUrl,
     ...extra,
   };
 }
@@ -24,6 +23,7 @@ function scenario(timelineUrl: string | null, extra: Partial<ScenarioView> = {})
   imports: [ScenarioPanel],
   template: `<app-scenario-panel
     [scenario]="scenario()"
+    [timelineUrl]="timelineUrl()"
     [running]="running()"
     [paused]="paused()"
     [crashed]="crashed()"
@@ -32,7 +32,8 @@ function scenario(timelineUrl: string | null, extra: Partial<ScenarioView> = {})
   />`,
 })
 class Host {
-  readonly scenario = signal<ScenarioView>(scenario(null));
+  readonly scenario = signal<ScenarioView>(scenario());
+  readonly timelineUrl = signal<string | null>(null);
   readonly running = signal(false);
   readonly paused = signal(false);
   readonly crashed = signal(false);
@@ -58,7 +59,8 @@ describe('ScenarioPanel', () => {
 
   it('links the timeline page once the run has left a timeline file, in a new tab with the opener', async () => {
     expect(link()).toBeNull();
-    fixture.componentInstance.scenario.set(scenario('api/timeline/3'));
+    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
+    fixture.componentInstance.timelineUrl.set('api/timeline/3');
     await fixture.whenStable();
     const a = link();
     expect(a?.getAttribute('href')).toBe('timeline/?src=%2Fapi%2Ftimeline%2F3&lang=ja');
@@ -79,7 +81,7 @@ describe('ScenarioPanel', () => {
     fixture.componentInstance.running.set(true);
     fixture.componentInstance.paused.set(true);
     fixture.componentInstance.scenario.set(
-      scenario(null, { status: 'passed', handedOver: true, overAtMs: 500 }),
+      scenario({ status: 'passed', handedOver: true, overAtMs: 500 }),
     );
     await fixture.whenStable();
     expect(handover()?.textContent).toContain('500 ms');
@@ -107,7 +109,7 @@ describe('ScenarioPanel', () => {
       { status: 'incomplete' as const, handedOver: true },
       { status: 'passed' as const, handedOver: false },
     ]) {
-      fixture.componentInstance.scenario.set(scenario(null, { ...bad, overAtMs: 500 }));
+      fixture.componentInstance.scenario.set(scenario({ ...bad, overAtMs: 500 }));
       await fixture.whenStable();
       expect(handover()).toBeNull();
     }
@@ -115,7 +117,7 @@ describe('ScenarioPanel', () => {
 
   it('renders template file:line provenance, step name, call_stack, case, and skipped state', async () => {
     fixture.componentInstance.scenario.set(
-      scenario(null, {
+      scenario({
         file: 'scenarios/cases.yaml',
         name: 'load cases',
         case: '定格',
@@ -228,7 +230,7 @@ describe('ScenarioPanel', () => {
           : null,
     }));
     fixture.componentInstance.scenario.set(
-      scenario(null, {
+      scenario({
         file: 'scenarios/large.yaml',
         name: 'large',
         case: '長大ケース_' + 'c'.repeat(80),
@@ -251,8 +253,9 @@ describe('ScenarioPanel', () => {
 
   it('auto-expands timeline to failed step, jumps to clicked step, renders params, and emits rerun', async () => {
     fixture.componentInstance.rerunAllowed.set(true);
+    fixture.componentInstance.timelineUrl.set('api/timeline/9');
     fixture.componentInstance.scenario.set(
-      scenario('api/timeline/9', {
+      scenario({
         case: '定格',
         params: [
           { name: 'target_throttle', value: 50, from: 'case' },
@@ -339,7 +342,7 @@ describe('ScenarioPanel', () => {
 
   it('displays distinct failed_line instead of step.line and 2-frame nested call_stack with paren filenames', async () => {
     fixture.componentInstance.scenario.set(
-      scenario(null, {
+      scenario({
         file: 'scenarios/test (cold).yaml',
         name: 'cold check',
         status: 'failed',

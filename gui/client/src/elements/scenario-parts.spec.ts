@@ -253,7 +253,6 @@ describe('<vsil-scenario-result>', () => {
       status: 'failed',
       handed_over: false,
       over_at_ms: 20,
-      timeline_url: null,
       steps: [
         {
           index: 1,
@@ -311,7 +310,6 @@ describe('<vsil-scenario-result>', () => {
       status: 'failed',
       handed_over: false,
       over_at_ms: 20,
-      timeline_url: null,
       steps: [
         {
           index: 2,
@@ -355,16 +353,6 @@ describe('<vsil-scenario-result>', () => {
 });
 
 describe('<vsil-timeline>', () => {
-  const run = (timeline_url: string | null) => ({
-    file: 'scenarios/a.yaml',
-    name: 'a',
-    status: 'passed' as const,
-    handed_over: false,
-    over_at_ms: null,
-    steps: [],
-    timeline_url,
-  });
-
   async function mountTimeline(front: FakeFront, inner = '') {
     const part = document.createElement('vsil-timeline');
     part.innerHTML = inner;
@@ -384,31 +372,31 @@ describe('<vsil-timeline>', () => {
     expect(part.querySelectorAll('vehicle-sil-timeline')).toHaveLength(1);
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
-    front.cells.scenario.set(run('timelines/run.json'));
+    front.cells.timelineUrl.set('timelines/run.json');
     expect(timeline.hidden).toBe(false);
     expect(timeline.getAttribute('src')).toBe('/timelines/run.json');
     expect(timeline.hasAttribute('compact')).toBe(true);
     expect(timeline.getAttribute('hide')).toBe('help tables');
     expect([...timeline.attributes].map((a) => a.name).sort()).toEqual(['compact', 'hide', 'src']);
     expect(part.dataset['timeline']).toBe('shown');
-    front.cells.scenario.set(null);
+    front.cells.timelineUrl.set(null);
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
   });
 
-  it('shows a manual-run timeline from session.timelineUrl when scenario is null', async () => {
+  it('shows a manual-run timeline from front.timelineUrl when scenario is null', async () => {
     const front = fakeFront();
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
 
-    front.cells.session.set({ timelineUrl: 'api/timeline/manual-1' } as never);
+    front.cells.timelineUrl.set('api/timeline/manual-1');
     expect(timeline.hidden).toBe(false);
     expect(timeline.getAttribute('src')).toBe('/api/timeline/manual-1');
     expect(part.dataset['timeline']).toBe('shown');
 
-    front.cells.session.set({ timelineUrl: null } as never);
+    front.cells.timelineUrl.set(null);
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
   });
@@ -418,7 +406,7 @@ describe('<vsil-timeline>', () => {
     const part = await mountTimeline(front);
     const made = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
     expect(made).not.toBeNull();
-    front.cells.scenario.set(run('t.json'));
+    front.cells.timelineUrl.set('t.json');
     expect(made.getAttribute('src')).toBe('/t.json');
     part.remove();
     expect(made.isConnected).toBe(false);
@@ -435,17 +423,17 @@ describe('<vsil-timeline>', () => {
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
     const set = vi.spyOn(timeline, 'setAttribute');
-    front.cells.scenario.set(run('t.json'));
-    front.cells.scenario.set({ ...run('t.json'), status: 'failed' });
+    front.cells.timelineUrl.set('t.json');
+    front.cells.timelineUrl.set('t.json');
     expect(set).toHaveBeenCalledTimes(1);
-    front.cells.scenario.set(run('u.json'));
+    front.cells.timelineUrl.set('u.json');
     expect(set).toHaveBeenCalledTimes(2);
   });
 
   it('works while <vehicle-sil-timeline> is not defined', async () => {
     expect(customElements.get('vehicle-sil-timeline')).toBeUndefined();
     const front = fakeFront();
-    front.cells.scenario.set(run('t.json'));
+    front.cells.timelineUrl.set('t.json');
     const part = await mountTimeline(front);
     expect(part.querySelector<HTMLElement>('vehicle-sil-timeline')!.getAttribute('src')).toBe(
       '/t.json',

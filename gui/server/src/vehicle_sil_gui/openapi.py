@@ -1,4 +1,4 @@
-"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 4`).
+"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 5`).
 
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
@@ -56,11 +56,12 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 17 HTTP endpoints of GUI protocol 4 (`vehicle_sil_gui: 4`). "
+    "OpenAPI 3.1.0 schema covering all 17 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
-    "asynchronous WebSocket execution, and `POST /api/time` `instance`+`run_id` targeting policy). "
+    "asynchronous WebSocket execution, and required `{instance, run_id}` targeting on `POST /api/stop-session`, "
+    "`POST /api/time`, and `POST /api/write`). "
     "Companion Draft 2020-12 schemas live under `schemas/` beside this document "
     "(`ws-server.schema.json`, `ws-client.schema.json`, `ws-command-event.schema.json`, and `cli-json.schema.json`)."
 )
@@ -172,10 +173,8 @@ def _collect_openapi_schemas(routes: tuple[RouteSpec, ...]) -> tuple[dict[Any, d
         (
             "TimeCommandRequest",
             TimeCommandRequest,
-            "Request body for `POST /api/time`. Protocol v4 preserves omitting both `run_id` and `instance` "
-            "unchanged for compatibility (targeting whichever run is current), but new clients, AI agents, "
-            "and CI automation should always send both `instance` and `run_id`. Supplying only one fails with "
-            "`400 invalid-field`.",
+            "Request body for `POST /api/time`. Both `instance` and `run_id` are required; missing or empty "
+            "targeting fields fail with `400 invalid-field`, and mismatches fail with `409 session-changed`.",
         ),
         (
             "CheckRequest",
@@ -349,9 +348,9 @@ def build_ws_server_schema() -> dict[str, Any]:
     raw = WS_SERVER_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v4)",
+        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v5)",
         "description": (
-            "Draft 2020-12 JSON Schema for all 13 server-to-client WebSocket frames on `/ws` (Protocol v4). "
+            "Draft 2020-12 JSON Schema for all 13 server-to-client WebSocket frames on `/ws` (Protocol v5). "
             "Behavioral invariants documented in `gui/protocol/README.md`: `hello.stream_seq` is the stream head; "
             "replayed log events carry `stream_seq <= hello.stream_seq`; live frames after `synced` have strictly "
             "increasing `stream_seq`; `values`, `dropped`, and `resync` never carry `stream_seq`; `hello.session` "
@@ -366,10 +365,10 @@ def build_ws_client_schema() -> dict[str, Any]:
     raw = WS_CLIENT_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v4)",
+        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v5)",
         "description": (
             "Draft 2020-12 JSON Schema for all 3 client-to-server WebSocket frames on `/ws` (`auth`, `watch`, "
-            "`unwatch`) in GUI protocol 4 (`vehicle_sil_gui: 4`)."
+            "`unwatch`) in GUI protocol 5 (`vehicle_sil_gui: 5`)."
         ),
         **raw,
     })
@@ -380,10 +379,10 @@ def build_ws_command_event_schema() -> dict[str, Any]:
     raw = WsCommandEventMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket command event message (Protocol v4)",
+        "title": "vehicle-sil GUI WebSocket command event message (Protocol v5)",
         "description": (
             "Validates a GUI server WebSocket `event` message carrying a launcher `command` event "
-            "(Events v4 / Protocol v4). Enforces accepted vs. refused conditional rules (accepted events "
+            "(Events v4 / Protocol v5). Enforces accepted vs. refused conditional rules (accepted events "
             "require a non-empty command, `reason: null`, forbid `asked_run`, and allow `ms` only for `step`; "
             "refused events forbid `ms` and `at_ms`)."
         ),
@@ -396,7 +395,7 @@ def build_cli_json_schema() -> dict[str, Any]:
     raw = CliReadyMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil-gui --json readiness message (Protocol v4)",
+        "title": "vehicle-sil-gui --json readiness message (Protocol v5)",
         "description": (
             "Draft 2020-12 JSON Schema for the single JSON object printed to stdout by `vehicle-sil-gui --json` "
             "once the HTTP/WebSocket server is listening."

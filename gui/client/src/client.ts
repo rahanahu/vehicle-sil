@@ -39,7 +39,7 @@ import {
 } from './protocol';
 import { ClientRun, RunControl } from './run';
 import { ClientSession, SessionFeed } from './session';
-import { ANSWER_TIMEOUT_MS, ClientTime, SendResult, TimeControl } from './time';
+import { ANSWER_TIMEOUT_MS, ClientTime, TimeControl } from './time';
 import { webSocketUrl } from './urls';
 import { VariableBinder } from './variable-binding';
 import {
@@ -222,15 +222,13 @@ export function defaultOrigin(baseUrl: string, runtime: object = globalThis): st
 }
 
 /** Creates a client for the GUI server. Creating it does not connect (call connect()). */
-export function createClient(
-  options: ClientOptions,
-): GuiClient & { readonly time: ClientTime & { runUntil(atMs: number): SendResult } } {
+export function createClient(options: ClientOptions): GuiClient {
   return buildClient(options).client;
 }
 
 /** What the front (front.ts) needs besides the client: the transport and the error sink. */
 export interface ClientParts {
-  client: GuiClient & { readonly time: ClientTime & { runUntil(atMs: number): SendResult } };
+  client: GuiClient;
   http: HttpTransport;
   onError: ErrorSink;
   runControl: RunControl;
@@ -391,6 +389,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     () => session.currentTarget(),
     options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
     onError,
+    (listener) => session.onMessages(listener),
   );
 
   const binder = new VariableBinder({

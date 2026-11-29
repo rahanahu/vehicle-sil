@@ -51,7 +51,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `connect(options?)`, `createFront(options)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (alias of `ClientOptions`), `UntilOptions` (`timeoutMs`, `signal`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `runtime`, `outside`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus`, `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun`, `FrontTime`, `FrontVariable`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView`, `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (alias of `ClientOptions`), `UntilOptions` (`timeoutMs`, `signal`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus`, `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun`, `FrontTime`, `FrontVariable`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView`, `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
 
@@ -98,7 +98,7 @@ Ordered notifications (`session`, `event`, `allowed`, `runtime`, `variables`, `a
 
 | Kind | Name |
 | --- | --- |
-| Type | `ClientTime` (`state`, `answerTimeoutMs`, `pause`, `resume`, `step`, `runUntil?`, `setSpeed`, `send`) |
+| Type | `ClientTime` (`state`, `answerTimeoutMs`, `pause`, `resume`, `step`, `runUntil`, `setSpeed`, `send`) |
 | Type | `TimeState`, `TimeFailure`, `Lateness`, `SendResult`, `NotSentReason` |
 | Constant | `ANSWER_TIMEOUT_MS` (`5000`) |
 
@@ -405,7 +405,7 @@ The `kind` of a `WriteError`:
 - A write is applied in the step at the given virtual time (`atMs`; if omitted, the next step), so it does not complete while the simulation is paused. Because `enqueue()` awaits the ECU queue barrier, you can `await client.variables.enqueue(...)`, then call `step()` / `runUntil()`, then `await queued.applied()` with zero `sleep()` calls.
 - `keepalive` (`WriteOptions.keepalive`, forwarded via `HttpRequest.keepalive` to `fetch(..., { keepalive })`) lets a release write sent from a browser `pagehide` handler outlive page unload while keeping `Authorization` and `Origin` headers. See "[Held inputs, reconnect recovery, and bus observation](gui.md#held-inputs-reconnect-recovery-and-bus-observation)" in `docs/gui.md`.
 - `client.variables.operations` lists recent operations, including writes from other clients, but not a scenario's own writes.
-- After a scenario run finishes (including `--speed max` runs), read `client.session.get().session?.scenario.timelineUrl` and fetch `GET api/timeline/<run_id>` for step-accurate values across the run rather than relying on live polling.
+- After a run with a recorded timeline finishes (including `--speed max` runs), read `client.session.session.get()?.timelineUrl` (or `front.timelineUrl.get()`) and fetch `GET api/timeline/<run_id>` for step-accurate values across the run rather than relying on live polling.
 
 ### Write before the first step
 

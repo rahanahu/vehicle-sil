@@ -81,13 +81,14 @@ describe('RunControl', () => {
     const summary = runningSummary(id);
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance,
       stream_seq: 1,
       session: summary,
       allowed: summary['allowed'],
       replay: null,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
     });
     socket.send({ type: 'synced', stream_seq: 1, run_id: id, last_seq: 0 });
     vi.advanceTimersByTime(BATCH_MS);
@@ -185,13 +186,14 @@ describe('RunControl', () => {
     const summary = runningSummary('1');
     const hello = (instance: string) => ({
       type: 'hello',
-      vehicle_sil_gui: 4,
-      version: '0.1.0',
+      vehicle_sil_gui: 5,
+      version: '0.7.0',
       instance,
       stream_seq: 1,
       session: summary,
       allowed: summary['allowed'],
       replay: null,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
     });
     socket.send(hello('old'));
     vi.advanceTimersByTime(BATCH_MS);

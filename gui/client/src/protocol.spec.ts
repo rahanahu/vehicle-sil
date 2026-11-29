@@ -48,13 +48,15 @@ const READERS: Record<string, (value: unknown) => unknown> = {
 };
 
 describe('the readers accept every example of gui/protocol', () => {
-  it('keeps the simulation marker when the configuration listing sends it', () => {
+  it('requires the simulation marker on every configuration listing entry', () => {
     const files = [
       { path: 'simulation.yaml', simulation: true },
       { path: 'scenarios/drive.yaml', simulation: false },
-      { path: 'older.yaml' },
     ];
     expect(readConfigList({ files, truncated: false }).files).toEqual(files);
+    expect(() => readConfigList({ files: [{ path: 'older.yaml' }], truncated: false })).toThrow(
+      ProtocolError,
+    );
   });
 
   it('reads the HTTP answers, and the message of every error', async () => {
@@ -130,7 +132,7 @@ describe('the readers accept every example of gui/protocol', () => {
         participants: [{ ...participants[0], omitted_fields: ['environment'] }],
       },
     });
-    expect(summary?.time_omitted_fields).toEqual(['wall_clock']);
+    expect(summary?.time?.omitted_fields).toEqual(['wall_clock']);
     expect(summary?.participants[0].omitted_fields).toEqual(['environment']);
     expect(readSessionResponse(running?.response)?.participants[0].omitted_fields).toEqual([]);
   });
@@ -226,14 +228,24 @@ describe('the readers accept every example of gui/protocol', () => {
     expect(
       readServerMessage({
         type: 'availability',
+        stream_seq: 5,
         run_id: '3',
-        peers: { Engine: { a: 'inactive', b: 'sometimes', c: 7 } },
+        peers: { Engine: { a: 'inactive', b: 'active', c: 'unknown' } },
       }),
     ).toEqual({
       type: 'availability',
+      stream_seq: 5,
       run_id: '3',
-      peers: { Engine: { a: 'inactive', b: 'active', c: 'active' } },
+      peers: { Engine: { a: 'inactive', b: 'active', c: 'unknown' } },
     });
+    expect(() =>
+      readServerMessage({
+        type: 'availability',
+        stream_seq: 5,
+        run_id: '3',
+        peers: { Engine: { a: 'inactive', b: 'sometimes' } },
+      }),
+    ).toThrow(ProtocolError);
   });
 
   it('reads every WebSocket message, passing over what it does not know', async () => {
@@ -395,11 +407,13 @@ describe('the readers read summaries and events part by part', () => {
   it('reads an event whose loose fields are missing or of other types, and names them', () => {
     const read = readServerMessage({
       type: 'event',
+      stream_seq: 4,
       run_id: '1',
       event: { event: 'participant', seq: 4, name: 'A', state: 'joined', signal: 9 },
     });
     expect(read).toMatchObject({
       type: 'event',
+      stream_seq: 4,
       event: { name: 'A', state: 'joined', signal: null, t_ms: null },
     });
     expect(read?.type === 'event' && read.event.unreadable).toEqual(['participant.signal']);
@@ -482,7 +496,7 @@ describe('the readers refuse what they cannot read', () => {
 
   it('refuses a format version it does not know', () => {
     expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 99 })).toThrow(
-      /vehicle_sil_gui: expected format version 4/,
+      /vehicle_sil_gui: expected format version 5/,
     );
   });
 
@@ -556,22 +570,29 @@ describe('the readers refuse what they cannot read', () => {
     });
     expect(prep).toEqual({ instance: 'inst-1' });
 
-    expect(
-      readSessionRuntime({ instance: 'inst-1', session: null, allowed: null }),
-    ).toBeUndefined();
-    expect(
-      readSessionRuntime({ instance: 'inst-1', session: null, allowed: null, runtime: rt }),
-    ).toEqual(rt);
+    const allowed = {
+      start: { ok: true, reason: null, message: null },
+      stop: { ok: false, reason: 'not-running', message: 'not running' },
+      force: { ok: false, reason: 'not-running', message: 'not running' },
+      save: { ok: true, reason: null, message: null, caution: null },
+    };
+    expect(() => readSessionRuntime({ instance: 'inst-1', session: null, allowed })).toThrow(
+      ProtocolError,
+    );
+    expect(readSessionRuntime({ instance: 'inst-1', session: null, allowed, runtime: rt })).toEqual(
+      rt,
+    );
 
-    const rtMsg = readServerMessage({ type: 'runtime', runtime: rt });
-    expect(rtMsg).toEqual({ type: 'runtime', runtime: rt });
+    const rtMsg = readServerMessage({ type: 'runtime', stream_seq: 1, runtime: rt });
+    expect(rtMsg).toEqual({ type: 'runtime', stream_seq: 1, runtime: rt });
 
     const helloMsg = readServerMessage({
       type: 'hello',
-      vehicle_sil_gui: 4,
+      vehicle_sil_gui: 5,
+      stream_seq: 0,
       instance: 'inst-1',
       session: null,
-      allowed: null,
+      allowed,
       replay: null,
       runtime: rt,
     });
@@ -642,10 +663,11 @@ describe('the readers refuse what they cannot read', () => {
       peers_omitted: 0,
       variables_omitted: 3,
       operations: [],
-      operations_from_seq: null,
+      operations_from_seq: 0,
       operations_open_omitted: 0,
     });
     expect(uVars.parts).toContain('peers.variables.builtin');
+    expect(uVars.parts).toContain('operations_from_seq');
 
     const withBuiltin = (builtin: unknown) => ({
       state: 'ready',
@@ -745,23 +767,34 @@ describe('the readers refuse what they cannot read', () => {
       ProtocolError,
     );
 
+    const sampleAllowed = {
+      start: { ok: false, reason: 'already-running', message: 'running' },
+      stop: { ok: true, reason: null, message: null },
+      force: { ok: false, reason: 'not-stopping', message: 'not stopping' },
+      save: { ok: true, reason: null, message: null, caution: null },
+    };
     const runningSummary = {
       id: '1',
       state: 'running',
-      launcher: { running: true, exit_code: null, signal: null, silent_s: null },
+      launcher: {
+        running: true,
+        mode: 'cold',
+        process_alive: true,
+        exit_code: null,
+        signal: null,
+        silent_s: null,
+      },
       stop: 'none',
       file: 'sim.yaml',
-      disable: [],
-      manual: [],
       speed: 1,
-      start_paused: false,
+      intent: {},
       phase: 'running',
       last_seq: 1,
       last_t_ms: 10,
       time: null,
       last_command: null,
       launcher_state: null,
-      allowed: null,
+      allowed: sampleAllowed,
       check: null,
       participants: [],
       findings: [],
@@ -769,6 +802,7 @@ describe('the readers refuse what they cannot read', () => {
       log: {},
       problems: [],
       problems_omitted: 0,
+      timeline_url: null,
       scenario: {
         file: 'scenarios/a.yaml',
         name: 'a',
@@ -777,7 +811,6 @@ describe('the readers refuse what they cannot read', () => {
         steps_omitted: 0,
         status: 'passed',
         over_at_ms: 500,
-        timeline_url: null,
       },
     };
     const withoutHandedOver = readSessionResponse({ session: runningSummary });
@@ -927,24 +960,34 @@ describe('the readers refuse what they cannot read', () => {
         params: { throttle: 50, label: 'rated' },
       },
     ];
+    const sampleAllowed = {
+      start: { ok: true, reason: null, message: null },
+      stop: { ok: false, reason: 'not-running', message: 'not running' },
+      force: { ok: false, reason: 'not-running', message: 'not running' },
+      save: { ok: true, reason: null, message: null, caution: null },
+    };
     const summary = readSessionResponse({
       session: {
         id: '7',
         state: 'ended',
-        launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
         stop: 'none',
         file: 'sub/simulation.yaml',
-        disable: [],
-        manual: [],
         speed: 1,
-        start_paused: false,
         phase: 'done',
         last_seq: 12,
         last_t_ms: 400,
         time: null,
         last_command: null,
         launcher_state: null,
-        allowed: null,
+        allowed: sampleAllowed,
         check: null,
         participants: [],
         findings: [],
@@ -1005,7 +1048,6 @@ describe('the readers refuse what they cannot read', () => {
           steps_omitted: 0,
           status: 'failed',
           over_at_ms: 200,
-          timeline_url: 'api/timeline/7',
         },
         timeline_url: 'api/timeline/7',
       },
@@ -1053,20 +1095,24 @@ describe('the readers refuse what they cannot read', () => {
       session: {
         id: '8',
         state: 'ended',
-        launcher: { running: false, exit_code: 0, signal: null, silent_s: null },
+        launcher: {
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
         stop: 'none',
         file: 'sub/simulation.yaml',
-        disable: [],
-        manual: [],
         speed: null,
-        start_paused: false,
         phase: null,
         last_seq: null,
         last_t_ms: null,
         time: null,
         last_command: null,
         launcher_state: null,
-        allowed: null,
+        allowed: sampleAllowed,
         check: null,
         participants: [],
         findings: [],
@@ -1076,6 +1122,7 @@ describe('the readers refuse what they cannot read', () => {
         problems_omitted: 0,
         intent: { scenario: 123, case: '', params: { bad: { nested: true } } },
         scenario: null,
+        timeline_url: null,
       },
     });
     expect(malformed?.unreadable).toEqual(

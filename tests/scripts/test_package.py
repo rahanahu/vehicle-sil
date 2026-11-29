@@ -1211,7 +1211,7 @@ class PackageVerifyChecksTest(unittest.TestCase):
         class FakeProc:
             def __init__(self):
                 self.pid = 999999
-                ready = json.dumps({"vehicle_sil_gui": 4, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
+                ready = json.dumps({"vehicle_sil_gui": 5, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
                 self.stdout = io.StringIO(ready + "\n")
 
             def poll(self):

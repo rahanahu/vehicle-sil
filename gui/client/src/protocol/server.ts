@@ -87,6 +87,7 @@ export type {
   SummaryLauncher,
   SummaryParticipant,
   SummaryScenario,
+  SummaryTime,
 } from './server-session';
 
 export {

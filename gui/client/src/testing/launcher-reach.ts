@@ -53,7 +53,7 @@ export const PASSED_THROUGH: readonly string[] = [
   'run result: scenario.inputs',
   'run result: scenario.lines',
   // The file of --timeline as the launcher was given it (the GUI server's temporary file): screens use the summary's
-  // scenario.timeline_url instead
+  // top-level timeline_url instead
   'run result: scenario.timeline',
   // Events v4 persistent serve envelope fields passed through in raw on launcher events
   'event check: run',

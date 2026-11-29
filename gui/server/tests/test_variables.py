@@ -17,7 +17,7 @@ ENGINE = {"peer": "Engine", "name": "engine.demand"}
 
 
 def is_values(watch: int = 1, **fields):
-    return lambda m: m["type"] == "values" and m["id"] == watch and all(m.get(k) == v for k, v in fields.items())
+    return lambda m: m["type"] == "values" and m["watch_id"] == watch and all(m.get(k) == v for k, v in fields.items())
 
 
 def is_time(**fields):
@@ -46,9 +46,10 @@ def test_a_launcher_without_a_control_server_has_no_variables_and_says_why(gui) 
         assert session["variables"]["state"] == "off" and session["variables"]["reason"] == app["variables"]["reason"]
         assert session["variables"]["peers"] == []
         await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
-        status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+        target = {"run_id": session["id"], "instance": app["instance"]}
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
         assert (status, body["error"]["code"]) == (400, "unsupported")
-        await c.post("api/stop-session", {"run_id": session["id"], "instance": app["instance"], "force": False})
+        await c.post("api/stop-session", {**target, "force": False})
         got = await ws.until(is_ended)
         # Told once, right after the run's first session message.
         got = [m for m in got if m["type"] not in ("allowed", "runtime")]  # (the start's `starting` comes first)
@@ -57,7 +58,7 @@ def test_a_launcher_without_a_control_server_has_no_variables_and_says_why(gui) 
         assert "variables" not in got[-1]["session"]  # the session messages never carry them
         _, body = await c.get("api/session")
         assert body["session"]["variables"]["state"] == "off"
-        status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
         assert (status, body["error"]["code"]) == (409, "not-running")
     run_async(talk, gui)
 
@@ -89,9 +90,11 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
             # Standing still before the first step: no sample yet, and that is complete.
             await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
             first = (await ws.until(is_values(paused=True)))[-1]
-            assert first == {"type": "values", "id": 1, "watch_id": 1, "run_id": session["id"], "sim_ms": 0,
+            assert first == {"type": "values", "watch_id": 1, "run_id": session["id"], "sim_ms": 0,
                              "paused": True, "peers": {}}
-            # Optional instance guard: bad or stale instance is refused before any write.
+            # Required instance guard: missing, bad, or stale instance is refused before any write.
+            missing_inst = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+            assert (missing_inst[0], missing_inst[1]["error"]["code"]) == (400, "invalid-field")
             bad_inst = await c.post("api/write", {"run_id": session["id"], "instance": "", "writes": {"Engine": {"engine.demand": 1}}})
             assert (bad_inst[0], bad_inst[1]["error"]["code"]) == (400, "invalid-field")
             stale_inst = await c.post("api/write", {"run_id": session["id"], "instance": "stale-inst", "writes": {"Engine": {"engine.demand": 1}}})
@@ -103,7 +106,7 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
             # It stands still before the first step: the phase is still waiting, and no time event has come.
             _, body = await c.get("api/session")
             assert (body["session"]["phase"], body["session"]["time"]) == ("waiting", None)
-            status, _ = await c.post("api/time", {"command": "step", "ms": 200})
+            status, _ = await c.post("api/time", {"command": "step", "ms": 200, "run_id": session["id"], "instance": instance})
             assert status == 200
             got = await ws.until(is_values(paused=True, sim_ms=200))
             applied = next(m for m in ws.received if is_operation(1, "applied")(m))
@@ -140,7 +143,7 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
             await c.post("api/stop-session", {"run_id": session["id"], "instance": instance, "force": False})
             got = await ws.until(is_ended)
             assert [m["variables"]["state"] for m in got if m["type"] == "variables"] == ["ended"]
-            assert not [m for m in got if m["type"] == "values" and m["id"] == 2]
+            assert not [m for m in got if m["type"] == "values" and m["watch_id"] == 2]
             # After the end the last values are still there for a new watch, once.
             await ws.send({"type": "watch", "id": 3, "variables": [ENGINE]})
             last = (await ws.until(is_values(3)))[-1]
@@ -196,21 +199,22 @@ def test_trouble_with_the_control_server_leaves_the_run_alone(tmp_path: Path, co
         async def talk(c: Client) -> None:
             _, app = await c.get("api/app")
             ws, session = await start(c, start_paused=True)
+            target = {"run_id": session["id"], "instance": app["instance"]}
             await ws.send({"type": "watch", "id": 1, "variables": "all"})
             if trouble == "closes":  # the control server ends after the third step
                 await ws.until(is_variables("ready"))
-                await c.post("api/time", {"command": "resume"})
+                await c.post("api/time", {"command": "resume", **target})
             # the trouble shows: the state, with a reason
             got = await ws.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == wait_for
                                  and m["variables"]["reason"])
             assert gui.token not in got[-1]["variables"]["reason"]
             if trouble != "closes":
-                status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+                status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
                 assert (status, body["error"]["code"]) == (409, "variables-not-ready")
-                await c.post("api/time", {"command": "resume"})
+                await c.post("api/time", {"command": "resume", **target})
             # the run itself goes on as without variables
             await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time" and m["event"]["sim_ms"] > 300)
-            await c.post("api/stop-session", {"run_id": session["id"], "instance": app["instance"], "force": False})
+            await c.post("api/stop-session", {**target, "force": False})
             got = await ws.until(is_ended)
             assert got[-1]["session"]["result"]["result"] == "stopped"
             told = [m["variables"] for m in ws.received if m["type"] == "variables"]
@@ -218,7 +222,7 @@ def test_trouble_with_the_control_server_leaves_the_run_alone(tmp_path: Path, co
             assert reason in told[-1]["reason"] and gui.token not in json.dumps(ws.received)
             if trouble != "closes":
                 assert not [m for m in ws.received if m["type"] == "values"]
-            status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
             assert (status, body["error"]["code"]) == (409, "not-running")
             _, app = await c.get("api/app")
             assert app["variables"]["available"] is True
@@ -231,11 +235,12 @@ def test_a_write_while_the_variables_cannot_be_reached_is_refused_with_the_reaso
         async def talk(c: Client) -> None:
             _, app = await c.get("api/app")
             ws, session = await start(c)
+            target = {"run_id": session["id"], "instance": app["instance"]}
             await ws.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
-            status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
             assert (status, body["error"]["code"]) == (409, "variables-not-ready")
             assert "cannot be reached" in body["error"]["message"]
-            await c.post("api/stop-session", {"run_id": session["id"], "instance": app["instance"], "force": False})
+            await c.post("api/stop-session", {**target, "force": False})
             await ws.until(is_ended)
         run_async(talk, gui)
 
@@ -243,12 +248,14 @@ def test_a_write_while_the_variables_cannot_be_reached_is_refused_with_the_reaso
 def test_the_launcher_dying_ends_the_variables_and_the_open_operations(tmp_path: Path, control_env: dict) -> None:
     with gui_server(tmp_path, env={**control_env, "REPLAY_FAULT": "launcher-crash"}) as gui:
         async def talk(c: Client) -> None:
+            _, app = await c.get("api/app")
             ws, session = await start(c, start_paused=True)
+            target = {"run_id": session["id"], "instance": app["instance"]}
             await ws.until(is_variables("ready"))
-            status, body = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 5}}, "at_ms": 100000})
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 5}}, "at_ms": 100000})
             assert status == 200
             await ws.until(is_operation(body["operation"], "queued"))
-            await c.post("api/time", {"command": "resume"})
+            await c.post("api/time", {"command": "resume", **target})
             got = await ws.until(is_ended)
             end = next(m for m in got if m["type"] == "operation" and m["done"])
             assert end["state"] == "unknown" and end["peers"]["Engine"]["reason"] == "the run ended before the result came"
@@ -266,7 +273,9 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
             _, app = await c.get("api/app")
             ws, session = await start(c, start_paused=True)
             await ws.until(is_variables("ready"))
+            target = {"run_id": session["id"], "instance": app["instance"]}
             sid = session["id"].encode("utf-8")
+            inst = app["instance"].encode("utf-8")
             for raw, code in ((b'{"writes": {"Engine": {"engine.demand": NaN}}}', "invalid-field"),
                               (b'{"writes": {"Engine": {"engine.demand": Infinity}}}', "invalid-field"),
                               (b'{"writes": {"Engine": {"engine.demand": 1e999}}}', "invalid-field"),
@@ -278,27 +287,27 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
                               (b'{"writes": {"Engine": {"engine.mode": "sideways"}}}', "invalid-field"),
                               (b'{"writes": {"Engine": {"engine.demand": 1}}, "at_ms": -5}', "invalid-field"),
                               (b'[1]', "invalid-json"), (b'{"writes"', "invalid-json")):
-                # with the run's id in front: the run is the right one, what follows is wrong
-                status, body = await c.post("api/write", raw=raw.replace(b'{"writes"', b'{"run_id": "%s", "writes"' % sid))
+                # with the run's id and instance in front: the target is the right one, what follows is wrong
+                status, body = await c.post("api/write", raw=raw.replace(b'{"writes"', b'{"run_id": "%s", "instance": "%s", "writes"' % (sid, inst)))
                 assert (status, body["error"]["code"]) == (400, code), raw[:60]
                 assert len(body["error"]["message"]) < 400
             # None of them became an operation; and the checks of every API hold here too.
             _, body = await c.get("api/session")
             assert body["session"]["variables"]["operations"] == []
-            ok = {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}}
+            ok = {**target, "writes": {"Engine": {"engine.demand": 1}}}
             assert (await c.post("api/write", ok, token="wrong"))[0] == 401
             assert (await c.post("api/write", ok, origin="http://evil.example"))[0] == 403
             assert (await c.post("api/write", ok, origin=None))[0] == 403
             assert (await c.post("api/write", ok, host="evil.example"))[0] == 403
             assert (await c.post("api/write", ok, content_type="text/plain"))[0] == 415
             assert (await c.get("api/write"))[0] == 404
-            status, body = await c.post("api/write", raw=(b'{"run_id": "%s", "writes": {"Engine": {"' % sid) + b"x" * 70000 + b'": 1}}}')
+            status, body = await c.post("api/write", raw=(b'{"run_id": "%s", "instance": "%s", "writes": {"Engine": {"' % (sid, inst)) + b"x" * 70000 + b'": 1}}}')
             assert (status, body["error"]["code"]) == (413, "too-large")
             # A parameter after the first step, as the second write: the control server's answer, as the
             # operation's result, with how many writes took effect and which one was refused.
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, **target})
             await ws.until_stands(100)
-            status, body = await c.post("api/write", {"run_id": session["id"],
+            status, body = await c.post("api/write", {**target,
                                                       "writes": {"Engine": {"engine.demand": 1, "engine.mode": 1}}})
             assert status == 200
             got = await ws.until(is_operation(body["operation"], "invalid"))
@@ -308,12 +317,12 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
 
             # Standing still at 100, the step that begins at 100 has run: a write for 100 (or earlier) is too
             # late: at the next step it is refused, or made when asked so; a write for 101 is in time.
-            status, late = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 2}}, "at_ms": 100})
-            status, apply = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 3}}, "at_ms": 0,
+            status, late = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 2}}, "at_ms": 100})
+            status, apply = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 3}}, "at_ms": 0,
                                                        "late": "apply"})
-            status, timely = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 9}}, "at_ms": 101})
+            status, timely = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 9}}, "at_ms": 101})
             await ws.until(is_operation(timely["operation"], "queued"))
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, **target})
             await ws.until(is_operation(timely["operation"], "applied"))
             done = {m["seq"]: m["peers"]["Engine"] for m in ws.received if m["type"] == "operation" and m["done"]}
             assert done[late["operation"]] == {"state": "late", "applied_at_ms": None, "late": True,
@@ -357,6 +366,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             status, started = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert status == 200
             run_id = started["run_id"]
+            target = {"run_id": run_id, "instance": started["instance"]}
             run = app.runtime.runs[0]
             run.emit("control_server", address=addr, tls=False)
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
@@ -364,13 +374,13 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             # Hold Engine in SENT so its WaitOperation(WAIT_FOR_QUEUED) hangs; Body must still succeed concurrently!
             grpc_server.hold_sent.add("Engine")
             slow_engine = asyncio.create_task(
-                app.client.post("api/write", {"run_id": run_id, "writes": {"Engine": {"engine.demand": 25}}})
+                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 25}}})
             )
             await asyncio.sleep(0.05)
             assert not slow_engine.done()
 
             b_status, b_body = await app.client.post(
-                "api/write", {"run_id": run_id, "writes": {"Body": {"body.demand": 60}}}
+                "api/write", {**target, "writes": {"Body": {"body.demand": 60}}}
             )
             assert (b_status, b_body) == (200, {"run_id": run_id, "operation": 2})
 
@@ -398,7 +408,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             grpc_server.hold_sent.add("Engine")
             grpc_server.wait_queued_error = (grpc_server.grpc.StatusCode.UNAVAILABLE, "control link lost")
             f_status, f_body = await app.client.post(
-                "api/write", {"run_id": run_id, "writes": {"Engine": {"engine.demand": 10}}}
+                "api/write", {**target, "writes": {"Engine": {"engine.demand": 10}}}
             )
             assert f_status == 502
             assert f_body["error"]["code"] == "write-failed"
@@ -415,7 +425,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
 
             active_vars.source.close = slow_src_close  # type: ignore[method-assign]
             closing_write = asyncio.create_task(
-                app.client.post("api/write", {"run_id": run_id, "writes": {"Engine": {"engine.demand": 15}}})
+                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 15}}})
             )
             await asyncio.sleep(0.05)
             assert not closing_write.done()
@@ -455,9 +465,9 @@ def test_watches_that_are_wrong_get_an_error_and_the_connection_goes_on(tmp_path
             await ws.send({"type": "watch", "id": 99, "variables": "all"})
             got = await ws.until(lambda m: m["type"] == "error")
             assert got[-1]["code"] == "too-many-watches" and got[-1]["detail"] == {"id": 99}
-            seen = {m["id"] for m in got if m["type"] == "values"}
+            seen = {m["watch_id"] for m in got if m["type"] == "values"}
             while seen != set(range(16)):  # each of the 16 gets its values
-                seen.add((await ws.until(lambda m: m["type"] == "values"))[-1]["id"])
+                seen.add((await ws.until(lambda m: m["type"] == "values"))[-1]["watch_id"])
             await ws.send({"type": "watch", "id": 3, "variables": [ENGINE], "period_ms": 20})  # replacing is not one more
             await ws.send({"type": "unwatch", "id": 4})
             await ws.send({"type": "watch", "id": 99, "variables": [ENGINE]})
@@ -467,7 +477,7 @@ def test_watches_that_are_wrong_get_an_error_and_the_connection_goes_on(tmp_path
             await ws.close()
             other = await c.ws()
             await other.until(is_synced)
-            await c.post("api/time", {"command": "step", "ms": 100})
+            await c.post("api/time", {"command": "step", "ms": 100, "run_id": session["id"], "instance": app["instance"]})
             await c.post("api/stop-session", {"run_id": session["id"], "instance": app["instance"], "force": False})
             got = await other.until(is_ended)
             assert not [m for m in got if m["type"] == "values"]
@@ -504,7 +514,7 @@ def test_a_screen_that_does_not_read_gets_the_latest_values_when_it_reads_again(
             got = await slow.until(lambda m: m["type"] == "values" and m["peers"]["Engine"]["sample_ms"] >= newest)
             backlog = [m for m in got if m["type"] == "values"]
             assert len(backlog) < len(values), f"{len(backlog)} values messages had piled up"
-            status, body = await c.post("api/write", {"run_id": r1["run_id"], "writes": {"Engine": {"engine.demand": 7}}})
+            status, body = await c.post("api/write", {"run_id": r1["run_id"], "instance": r1["instance"], "writes": {"Engine": {"engine.demand": 7}}})
             assert status == 200
             for ws in (slow, fast):  # a result is never dropped, for either
                 await ws.until(is_operation(body["operation"], "applied"))
@@ -520,7 +530,9 @@ def test_a_screen_that_does_not_read_gets_the_latest_values_when_it_reads_again(
 def test_a_run_that_stands_before_its_first_step_is_resumed_from_the_screen(tmp_path: Path, control_env) -> None:
     with gui_server(tmp_path, env=control_env) as gui:
         async def talk(c: Client) -> None:
+            _, app = await c.get("api/app")
             ws, session = await start(c, file="simulation.yaml", start_paused=True, stop_at_ms=1000)
+            target = {"run_id": session["id"], "instance": app["instance"]}
             await ws.until(is_variables("ready"))
             standing = "standing still before the first step"  # the launcher's log line, before or after ready
             if not any(m["type"] == "event" and m["event"]["event"] == "log" and m["event"]["line"].startswith(standing)
@@ -528,12 +540,12 @@ def test_a_run_that_stands_before_its_first_step_is_resumed_from_the_screen(tmp_
                 await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "log"
                                and m["event"]["line"].startswith(standing))
             # A pause changes nothing; the phase stays waiting, and there is still no time event.
-            await c.post("api/time", {"command": "pause"})
+            await c.post("api/time", {"command": "pause", **target})
             await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "command")
             _, body = await c.get("api/session")
             assert (body["session"]["phase"], body["session"]["time"]) == ("waiting", None)
             assert body["session"]["last_command"]["accepted"] is True
-            status, _ = await c.post("api/time", {"command": "resume"})
+            status, _ = await c.post("api/time", {"command": "resume", **target})
             assert status == 200
             got = await ws.until(is_ended)
             assert got[-1]["session"]["result"]["result"] == "passed"
@@ -560,7 +572,7 @@ def test_no_variables_when_the_server_is_told_so_or_cannot_load_the_stubs(tmp_pa
                                                 "reason": app["variables"]["reason"]}
                 # Without the control server the launcher stands still after its first step, as before.
                 await ws.until_stands(0)
-                await c.post("api/time", {"command": "resume"})
+                await c.post("api/time", {"command": "resume", "run_id": session["id"], "instance": app["instance"]})
                 got = await ws.until(is_ended)
                 assert got[-1]["session"]["result"]["result"] == "passed"
             run_async(talk, gui)

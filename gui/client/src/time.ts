@@ -1,5 +1,5 @@
 import { HttpTransport, errorMessage } from './http';
-import { TimeCommand, TimeCommandName } from './protocol';
+import { ServerMessage, TimeCommand, TimeCommandName } from './protocol';
 import { sameRunTarget, type RunTarget } from './session';
 import { CommandView, SessionView, TimeView, isRunActive } from './session-state';
 import { ErrorSink, Readable, Writable, derived, rethrowLater, shallowEqual } from './values';
@@ -71,7 +71,9 @@ export interface TimeState {
 interface Pending {
   command: TimeCommandName;
   target: RunTarget;
-  /** seq of the last command event when it was sent. The next command event after it is the answer. */
+  /** Numeric correlation id sent in POST api/time and echoed by the launcher's command event. */
+  id: number;
+  /** Highest launcher command seq already seen when this command was sent (-1 if none). */
   afterSeq: number;
 }
 
@@ -90,7 +92,7 @@ export interface ClientTime {
   /**
    * Advances virtual time until atMs and pauses there (the launcher rounds up to a multiple of the time step).
    */
-  runUntil?(atMs: number): SendResult;
+  runUntil(atMs: number): SendResult;
   /** Changes the speed (a pause stays in effect). */
   setSpeed(value: number | 'max'): SendResult;
   /**
@@ -117,6 +119,8 @@ export class TimeControl implements ClientTime {
   private readonly failureValue: Writable<{ target: RunTarget; report: TimeFailure } | null>;
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
   private lastLateness: Lateness | null = null;
+  private nextId: number;
+  private readonly stopMessages?: () => void;
 
   /** Time state. */
   readonly state: Readable<TimeState>;
@@ -128,7 +132,10 @@ export class TimeControl implements ClientTime {
     /** How long to wait for an answer (ms). */
     readonly answerTimeoutMs = ANSWER_TIMEOUT_MS,
     onError: ErrorSink = rethrowLater,
+    onMessages?: (listener: (batch: readonly ServerMessage[]) => void) => () => void,
+    idStart: number = 1 + Math.floor(Math.random() * 2 ** 40),
   ) {
+    this.nextId = idStart;
     this.awaitingHttp = new Writable<Pending | null>(null, Object.is, onError);
     this.pending = new Writable<Pending | null>(null, Object.is, onError);
     this.failureValue = new Writable<{ target: RunTarget; report: TimeFailure } | null>(
@@ -136,6 +143,7 @@ export class TimeControl implements ClientTime {
       Object.is,
       onError,
     );
+    this.stopMessages = onMessages?.((batch) => this.onMessages(batch));
     this.state = derived(
       [session, this.awaitingHttp, this.pending, this.failureValue],
       () => this.compute(session.get()),
@@ -183,9 +191,11 @@ export class TimeControl implements ClientTime {
     if (!session || target?.run_id !== session.id) return { sent: false, reason: 'no-session' };
     if (this.state.get().sending !== null) return { sent: false, reason: 'waiting' };
     this.failureValue.set(null);
+    const id = command.id ?? this.nextId++;
     const pending: Pending = {
       command: command.command,
       target,
+      id,
       afterSeq: session.lastCommand?.seq ?? -1,
     };
     this.awaitingHttp.set(pending);
@@ -193,7 +203,7 @@ export class TimeControl implements ClientTime {
     clearTimeout(this.answerTimer);
     this.answerTimer = setTimeout(() => this.giveUp(pending), this.answerTimeoutMs);
     this.transport(
-      { method: 'POST', path: 'api/time', body: { ...command, ...target } },
+      { method: 'POST', path: 'api/time', body: { ...command, id, ...target } },
       (outcome) => {
         if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
         if (outcome.ok || this.pending.get() !== pending) return;
@@ -216,9 +226,49 @@ export class TimeControl implements ClientTime {
 
   /** Stops the wait timer and stops waiting for the answer (when the client closes). */
   dispose(): void {
+    this.stopMessages?.();
     clearTimeout(this.answerTimer);
     this.pending.set(null);
     this.awaitingHttp.set(null);
+  }
+
+  private onMessages(batch: readonly ServerMessage[]): void {
+    const pending = this.pending.get();
+    if (!pending) return;
+    if (!sameRunTarget(this.currentTarget(), pending.target)) {
+      clearTimeout(this.answerTimer);
+      this.pending.set(null);
+      return;
+    }
+    for (const message of batch) {
+      if (
+        message.type === 'event' &&
+        message.run_id === pending.target.run_id &&
+        message.event.event === 'command' &&
+        message.event.id === pending.id &&
+        message.event.seq > pending.afterSeq
+      ) {
+        clearTimeout(this.answerTimer);
+        this.pending.set(null);
+        return;
+      }
+      if (message.type === 'hello' || message.type === 'session') {
+        const s = message.session;
+        const answeredBySummary =
+          (message.type === 'hello' && message.instance !== pending.target.instance) ||
+          s === null ||
+          s.id !== pending.target.run_id ||
+          !isRunActive(s) ||
+          (s.last_command !== null &&
+            s.last_command.id === pending.id &&
+            s.last_command.seq > pending.afterSeq);
+        if (answeredBySummary) {
+          clearTimeout(this.answerTimer);
+          this.pending.set(null);
+          return;
+        }
+      }
+    }
   }
 
   /** The answer timed out: if no answer has come yet, stop waiting and say so. */
@@ -257,12 +307,19 @@ export class TimeControl implements ClientTime {
     this.lastLateness = lateness;
     const lastCommand = session?.lastCommand ?? null;
     const pending = this.pending.get();
+    const awaitingHttp = this.awaitingHttp.get();
     const target = this.currentTarget();
     let sending: TimeCommandName | null = null;
     if (pending && sameRunTarget(pending.target, target)) {
       const answered =
-        !session || !isRunActive(session) || (session.lastCommand?.seq ?? -1) > pending.afterSeq;
-      sending = this.awaitingHttp.get() === pending || !answered ? pending.command : null;
+        !session ||
+        !isRunActive(session) ||
+        (session.lastCommand !== null &&
+          session.lastCommand.id === pending.id &&
+          session.lastCommand.seq > pending.afterSeq);
+      sending = awaitingHttp === pending || !answered ? pending.command : null;
+    } else if (awaitingHttp && sameRunTarget(awaitingHttp.target, target)) {
+      sending = awaitingHttp.command;
     }
     const failure = this.failureValue.get();
     return {

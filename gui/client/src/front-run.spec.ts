@@ -2,6 +2,7 @@ import { ActionError } from './front-types';
 import { HttpError } from './http';
 import {
   commandEvent,
+  defaultRuntime,
   notRunning,
   ok,
   refusal,
@@ -118,9 +119,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -149,15 +151,24 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const rig = await open();
       const ended = summary({
         state: 'ended',
-        launcher: { pid: 1, running: false, exit_code: 0, signal: null, silent_s: null },
+        launcher: {
+          mode: 'direct',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
         allowed: serverAllowed(2, startOk, notRunning),
       });
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: ended,
           allowed: serverAllowed(2, startOk, notRunning),
           replay: null,
@@ -179,9 +190,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -282,11 +294,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const rig = await open();
       await rig.deliver({
         type: 'hello',
-        vehicle_sil_gui: 4,
+        vehicle_sil_gui: 5,
         version: '0.1.0',
         instance: 'i1',
         session: null,
-        allowed: null,
+        allowed: serverAllowed(1, startOk, notRunning),
         replay: null,
         runtime: { mode: 'hot', state: 'idle', config: null, reason: null, message: null },
       });
@@ -367,14 +379,14 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         steps_omitted: 0,
         status: null,
         over_at_ms: null,
-        timeline_url: null,
       };
       await rig.deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 4,
+          vehicle_sil_gui: 5,
           version: '0.1.0',
           instance: 'x',
+          runtime: defaultRuntime,
           session: null,
           allowed: serverAllowed(1, startOk, notRunning),
           replay: null,
@@ -482,6 +494,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
                     type: 'real',
                     role: 'input',
                     writable: true,
+                    builtin: false,
+                    availability: 'active',
                     unit: 'rpm',
                     min: null,
                     max: null,
@@ -495,6 +509,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             peers_omitted: 0,
             variables_omitted: 0,
             operations: [],
+            operations_from_seq: 0,
           },
         },
       );
