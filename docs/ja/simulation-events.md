@@ -142,7 +142,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `at_ms` | 受け付けた `step`、`run_until` と、時刻つきの `pause` にだけあります。`step` では、その step の後に止まる仮想時刻で、受け付けた時点で決まります（どこから数えるかは「標準入力のコマンド」を見てください）。ほかの 2 つでは、頼んだ仮想時刻（タイムステップの倍数に切り上げたもの）。その時刻がすでに過ぎている場合を除き、止まる時刻です（「標準入力のコマンド」を見てください） |
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
 
-`command` を書くのは、標準入力からコマンドを受けたとき（`--stdin-commands`）と、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。
+`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -413,7 +413,7 @@ participant の `log` の終わりの側には、保証がありません。part
 - 機種を書いた設定ファイルに `--variant` がない。
 - `--variant` の名前が設定ファイルにない。
 
-`run` やほかのコマンド（`check`、`version`、`serve`、コマンドなし）に `--events` を付けたときは、イベントを書きません。引数のエラーとして標準エラーに書き、終了コードは 4 です。
+`run`、`check`、`test`、`connections`、`version`、またはコマンドより前に `--events` を付けたときは、イベントを書きません。引数のエラーとして標準エラーに書き、終了コードは 4 です。`serve [--once]` に `--events` を付けたときも引数のエラー（標準エラーと終了コード 4）ですが、`serve` のほかの起動時引数エラーと同じく、標準出力に `hello` とランチャー直下の `result`（`"usage"`）を書きます。
 
 ### `log` の行
 
@@ -477,7 +477,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 シミュレーションが終わると、`vehicle_sil_launch` は `result` を書き終えるまで待ちます。待つのは、読む側が読んでいても長くて 30 秒（`--events-stall-ms` の値）です。待っているイベントが多く、読む側が遅いと、読む側が `result` を受け取れないことがあります。書き込みが 0.5 秒進まない間に、止める要求が 2 回以上になったとき（それまで要求がなければ 1 回目が来たとき）は、そこで待つのをやめます。
 
-`result` を書けなかったときの終了コードは 3 で、標準エラーに `error: cannot write the result to the standard output (<理由>)` と書きます。`stop` コマンドで止めた実行（書けていれば 0 か 5、エラーがあれば 1）でも同じです。結果を待つ側が、結果を受け取っていないためです。中断された実行（シグナル、標準入力の終わり、閉じた標準出力）だけは、130 で終わり、この行は書きません。
+`serve --once` で `result` を書けなかったときの終了コードは 3 で、標準エラーに `error: cannot write the result to the standard output (<理由>)` と書きます。`stop` コマンドで止めた実行（書けていれば 0 か 5、エラーがあれば 1）でも同じです。結果を待つ側が、結果を受け取っていないためです。中断された実行（シグナル、標準入力の終わり、閉じた標準出力）だけは、130 で終わり、この行は書きません（複数回実行する `serve` で先立つ中断なしに `result` を書けなかったときは終了コード 130、その実行が汚染状態で終わっていれば 6 で終わります）。
 
 ### 読む側がいなくなったとき
 
@@ -486,12 +486,12 @@ participant の `log` の終わりの側には、保証がありません。part
 | すること | 内容 |
 |---|---|
 | イベントの出力を閉じる | その後は、`result` を含めて何も書きません（書きかけの行が途中で切れることがあります）。 |
-| 止める要求として扱う | 1 回目の Ctrl+C と同じです。 |
-| 標準エラーに理由を 1 行書く | `vehicle_sil_launch: cannot write the events (<理由>): stopping the run` |
+| 止める要求として扱う | 実行中の Run に対して 1 回目の Ctrl+C と同じ扱いになり、ランチャーを終了します。 |
+| 標準エラーに理由を 1 行書く | `vehicle_sil_launch: cannot write the events (<理由>): the launcher ends` |
 | 結果と終了コード | 結果の `interrupted_by` は `"output closed"`、終了コードは 130 です（SIGPIPE で終わりません）。 |
 
-- すでに止める要求を受けていれば、止める要求としては何もしません（2 回目に数えません）。このとき、標準エラーの行の終わりは `no more events are written` です。
-- `result` を書くのを待っている間に閉じたときは、この行ではなく、上の `error: cannot write the result ...` の行です。
+- 実行中の Run に対してすでに止める要求を受けていれば、その Run への 2 回目の停止要求には数えません（ランチャー自体は終了へ進みます）。標準エラーの行の終わりは変わらず `: the launcher ends` です。
+- `serve --once` が `result` を書くのを待っている間に閉じたときは、この行ではなく、上の `error: cannot write the result ...` の行です。
 - 標準エラーも読まれていないと、この行は読まれません（`vehicle_sil_launch` は、それでも終わります）。
 
 標準出力が、書き込みで待たない設定（`O_NONBLOCK` など）のパイプでも同じように動きます。いっぱいのときは、閉じたとは扱わず、空くのを待ちます。
@@ -502,7 +502,7 @@ participant の `log` の終わりの側には、保証がありません。part
 - 改行で終わらない最後の行は捨てます（`vehicle_sil_launch` が強制終了された、出力が閉じた）。
 - 知らない `event` と知らないキーは無視します。
 - 標準エラーも読みます（読み捨ててもかまいません）。
-- `vehicle_sil_launch` を起動して終わりまで読むプログラム（GUI、CI のスクリプト）は、`--stdin-commands` も付けます。
+- `serve [--once]` を動かし続けたい間は標準入力を開いたままにします（`serve` に `--stdin-commands` は付けないでください。`serve` は常に標準入力を読み、標準入力が閉じると実行中の Run を止めてランチャーを終了します）。
 
 | 見えたこと | 意味 |
 |---|---|
@@ -515,14 +515,14 @@ participant の `log` の終わりの側には、保証がありません。part
 
 `serve [--once]` のとき、標準エラーに書くのは `vehicle_sil_launch` 自身の通知（引数のエラー、イベントを書けなくなった、結果を書けない、想定外の失敗）だけで、participant の行も経過も書きません。`vehicle_sil_launch` の中のライブラリが標準出力に書いたものは、標準エラーに行きます（イベントの行に混ざりません）。
 
-`--stdin-commands` を付けておくと、起動したプログラムが止まるか終わったときに標準入力が閉じるので、`vehicle_sil_launch` は標準出力の状態によらず、すぐに順に止まります。
+`serve [--once]`（および `run --stdin-commands`）では、起動したプログラムが止まるか終わって標準入力が閉じると、標準出力の状態によらず、すぐに順に止まります。
 
 ### そのほかのルール
 
 - 文字列のエスケープは `--json` と同じです（`"`、`\`、制御文字。UTF-8 でないバイトは U+FFFD）。`log` の `line` は、上のとおり先に `?` に置き換えています。
 - 行の長さに上限はありません（`check` と `result` は大きくなります）。
 - `serve` は `--json`、`--events`、`--stdin-commands` を取りません（指定すると引数のエラーになります。`serve` は常に NDJSON イベントを書き、標準入力のコマンドを読みます）。
-- `serve --once` の終了コードは `run` と同じです（複数回実行する `serve` は [常駐ランチャー（`serve`）](#常駐ランチャーserve) を参照）。
+- `serve --once` の終了コードは `run` と同じです（汚染時は 6 で終わります。複数回実行する `serve` は [常駐ランチャー（`serve`）](#常駐ランチャーserve) を参照）。
 
 ### 例
 
@@ -594,7 +594,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |
 
-オブジェクトのほかのキーは無視します。`at_ms` を付けた `pause` は、時刻なしの `pause` として扱います（時刻で止めるには `run_until` を使います）。`--stdin-commands` のない実行でも、`state` のイベントは `run_until` を標準入力の答えとして示します。イベントを読む側が読んでいなくても、コマンドは受け付けて実行します。
+知らないキーは無視します（`serve` では `run`、`request`、`intent`、`timeline`、`variant`、`disable`、`enable`、`manual`、`force` などコマンド固有のキーを読みます。`run --stdin-commands` でも、`"run"` や `stop` の `"force"` を書いた場合は形を検証したうえで値だけを無視します）。`at_ms` を付けた `pause` は、時刻なしの `pause` として扱います（時刻で止めるには `run_until` を使います）。`run --stdin-commands` ではイベントストリームなしでコマンドを受け付けて実行します。
 
 ### 時間のコマンドを受け付ける条件
 
@@ -644,7 +644,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 | 項目 | 標準入力 | クライアント |
 |---|---|---|
-| `--stdin-commands` がないとき | 読みません。 | 受け付けます。 |
+| `--stdin-commands` のない `run` | 読みません。 | 受け付けます（`--control` あり）。 |
 | 時刻つきの `pause` | 送れません。 | 送れます。 |
 | シミュレーションが終わった後の停止 | `stop` を受け付けて、何もしません。 | `Stop` を拒否します。 |
 
@@ -816,7 +816,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `connect-counts` | イベント `outside`、結果の `outside[].to_outside` と `from_outside` の数（この機能の前は `null`）、人向けの結果の `outside:` の行の末尾の数、指摘 `connect-nothing-received`、`run` が起こすブリッジのコマンドの `--stats-every-ms 1000` |
 | `state` | イベント `state`、イベント `command` の `reason` と `id`、標準入力のコマンドの `id` |
 | `time-policy` | `--time-policy`、照合の JSON の `time_lock`、指摘 `outside-real-time`、`outside-speed-set`、`outside-not-real-time`、`outside-time-changed`、`unsynchronized-time-changed`、断ったコマンドと `allowed` の理由 `outside-real-time`、注意 `outside-not-real-time`（この機能の前は、警告 `connect-not-real-time`、`connect-start-paused`、`connect-time-changed` で、`--connect` のある実行はファイルの速さで動き、時間のコマンドをすべて受け付けました） |
-| `request` | `--request`、指摘 `connect-network-unused` と `request-params-unused`、照合と結果の JSON でパラメーターの `from` が `request_file` になること |
+| `request` | `--request`、指摘 `connect-network-unused`・`request-params-unused`・`request-record-unused`、照合と結果の JSON でパラメーターの `from` が `request_file` になること |
 | `scenario-samples` | シナリオの `samples`、実行ファイルに渡す `--sample-every-step`、指摘 `scenario-samples-*` と `scenario-not-observed` |
 | `control-server` | イベント `control_server`、`command` の `source` の `"control_server"` と `at_ms`、`--control-credentials`、`--control-tls-cert`、`--control-tls-key`、`--control-audit-log`、`interrupted_by` の `"control server stop"`、`--start-paused` で時刻 0 のステップの前に止まること |
 | `scenario-end-ms` | シナリオファイルの最上位 `end_ms`、および `check --json`・`run --json`・`--timeline` の `end_ms` |
@@ -867,11 +867,11 @@ participant の `log` の終わりの側には、保証がありません。part
 {"command":"stop","run":"0123456789abcdef-1","force":false,"id":5}
 ```
 
-- `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"`、`"disable"`、`"enable"`、`"manual"` 配列を指定可能。`"config"` は拒否）、`status`、`metadata`、`file_sha256`、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
+- `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"` 文字列と `"disable"`、`"enable"`、`"manual"` 配列を指定可能。`"config"` は拒否）、`status`、`metadata`（`file_sha256` を含む）、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
-- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"` で拒否します。
+- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"timeline"` なしで記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`、`"record_can"`）を指定した場合は、即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
 - `stop`、`pause`、`resume`、`step`、`run_until`、`speed`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。ランチャー直下のコマンド（`run`、`prepare`、`status`）は `"run"` を省略するか妥当な文字列であれば無視します。
-- 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。
+- 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
 
 ## 関連するドキュメント
 
