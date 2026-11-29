@@ -8,9 +8,9 @@
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/real_time_clock.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/peer/peer.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 #include "vehicle_sil/testkit/recorders.hpp"
 
 #include <algorithm>
@@ -247,7 +247,7 @@ std::vector<std::string> on_local_bus()
 {
     BrakeModel model;
     int sent = 0;
-    vehicle_sil::testkit::LocalCan bus;
+    vehicle_sil::LocalBench bus;
     auto& engineCan = bus.add_j1939("engine", 10ms);
     install_engine_ecu(engineCan);
     bus.on_step("engine", [&](SimTime now) { engine_step(engineCan, sent, now); });
@@ -537,7 +537,7 @@ private:
 TEST_CASE(peer_runs_in_real_time_with_an_external_port)
 {
     InProcessRegistry registry;
-    can::ManualRealTimeClock clock;
+    vehicle_sil::step::ManualRealTimeClock clock;
     PeerOptions o;
     o.participant = "RealTime";
     o.registry_uri = registry.uri;
@@ -872,7 +872,7 @@ std::vector<std::string> ecu_pair_on_local_bus()
     ecu_pair::EngineModel engine;
     ecu_pair::Dashboard dash;
     DashboardTrace trace;
-    vehicle_sil::testkit::LocalCan bus;
+    vehicle_sil::LocalBench bus;
     ecu_pair::install_engine(bus.add_ecu("engine", 10ms), engine);
     ecu_pair::install_cab(bus.add_ecu("cab", 5ms), dash);
     bus.on_step("cab", [&](SimTime now) { trace.record(now, dash); });
@@ -1216,7 +1216,7 @@ void same_text(const std::string& actual, const std::string& expected)
 TEST_CASE(peer_gives_its_j1939_nodes_the_values_of_its_options_until_the_start)
 {
     InProcessRegistry registry;
-    can::ManualRealTimeClock clock;
+    vehicle_sil::step::ManualRealTimeClock clock;
     PeerOptions o;
     o.participant = "Engine2";
     o.registry_uri = registry.uri;
@@ -1333,7 +1333,7 @@ TEST_CASE(peer_says_that_the_node_of_a_j1939_nodes_entry_came_after_the_first_st
     PeerOptions o;
     o.participant = "Engine2";
     o.registry_uri = registry.uri;
-    can::ManualRealTimeClock clock;
+    vehicle_sil::step::ManualRealTimeClock clock;
     o.virtual_time = std::nullopt;
     o.real_time_clock = &clock;
     o.j1939_nodes = {node_entry("VehicleCAN", 0x00, 0x01), node_entry("BodyCAN", std::nullopt, 0x05),

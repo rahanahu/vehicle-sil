@@ -10,7 +10,7 @@ namespace vehicle_sil::runner::detail {
 
 namespace {
 
-/// run --events: the virtual time is written at most this often while it moves.
+/// serve / serve --once: the virtual time is written at most this often while it moves.
 constexpr std::chrono::milliseconds kTimeInterval{100};
 
 } // namespace

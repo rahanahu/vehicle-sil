@@ -8,7 +8,7 @@
 #include "j1939_transport_util.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/listener.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 #include "vehicle_sil/j1939/observer.hpp"
@@ -227,7 +227,7 @@ struct Rig
     Recording recording;
     std::function<void(SimTime)> apps[3];
     std::function<void(SimTime)> spy_app;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
 };
 
 /// Steps of A, B, C and the listening participant.

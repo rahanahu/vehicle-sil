@@ -121,7 +121,6 @@ Runs a registry, a controller and 4 peers (1 / 2 / 5 / 10 ms, all on `Peer`) as 
 |---|---|
 | `J1939Events`, `FrameLog` | `testkit/recorders.hpp` |
 | `faults` | `testkit/faults.hpp` |
-| `LocalCan` | `testkit/local_can.hpp` |
 
 - Tests: `tests/testkit`
 - `ctest -R`: `^testkit\.`, `^ecu_api\.`, `^param_service\.`

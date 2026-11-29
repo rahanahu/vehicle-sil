@@ -6,7 +6,7 @@
 #include "j1939_bench.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/name.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 
@@ -323,7 +323,7 @@ Pair two_networks(SimDuration stepA, SimDuration stepB, std::uint64_t nameA, std
     can::Host hostB;
     hostA.add(netA, bus.attach());
     hostB.add(netB, bus.attach());
-    can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(hostA, stepA);
     driver.add(hostB, stepB);
     driver.run_until(at(1s));

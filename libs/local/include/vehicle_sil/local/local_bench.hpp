@@ -7,7 +7,6 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/tap_port.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 #include "vehicle_sil/ecu/ecu.hpp"
@@ -17,6 +16,7 @@
 #include "vehicle_sil/lin/lin_master.hpp"
 #include "vehicle_sil/lin/lin_slave.hpp"
 #include "vehicle_sil/lin/virtual_lin_bus.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <functional>
 #include <memory>
@@ -252,7 +252,7 @@ private:
     /// The ECUs added without a bus name (add_j1939()), in the order added.
     std::vector<std::string> unnamed_ecus_;
     std::vector<std::unique_ptr<Site>> sites_;
-    can::StepDriver driver_;
+    step::StepDriver driver_;
     SimTime now_{};
     bool started_ = false;
 };

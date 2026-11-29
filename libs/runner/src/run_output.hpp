@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Where a run writes: the launcher's own lines, the participants' lines, their log files, and the
-// events of run --events. Internal.
+// events of serve / serve --once. Internal.
 #pragma once
 
 #include "vehicle_sil/config/detail/check_words.hpp"
@@ -72,10 +72,10 @@ public:
     };
     [[nodiscard]] Held hold() { return Held(*this); }
 
-    /// A line of the launcher: a "log" event of run --events, else a line with the launcher's tag.
+    /// A line of the launcher: a "log" event of serve / serve --once, else a line with the launcher's tag.
     void say(const std::string& text) { hold().say(text); }
 
-    /// Writes an event (run --events) with what `emit` writes. Does not take the lock.
+    /// Writes an event (serve / serve --once) with what `emit` writes. Does not take the lock.
     template <class Emit>
     void event(Emit emit) const
     {
@@ -94,7 +94,7 @@ public:
     /// also kept for last_line(), and a statistics line with its counts is not shown (see above).
     void on_line(std::size_t index, std::string_view line);
 
-    /// run --events: writes the event "outside" of each bridge whose counts were held back and are
+    /// serve / serve --once: writes the event "outside" of each bridge whose counts were held back and are
     /// due at `now` (OutsideNote::due()). The thread that watches the simulation, at each look.
     void outside_due(std::chrono::steady_clock::time_point now);
 
@@ -143,7 +143,7 @@ private:
     /// read without the lock); null if it is not a bridge of --connect. The bridge's state below
     /// (`outside_`, `states_`, at the same index) is what changes while it runs.
     [[nodiscard]] const config::NetworkOutside* outside_of(std::size_t index) const;
-    /// The event "outside" of the bridge `index` (run --events). Under the lock. Only for a bridge.
+    /// The event "outside" of the bridge `index` (serve / serve --once). Under the lock. Only for a bridge.
     void write_outside(std::size_t index, const OutsideCounts& counts) const;
     /// Tells RunControls the state of the bridges at `now` (RunState::outside), if it differs from
     /// what was told last. Under the lock, which also keeps two threads from telling an older state

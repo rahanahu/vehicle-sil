@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //
-// The test kit's ECUs (LocalCan::add_ecu()): an ECU with networks on several named buses, its
+// The test kit's ECUs (LocalBench::add_ecu()): an ECU with networks on several named buses, its
 // work per step, the lookups by ECU and network, the set-up rules, the forms without a bus name
 // on the only bus, and the order of destruction. Built without SIL Kit.
 #include "test_harness.hpp"
 
 #include "vehicle_sil/ecu/ecu.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -20,13 +20,13 @@
 
 using namespace std::chrono_literals;
 using vehicle_sil::Ecu;
+using vehicle_sil::LocalBench;
 using vehicle_sil::SimDuration;
 using vehicle_sil::SimTime;
 using vehicle_sil::unit::throws;
 using vehicle_sil::unit::throws_with;
 namespace can = vehicle_sil::can;
 namespace j1939 = vehicle_sil::j1939;
-using vehicle_sil::testkit::LocalCan;
 
 namespace {
 
@@ -93,7 +93,7 @@ struct Probe
 
 TEST_CASE(testkit_gateway_ecu_forwards_between_two_buses_in_the_same_step)
 {
-    LocalCan buses;
+    LocalBench buses;
     install_source(buses.add_ecu("source", 10ms), "A", 0x10);
     install_gateway(buses.add_ecu("gateway", 10ms));
     auto& sink = buses.add_ecu("sink", 5ms);
@@ -140,7 +140,7 @@ TEST_CASE(testkit_gateway_ecu_forwards_between_two_buses_in_the_same_step)
 
 TEST_CASE(testkit_ecu_runs_on_step_and_every_in_the_order_added)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& ecu = buses.add_ecu("ecu", 10ms);
     std::vector<std::string> calls;
     const auto record = [&calls](std::string what) {
@@ -164,7 +164,7 @@ TEST_CASE(testkit_ecu_runs_on_step_and_every_in_the_order_added)
 
 TEST_CASE(testkit_ecu_runs_at_once_in_the_first_step_at_or_after_its_time)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& ecu = buses.add_ecu("ecu", 10ms);
     std::vector<std::string> calls;
     const auto record = [&calls](std::string what) {
@@ -195,7 +195,7 @@ TEST_CASE(testkit_ecu_runs_at_once_in_the_first_step_at_or_after_its_time)
 TEST_CASE(testkit_a_form_without_a_bus_name_makes_the_only_bus)
 {
     {
-        LocalCan buses;
+        LocalBench buses;
         // No bus yet: nothing is made.
         CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(buses.bus("J1939_CAN")); },
                                              "bus(\"J1939_CAN\"): no bus named \"J1939_CAN\": there is no bus yet"));
@@ -226,7 +226,7 @@ TEST_CASE(testkit_a_form_without_a_bus_name_makes_the_only_bus)
     }
     {
         // The result does not depend on the order of the lookups: a failed one changes nothing.
-        LocalCan buses;
+        LocalBench buses;
         CHECK(buses.inject(at(0ms), value_frame(1)) == can::SendResult::Accepted); // makes the bus
         CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.bus("X")); }));
         CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.bus("Y")); }));
@@ -237,7 +237,7 @@ TEST_CASE(testkit_a_form_without_a_bus_name_makes_the_only_bus)
     }
     {
         // A failed inject() with a bus name names no bus either.
-        LocalCan buses;
+        LocalBench buses;
         CHECK(buses.inject(at(0ms), value_frame(1)) == can::SendResult::Accepted);
         buses.run_until(at(10ms));
         CHECK(throws<std::out_of_range>([&] { buses.inject("CAN", at(20ms), value_frame(2)); }));
@@ -245,7 +245,7 @@ TEST_CASE(testkit_a_form_without_a_bus_name_makes_the_only_bus)
     }
     {
         // An ECU's can(network) names the bus too, also when it comes first after add_j1939().
-        LocalCan buses;
+        LocalBench buses;
         buses.add_j1939("legacy", 10ms);
         buses.add_ecu("display", 10ms).can("J1939_CAN");
         CHECK(&buses.bus("J1939_CAN") == &buses.bus());
@@ -260,7 +260,7 @@ TEST_CASE(testkit_a_form_without_a_bus_name_makes_the_only_bus)
 // ECU added after it with the right name is on the same bus as the injector: there is one bus.
 TEST_CASE(testkit_a_misspelt_lookup_names_no_bus)
 {
-    LocalCan buses;
+    LocalBench buses;
     CHECK(buses.inject(at(0ms), value_frame(7)) == can::SendResult::Accepted); // makes the bus
     CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(buses.injector("CAM")); },
                                          "no bus named \"CAM\": the only bus has no name yet"));
@@ -287,7 +287,7 @@ TEST_CASE(testkit_named_and_unnamed_forms_share_the_only_bus_in_either_order)
         std::vector<std::pair<long long, int>> seen;
     };
     const auto build = [](bool unnamed_first) {
-        LocalCan buses;
+        LocalBench buses;
         std::vector<std::pair<long long, int>> seen;
         const auto add_legacy = [&] {
             auto& node = buses.add_j1939("legacy", 10ms).add_node({.address = 0x20});
@@ -326,7 +326,7 @@ TEST_CASE(testkit_named_and_unnamed_forms_share_the_only_bus_in_either_order)
     j1939::NetworkOptions bad;
     bad.max_frames_per_step = 0;
     {
-        LocalCan buses;
+        LocalBench buses;
         CHECK(throws<std::invalid_argument>([&] { buses.add_j1939("half", 10ms, bad); }));
         CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.ecu("half")); }));
         CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.bus("")); })); // not made
@@ -354,7 +354,7 @@ TEST_CASE(testkit_a_second_bus_after_an_ecu_without_a_bus_name_is_an_error)
 {
     {
         // inject() without a bus name added no ECU: a second bus is fine.
-        LocalCan buses;
+        LocalBench buses;
         CHECK(buses.inject(at(0ms), value_frame(1)) == can::SendResult::Accepted);
         auto& first = buses.bus();
         buses.add_ecu("engine", 10ms).j1939("A");
@@ -364,7 +364,7 @@ TEST_CASE(testkit_a_second_bus_after_an_ecu_without_a_bus_name_is_an_error)
     }
     for (const bool unnamedFirst : {true, false})
     {
-        LocalCan buses;
+        LocalBench buses;
         if (unnamedFirst)
         {
             buses.add_j1939("legacy", 10ms);
@@ -394,7 +394,7 @@ TEST_CASE(testkit_a_second_bus_after_an_ecu_without_a_bus_name_is_an_error)
 // buses, and adds nothing.
 TEST_CASE(testkit_forms_without_a_bus_name_need_a_single_bus)
 {
-    LocalCan buses;
+    LocalBench buses;
     buses.add_ecu("engine", 10ms).j1939("A");
     buses.add_ecu("cab", 10ms).can("B");
     const std::string list = "(\"A\", \"B\")";
@@ -410,7 +410,7 @@ TEST_CASE(testkit_forms_without_a_bus_name_need_a_single_bus)
 
 TEST_CASE(testkit_ecu_lookups_and_setup_errors)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& gateway = buses.add_ecu("gateway", 10ms);
     gateway.j1939("A");
     gateway.j1939("B");
@@ -441,12 +441,12 @@ TEST_CASE(testkit_ecu_lookups_and_setup_errors)
     CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.ecu("missing")); }));
     CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.host("missing")); }));
     CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(buses.bus("C")); }, "Buses: \"A\", \"B\""));
-    CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(LocalCan{}.ecu("missing")); }, "ECUs: none"));
+    CHECK(throws_with<std::out_of_range>([&] { static_cast<void>(LocalBench{}.ecu("missing")); }, "ECUs: none"));
     CHECK(throws<std::out_of_range>([&] { static_cast<void>(buses.injector("C")); }));
     CHECK(throws<std::out_of_range>([&] { buses.inject("C", at(0ms), can::Frame{}); }));
     CHECK((buses.ecu_names() == std::vector<std::string>{"gateway", "empty"}));
     // add_j1939() checks the name like add_ecu().
-    LocalCan unnamed;
+    LocalBench unnamed;
     unnamed.add_j1939("tool", 10ms);
     CHECK(throws<std::invalid_argument>([&] { unnamed.add_j1939("tool", 10ms); }));
     CHECK(throws<std::invalid_argument>([&] { unnamed.add_j1939("", 10ms); }));
@@ -472,7 +472,7 @@ TEST_CASE(testkit_ecu_destroys_what_it_emplaced_after_its_networks)
 {
     std::vector<std::string> log;
     {
-        LocalCan buses;
+        LocalBench buses;
         for (const std::string name : {"first", "second"})
         {
             auto& ecu = buses.add_ecu(name, 10ms);
@@ -513,7 +513,7 @@ can::Frame standard(std::uint32_t id, std::uint8_t value)
 // it does not count in the one-name forms. The set-up rules.
 TEST_CASE(testkit_ecu_raw_can_lookups_and_setup_errors)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& mixed = buses.add_ecu("mixed", 10ms);
     mixed.j1939("A");
     auto& rawA = mixed.can("A");
@@ -545,7 +545,7 @@ TEST_CASE(testkit_ecu_raw_can_lookups_and_setup_errors)
 // finds a J1939 network; std::out_of_range for an unknown ECU or network.
 TEST_CASE(testkit_ecu_raw_channel_lookup)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& mixed = buses.add_ecu("mixed", 10ms);
     mixed.j1939("A");
     auto& rawA = mixed.can("A");
@@ -571,7 +571,7 @@ TEST_CASE(testkit_ecu_raw_channel_lookup)
 // in the same step, and the other way round.
 TEST_CASE(testkit_ecu_raw_can_beside_j1939_on_one_bus)
 {
-    LocalCan buses;
+    LocalBench buses;
     auto& mixed = buses.add_ecu("mixed", 10ms);
     auto& node = mixed.j1939("A").add_node({.address = 0x10});
     auto& raw = mixed.can("A");
@@ -630,7 +630,7 @@ TEST_CASE(testkit_ecu_destroys_its_raw_channels_after_its_networks)
 {
     std::vector<std::string> log;
     {
-        LocalCan buses;
+        LocalBench buses;
         auto& ecu = buses.add_ecu("ecu", 10ms);
         ecu.emplace<Probe>(log, "model");
         auto& raw = ecu.can("A");

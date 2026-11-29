@@ -35,7 +35,7 @@ namespace stop_source {
 inline constexpr int kStopCommand = -1;
 /// Standard input ended (run --stdin-commands).
 inline constexpr int kEndOfInput = -2;
-/// The reader of the events has gone (run --events).
+/// The reader of the events has gone (serve / serve --once).
 inline constexpr int kOutputClosed = -3;
 /// A client of the control server called Stop (run --control).
 inline constexpr int kControlStop = -4;

@@ -7,7 +7,7 @@
 #include "network_test_access.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/name.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 
@@ -441,7 +441,7 @@ Outcome three_networks(const std::array<SimDuration, 3>& steps, const std::array
     std::array<std::unique_ptr<Network>, 3> networks;
     std::array<std::unique_ptr<can::Host>, 3> hosts;
     std::array<Node*, 3> nodes{};
-    can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     for (std::size_t i = 0; i < 3; ++i)
     {
         networks[i] = std::make_unique<Network>();

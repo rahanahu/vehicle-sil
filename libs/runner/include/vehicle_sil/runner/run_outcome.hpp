@@ -429,7 +429,7 @@ namespace detail {
 /// The findings of assess_run(`outcome`) that are settled while the participants are still being
 /// ended: whatever happens to them from here on, assess_run() of the final outcome has each of
 /// these unchanged. (Left out: a participant that failed while its process still runs, whose
-/// finding says how the process ended.) What run --events writes before the participants end.
+/// finding says how the process ended.) What `serve` / `serve --once` writes before the participants end.
 [[nodiscard]] std::vector<config::Finding> settled_findings(const RunOutcome& outcome);
 } // namespace detail
 

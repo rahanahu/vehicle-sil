@@ -6,7 +6,6 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
 #include "vehicle_sil/can/tap_port.hpp"
 #include "vehicle_sil/can_silkit/silkit_can_port.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
@@ -14,6 +13,7 @@
 #include "vehicle_sil/ecu/ecu.hpp"
 #include "vehicle_sil/ecu/j1939_node_argument.hpp"
 #include "vehicle_sil/j1939/network.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -127,7 +127,7 @@ struct PeerOptions
     SimDuration max_idle = std::chrono::milliseconds(10);
     /// Real time: the clock of the driver and the ports. nullptr: the peer uses a
     /// SteadyRealTimeClock of its own. Must outlive the peer.
-    can::RealTimeClock* real_time_clock = nullptr;
+    step::RealTimeClock* real_time_clock = nullptr;
     /// Other names for the networks, where the simulation calls a network differently from this
     /// ECU's code: the simulation's name -> the name the code gives (j1939(), can(), lin_master(),
     /// lin_slave(), ethernet()). {{"VehicleCAN", "J1939_CAN"}}: what the code makes with
@@ -329,7 +329,7 @@ public:
     [[nodiscard]] bool uses_virtual_time() const noexcept { return options_.virtual_time.has_value(); }
     /// Real time: the clock of the driver and the ports (for external ports). nullptr with
     /// virtual time.
-    [[nodiscard]] can::RealTimeClock* real_time_clock() const noexcept { return clock_; }
+    [[nodiscard]] step::RealTimeClock* real_time_clock() const noexcept { return clock_; }
 
     /// Makes the control agent if there is none yet (every ECU has its input ecu.connected) and
     /// completes its schema (with the monitoring outputs: std::invalid_argument for a clash, and
@@ -453,8 +453,8 @@ private:
     /// The end of the handled steps (VirtualTimeOptions::end or set_end()); virtual time only.
     std::optional<SimTime> end_;
     std::unique_ptr<ParticipantRuntime> runtime_;
-    std::unique_ptr<can::RealTimeClock> own_clock_;
-    can::RealTimeClock* clock_ = nullptr;
+    std::unique_ptr<step::RealTimeClock> own_clock_;
+    step::RealTimeClock* clock_ = nullptr;
     can::Host host_;
     std::vector<std::unique_ptr<Channel>> channels_;
     /// The raw CAN channels (Ecu::can()); not in channels_, so network() and the other lookups

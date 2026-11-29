@@ -5,8 +5,8 @@
 // Built without SIL Kit.
 #include "test_harness.hpp"
 
+#include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/testkit/faults.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
 #include "vehicle_sil/testkit/recorders.hpp"
 
 #include <chrono>
@@ -18,6 +18,7 @@
 #include <vector>
 
 using namespace std::chrono_literals;
+using vehicle_sil::LocalBench;
 using vehicle_sil::SimDuration;
 using vehicle_sil::SimTime;
 using vehicle_sil::unit::throws;
@@ -29,7 +30,6 @@ namespace faults = vehicle_sil::testkit::faults;
 using j1939::EventKind;
 using testkit::FrameLog;
 using testkit::J1939Events;
-using testkit::LocalCan;
 
 namespace {
 
@@ -64,7 +64,7 @@ j1939::Node& add_named(j1939::Network& network, j1939::Address address, j1939::N
 }
 
 /// An engine that sends EEC1 every 10 ms once it may (send() holds it during the claim wait).
-void install_engine(LocalCan& bus, const std::string& name, SimDuration step)
+void install_engine(LocalBench& bus, const std::string& name, SimDuration step)
 {
     auto& network = bus.add_j1939(name, step);
     auto& ecu = add_named(network, kEngine, kEngineName);
@@ -102,7 +102,7 @@ TEST_CASE(testkit_a_second_recorder_on_the_same_network_or_tap_is_refused)
 {
     // Two recorders on one network (a helper's and the test's) would leave the first one empty,
     // and a check that something did not happen would pass on it: the second one is refused.
-    LocalCan bus;
+    LocalBench bus;
     install_engine(bus, "engine", 10ms);
     J1939Events events(bus.network("engine"));
     FrameLog raw(bus.tap("engine"));
@@ -116,7 +116,7 @@ TEST_CASE(testkit_a_second_recorder_on_the_same_network_or_tap_is_refused)
 
 TEST_CASE(testkit_engine_stops_sending_when_its_address_is_lost)
 {
-    LocalCan bus;
+    LocalBench bus;
     install_engine(bus, "engine", 10ms);
     auto& rival = bus.add_j1939("rival", 5ms);
     bus.on_step("rival", [&rival](SimTime now) {
@@ -154,7 +154,7 @@ TEST_CASE(testkit_lost_claim_delays_the_address_loss_until_the_violation)
 {
     // The rival's first claim is dropped on the bus: the engine keeps sending from the address,
     // the rival sees that as a violation and claims again, and only then the engine loses it.
-    LocalCan bus;
+    LocalBench bus;
     install_engine(bus, "engine", 10ms);
     auto& rival = bus.add_j1939("rival", 5ms);
     bus.on_step("rival", [&rival](SimTime now) {
@@ -182,7 +182,7 @@ TEST_CASE(testkit_lost_claim_delays_the_address_loss_until_the_violation)
 
 TEST_CASE(testkit_dropped_broadcast_packet_is_lost_at_the_receiver)
 {
-    LocalCan bus;
+    LocalBench bus;
     auto& sender = bus.add_j1939("sender", 10ms).add_node({0x20});
     auto& receiver = bus.add_j1939("receiver", 10ms);
     receiver.add_node({0x30});
@@ -217,7 +217,7 @@ TEST_CASE(testkit_dropped_broadcast_packet_is_lost_at_the_receiver)
 
 TEST_CASE(testkit_dropped_connection_packet_is_sent_again)
 {
-    LocalCan bus;
+    LocalBench bus;
     auto& sender = bus.add_j1939("sender", 10ms).add_node({0x20});
     bus.add_j1939("receiver", 10ms).add_node({0x30});
     bus.on_step("sender", [&sender](SimTime now) {
@@ -251,7 +251,7 @@ TEST_CASE(testkit_dropped_connection_packet_is_sent_again)
 
 TEST_CASE(testkit_outage_cuts_one_ecu_off_for_a_span)
 {
-    LocalCan bus;
+    LocalBench bus;
     auto& sender = bus.add_j1939("sender", 10ms).add_node({0x20});
     bus.add_j1939("receiver", 10ms).add_node({0x30});
     bus.on_step("sender", [&sender](SimTime) {
@@ -274,7 +274,7 @@ TEST_CASE(testkit_outage_cuts_one_ecu_off_for_a_span)
 
 TEST_CASE(testkit_injects_raw_frames_of_both_formats)
 {
-    LocalCan bus;
+    LocalBench bus;
     bus.add_j1939("ecu", 10ms).add_node({0x30});
     J1939Events events(bus.network("ecu"));
     FrameLog raw(bus.tap("ecu"));
@@ -314,7 +314,7 @@ std::vector<std::string> receiver_trace(SimDuration receiverStep, bool recorders
     {
         options.timing = can::VirtualCanBusTiming{};
     }
-    LocalCan bus(options);
+    LocalBench bus(options);
     install_engine(bus, "engine", 10ms);
     auto& sender = bus.add_j1939("sender", 5ms).add_node({0x20});
     bus.on_step("sender", [&sender, connection](SimTime now) {
@@ -376,7 +376,7 @@ TEST_CASE(testkit_results_do_not_depend_on_the_receiver_step_or_the_recorders)
 
 TEST_CASE(testkit_setup_errors)
 {
-    LocalCan bus;
+    LocalBench bus;
     bus.add_j1939("a", 10ms);
     CHECK(throws<std::invalid_argument>([&] { bus.add_j1939("a", 10ms); }));
     CHECK(throws<std::invalid_argument>([&] { bus.add_j1939("", 10ms); }));
@@ -389,7 +389,7 @@ TEST_CASE(testkit_setup_errors)
     CHECK(throws<std::logic_error>([&] { bus.add_j1939("c", 10ms); }));
     CHECK(throws<std::logic_error>([&] { bus.on_step("a", [](SimTime) {}); }));
     // A failing application fails its host; the exception reaches the test.
-    LocalCan failing;
+    LocalBench failing;
     failing.add_j1939("x", 10ms);
     failing.on_step("x", [](SimTime now) {
         if (now == at(20ms))
@@ -403,7 +403,7 @@ TEST_CASE(testkit_setup_errors)
 
 TEST_CASE(testkit_recorders_keep_up_to_their_capacity)
 {
-    LocalCan bus;
+    LocalBench bus;
     auto& sender = bus.add_j1939("sender", 10ms).add_node({0x20});
     bus.add_j1939("receiver", 10ms).add_node({0x30});
     bus.on_step("sender", [&sender](SimTime) {
@@ -477,7 +477,7 @@ TEST_CASE(testkit_fault_builders)
 
 TEST_CASE(testkit_runs_every_step_function_in_order)
 {
-    LocalCan bus;
+    LocalBench bus;
     bus.add_j1939("a", 10ms);
     std::vector<std::string> calls;
     bus.on_step("a", [&](SimTime now) { calls.push_back("first " + std::to_string((now - SimTime{}) / 1ms)); });

@@ -7,7 +7,7 @@
 #include "j1939_transport_util.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 
 #include <functional>
@@ -93,7 +93,7 @@ struct Ecus
 
     vehicle_sil::can::VirtualCanBus bus;
     std::vector<std::unique_ptr<Ecu>> ecus;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
 };
 
 /// `from` sends `message` to `to` in the step at each of `times`.

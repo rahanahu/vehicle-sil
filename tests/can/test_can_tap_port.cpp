@@ -5,7 +5,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/can/host.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/can/tap_port.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 
@@ -29,7 +29,7 @@ using vehicle_sil::can::Port;
 using vehicle_sil::can::PortEvent;
 using vehicle_sil::can::SendResult;
 using vehicle_sil::can::Steppable;
-using vehicle_sil::can::StepDriver;
+using vehicle_sil::step::StepDriver;
 using vehicle_sil::can::TapListener;
 using vehicle_sil::can::TapPort;
 using vehicle_sil::can::TapRecord;

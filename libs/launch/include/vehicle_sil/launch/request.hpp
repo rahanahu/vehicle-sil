@@ -261,13 +261,4 @@ struct RequestOverrides
 [[nodiscard]] RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file,
                                            const RequestOverrides& overrides = {});
 
-/// Compatibility overload for callers that only track `time_policy_given`.
-[[nodiscard]] inline RunRequest with_request_file(const RunRequest& arguments, const RequestFile& file,
-                                                  bool time_policy_given)
-{
-    RequestOverrides overrides;
-    overrides.time_policy = time_policy_given;
-    return with_request_file(arguments, file, overrides);
-}
-
 } // namespace vehicle_sil::launch

@@ -11,7 +11,7 @@
 #include "j1939_transport_util.hpp"
 #include "test_harness.hpp"
 
-#include "vehicle_sil/can/step_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 #include "vehicle_sil/j1939/transfer_sniffer.hpp"
 
@@ -209,7 +209,7 @@ struct Engines
     vehicle_sil::can::VirtualCanBus::Endpoint& tap = bus.attach();
     std::unique_ptr<Ecu> a;
     std::unique_ptr<Ecu> b;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     std::vector<TimedFrame> trace;
 };
 

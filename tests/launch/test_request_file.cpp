@@ -225,7 +225,7 @@ TEST_CASE(a_request_file_sets_the_stop_and_late_tolerance_independently)
     const RequestFile file = file_of(with("\"stop_at_ms\": 1003, \"late_tolerance_ms\": 0"));
     RunRequest cli;
     cli.intent.stop_at_ms = 1005;
-    const RunRequest merged = with_request_file(cli, file, false);
+    const RunRequest merged = with_request_file(cli, file);
     CHECK(merged.intent.stop_at_ms == 1005);
     CHECK(merged.intent.late_tolerance_ms == 0);
     CHECK(merged.origin.has("late_tolerance_ms"));
@@ -240,7 +240,7 @@ TEST_CASE(an_argument_wins_over_the_request_file_field_by_field)
     // Nothing on the command line: the file's values, and the origin names them.
     RunRequest none;
     none.host.config = "sim.yaml";
-    const RunRequest all = with_request_file(none, file, false);
+    const RunRequest all = with_request_file(none, file);
     CHECK(all.intent.variant == std::optional<std::string>("summer") &&
           all.intent.scenario == std::optional<std::string>("s/brake.yaml") &&
           all.intent.speed == std::optional<std::optional<double>>(4.0) && all.intent.time_policy == TimePolicy::Free &&
@@ -255,23 +255,23 @@ TEST_CASE(an_argument_wins_over_the_request_file_field_by_field)
     given.intent.scenario = "other.yaml";
     given.intent.speed.emplace(std::optional<double>{}); // --speed max
     given.intent.time_policy = TimePolicy::Realtime;     // --time-policy realtime
-    const RunRequest mine = with_request_file(given, file, true);
+    const RunRequest mine = with_request_file(given, file, RequestOverrides{.time_policy = true});
     CHECK(mine.intent.variant == std::optional<std::string>("winter") &&
           mine.intent.scenario == std::optional<std::string>("other.yaml") && mine.intent.speed.has_value() &&
           !mine.intent.speed->has_value() && mine.intent.time_policy == TimePolicy::Realtime);
     CHECK(mine.origin.fields == list("start_paused", "strict"));
     // --time-policy not given: the file's, also over the default.
-    CHECK(with_request_file(given, file, false).intent.time_policy == TimePolicy::Free);
+    CHECK(with_request_file(given, file).intent.time_policy == TimePolicy::Free);
     // start_paused, strict: true if either says so; the origin has the key only if the file alone did.
     const RequestFile plain = file_of(with("\"start_paused\": false, \"strict\": false"));
     given = none;
     given.intent.start_paused = true;
     given.intent.strict = true;
-    const RunRequest flags = with_request_file(given, plain, false);
+    const RunRequest flags = with_request_file(given, plain);
     CHECK(flags.intent.start_paused && flags.intent.strict && flags.origin.fields.empty());
-    CHECK(with_request_file(given, file, false).origin.has("speed") && !with_request_file(given, file, false).origin.has("strict") &&
-          !with_request_file(given, file, false).origin.has("start_paused"));
-    CHECK(!with_request_file(none, plain, false).intent.start_paused && !with_request_file(none, plain, false).intent.strict);
+    CHECK(with_request_file(given, file).origin.has("speed") && !with_request_file(given, file).origin.has("strict") &&
+          !with_request_file(given, file).origin.has("start_paused"));
+    CHECK(!with_request_file(none, plain).intent.start_paused && !with_request_file(none, plain).intent.strict);
 }
 
 TEST_CASE(a_parameter_of_the_command_line_replaces_the_request_files_by_name)
@@ -280,12 +280,12 @@ TEST_CASE(a_parameter_of_the_command_line_replaces_the_request_files_by_name)
     RunRequest given;
     given.intent.params.push_back(argument("depth", "9"));
     given.intent.params.push_back(argument("fill", "1"));
-    const RunRequest merged = with_request_file(given, file, false);
+    const RunRequest merged = with_request_file(given, file);
     check_text(params_text(merged.intent.params), "depth=9(command_line) fill=1(command_line) rpm=650(request_file) ");
     CHECK(merged.origin.has("params"));
     // Every one replaced: nothing is the file's.
     given.intent.params.push_back(argument("rpm", "700"));
-    CHECK(!with_request_file(given, file, false).origin.has("params"));
+    CHECK(!with_request_file(given, file).origin.has("params"));
 }
 
 TEST_CASE(a_connect_argument_replaces_the_request_files_target_of_its_network_and_none_takes_it_away)
@@ -305,11 +305,11 @@ TEST_CASE(a_connect_argument_replaces_the_request_files_target_of_its_network_an
     const RequestFile bench = file_of(with("\"connect\": {\"ETH_EXT\": \"enp3s0\", \"CAN1\": \"physical:1\"}"));
     RunRequest r;
     r.intent.connect.push_back({"CAN1", "none"});
-    const RunRequest merged = with_request_file(r, bench, false);
+    const RunRequest merged = with_request_file(r, bench);
     check_text(connect_text(merged.intent.connect), "CAN1=none ETH_EXT=enp3s0 ");
     CHECK(merged.origin.connected == list("ETH_EXT") && merged.origin.has("connect"));
     r.intent.connect.push_back({"ETH_EXT", "none"});
-    CHECK(with_request_file(r, bench, false).origin.connected.empty() && !with_request_file(r, bench, false).origin.has("connect"));
+    CHECK(with_request_file(r, bench).origin.connected.empty() && !with_request_file(r, bench).origin.has("connect"));
 }
 
 TEST_CASE(the_lists_of_participants_add_up_and_the_command_line_wins_where_they_disagree)
@@ -319,7 +319,7 @@ TEST_CASE(the_lists_of_participants_add_up_and_the_command_line_wins_where_they_
     given.intent.disable = {"D", "Y", "Z", "B"}; // Y, Z: the file takes them in or has them started by hand
     given.intent.enable = {"X"};                 // the file leaves X out
     given.intent.manual = {"M"};                 // the file leaves M out
-    const RunRequest merged = with_request_file(given, file, false);
+    const RunRequest merged = with_request_file(given, file);
     CHECK(merged.intent.disable == list("D", "Y", "Z", "B"));
     CHECK(merged.intent.enable == list("X", "C"));
     CHECK(merged.intent.manual == list("M", "A"));
@@ -328,7 +328,7 @@ TEST_CASE(the_lists_of_participants_add_up_and_the_command_line_wins_where_they_
     CHECK(merged.origin.participants == list("enable C", "manual A"));
     CHECK(override_conflicts(EnabledOverrides{merged.intent.disable, merged.intent.enable, merged.intent.manual, {}}).empty());
     // Nothing given: the file's lists.
-    const RunRequest all = with_request_file(RunRequest{}, file, false);
+    const RunRequest all = with_request_file(RunRequest{}, file);
     CHECK(all.intent.disable == list("B", "X", "M") && all.intent.enable == list("C", "Y") && all.intent.manual == list("A", "Z") &&
           all.origin.fields == list("disable", "enable", "manual"));
 }
@@ -337,7 +337,7 @@ TEST_CASE(a_rule_about_a_value_of_the_request_file_names_the_key_and_the_file)
 {
     RunRequest none;
     // params without a scenario.
-    RunRequest r = with_request_file(none, file_of(with("\"params\": {\"rpm\": 650}")), false);
+    RunRequest r = with_request_file(none, file_of(with("\"params\": {\"rpm\": 650}")));
     // The file's params wait for a run with a scenario: one file serves runs with and without.
     CHECK(messages(r).empty() && messages(r, RequestCommand::Check).empty());
     r.intent.params.push_back(argument("x", "1")); // one of the command line needs its scenario
@@ -350,22 +350,22 @@ TEST_CASE(a_rule_about_a_value_of_the_request_file_names_the_key_and_the_file)
     commands.host.stdin_commands = true;
     const std::string rest = ": the scenario writes its values for 0 before the first step and runs by itself; pause and step "
                              "it with --stdin-commands or from a Control Server client (--control) if needed";
-    CHECK(messages(with_request_file(commands, both, false)) ==
+    CHECK(messages(with_request_file(commands, both)) ==
           list("scenario in bench.json cannot be used with start_paused in bench.json" + rest));
     RunRequest scenario = commands;
     scenario.intent.scenario = "other.yaml";
-    CHECK(messages(with_request_file(scenario, both, false)) ==
+    CHECK(messages(with_request_file(scenario, both)) ==
           list("--scenario cannot be used with start_paused in bench.json" + rest));
     RunRequest paused = commands;
     paused.intent.start_paused = true;
-    CHECK(messages(with_request_file(paused, both, false)) == list("scenario in bench.json cannot be used with --start-paused" + rest));
+    CHECK(messages(with_request_file(paused, both)) == list("scenario in bench.json cannot be used with --start-paused" + rest));
     // A paused start needs commands: a run's rule. A check of the same file starts nothing.
     const RequestFile hold = file_of(with("\"start_paused\": true"));
-    CHECK(messages(with_request_file(none, hold, false)) ==
+    CHECK(messages(with_request_file(none, hold)) ==
           list("start_paused in bench.json needs --stdin-commands or --control: without commands nothing could make the "
                "simulation go on (resume, step)"));
-    CHECK(messages(with_request_file(none, hold, false), RequestCommand::Check).empty());
-    CHECK(messages(with_request_file(commands, hold, false)).empty());
+    CHECK(messages(with_request_file(none, hold), RequestCommand::Check).empty());
+    CHECK(messages(with_request_file(commands, hold)).empty());
 }
 
 TEST_CASE(the_way_out_of_the_time_lock_names_the_request_file_for_the_networks_it_connects)
@@ -420,7 +420,7 @@ TEST_CASE(a_participant_of_the_request_file_that_the_configuration_lacks_is_an_e
     const RequestFile bench = *read_request_file(with("\"manual\": [\"Engine\"], \"disable\": [\"A\"]"), "bench.json").file;
     RunRequest given;
     given.intent.enable = {"Motor"};
-    const RunRequest merged = with_request_file(given, bench, false);
+    const RunRequest merged = with_request_file(given, bench);
     EnabledOverrides overrides;
     overrides.disable = merged.intent.disable;
     overrides.enable = merged.intent.enable;
@@ -568,7 +568,7 @@ TEST_CASE(a_network_of_the_request_files_connect_that_the_configuration_lacks_is
     const RequestFile bench = *read_request_file(with("\"connect\": {\"CAN1\": \"physical:1\"}"), "bench.json").file;
     for (const CheckOptions& options : {CheckOptions{}, fileOnly})
     {
-        const Checked fromFile = check_file(with_request_file(given, bench, false), options);
+        const Checked fromFile = check_file(with_request_file(given, bench), options);
         check_text(codes(fromFile, "connect-"), "connect-network-unused ");
         CHECK(!fromFile.time_lock.locked && fromFile.time_lock.connected.empty() && fromFile.outside.empty());
         CHECK(!options.file_only || (fromFile.errors() == 0 && fromFile.passed()));
@@ -579,7 +579,7 @@ TEST_CASE(a_network_of_the_request_files_connect_that_the_configuration_lacks_is
         CHECK(!fromArguments.passed() && fromArguments.time_lock.locked);
     }
     // With --strict a note does not fail the check.
-    RunRequest strict = with_request_file(given, bench, false);
+    RunRequest strict = with_request_file(given, bench);
     strict.intent.strict = true;
     CHECK(check_file(strict, fileOnly).passed());
 }
@@ -592,7 +592,7 @@ TEST_CASE(the_scenario_of_a_request_file_is_read_from_the_directory_of_the_confi
     RunRequest given;
     given.host.config = "../project/sim.yaml";
     const RequestFile bench = *read_request_file(with("\"scenario\": \"scenarios/drive.yaml\""), "bench.json").file;
-    const Checked fromFile = check_file(with_request_file(given, bench, false));
+    const Checked fromFile = check_file(with_request_file(given, bench));
     CHECK(fromFile.scenario.has_value() && codes(fromFile, "file").empty());
     if (fromFile.scenario)
     {
@@ -608,13 +608,13 @@ TEST_CASE(the_scenario_of_a_request_file_is_read_from_the_directory_of_the_confi
           codes(fromArguments, "file") == "file ");
     // An argument over the file's: the argument's base.
     typed.intent.scenario = "../project/scenarios/drive.yaml";
-    const Checked both = check_file(with_request_file(typed, bench, false));
+    const Checked both = check_file(with_request_file(typed, bench));
     CHECK(both.scenario.has_value() && both.scenario->file == "../project/scenarios/drive.yaml" && codes(both, "file").empty());
     // An absolute path in the file stays.
     const std::string absolute = vehicle_sil::process::utf8_from_path(dir / "project" / "scenarios" / "drive.yaml");
     RequestFile fixed = bench;
     fixed.intent.scenario = absolute;
-    const Checked direct = check_file(with_request_file(given, fixed, false));
+    const Checked direct = check_file(with_request_file(given, fixed));
     CHECK(direct.scenario.has_value() && direct.scenario->file == absolute && codes(direct, "file").empty());
 }
 
@@ -633,7 +633,7 @@ TEST_CASE(a_parameter_of_the_request_file_that_its_own_scenario_lacks_is_a_usage
                     .file;
     };
     // The file's own scenario: a mistake in its params is a usage error naming the file.
-    const Checked wrong = check_file(with_request_file(given, file("{\"leve\": 2}"), false));
+    const Checked wrong = check_file(with_request_file(given, file("{\"leve\": 2}")));
     CHECK(wrong.usage && wrong.findings.size() == 1);
     if (wrong.findings.size() == 1)
     {
@@ -643,12 +643,12 @@ TEST_CASE(a_parameter_of_the_request_file_that_its_own_scenario_lacks_is_a_usage
     }
     CHECK(check_exit_code(wrong) == 4);
     // A name that the scenario has is fine.
-    const Checked right = check_file(with_request_file(given, file("{\"level\": 2}"), false));
+    const Checked right = check_file(with_request_file(given, file("{\"level\": 2}")));
     CHECK(!right.usage && right.scenario.has_value() && codes(right, "request-params") == "");
     // --scenario replaces the file's: no error, one note naming what was not used.
     RunRequest other = given;
     other.intent.scenario = "scenarios/drive.yaml";
-    const Checked replaced = check_file(with_request_file(other, file("{\"leve\": 2, \"mode\": 1}"), false));
+    const Checked replaced = check_file(with_request_file(other, file("{\"leve\": 2, \"mode\": 1}")));
     CHECK(!replaced.usage && replaced.scenario.has_value());
     check_text(codes(replaced, "request-params"), "request-params-unused ");
     for (const Finding& f : replaced.findings)
@@ -663,11 +663,11 @@ TEST_CASE(a_parameter_of_the_request_file_that_its_own_scenario_lacks_is_a_usage
     }
     // A file without a scenario, the scenario from the arguments: the same note.
     const RequestFile bare = *read_request_file(with("\"params\": {\"leve\": 2}"), "bench.json").file;
-    const Checked fromArguments = check_file(with_request_file(other, bare, false));
+    const Checked fromArguments = check_file(with_request_file(other, bare));
     CHECK(!fromArguments.usage);
     check_text(codes(fromArguments, "request-params"), "request-params-unused ");
     // No scenario at all: the note says so.
-    const Checked none = check_file(with_request_file(given, bare, false));
+    const Checked none = check_file(with_request_file(given, bare));
     CHECK(!none.usage);
     check_text(codes(none, "request-params"), "request-params-unused ");
     // A parameter typed on the command line stays a usage error, as before, with its own words.
@@ -697,7 +697,7 @@ TEST_CASE(request_file_reads_after_scenario_and_copies_it_on_merge)
 
     RunRequest cli;
     cli.host.control.emplace();
-    const RunRequest merged = with_request_file(cli, pause, false);
+    const RunRequest merged = with_request_file(cli, pause);
     CHECK(merged.intent.after_scenario == AfterScenario::Pause);
     CHECK(merged.intent.scenario == std::optional<std::string>("s.yaml"));
 }
@@ -749,7 +749,7 @@ TEST_CASE(request_file_parameter_precedence_with_variant_case_cli_and_template)
     cli.host.config = "sim.yaml";
     cli.intent.params.push_back(argument("p_cli", "50"));
 
-    const RunRequest merged = with_request_file(cli, reqFile, false);
+    const RunRequest merged = with_request_file(cli, reqFile);
     CHECK(merged.intent.scenario_case == std::optional<std::string>("c1"));
     CHECK(merged.origin.has("case"));
     const Checked checked = check_file(merged);
@@ -792,7 +792,7 @@ TEST_CASE(request_file_case_validation_origin_and_cli_override)
 
     // Case without scenario from request file names the key and file.
     const RequestFile caseOnly = file_of(with("\"case\": \"nominal\""));
-    const RunRequest mergedNoScenario = with_request_file(RunRequest{}, caseOnly, false);
+    const RunRequest mergedNoScenario = with_request_file(RunRequest{}, caseOnly);
     CHECK(mergedNoScenario.origin.has("case"));
     const auto errs = messages(mergedNoScenario, RequestCommand::Check);
     CHECK_EQ(errs.size(), std::size_t{1});
@@ -801,7 +801,7 @@ TEST_CASE(request_file_case_validation_origin_and_cli_override)
     // CLI --case overrides request file "case" and removes "case" from origin.
     RunRequest cli;
     cli.intent.scenario_case = "override";
-    const RunRequest overridden = with_request_file(cli, file, false);
+    const RunRequest overridden = with_request_file(cli, file);
     CHECK(overridden.intent.scenario_case == std::optional<std::string>("override"));
     CHECK(!overridden.origin.has("case"));
 
@@ -814,13 +814,13 @@ TEST_CASE(request_file_case_validation_origin_and_cli_override)
     base.host.config = "sim.yaml";
 
     const RequestFile badCase = file_of(with("\"scenario\": \"scenarios/cases.yaml\", \"case\": \"lo\""), "bench.json");
-    const Checked unknown = check_file(with_request_file(base, badCase, false));
+    const Checked unknown = check_file(with_request_file(base, badCase));
     CHECK(unknown.usage);
     CHECK(unknown.findings.front().message.find("case lo in bench.json: the scenario has no case with this name") != std::string::npos);
     CHECK(unknown.scenario.has_value() && unknown.scenario->cases == list("low", "high"));
 
     const RequestFile onCaseless = file_of(with("\"scenario\": \"scenarios/drive.yaml\", \"case\": \"low\""), "bench.json");
-    const Checked noCases = check_file(with_request_file(base, onCaseless, false));
+    const Checked noCases = check_file(with_request_file(base, onCaseless));
     CHECK(noCases.usage);
     CHECK(noCases.findings.front().message.find("case low in bench.json: the scenario has no cases: remove case from bench.json") !=
           std::string::npos);
@@ -895,7 +895,7 @@ TEST_CASE(read_request_intent_cli_params_preserves_strings_hex_and_precedence)
     CHECK(intent.file.has_value());
     RunRequest base;
     base.host.config = "sim.yaml";
-    const Checked checked = check_file(with_request_file(base, *intent.file, false));
+    const Checked checked = check_file(with_request_file(base, *intent.file));
     CHECK(!checked.usage && checked.scenario.has_value());
     const std::string json = format_json(checked);
     CHECK(json.find("\"value\": \"0123\"") != std::string::npos);
@@ -923,14 +923,14 @@ TEST_CASE(record_variables_are_read_and_merged_preserving_order_and_deduplicatin
     // Merge puts file entries first, then CLI entries, deduplicating preserving first-seen order.
     RunRequest cli;
     cli.intent.record = {"Door.speed", "Engine.rpm", "Engine.rpm"};
-    const RunRequest merged = with_request_file(cli, file, false);
+    const RunRequest merged = with_request_file(cli, file);
     CHECK(merged.intent.record == list("Body.level", "Door.speed", "Engine.rpm"));
     CHECK(merged.origin.has("record"));
 
     // When CLI already lists every entry from the file, origin does not record "record".
     RunRequest allCli;
     allCli.intent.record = {"Body.level", "Door.speed"};
-    const RunRequest same = with_request_file(allCli, file, false);
+    const RunRequest same = with_request_file(allCli, file);
     CHECK(same.intent.record == list("Body.level", "Door.speed"));
     CHECK(!same.origin.has("record"));
 }
@@ -956,7 +956,7 @@ TEST_CASE(record_after_fail_ms_is_read_validated_and_overridden_by_cli)
     CHECK(inlineRead.file && inlineRead.file->intent.record_after_fail_ms == std::optional<std::int64_t>(250));
 
     // File value is inherited when CLI omits it, and attributes missing scenario to the file.
-    const RunRequest fromFile = with_request_file(RunRequest{}, file, false);
+    const RunRequest fromFile = with_request_file(RunRequest{}, file);
     CHECK(fromFile.intent.record_after_fail_ms == std::optional<std::int64_t>(300));
     CHECK(fromFile.origin.has("record_after_fail_ms"));
     CHECK(messages(fromFile) ==
@@ -966,7 +966,7 @@ TEST_CASE(record_after_fail_ms_is_read_validated_and_overridden_by_cli)
     RunRequest cli;
     cli.intent.scenario = "s.yaml";
     cli.intent.record_after_fail_ms = 500;
-    const RunRequest merged = with_request_file(cli, file, false);
+    const RunRequest merged = with_request_file(cli, file);
     CHECK(merged.intent.record_after_fail_ms == std::optional<std::int64_t>(500));
     CHECK(!merged.origin.has("record_after_fail_ms"));
     CHECK(messages(merged).empty());
@@ -994,7 +994,7 @@ TEST_CASE(record_events_is_read_validated_and_merged_like_strict)
     CHECK(inlineRead.file && inlineRead.file->intent.record_events);
 
     // File true sets intent and records origin; CLI true wins over file false (OR merge).
-    const RunRequest fromFile = with_request_file(RunRequest{}, fileTrue, false);
+    const RunRequest fromFile = with_request_file(RunRequest{}, fileTrue);
     CHECK(fromFile.intent.record_events);
     CHECK(fromFile.origin.has("record_events"));
     CHECK(messages(fromFile, RequestCommand::Test) ==
@@ -1002,11 +1002,11 @@ TEST_CASE(record_events_is_read_validated_and_merged_like_strict)
 
     RunRequest cliTrue;
     cliTrue.intent.record_events = true;
-    const RunRequest mergedFalse = with_request_file(cliTrue, fileFalse, false);
+    const RunRequest mergedFalse = with_request_file(cliTrue, fileFalse);
     CHECK(mergedFalse.intent.record_events);
     CHECK(!mergedFalse.origin.has("record_events"));
 
-    const RunRequest mergedBoth = with_request_file(cliTrue, fileTrue, false);
+    const RunRequest mergedBoth = with_request_file(cliTrue, fileTrue);
     CHECK(mergedBoth.intent.record_events);
     CHECK(!mergedBoth.origin.has("record_events"));
 }
@@ -1033,7 +1033,7 @@ TEST_CASE(record_can_is_read_validated_and_merged_like_strict)
     CHECK(inlineRead.file && inlineRead.file->intent.record_can);
 
     // File true sets intent and records origin; CLI true wins over file false (OR merge).
-    const RunRequest fromFile = with_request_file(RunRequest{}, fileTrue, false);
+    const RunRequest fromFile = with_request_file(RunRequest{}, fileTrue);
     CHECK(fromFile.intent.record_can);
     CHECK(fromFile.origin.has("record_can"));
     CHECK(messages(fromFile, RequestCommand::Test) ==
@@ -1041,11 +1041,11 @@ TEST_CASE(record_can_is_read_validated_and_merged_like_strict)
 
     RunRequest cliTrue;
     cliTrue.intent.record_can = true;
-    const RunRequest mergedFalse = with_request_file(cliTrue, fileFalse, false);
+    const RunRequest mergedFalse = with_request_file(cliTrue, fileFalse);
     CHECK(mergedFalse.intent.record_can);
     CHECK(!mergedFalse.origin.has("record_can"));
 
-    const RunRequest mergedBoth = with_request_file(cliTrue, fileTrue, false);
+    const RunRequest mergedBoth = with_request_file(cliTrue, fileTrue);
     CHECK(mergedBoth.intent.record_can);
     CHECK(!mergedBoth.origin.has("record_can"));
 }

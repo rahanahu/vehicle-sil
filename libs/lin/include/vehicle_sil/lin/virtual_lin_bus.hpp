@@ -60,7 +60,7 @@ struct LinBusEvent
 ///   of every endpoint but the sender. open() and resume() do nothing.
 /// - Responses of slaves are not delivered to other slaves.
 ///
-/// Determinism: vehicle_sil::can::StepDriver runs the steps in the order (start time,
+/// Determinism: vehicle_sil::step::StepDriver runs the steps in the order (start time,
 /// registration order), so a step at T runs after every step before T of every host. LinMaster
 /// and LinSlave use only the values set at a step strictly before a header's time and the events
 /// stamped before the current step, so the order of the steps at one time does not change the

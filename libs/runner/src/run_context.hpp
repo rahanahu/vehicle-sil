@@ -37,7 +37,7 @@ struct RunContext
     /// The Runner's copy of the caller's functions (run_events.hpp says of each which thread calls it and
     /// what it may do); none of them is in the RunPlan.
     const RunObservers& observers;
-    /// What the run tells while it lasts (run --events), as the interface the run knows
+    /// What the run tells while it lasts (`serve` / `serve --once`), as the interface the run knows
     /// (run_events.hpp): the object of RunLent::events, which the parts of a run do not read.
     /// Null: nothing is told this way, and the lines go to RunObservers::write_line.
     RunEvents* events;

@@ -7,11 +7,10 @@
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/overflow_collector.hpp"
 #include "vehicle_sil/can/port.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
 #include "vehicle_sil/can/real_time_receiver.hpp"
-#include "vehicle_sil/core/bind_host.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/step_inbox.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 
 #include <silkit/services/can/ICanController.hpp>
 
@@ -61,7 +60,7 @@ struct SilKitCanPortOptions
     /// synchronisation and a RealTimeDriver with this clock steps the host; the port is of
     /// TimeDomain::RealTime and stamps arrivals with this clock (SIL Kit's timestamps of
     /// unsynchronised participants are not usable). The clock must outlive the port.
-    const RealTimeClock* real_time_clock = nullptr;
+    const step::RealTimeClock* real_time_clock = nullptr;
 };
 
 /// What a SilKitCanPort has seen. Counters only grow.
@@ -122,8 +121,9 @@ struct SilKitCanPortStatistics
 /// received_without_time. The same goes for events.
 ///
 /// Sending: SendFrame() at the time of the current step; SIL Kit stamps the frame with the step
-/// time itself. TimedFrame::time goes into the userContext (encode_send_time()), so that a
-/// network simulator knows when the frame was sent. SendFrame() has no synchronous outcome, so
+/// time itself. TimedFrame::time and a 16-bit correlation tag go into the userContext
+/// (encode_correlated_send_time()), so that a network simulator knows when the frame was sent and
+/// transmit acknowledgements correlate back to the send call. SendFrame() has no synchronous outcome, so
 /// a valid frame yields Accepted, unless SilKitCanPortOptions::transmit_queue_capacity frames
 /// are still unacknowledged (QueueFull). An invalid frame or an exception from SendFrame()
 /// yields Failed.
@@ -264,9 +264,5 @@ private:
     std::atomic<std::uint64_t> tx_uncorrelated_{0};
     std::atomic<std::uint64_t> error_state_changes_{0};
 };
-
-/// Steps `host` from the step handler of `runtime` (vehicle_sil::bind_host(), which a
-/// vehicle_sil::can::Host is passed to as a step::Host).
-using ::vehicle_sil::bind_host;
 
 } // namespace vehicle_sil::can

@@ -10,18 +10,19 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
-#include "vehicle_sil/can/real_time_driver.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/tap_port.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #include "vehicle_sil/can_silkit/silkit_can_port.hpp"
+#include "vehicle_sil/core/bind_host.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/j1939/listener.hpp"
 #include "vehicle_sil/j1939/network.hpp"
 #include "vehicle_sil/j1939/observer.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/testkit/recorders.hpp"
 
 #include <silkit/services/can/all.hpp>
@@ -706,7 +707,7 @@ Traces run_on_virtual_bus(const std::vector<SimDuration>& steps, const EcuFactor
     std::vector<std::unique_ptr<Host>> hosts;
     EcuRecords records;
     std::vector<std::unique_ptr<ListenOnlyStack>> listeners;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     for (std::size_t i = 0; i < steps.size(); ++i)
     {
         scenarios.push_back(make(i));
@@ -858,7 +859,7 @@ Traces run_on_silkit(const std::vector<SimDuration>& steps, const EcuFactory& ma
         node.host->add(node.scenario->network, *node.port);
         Ecu* s = node.scenario.get();
         node.host->set_application([s](SimTime now) { s->run(now); });
-        vehicle_sil::can::bind_host(*node.runtime, *node.host);
+        vehicle_sil::bind_host(*node.runtime, *node.host);
         runtimes.push_back(node.runtime.get());
     }
     EcuRecords records;
@@ -876,7 +877,7 @@ Traces run_on_silkit(const std::vector<SimDuration>& steps, const EcuFactory& ma
         auto& listener = listeners[i];
         std::tie(listener.runtime, listener.port) = make_participant_with_port(listener_name(i), registry.uri, p.step, end, kind);
         listener.stack = std::make_unique<ListenOnlyStack>(p, *listener.port);
-        vehicle_sil::can::bind_host(*listener.runtime, listener.stack->host);
+        vehicle_sil::bind_host(*listener.runtime, listener.stack->host);
         runtimes.push_back(listener.runtime.get());
     }
 
@@ -1184,7 +1185,7 @@ TEST_CASE(j1939_step_size_above_200_ms_fails_the_participant)
     node.scenario = std::make_unique<Scenario>(0);
     node.host = std::make_unique<Host>();
     node.host->add(node.scenario->network, *node.port);
-    vehicle_sil::can::bind_host(*node.runtime, *node.host);
+    vehicle_sil::bind_host(*node.runtime, *node.host);
     start_together(controller, {node.runtime.get()}, 30s);
     const auto state = node.runtime->wait_until_finished(scaled_timeout(60s));
     CHECK(state.has_value());
@@ -1353,10 +1354,10 @@ struct RealTimeEcu
             }
         });
         host.add(network, *port);
-        driver = std::make_unique<vehicle_sil::can::RealTimeDriver>(host, clock);
+        driver = std::make_unique<vehicle_sil::step::RealTimeDriver>(host, clock);
     }
 
-    vehicle_sil::can::SteadyRealTimeClock clock;
+    vehicle_sil::step::SteadyRealTimeClock clock;
     std::unique_ptr<ParticipantRuntime> runtime;
     std::unique_ptr<SilKitCanPort> port;
     Network network{[] {
@@ -1366,7 +1367,7 @@ struct RealTimeEcu
     }()};
     Node* node = nullptr;
     Host host;
-    std::unique_ptr<vehicle_sil::can::RealTimeDriver> driver;
+    std::unique_ptr<vehicle_sil::step::RealTimeDriver> driver;
     std::atomic<bool> claimed{false};
     std::atomic<bool> heard_claim{false};
     std::atomic<int> send_errors{0}; ///< CHECK would only fail the host inside a posted function

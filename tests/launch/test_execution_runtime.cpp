@@ -316,10 +316,32 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
                "networks:\n  - name: CAN1\n    kind: can\n"
                "participants:\n  - name: Engine\n    command: [\"./engine\"]\n    manual: true\n");
 
+    // 0. Unbound runtime (empty config) -> Unprepared, run blocked with kNotPrepared.
+    {
+        MockExecutionSink empty_sink;
+        LauncherEnd empty_end;
+        ExecutionRuntimeOptions empty_opts;
+        empty_opts.instance = "0011223344556677";
+        ExecutionRuntime empty_rt(empty_sink, empty_end, std::move(empty_opts));
+        CHECK_EQ(empty_sink.statuses().size(), std::size_t{1});
+        const ExecutionStatus init = empty_rt.status();
+        CHECK(init.launcher_state == LauncherState::Unprepared);
+        CHECK(std::string(launcher_state_name(init.launcher_state)) == "unprepared");
+        CHECK_EQ(init.status_rev, std::uint64_t{0});
+        CHECK(init.instance == "0011223344556677");
+        CHECK(!init.active_run_id.has_value());
+        CHECK(!init.last_run_id.has_value());
+        CHECK(!init.run_state.has_value());
+        CHECK(init.launcher_allowed.prepare.ok);
+        CHECK(!init.launcher_allowed.run.ok);
+        CHECK(init.launcher_allowed.run.reason == serve_reason::kNotPrepared);
+    }
+
     MockExecutionSink sink;
     LauncherEnd end;
     ExecutionRuntimeOptions opts;
     opts.instance = "0011223344556677";
+    opts.base.host.config = valid_cfg.string();
 
     std::mutex run_mu;
     std::condition_variable run_cv;
@@ -348,11 +370,9 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     CHECK(!init.last_run_id.has_value());
     CHECK(!init.run_state.has_value());
     CHECK(init.launcher_allowed.prepare.ok);
-    CHECK(!init.launcher_allowed.run.ok);
-    CHECK(init.launcher_allowed.run.reason == serve_reason::kNotPrepared);
 
     // 1. Valid config -> Unprepared -> Preparing -> Ready with ConfigMetadata.
-    const PrepareResult p_valid = rt.prepare(PrepareSpec{valid_cfg.string(), std::string("fast")});
+    const PrepareResult p_valid = rt.prepare(PrepareSpec{std::string("fast")});
     CHECK(p_valid.accepted);
     CHECK(p_valid.reason.empty());
     CHECK(p_valid.status.launcher_state == LauncherState::Ready);
@@ -367,32 +387,56 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     CHECK(p_valid.metadata.file_sha256 == vehicle_sil::launch::detail::sha256_hex(valid_text));
     CHECK_EQ(p_valid.metadata.file_sha256.size(), std::size_t{64});
 
-    // 2. Fixed registry -> resets Ready to ColdOnly with fixed-registry reason.
-    const PrepareResult p_fixed = rt.prepare(PrepareSpec{fixed_cfg.string()});
-    CHECK(p_fixed.accepted);
-    CHECK(!p_fixed.status.eligibility.eligible);
-    CHECK(p_fixed.status.eligibility.reason == "fixed-registry");
-    CHECK(p_fixed.status.launcher_state == LauncherState::ColdOnly);
-    CHECK(std::string(launcher_state_name(p_fixed.status.launcher_state)) == "cold_only");
-    CHECK(!p_fixed.status.launcher_allowed.run.ok);
-    CHECK(p_fixed.status.launcher_allowed.run.reason == "fixed-registry");
+    // 2. Fixed registry -> ColdOnly with fixed-registry reason.
+    {
+        MockExecutionSink fixed_sink;
+        LauncherEnd fixed_end;
+        ExecutionRuntimeOptions fixed_opts;
+        fixed_opts.instance = "1111222233334444";
+        fixed_opts.base.host.config = fixed_cfg.string();
+        ExecutionRuntime fixed_rt(fixed_sink, fixed_end, std::move(fixed_opts));
+        const PrepareResult p_fixed = fixed_rt.prepare(PrepareSpec{});
+        CHECK(p_fixed.accepted);
+        CHECK(!p_fixed.status.eligibility.eligible);
+        CHECK(p_fixed.status.eligibility.reason == "fixed-registry");
+        CHECK(p_fixed.status.launcher_state == LauncherState::ColdOnly);
+        CHECK(std::string(launcher_state_name(p_fixed.status.launcher_state)) == "cold_only");
+        CHECK(!p_fixed.status.launcher_allowed.run.ok);
+        CHECK(p_fixed.status.launcher_allowed.run.reason == "fixed-registry");
+    }
 
     // 3. Manual participants -> manual-participants, ColdOnly.
-    const PrepareResult p_manual = rt.prepare(PrepareSpec{manual_cfg.string()});
-    CHECK(p_manual.accepted);
-    CHECK(!p_manual.status.eligibility.eligible);
-    CHECK(p_manual.status.eligibility.reason == "manual-participants");
-    CHECK(p_manual.status.launcher_state == LauncherState::ColdOnly);
+    {
+        MockExecutionSink manual_sink;
+        LauncherEnd manual_end;
+        ExecutionRuntimeOptions manual_opts;
+        manual_opts.instance = "2222333344445555";
+        manual_opts.base.host.config = manual_cfg.string();
+        ExecutionRuntime manual_rt(manual_sink, manual_end, std::move(manual_opts));
+        const PrepareResult p_manual = manual_rt.prepare(PrepareSpec{});
+        CHECK(p_manual.accepted);
+        CHECK(!p_manual.status.eligibility.eligible);
+        CHECK(p_manual.status.eligibility.reason == "manual-participants");
+        CHECK(p_manual.status.launcher_state == LauncherState::ColdOnly);
+    }
 
     // 4. Unreadable config -> config-unreadable, ColdOnly.
-    const PrepareResult p_missing = rt.prepare(PrepareSpec{(dir / "does_not_exist.yaml").string()});
-    CHECK(p_missing.accepted);
-    CHECK(!p_missing.status.eligibility.eligible);
-    CHECK(p_missing.status.eligibility.reason == "config-unreadable");
-    CHECK(p_missing.status.launcher_state == LauncherState::ColdOnly);
+    {
+        MockExecutionSink missing_sink;
+        LauncherEnd missing_end;
+        ExecutionRuntimeOptions missing_opts;
+        missing_opts.instance = "3333444455556666";
+        missing_opts.base.host.config = (dir / "does_not_exist.yaml").string();
+        ExecutionRuntime missing_rt(missing_sink, missing_end, std::move(missing_opts));
+        const PrepareResult p_missing = missing_rt.prepare(PrepareSpec{});
+        CHECK(p_missing.accepted);
+        CHECK(!p_missing.status.eligibility.eligible);
+        CHECK(p_missing.status.eligibility.reason == "config-unreadable");
+        CHECK(p_missing.status.launcher_state == LauncherState::ColdOnly);
+    }
 
-    // 5. Usage error (nonexistent variant) -> usage, ColdOnly, file_sha256 still computed from readable file.
-    const PrepareResult p_usage = rt.prepare(PrepareSpec{valid_cfg.string(), std::string("missing_variant")});
+    // 5. Usage error (nonexistent variant) -> resets Ready to ColdOnly, file_sha256 still computed from readable file.
+    const PrepareResult p_usage = rt.prepare(PrepareSpec{std::string("missing_variant")});
     CHECK(p_usage.accepted);
     CHECK(!p_usage.status.eligibility.eligible);
     CHECK(p_usage.status.eligibility.reason == "usage");
@@ -400,7 +444,7 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     CHECK(p_usage.metadata.file_sha256 == vehicle_sil::launch::detail::sha256_hex(valid_text));
 
     // 6. Re-prepare valid config -> Ready, then refuse prepare with busy during Running.
-    const PrepareResult p_ready = rt.prepare(PrepareSpec{valid_cfg.string(), std::string("slow")});
+    const PrepareResult p_ready = rt.prepare(PrepareSpec{std::string("slow")});
     CHECK(p_ready.accepted);
     CHECK(p_ready.status.launcher_state == LauncherState::Ready);
 
@@ -412,7 +456,7 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
         run_cv.wait(lock, [&] { return in_run; });
     }
 
-    const PrepareResult p_busy = rt.prepare(PrepareSpec{valid_cfg.string()});
+    const PrepareResult p_busy = rt.prepare(PrepareSpec{});
     CHECK(!p_busy.accepted);
     CHECK(p_busy.reason == serve_reason::kBusy);
     CHECK(p_busy.status.launcher_state == LauncherState::Running);
@@ -429,7 +473,7 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     CHECK(ended.code == kExitInterrupted);
 
     // 7. Prepare during Ending is refused with kLauncherEnding.
-    const PrepareResult p_ending = rt.prepare(PrepareSpec{valid_cfg.string()});
+    const PrepareResult p_ending = rt.prepare(PrepareSpec{});
     CHECK(!p_ending.accepted);
     CHECK(p_ending.reason == serve_reason::kLauncherEnding);
 
@@ -438,9 +482,10 @@ TEST_CASE(execution_runtime_prepare_eligibility_metadata_and_status_transitions)
     LauncherEnd trace_end;
     ExecutionRuntimeOptions trace_opts;
     trace_opts.instance = "8899aabbccddeeff";
+    trace_opts.base.host.config = valid_cfg.string();
     trace_opts.trace_enabled = true;
     ExecutionRuntime trace_rt(trace_sink, trace_end, std::move(trace_opts));
-    const PrepareResult p_trace = trace_rt.prepare(PrepareSpec{valid_cfg.string(), std::string("fast")});
+    const PrepareResult p_trace = trace_rt.prepare(PrepareSpec{std::string("fast")});
     CHECK(p_trace.accepted);
     CHECK(!p_trace.status.eligibility.eligible);
     CHECK(p_trace.status.eligibility.reason == "trace-enabled");
@@ -471,9 +516,10 @@ TEST_CASE(execution_runtime_prepare_shutdown_race_stays_ending)
 
     ExecutionRuntimeOptions opts;
     opts.instance = "1122334455667788";
+    opts.base.host.config = valid_cfg.string();
     ExecutionRuntime rt(sink, end, std::move(opts));
 
-    const PrepareResult prep = rt.prepare(PrepareSpec{valid_cfg.string()});
+    const PrepareResult prep = rt.prepare(PrepareSpec{});
     const ExecutionEnd ended = rt.run_loop();
     CHECK(!prep.accepted);
     CHECK(prep.reason == serve_reason::kLauncherEnding);
@@ -1002,6 +1048,7 @@ TEST_CASE(execution_runtime_pipe_wakeup_order_allows_immediate_next_run_inside_f
     LauncherEnd end;
     ExecutionRuntimeOptions opts;
     opts.instance = "66778899aabbccdd";
+    opts.base.host.config = valid_cfg.string();
     std::atomic<int> runs{0};
     opts.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
         ++runs;
@@ -1009,7 +1056,7 @@ TEST_CASE(execution_runtime_pipe_wakeup_order_allows_immediate_next_run_inside_f
         return passed_report();
     };
     ExecutionRuntime rt(sink, end, std::move(opts));
-    const PrepareResult prep = rt.prepare(PrepareSpec{valid_cfg.string()});
+    const PrepareResult prep = rt.prepare(PrepareSpec{});
     CHECK(prep.accepted);
     CHECK(prep.status.launcher_state == LauncherState::Ready);
 
@@ -1061,6 +1108,7 @@ TEST_CASE(execution_runtime_shutdown_during_run_transitions_directly_to_ending_i
     LauncherEnd end;
     ExecutionRuntimeOptions opts;
     opts.instance = "778899aabbccdde0";
+    opts.base.host.config = valid_cfg.string();
     opts.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
         {
             const std::lock_guard lock(mu);
@@ -1075,7 +1123,7 @@ TEST_CASE(execution_runtime_shutdown_during_run_transitions_directly_to_ending_i
         return passed_report();
     };
     ExecutionRuntime rt(sink, end, std::move(opts));
-    const PrepareResult prep = rt.prepare(PrepareSpec{valid_cfg.string()});
+    const PrepareResult prep = rt.prepare(PrepareSpec{});
     CHECK(prep.accepted);
     CHECK(prep.status.launcher_state == LauncherState::Ready);
 

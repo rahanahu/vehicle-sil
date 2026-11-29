@@ -66,7 +66,7 @@ public:
     /// the server listens, or starts nothing if it could not be started.
     RunOutcome run(const ControlServerStart& server);
 
-    /// run --events: the run's findings that have not been written yet. Before the participants
+    /// serve / serve --once: the run's findings that have not been written yet. Before the participants
     /// have ended (`final` false) only those that their end cannot change (settled_findings()):
     /// what is written as an event is in the result as it was written.
     void publish_findings(bool final);

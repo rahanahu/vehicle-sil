@@ -951,12 +951,14 @@ TEST_CASE(log_names_avoid_windows_devices_and_the_json_names_the_log)
 
 TEST_CASE(an_unexpected_failure_is_written_in_the_form_of_the_command)
 {
-    const std::string run = format_internal_error_json(true, "boom");
+    const std::string run = format_internal_error_json(CommandKind::Run, "sim.yaml", "boom");
     CHECK(run.rfind("{\n  \"vehicle_sil_run\": 2,\n", 0) == 0);
+    CHECK(run.find("\"file\": \"sim.yaml\"") != std::string::npos);
     CHECK(run.find("\"code\": \"internal\"") != std::string::npos && run.find("\"message\": \"boom\"") != std::string::npos);
     CHECK(run.find("  \"errors\": 1,\n") != std::string::npos);
-    const std::string check = format_internal_error_json(false, "boom");
+    const std::string check = format_internal_error_json(CommandKind::Check, "sim.yaml", "boom");
     CHECK(check.rfind("{\n  \"vehicle_sil_check\": 1,\n", 0) == 0);
+    CHECK(check.find("\"file\": \"sim.yaml\"") != std::string::npos);
     CHECK(check.find("\"code\": \"internal\"") != std::string::npos);
 }
 

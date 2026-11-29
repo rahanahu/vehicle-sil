@@ -13,7 +13,7 @@ constexpr SimDuration kTick{1}; // 1 ns
 
 // ---- RealTimeReceiver ----
 
-RealTimeReceiver::RealTimeReceiver(const RealTimeClock& clock, std::size_t frame_capacity, std::size_t event_capacity)
+RealTimeReceiver::RealTimeReceiver(const step::RealTimeClock& clock, std::size_t frame_capacity, std::size_t event_capacity)
   : clock_(clock), frames_(frame_capacity), events_(event_capacity)
 {
 }

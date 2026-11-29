@@ -12,14 +12,15 @@
 #include "vehicle_sil/can/bus_model.hpp"
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #include "vehicle_sil/can_netsim/network_simulator_config.hpp"
 #include "vehicle_sil/can_silkit/send_time_tag.hpp"
 #include "vehicle_sil/can_silkit/silkit_can_port.hpp"
+#include "vehicle_sil/core/bind_host.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <silkit/services/can/all.hpp>
 
@@ -193,7 +194,7 @@ Traces run_on_virtual_bus(const std::vector<PeerSpec>& peers, SimDuration simula
     vehicle_sil::can::VirtualCanBus bus(options);
     std::vector<std::unique_ptr<Scripted>> nodes;
     std::vector<std::unique_ptr<Host>> hosts;
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     for (const auto& peer : peers)
     {
         nodes.push_back(std::make_unique<Scripted>(peer.script));
@@ -395,7 +396,7 @@ SilKitRun run_on_silkit(const std::vector<PeerSpec>& peers, SimDuration simulato
         node.node = std::make_unique<Scripted>(peers[i].script);
         node.host = std::make_unique<Host>();
         node.host->add(*node.node, *node.port);
-        vehicle_sil::can::bind_host(*node.runtime, *node.host);
+        vehicle_sil::bind_host(*node.runtime, *node.host);
         runtimes.push_back(node.runtime.get());
     }
     if (kind == Simulator::InProcess && simulatorLast)
@@ -408,15 +409,15 @@ SilKitRun run_on_silkit(const std::vector<PeerSpec>& peers, SimDuration simulato
         foreignRuntime = std::make_unique<ParticipantRuntime>(
             coordinated_options("F", registry.uri, VirtualTimeOptions{foreign->on_step ? 1ms : 10ms, std::nullopt, kEnd}));
         auto* raw = foreignRuntime->participant().CreateCanController("CAN", kNetwork);
-        // The first data byte of a frame travels as the low bits of its userContext's send time
-        // (ns), so that an acknowledgement says which frame it is for.
+        // The first data byte of a frame travels as the 16-bit correlation tag of its 0xA6
+        // userContext, so that an acknowledgement says which frame it is for.
         raw->AddFrameTransmitHandler([&foreignMutex, &foreignAcks](sk::ICanController*, const sk::CanFrameTransmitEvent& ack) {
-            const auto sent = vehicle_sil::can::decode_send_time(ack.userContext);
+            const auto tag = vehicle_sil::can::decode_correlated_tag(ack.userContext);
             const char* status = ack.status == sk::CanTransmitStatus::Transmitted  ? "transmitted"
                                  : ack.status == sk::CanTransmitStatus::Canceled   ? "canceled"
                                                                                    : "other";
             const std::lock_guard lock(foreignMutex);
-            foreignAcks.push_back(std::string(status) + " " + (sent ? std::to_string(to_ns(*sent) % 1000) : std::string("?")));
+            foreignAcks.push_back(std::string(status) + " " + (tag ? std::to_string(*tag) : std::string("?")));
         });
         raw->AddStateChangeHandler([&foreignStarted](sk::ICanController*, const sk::CanStateChangeEvent& e) {
             if (e.state == sk::CanControllerState::Started)
@@ -443,7 +444,7 @@ SilKitRun run_on_silkit(const std::vector<PeerSpec>& peers, SimDuration simulato
                     const std::uint8_t data[1] = {first};
                     f.dlc = 1;
                     f.dataField = SilKit::Util::Span<const std::uint8_t>(data, 1);
-                    from->SendFrame(f, vehicle_sil::can::encode_send_time(now + std::chrono::nanoseconds(first)));
+                    from->SendFrame(f, vehicle_sil::can::encode_correlated_send_time(now + std::chrono::nanoseconds(first), first));
                 };
             };
             if (foreign->on_step)
@@ -468,7 +469,7 @@ SilKitRun run_on_silkit(const std::vector<PeerSpec>& peers, SimDuration simulato
                 // not held until then.
                 const std::uint8_t later[1] = {0x45};
                 f.dataField = SilKit::Util::Span<const std::uint8_t>(later, 1);
-                raw->SendFrame(f, vehicle_sil::can::encode_send_time(at(10s)));
+                raw->SendFrame(f, vehicle_sil::can::encode_correlated_send_time(at(10s), 0));
             }
         });
         runtimes.push_back(foreignRuntime.get());
@@ -1033,10 +1034,14 @@ TEST_CASE(network_simulator_configuration_refuses_what_it_cannot_use)
 TEST_CASE(send_time_tag_round_trips_and_ignores_other_pointers)
 {
     const SimTime t = SimTime{} + 123456789ns;
-    CHECK(vehicle_sil::can::decode_send_time(vehicle_sil::can::encode_send_time(t)) == t);
-    CHECK(!vehicle_sil::can::decode_send_time(nullptr));
+    CHECK(!vehicle_sil::can::decode_send_time(nullptr, t));
+    CHECK(!vehicle_sil::can::decode_correlated_tag(nullptr));
     int local = 0;
-    CHECK(!vehicle_sil::can::decode_send_time(&local));
+    CHECK(!vehicle_sil::can::decode_send_time(&local, t));
+    CHECK(!vehicle_sil::can::decode_correlated_tag(&local));
+    void* const retiredA5 = reinterpret_cast<void*>((0xA5ull << 56) | static_cast<std::uint64_t>(to_ns(t)));
+    CHECK(!vehicle_sil::can::decode_send_time(retiredA5, t));
+    CHECK(!vehicle_sil::can::decode_correlated_tag(retiredA5));
     void* const correlated = vehicle_sil::can::encode_correlated_send_time(t, 0x1234u);
     CHECK(vehicle_sil::can::decode_correlated_tag(correlated) == std::optional<std::uint16_t>(0x1234u));
     CHECK(vehicle_sil::can::decode_send_time(correlated, t) == t);
@@ -1115,9 +1120,9 @@ TEST_CASE(netsim_correlates_same_id_burst_queue_full_and_reset_cancellation_with
             senderCtrl->Reset();
         }
     });
-    vehicle_sil::can::bind_host(senderRuntime, senderHost);
+    vehicle_sil::bind_host(senderRuntime, senderHost);
 
-    // Foreign participant sending one legacy 0xA5 frame and one forged high-residue 0xA6 at t == 0.
+    // Foreign participant sending one untagged frame and one forged high-residue 0xA6 at t == 0.
     ParticipantRuntime foreignRuntime(
         coordinated_options("Foreign", registry.uri, VirtualTimeOptions{1ms, std::nullopt, kStopTime}));
     auto* foreignCtrl = foreignRuntime.participant().CreateCanController("CAN", kNet);
@@ -1142,8 +1147,8 @@ TEST_CASE(netsim_correlates_same_id_burst_queue_full_and_reset_cancellation_with
             const std::uint8_t d[1] = {0x55};
             f.dlc = 1;
             f.dataField = SilKit::Util::Span<const std::uint8_t>(d, 1);
-            // Legacy 0xA5 alongside 0xA6 participant on same network.
-            foreignCtrl->SendFrame(f, vehicle_sil::can::encode_send_time(now));
+            // Untagged standard SIL Kit participant alongside 0xA6 participant on same network.
+            foreignCtrl->SendFrame(f, nullptr);
         }
     });
 
@@ -1184,9 +1189,9 @@ TEST_CASE(netsim_correlates_same_id_burst_queue_full_and_reset_cancellation_with
 
     const auto simStats = simulator.statistics(kNet);
     CHECK_EQ(simStats.transmit_queue_full, 2u);
-    // Forged high-residue 0xA6 at t == 0 was rejected by future_limit and counted as untagged;
-    // the legacy 0xA5 frame at 10ms and all 6 correlated 0xA6 frames were properly tagged.
-    CHECK_EQ(simStats.untagged_requests, 1u);
+    // Both the forged high-residue 0xA6 at t == 0 (rejected by future_limit) and the untagged
+    // nullptr frame at 10ms are counted as untagged; all 6 correlated 0xA6 frames were tagged.
+    CHECK_EQ(simStats.untagged_requests, 2u);
 }
 
 TEST_CASE(netsim_rejects_backward_unwrapped_0xA6_at_600s_and_round_trips_past_40bit_wrap)
@@ -1248,7 +1253,7 @@ TEST_CASE(netsim_rejects_backward_unwrapped_0xA6_at_600s_and_round_trips_past_40
             CHECK(raw.send(f, 303) == vehicle_sil::can::RawSendStatus::Ok);
         }
     });
-    vehicle_sil::can::bind_host(senderRuntime, senderHost);
+    vehicle_sil::bind_host(senderRuntime, senderHost);
 
     ParticipantRuntime foreignRuntime(
         coordinated_options("Foreign", registry.uri, VirtualTimeOptions{10s, std::nullopt, kStopTime}));
@@ -1266,8 +1271,6 @@ TEST_CASE(netsim_rejects_backward_unwrapped_0xA6_at_600s_and_round_trips_past_40
             foreignCtrl->SendFrame(f, vehicle_sil::can::encode_correlated_send_time(SimTime{} + 500s, 1));
             // Forged 0xA6 residue that unwraps forward to 700s (> last + 10s): must be rejected as untagged.
             foreignCtrl->SendFrame(f, vehicle_sil::can::encode_correlated_send_time(SimTime{} + 700s, 2));
-            // Legacy 0xA5 at 500s (in the past, <= last + limit): remains accepted by legacy 0xA5 rules.
-            foreignCtrl->SendFrame(f, vehicle_sil::can::encode_send_time(SimTime{} + 500s));
         }
     });
 
@@ -1300,8 +1303,8 @@ TEST_CASE(netsim_rejects_backward_unwrapped_0xA6_at_600s_and_round_trips_past_40
     CHECK_EQ(senderPort.statistics().tx_uncorrelated, 0u);
 
     const auto simStats = simulator.statistics(kNet);
-    CHECK_EQ(simStats.transmissions, 7u);
-    CHECK_EQ(simStats.untagged_requests, 2u); // ONLY the two out-of-window 0xA6 frames
+    CHECK_EQ(simStats.transmissions, 6u);
+    CHECK_EQ(simStats.untagged_requests, 2u); // the two out-of-window 0xA6 frames
 }
 
 TEST_CASE(netsim_standalone_executable_correlates_raw_channel_tokens)
@@ -1372,7 +1375,7 @@ TEST_CASE(netsim_standalone_executable_correlates_raw_channel_tokens)
             CHECK(senderRaw.send(identical, 33) == vehicle_sil::can::RawSendStatus::Ok);
         }
     });
-    vehicle_sil::can::bind_host(senderRuntime, senderHost);
+    vehicle_sil::bind_host(senderRuntime, senderHost);
 
     ParticipantRuntime receiverRuntime(
         coordinated_options("Receiver", registry.uri, VirtualTimeOptions{1ms, std::nullopt, kStopTime}));
@@ -1384,7 +1387,7 @@ TEST_CASE(netsim_standalone_executable_correlates_raw_channel_tokens)
     receiverHost.add(receiverRaw, receiverPort);
     std::vector<TimedFrame> received;
     receiverRaw.on_frame([&](const TimedFrame& f) { received.push_back(f); });
-    vehicle_sil::can::bind_host(receiverRuntime, receiverHost);
+    vehicle_sil::bind_host(receiverRuntime, receiverHost);
 
     std::vector<ParticipantRuntime*> runtimes{&senderRuntime, &receiverRuntime};
     start_together(controller, runtimes, 60s);
@@ -1528,7 +1531,7 @@ TEST_CASE(passive_observer_captures_exact_arbitration_times_without_interference
         n.scripted = std::make_unique<Scripted>(peers[i].script);
         n.host = std::make_unique<Host>();
         n.host->add(*n.scripted, *n.port);
-        vehicle_sil::can::bind_host(*n.runtime, *n.host);
+        vehicle_sil::bind_host(*n.runtime, *n.host);
         runtimes.push_back(n.runtime.get());
     }
 

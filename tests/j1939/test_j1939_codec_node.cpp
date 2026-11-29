@@ -10,7 +10,7 @@
 #include "test_harness.hpp"
 #include "vehicle_sil/j1939/codec_node.hpp"
 #include "vehicle_sil/j1939/monitor.hpp"
-#include "vehicle_sil/testkit/local_can.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -30,7 +30,6 @@ using vehicle_sil::j1939::PeriodicSenderOptions;
 using vehicle_sil::j1939::SendStatus;
 using vehicle_sil::j1939::codec::SignalState;
 namespace codec = vehicle_sil::j1939::codec;
-namespace testkit = vehicle_sil::testkit;
 
 namespace {
 
@@ -160,7 +159,7 @@ TEST_CASE(typed_messages_between_two_networks)
 {
     // An engine sends Status (8 bytes) and Wide (20 bytes, BAM); a cab reads them with a typed
     // handler and with a Monitor.
-    testkit::LocalCan bus;
+    vehicle_sil::LocalBench bus;
     Node& engine = bus.add_j1939("engine", 10ms).add_node({.address = 0x00});
     Node& cab = bus.add_j1939("cab", 5ms).add_node({.address = 0x80});
     double rpm = 600.0;

@@ -533,7 +533,7 @@ Read records after `wait()` or `stop()`. Concurrent `stop()` calls are processed
 
 ## Local execution (`vehicle_sil::LocalBench`) and the test kit (`vehicle_sil::testkit`)
 
-`LocalBench` runs ECUs on virtual buses and a `StepDriver`, without SIL Kit, and lets you set up J1939 tests. It reads no clock and advances on the calling thread. `LocalBench` (`vehicle_sil::local`, header `vehicle_sil/local/local_bench.hpp`) owns the virtual buses and the ECUs. `vehicle_sil::testkit` adds test tools (recording and fault injection). `testkit::LocalCan` is an alias of `LocalBench`.
+`LocalBench` runs ECUs on virtual buses and a `StepDriver`, without SIL Kit, and lets you set up J1939 tests. It reads no clock and advances on the calling thread. `LocalBench` (`vehicle_sil::local`, header `vehicle_sil/local/local_bench.hpp`) owns the virtual buses and the ECUs. `vehicle_sil::testkit` adds test tools (recording and fault injection).
 
 ```cpp
 LocalBench bus;                                                  // virtual bus + StepDriver

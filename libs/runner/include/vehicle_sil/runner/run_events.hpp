@@ -2,7 +2,7 @@
 //
 // What a run tells of itself while it lasts: the interface the parts of a run call (RunEvents),
 // and the values they pass. The run does not know how this is written: the events of
-// `run --events` (EventStream, events.hpp) are one implementation. Also the caller's functions
+// `serve` / `serve --once` (EventStream, events.hpp) are one implementation. Also the caller's functions
 // that the run calls back (RunObservers), and where a control server listens (ControlServerInfo).
 // Internal.
 #pragma once

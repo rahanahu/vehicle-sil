@@ -67,7 +67,7 @@ struct CanBusSimulatorStatistics
 /// sent at t therefore starts no earlier than the first step after t. The result depends on
 /// the send times and the step size, not on the step sizes of the other participants or on
 /// thread timing. The send time comes from the userContext of a vehicle-sil port
-/// (encode_send_time()); a request without it (another kind of participant) gets the time of
+/// (encode_correlated_send_time()); a request without it (another kind of participant) gets the time of
 /// the simulator's last step and is counted in untagged_requests (not deterministic).
 ///
 /// Bit rate: the first SetBaudRate() of a controller on the network, else

@@ -163,8 +163,6 @@ struct ExecutionStatus
 
 struct PrepareSpec
 {
-    /// Empty -> re-verify current bound config; non-empty -> switch/verify target config (in-process C++ API).
-    std::string config{};
     std::optional<std::string> variant{};
     std::vector<std::string> disable{};
     std::vector<std::string> enable{};

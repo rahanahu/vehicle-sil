@@ -7,11 +7,12 @@
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
-#include "vehicle_sil/can/real_time_driver.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can_silkit/send_time_tag.hpp"
 #include "vehicle_sil/can_silkit/silkit_can_port.hpp"
+#include "vehicle_sil/core/bind_host.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -24,7 +25,7 @@ namespace sk = SilKit::Services::Can;
 using vehicle_sil::SimTime;
 using vehicle_sil::can::BusState;
 using vehicle_sil::can::Frame;
-using vehicle_sil::can::ManualRealTimeClock;
+using vehicle_sil::step::ManualRealTimeClock;
 using vehicle_sil::can::PortEvent;
 using vehicle_sil::can::IdFormat;
 using vehicle_sil::can::SendResult;
@@ -350,7 +351,7 @@ TEST_CASE(silkit_bind_host_requires_virtual_time)
     options.registry_uri = registry.uri;
     vehicle_sil::ParticipantRuntime runtime(options);
     vehicle_sil::can::Host host;
-    CHECK(vehicle_sil::unit::throws<std::invalid_argument>([&] { vehicle_sil::can::bind_host(runtime, host); }));
+    CHECK(vehicle_sil::unit::throws<std::invalid_argument>([&] { vehicle_sil::bind_host(runtime, host); }));
 }
 
 namespace {
@@ -483,8 +484,8 @@ TEST_CASE(silkit_port_kinds_are_checked_against_the_drivers)
     } nothing;
     host.add(nothing, port);
     // A real-time port cannot be stepped by SIL Kit's time synchronisation.
-    CHECK(vehicle_sil::unit::throws<std::logic_error>([&] { vehicle_sil::can::bind_host(runtime, host); }));
-    vehicle_sil::can::RealTimeDriver driver(host, clock); // but by a real-time driver
+    CHECK(vehicle_sil::unit::throws<std::logic_error>([&] { vehicle_sil::bind_host(runtime, host); }));
+    vehicle_sil::step::RealTimeDriver driver(host, clock); // but by a real-time driver
 }
 
 TEST_CASE(silkit_port_keeps_places_for_outstanding_acknowledgements)
@@ -555,7 +556,7 @@ TEST_CASE(silkit_port_uncorrelated_events_before_send_do_not_displace_raw_channe
         }
     });
 
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(host, 5ms);
     driver.run_until(at(10ms));
 
@@ -574,7 +575,6 @@ TEST_CASE(correlated_send_time_tag_unwraps_boundaries_and_rejects_negative_wrap_
     using vehicle_sil::can::decode_correlated_tag;
     using vehicle_sil::can::decode_send_time;
     using vehicle_sil::can::encode_correlated_send_time;
-    using vehicle_sil::can::encode_send_time;
     using vehicle_sil::can::kCorrelatedTimeHalf;
     using vehicle_sil::can::kCorrelatedTimeMod;
 
@@ -587,20 +587,18 @@ TEST_CASE(correlated_send_time_tag_unwraps_boundaries_and_rejects_negative_wrap_
         CHECK(decode_correlated_tag(ctxMax) == std::optional<std::uint16_t>(0xFFFFu));
         CHECK(decode_send_time(ctx0, t) == std::optional<SimTime>(t));
         CHECK(decode_send_time(ctxMax, t) == std::optional<SimTime>(t));
-        // 1-arg decode_send_time is 0xA5 only.
-        CHECK(!decode_send_time(ctx0).has_value());
     }
 
-    // Legacy 0xA5 still decodes identically via both 1-arg and 2-arg decode_send_time.
+    // Non-0xA6 contexts (nullptr, real pointers, retired 0xA5 marker) are rejected.
     {
-        const SimTime t = SimTime{} + std::chrono::nanoseconds(static_cast<std::int64_t>(kCorrelatedTimeMod * 3 + 77));
-        void* const legacy = encode_send_time(t);
-        CHECK(!decode_correlated_tag(legacy).has_value());
-        CHECK(decode_send_time(legacy) == std::optional<SimTime>(t));
-        CHECK(decode_send_time(legacy, SimTime{}) == std::optional<SimTime>(t));
         CHECK(!decode_send_time(nullptr, SimTime{}).has_value());
+        CHECK(!decode_correlated_tag(nullptr).has_value());
         int local = 0;
         CHECK(!decode_send_time(&local, SimTime{}).has_value());
+        CHECK(!decode_correlated_tag(&local).has_value());
+        void* const retiredA5 = reinterpret_cast<void*>((0xA5ull << 56) | 12345ull);
+        CHECK(!decode_correlated_tag(retiredA5).has_value());
+        CHECK(!decode_send_time(retiredA5, SimTime{}).has_value());
     }
 
     // Critical t == 0 high-residue boundary: must NEVER unwrap to a negative SimTime.
@@ -955,7 +953,7 @@ TEST_CASE(silkit_port_callback_then_throw_with_inflight_frame_conserves_raw_chan
         }
     });
 
-    vehicle_sil::can::StepDriver driver;
+    vehicle_sil::step::StepDriver driver;
     driver.add(host, 1ms);
     driver.run_until(at(4ms));
 

@@ -6,9 +6,9 @@
 #include "vehicle_sil/can/frame.hpp"
 #include "vehicle_sil/can/overflow_collector.hpp"
 #include "vehicle_sil/can/port.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/core/step_inbox.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +39,7 @@ class RealTimeReceiver
 {
 public:
     /// `frame_capacity` and `event_capacity` (> 0) are allocated once.
-    RealTimeReceiver(const RealTimeClock& clock, std::size_t frame_capacity, std::size_t event_capacity);
+    RealTimeReceiver(const step::RealTimeClock& clock, std::size_t frame_capacity, std::size_t event_capacity);
 
     RealTimeReceiver(const RealTimeReceiver&) = delete;
     RealTimeReceiver& operator=(const RealTimeReceiver&) = delete;
@@ -74,7 +74,7 @@ private:
     SimTime stamp_locked();
     void wake_locked(SimTime time) const;
 
-    const RealTimeClock& clock_;
+    const step::RealTimeClock& clock_;
     mutable std::mutex mutex_;
     std::optional<SimTime> released_;   ///< greatest `now` released
     std::optional<SimTime> last_stamp_; ///< previous arrival stamp

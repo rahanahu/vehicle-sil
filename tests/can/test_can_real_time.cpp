@@ -5,11 +5,11 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/can/host.hpp"
-#include "vehicle_sil/can/real_time_clock.hpp"
-#include "vehicle_sil/can/real_time_driver.hpp"
 #include "vehicle_sil/can/real_time_receiver.hpp"
-#include "vehicle_sil/can/step_driver.hpp"
 #include "vehicle_sil/can/virtual_can_bus.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
+#include "vehicle_sil/step/real_time_driver.hpp"
+#include "vehicle_sil/step/step_driver.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -30,21 +30,21 @@ using vehicle_sil::to_ns;
 using vehicle_sil::can::Frame;
 using vehicle_sil::can::FrameSink;
 using vehicle_sil::can::Host;
-using vehicle_sil::can::ManualRealTimeClock;
 using vehicle_sil::can::Port;
 using vehicle_sil::can::PortEvent;
 using vehicle_sil::can::PortEventSink;
-using vehicle_sil::can::RealTimeDriver;
-using vehicle_sil::can::RealTimeDriverOptions;
 using vehicle_sil::can::RealTimeReceiver;
 using vehicle_sil::can::SendResult;
-using vehicle_sil::can::SteadyRealTimeClock;
 using vehicle_sil::can::Steppable;
-using vehicle_sil::can::StepDriver;
 using vehicle_sil::can::TimedFrame;
 using vehicle_sil::can::TimeDomain;
 using vehicle_sil::can::VirtualCanBus;
 using vehicle_sil::can::Wakeup;
+using vehicle_sil::step::ManualRealTimeClock;
+using vehicle_sil::step::RealTimeDriver;
+using vehicle_sil::step::RealTimeDriverOptions;
+using vehicle_sil::step::SteadyRealTimeClock;
+using vehicle_sil::step::StepDriver;
 using vehicle_sil::unit::throws;
 using vehicle_sil::unit::throws_with;
 
@@ -71,7 +71,7 @@ Frame frame(std::uint32_t id, std::uint8_t value = 0)
 class TestRealTimePort final : public Port
 {
 public:
-    TestRealTimePort(const vehicle_sil::can::RealTimeClock& clock, std::size_t capacity = 64) : receiver(clock, capacity, capacity) {}
+    TestRealTimePort(const vehicle_sil::step::RealTimeClock& clock, std::size_t capacity = 64) : receiver(clock, capacity, capacity) {}
 
     RealTimeReceiver receiver;
     std::vector<TimedFrame> sent; ///< driver's thread
