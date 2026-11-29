@@ -34,7 +34,7 @@ ECU が、外から読み書きする変数を宣言します。クライアン�
 - `ecu_main` で作った ECU は、変数を宣言していれば、何も書かなくてもランチャーから読み書きできます。ECU の実行ファイルは gRPC を持ちません。
 - ECU の実行ファイルの変数の名前と型は、`--describe` の `variables` で調べられます（[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。
 - ECU をランチャーに起動させずに、自分で起動する（デバッガーから動かす、別の端末で起動する）ときも、同じランチャーに接続します。設定ファイルの participant に `manual: true` を付けるか、`run --manual <name>` を使います（[simulation-config.md](simulation-config.md) の「participant を自分で起動する」）。
-- 保証の詳細（反映の時刻、順序、上限、スレッド）は [internals/control.md](internals/control.md) にあります。
+- 保証の詳細（反映の時刻、順序、上限、スレッド）は [internals/control.md](../internals/control.md) にあります。
 
 ## ビルド
 
@@ -691,7 +691,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 | `j1939.<net>.node<i>.address` | int | J1939 ノード `i` の現在のアドレスです。 |
 | `j1939.<net>.node<i>.address_state` | enum | Address Claim の状態（`fixed`、`not_started`、`claiming`、`claimed`、`cannot_claim`）です。 |
 
-`--map-network` を指定した場合、`<net>` には対応付け後のシミュレーションネットワーク名が入ります（詳しくは [internals/control.md](internals/control.md) の「Peer の監視」）。
+`--map-network` を指定した場合、`<net>` には対応付け後のシミュレーションネットワーク名が入ります（詳しくは [internals/control.md](../internals/control.md#peer-monitoring) の「Peer monitoring」）。
 
 対応表のある Peer では、次のものが対応の後のものになります。
 
@@ -826,7 +826,7 @@ python -m vehicle_sil_control stop
 | サーバーが扱う実行 | 1 回の実行だけで、実行が終わると閉じます。`serve` では、実行ごとに別のサーバーがあります。 |
 | 値の購読 | 最新値です（読む前に来た新しい値で置き換えます）。 |
 
-- 速度を指定して遅れたときは、遅れた分だけ後ろにずれたまま、指定の速度で進みます（[internals/virtual-time.md](internals/virtual-time.md#遅れの測り方) の「遅れの測り方」）。
+- 速度を指定して遅れたときは、遅れた分だけ後ろにずれたまま、指定の速度で進みます（[internals/virtual-time.md](../internals/virtual-time.md#how-lateness-is-measured) の「How lateness is measured」）。
 - participant の失敗は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）で読みます。
 - CAN / J1939 の生フレームを取りこぼしなく記録するには、`ecu_main` の ECU では `spy::Scope::on_frame` または `ecu.can().on_frame()` を使います（同一プロセス内で `Peer` や `LocalBench` を直接使う場合は `Peer::tap()` / `TapPort` も利用できますが、`Ecu` からは呼べません）。SIL Kit の `TraceSinks` は CAN ではそのまま使えません。同梱の `PcapFile` / `PcapPipe` は Ethernet 専用で CAN フレームに対して例外を投げ、`Mdf4File` には vehicle-sil に同梱されていない Vector 外部拡張 `SilKitExtension_Mdf` が必要です。
 
@@ -842,7 +842,7 @@ python -m vehicle_sil_control stop
 |---|---|
 | 手順を追って、値を読み書きし、時間を止めて進める | [信号を外から操作する](howto/operate-signals.md) |
 | ほかの PC から接続する手順（証明書の作り方） | [複数の PC で動かす](howto/multi-pc.md) |
-| 保証の詳細（反映の時刻、順序、上限、スレッド） | [internals/control.md](internals/control.md) |
+| 保証の詳細（反映の時刻、順序、上限、スレッド） | [internals/control.md](../internals/control.md) |
 | イベントと標準入力のコマンド | [simulation-events.md](simulation-events.md) |
 | シナリオの実行中にクライアントができること | [scenario.md](scenario.md) の「実行中に変数を見る」 |
 | ブラウザで値を見て操作する | [gui.md](gui.md) |

@@ -156,7 +156,7 @@ registry が「その名前は使用中」として拒否したときは、5 秒
 
 ### 変数を公開する（`--registry-uri`）
 
-ECU は、`--registry-uri` で参加するとき、何も書かなくても、自分の変数を SIL Kit の publish/subscribe でシミュレーションに公開します（`vehicle_sil::control_silkit::AgentTransport`。[internals/control.md](internals/control.md) の「SIL Kit の上のトランスポート」）。変数を宣言していない ECU にも `ecu.connected` があるので、どの ECU も公開します。
+ECU は、`--registry-uri` で参加するとき、何も書かなくても、自分の変数を SIL Kit の publish/subscribe でシミュレーションに公開します（`vehicle_sil::control_silkit::AgentTransport`。[internals/control.md](../internals/control.md#transport-over-sil-kit-vehicle_silcontrol_silkit) の「Transport over SIL Kit (`vehicle_sil::control_silkit`)」）。変数を宣言していない ECU にも `ecu.connected` があるので、どの ECU も公開します。
 
 `vehicle_sil_launch run` がそれを受信して、変数を読み書きします（[simulation-run.md](simulation-run.md) の「ECU の変数との接続」）。受信するプロセスがいなければ、送信したものは誰にも届かないだけです。
 
@@ -227,7 +227,7 @@ Windows では、`Middleware.EnableDomainSockets` に `true` と書いても `fa
 - コントローラーの節（`CanControllers` の `Network` など）は書かないでください。ネットワークの名前が `--describe` の出力とずれます（確認する仕組みはありません）。
 - `vehicle_sil_launch` では、`command` に書きます（[simulation-config.md](simulation-config.md) の「ecu_main の実行ファイル」）。照合の `--describe` にも渡るので、設定のエラーは `check` で分かります。
 
-ライブラリから使うときは、`SilKitOptions::participant_configuration` か `ParticipantRuntimeOptions::participant_configuration` に、設定の文字列を渡します。`SilKitOptions` は `Simulation` のもので、そのプロセスの全部の participant に渡ります。ファイルから読むときは `participant_configuration_from_file()` を使います（ルールは [internals/core.md](internals/core.md) の「SIL Kit の設定の既定」）。
+ライブラリから使うときは、`SilKitOptions::participant_configuration` か `ParticipantRuntimeOptions::participant_configuration` に、設定の文字列を渡します。`SilKitOptions` は `Simulation` のもので、そのプロセスの全部の participant に渡ります。ファイルから読むときは `participant_configuration_from_file()` を使います（ルールは [internals/core.md](../internals/core.md#sil-kit-configuration-defaults) の「SIL Kit configuration defaults」）。
 
 ### 止まるよう求められたとき（`--registry-uri`）
 
@@ -389,7 +389,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 
 この接頭辞を使っている ECU は、変数の名前を替え、古い名前を使っているシナリオ、`variables` の項目、GUI の設定も合わせて直します。
 
-監視用の変数は、SIL Kit のシミュレーションに参加する ECU（`Peer`）が、ECU の宣言した変数の後に追加します（`PeerOptions::monitor`、既定で有効）。`--describe` の `variables` には含まれませんが、実行中は Control API とブラウザの GUI から読み取り専用の出力として ECU の変数と並んで見えます。変数の一覧は [control-api.md](control-api.md#peer-と変数の情報peerswatch) の「Peer と変数の情報（`peers()`、`watch()`）」と [internals/control.md](internals/control.md) の「Peer の監視」にあります。
+監視用の変数は、SIL Kit のシミュレーションに参加する ECU（`Peer`）が、ECU の宣言した変数の後に追加します（`PeerOptions::monitor`、既定で有効）。`--describe` の `variables` には含まれませんが、実行中は Control API とブラウザの GUI から読み取り専用の出力として ECU の変数と並んで見えます。変数の一覧は [control-api.md](control-api.md#peer-と変数の情報peerswatch) の「Peer と変数の情報（`peers()`、`watch()`）」と [internals/control.md](../internals/control.md#peer-monitoring) の「Peer monitoring」にあります。
 
 重なる名前を宣言したときにエラーになる時点は、宣言のしかたと接頭辞で違います。
 
@@ -422,7 +422,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 
 **`variables`**: 先頭は、どの ECU にもある入力 `ecu.connected` で、Agent を作る前でも並びます。その後に、ECU が宣言した変数（`input()`、`output()` などと、`agent()` に直接登録したもの）が宣言した順に並びます。`Peer` が追加する監視用の変数（`PeerOptions::monitor`）は含みません。
 
-`ecu.connected` は bool の入力で、`false` の間、ECU はすべてのバスから切断されます。ステップは動き続けます（[internals/execution.md](internals/execution.md) の「`Ecu` クラス」の「バスからの切断」）。
+`ecu.connected` は bool の入力で、`false` の間、ECU はすべてのバスから切断されます。ステップは動き続けます（[internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus (`ecu.connected`)」）。
 
 `describe()` を呼べる時点と、返す内容のルールは次のとおりです。
 

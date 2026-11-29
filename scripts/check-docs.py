@@ -10,13 +10,14 @@ anchor), and a section named in quotes right after the link (...) の「name」 
 scheme (https:, mailto:) and text inside code are not looked at.
 
 Pairs: the English page docs/<path> has its Japanese page docs/ja/<path>, and <dir>/README.md has
-<dir>/README.ja.md (the files of ENGLISH_ONLY have none). Of each pair: both pages exist; the headings have the same
+<dir>/README.ja.md (pages matched by ENGLISH_ONLY or ENGLISH_ONLY_PREFIXES have no Japanese mirror, and adding one is
+a problem). Of each pair: both pages exist; the headings have the same
 levels in the same order; the fenced code blocks have the same language tags in the same order, a block with only
 ASCII in the Japanese page is the same, byte for byte, in the English page, and a block with Japanese in it has the
-same number of lines; a page links the pages of its own language, and the files of its own language where a file
-(a picture) is in docs/ and docs/ja/ both; both pages link the same files. A Japanese page whose English page is not
-written yet is counted, not a problem, unless --require-english; a link to such an English page is then not followed
-either.
+same number of lines; a page links the pages of its own language (and English-only pages directly), and the files of
+its own language where a file (a picture) is in docs/ and docs/ja/ both; both pages link the same files. A Japanese
+page whose English page is not written yet is counted, not a problem, unless --require-english; a link to such an
+English page is then not followed either.
 
 Each problem is one line, "<file>:<line>: <text>". Exit codes: 0 no problem, 1 a problem, 2 usage error. Requires
 Python 3.11+ (standard library only); runs on Linux and in MSYS2 on Windows.
@@ -36,9 +37,17 @@ import job_summary
 ROOT = Path(__file__).resolve().parent.parent
 
 # Pages with no Japanese page, on purpose: the instructions for agents, the change log, the license notices, the
-# notes on the upstream patches, and the notes on test data.
-ENGLISH_ONLY = {"AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "THIRD_PARTY_NOTICES.md", "patches/README.md",
-                "tests/control_server/testdata/README.md", "tests/launch/timeline/README.md", "tools/knowledge/README.md"}
+# notes on the upstream patches, the notes on test data, and the internal developer documentation (code maps and
+# internals/).
+ENGLISH_ONLY = {"AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "THIRD_PARTY_NOTICES.md", "docs/code-map.md",
+                "patches/README.md", "tests/control_server/testdata/README.md", "tests/launch/timeline/README.md",
+                "tools/knowledge/README.md"}
+ENGLISH_ONLY_PREFIXES = ("docs/code-map-", "docs/internals/")
+
+
+def is_english_only(path: str) -> bool:
+    """Whether an English page is intentionally English-only (no Japanese mirror)."""
+    return path in ENGLISH_ONLY or path.startswith(ENGLISH_ONLY_PREFIXES)
 
 
 def strip_code(text):
@@ -102,15 +111,22 @@ def rel(path: Path) -> str | None:
         return None
 
 
-def japanese_of(english: str) -> str | None:
-    """The Japanese page of an English page (paths relative to ROOT), or None if it has none."""
-    if english in ENGLISH_ONLY or not english.endswith(".md"):
+def _japanese_path(english: str) -> str | None:
+    """The Japanese counterpart path of an English page (ignoring English-only rules), or None."""
+    if not english.endswith(".md"):
         return None
     if english.startswith("docs/") and not english.startswith("docs/ja/"):
         return "docs/ja/" + english[len("docs/"):]
     if english == "README.md" or english.endswith("/README.md"):
         return english[:-len("README.md")] + "README.ja.md"
     return None
+
+
+def japanese_of(english: str) -> str | None:
+    """The Japanese page of an English page (paths relative to ROOT), or None if it has none."""
+    if is_english_only(english):
+        return None
+    return _japanese_path(english)
 
 
 def english_of(path: str) -> str | None:
@@ -222,9 +238,11 @@ def check(files: list[Path], require_english: bool = False) -> tuple[list[str], 
                 if d is not None:
                     found.setdefault(english_of(d) or d, lineno)
                     # The one link across the editions: a page's language switch, to its own other edition.
-                    switch = rel(f) in (english_of(d), japanese_of(d))
+                    switch = me is not None and not is_english_only(me) and me in (english_of(d), japanese_of(d))
                     if switch:
                         pass
+                    elif dest.suffix == ".md" and english_of(d) and is_english_only(english_of(d)):
+                        problems.append(f"{where}: links the Japanese page {d}: {english_of(d)} is English-only")
                     elif dest.suffix == ".md" and japanese_page and japanese_of(d):
                         problems.append(f"{where}: links the English page {d}: link its Japanese page {japanese_of(d)}")
                     elif dest.suffix == ".md" and not japanese_page and english_of(d):
@@ -257,11 +275,27 @@ def check(files: list[Path], require_english: bool = False) -> tuple[list[str], 
         scan(f)
 
     pairs: list[tuple[str, str]] = []
+    forbidden_ja: set[str] = set()
     for f in files:
         me = rel(f)
         if me is None:
             continue
-        pair = (english_of(me), me) if english_of(me) else (me, japanese_of(me))
+        en = english_of(me)
+        if en is not None:
+            if is_english_only(en):
+                if me not in forbidden_ja:
+                    forbidden_ja.add(me)
+                    problems.append(f"{me}: {en} is English-only (scripts/check-docs.py): remove the Japanese page")
+                continue
+            pair = (en, me)
+        else:
+            if is_english_only(me):
+                ja_path = _japanese_path(me)
+                if ja_path is not None and (ROOT / ja_path).is_file() and ja_path not in forbidden_ja:
+                    forbidden_ja.add(ja_path)
+                    problems.append(f"{ja_path}: {me} is English-only (scripts/check-docs.py): remove the Japanese page")
+                continue
+            pair = (me, japanese_of(me))
         if pair[1] is not None and pair not in pairs:
             pairs.append(pair)
     pending = []

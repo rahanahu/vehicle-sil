@@ -144,6 +144,47 @@ def main() -> int:
     case("the same link with --require-english", 1, "CHANGELOG.md:3: missing file docs/guide.md#run-it",
          "--require-english", english=None,
          **{"CHANGELOG.md": "# Changes\n\n- See [the guide](docs/guide.md#run-it).\n"})
+    # Internal developer docs (code-map* and internals/*) are English-only; both languages link them directly.
+    case("English-only internal docs without Japanese mirrors", 0, "check-docs: ok",
+         "--require-english",
+         english=ENGLISH + "\nSee [core](internals/core.md#run-loop) and [map](code-map.md).\n",
+         japanese=JAPANESE + "\n[core](../internals/core.md#run-loop) の「Run loop」と [map](../code-map.md) を見ます。\n",
+         **{
+             "docs/code-map.md": "# Code map\n",
+             "docs/code-map-core.md": "# Core map\n",
+             "docs/internals/core.md": "# Core\n\n## Run loop\n",
+         })
+    case("Japanese page quoting wrong section name on English-only internal doc", 1,
+         "「実行ループ」 not found in docs/internals/core.md",
+         english=ENGLISH + "\nSee [core](internals/core.md#run-loop).\n",
+         japanese=JAPANESE + "\n[core](../internals/core.md#run-loop) の「実行ループ」を見ます。\n",
+         **{"docs/internals/core.md": "# Core\n\n## Run loop\n"})
+    case("forbidden Japanese mirror of code-map.md", 1,
+         "docs/ja/code-map.md: docs/code-map.md is English-only",
+         **{"docs/code-map.md": "# Code map\n", "docs/ja/code-map.md": "# コードマップ\n"})
+    case("forbidden Japanese mirror of code-map-*.md", 1,
+         "docs/ja/code-map-core.md: docs/code-map-core.md is English-only",
+         **{"docs/code-map-core.md": "# Core map\n", "docs/ja/code-map-core.md": "# コア\n"})
+    case("forbidden Japanese mirror under docs/ja/internals/ (even without English page)", 1,
+         "docs/ja/internals/new.md: docs/internals/new.md is English-only",
+         **{"docs/ja/internals/new.md": "# 内部\n"})
+    case("link to Japanese mirror of English-only internal doc", 1,
+         "links the Japanese page docs/ja/internals/core.md: docs/internals/core.md is English-only",
+         english=ENGLISH + "\nSee [core](internals/core.md).\n",
+         japanese=JAPANESE + "\n[core](internals/core.md) を見ます。\n",
+         **{"docs/internals/core.md": "# Core\n"})
+    # Passing only the English-only file still rejects a lingering Japanese mirror on disk.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tree(root, **{"docs/internals/core.md": "# Core\n", "docs/ja/internals/core.md": "# コア\n"})
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        p = subprocess.run([sys.executable, str(CHECK_DOCS), "--root", str(root), str(root / "docs/internals/core.md")],
+                           env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL)
+        out = p.stdout + p.stderr
+        check(p.returncode == 1, f"single-file check catches forbidden mirror: exit 1 (got {p.returncode}): {out}")
+        check("docs/ja/internals/core.md: docs/internals/core.md is English-only" in out,
+              f"single-file check output: {out}")
     print(f"test_check_docs: {'FAILED' if failures else 'ok'} - {len(failures)} failures")
     return 1 if failures else 0
 

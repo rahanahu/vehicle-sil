@@ -2,7 +2,7 @@
 
 [English](../j1939-guide.md)
 
-vehicle-sil の J1939 スタックで ECU のノードを作り、メッセージを送受信し、シミュレーションで実行してテストする方法を、C++ のコードで説明します。API の保証とルールの詳細は [internals/j1939.md](internals/j1939.md) にあります。API はまだ変わることがあります。
+vehicle-sil の J1939 スタックで ECU のノードを作り、メッセージを送受信し、シミュレーションで実行してテストする方法を、C++ のコードで説明します。API の保証とルールの詳細は [internals/j1939.md](../internals/j1939.md) にあります。API はまだ変わることがあります。
 
 | したいこと | 使うもの | 節 |
 |---|---|---|
@@ -320,7 +320,7 @@ DM13 でブロードキャストを止めている間（ほかのノードの DM
 | `max_retransmit_requests` | 2 | ウィンドウごとの再送の要求の回数。もう 1 回必要なとき、受信側は Abort する |
 | `address_claim_wait` | 250 ms | ノードが Address Claimed の後に、送信するものを保留する時間（`!arbitrary_address_capable()` かつアドレスが `0..127` または `248..253` のときは免除。任意アドレス可能なノードは常に待つ） |
 
-これらの既定は、このプロジェクトでは規格と照らしていません。そのため変えられるようにしてあります。模擬する ECU やつなぐ ECU が別の値を使うときは、`Ecu::j1939(network, NetworkOptions{.timing = {...}})`（`Peer` では `J1939ChannelOptions::network.timing`）で変えます。0 以下の時間は、`Network` のコンストラクターが `std::invalid_argument` を投げます。同じ `Network` の `Listener` も同じ時間を使います（下の「受信だけをする participant」）。待ちの例外を含む詳しくは [internals/j1939.md](internals/j1939.md) の「要求の後の待ち」と「トランスポートプロトコルのタイマー」にあります。
+これらの既定は、このプロジェクトでは規格と照らしていません。そのため変えられるようにしてあります。模擬する ECU やつなぐ ECU が別の値を使うときは、`Ecu::j1939(network, NetworkOptions{.timing = {...}})`（`Peer` では `J1939ChannelOptions::network.timing`）で変えます。0 以下の時間は、`Network` のコンストラクターが `std::invalid_argument` を投げます。同じ `Network` の `Listener` も同じ時間を使います（下の「受信だけをする participant」）。待ちの例外を含む詳しくは [internals/j1939.md](../internals/j1939.md#transport-protocol-timers) の「Waiting after a claim」と「Transport protocol timers」にあります。
 
 ## Request に応答する
 
@@ -493,7 +493,7 @@ tool.command(kCabName, 0x81, [](const j1939::CommandResult& r) { /* r.outcome ==
 
 ### タイマーの枠（`timer_capacity`）
 
-タイマーの枠は `NetworkOptions::timer_capacity`（既定 64）です。周期送信の多いノードでは、`Ecu::j1939(network, NetworkOptions{.timer_capacity = ...})`（`Peer` では `J1939ChannelOptions::network.timer_capacity`）で上げます。各コンポーネントが使うタイマーの数は、コンポーネントのヘッダーのコメントと [internals/j1939.md](internals/j1939.md) の「プロトコルのコンポーネント」にあります。
+タイマーの枠は `NetworkOptions::timer_capacity`（既定 64）です。周期送信の多いノードでは、`Ecu::j1939(network, NetworkOptions{.timer_capacity = ...})`（`Peer` では `J1939ChannelOptions::network.timer_capacity`）で上げます。各コンポーネントが使うタイマーの数は、コンポーネントのヘッダーのコメントと [internals/j1939.md](../internals/j1939.md#protocol-parts-libsj1939parts) の「Protocol parts」にあります。
 
 受信した要求ごとにコンポーネント（`PeriodicSender`、`Timer` など）をハンドラの中で作るときは、作る前に残りの枠を確認します。`node.network().timers_free()`（残りの枠の数）を、作るコンポーネントの `kTimers`（`PeriodicSender::kTimers` など）と比べ、足りなければ要求を拒否します。
 
@@ -720,7 +720,7 @@ void on_command(const j1939::Message& m) {
 | コンポーネントの持ち主 | コンポーネントは `attach` で `Network` に持たせるか、`Network` より先に破棄します。 |
 | ハンドラの中でコンポーネントを作るとき | `timers_free()` で枠を確認してから作ります（「エラーの扱い」）。 |
 | 標準の Request（PGN 59904） | `Requester::of(node)` を使います（`Exchange` で作り直しません）。 |
-| 自分の利用者を呼ぶループ | 通知の前に自分の状態を確定し、通知の中で追加されたものを同じループで扱いません（[internals/j1939.md](internals/j1939.md) の「ツールキット」の「利用者に通知するループ」）。 |
+| 自分の利用者を呼ぶループ | 通知の前に自分の状態を確定し、通知の中で追加されたものを同じループで扱いません（[internals/j1939.md](../internals/j1939.md#loops-that-notify-the-user) の「Toolbox」の「Loops that notify the user」）。 |
 | `on_any_request` と `Network::set_observer` | 使いません。 |
 
 アプリが持つコンポーネント（`std::unique_ptr` など）は、ハンドラやタイマーのコールバックの中で破棄してかまいません（相手の Stop を受信したら止める、など）。破棄したコンポーネントのハンドラは、同じ配送の残りでも呼ばれず、タイマーも発火しません。
@@ -778,7 +778,7 @@ SIL Kit で 1 回しか動かせないのは、止まった時刻のステップ
 | SIL Kit でのスレッド | ステップは SIL Kit のスレッドで実行されるので、ステップが書いた値は `run_for()` が戻ってから読んでください。 |
 | `Simulation` の関数 | 1 つのスレッドから呼びます。 |
 | 破棄の順序 | 後から追加した ECU から先に、ECU の持ち物（`emplace`）まで破棄し、次に controller、最後にプロセス内の registry です。 |
-| LIN の Master と Slave | `Ecu::lin_master(network, schedule)` と `Ecu::lin_slave(network)` で作ります（仮想バスでも SIL Kit でも同じ結果になります。[internals/lin.md](internals/lin.md)）。 |
+| LIN の Master と Slave | `Ecu::lin_master(network, schedule)` と `Ecu::lin_slave(network)` で作ります（仮想バスでも SIL Kit でも同じ結果になります。[internals/lin.md](../internals/lin.md)）。 |
 
 ### SIL Kit の設定（`SilKitOptions`）
 
@@ -820,7 +820,7 @@ install_engine(sim.add_ecu("Engine2", 10ms), ...);   // 0x01、identity number 2
 
 ### `Peer` を直接使うとき
 
-`Peer` を直接使うのは、次のときです（[internals/execution.md](internals/execution.md) の「Peer」、[peers.md](peers.md)）。
+`Peer` を直接使うのは、次のときです（[internals/execution.md](../internals/execution.md#peer-vehicle_silpeer) の「Peer」、[peers.md](peers.md)）。
 
 - 実時間で動かすとき
 - 別のプロセスで 1 つの participant として動かすとき
@@ -912,7 +912,7 @@ sim.ecu("engine").agent().submit({1, {{"ecu.connected", false}}, SimTime{} + 300
 sim.ecu("engine").agent().submit({2, {{"ecu.connected", true}}, SimTime{} + 600ms});
 ```
 
-J1939 では次のように見えます（保証は [internals/execution.md](internals/execution.md) の「`Ecu` クラス」の「バスからの切断」）。
+J1939 では次のように見えます（保証は [internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus」）。
 
 | 見る所 | 切断している間の動作 |
 |---|---|
@@ -1145,7 +1145,7 @@ private:
   | `spy.conflicting_packets` | 同じ番号で中身の違うパケット（下の「受け手と違うかもしれないメッセージ」） |
   | `spy.timed_out` | 末尾のパケットが来なかった（時間切れになった）ほかの ECU どうしの接続。送り手が止めたのか聞きこぼしたのかを見分けられないので、和には入れません |
 
-  `Network` の数は `Network::statistics()` にあり、participant として動く ECU（`ecu_main`、ランチャー）は、変数 `j1939.<ネットワーク>.<数の名前>` にも書きます（[internals/control.md](internals/control.md#peer-の監視) の「Peer の監視」）。`Spy` は重ねて書きません。
+  `Network` の数は `Network::statistics()` にあり、participant として動く ECU（`ecu_main`、ランチャー）は、変数 `j1939.<ネットワーク>.<数の名前>` にも書きます（[internals/control.md](../internals/control.md#peer-monitoring) の「Peer monitoring」）。`Spy` は重ねて書きません。
 
   | `Network` の数 | 数えるもの | `spy.missed` に入るか |
   |---|---|---|
@@ -1183,8 +1183,8 @@ private:
 - 自分のノードを持つ participant でも使えます。ノード宛ての接続とノードが送信する接続は `Network` が扱い、ノード宛てのメッセージは 1 回だけ渡ります（`on_transfer_end` には出ません）。
 - ハンドラーは読むだけです。ハンドラーの中から送信やハンドラーの登録をすると `std::logic_error` で、その participant は失敗して止まります（例外を握りつぶしても止まります）。ハンドラーでは変数を更新し、送信は `ecu.on_step` からにします。
 - 時刻と順: 接続で送信されたメッセージの `Message::time` は、受け手がメッセージを受け取った時点（最後のパケット）の時刻で、受け手のノードが見る時刻と同じです。ただしハンドラーが呼ばれるのは、受け手が「受け取った」と返した後です。そのため、後の時刻のメッセージより後に、前の時刻のメッセージが渡ることがあります。最後の値や周期を出すときは、呼ばれた順ではなく `time` を比べます。フレームから決まること（メッセージ、Abort）は、聞く participant のステップ幅によりません。時間の経過から決まること（`TimedOut` など）は、`time` はステップ幅によりませんが、ハンドラーが呼ばれるステップは変わるので、これも `time` で比べます。
-- 接続を追う決まりは、このリポジトリのエンジンの受信側に合わせたもので、規格とは照らしていません。ほかのスタックで違いうる値（時間切れ、完了とする時点など）は `ListenerOptions::sniffer`（`Spy` では `SpyOptions::listener.sniffer`）で変えられます。時間切れは、決めなければ聞く側の `Network` の `NetworkOptions::timing` に従います。聞く相手の ECU がその `Network` と違う時間を使うときは決めます（[internals/j1939.md](internals/j1939.md) の「ほかの participant が言ったことを聞く（`Listener`）」と「ほかの ECU の転送を追う（`TransferSniffer`）」）。実機のブリッジがいるネットワークでは、時刻も順も正確ではありません（[bridges.md](bridges.md) の「物理 CAN と仮想時間」）。
-- 記録やテストのために `Network` のイベント（送信、アドレスの変化を含む）を見るなら `j1939::Observer` です（[internals/j1939.md](internals/j1939.md) の「観測（`Observer`）」）。`Listener` と同時に付けられます。
+- 接続を追う決まりは、このリポジトリのエンジンの受信側に合わせたもので、規格とは照らしていません。ほかのスタックで違いうる値（時間切れ、完了とする時点など）は `ListenerOptions::sniffer`（`Spy` では `SpyOptions::listener.sniffer`）で変えられます。時間切れは、決めなければ聞く側の `Network` の `NetworkOptions::timing` に従います。聞く相手の ECU がその `Network` と違う時間を使うときは決めます（[internals/j1939.md](../internals/j1939.md#hearing-what-other-participants-say-listener) の「Hearing what other participants say (`Listener`)」と「Following other ECUs' transfers (`TransferSniffer`)」）。実機のブリッジがいるネットワークでは、時刻も順も正確ではありません（[bridges.md](bridges.md) の「物理 CAN と仮想時間」）。
+- 記録やテストのために `Network` のイベント（送信、アドレスの変化を含む）を見るなら `j1939::Observer` です（[internals/j1939.md](../internals/j1939.md#observation-observer) の「Observation (`Observer`)」）。`Listener` と同時に付けられます。
 - 生の CAN は、`send()` を呼ばなければ何も送信しません。独自の組み立てをするときに、接続だけを追わせたいなら `j1939::TransferSniffer` にフレームを渡します。
 
 確認していないこと: Vector の Network Simulator の上で、送信しない CAN コントローラーがバスの動き（ACK を返す相手の数など）を変えないかどうか。
@@ -1221,4 +1221,4 @@ ecu.output("engine.speed", &rpm_, {.unit = "rpm"});   // 送信する PG の元�
 | README の「[ECU の書き方](../../README.ja.md#ecu-の書き方)」 | この文書の前に読む、ECU の最小の形 |
 | [j1939-codec.md](j1939-codec.md) | 信号を値として読み書きする型付きメッセージ |
 | [ecu-executable.md](ecu-executable.md) | ECU を実行ファイルにする方法 |
-| [internals/j1939.md](internals/j1939.md) | API の保証とルールの詳細 |
+| [internals/j1939.md](../internals/j1939.md) | API の保証とルールの詳細 |

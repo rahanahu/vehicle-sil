@@ -1,7 +1,5 @@
 # Vector XL, SocketCAN and Ethernet bridges
 
-[日本語](ja/code-map-bridges.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [bridge-contract.md](bridge-contract.md) / [bridges.md](bridges.md) / [socketcan-bridge.md](socketcan-bridge.md) / [ethernet-bridge.md](ethernet-bridge.md) / [CAN, Ethernet and LIN buses](code-map-buses.md) / [Launcher, process, configuration and run](code-map-launcher.md)

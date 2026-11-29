@@ -255,7 +255,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | `sil-kit-registry` | レジストリの実行ファイルで、SIL Kit を静的にリンクしているので、共有ライブラリは不要です。 |
 | `rapidyaml` | SIL Kit が `ThirdParty/rapidyaml` からビルドする YAML/JSON パーサー（MIT。静的ライブラリ）で、`vehicle_sil::can_netsim` と `vehicle_sil::launch` が設定ファイルの読み込みに使い、`vehicle_sil::core` が、渡された SIL Kit の構成に vehicle-sil の既定を追加するのに使います（`merged_participant_configuration()`）。 |
 
-SIL Kit をサブモジュールから追加しないとき（利用側が `SilKit::SilKit` を定義済み）は `rapidyaml` のターゲットがないので、`vehicle_sil::can_netsim`、`vehicle_sil_can_bus_simulator`、`vehicle_sil::launch`、`vehicle_sil_launch` を作りません。`vehicle_sil::core` は作りますが、渡された SIL Kit の構成をそのまま使います（既定を追加せず、名前、registry の URI、`DynamicSimulationStep` の検査もしない。[internals/core.md](internals/core.md) の「SIL Kit の設定の既定」）。
+SIL Kit をサブモジュールから追加しないとき（利用側が `SilKit::SilKit` を定義済み）は `rapidyaml` のターゲットがないので、`vehicle_sil::can_netsim`、`vehicle_sil_can_bus_simulator`、`vehicle_sil::launch`、`vehicle_sil_launch` を作りません。`vehicle_sil::core` は作りますが、渡された SIL Kit の構成をそのまま使います（既定を追加せず、名前、registry の URI、`DynamicSimulationStep` の検査もしない。[internals/core.md](../internals/core.md#sil-kit-configuration-defaults) の「SIL Kit configuration defaults」）。
 
 Windows（非静的 MinGW ビルド）では `SilKit.dll` が実行ファイルと別のディレクトリに出力されます。`vehicle_sil_copy_runtime_dlls(<target>)` を呼ぶと、ビルド後に `SilKit.dll` とツールチェーンに一致する MinGW ランタイム DLL が実行ファイルの隣へコピーされます（`VEHICLE_SIL_STATIC=ON` では 0 個をコピーします）。
 
@@ -302,13 +302,13 @@ workflow configuration は、送信した時点で接続している参加者だ
 
 時刻同期した participant は、自分の次のステップ時刻がほかの全員の次のステップ時刻以下のときだけ進みます（`TimeConfiguration::OtherParticipantHasLowerTimepoint`）。「最も遅いピアを待つ」と `SimulationController` の stop_at の保証は、これに基づいています。
 
-構成の `Experimental.TimeSynchronization.DynamicSimulationStep` は 3 つの値を取ります。`true` の participant は、自分のステップを全員の最小の幅に縮め、ほかの participant にもそうするよう求めます。キーがない participant は、`true` の participant が 1 つでもいれば、それに従って縮みます。`false` の participant は縮みません。vehicle-sil のステップは固定の幅を前提にしているので（ステップの格子、`TickScheduler`、時間ゲート）、既定の構成（`default_participant_configuration()`）はいつも `false` にします。自分の構成を渡した participant にも、キーがなければ `false` を追加し、`true` なら participant を作る前にエラーにします（`merged_participant_configuration()`）。それでも SIL Kit がステップを縮めたとき（rapidyaml のないビルドで、キーのない構成か `true` の構成を渡したとき）は、`ParticipantRuntime` が、渡されたステップの幅が自分の幅と違うことを見つけて、そのステップを失敗にします（[internals/core.md](internals/core.md) の「SIL Kit の設定の既定」）。experimental のキーなので、上流を更新するときは、名前と意味が変わっていないかを確認します。テスト `core.virtual_time_keeps_its_step_when_another_participant_asks_for_dynamic_steps` が、`true` の participant と一緒に動かして、既定の構成が有効であることを確認します（キーがなくなるか、意味が変わると落ちます）。`core.virtual_time_keeps_its_step_with_a_configuration_of_its_own` が、キーのない自分の構成でも同じであることを確認します。
+構成の `Experimental.TimeSynchronization.DynamicSimulationStep` は 3 つの値を取ります。`true` の participant は、自分のステップを全員の最小の幅に縮め、ほかの participant にもそうするよう求めます。キーがない participant は、`true` の participant が 1 つでもいれば、それに従って縮みます。`false` の participant は縮みません。vehicle-sil のステップは固定の幅を前提にしているので（ステップの格子、`TickScheduler`、時間ゲート）、既定の構成（`default_participant_configuration()`）はいつも `false` にします。自分の構成を渡した participant にも、キーがなければ `false` を追加し、`true` なら participant を作る前にエラーにします（`merged_participant_configuration()`）。それでも SIL Kit がステップを縮めたとき（rapidyaml のないビルドで、キーのない構成か `true` の構成を渡したとき）は、`ParticipantRuntime` が、渡されたステップの幅が自分の幅と違うことを見つけて、そのステップを失敗にします（[internals/core.md](../internals/core.md#sil-kit-configuration-defaults) の「SIL Kit configuration defaults」）。experimental のキーなので、上流を更新するときは、名前と意味が変わっていないかを確認します。テスト `core.virtual_time_keeps_its_step_when_another_participant_asks_for_dynamic_steps` が、`true` の participant と一緒に動かして、既定の構成が有効であることを確認します（キーがなくなるか、意味が変わると落ちます）。`core.virtual_time_keeps_its_step_with_a_configuration_of_its_own` が、キーのない自分の構成でも同じであることを確認します。
 
-時間ゲートは、非同期版のステップを完了させないことで仮想時間を止めます（[internals/virtual-time.md](internals/virtual-time.md)）。SIL Kit の HealthCheck（構成の `HealthCheck`）は、ステップのハンドラーの呼び出しにかかった時間だけを測るので、保留しているステップを時間切れにしません。公式のドキュメントが保証しているのは `Pause()` の間のことだけで、完了させていない非同期のステップのことは書いていません。変わると、HealthCheck を付けた構成では、一時停止が警告か Error になります。
+時間ゲートは、非同期版のステップを完了させないことで仮想時間を止めます（[internals/virtual-time.md](../internals/virtual-time.md)）。SIL Kit の HealthCheck（構成の `HealthCheck`）は、ステップのハンドラーの呼び出しにかかった時間だけを測るので、保留しているステップを時間切れにしません。公式のドキュメントが保証しているのは `Pause()` の間のことだけで、完了させていない非同期のステップのことは書いていません。変わると、HealthCheck を付けた構成では、一時停止が警告か Error になります。
 
 時刻同期した participant が送信するメッセージのタイムスタンプは、送信時のステップの時刻です。
 
-時刻同期していない participant が送信するメッセージのタイムスタンプは `std::chrono::nanoseconds::min()` です（`TimeProvider` の既定）。時刻同期している受信側の SIL Kit は、受信したメッセージのこの値を自分の今の時刻に置き換えます（`SilKitLink::DistributeRemoteSilKitMessage`）。最初のステップの前は今の時刻もこの値なので、そのまま残ります。`SilKitCanPort`（仮想時間）と `SilKitEthPort` は負の時刻を見分け、受信側の最新のステップの時刻（最初のステップの前なら 0）に寄せます（[internals/can.md](internals/can.md) の「SIL Kit のポート」、[internals/ethernet.md](internals/ethernet.md) の「時刻同期に参加していない送信側」）。テスト `j1939_silkit.j1939_on_virtual_time_receives_a_bam_from_a_participant_without_time_synchronisation*` が、始まる前と始まった後の両方を確認します。
+時刻同期していない participant が送信するメッセージのタイムスタンプは `std::chrono::nanoseconds::min()` です（`TimeProvider` の既定）。時刻同期している受信側の SIL Kit は、受信したメッセージのこの値を自分の今の時刻に置き換えます（`SilKitLink::DistributeRemoteSilKitMessage`）。最初のステップの前は今の時刻もこの値なので、そのまま残ります。`SilKitCanPort`（仮想時間）と `SilKitEthPort` は負の時刻を見分け、受信側の最新のステップの時刻（最初のステップの前なら 0）に寄せます（[internals/can.md](../internals/can.md#sil-kit-port-silkitcanport) の「SIL Kit port (`SilKitCanPort`)」、[internals/ethernet.md](../internals/ethernet.md#senders-outside-time-synchronization) の「Senders outside time synchronization」）。テスト `j1939_silkit.j1939_on_virtual_time_receives_a_bam_from_a_participant_without_time_synchronisation*` が、始まる前と始まった後の両方を確認します。
 
 ### publish/subscribe（Agent と Hub の間）
 
@@ -334,7 +334,7 @@ Coordinated の participant の CommunicationReady のハンドラーは、必�
 
 participant の構成の `EnableMessageAggregation` は、既定の Off のままであることを前提にしています（On にした participant は、データのメッセージを溜めてから送信するので、上の順序の前提が変わります）。
 
-participant を壊すと、まだソケットに書いていない送信は捨てられます（同じ相手への前の送信を書いている途中なら、その後ろに積んだ送信は書かれません）。そのため、Agent の「最後の通知」は、Hub の返事を待ってから participant を壊します（`AgentTransport` のデストラクター。internals/control.md の「接続の終わり」）。participant が生きている間は、積んだ送信は順に書かれます。
+participant を壊すと、まだソケットに書いていない送信は捨てられます（同じ相手への前の送信を書いている途中なら、その後ろに積んだ送信は書かれません）。そのため、Agent の「最後の通知」は、Hub の返事を待ってから participant を壊します（`AgentTransport` のデストラクター。internals/control.md の「End of a connection」）。participant が生きている間は、積んだ送信は順に書かれます。
 
 ### スレッドと順序の保証
 
@@ -344,7 +344,7 @@ participant を壊すと、まだソケットに書いていない送信は捨�
 
 **保証されていないこと（実装を読んで頼っている）**: 非同期版のステップ（`CompleteSimulationStep`）でも、ステップの中の送信が完了の通知より前に出ること（完了の通知が、送信と同じ待ち行列を通ること）。`Publish` と `SendFrame` をどのスレッドから呼んでもよいこと（順の保証は別のスレッドからの呼び出しに触れていて、公式の例にも別のスレッドからの送信がありますが、スレッド安全性そのものの記述はありません）。上の publish/subscribe の項目と、下の LIN の Master のフレームの項目は、これに頼っています。
 
-「ステップ T が始まる時点で、T より前の時刻のメッセージは全部届いている」のは、送信側がステップのハンドラーの中で送信したときだけの保証です。ほかの SIL Kit のプログラムがステップの外（別のスレッド、受信のハンドラー）から送信したフレームは、受信側のどのステップに入るかが実行ごとに変わりえます（[internals/can.md](internals/can.md)、[internals/ethernet.md](internals/ethernet.md)）。
+「ステップ T が始まる時点で、T より前の時刻のメッセージは全部届いている」のは、送信側がステップのハンドラーの中で送信したときだけの保証です。ほかの SIL Kit のプログラムがステップの外（別のスレッド、受信のハンドラー）から送信したフレームは、受信側のどのステップに入るかが実行ごとに変わりえます（[internals/can.md](../internals/can.md)、[internals/ethernet.md](../internals/ethernet.md)）。
 
 コントローラーの設定の操作（CAN の `SetBaudRate`、`Start`、Ethernet の `Activate` など）は、どのスレッドから呼んでも安全とは言えません（trivial と detailed の切り替えは通信スレッドで起きます。「SIL Kit へのパッチ」の 0002）。vehicle-sil は、通信スレッドの上（CommunicationReady のハンドラー）で呼びます。
 
@@ -461,7 +461,7 @@ SIL Kit の `SendMsg` は、送信を I/O スレッドのタスクとして積�
 
 **影響**: 推測のとおりなら、1 つの participant をデバッガーで止めたまま全体を止めると、まれに、ほかの participant やランチャーが終わらなくなります。
 
-**対応**: vehicle-sil の participant（`ParticipantRuntime`）は、Windows では、構成を渡されなければ `Middleware.EnableDomainSockets: false` で作ります。vehicle-sil が立てる registry（`vehicle_sil_launch run`、`Simulation`）は、どの OS でもそうします（TCP のポートで待ち受けられないとき、SIL Kit の registry は local-domain ソケットだけで動き続け、同じ URI のほかの registry の local-domain のパスを奪うため。[simulation-run.md](simulation-run.md) の「待ち受けるアドレス」）。既定を作るのは 1 か所です（`default_participant_configuration()`、`default_participant_configuration_with()`、`merged_participant_configuration()`、registry は `default_registry_configuration()`。ほかに変える所は [internals/core.md](internals/core.md) の「SIL Kit の設定の既定」）。`vehicle_sil_can_bus_simulator` が自分で作る構成（ログの設定）も、これに追加して作ります。相手が local-domain のエンドポイントを持っていても、こちらが使わないので TCP で接続します。自分の SIL Kit の構成を渡したとき（`participant_configuration`、ecu_main の `--silkit-config`、`vehicle_sil_can_bus_simulator --participant-configuration`）も、Windows では `Middleware.EnableDomainSockets` を `false` にします（`true` と書いても `false` です）。vehicle-sil を使わない SIL Kit の participant どうしの接続には、この対応は適用されません。
+**対応**: vehicle-sil の participant（`ParticipantRuntime`）は、Windows では、構成を渡されなければ `Middleware.EnableDomainSockets: false` で作ります。vehicle-sil が立てる registry（`vehicle_sil_launch run`、`Simulation`）は、どの OS でもそうします（TCP のポートで待ち受けられないとき、SIL Kit の registry は local-domain ソケットだけで動き続け、同じ URI のほかの registry の local-domain のパスを奪うため。[simulation-run.md](simulation-run.md) の「待ち受けるアドレス」）。既定を作るのは 1 か所です（`default_participant_configuration()`、`default_participant_configuration_with()`、`merged_participant_configuration()`、registry は `default_registry_configuration()`。ほかに変える所は [internals/core.md](../internals/core.md#sil-kit-configuration-defaults) の「SIL Kit configuration defaults」）。`vehicle_sil_can_bus_simulator` が自分で作る構成（ログの設定）も、これに追加して作ります。相手が local-domain のエンドポイントを持っていても、こちらが使わないので TCP で接続します。自分の SIL Kit の構成を渡したとき（`participant_configuration`、ecu_main の `--silkit-config`、`vehicle_sil_can_bus_simulator --participant-configuration`）も、Windows では `Middleware.EnableDomainSockets` を `false` にします（`true` と書いても `false` です）。vehicle-sil を使わない SIL Kit の participant どうしの接続には、この対応は適用されません。
 
 **守り方**: `libs/`、`tools/`、`bridges/`、`tests/` で、文字列から SIL Kit の構成を作る所（`ParticipantConfigurationFromString(`）が上の関数を通っていることを、テスト `core.silkit_configuration_defaults`（`cmake/VehicleSilCheckSilKitConfiguration.cmake`）が確認します。
 
@@ -481,7 +481,7 @@ required でない coordinated の participant が、この順になります。
 
 開始がまだ返事を待っている間に停止が来る順は、パッチでは直りません。SIL Kit は participant を Shutdown にしますが、終わりの状態を設定するはずの返事の待ちを捨てます。この待ちを 1 つずつしか行わないためです（`ParticipantReplies::CallAfterAllParticipantsReplied()`）。そのため `ParticipantRuntime::stop()` は、このように開始に失敗した後は、`shutdown_timeout` を待たずに、lifecycle が Shutdown になったときに待ちを終えます。試験 `core.participant_stop_after_a_failed_start_returns_once_the_lifecycle_is_in_shutdown` が、返事を遅らせてこの順を作ります。
 
-`ParticipantRuntime` には、パッチのない SIL Kit（利用側の `SilKit::SilKit`）への備えもあります。自分の participant が走り始める前に SIL Kit が出した Error を覚え、そのとき `start()` は、状態がその後どう変わっていても、Error で終わった開始と同じように例外を投げます。ステップのハンドラーも呼びません（[internals/core.md](internals/core.md#start-が戻るときの状態) の「`start()` が戻るときの状態」）。この備えは SIL Kit を Error に戻さないので、パッチがないと次の 2 つが残ります。
+`ParticipantRuntime` には、パッチのない SIL Kit（利用側の `SilKit::SilKit`）への備えもあります。自分の participant が走り始める前に SIL Kit が出した Error を覚え、そのとき `start()` は、状態がその後どう変わっていても、Error で終わった開始と同じように例外を投げます。ステップのハンドラーも呼びません（[internals/core.md](../internals/core.md#state-when-start-returns) の「State when `start()` returns」）。この備えは SIL Kit を Error に戻さないので、パッチがないと次の 2 つが残ります。
 
 - 開始に失敗した participant の停止を、SIL Kit が受け付けないことがあります。その participant は `shutdown_timeout` が過ぎるまで残り、時刻同期があると、その間は全 participant の仮想時間が進みません。
 - まれに、SIL Kit が Error を離れた後、Error のステータスが届く前に、`start()` が状態を読みます。`start()` は戻り、その participant は実行の最後まで 1 ステップも実行せず、何も報告しません。

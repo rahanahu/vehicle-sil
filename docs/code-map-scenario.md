@@ -1,7 +1,5 @@
 # Scenarios, timelines and batch runs
 
-[日本語](ja/code-map-scenario.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [scenario.md](scenario.md) / [simulation-run.md](simulation-run.md) / [Launcher, process, configuration and run](code-map-launcher.md) / [Control API, gRPC and launcher Control Server](code-map-control.md)
@@ -41,7 +39,7 @@ For configuration or schema changes, see [configuration file or scenario keys](c
 
 `variants` and `params` of the configuration file, `--variant`, `--param`, and `params`, `cases`, `${name}`, `--case` and `only` of scenarios. This also covers skipping steps that use a variable with `absent: true` or a variable of a participant that the variant disabled.
 
-Where to change (configuration file side, `libs/config/src/config.cpp`):
+Where to change (configuration file side, `libs/config/src/config_variants.cpp`):
 
 - `read_variants()`
 - `kVariantKeys`, `kVariantParticipantKeys` (the lists of keys that a variant can change)
@@ -179,22 +177,22 @@ Where to change:
 | Opening and writing the file | `RunnerImpl::open_timeline()` and `write_timeline()` in `run.cpp`. `run_file()` (`run_file.cpp`) makes the text (it calls `format_timeline_json()`) and gives it to `write_timeline()` |
 | The findings `timeline-write` and `timeline-limit` | `run_assess.cpp` |
 | The argument | `tools/launch/main.cpp` |
-| The element `<vehicle-sil-timeline>` that draws the file | `gui/timeline/viewer.js` (the part above "The element" needs no DOM and is what the unit tests call; below it, the drawing functions work on the element that `enter()` makes current, and the class `VehicleSilTimelineElement` with its attributes, properties and events). Its CSS is `gui/timeline/timeline.css` (in its shadow root; `hide`, `compact` and `theme` are read there) |
-| The one file that users load | `gui/timeline/vehicle-sil-timeline.js`, made by `gui/timeline/bundle.js` from `messages.js`, `timeline.css` and `viewer.js` (`npm run bundle:timeline` in `gui/web`; `npm run test:timeline` fails when it is out of date). Its types: `gui/timeline/vehicle-sil-timeline.d.ts` (by hand: keep it in step with the class) |
+| The element `<vehicle-sil-timeline>` that draws the file | `gui/timeline/src/` (non-DOM modules `types.ts`, `reader.ts`, `model.ts`, `layout.ts`, `bands.ts`, `events-can.ts`, `format.ts` and `i18n.ts` that the unit tests call; DOM and SVG drawing modules `context.ts`, `dom.ts`, `controls.ts`, `drawers.ts`, `summary-tables.ts`, `waveform-svg.ts` and `loader.ts`; and `element.ts` with `VehicleSilTimelineElement`, re-exported from `index.ts`). Its CSS is `gui/timeline/timeline.css` (embedded into `gui/timeline/src/styles.ts` by `build.mjs` and loaded in its shadow root; `hide`, `compact` and `theme` are read there) |
+| The one file that users load | `gui/timeline/vehicle-sil-timeline.js`, made by `gui/timeline/build.mjs` from `gui/timeline/src/` and `gui/timeline/timeline.css` (`npm run bundle:timeline` in `gui/web`, which also updates `gui/timeline/src/styles.ts`; `npm run test:timeline` fails when either is out of date). Its types: `gui/timeline/vehicle-sil-timeline.d.ts` (by hand: keep it in step with the class) |
 | The timeline page | `gui/timeline/timeline.html` and `page.js`: one element, and what the page adds (`?src=`, `?lang=`, `#token=`, a file dropped or chosen, a file embedded). The smallest page of a user: `gui/timeline/example.html` |
-| The words (English and Japanese) | `gui/timeline/messages.js`: every text the element and the page show, by key, in both languages (the unit tests check the keys; the lint refuses a string of words in `viewer.js` and `page.js`). The page says the element's `load.*` texts in its own words (`pageLoad.*`) through the element's `messages` property |
+| The words (English and Japanese) | `gui/timeline/src/messages.ts`: every text the element and the page show, by key, in both languages (the unit tests check the keys; the lint refuses a string of words in `gui/timeline/src/` and `page.js`). The page says the element's `load.*` texts in its own words (`pageLoad.*`) through the element's `messages` property |
 | The GUI server: `--timeline` for a scenario run, the files it keeps, the page and the file it serves | `gui/server/src/vehicle_sil_gui/timelines.py`, and `_start()`, `_keep_timeline()`, `get_timeline()` (`GET /api/timeline/<run_id>`) and `get_timeline_page()` in `server.py` |
 | The **Timeline** link of the sample screen | `ScenarioPanel` and `timelinePageUrl()` in `gui/web/src/app/run/scenario-panel.ts` |
 | The timeline inside the sample screen (the model for Angular) | `TimelineView` in `gui/web/src/app/run/timeline-view.ts` |
 | The element in the npm package and the tools archive | `gui/client/pack.mjs` (`@vehicle-sil/gui-client/timeline`), `TIMELINE_ELEMENT` in `scripts/package.py` (`client/`) |
-| A new kind of lane, or a new state of a sent value | `laneKind()` and the branch in `variableLane()`, the state in `pointState()` and `holdSegments()`, a CSS class in `timeline.css` (then `npm run bundle:timeline`), and `KNOWN` for a value the page should draw instead of naming |
+| A new kind of lane, or a new state of a sent value | `laneKind()` (`layout.ts`) and the branch in `variableLane()` (`waveform-svg.ts`), the state in `pointState()` and `holdSegments()` (`layout.ts`), a CSS class in `timeline.css` (then `npm run bundle:timeline`), and `KNOWN` (`types.ts`) for a value the page should draw instead of naming |
 
 What to update together:
 
 - `schema/timeline.schema.json`
 - "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)
 - The reference files `tests/launch/timeline/*.timeline.json`. Do not edit them by hand; the `README.md` in that directory says how to write them again and which keys are not compared.
-- `gui/timeline/viewer.js`, when the page should draw a new key or value. Until then it ignores the key, or names the value without drawing it; a new format version or `stage` makes it refuse the file.
+- `gui/timeline/src/`, when the page should draw a new key or value. Until then it ignores the key, or names the value without drawing it; a new format version or `stage` makes it refuse the file.
 
 Rules:
 
@@ -210,7 +208,7 @@ Tests:
 - `launch.a_timeline_that_dropped_points_or_was_not_written_is_said`
 - `launch_run.timeline` (the real launcher): the same file from 2 runs and at another speed, a file that cannot be opened, a file that cannot be written, a failing run, runs that end at `stop_at_ms` and by `--timeout-ms`, a run that does not start, the arguments
 - `schema.files_and_launcher`
-- The page, on the reference files and on its fixtures `gui/timeline/tests/fixtures/` (what the references do not have; `tests/schema/test_schemas.py` holds them to the schema): `gui/timeline/tests/viewer.test.js` (reading, the model and the layout, on Node: `npm run test:timeline` in `gui/web`) and `gui/web/e2e/timeline.spec.ts` (the page in a browser), `gui/web/e2e/timeline-element.spec.ts` (the element on pages of a user: the plain example, two on a page, every property and event, CSS in and out, a policy with no inline style). Not in CTest: `scripts/verify-web.py` runs them (`--e2e-grep 'timeline page'`, `--e2e-grep 'timeline element'`).
+- The page, on the reference files and on its fixtures `gui/timeline/tests/fixtures/` (what the references do not have; `tests/schema/test_schemas.py` holds them to the schema): `gui/timeline/tests/*.test.mjs` (reading, the model, dynamic bands, CAN events, navigation and provenance, on Node: `npm run test:timeline` in `gui/web`) and `gui/web/e2e/timeline.spec.ts` (the page in a browser), `gui/web/e2e/timeline-element.spec.ts` (the element on pages of a user: the plain example, two on a page, every property and event, CSS in and out, a policy with no inline style). Not in CTest: `scripts/verify-web.py` runs them (`--e2e-grep 'timeline page'`, `--e2e-grep 'timeline element'`).
 - The GUI server's part: `gui/server/tests/test_timelines.py` (the argument with and without the feature, the file and the page with and without the token, the files kept by `run_id`), using `gui/server/tests/fake_runtime.py` and `gui/server/tests/stub_launcher.py`. The link and the page from the GUI, and the element inside the sample screen: `gui/web/e2e/timeline-link.spec.ts` (`--e2e-grep 'timeline'`); in the screen template: `gui/web/e2e/starter.spec.ts`.
 
 ### Running several scenarios

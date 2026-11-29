@@ -1,7 +1,5 @@
 # Core, step, signal and SIL Kit defaults
 
-[日本語](ja/code-map-core.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [internals/core.md](internals/core.md) / [internals/virtual-time.md](internals/virtual-time.md)

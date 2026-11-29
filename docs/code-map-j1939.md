@@ -1,7 +1,5 @@
 # J1939 engine, parts, codec and spy
 
-[日本語](ja/code-map-j1939.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [internals/j1939.md](internals/j1939.md) / [j1939-codec.md](j1939-codec.md) / [j1939-guide.md](j1939-guide.md)

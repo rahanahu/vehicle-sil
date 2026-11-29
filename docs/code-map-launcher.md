@@ -1,7 +1,5 @@
 # Launcher, process, configuration and run
 
-[日本語](ja/code-map-launcher.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [simulation-config.md](simulation-config.md) / [simulation-check.md](simulation-check.md) / [simulation-run.md](simulation-run.md) / [simulation-events.md](simulation-events.md) / [Scenarios, timelines and batch runs](code-map-scenario.md) / [Control API, gRPC and launcher Control Server](code-map-control.md) / [Core, step, signal and SIL Kit defaults](code-map-core.md) / [ECU, Peer, local execution and Simulation](code-map-execution.md) / [Vector XL and Ethernet bridges](code-map-bridges.md)
@@ -84,12 +82,13 @@ Implementation:
 
 | What | Location |
 |---|---|
+| Reading the configuration file (`read_config()`, YAML validation, edit-distance suggestions, variants, and overrides) | `src/config_reader.hpp`, split by subject into `src/config.cpp` (top-level orchestration, primitives, `executable_finding()`, `inherited_listen_variable()`), `src/config_match.cpp` (fuzzy-match suggestions), `src/config_networks.cpp` (networks and external bus settings), `src/config_participants.cpp` (participants, commands, `network_names`), `src/config_variables.cpp` (variable mappings), `src/config_variants.cpp` (variants, `detail::apply_variant()`, overrides) and `src/config_j1939.cpp` (`j1939_nodes`) |
 | The counts of a `CheckReport`, `sort_findings()`, `connect_for_config()` | `src/check_report.cpp` |
 | Reading the `--describe` JSON | `src/describe_read.cpp` |
 | An ECU as the simulation sees it (`SeenEcu`): what its executable described, with the participant's entry applied. The check, `run` and the scenario read a description only through it (its name, step, networks, variables, control offer, features) | `config/detail/seen_ecu.hpp`, `src/seen_ecu.cpp` (with `seen_variables()`) |
 | The reported networks under the names after `network_names` of the configuration file, with the J1939 nodes after `j1939_nodes` (`seen_networks()`) | `src/check_networks.cpp` |
-| The check rules that compare the file with the descriptions (one function per network kind). The errors that the file alone shows (`duplicate-name`, keys, value forms) are found while it is read, in `src/config.cpp` | `src/check_rules.cpp` |
-| Whether two configurations run the same commands (`compare_commands()`, `check --compare-commands`); it lays the variants over the common part with `detail::apply_variant()` of `config.cpp` | `src/compare_commands.cpp` |
+| The check rules that compare the file with the descriptions (one function per network kind). The errors that the file alone shows (`duplicate-name`, keys, value forms) are found while it is read (`src/config_reader.hpp` and `src/config*.cpp`) | `src/check_rules.cpp` |
+| Whether two configurations run the same commands (`compare_commands()`, `check --compare-commands`); it lays the variants over the common part with `detail::apply_variant()` of `src/config_variants.cpp` | `src/compare_commands.cpp` |
 | The check of `--connect` (`check_connections()`: the requests, the bridges found and their `--describe`); the rules that need the whole simulation (the bridge as a participant of its network, `connect-loop`) are in `check_rules.cpp` | `src/check_connect.cpp` |
 | The forms of `--connect` and the bridges' arguments. `find_tool()` (next to the launcher, then `PATH`) and the search of `PATH` that it shares with `find_executable()` (`detail::find_on_path()`) are in `libs/launch/src/probe/probe.cpp` | `src/connect.cpp` |
 | Code shared by the readers of configuration files and scenarios | `config/detail/yaml_reader.hpp` |
@@ -252,7 +251,7 @@ What `launch_docs.integrate_ecus` (`tests/launch/integrate_ecus.cmake`) compares
 | `schema/control-metrics.schema.json` | The file that `run --control-metrics` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not in the template's `template/schema/` |
 | `gui/protocol/dashboard.schema.json` | Dashboard |
 
-The configuration file and scenario schemas are for completion and checking in editors; the launcher does not read them. The code that the launcher uses to read files is `libs/config/src/config.cpp` and the scenario's reader (`libs/scenario/src/scenario_reader.hpp` and the files it names).
+The configuration file and scenario schemas are for completion and checking in editors; the launcher does not read them. The code that the launcher uses to read files is the configuration reader (`libs/config/src/config_reader.hpp` and `libs/config/src/config*.cpp`: `config.cpp`, `config_match.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp`) and the scenario's reader (`libs/scenario/src/scenario_reader.hpp` and the files it names).
 
 | Where the copies are | Details |
 |---|---|
@@ -322,7 +321,7 @@ For the markers and tests of each guide, see "[Documentation examples and tests]
 Where to change:
 
 - `libs/config/src/check_rules.cpp`
-- The code that reads configuration files is `config.cpp`
+- The code that reads configuration files is `libs/config/src/config_reader.hpp` and `libs/config/src/config*.cpp` (`config.cpp`, `config_match.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp`)
 
 Documentation to update:
 
@@ -343,7 +342,7 @@ Where to change:
 Code and files to update:
 
 - `schema/run-request.schema.json` and its copy `template/schema/run-request.schema.json` (`schema.files_and_launcher` compares the keys with the launcher)
-- The fields that the GUI server validates and turns into a request file (`REQUEST_FIELDS`, `RunRequest` and `CheckTextRequest` in `gui/server/src/vehicle_sil_gui/contracts.py`, `ConfigService.build_intent()` in `gui/server/src/vehicle_sil_gui/config_service.py`, and `request_text()` in `python/vehicle_sil_control/protocol.py`; see [the GUI map](code-map-gui.md#launcher-request-and-targets))
+- The fields that the GUI server validates and turns into a request file (`REQUEST_FIELDS`, `RunRequest` and `CheckTextRequest` in `gui/server/src/vehicle_sil_gui/contracts/`, `ConfigService.build_intent()` in `gui/server/src/vehicle_sil_gui/config_service.py`, and `request_text()` in `python/vehicle_sil_control/protocol.py`; see [the GUI map](code-map-gui.md#launcher-request-and-targets))
 
 Documentation to update:
 
@@ -358,13 +357,13 @@ For scenario-specific changes, see [variants and parameters](code-map-scenario.m
 
 Where to change:
 
-- Keys of configuration files or scenarios, value forms, network kinds, step kinds (the code that reads files in `libs/config/src/config.cpp` and the scenario's reader, `libs/scenario/src/scenario_reader.hpp` and the files it names)
+- Keys of configuration files or scenarios, value forms, network kinds, step kinds (the configuration reader in `libs/config/src/config_reader.hpp` and `libs/config/src/config*.cpp`, and the scenario's reader in `libs/scenario/src/scenario_reader.hpp` and the files it names)
 
 Code and files to update:
 
 - `schema/simulation.schema.json`, `schema/scenario.schema.json`: give every key a `description`. Editors show it as the description of the key.
 - The template's copies: `cp schema/*.schema.json template/schema/` (the dashboard schema comes from `gui/protocol/dashboard.schema.json`)
-- The lists that the unknown-key error messages use (`k...Keys` at the top of `config.cpp` and `libs/scenario/src/scenario_reader.hpp`)
+- The lists that the unknown-key error messages use (`k...Keys` at the top of `libs/config/src/config*.cpp` — `config.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp` — and `libs/scenario/src/scenario_reader.hpp`)
 - The samples in `tests/schema/test_schemas.py` (`CONFIG_SAMPLES`, `SCENARIO_SAMPLES`)
 - For a key of the request file: `schema/run-request.schema.json` and its copy, `kKeys` in `request_read.cpp`, `REQUEST_SAMPLES`, the table of the keys in `docs/simulation-run.md`, and how `with_request_file()` lays an argument over it
 
@@ -396,8 +395,8 @@ Tests:
 
 Where to change:
 
-- Reading it, and the errors that the configuration file alone shows: `read_network_names()` and `check_network_names()` in `libs/config/src/config.cpp`
-- Merging the lines of a variant: `lay_network_names()`; turning them into arguments: `map_network_arguments()`
+- Reading it, and the errors that the configuration file alone shows: `read_network_names()` and `check_network_names()` in `libs/config/src/config_participants.cpp`
+- Merging the lines of a variant: `lay_network_names()` (`libs/config/src/config_variants.cpp`); turning them into arguments: `map_network_arguments()` (`libs/config/src/config_participants.cpp`)
 - The network names that the check rules and the output look at
 
 Rules:
@@ -426,8 +425,8 @@ For the engine's types and implementation, see [J1939 engine](code-map-j1939.md#
 
 Where to change:
 
-- Reading it, and the errors that the configuration file alone shows: `read_j1939_nodes()` and `check_j1939_nodes()` in `libs/config/src/config.cpp`
-- Merging the entries of a variant: `lay_j1939_nodes()`; turning them into arguments: `j1939_node_arguments()` (the text of an entry is `ecu_executable::format_j1939_node_argument()`, which `ecu_main` reads back)
+- Reading it, and the errors that the configuration file alone shows: `read_j1939_nodes()` and `check_j1939_nodes()` in `libs/config/src/config_j1939.cpp`
+- Merging the entries of a variant: `lay_j1939_nodes()` (`libs/config/src/config_variants.cpp`); turning them into arguments: `j1939_node_arguments()` (`libs/config/src/config_j1939.cpp`; the text of an entry is `ecu_executable::format_j1939_node_argument()`, which `ecu_main` reads back)
 - Applying the entries to the reported nodes: `seen_networks()` in `libs/config/src/check_networks.cpp`, with `j1939::apply_node_overrides()`
 - The findings about the entries, and how `address-conflict`, `address-shared` and `name-conflict` say to fix them: `check_j1939_node_entries()` and `conflict_fix()` in `libs/config/src/check_rules.cpp`
 - The `features` word that each setting needs: `kJ1939NodeSettingFeatures` in `vehicle_sil/config/config.hpp` (a setting added later gets its own word)
@@ -531,7 +530,7 @@ Tests:
 
 Where to change:
 
-- The code that reads them: `libs/config/src/config.cpp`
+- The code that reads them: `libs/config/src/config_participants.cpp` (`manual`) and `libs/config/src/config_variants.cpp` (`--manual` override)
 - The code that prints a command instead of starting the process: `RunParticipants::show_manual()` and `detail::shell_command_line()` in `libs/runner/src/run_participants.cpp`
 - Waiting for the start: `RunStart::wait_for_start()` in `run_start.cpp`
 - The end: `RunParticipants::end_manual()`

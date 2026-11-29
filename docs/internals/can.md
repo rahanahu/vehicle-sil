@@ -1,7 +1,5 @@
 # CAN foundation
 
-[日本語](../ja/internals/can.md)
-
 This page specifies the CAN port, host, drivers, virtual bus, SIL Kit port, bus timing and the simple CAN Network Simulator: how they behave, and the guarantees and limits the implementation keeps. It also gives the contract of the interfaces (`Port`, `Steppable`) that you implement to build your own protocol on CAN.
 
 | Section | Contents |

@@ -1,7 +1,5 @@
 # Ethernet foundation
 
-[日本語](../ja/internals/ethernet.md)
-
 This page specifies the Ethernet frame types, ports, channels, the virtual network and the SIL Kit port, with the guarantees and limitations the implementation keeps. It is also the specification to follow when you write a protocol or a test that works with Ethernet frames directly. The API is not stable yet.
 
 | Section | Contents |

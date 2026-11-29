@@ -1,7 +1,5 @@
 # Build, packaging, dependencies and adding libraries
 
-[日本語](ja/code-map-build.md)
-
 This is the map for changes in this area. Start at [code-map.md](code-map.md); common test rules are in [code-map-testing.md](code-map-testing.md).
 
 Related specifications and change areas: [build.md](build.md) / [dependencies.md](dependencies.md) / [Test development](code-map-testing.md) / [ECU, Peer, local execution and Simulation](code-map-execution.md) / [Core, step, signal and SIL Kit defaults](code-map-core.md)
@@ -46,7 +44,7 @@ Scripts for development and CI. For the list, see "Verification and scripts" in 
 | `scripts/verify-python.py` | `--help` of each script |
 | `tests/scripts/test_run_gui.py` | `scripts/run-gui.py`: how the launcher is chosen, the message for each missing item |
 | `tests/scripts/test_job_summary.py` | `scripts/job_summary.py`: what it writes to the Summary of a GitHub Actions job, and when it writes nothing |
-| `tests/scripts/test_check_docs.py` | `scripts/check-docs.py`: pairs of English and Japanese pages (headings, code blocks, links), pages without an English edition yet |
+| `tests/scripts/test_check_docs.py` | `scripts/check-docs.py`: pairs of English and Japanese pages (headings, code blocks, links), English-only internal docs (`docs/code-map*.md`, `docs/internals/*.md`) and rejection of their Japanese mirrors, pages without an English edition yet |
 | `tests/scripts/test_verify.py` | `scripts/verify.py`: deriving `--linux` and `--all-linux` from `CMakePresets.json` (ignoring `CMakeUserPresets.json`), forwarding `--cmake-arg`, and `--summarize` on failing test outputs (the first lines, then the lines further down that say FAIL or Error) |
 | `tests/scripts/test_verify_common.py` | `scripts/verify_common.py`: shared paths, stdio reconfiguration, usage errors, path formatting, `--tag` checks, ANSI line cleaning, process group helpers and `verify*.py` imports/`--help` |
 | `tests/scripts/test_hotspots.py` | `scripts/hotspots.py`: the signals (size, churn, stack, parallel), what counts as a lower layer and as independent work, what is left out (merged, closed, stale), what it says it could not observe, a path that is not in HEAD, and a failing, hanging or odd `gh` (the test is not run on Windows) |

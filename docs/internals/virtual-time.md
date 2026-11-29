@@ -1,7 +1,5 @@
 # Shared virtual time
 
-[日本語](../ja/internals/virtual-time.md)
-
 This page gives the guarantees and limitations the implementation keeps for how virtual time advances, for the time gate (pause, step and speed) and for the order of reception.
 
 All peers share one virtual time through SIL Kit's `ITimeSyncService`. Each peer can have its own step size (for example: physics model 1 ms, LIN slave 2 ms, LIN master 5 ms, J1939 ECU 10 ms). Each peer is a separate process, on the same computer or on different computers.

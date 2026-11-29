@@ -203,7 +203,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 ### 時間のコマンド（`api/time`）
 
-機械可読の契約定義: [openapi.yaml](openapi.yaml)（`run_id` ↔ `instance` の `dependentRequired` を含む `POST /api/time`、`TimeCommandAck`、`ErrorResponse` を含む全 17 個の `/api/*` HTTP エンドポイント）と [schemas/ws-command-event.schema.json](schemas/ws-command-event.schema.json)（非同期に届く WebSocket の `command` イベント）、あわせて [schemas/ws-server.schema.json](schemas/ws-server.schema.json)、[schemas/ws-client.schema.json](schemas/ws-client.schema.json)、[schemas/cli-json.schema.json](schemas/cli-json.schema.json)。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts.py` と `server.route_specs()` からサーバーを起動せずにオフライン生成され（`python -m vehicle_sil_gui.openapi --write` / `--check`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
+機械可読の契約定義: [openapi.yaml](openapi.yaml)（`run_id` ↔ `instance` の `dependentRequired` を含む `POST /api/time`、`TimeCommandAck`、`ErrorResponse` を含む全 17 個の `/api/*` HTTP エンドポイント）と [schemas/ws-command-event.schema.json](schemas/ws-command-event.schema.json)（非同期に届く WebSocket の `command` イベント）、あわせて [schemas/ws-server.schema.json](schemas/ws-server.schema.json)、[schemas/ws-client.schema.json](schemas/ws-client.schema.json)、[schemas/cli-json.schema.json](schemas/cli-json.schema.json)。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフライン生成され（`python -m vehicle_sil_gui.openapi --write` / `--check`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 
 本文は次のいずれかのコマンドです。表の下で説明するフィールドも追加できます。
 

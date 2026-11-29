@@ -150,7 +150,7 @@ manual は、利用者が自分で起動する participant です（[participant
 
 ## ECU の変数との接続（`control_link`）
 
-`vehicle_sil_launch run` は、controller の participant の上に、ECU の変数を読み書きする側（`vehicle_sil::control::Hub` と `vehicle_sil::control_silkit::HubTransport`）を持ちます。`ecu_main` で作った ECU は、自分から SIL Kit の publish/subscribe で接続します（[ecu-executable.md](ecu-executable.md) の「変数を公開する」）。どの ECU にも `ecu.connected` があるので、変数を宣言していない ECU も接続します。設定ファイルに書くことはありません。gRPC は使いません。しくみと保証は [internals/control.md](internals/control.md) の「SIL Kit の上のトランスポート」にあります。
+`vehicle_sil_launch run` は、controller の participant の上に、ECU の変数を読み書きする側（`vehicle_sil::control::Hub` と `vehicle_sil::control_silkit::HubTransport`）を持ちます。`ecu_main` で作った ECU は、自分から SIL Kit の publish/subscribe で接続します（[ecu-executable.md](ecu-executable.md) の「変数を公開する」）。どの ECU にも `ecu.connected` があるので、変数を宣言していない ECU も接続します。設定ファイルに書くことはありません。gRPC は使いません。しくみと保証は [internals/control.md](../internals/control.md#transport-over-sil-kit-vehicle_silcontrol_silkit) の「Transport over SIL Kit (`vehicle_sil::control_silkit`)」にあります。
 
 この接続を使うのは、`vehicle_sil_launch` の中の Hub です。`run --control <address>`（Control Server を持つビルドだけ）を付けると、Hub を gRPC の Control API としてクライアント（Python、CLI、GUI）に公開します。使い方は [control-api.md](control-api.md) の「ランチャーに接続する」です。
 
@@ -463,7 +463,7 @@ outside: CAN1 -> can0: also used by another vehicle-sil bridge (process 4321) at
 
 ブリッジ自身の警告（`warning: ... is also used by another vehicle-sil bridge ...`）は、リンクの行と同じく、実行の出力には出しません。ブリッジのログファイル（`--log-dir`）には残ります。
 
-J1939 では、2 つの実行のノードが互いのアドレスの要求にも加わります。一方の実行のノードがもう一方のノードと同じアドレスにいると、NAME が小さくないほうがアドレスを失います。NAME も同じとき（1 つの構成を 2 回実行したとき）は、後から始まったノードの要求を受けた、先にいたほうが失います。失ったノードは、その実行が終わるまで何も送りません（Cannot Claim。internals/j1939.md の「[競合](internals/j1939.md#競合)」）。`run` はこれを知らせません。Control API と GUI には、イベント `j1939.N.node<i>: cannot_claim at address 254` が出ます。両方を走らせるには、ノードに別のアドレスを付けるか（simulation-config.md の「[J1939 のアドレスと NAME を合わせる](simulation-config.md#j1939-のアドレスと-name-を合わせるj1939_nodes)」）、実行ごとに別のデバイスにつなぎます。
+J1939 では、2 つの実行のノードが互いのアドレスの要求にも加わります。一方の実行のノードがもう一方のノードと同じアドレスにいると、NAME が小さくないほうがアドレスを失います。NAME も同じとき（1 つの構成を 2 回実行したとき）は、後から始まったノードの要求を受けた、先にいたほうが失います。失ったノードは、その実行が終わるまで何も送りません（Cannot Claim。internals/j1939.md の「[Contention](../internals/j1939.md#contention)」）。`run` はこれを知らせません。Control API と GUI には、イベント `j1939.N.node<i>: cannot_claim at address 254` が出ます。両方を走らせるには、ノードに別のアドレスを付けるか（simulation-config.md の「[J1939 のアドレスと NAME を合わせる](simulation-config.md#j1939-のアドレスと-name-を合わせるj1939_nodes)」）、実行ごとに別のデバイスにつなぎます。
 
 | いつ | `--strict` なし | `--strict` あり |
 |---|---|---|
@@ -2071,7 +2071,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000 --control-metrics build
 
 ### `VEHICLE_SIL_TRACE` との関係
 
-`--control-metrics` は、1 回の実行の Control Hub SIL Kit トランスポートの要約を、スキーマ付きの公開形式かつ実行への影響ゼロで書き出すため、速度の基準測定や CI ベンチマークに使えます。ランチャーと全 ECU プロセスをまたぐステップ単位のクリティカルパス解析には、内部のプロファイリングトレース（`VEHICLE_SIL_TRACE`、[internals/trace.md](internals/trace.md)）を使ってください。両方は併用できますが、トレース有効時の `handler_time_ns` には受信ハンドラー内のトレース記録の費用が含まれます。
+`--control-metrics` は、1 回の実行の Control Hub SIL Kit トランスポートの要約を、スキーマ付きの公開形式かつ実行への影響ゼロで書き出すため、速度の基準測定や CI ベンチマークに使えます。ランチャーと全 ECU プロセスをまたぐステップ単位のクリティカルパス解析には、内部のプロファイリングトレース（`VEHICLE_SIL_TRACE`、[internals/trace.md](../internals/trace.md)）を使ってください。両方は併用できますが、トレース有効時の `handler_time_ns` には受信ハンドラー内のトレース記録の費用が含まれます。
 
 ## シナリオをまとめて実行する（`vehicle_sil_launch test`）
 

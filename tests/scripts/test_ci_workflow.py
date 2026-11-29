@@ -683,7 +683,7 @@ class ChangesTruthTable(unittest.TestCase):
             (
                 "pure frontend (gui/web, gui/client, gui/timeline, examples/gui_*) skips C++ and Windows",
                 "pull_request",
-                ["gui/web/src/app/design/designer.ts", "gui/timeline/viewer.js", "examples/gui_client/run.mjs"],
+                ["gui/web/src/app/design/designer.ts", "gui/timeline/src/element.ts", "examples/gui_client/run.mjs"],
                 {"docs_only": "false", "full": "false", "gui": "true", "gui_server": "true",
                  "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false", "presets": "[]"},
             ),

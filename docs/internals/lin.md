@@ -1,7 +1,5 @@
 # LIN in virtual time (`vehicle_sil::lin`)
 
-[日本語](../ja/internals/lin.md)
-
 This page gives the rules and constraints that the LIN master and slave (`LinMaster`, `LinSlave`), the port (`LinPort`) and the virtual LIN bus (`VirtualLinBus`) keep. For usage examples, see [lin-guide.md](../lin-guide.md).
 
 | Section | Contents |
