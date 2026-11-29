@@ -8,10 +8,18 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
   REGISTRATION launch.registration.vehicle_sil_scenario_tests
   PREFIX launch LABELS unit launch scenario TIMEOUT 60 BATCHABLE
   SOURCES
-    test_scenario.cpp
+    scenario_test_support.cpp
+    test_scenario_cases_inspect.cpp
+    test_scenario_conditions.cpp
+    test_scenario_core.cpp
+    test_scenario_dither.cpp
+    test_scenario_expect_beside.cpp
     test_scenario_line.cpp
+    test_scenario_params_variants.cpp
+    test_scenario_templates.cpp
+    test_scenario_waves.cpp
   LINK vehicle_sil::scenario vehicle_sil::config
-       vehicle_sil::process # the files of the scenario's tests (test_scenario.cpp)
+       vehicle_sil::process # transitive test utilities
        vehicle_sil::signal) # the shapes of a scenario (test_scenario_line.cpp: scenario_shapes.hpp)
 target_include_directories(vehicle_sil_scenario_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${PROJECT_SOURCE_DIR}/tests/config)
