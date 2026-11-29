@@ -11,7 +11,6 @@ import {
 } from '@angular/core';
 import { DecimalPipe } from '@angular/common';
 import {
-  ActionError,
   connect,
   createWaveforms,
   isRunActive,
@@ -31,13 +30,11 @@ import {
   type ScenarioParamValue,
   type SessionView,
   type VariableInfo,
-  type VariableRef,
   type VariablesState,
   type Waveforms,
   type WaveformSeries,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/timeline';
-import { parseDocument } from 'yaml';
 import {
   addNetwork,
   open,
@@ -60,101 +57,60 @@ import {
   type ParamRow,
 } from '../../src/app/run/scenario-param-model';
 import { IoRow } from './io-row';
+import {
+  canPickFolder,
+  downloadScenarioYaml,
+  listScenarioFilesInFolder,
+  readFallbackFolder,
+  readFolderScenarioFile,
+  readScenarioYamlFile,
+  validateScenarioForSave,
+  writeScenarioToFolder,
+  type FallbackFolder,
+  type Folder,
+  type FolderPicker,
+} from './workbench-folder';
+import {
+  TAB_NAMES,
+  buildWorkbenchIntent,
+  filterAndSortVariables,
+  filterWorkbenchLogs,
+  formatActionError,
+  formatActiveStopAt,
+  formatProvenanceLabel,
+  formatWorkbenchStatusText,
+  groupVariablesIntoLanes,
+  isValidWorkbenchStopAt,
+  resolvePeerChoice,
+  type Tab,
+} from './workbench-state';
+import {
+  PIN_STORAGE,
+  WAVE_STORAGE,
+  buildWaveTracks,
+  computeWaveDomain,
+  computeWaveX,
+  createWaveHeadPromoter,
+  isPin,
+  isTrace,
+  mergeInheritedHistories,
+  mergeWaveEntriesMap,
+  mergeWaveHistories,
+  readStored,
+  refKey,
+  restoreTraces,
+  saveStored,
+  savedArray,
+  waveStorageKey,
+  type WaveEntry,
+  type WaveMessage,
+  type WavePoint,
+  type WaveSelection,
+} from './workbench-waves';
 
-type FolderPicker = Window & {
-  showDirectoryPicker?(options: { mode: 'readwrite' }): Promise<Folder>;
-};
-type Folder = FileSystemDirectoryHandle & {
-  values(): AsyncIterable<FileSystemHandle>;
-};
-type Selection = VariableRef & { type: string; unit: string };
-type Point = { sampleMs: number; value: number | boolean | null };
-type WaveEntry = { key: string; trace: Selection | null; revision: number; actor: string };
-type WaveMessage =
-  | { kind: 'request'; instance: string; session: string | null; requester: string }
-  | { kind: 'snapshot'; instance: string; target: string; entries: WaveEntry[] }
-  | { kind: 'selection'; instance: string; entries: WaveEntry[] }
-  | { kind: 'history'; instance: string; session: string; histories: [string, Point[]][] };
 const locationQuery = new URLSearchParams(location.search);
 // Retain the URL token in memory as well: storage can be unavailable or not copied to a new tab.
 const pageToken = takeToken(window);
-const waveStorage = 'vehicle-sil-workbench-waves';
-const waveStorageKey = (instance: string) => `${waveStorage}:${instance}`;
-const waveStorageHead = `${waveStorage}:last-instance`;
-const pinStorage = 'vehicle-sil-workbench-pins';
-function savedArray<T>(text: string | null, valid: (item: unknown) => item is T): T[] {
-  try {
-    const parsed: unknown = JSON.parse(text ?? '[]');
-    return Array.isArray(parsed) ? parsed.filter(valid) : [];
-  } catch {
-    return [];
-  }
-}
-const isPin = (item: unknown): item is string => typeof item === 'string';
-const isTrace = (item: unknown): item is Selection => {
-  if (!item || typeof item !== 'object') return false;
-  const trace = item as Record<string, unknown>;
-  return ['peer', 'name', 'type', 'unit'].every((key) => typeof trace[key] === 'string');
-};
-function readStored<T>(key: string, valid: (item: unknown) => item is T): T[] {
-  try {
-    return savedArray(localStorage.getItem(key), valid);
-  } catch {
-    return [];
-  }
-}
-function saveStored(key: string, value: unknown): boolean {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch {
-    // Site data can be disabled: the current tab remains usable without persistence.
-    return false;
-  }
-}
-function restoreTraces(instance: string): { traces: Selection[]; persisted: boolean } {
-  let traces: Selection[] = [];
-  let create = false;
-  let persisted = false;
-  const parse = (raw: string | null): Selection[] | null => {
-    if (raw === null) return null;
-    try {
-      const value: unknown = JSON.parse(raw);
-      return Array.isArray(value) ? value.filter(isTrace) : null;
-    } catch {
-      return null;
-    }
-  };
-  try {
-    let saved = parse(localStorage.getItem(waveStorageKey(instance)));
-    const previous = localStorage.getItem(waveStorageHead);
-    if (saved === null) {
-      create = true;
-      saved =
-        previous && previous !== instance
-          ? parse(localStorage.getItem(waveStorageKey(previous)))
-          : null;
-      saved ??= parse(localStorage.getItem(waveStorage)); // Before instance-scoped storage.
-    } else persisted = true;
-    traces = saved ?? [];
-  } catch {
-    // Site data may be unavailable, while the current tab and run still work.
-  }
-  if (create) persisted = saveStored(waveStorageKey(instance), traces);
-  return { traces, persisted };
-}
-const refKey = ({ peer, name }: VariableRef) => JSON.stringify([peer, name]);
-const tabNames = [
-  'ECU I/O',
-  'Waveforms',
-  'Scenario',
-  'Traffic',
-  'Logs',
-  'Results',
-  'Network Designer',
-  'Settings',
-] as const;
-type Tab = (typeof tabNames)[number];
 
 @Component({
   selector: 'app-workbench',
@@ -164,7 +120,7 @@ type Tab = (typeof tabNames)[number];
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class Workbench {
-  readonly tabs = tabNames;
+  readonly tabs = TAB_NAMES;
   readonly fixedPeer = locationQuery.get('ecu');
   readonly detachedWave = locationQuery.get('view') === 'wave';
   readonly tab = signal<Tab>(this.detachedWave ? 'Waveforms' : 'ECU I/O');
@@ -194,17 +150,10 @@ export class Workbench {
   );
   readonly speed = signal('1');
   readonly stopAt = signal('');
-  readonly activeStopAt = computed(() => {
-    const session = this.session();
-    if (!session || !isRunActive(session)) return 'Awaiting check';
-    const stopAt = session.check ? session.check.stop_at_ms : session.stopAtMs;
-    return stopAt === undefined ? 'Awaiting check' : (stopAt ?? 'No limit');
-  });
-  readonly validStopAt = computed(() => {
-    if (this.handoverSelected()) return true;
-    const stop = this.stopAt();
-    return stop === '' || (/^\d+$/.test(stop) && Number(stop) >= 1 && Number(stop) <= 1e12);
-  });
+  readonly activeStopAt = computed(() => formatActiveStopAt(this.session()));
+  readonly validStopAt = computed(() =>
+    isValidWorkbenchStopAt(this.stopAt(), this.handoverSelected()),
+  );
   readonly startPaused = signal(false);
   readonly pending = signal(false);
   readonly recordNext = signal(false);
@@ -258,21 +207,21 @@ export class Workbench {
     () => this.configAnswer()?.text === this.configText() && !this.configBusy(),
   );
   readonly folder = signal<Folder | null>(null);
-  readonly fallbackFolder = signal<{ name: string; files: File[] } | null>(null);
+  readonly fallbackFolder = signal<FallbackFolder | null>(null);
   readonly folderFiles = signal<string[]>([]);
   readonly yaml = signal('');
   readonly yamlName = signal('');
   readonly logQuery = signal('');
   readonly ecuQuery = signal('');
   readonly pinnedOnly = signal(false);
-  readonly pins = signal<string[]>(readStored(pinStorage, isPin));
-  readonly traces = signal<Selection[]>([]);
+  readonly pins = signal<string[]>(readStored(PIN_STORAGE, isPin));
+  readonly traces = signal<WaveSelection[]>([]);
   private readonly waveformFeed = signal<Waveforms | null>(null);
   private readonly waveformSeries = signal<readonly WaveformSeries[]>([]);
   readonly liveHistories = computed(
     () => new Map(this.waveformSeries().map(({ ref, points }) => [refKey(ref), points])),
   );
-  readonly inheritedHistories = signal(new Map<string, Point[]>());
+  readonly inheritedHistories = signal(new Map<string, WavePoint[]>());
   readonly runTarget = computed(() => {
     // SessionFeed updates its authenticated target before notifying subscribers.
     this.session();
@@ -286,15 +235,7 @@ export class Workbench {
   });
   readonly waveSession = computed(() => this.runTarget()?.run_id ?? null);
   readonly histories = computed(() =>
-    this.traces().map((trace) => {
-      const key = refKey(trace);
-      const newest = this.liveHistories().get(key) ?? [];
-      const previous = this.inheritedHistories().get(key) ?? [];
-      return [
-        ...previous.filter((point) => !newest.length || point.sampleMs < newest[0].sampleMs),
-        ...newest,
-      ].slice(-600);
-    }),
+    mergeWaveHistories(this.traces(), this.liveHistories(), this.inheritedHistories()),
   );
   readonly cursorA = signal<number | null>(null);
   readonly cursorB = signal<number | null>(null);
@@ -303,20 +244,8 @@ export class Workbench {
       peers: this.variables()?.peers.map((peer) => peer.name) ?? [],
       participants: this.session()?.check?.participants,
     }),
-    computation: ({ peers, participants }, previous: { value: string } | undefined): string => {
-      if (this.fixedPeer) return this.fixedPeer;
-      const selected = previous?.value;
-      if (
-        selected &&
-        (peers.includes(selected) ||
-          !participants ||
-          participants.some(
-            (participant) => participant.name === selected && participant.enabled !== false,
-          ))
-      )
-        return selected;
-      return peers[0] ?? '';
-    },
+    computation: ({ peers, participants }, previous: { value: string } | undefined): string =>
+      resolvePeerChoice(peers, participants, this.fixedPeer, previous?.value),
   });
   readonly peer = computed(() =>
     this.variables()?.peers.find((peer) => peer.name === this.peerChoice()),
@@ -353,133 +282,45 @@ export class Workbench {
       (s.scenario !== null || s.launcherState?.scenario === true)
     );
   });
-  readonly statusText = computed(() => {
-    const status = this.status();
-    if (!status) return 'Connecting…';
-    if (status.link !== 'online') return status.link;
-    if (status.problem?.message) return status.problem.message;
-    if (this.handedOver()) {
-      const atMs = this.handoverOverAtMs();
-      if (status.run === 'paused') {
-        return atMs != null ? `Handed over — Paused at ${atMs} ms` : 'Handed over — Paused';
-      }
-      if (status.run === 'running') {
-        return atMs != null ? `Handed over (at ${atMs} ms) — Running` : 'Handed over — Running';
-      }
-    }
-    const states = {
-      none: 'Ready',
-      starting: 'Starting…',
-      waiting: 'Waiting for participants…',
-      running: 'Running',
-      paused: 'Paused',
-      stopping: 'Stopping…',
-      ended: 'Run ended',
-      crashed: 'Launcher exited',
-    };
-    return states[status.run];
-  });
-  readonly rows = computed(() => {
-    const peer = this.peer();
-    const query = this.ecuQuery().trim().toLowerCase();
-    if (!peer) return [];
-    return peer.variables
-      .filter(
-        (item) =>
-          (!this.pinnedOnly() || this.isPinned(peer.name, item)) &&
-          `${item.name} ${item.description}`.toLowerCase().includes(query),
-      )
-      .sort((a, b) => Number(this.isPinned(peer.name, b)) - Number(this.isPinned(peer.name, a)));
-  });
-  readonly groups = computed(() =>
-    [true, false].map((writable) => {
-      const rows = this.rows().filter((row) => row.writable === writable);
-      const half = Math.ceil(rows.length / 2);
-      return {
-        key: refKey({ peer: this.peerChoice(), name: writable ? 'inputs' : 'outputs' }),
-        title: writable ? 'Inputs' : 'Outputs',
-        count: rows.length,
-        lanes: [rows.slice(0, half), rows.slice(half)],
-      };
-    }),
+  readonly statusText = computed(() =>
+    formatWorkbenchStatusText(this.status(), this.handedOver(), this.handoverOverAtMs()),
   );
-  readonly logs = computed(() => {
-    const query = this.logQuery().trim().toLowerCase();
-    return (this.session()?.logs ?? [])
-      .filter((log) => `${log.source} ${log.line}`.toLowerCase().includes(query))
-      .slice(-450);
-  });
+  readonly rows = computed(() =>
+    filterAndSortVariables(this.peer(), this.ecuQuery(), this.pinnedOnly(), this.pins()),
+  );
+  readonly groups = computed(() => groupVariablesIntoLanes(this.peerChoice(), this.rows()));
+  readonly logs = computed(() => filterWorkbenchLogs(this.session()?.logs, this.logQuery()));
   readonly networks = computed(
     () => this.session()?.check?.networks ?? this.check()?.networks ?? [],
   );
   readonly result = computed(() => this.session()?.result);
-  readonly canChooseFolder = typeof (window as FolderPicker).showDirectoryPicker === 'function';
+  readonly canChooseFolder = canPickFolder();
   readonly late = computed(() =>
     this.clock()?.pacing !== 'not-paced' && this.clock()?.actual_speed != null
       ? (this.session()?.time?.lateMs ?? null)
       : null,
   );
-  readonly waveDomain = computed(() => {
-    const populated = this.histories().filter((points) => points.length);
-    const start = populated.length ? Math.min(...populated.map((points) => points[0].sampleMs)) : 0;
-    return {
-      start,
-      end: populated.length
-        ? Math.max(start + 1, ...populated.map((points) => points.at(-1)!.sampleMs))
-        : 1,
-    };
-  });
-  readonly waveTracks = computed(() => {
-    const domain = this.waveDomain();
-    return this.traces().map((trace, index) => {
-      const values = (this.histories()[index] ?? []).flatMap(({ sampleMs, value }) =>
-        value == null || !Number.isFinite(Number(value))
-          ? []
-          : [{ sampleMs, value: Number(value) }],
-      );
-      const min =
-        trace.type === 'bool' ? 0 : values.length ? Math.min(...values.map((p) => p.value)) : 0;
-      const max =
-        trace.type === 'bool' ? 1 : values.length ? Math.max(...values.map((p) => p.value)) : 1;
-      let previousY: number | undefined;
-      const path = values
-        .map(({ sampleMs, value }) => {
-          const x = this.waveX(sampleMs, domain);
-          const y = 100 - (min === max ? 44 : ((value - min) / (max - min)) * 86);
-          const command =
-            previousY === undefined
-              ? `M ${x} ${y}`
-              : ['bool', 'enum'].includes(trace.type)
-                ? `H ${x} V ${y}`
-                : `L ${x} ${y}`;
-          previousY = y;
-          return command;
-        })
-        .join(' ');
-      return { trace, path, min, max, id: refKey(trace) };
-    });
-  });
+  readonly waveDomain = computed(() => computeWaveDomain(this.histories()));
+  readonly waveTracks = computed(() =>
+    buildWaveTracks(this.traces(), this.histories(), this.waveDomain()),
+  );
 
   private readonly destroy = inject(DestroyRef);
   private waveChannel: BroadcastChannel | null = null;
   private readonly waveActor = crypto.randomUUID();
   private waveRevision = 0;
   private waveInstanceSeen: string | null = null;
-  private waveHeadWorking = false;
-  private waveHeadWanted: string | null = null;
-  private waveHeadTimer: ReturnType<typeof setTimeout> | null = null;
-  private waveHeadAbort: AbortController | null = null;
-  private waveHeadDelay = 1000;
-  private waveHeadDestroyed = false;
+  private readonly waveHeadPromoter = createWaveHeadPromoter({
+    currentInstance: () => this.front()?.low.session.currentInstance() ?? null,
+    pageToken,
+  });
   private readonly waveEntries = new Map<string, WaveEntry>();
   private listRevision = 0;
   private inspectAbort: AbortController | null = null;
 
   constructor() {
     this.destroy.onDestroy(() => {
-      this.waveHeadDestroyed = true;
-      if (this.waveHeadTimer !== null) clearTimeout(this.waveHeadTimer);
-      this.waveHeadAbort?.abort();
+      this.waveHeadPromoter.destroy();
       this.inspectAbort?.abort();
     });
     if (this.fixedPeer) document.title = `${this.fixedPeer} · vehicle-sil`;
@@ -495,12 +336,12 @@ export class Workbench {
         }
         this.applyTraces(traces);
       }
-      if (event.key === pinStorage) this.pins.set(savedArray(event.newValue, isPin));
+      if (event.key === PIN_STORAGE) this.pins.set(savedArray(event.newValue, isPin));
     };
     window.addEventListener('storage', storage);
     this.destroy.onDestroy(() => window.removeEventListener('storage', storage));
     const channel =
-      typeof BroadcastChannel === 'function' ? new BroadcastChannel(waveStorage) : null;
+      typeof BroadcastChannel === 'function' ? new BroadcastChannel(WAVE_STORAGE) : null;
     this.waveChannel = channel;
     if (channel) {
       channel.onmessage = ({ data }: MessageEvent<WaveMessage>) => {
@@ -518,7 +359,7 @@ export class Workbench {
             } satisfies WaveMessage);
           }
           if (target && data.session === target.run_id) {
-            const histories = this.traces().map((trace, i): [string, Point[]] => [
+            const histories = this.traces().map((trace, i): [string, WavePoint[]] => [
               refKey(trace),
               this.histories()[i],
             ]);
@@ -536,14 +377,9 @@ export class Workbench {
         ) {
           this.mergeWaveEntries(data.entries);
         } else if (data.kind === 'history' && target && data.session === target.run_id) {
-          this.inheritedHistories.update((histories) => {
-            const result = new Map(histories);
-            for (const [key, points] of data.histories) {
-              if (points.length > (result.get(key)?.length ?? 0))
-                result.set(key, points.slice(-600));
-            }
-            return result;
-          });
+          this.inheritedHistories.update((histories) =>
+            mergeInheritedHistories(histories, data.histories),
+          );
         }
       };
       this.destroy.onDestroy(() => channel.close());
@@ -614,13 +450,7 @@ export class Workbench {
       await work();
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') return;
-      this.notice.set(
-        error instanceof ActionError
-          ? [error.message, ...error.findings.map(({ message }) => message)].join('\n')
-          : error instanceof Error
-            ? error.message
-            : String(error),
-      );
+      this.notice.set(formatActionError(error));
     }
   }
 
@@ -789,9 +619,7 @@ export class Workbench {
   }
 
   provenanceLabel(provenance: ParamProvenance, rawFrom: string | null): string {
-    if (provenance === 'missing') return 'required';
-    if (provenance === 'other') return rawFrom ?? '';
-    return provenance;
+    return formatProvenanceLabel(provenance, rawFrom);
   }
 
   formatParamScalar(value: ScenarioParamValue): string {
@@ -842,26 +670,16 @@ export class Workbench {
   }
 
   intent(): Intent {
-    const variant = this.selectedVariant();
-    const scenario = this.selectedScenario();
-    const scenarioCase = scenario ? this.selectedCase() : '';
-    const overrides = this.paramOverrides();
-    const paramKeys = scenario ? Object.keys(overrides).sort() : [];
-    const params: Record<string, ScenarioParamValue> | null =
-      paramKeys.length > 0 ? Object.fromEntries(paramKeys.map((k) => [k, overrides[k]!])) : null;
-    const handover = this.handoverSelected();
-    const speed = this.speed();
-    const stopAt = handover ? '' : this.stopAt();
-    return {
-      ...(variant ? { variant } : {}),
-      ...(scenario ? { scenario } : {}),
-      ...(scenarioCase ? { case: scenarioCase } : {}),
-      ...(params ? { params } : {}),
-      ...(handover ? { after_scenario: 'pause' as const } : {}),
-      ...(stopAt ? { stop_at_ms: Number(stopAt) } : {}),
-      ...(speed ? { speed: speed === 'max' ? speed : Number(speed) } : {}),
-      ...(!scenario && this.startPaused() ? { start_paused: true } : {}),
-    };
+    return buildWorkbenchIntent({
+      variant: this.selectedVariant(),
+      scenario: this.selectedScenario(),
+      scenarioCase: this.selectedCase(),
+      paramOverrides: this.paramOverrides(),
+      handoverSelected: this.handoverSelected(),
+      speed: this.speed(),
+      stopAt: this.stopAt(),
+      startPaused: this.startPaused(),
+    });
   }
 
   async start(record: boolean) {
@@ -950,7 +768,7 @@ export class Workbench {
     this.pins.update((pins) =>
       pins.includes(key) ? pins.filter((pin) => pin !== key) : [...pins, key],
     );
-    saveStored(pinStorage, this.pins());
+    saveStored(PIN_STORAGE, this.pins());
   }
 
   addTrace(peer: string, item: VariableInfo) {
@@ -959,11 +777,11 @@ export class Workbench {
     this.changeTrace(refKey(trace), trace);
   }
 
-  removeTrace(trace: Selection) {
+  removeTrace(trace: WaveSelection) {
     this.changeTrace(refKey(trace), null);
   }
 
-  private changeTrace(key: string, trace: Selection | null) {
+  private changeTrace(key: string, trace: WaveSelection | null) {
     const instance = this.front()?.low.session.currentInstance() ?? this.waveInstanceSeen;
     if (!instance) return;
     this.ensureWaveInstance(instance);
@@ -978,46 +796,18 @@ export class Workbench {
   }
 
   private mergeWaveEntries(entries: WaveEntry[]) {
-    let changed = false;
-    for (const entry of entries) {
-      if (
-        !entry ||
-        typeof entry.key !== 'string' ||
-        typeof entry.actor !== 'string' ||
-        !Number.isSafeInteger(entry.revision) ||
-        entry.revision < 0 ||
-        (entry.trace !== null && (!isTrace(entry.trace) || refKey(entry.trace) !== entry.key))
-      )
-        continue;
-      this.waveRevision = Math.max(this.waveRevision, entry.revision);
-      const old = this.waveEntries.get(entry.key);
-      if (
-        !old ||
-        entry.revision > old.revision ||
-        (entry.revision === old.revision && entry.actor > old.actor)
-      ) {
-        this.waveEntries.set(entry.key, entry);
-        changed = true;
-      }
-    }
-    if (changed) {
-      const traces = [...this.waveEntries.values()]
-        .filter((entry) => entry.trace !== null)
-        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-        .map((entry) => entry.trace!);
-      this.applyTraces(traces);
-      if (this.waveInstanceSeen && saveStored(waveStorageKey(this.waveInstanceSeen), traces))
-        this.promoteWaveHead(this.waveInstanceSeen);
+    const merged = mergeWaveEntriesMap(this.waveEntries, entries, this.waveRevision);
+    this.waveRevision = merged.revision;
+    if (merged.changed) {
+      this.applyTraces(merged.traces);
+      if (this.waveInstanceSeen && saveStored(waveStorageKey(this.waveInstanceSeen), merged.traces))
+        this.waveHeadPromoter.promote(this.waveInstanceSeen);
     }
   }
 
   private ensureWaveInstance(instance: string) {
     if (this.waveInstanceSeen === instance) return;
-    this.waveHeadWanted = null;
-    if (this.waveHeadTimer !== null) clearTimeout(this.waveHeadTimer);
-    this.waveHeadTimer = null;
-    this.waveHeadDelay = 1000;
-    this.waveHeadAbort?.abort();
+    this.waveHeadPromoter.reset();
     this.waveInstanceSeen = instance;
     this.waveRevision = 0;
     this.waveEntries.clear();
@@ -1027,89 +817,17 @@ export class Workbench {
       this.waveEntries.set(key, { key, trace, revision: 0, actor: '' });
     }
     this.applyTraces(traces);
-    if (persisted) this.promoteWaveHead(instance);
+    if (persisted) this.waveHeadPromoter.promote(instance);
   }
 
-  private promoteWaveHead(instance: string) {
-    // A random instance ID has no ordering. Serialize claims across tabs and check the actual
-    // server under that lock: a late response from an old instance cannot reclaim the head.
-    // Without Web Locks, keep the old head rather than risk overwriting a newer one.
-    if (!navigator.locks) return;
-    this.waveHeadWanted = instance;
-    if (this.waveHeadWorking || this.waveHeadTimer !== null || this.waveHeadDestroyed) return;
-    this.waveHeadWorking = true;
-    void (async () => {
-      let completed = false;
-      const wanted = this.waveHeadWanted!;
-      const controller = new AbortController();
-      this.waveHeadAbort = controller;
-      const timeout = setTimeout(() => controller.abort(), 3000);
-      try {
-        // Bound both the lock wait and the response body; aborting fetch releases the lock.
-        const signal = controller.signal;
-        completed = await navigator.locks.request(
-          'vehicle-sil-workbench-wave-head',
-          { signal },
-          async () => {
-            if (this.front()?.low.session.currentInstance() !== wanted) return true;
-            if (localStorage.getItem(waveStorageHead) === wanted) return true;
-            const response = await fetch(new URL('/api/app', location.href), {
-              headers: pageToken ? { Authorization: `Bearer ${pageToken}` } : {},
-              cache: 'no-store',
-              signal,
-            });
-            if (response.status === 401 || response.status === 403) return true;
-            if (!response.ok) return false;
-            const app: unknown = await response.json();
-            if (
-              app &&
-              typeof app === 'object' &&
-              typeof (app as { instance?: unknown }).instance === 'string' &&
-              (app as { instance: string }).instance !== wanted
-            )
-              return true;
-            if (
-              signal.aborted ||
-              !app ||
-              typeof app !== 'object' ||
-              (app as { instance?: unknown }).instance !== wanted ||
-              this.front()?.low.session.currentInstance() !== wanted ||
-              localStorage.getItem(waveStorageKey(wanted)) === null
-            )
-              return false;
-            localStorage.setItem(waveStorageHead, wanted);
-            return true;
-          },
-        );
-      } catch {
-        // Storage, locks and the network are optional for the current tab.
-      } finally {
-        clearTimeout(timeout);
-        this.waveHeadAbort = null;
-        this.waveHeadWorking = false;
-        if (this.waveHeadWanted === wanted && completed) this.waveHeadWanted = null;
-        if (this.waveHeadWanted && !this.waveHeadDestroyed) {
-          const superseded = this.waveHeadWanted !== wanted;
-          const delay = completed || superseded ? 0 : this.waveHeadDelay;
-          this.waveHeadDelay =
-            completed || superseded ? 1000 : Math.min(this.waveHeadDelay * 2, 30000);
-          this.waveHeadTimer = setTimeout(() => {
-            this.waveHeadTimer = null;
-            if (this.waveHeadWanted) this.promoteWaveHead(this.waveHeadWanted);
-          }, delay);
-        } else if (completed) this.waveHeadDelay = 1000;
-      }
-    })();
-  }
-
-  private applyTraces(traces: Selection[]) {
+  private applyTraces(traces: WaveSelection[]) {
     // A selection can arrive through both localStorage and BroadcastChannel. Avoid restarting
     // the history watch when they describe the same signals.
     if (JSON.stringify(this.traces()) !== JSON.stringify(traces)) this.traces.set(traces);
   }
 
-  waveX(time: number, { start, end } = this.waveDomain()) {
-    return ((time - start) * 1000) / (end - start);
+  waveX(time: number, domain = this.waveDomain()) {
+    return computeWaveX(time, domain);
   }
 
   async loadRecording() {
@@ -1141,15 +859,11 @@ export class Workbench {
   }
 
   async chooseReadOnlyFolder(files: FileList | null) {
-    const entries = Array.from(files ?? []);
-    if (!entries.length) return;
-    const name = entries[0].webkitRelativePath.split('/')[0];
+    const fallback = readFallbackFolder(files);
+    if (!fallback) return;
     this.folderFiles.set([]);
     this.folder.set(null);
-    this.fallbackFolder.set({
-      name,
-      files: entries.filter((file) => file.webkitRelativePath.split('/').length === 2),
-    });
+    this.fallbackFolder.set(fallback);
     await this.listFolder();
   }
 
@@ -1162,82 +876,38 @@ export class Workbench {
   async listFolder() {
     const folder = this.folder();
     const fallback = this.fallbackFolder();
-    const names: string[] = [];
-    if (folder) {
-      for await (const entry of folder.values()) {
-        if (
-          entry.kind === 'file' &&
-          /\.ya?ml$/i.test(entry.name) &&
-          (await this.isScenario(await (await folder.getFileHandle(entry.name)).getFile()))
-        ) {
-          names.push(entry.name);
-        }
-      }
-    } else if (fallback) {
-      for (const file of fallback.files) {
-        if (/\.ya?ml$/i.test(file.name) && (await this.isScenario(file))) names.push(file.name);
-      }
-    }
+    const names = await listScenarioFilesInFolder(folder, fallback);
     if (folder === this.folder() && fallback === this.fallbackFolder()) {
-      this.folderFiles.set(names.sort((a, b) => a.localeCompare(b)));
+      this.folderFiles.set(names);
     }
-  }
-
-  private async isScenario(file: File) {
-    return parseDocument(await file.text()).has('vehicle_sil_scenario');
   }
 
   async openFolderFile(name: string) {
-    if (!name) return;
-    const folder = this.folder();
-    const file = folder
-      ? await (await folder.getFileHandle(name)).getFile()
-      : this.fallbackFolder()?.files.find((entry) => entry.name === name);
-    await this.openYaml(file ?? null);
+    const file = await readFolderScenarioFile(this.folder(), this.fallbackFolder(), name);
+    await this.openYaml(file);
   }
 
   async openYaml(file: File | null) {
     if (!file) return;
-    if (!/\.ya?ml$/i.test(file.name)) throw new Error('Choose a YAML file.');
-    const yaml = await file.text();
-    if (!parseDocument(yaml).has('vehicle_sil_scenario'))
-      throw new Error('This YAML file has no vehicle_sil_scenario key.');
-    this.yaml.set(yaml);
-    this.yamlName.set(file.name);
+    const opened = await readScenarioYamlFile(file);
+    this.yaml.set(opened.yaml);
+    this.yamlName.set(opened.name);
   }
 
   async saveYaml() {
     const folder = this.folder();
     const name = this.yamlName();
     const yaml = this.yaml();
-    if (!/\.ya?ml$/i.test(name) || /[\\/]/.test(name))
-      throw new Error('Enter a filename ending in .yaml or .yml.');
-    if (!parseDocument(yaml).has('vehicle_sil_scenario'))
-      throw new Error('A scenario YAML file needs the vehicle_sil_scenario key.');
+    validateScenarioForSave(name, yaml);
     if (folder) {
-      try {
-        await folder.getFileHandle(name);
-        if (!window.confirm(`Replace ${name} in ${folder.name}?`)) return;
-      } catch (error) {
-        if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
-      }
-      const stream = await (await folder.getFileHandle(name, { create: true })).createWritable();
-      try {
-        await stream.write(yaml);
-        await stream.close();
-      } catch (error) {
-        await stream.abort().catch(() => undefined);
-        throw error;
-      }
+      const wrote = await writeScenarioToFolder(folder, name, yaml, (fileName, folderName) =>
+        window.confirm(`Replace ${fileName} in ${folderName}?`),
+      );
+      if (!wrote) return;
       await this.listFolder();
       await this.refreshScenarios();
     } else {
-      const url = URL.createObjectURL(new Blob([yaml], { type: 'application/yaml' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadScenarioYaml(name, yaml);
     }
   }
 

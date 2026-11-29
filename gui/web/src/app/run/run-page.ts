@@ -22,7 +22,6 @@ import {
   CheckResult,
   Intent,
   ScenarioParamValue,
-  SessionView,
   Speed,
   errorMessage,
   isLauncherFinishing,
@@ -37,21 +36,53 @@ import { SimulationTime } from '../core/session/simulation-time';
 import { CheckPanel } from './check-panel';
 import { FindingsList } from '../widgets/findings-list';
 import { cutShort, failureLine, resultTone } from './labels';
-import { STDERR_CODE, launcherStderr } from './launcher-stderr';
+import { launcherStderr } from './launcher-stderr';
 import { LogView } from './log-view';
 import { OutsideChoice, OutsideRows, connectChoice, connectText } from './outside-connect';
 import { ParticipantStatus } from './participant-status';
 import { RecordSignals } from './record-signals';
 import { RecordingPanel } from './recording-panel';
 import { ResultPanel } from './result-panel';
+import {
+  CLEARED_PAGE_INTENT,
+  RECORD_AFTER_FAIL_MS_MAX,
+  RunChoices,
+  STOP_AT_MS_MAX,
+  buildRunIntent,
+  carriedFor,
+  fallbackSessionIntent,
+  isInvalidPositiveInt,
+  ownPageIntent,
+  readRunChoices,
+  resolveAfterScenarioSource,
+  resolveCaseSource,
+  resolveDisabledSource,
+  resolveManualSource,
+  resolveParamOverridesSource,
+  resolvePreferredFile,
+  resolveRecordAfterFailSource,
+  resolveRecordCanSource,
+  resolveRecordEventsSource,
+  resolveRecordedSignalsSource,
+  resolveScenarioSource,
+  resolveStopAtEditSource,
+  resolveStopAtSource,
+  resolveVariantSource,
+  sameIntent,
+} from './run-choices';
+import {
+  LAUNCHER_SOURCE,
+  MANUAL_STAYS,
+  blockedByReasons,
+  caseDisabledReasonText,
+  connectionBannerText,
+  findManualStays,
+  groupSessionProblems,
+  runtimeNoteText,
+} from './run-guidance';
 import { RunSession } from './run-session';
 import { RunStatus } from './run-status';
-import {
-  CaseOption,
-  caseOptionsFor,
-  checkSelectionGuidance,
-  isParamRecord,
-} from './scenario-param-model';
+import { CaseOption, caseOptionsFor } from './scenario-param-model';
 import { ScenarioParamsPanel } from './scenario-params';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 import { SpeedPicker } from './speed-picker';
@@ -59,107 +90,10 @@ import { TimeButtons } from './time-buttons';
 import { TimePanel } from './time-panel';
 import { TimelineView } from './timeline-view';
 
+export { MANUAL_STAYS, RECORD_AFTER_FAIL_MS_MAX, STOP_AT_MS_MAX, readRunChoices };
+
 /** 「使う」を切り替えてから照合を頼むまでの間（ミリ秒）。続けて切り替えたら、最後の組み合わせで 1 回だけ照合する。 */
 export const CHECK_DELAY_MS = 300;
-/** 失敗後の追加記録（仮想時間 ms）の上限。 */
-export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
-/** 自動停止（仮想時間 ms）の上限。 */
-export const STOP_AT_MS_MAX = 1_000_000_000_000;
-
-/** 画面に出すサーバーの知らせの種類（code）の数。 */
-const MAX_PROBLEM_GROUPS = 50;
-/** 画面がほかの場所で日本語で説明している知らせ（no-result は異常終了のカード、launcher-silent は状態の帯）。 */
-const EXPLAINED_PROBLEMS = ['no-result', 'launcher-silent'];
-
-/** ランチャー自身のログの出どころ。 */
-const LAUNCHER_SOURCE = 'vehicle_sil_launch';
-/**
- * ランチャーのログの行で、自分で起動した participant が終わった後もシミュレーションに残っていると知らせるもの
- * （`<name>` の後に続く部分。ランチャーの英語のまま）。
- */
-export const MANUAL_STAYS = ' (started by you, manual) has not left the simulation';
-
-/**
- * 言語を変えて読み込み直すときに持ち越す、この画面の選択（サーバーにまだ送っていないもの）。外す participant と
- * 速度は、持ち越したときと同じセッション（なければ、セッションがないまま）の間だけ戻す（次の実行の値は上書きしない）。
- */
-interface RunChoices {
-  session: string | null;
-  chosen: string | null;
-  /** 外す participant を選んだときのファイル。 */
-  file: string | null;
-  disable: string[];
-  /** 自分で起動する participant（古い持ち越しにはない）。 */
-  manual?: string[];
-  /** 追加で記録する信号（古い持ち越しにはない）。 */
-  record?: string[];
-  /** 失敗後の追加記録（仮想時間 ms。古い持ち越しにはない）。 */
-  recordAfterFailMs?: string;
-  /** 仮想時刻付き ECU イベントを記録するか（古い持ち越しにはない）。 */
-  recordEvents?: boolean;
-  /** 仮想時刻付き CAN フレームを記録するか（古い持ち越しにはない）。 */
-  recordCan?: boolean;
-  speed: Speed;
-  stopAt?: string;
-  stopAtEdited?: boolean;
-  stopSession?: string | null;
-  /** 選んだバリアント（古い持ち越しにはない）。 */
-  variant?: string | null;
-  /** 選んだシナリオ（古い持ち越しにはない）。 */
-  scenario?: string | null;
-  /** 選んだケース（古い持ち越しにはない）。 */
-  case?: string | null;
-  /** パラメータ上書き（古い持ち越しにはない）。 */
-  params?: Record<string, ScenarioParamValue>;
-  /** シナリオ終了後の動作（古い持ち越しにはない）。 */
-  afterScenario?: AfterScenario;
-  /** 止めた状態で始めるか（古い持ち越しにはない）。 */
-  startPaused?: boolean;
-  logSource: string;
-}
-
-const isText = (value: unknown): value is string => typeof value === 'string';
-
-/** 持ち越した値（sessionStorage から来る）を確かめる。形が違えば null（持ち越さない）。 */
-export function readRunChoices(value: unknown): RunChoices | null {
-  if (typeof value !== 'object' || value === null) return null;
-  const v = value as Record<string, unknown>;
-  const speedOk = v['speed'] === null || v['speed'] === 'max' || typeof v['speed'] === 'number';
-  if (
-    !(v['session'] === null || isText(v['session'])) ||
-    !(v['chosen'] === null || isText(v['chosen'])) ||
-    !(v['file'] === null || isText(v['file'])) ||
-    !Array.isArray(v['disable']) ||
-    !v['disable'].every(isText) ||
-    !(v['manual'] === undefined || (Array.isArray(v['manual']) && v['manual'].every(isText))) ||
-    !(v['record'] === undefined || (Array.isArray(v['record']) && v['record'].every(isText))) ||
-    !(v['recordAfterFailMs'] === undefined || typeof v['recordAfterFailMs'] === 'string') ||
-    !(v['recordEvents'] === undefined || typeof v['recordEvents'] === 'boolean') ||
-    !(v['recordCan'] === undefined || typeof v['recordCan'] === 'boolean') ||
-    !speedOk ||
-    !(v['variant'] === undefined || v['variant'] === null || isText(v['variant'])) ||
-    !(v['scenario'] === undefined || v['scenario'] === null || isText(v['scenario'])) ||
-    !(v['case'] === undefined || v['case'] === null || isText(v['case'])) ||
-    !(v['params'] === undefined || isParamRecord(v['params'])) ||
-    !(
-      v['afterScenario'] === undefined ||
-      v['afterScenario'] === 'stop' ||
-      v['afterScenario'] === 'pause'
-    ) ||
-    !(v['startPaused'] === undefined || typeof v['startPaused'] === 'boolean') ||
-    !(v['stopAt'] === undefined || typeof v['stopAt'] === 'string') ||
-    !(v['stopAtEdited'] === undefined || typeof v['stopAtEdited'] === 'boolean') ||
-    !(v['stopSession'] === undefined || v['stopSession'] === null || isText(v['stopSession'])) ||
-    (v['stopAtEdited'] === true && typeof v['stopAt'] !== 'string') ||
-    !isText(v['logSource'])
-  ) {
-    return null;
-  }
-  return v as unknown as RunChoices;
-}
-
-/** 2 つの意図が同じか（JSON で比べる。画面が作る意図は、欄がいつも同じ順）。 */
-const sameIntent = (a: Intent, b: Intent) => JSON.stringify(a) === JSON.stringify(b);
 
 /** 中断できる待ち。中断されたら、その理由で失敗する（待ち終えたら、中断の受け口を外す）。 */
 function wait(ms: number, signal: AbortSignal): Promise<void> {
@@ -176,6 +110,9 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', abort, { once: true });
   });
 }
+
+const sameStringSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((name) => b.has(name));
 
 /**
  * 実行の画面: 構成ファイルを選び、照合の結果を見て participant を外し、始めて、経過とログを見て、結果を見る。
@@ -268,13 +205,13 @@ export class RunPage {
   protected readonly copied = this.copiedPath.asReadonly();
 
   /** 最初に選んでおくファイル: いまのセッションのもの、起動のときに渡されたもの、一覧の最初、の順。 */
-  private readonly preferredFile = computed(() => {
-    const listed = this.configs.hasValue() ? this.configs.value().files.map((c) => c.path) : [];
-    const sessionFile = this.session()?.file ?? null;
-    if (sessionFile !== null && listed.includes(sessionFile)) return sessionFile;
-    const given = this.app.hasValue() ? this.app.value().initial_file : null;
-    return given ?? listed[0] ?? null;
-  });
+  private readonly preferredFile = computed(() =>
+    resolvePreferredFile(
+      this.configs.hasValue() ? this.configs.value().files.map((c) => c.path) : [],
+      this.session()?.file ?? null,
+      this.app.hasValue() ? this.app.value().initial_file : null,
+    ),
+  );
 
   /** 利用者が選んだファイル。選ぶまでは null で、preferredFile に従う。 */
   private readonly chosen = signal<string | null>(this.carried?.chosen ?? null);
@@ -299,22 +236,9 @@ export class RunPage {
     { file: string | null; names: readonly string[] },
     ReadonlySet<string>
   >({
-    source: () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        names:
-          carried && carried.file === file
-            ? carried.disable
-            : session && session.file === file
-              ? session.disable
-              : [],
-      };
-    },
+    source: () => resolveDisabledSource(this.selected(), this.session(), this.carried),
     computation: ({ names }) => new Set(names),
-    equal: (a, b) => a.size === b.size && [...a].every((name) => b.has(name)),
+    equal: sameStringSet,
   });
 
   /**
@@ -325,22 +249,9 @@ export class RunPage {
     { file: string | null; names: readonly string[] },
     ReadonlySet<string>
   >({
-    source: () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        names:
-          carried && carried.file === file
-            ? (carried.manual ?? [])
-            : session && session.file === file
-              ? session.manual
-              : [],
-      };
-    },
+    source: () => resolveManualSource(this.selected(), this.session(), this.carried),
     computation: ({ names }) => new Set(names),
-    equal: (a, b) => a.size === b.size && [...a].every((name) => b.has(name)),
+    equal: sameStringSet,
   });
   /**
    * 送る「自分で起動する」。外したものと重ならないのは、照合の欄（check-panel）が外すときに消すから（重なれば、
@@ -356,37 +267,9 @@ export class RunPage {
    */
   protected readonly launcherFinishing = isLauncherFinishing;
   protected readonly runActive = isRunActive;
-  protected readonly runtimeNote = computed<string | null>(() => {
-    const rt = this.run.runtime();
-    if (!rt) return null;
-    if (rt.state === 'preparing') {
-      return rt.config
-        ? $localize`${rt.config} 用のランチャーを準備しています。`
-        : $localize`ランチャーを準備しています。`;
-    }
-    if (rt.state === 'resetting') return $localize`常駐ランチャーを切り替えています。`;
-    if (rt.state === 'ready' && rt.mode === 'hot') {
-      return rt.config
-        ? $localize`${rt.config} をすぐ開始できます（常駐待機中）。`
-        : $localize`常駐ランチャーが待機中です。`;
-    }
-    if (
-      rt.mode === 'cold' &&
-      rt.reason &&
-      rt.reason !== 'launcher-unsupported' &&
-      rt.reason !== 'one-shot-runtime'
-    ) {
-      if (rt.reason === 'fixed-registry')
-        return $localize`固定の registry_uri があるため、実行ごとにランチャーを起動します。`;
-      if (rt.reason === 'manual-participants')
-        return $localize`手動起動の participant があるため、実行ごとにランチャーを起動します。`;
-      if (rt.reason === 'trace-enabled')
-        return $localize`トレース有効のため、実行ごとにランチャーを起動します。`;
-      if (rt.reason === 'resident-failed')
-        return $localize`常駐ランチャーの準備に失敗したため、実行ごとの起動へ切り替えました。`;
-    }
-    return null;
-  });
+  protected readonly runtimeNote = computed<string | null>(() =>
+    runtimeNoteText(this.run.runtime()),
+  );
 
   protected readonly timeButtonsShown = computed(() => {
     const session = this.session();
@@ -401,39 +284,19 @@ export class RunPage {
   /** 速度。前の実行のもの（なければ等速）から始める。 */
   protected readonly speed = linkedSignal<Speed>(() => {
     const session = this.session();
-    const carried = this.carriedFor(session?.id ?? null);
+    const carried = carriedFor(this.carried, session?.id ?? null);
     return (carried ? carried.speed : session?.speed) ?? 1;
   });
   /** 速度の倍率の欄が範囲の外。 */
   protected readonly speedInvalid = signal(false);
   /** 選択中のファイルとセッションを切り替えたら、その実行の上限に戻す。 */
   private readonly stopAtSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.file === file ? session.id : null;
-      const carried = this.carriedStopFor(id);
-      const sessionStop = session?.file === file ? session.check?.stop_at_ms : undefined;
-      return {
-        file,
-        id,
-        value:
-          carried && carried.file === file && carried.stopAtEdited
-            ? (carried.stopAt ?? '')
-            : String(sessionStop ?? ''),
-      };
-    },
+    () => resolveStopAtSource(this.selected(), this.session(), this.carried),
     { equal: (a, b) => a.file === b.file && a.id === b.id && a.value === b.value },
   );
   /** 利用者が編集した空欄と、まだセッションの照合結果を待つ空欄を区別する。 */
   private readonly stopAtEditSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.file === file ? session.id : null;
-      const carried = this.carriedStopFor(id);
-      return { file, id, edited: !!(carried && carried.file === file && carried.stopAtEdited) };
-    },
+    () => resolveStopAtEditSource(this.selected(), this.session(), this.carried),
     { equal: (a, b) => a.file === b.file && a.id === b.id && a.edited === b.edited },
   );
   protected readonly stopAtEdited = linkedSignal({
@@ -458,12 +321,9 @@ export class RunPage {
     source: this.stopAtEditSource,
     computation: () => false,
   });
-  protected readonly stopAtInvalid = computed(() => {
-    const value = this.stopAt().trim();
-    return (
-      value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > STOP_AT_MS_MAX)
-    );
-  });
+  protected readonly stopAtInvalid = computed(() =>
+    isInvalidPositiveInt(this.stopAt(), STOP_AT_MS_MAX),
+  );
   /**
    * 止めた状態で始める（全員がそろったら仮想時間 0 で止まり、再開かステップ送りを待つ）。前の実行からは持ち越さない
    * （別のタブや前の人が止めて始めたことで、気づかずに止まったまま始まらないように）。この画面の中では選んだまま。
@@ -490,21 +350,7 @@ export class RunPage {
    * 選んだバリアント。ファイルか実行が替わったら、その実行のもの（同じファイルのとき）か未選択に戻す。
    */
   private readonly variantSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        id: session?.id ?? null,
-        variant:
-          carried && carried.file === file && carried.variant !== undefined
-            ? carried.variant
-            : session && session.file === file
-              ? (session.intent?.variant ?? session.check?.variant ?? null)
-              : null,
-      };
-    },
+    () => resolveVariantSource(this.selected(), this.session(), this.carried),
     { equal: (a, b) => a.file === b.file && a.id === b.id },
   );
   protected readonly variantChoice = linkedSignal<{ variant: string | null }, string | null>({
@@ -517,21 +363,7 @@ export class RunPage {
    * たびには戻さない）。
    */
   private readonly scenarioSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        id: session?.id ?? null,
-        scenario:
-          carried && carried.file === file && carried.scenario !== undefined
-            ? carried.scenario
-            : session && session.file === file
-              ? (session.intent?.scenario ?? session.scenario?.file ?? null)
-              : null,
-      };
-    },
+    () => resolveScenarioSource(this.selected(), this.session(), this.carried),
     { equal: (a, b) => a.file === b.file && a.id === b.id },
   );
   protected readonly scenarioChoice = linkedSignal<{ scenario: string | null }, string | null>({
@@ -547,32 +379,7 @@ export class RunPage {
 
   /** 選んだシナリオのケース。ファイル・セッション・シナリオ切替時にセッションの intent から復元する。 */
   private readonly caseSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.id ?? null;
-      const scenario = this.scenarioChoice();
-      const carried = this.carriedFor(id);
-      const sessionScenario =
-        session && session.file === file
-          ? (session.intent?.scenario ?? session.scenario?.file ?? null)
-          : null;
-      return {
-        file,
-        id,
-        scenario,
-        value:
-          scenario !== null &&
-          carried &&
-          carried.file === file &&
-          carried.scenario === scenario &&
-          carried.case !== undefined
-            ? carried.case
-            : scenario !== null && scenario === sessionScenario
-              ? (session?.intent?.case ?? session?.scenario?.case ?? null)
-              : null,
-      };
-    },
+    () => resolveCaseSource(this.selected(), this.session(), this.scenarioChoice(), this.carried),
     {
       equal: (a, b) =>
         a.file === b.file && a.id === b.id && a.scenario === b.scenario && a.value === b.value,
@@ -588,37 +395,14 @@ export class RunPage {
 
   /** パラメータ上書き。ファイル・セッション・シナリオ・ケース切替時に一致するセッションの intent から復元する。 */
   private readonly paramOverridesSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.id ?? null;
-      const scenario = this.scenarioChoice();
-      const scenarioCase = this.caseChoice();
-      const carried = this.carriedFor(id);
-      const sessionScenario =
-        session && session.file === file
-          ? (session.intent?.scenario ?? session.scenario?.file ?? null)
-          : null;
-      const sessionCase =
-        session && session.file === file
-          ? (session.intent?.case ?? session.scenario?.case ?? null)
-          : null;
-      const value: Readonly<Record<string, ScenarioParamValue>> =
-        scenario !== null &&
-        carried &&
-        carried.file === file &&
-        carried.scenario === scenario &&
-        (carried.case ?? null) === scenarioCase &&
-        carried.params !== undefined
-          ? { ...carried.params }
-          : scenario !== null &&
-              scenario === sessionScenario &&
-              scenarioCase === sessionCase &&
-              session?.intent?.params
-            ? { ...session.intent.params }
-            : {};
-      return { file, id, scenario, scenarioCase, value };
-    },
+    () =>
+      resolveParamOverridesSource(
+        this.selected(),
+        this.session(),
+        this.scenarioChoice(),
+        this.caseChoice(),
+        this.carried,
+      ),
     {
       equal: (a, b) =>
         a.file === b.file &&
@@ -687,36 +471,13 @@ export class RunPage {
   );
   /** 失敗後の追加記録（仮想時間 ms）。空欄で無効。 */
   private readonly recordAfterFailSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.id ?? null;
-      const scenario = this.scenarioChoice();
-      const carried = this.carriedFor(id);
-      const sessionScenario =
-        session && session.file === file
-          ? (session.intent?.scenario ?? session.scenario?.file ?? null)
-          : null;
-      const sessionTail =
-        scenario !== null && scenario === sessionScenario
-          ? session?.intent?.record_after_fail_ms
-          : undefined;
-      return {
-        file,
-        id,
-        scenario,
-        value:
-          scenario !== null &&
-          carried &&
-          carried.file === file &&
-          carried.scenario === scenario &&
-          carried.recordAfterFailMs !== undefined
-            ? carried.recordAfterFailMs
-            : sessionTail !== undefined
-              ? String(sessionTail)
-              : '',
-      };
-    },
+    () =>
+      resolveRecordAfterFailSource(
+        this.selected(),
+        this.session(),
+        this.scenarioChoice(),
+        this.carried,
+      ),
     {
       equal: (a, b) =>
         a.file === b.file && a.id === b.id && a.scenario === b.scenario && a.value === b.value,
@@ -733,33 +494,15 @@ export class RunPage {
     source: this.recordAfterFailSource,
     computation: () => false,
   });
-  protected readonly recordAfterFailInvalid = computed(() => {
-    const value = this.recordAfterFailMs().trim();
-    return (
-      value !== '' &&
-      (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > RECORD_AFTER_FAIL_MS_MAX)
-    );
-  });
+  protected readonly recordAfterFailInvalid = computed(() =>
+    isInvalidPositiveInt(this.recordAfterFailMs(), RECORD_AFTER_FAIL_MS_MAX),
+  );
   protected readonly sessionRecordAfterFailMs = computed<number | null>(
     () => this.session()?.intent?.record_after_fail_ms ?? null,
   );
   /** 追加で記録する信号（`<participant>.<variable>`）。既定は空（全信号の自動記録はしない）。 */
   private readonly recordedSignalsSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        id: session?.id ?? null,
-        names:
-          carried && carried.file === file && carried.record !== undefined
-            ? carried.record
-            : session && session.file === file && session.intent?.record
-              ? session.intent.record
-              : [],
-      };
-    },
+    () => resolveRecordedSignalsSource(this.selected(), this.session(), this.carried),
     {
       equal: (a, b) =>
         a.file === b.file &&
@@ -774,7 +517,7 @@ export class RunPage {
   >({
     source: this.recordedSignalsSource,
     computation: ({ names }) => new Set(names),
-    equal: (a, b) => a.size === b.size && [...a].every((name) => b.has(name)),
+    equal: sameStringSet,
   });
   protected readonly recordedSignalsList = computed(() => [...this.recordedSignals()].sort());
   protected readonly sessionRecordSignals = computed<readonly string[]>(
@@ -782,21 +525,7 @@ export class RunPage {
   );
   /** 仮想時刻付き ECU イベントを記録するか（既定はオフ。構成ファイル切替で初期化）。 */
   private readonly recordEventsSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        id: session?.id ?? null,
-        value:
-          carried && carried.file === file && carried.recordEvents !== undefined
-            ? carried.recordEvents
-            : session && session.file === file && session.intent?.record_events === true
-              ? true
-              : false,
-      };
-    },
+    () => resolveRecordEventsSource(this.selected(), this.session(), this.carried),
     {
       equal: (a, b) => a.file === b.file && a.id === b.id && a.value === b.value,
     },
@@ -813,21 +542,7 @@ export class RunPage {
   );
   /** 仮想時刻付き CAN フレームを記録するか（既定はオフ。構成ファイル切替で初期化）。 */
   private readonly recordCanSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const carried = this.carriedFor(session?.id ?? null);
-      return {
-        file,
-        id: session?.id ?? null,
-        value:
-          carried && carried.file === file && carried.recordCan !== undefined
-            ? carried.recordCan
-            : session && session.file === file && session.intent?.record_can === true
-              ? true
-              : false,
-      };
-    },
+    () => resolveRecordCanSource(this.selected(), this.session(), this.carried),
     {
       equal: (a, b) => a.file === b.file && a.id === b.id && a.value === b.value,
     },
@@ -843,35 +558,13 @@ export class RunPage {
     () => this.session()?.intent?.record_can === true,
   );
   private readonly afterScenarioSource = computed(
-    () => {
-      const file = this.selected();
-      const session = this.session();
-      const id = session?.id ?? null;
-      const scenario = this.scenarioChoice();
-      const carried = this.carriedFor(id);
-      const sessionScenario =
-        session && session.file === file
-          ? (session.intent?.scenario ?? session.scenario?.file ?? null)
-          : null;
-      const sessionAfter =
-        scenario !== null && scenario === sessionScenario
-          ? session?.intent?.after_scenario
-          : undefined;
-      return {
-        file,
-        id,
-        scenario,
-        value:
-          scenario !== null &&
-          carried &&
-          carried.file === file &&
-          (carried.afterScenario === 'stop' || carried.afterScenario === 'pause')
-            ? carried.afterScenario
-            : sessionAfter === 'stop' || sessionAfter === 'pause'
-              ? sessionAfter
-              : ('stop' as AfterScenario),
-      };
-    },
+    () =>
+      resolveAfterScenarioSource(
+        this.selected(),
+        this.session(),
+        this.scenarioChoice(),
+        this.carried,
+      ),
     {
       equal: (a, b) =>
         a.file === b.file && a.id === b.id && a.scenario === b.scenario && a.value === b.value,
@@ -920,47 +613,31 @@ export class RunPage {
    * - シナリオを選んだら止めて始めない（ランチャーは 2 つを一緒には受けない。チェックボックスも押せなくしてある）。
    */
   private readonly intent = computed<Intent>(
-    () => {
-      const variant = this.variantChoice();
-      const scenario = this.chosenScenario();
-      const scenarioCase = scenario !== null ? this.caseChoice() : null;
-      const overrides = this.paramOverrides();
-      const paramKeys = scenario !== null ? Object.keys(overrides).sort() : [];
-      const params: Record<string, ScenarioParamValue> | null =
-        paramKeys.length > 0 ? Object.fromEntries(paramKeys.map((k) => [k, overrides[k]!])) : null;
-      const pauseAfter =
-        scenario !== null && this.handoverSupported() && this.afterScenario() === 'pause';
-      const record = this.recordSignalsAvailable() ? this.recordedSignalsList() : [];
-      const recordAfterFail =
-        scenario !== null && this.recordAfterFailSupported() ? this.recordAfterFailMs().trim() : '';
-      const recordEvents = this.recordEventsAvailable() && this.recordEvents();
-      const recordCan = this.recordCanAvailable() && this.recordCan();
-      const speed = this.speed();
-      const paused = scenario === null && this.startPaused();
-      const connect = this.connectToSend();
-      const stopAt = pauseAfter ? '' : this.stopAt().trim();
-      return {
-        disable: [...this.disabled()].sort(),
+    () =>
+      buildRunIntent({
+        disabled: this.disabled(),
         manual: this.manualToSend(),
-        ...(variant !== null ? { variant } : {}),
-        ...(scenario !== null ? { scenario } : {}),
-        ...(scenarioCase !== null ? { case: scenarioCase } : {}),
-        ...(params !== null ? { params } : {}),
-        ...(pauseAfter ? { after_scenario: 'pause' as const } : {}),
-        ...(record.length > 0 ? { record } : {}),
-        ...(recordAfterFail !== '' && !this.recordAfterFailInvalid()
-          ? { record_after_fail_ms: Number(recordAfterFail) }
-          : {}),
-        ...(recordEvents ? { record_events: true } : {}),
-        ...(recordCan ? { record_can: true } : {}),
-        ...(speed !== null ? { speed } : {}),
-        ...(!pauseAfter && !this.stopAtInvalid() && stopAt !== ''
-          ? { stop_at_ms: Number(stopAt) }
-          : {}),
-        ...(paused ? { start_paused: true } : {}),
-        ...(connect !== null ? { connect } : {}),
-      };
-    },
+        variant: this.variantChoice(),
+        scenario: this.chosenScenario(),
+        scenarioCase: this.caseChoice(),
+        paramOverrides: this.paramOverrides(),
+        handoverSupported: this.handoverSupported(),
+        afterScenario: this.afterScenario(),
+        recordSignalsAvailable: this.recordSignalsAvailable(),
+        recordedSignals: this.recordedSignalsList(),
+        recordAfterFailSupported: this.recordAfterFailSupported(),
+        recordAfterFailMs: this.recordAfterFailMs(),
+        recordAfterFailInvalid: this.recordAfterFailInvalid(),
+        recordEventsAvailable: this.recordEventsAvailable(),
+        recordEvents: this.recordEvents(),
+        recordCanAvailable: this.recordCanAvailable(),
+        recordCan: this.recordCan(),
+        speed: this.speed(),
+        stopAt: this.stopAt(),
+        stopAtInvalid: this.stopAtInvalid(),
+        startPaused: this.startPaused(),
+        connect: this.connectToSend(),
+      }),
     { equal: sameIntent },
   );
 
@@ -1054,111 +731,40 @@ export class RunPage {
   );
 
   /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
-  protected readonly blockedBy = computed<string[]>(() => {
-    if (this.selected() === null) return [$localize`構成ファイルを選んでください。`];
-    if (this.speedInvalid()) {
-      return [$localize`速度の倍率が範囲の外です。`];
-    }
-    if (!this.pauseAfterScenario() && this.stopAtInvalid())
-      return [$localize`停止時刻は 1 から 1000000000000 までの整数にしてください。`];
-    if (
-      this.chosenScenario() !== null &&
-      this.recordAfterFailSupported() &&
-      this.recordAfterFailInvalid()
-    ) {
-      return [$localize`失敗後の追加記録は 1 から 600000 までの整数にしてください。`];
-    }
-    if (this.chosenScenario() !== null && this.paramInvalid()) {
-      return [$localize`パラメータの入力値を確認してください。`];
-    }
-    // 選んだシナリオを送れないうちは始めない（シナリオなしの実行が始まらないように）
-    const scenario = this.scenarioChoice();
-    if (scenario !== null && this.chosenScenario() === null) {
-      if (this.scenarios.error()) {
-        return [$localize`シナリオの一覧を読めないので、選んだシナリオで始められません。`];
-      }
-      if (!this.scenarios.hasValue() || this.scenarios.isLoading()) {
-        return [$localize`シナリオの一覧を読んでいます。`];
-      }
-      return [$localize`選んだシナリオ ${scenario}:file: が一覧にありません。選び直してください。`];
-    }
-    if (this.check.isLoading()) return [$localize`照合しています。`];
-    const error = this.check.error();
-    if (error) return [$localize`照合できませんでした: ${errorMessage(error)}:reason:`];
-    const check = this.shownCheck();
-    if (!check) return [$localize`照合の結果を待っています。`];
-    const guidance = checkSelectionGuidance(check);
-    if (guidance === 'variant') return [$localize`バリアントを選んでください。`];
-    if (guidance === 'case') return [$localize`シナリオのケースを選んでください。`];
-    if (check.result !== 'passed') {
-      const missing = check.scenario?.missing_params;
-      if (missing && missing.length > 0) {
-        return [
-          $localize`未指定の必須パラメータ（${missing.join(', ')}:names:）を入力してください。`,
-        ];
-      }
-      return [
-        $localize`照合で誤りが見つかりました（誤り ${check.errors}:count: 件）。直してから始めてください。`,
-      ];
-    }
-    return [];
-  });
+  protected readonly blockedBy = computed<string[]>(() =>
+    blockedByReasons({
+      selected: this.selected(),
+      speedInvalid: this.speedInvalid(),
+      pauseAfterScenario: this.pauseAfterScenario(),
+      stopAtInvalid: this.stopAtInvalid(),
+      chosenScenario: this.chosenScenario(),
+      recordAfterFailSupported: this.recordAfterFailSupported(),
+      recordAfterFailInvalid: this.recordAfterFailInvalid(),
+      paramInvalid: this.paramInvalid(),
+      scenarioChoice: this.scenarioChoice(),
+      scenariosError: this.scenarios.error(),
+      scenariosHasValue: this.scenarios.hasValue(),
+      scenariosIsLoading: this.scenarios.isLoading(),
+      checkIsLoading: this.check.isLoading(),
+      checkError: this.check.error(),
+      shownCheck: this.shownCheck(),
+    }),
+  );
 
-  protected readonly connectionText = computed(() => {
-    // 版が合わずにつながないときは、つなぎ直していない（理由は別の帯）
-    if (this.run.incompatible() !== null) return null;
-    const state = this.run.connectionState();
-    if (state !== 'open') {
-      switch (this.run.tryAgainReason()) {
-        case null:
-          break;
-        case 'too-many-connections':
-          return $localize`この GUI サーバーにつないでいる画面が多すぎます。使わないタブを閉じてください。間を置いてつなぎ直しています…`;
-        default:
-          return $localize`サーバーが混んでいて、接続を後回しにしました。間を置いてつなぎ直しています…`;
-      }
-    }
-    switch (state) {
-      case 'connecting':
-        return $localize`サーバーにつないでいます…`;
-      case 'closed':
-        return $localize`サーバーとの接続が切れました。つなぎ直しています…`;
-      default:
-        return null;
-    }
-  });
+  protected readonly connectionText = computed(() =>
+    connectionBannerText({
+      incompatible: this.run.incompatible(),
+      connectionState: this.run.connectionState(),
+      tryAgainReason: this.run.tryAgainReason(),
+    }),
+  );
 
   /**
    * サーバーの知らせを code ごとにまとめる（同じ code は数を出す）。最後に届いた文を見せる。画面がほかの場所で
    * 日本語で説明している知らせ（異常終了のカードの no-result、状態の帯の launcher-silent）は `explained` に分け、
    * 「詳細」の中にたたむ。
    */
-  protected readonly problemGroups = computed(() => {
-    const session = this.session();
-    if (!session) return { groups: [], explained: [], hidden: 0 };
-    const groups = new Map<string, { code: string; message: string; count: number }>();
-    for (const problem of session.problems) {
-      // ランチャーの標準エラーは、別のまとまり（stderr）で出す
-      if (problem.code === STDERR_CODE) continue;
-      const group = groups.get(problem.code);
-      if (group) {
-        group.count++;
-        group.message = problem.message;
-      } else {
-        groups.set(problem.code, { ...problem, count: 1 });
-      }
-    }
-    const all = [...groups.values()].slice(0, MAX_PROBLEM_GROUPS);
-    const explained = new Set(EXPLAINED_PROBLEMS);
-    if (session.result || isRunActive(session)) explained.delete('no-result');
-    return {
-      groups: all.filter((g) => !explained.has(g.code)),
-      explained: all.filter((g) => explained.has(g.code)),
-      hidden:
-        [...groups.values()].slice(MAX_PROBLEM_GROUPS).reduce((sum, g) => sum + g.count, 0) +
-        session.problemsOmitted,
-    };
-  });
+  protected readonly problemGroups = computed(() => groupSessionProblems(this.session()));
 
   /** ランチャーが標準エラーに書いた行（最初の行、落とした数、最後の行）。 */
   protected readonly stderr = computed(() => {
@@ -1189,18 +795,7 @@ export class RunPage {
   });
 
   /** 自分で起動した participant のうち、終わった後も残っているとランチャーがログで知らせたもの（名前から行へ）。 */
-  protected readonly manualStays = computed(() => {
-    const stays = new Map<string, string>();
-    const session = this.session();
-    if (!session?.result) return stays;
-    const manual = session.participants.filter((p) => p.manual).map((p) => p.name);
-    for (const log of session.logs) {
-      if (log.source !== LAUNCHER_SOURCE) continue;
-      const name = manual.find((n) => log.line.startsWith(n + MANUAL_STAYS));
-      if (name !== undefined) stays.set(name, log.line);
-    }
-    return stays;
-  });
+  protected readonly manualStays = computed(() => findManualStays(this.session()));
 
   /** ログで絞る出どころ（「ランチャーのログを見る」で選ぶ）。 */
   protected readonly logSource = signal(this.carried?.logSource ?? '');
@@ -1238,77 +833,11 @@ export class RunPage {
     // 画面の欄を pageIntent に書く（外につなぐ先は部品が書く）。走行中は書かない（部品は隠れていて、照合もしない）。
     // ページを離れたら消す（ほかのページや次の読み込みに残さない）。構成ファイルを替えたら、欄はそのファイルの選択に
     // 戻り、それを書く
-    const own = computed(
-      () => {
-        const {
-          disable,
-          manual,
-          variant,
-          scenario,
-          case: scenarioCase,
-          params,
-          after_scenario,
-          record,
-          record_after_fail_ms,
-          record_events,
-          record_can,
-          speed,
-          start_paused,
-          stop_at_ms,
-        } = this.intent();
-        return {
-          disable,
-          manual,
-          variant,
-          scenario,
-          case: scenarioCase,
-          params,
-          after_scenario,
-          record,
-          record_after_fail_ms,
-          record_events,
-          record_can,
-          speed,
-          start_paused,
-          stop_at_ms,
-        };
-      },
-      { equal: sameIntent },
-    );
+    const own = computed(() => ownPageIntent(this.intent()), { equal: sameIntent });
     effect(() => {
       if (!this.running()) pageIntent.update(own());
     });
-    inject(DestroyRef).onDestroy(() =>
-      pageIntent.update({
-        disable: undefined,
-        manual: undefined,
-        variant: undefined,
-        scenario: undefined,
-        case: undefined,
-        params: undefined,
-        after_scenario: undefined,
-        record: undefined,
-        record_after_fail_ms: undefined,
-        record_events: undefined,
-        record_can: undefined,
-        speed: undefined,
-        start_paused: undefined,
-        stop_at_ms: undefined,
-      }),
-    );
-  }
-
-  /** 持ち越した選択。持ち越したときと同じセッションの間だけ使う。 */
-  private carriedFor(session: string | null): RunChoices | null {
-    return this.carried && this.carried.session === session ? this.carried : null;
-  }
-
-  private carriedStopFor(session: string | null): RunChoices | null {
-    return this.carried &&
-      (this.carried.stopSession === undefined ? this.carried.session : this.carried.stopSession) ===
-        session
-      ? this.carried
-      : null;
+    inject(DestroyRef).onDestroy(() => pageIntent.update(CLEARED_PAGE_INTENT));
   }
 
   protected selectFile(file: string): void {
@@ -1357,8 +886,7 @@ export class RunPage {
   }
 
   protected caseDisabledReason(option: CaseOption): string | null {
-    if (!option.disabled || !option.only) return null;
-    return $localize`バリアント ${option.only.join(', ')}:variants: のみ対象`;
+    return caseDisabledReasonText(option);
   }
 
   /**
@@ -1369,26 +897,9 @@ export class RunPage {
   protected rerunSession(): void {
     const session = this.session();
     if (!session || !this.rerunAllowed()) return;
-    const intent: Intent = session.intent
-      ? { ...session.intent }
-      : this.fallbackSessionIntent(session);
+    const intent: Intent = session.intent ? { ...session.intent } : fallbackSessionIntent(session);
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     this.run.start(intent, session.file);
-  }
-
-  private fallbackSessionIntent(session: SessionView): Intent {
-    const variant = session.check?.variant ?? undefined;
-    const scenario = session.scenario?.file ?? undefined;
-    const scenarioCase = session.scenario?.case ?? undefined;
-    return {
-      disable: [...session.disable],
-      manual: [...session.manual],
-      ...(variant ? { variant } : {}),
-      ...(scenario ? { scenario } : {}),
-      ...(scenario && scenarioCase ? { case: scenarioCase } : {}),
-      ...(session.speed !== null ? { speed: session.speed } : {}),
-      ...(session.startPaused ? { start_paused: true } : {}),
-    };
   }
 
   /** 手動実行のタイムラインを別タブの時間の軸ページで開く URL。 */

@@ -12,7 +12,7 @@ import { ANSWER_TIMEOUT, SimulationTime } from './simulation-time';
 const ANSWER_MS = 1000;
 
 // 包みの試験: HttpClient（トークンつき）で送ること、状態が signal に写ること、失敗が最後の命令と組になること。
-// いつ押せるか、いつ待つのをやめるか、失敗をいつ消すか、は gui/client の試験（time.spec.ts、front.spec.ts）。
+// いつ押せるか、いつ待つのをやめるか、失敗をいつ消すか、は gui/client の試験（time.spec.ts、front-time.spec.ts）。
 // 失敗の文は labels.spec.ts。
 describe('SimulationTime', () => {
   let fake: FakeWebSockets;
