@@ -1,13 +1,13 @@
 """Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 4`).
 
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
-and `contracts.py` without starting a server, opening sockets, or probing the launcher:
+and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
-  - `gui/protocol/openapi.yaml`                        (all 17 `/api/*` HTTP endpoints)
-  - `gui/protocol/schemas/ws-server.schema.json`       (all 13 server -> client WebSocket frames)
-  - `gui/protocol/schemas/ws-client.schema.json`       (all 3 client -> server WebSocket frames)
-  - `gui/protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
-  - `gui/protocol/schemas/cli-json.schema.json`        (`vehicle-sil-gui --json` readiness message)
+  - `build/gui-protocol/openapi.yaml`                        (all 17 `/api/*` HTTP endpoints)
+  - `build/gui-protocol/schemas/ws-server.schema.json`       (all 13 server -> client WebSocket frames)
+  - `build/gui-protocol/schemas/ws-client.schema.json`       (all 3 client -> server WebSocket frames)
+  - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
+  - `build/gui-protocol/schemas/cli-json.schema.json`        (`vehicle-sil-gui --json` readiness message)
 
 Usage:
     python -m vehicle_sil_gui.openapi --write [--out DIR]
@@ -61,7 +61,7 @@ API_DESCRIPTION = (
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
     "asynchronous WebSocket execution, and `POST /api/time` `instance`+`run_id` targeting policy). "
-    "Companion Draft 2020-12 schemas live under `gui/protocol/schemas/` "
+    "Companion Draft 2020-12 schemas live under `schemas/` beside this document "
     "(`ws-server.schema.json`, `ws-client.schema.json`, `ws-command-event.schema.json`, and `cli-json.schema.json`)."
 )
 
@@ -134,8 +134,8 @@ PATH_PARAM_DESCRIPTIONS: dict[str, str] = {
 
 
 def default_protocol_dir() -> Path:
-    """Returns `<repo>/gui/protocol` for a repository checkout."""
-    return Path(__file__).resolve().parents[3] / "protocol"
+    """Returns `<repo>/build/gui-protocol` for a repository checkout."""
+    return Path(__file__).resolve().parents[4] / "build" / "gui-protocol"
 
 
 def _canonicalize_schema(node: Any) -> Any:
@@ -482,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         "--out",
         type=Path,
         default=None,
-        help="target protocol directory (default: gui/protocol in the repository)",
+        help="target protocol directory (default: build/gui-protocol in the repository)",
     )
     args = parser.parse_args(argv)
     if args.stdout is not None:

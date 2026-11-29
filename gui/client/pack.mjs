@@ -26,7 +26,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildElements } from './build-elements.mjs';
-import { buildTimelineEsm } from '../timeline/build.mjs';
+import { buildTimelineEsm, bundle as buildTimelineBundle } from '../timeline/build.mjs';
 
 const CLIENT = dirname(fileURLToPath(import.meta.url));
 const REPOSITORY = resolve(CLIENT, '../..');
@@ -454,8 +454,14 @@ async function main() {
   writeFileSync(join(frameworksDir, 'vue.d.ts'), VUE_DTS);
   writeFileSync(join(frameworksDir, 'svelte.d.ts'), SVELTE_DTS);
   mkdirSync(join(packageDir, 'timeline'));
-  for (const name of ['vehicle-sil-timeline.js', 'vehicle-sil-timeline.d.ts'])
-    cpSync(join(TIMELINE, name), join(packageDir, 'timeline', name));
+  writeFileSync(
+    join(packageDir, 'timeline', 'vehicle-sil-timeline.js'),
+    await buildTimelineBundle(),
+  );
+  cpSync(
+    join(TIMELINE, 'vehicle-sil-timeline.d.ts'),
+    join(packageDir, 'timeline', 'vehicle-sil-timeline.d.ts'),
+  );
   // Pure ES module bundle for @vehicle-sil/gui-client/timeline (no CommonJS / module.exports).
   await buildTimelineEsm(join(packageDir, 'timeline', 'vehicle-sil-timeline.mjs'));
 

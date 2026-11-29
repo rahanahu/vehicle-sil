@@ -647,7 +647,7 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         self.assertNotIn("-n", cmd)
         payload = json.loads(out)
         skipped_names = {entry["step"] for entry in payload.get("skipped", [])}
-        self.assertEqual(skipped_names, {"web", "example", "real"})
+        self.assertEqual(skipped_names, {"web", "contract", "example", "real"})
 
     def test_workers_option_overrides_default_xdist_behavior(self) -> None:
         # Explicit --workers 4 enables -n 4 even with -k (used by CI for test_real_).
@@ -732,10 +732,12 @@ class VerifyGuiFilteringTest(unittest.TestCase):
     def test_wait_until_quiet_skipped_for_sync_and_web(self) -> None:
         code, out, err, ran, waited = self._run_main(["--launcher", str(self.launcher)])
         self.assertEqual(code, 0, err + out)
-        self.assertEqual([name for name, _ in ran], ["sync", "server", "web", "example", "real"])
-        # Waits before server (index 1), example (index 3), real (index 4); NOT before sync (0) or web (2)
-        self.assertEqual(waited, ["before:1", "before:3", "before:4"])
+        self.assertEqual([name for name, _ in ran], ["sync", "server", "web", "contract", "example", "real"])
+        # Waits before server (index 1), example (index 4), real (index 5); NOT before sync (0), web (2), or contract (3)
+        self.assertEqual(waited, ["before:1", "before:4", "before:5"])
         self.assertEqual(self.last_env.get("VEHICLE_SIL_GUI_UV_NO_SYNC"), "1")
+        contract_cmd = dict(ran)["contract"]
+        self.assertEqual(contract_cmd, ["/fake/npm", "--prefix", "gui/web", "run", "test:protocol-contract"])
 
     def test_stale_launcher_prints_non_fatal_warning(self) -> None:
         fake_root = self.dir / "repo"

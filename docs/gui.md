@@ -34,7 +34,7 @@ Arrows point in the direction of the calls. The GUI is also an SDK for building 
 | Part | Location | Role |
 |---|---|---|
 | GUI server | `gui/server` (the command is `vehicle-sil-gui`) | Starts the launcher, provides the API, and serves the screens' static files. |
-| Server API | [gui/protocol](../gui/protocol/README.md) | Defines the HTTP and WebSocket shapes, the versioning and compatibility rules, and authentication, backed by offline OpenAPI 3.1 (`openapi.yaml`) and Draft 2020-12 WebSocket/CLI JSON Schemas (`schemas/*.schema.json`, also bundled in `protocol/` of the prebuilt tools archive). Usable from any language. |
+| Server API | [gui/protocol](../gui/protocol/README.md) | Defines the HTTP and WebSocket shapes, the versioning and compatibility rules, and authentication, backed by offline-generated OpenAPI 3.1 (`build/gui-protocol/openapi.yaml`) and Draft 2020-12 WebSocket/CLI JSON Schemas (`build/gui-protocol/schemas/*.schema.json`, also bundled in `protocol/` of the prebuilt tools archive). Usable from any language. |
 | Client library | [gui/client](../gui/client/README.md) (`@vehicle-sil/gui-client`) | A TypeScript library for the connection, run and time control, and ECU variables. It does not depend on any framework. `connect()` returns its front door: what a screen shows (`status`, `clock`, `controls`), the operations as Promises, and one variable at a time. |
 | Sample screens | `gui/web` (Angular) | A reference implementation built only on the 3 parts above. The GUI server serves it unless you give `--web`. |
 
@@ -552,7 +552,7 @@ When the launcher's `features` have `timeline`, the GUI server records the timel
 
 | Item | Details |
 |---|---|
-| Page | `timeline/` of the GUI server (`timeline.html`, `page.js` and `vehicle-sil-timeline.js` of `gui/timeline`; the tools archive has them inside the GUI). The link is `timeline/?src=/api/timeline/<run_id>&lang=<ja or en>`. The page is one element `<vehicle-sil-timeline>`, which you can also put on your own screen (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)"). |
+| Page | `timeline/` of the GUI server (`timeline.html`, `page.js` and `vehicle-sil-timeline.js` built into `build/gui-timeline/` by `npm run bundle:timeline` or `npm run build` in `gui/web`; the tools archive has them inside the GUI). The link is `timeline/?src=/api/timeline/<run_id>&lang=<ja or en>`. The page is one element `<vehicle-sil-timeline>`, which you can also put on your own screen (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)"). |
 | File | `GET api/timeline/<run_id>` (with the token, as every API request). By default the server keeps the files of the last 4 scenario runs (`--keep-runs N`, evicting older passing runs before failed ones), in a temporary directory of its own (`vehicle-sil-gui-timelines-*`), and removes them when it stops. If the file of a run is gone, the page says 404 `no-timeline`. |
 | Launcher without `timeline` | The server does not give `--timeline`, and the card has no link. |
 | Token | The link carries no token. The new tab starts with a copy of the GUI tab's `sessionStorage`, where the GUI keeps its token, and the page sends it with `Authorization: Bearer`. A page opened another way (a copied address, a bookmark, a link opened without an opener, such as with the middle button in some browsers) has no token and says so (HTTP 401). Open it with a left click on the link, or add `#token=<token>` from the address the server printed to the end of the page's address: the page reads it, removes it from the address and loads the file. |
@@ -1283,7 +1283,7 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 | A screen that the GUI server serves (`--web`, custom panels) | `timeline/vehicle-sil-timeline.js` of the server (served without the token, as the screen's files) |
 | Prebuilt tools | `client/vehicle-sil-timeline.js`, with its types `client/vehicle-sil-timeline.d.ts` |
 | The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; it defines the element and exports nothing) |
-| Repository | `gui/timeline/vehicle-sil-timeline.js` and `.d.ts`. The smallest page is `gui/timeline/example.html` |
+| Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
 - The run of a GUI server: `src` is `/` and `scenario.timeline_url` of the session summary (`timelineUrl` in the library). Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it sets `src` and `hidden` of the element from the run's scenario and leaves the other attributes to you.
 - Token: the element sends its `token` property, else the token that the GUI's screens keep in the tab (`takeToken` of the library keeps it there), with `Authorization: Bearer`. Without a token the server answers 401, and the element says so.
@@ -1527,7 +1527,7 @@ Directories and tests for developing the GUI itself.
 | Library tests | The `client` stage of `verify-web.py` |
 | Bundling the library into one file | The `bundle` stage of `verify-web.py` |
 | Package | The `package` stage of `verify-web.py` |
-| Unit tests of the timeline page and element `gui/timeline`, and whether `vehicle-sil-timeline.js` is what its sources make | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). After changing `gui/timeline/src/` or `timeline.css`, run `npm run bundle:timeline` in `gui/web` |
+| Build and unit tests of the timeline page and element `gui/timeline` (`build/gui-timeline/`) | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). `npm run bundle:timeline` (also run by `npm run build` and `npm run test:timeline`) writes `build/gui-timeline/` and `gui/timeline/src/styles.ts` |
 | Serving the screen template `examples/gui_starter` with `--web` and running it in a browser | The end-to-end test `starter.spec.ts` |
 
 The server tests wait for what should happen with `wait_until` and `Socket.until` in `conftest.py`. Any other wait limit you write goes through `scaled(seconds)`. All of them are multiplied by the environment variable `VEHICLE_SIL_TEST_TIMEOUT_SCALE` (for the rules, see "Timeouts and the scale factor" under "Test names and how to run tests" in [code-map-testing.md](code-map-testing.md#timeouts-and-the-scale-factor)).

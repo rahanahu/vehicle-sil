@@ -23,7 +23,7 @@ export default {
           root: web,
           dir: client,
           include: ['src/**/*.spec.ts'],
-          exclude: ['src/elements/**'],
+          exclude: ['src/elements/**', 'src/protocol-contract.spec.ts'],
           environment: 'node',
           globals: true,
         },

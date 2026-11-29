@@ -1,18 +1,25 @@
-// Builds the <vehicle-sil-timeline> bundles from gui/timeline/src/ and gui/timeline/timeline.css using esbuild from
-// gui/web/node_modules (no extra dependencies).
+// Builds the <vehicle-sil-timeline> bundles and standalone page directory from gui/timeline/src/ and
+// gui/timeline/timeline.css using esbuild from gui/web/node_modules (no extra dependencies).
 //
-//   node gui/timeline/build.mjs            (npm run bundle:timeline in gui/web; updates src/styles.ts and vehicle-sil-timeline.js)
-//   node gui/timeline/build.mjs --check    (exit 1 when src/styles.ts or vehicle-sil-timeline.js is out of date)
+//   node gui/timeline/build.mjs            (npm run bundle:timeline in gui/web; updates src/styles.ts and build/gui-timeline/)
+//   node gui/timeline/build.mjs --check    (exit 1 when src/styles.ts or build/gui-timeline/ is missing or out of date)
 //
-// `npm run test:timeline` runs tsc, `--check`, and the unit tests, so CI catches any stale bundle.
+// `npm run test:timeline` runs build.mjs, tsc, and the unit tests.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const OUT = path.join(HERE, 'vehicle-sil-timeline.js');
+export const OUT_DIR = path.resolve(HERE, '..', '..', 'build', 'gui-timeline');
+export const OUT = path.join(OUT_DIR, 'vehicle-sil-timeline.js');
 export const STYLES_OUT = path.join(HERE, 'src', 'styles.ts');
+export const PAGE_ASSETS = [
+  'timeline.html',
+  'page.js',
+  'example.html',
+  'vehicle-sil-timeline.d.ts',
+];
 const ENTRY = path.join(HERE, 'src', 'index.ts');
 const fromWeb = createRequire(path.join(HERE, '..', 'web', 'package.json'));
 
@@ -60,7 +67,7 @@ function virtualStylesPlugin(stylesCode) {
   };
 }
 
-/** Builds the standalone IIFE script (gui/timeline/vehicle-sil-timeline.js) in memory. */
+/** Builds the standalone IIFE script (build/gui-timeline/vehicle-sil-timeline.js) in memory. */
 export async function bundle() {
   const esbuild = fromWeb('esbuild');
   const stylesCode = buildStylesSource();
@@ -112,11 +119,16 @@ export async function buildTimelineEsm(outfile) {
 
 async function main(argv) {
   const check = argv.includes('--check');
-  if (argv.some((a) => a !== '--check')) {
-    console.error('usage: node gui/timeline/build.mjs [--check]');
+  const stylesOnly = argv.includes('--styles-only');
+  if (argv.some((a) => a !== '--check' && a !== '--styles-only') || (check && stylesOnly)) {
+    console.error('usage: node gui/timeline/build.mjs [--check | --styles-only]');
     process.exit(2);
   }
   const stylesMade = buildStylesSource();
+  if (stylesOnly) {
+    fs.writeFileSync(STYLES_OUT, stylesMade);
+    return;
+  }
   const made = await bundle();
   if (check) {
     let stylesHave = null;
@@ -131,18 +143,32 @@ async function main(argv) {
     } catch {
       // missing: reported below
     }
-    if (stylesHave !== stylesMade || have !== made) {
+    let assetsOk = true;
+    for (const name of PAGE_ASSETS) {
+      try {
+        const src = fs.readFileSync(path.join(HERE, name));
+        const dst = fs.readFileSync(path.join(OUT_DIR, name));
+        if (!src.equals(dst)) assetsOk = false;
+      } catch {
+        assetsOk = false;
+      }
+    }
+    if (stylesHave !== stylesMade || have !== made || !assetsOk) {
       console.error(
-        'build-timeline: FAILED: gui/timeline/vehicle-sil-timeline.js or src/styles.ts is out of date: ' +
-          'run `npm run bundle:timeline` in gui/web (node gui/timeline/build.mjs) and commit it',
+        'build-timeline: FAILED: build/gui-timeline/ or gui/timeline/src/styles.ts is missing or out of date: ' +
+          'run `npm run bundle:timeline` in gui/web (node gui/timeline/build.mjs)',
       );
       process.exit(1);
     }
-    console.log('build-timeline: vehicle-sil-timeline.js is up to date');
+    console.log('build-timeline: build/gui-timeline/ is up to date');
     return;
   }
+  fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.writeFileSync(STYLES_OUT, stylesMade);
   fs.writeFileSync(OUT, made);
+  for (const name of PAGE_ASSETS) {
+    fs.copyFileSync(path.join(HERE, name), path.join(OUT_DIR, name));
+  }
   console.log(`build-timeline: wrote ${path.relative(process.cwd(), OUT)}`);
 }
 

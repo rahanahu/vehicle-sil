@@ -57,13 +57,9 @@ test('the one file is what the sources make, gives the same functions and CSS, a
 });
 
 test('the scripts can be put inline in a page: no closing script tag, no comment opener', () => {
-  const files = [
-    ...listSrcFiles(),
-    path.join(TIMELINE_DIR, 'page.js'),
-    path.join(TIMELINE_DIR, 'vehicle-sil-timeline.js'),
-  ];
+  const files = [...listSrcFiles(), path.join(TIMELINE_DIR, 'page.js'), OUT];
   for (const file of files) {
-    const name = path.relative(TIMELINE_DIR, file);
+    const name = path.relative(REPO_ROOT, file);
     const source = fs.readFileSync(file, 'utf8');
     assert.doesNotMatch(source, /<\/script/i, name);
     assert.doesNotMatch(source, /<!--/, name);

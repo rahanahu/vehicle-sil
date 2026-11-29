@@ -9,6 +9,9 @@ Steps, in order:
           stopping, and the comparison of gui/protocol/examples); JUnit XML in build/logs/<tag>-server.xml
   web     scripts/verify-web.py --json: npm ci, format, lint, unit tests, build and e2e of gui/web and gui/client; its steps
           are listed under this one, with their logs
+  contract exports OpenAPI 3.1 and WebSocket/CLI JSON Schemas into build/gui-protocol/ via
+           `python -m vehicle_sil_gui.openapi --write` and runs `npm --prefix gui/web run test:protocol-contract`
+           to verify gui/client builders and readers against the generated schemas; not with --skip-web or -k
   example the example clients in examples/gui_client (Node 22 or later) against the GUI server and the stand-in
           launcher: run.mjs (plain JavaScript, no library) and run-with-library.mjs (the bundled client library from
           the web step): a run that passes, runs that fail, a refused token; and variables.mjs (the library again:
@@ -68,6 +71,7 @@ ANSI = verify_common.ANSI
 ERROR_LINES = {
     "sync": re.compile(r"error|lockfile|needs to be updated", re.IGNORECASE),
     "server": re.compile(r"^(FAILED|ERROR) |^E\s+|Error:|^\S+\.py:\d+: "),
+    "contract": re.compile(r"\bFAIL\b|×|AssertionError|Error:|Traceback|^\s+(Test Files|Tests)\s"),
     "example": re.compile(r"^(FAILED|ERROR) |^E\s+|Error:|^\S+\.py:\d+: "),
     "web": re.compile(r"."),
     "real": re.compile(r"✘|^\s+\d+\) |Error:|Timed out|\d+ (failed|flaky)"),
@@ -75,6 +79,7 @@ ERROR_LINES = {
 SUMMARY_LINES = {
     "sync": re.compile(r"^(Resolved|Audited|Installed|Checked) "),
     "server": re.compile(r"^=*\s*\d+ (passed|failed)|^\d+ (passed|failed)"),
+    "contract": re.compile(r"^\s+Tests\s+\d+"),
     "example": re.compile(r"^=*\s*\d+ (passed|failed|skipped)|^\d+ (passed|failed|skipped)"),
     "web": re.compile(r"$^"),
     "real": re.compile(r"^\s+\d+ passed"),
@@ -85,6 +90,7 @@ SUMMARY_LINES = {
 class Step:
     name: str
     command: list[str]
+    before: list[list[str]] = field(default_factory=list)
     ok: bool = True
     code: int = 0
     seconds: float = 0.0
@@ -150,20 +156,25 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
         env = {**env, "VEHICLE_SIL_PLAYWRIGHT_JUNIT": str(junit)}
     group = verify_common.process_group_kwargs()
     with open(log, "w", encoding="utf-8", errors="replace") as f:
-        f.write("$ " + " ".join(step.command) + "\n")
-        f.flush()
-        # The web step's JSON summary is read from stdout; its own logs have the details.
-        stdout = subprocess.PIPE if step.name == "web" else f
-        process = subprocess.Popen(step.command, cwd=ROOT, env=env, stdout=stdout, stderr=f,
-                                   stdin=subprocess.DEVNULL, **group)
-        try:
-            out = process.communicate()[0] if step.name == "web" else None
-            step.code = process.wait()
-        except BaseException:
-            stop_group(process)
-            raise
-        if out is not None:
-            f.write(out.decode("utf-8", "replace"))
+        commands = [*step.before, step.command]
+        out = None
+        for cmd in commands:
+            f.write("$ " + " ".join(cmd) + "\n")
+            f.flush()
+            # The web step's JSON summary is read from stdout; its own logs have the details.
+            stdout = subprocess.PIPE if step.name == "web" else f
+            process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=stdout, stderr=f,
+                                       stdin=subprocess.DEVNULL, **group)
+            try:
+                out = process.communicate()[0] if step.name == "web" else None
+                step.code = process.wait()
+            except BaseException:
+                stop_group(process)
+                raise
+            if out is not None:
+                f.write(out.decode("utf-8", "replace"))
+            if step.code != 0:
+                break
     step.seconds = time.monotonic() - start
     step.ok = step.code == 0
     if junit is not None and junit.is_file():
@@ -317,10 +328,19 @@ def main() -> int:
             die_usage("node is not on PATH: the example step runs examples/gui_client/run.mjs (Node 22 or later; "
                       "or pass --skip-web)")
     if skipped_web is None:
+        npm = shutil.which("npm")
+        if npm is None:
+            die_usage("npm is not on PATH: the web and contract steps run gui/web scripts (or pass --skip-web)")
         web = [sys.executable, str(ROOT / "scripts" / "verify-web.py"), "--json", "--tag", f"{args.tag}-web"]
         web += ["--skip-install"] * args.skip_install + ["--skip-e2e"] * args.skip_e2e + ["--e2e-dev"] * args.e2e_dev
         web += ["--no-wait"] if args.no_wait else ["--wait-limit", f"{args.wait_limit:g}"]
         steps.append(Step("web", web))
+        protocol_out = str(ROOT / "build" / "gui-protocol")
+        steps.append(Step(
+            "contract",
+            [npm, "--prefix", "gui/web", "run", "test:protocol-contract"],
+            before=[[uv, "run", uv_run_flag, "python", "-m", "vehicle_sil_gui.openapi", "--write", "--out", protocol_out]],
+        ))
     if skipped_example is None:  # after web: it uses the library bundled there
         steps.append(Step("example", [uv, "run", uv_run_flag, "pytest", example_tests, "-q", "-rs"]))
     skipped_real = None
@@ -361,7 +381,7 @@ def main() -> int:
     done: list[Step] = []
     try:
         for step in steps:
-            if step.name not in ("sync", "web") and not args.no_wait:
+            if step.name not in ("sync", "web", "contract") and not args.no_wait:
                 wait_until_quiet("verify-gui", args.wait_limit * 60)
             run_step(step, env, logs[step.name], real_junit if step.name == "real" else None)
             done.append(step)
@@ -390,7 +410,8 @@ def main() -> int:
 
     failed = [s for s in done if not s.ok]
     skipped = [(name, reason) for name, reason in (("server", skipped_server), ("web", skipped_web),
-                                                   ("example", skipped_example), ("real", skipped_real))
+                                                   ("contract", skipped_web), ("example", skipped_example),
+                                                   ("real", skipped_real))
                if reason is not None]
     if not failed and not args.json:
         for name, reason in skipped:

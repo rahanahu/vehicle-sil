@@ -137,7 +137,7 @@ What to update together when you add a waveform:
 - The function in `signal/waveform.hpp`
 - The implementation in `scenario_shapes.cpp`
 - `read_wave_of()` in `scenario_waves.cpp` (keys, types, ranges, comparison with the step size)
-- `definitions.wave` in `schema/scenario.schema.json` (and the copy in `template/schema`)
+- `definitions.wave` in `schema/scenario.schema.json` (run `python3 tests/schema/test_schemas.py --sync` to sync `schema/scenario-template.schema.json`)
 - `WAVE_SHAPES_WITH_KEYS` and the samples in `tests/schema/test_schemas.py`
 - The waveform table in [scenario.md](scenario.md)
 
@@ -178,8 +178,8 @@ Where to change:
 | The findings `timeline-write` and `timeline-limit` | `run_assess.cpp` |
 | The argument | `tools/launch/main.cpp` |
 | The element `<vehicle-sil-timeline>` that draws the file | `gui/timeline/src/` (non-DOM modules `types.ts`, `reader.ts`, `model.ts`, `layout.ts`, `bands.ts`, `events-can.ts`, `format.ts` and `i18n.ts` that the unit tests call; DOM and SVG drawing modules `context.ts`, `dom.ts`, `controls.ts`, `drawers.ts`, `summary-tables.ts`, `waveform-svg.ts` and `loader.ts`; and `element.ts` with `VehicleSilTimelineElement`, re-exported from `index.ts`). Its CSS is `gui/timeline/timeline.css` (embedded into `gui/timeline/src/styles.ts` by `build.mjs` and loaded in its shadow root; `hide`, `compact` and `theme` are read there) |
-| The one file that users load | `gui/timeline/vehicle-sil-timeline.js`, made by `gui/timeline/build.mjs` from `gui/timeline/src/` and `gui/timeline/timeline.css` (`npm run bundle:timeline` in `gui/web`, which also updates `gui/timeline/src/styles.ts`; `npm run test:timeline` fails when either is out of date). Its types: `gui/timeline/vehicle-sil-timeline.d.ts` (by hand: keep it in step with the class) |
-| The timeline page | `gui/timeline/timeline.html` and `page.js`: one element, and what the page adds (`?src=`, `?lang=`, `#token=`, a file dropped or chosen, a file embedded). The smallest page of a user: `gui/timeline/example.html` |
+| The one file that users load | `build/gui-timeline/vehicle-sil-timeline.js`, made by `gui/timeline/build.mjs` from `gui/timeline/src/` and `gui/timeline/timeline.css` (`npm run bundle:timeline`, also run by `npm run build` and `npm run test:timeline` in `gui/web`, which also generates `gui/timeline/src/styles.ts` and copies the standalone page files into `build/gui-timeline/`). Its types: `gui/timeline/vehicle-sil-timeline.d.ts` (by hand: keep it in step with the class) |
+| The timeline page | `gui/timeline/timeline.html` and `page.js` (copied alongside the bundle into `build/gui-timeline/` by `build.mjs`): one element, and what the page adds (`?src=`, `?lang=`, `#token=`, a file dropped or chosen, a file embedded). The smallest page of a user: `gui/timeline/example.html` |
 | The words (English and Japanese) | `gui/timeline/src/messages.ts`: every text the element and the page show, by key, in both languages (the unit tests check the keys; the lint refuses a string of words in `gui/timeline/src/` and `page.js`). The page says the element's `load.*` texts in its own words (`pageLoad.*`) through the element's `messages` property |
 | The GUI server: `--timeline` for a scenario run, the files it keeps, the page and the file it serves | `gui/server/src/vehicle_sil_gui/timelines.py`, and `_start()`, `_keep_timeline()`, `get_timeline()` (`GET /api/timeline/<run_id>`) and `get_timeline_page()` in `server.py` |
 | The **Timeline** link of the sample screen | `ScenarioPanel` and `timelinePageUrl()` in `gui/web/src/app/run/scenario-panel.ts` |

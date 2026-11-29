@@ -185,6 +185,7 @@ class PackageWindowsExportTest(unittest.TestCase):
             web=str(self.dir / "unused-web"),
             client=str(self.dir / "unused-client.mjs"),
             client_package=None,
+            timeline=str(self.dir / "unused-timeline.js"),
             out=str(self.dir / "dist"),
             jobs=1,
             cmake_arg=None,
@@ -778,13 +779,20 @@ class PackageVersionSyncTest(unittest.TestCase):
         self.assertIn("the tag is ", p.stderr)
 
     def test_tools_archive_bundles_all_offline_gui_protocol_specs(self) -> None:
-        protocol_dir = ROOT / "gui" / "protocol"
-        on_disk = {"openapi.yaml", *(f"schemas/{p.name}" for p in sorted((protocol_dir / "schemas").glob("*.json")))}
-        self.assertEqual(set(package_mod.PROTOCOL_SPECS), on_disk)
-        for rel in package_mod.PROTOCOL_SPECS:
-            self.assertTrue((protocol_dir / rel).is_file(), f"missing gui/protocol/{rel}")
+        import ast
+
+        openapi_src = ROOT / "gui" / "server" / "src" / "vehicle_sil_gui" / "openapi.py"
+        tree = ast.parse(openapi_src.read_text(encoding="utf-8"), filename=str(openapi_src))
+        targets = None
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "TARGETS":
+                targets = ast.literal_eval(node.value)
+                break
+        self.assertIsNotNone(targets, "TARGETS constant not found in openapi.py")
+        self.assertEqual(set(package_mod.PROTOCOL_SPECS), set(targets))
         self.assertIn("| `protocol/` |", package_mod.README)
         source = PACKAGE.read_text(encoding="utf-8")
+        self.assertIn('"vehicle_sil_gui.openapi"', source)
         self.assertIn('stage / "protocol" / rel', source)
         self.assertIn('f"protocol/{rel}" for rel in PROTOCOL_SPECS', source)
 
@@ -886,6 +894,11 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
         client_pkg.write_bytes(b"tgz")
 
+        timeline_dir = self.dir / f"timeline-{suffix}"
+        timeline_dir.mkdir(parents=True)
+        timeline = timeline_dir / "vehicle-sil-timeline.js"
+        timeline.write_text("// fake timeline bundle\n", encoding="utf-8")
+
         recorded: list[list[str]] = []
 
         def fake_run(step_self, command, cwd=None, env=None, check=True, capture=False, timeout=None):
@@ -902,9 +915,16 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     stdout = "grpcio-tools==1.85.1 \\\n    --hash=sha256:ddd\n"
             elif prog == "uv" and len(cmd) >= 2 and cmd[1] == "run":
                 out_idx = cmd.index("--out") + 1
-                gen_dir = Path(cmd[out_idx]) / "vehicle_sil" / "control" / "v1"
-                gen_dir.mkdir(parents=True, exist_ok=True)
-                (gen_dir / "control_pb2.py").write_text("# stub\n", encoding="utf-8")
+                if "vehicle_sil_gui.openapi" in cmd:
+                    proto_out = Path(cmd[out_idx])
+                    for rel in package_mod.PROTOCOL_SPECS:
+                        dst = proto_out / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_text(f"# generated {rel}\n", encoding="utf-8")
+                else:
+                    gen_dir = Path(cmd[out_idx]) / "vehicle_sil" / "control" / "v1"
+                    gen_dir.mkdir(parents=True, exist_ok=True)
+                    (gen_dir / "control_pb2.py").write_text("# stub\n", encoding="utf-8")
             elif prog == f"vehicle_sil_launch{exe}" and "version" in cmd:
                 stdout = f'{{"vehicle_sil": "{version}", "features": ["control-server"]}}\n'
             elif prog == "readelf":
@@ -926,6 +946,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             web=str(web),
             client=str(client),
             client_package=str(client_pkg),
+            timeline=str(timeline),
             out=str(self.dir / f"dist-{suffix}"),
             jobs=1,
             cmake_arg=None,
@@ -992,10 +1013,33 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             staged_cm.read_text(encoding="utf-8"),
             (ROOT / "schema" / "control-metrics.schema.json").read_text(encoding="utf-8"),
         )
-        self.assertFalse(
-            (ROOT / "template" / "schema" / "control-metrics.schema.json").exists(),
-            "control-metrics.schema.json is a launcher output schema and must not be in template/schema/",
+        self.assertNotIn(
+            "control-metrics.schema.json",
+            package_mod.TEMPLATE_SCHEMAS,
+            "control-metrics.schema.json is a launcher output schema and must not be in TEMPLATE_SCHEMAS",
         )
+        # Generated protocol specs and built timeline bundle are staged cleanly from build outputs.
+        self.assertTrue(
+            any("vehicle_sil_gui.openapi" in cmd and "--write" in cmd and "--out" in cmd for cmd in recorded),
+            recorded,
+        )
+        for rel in package_mod.PROTOCOL_SPECS:
+            self.assertTrue((stage / "protocol" / rel).is_file(), f"missing staged protocol/{rel}")
+        for staged_tl in (
+            stage / "python" / "vehicle_sil_gui" / "timeline" / "vehicle-sil-timeline.js",
+            stage / "client" / "vehicle-sil-timeline.js",
+        ):
+            self.assertEqual(staged_tl.read_text(encoding="utf-8"), "// fake timeline bundle\n")
+
+        # copy_template() stages all 5 canonical schemas without tracked template/schema/ copies.
+        staged_tpl = self.dir / "copied-template"
+        package_mod.copy_template(staged_tpl)
+        self.assertEqual(
+            {p.name for p in (staged_tpl / "schema").iterdir()},
+            set(package_mod.TEMPLATE_SCHEMAS),
+        )
+        for name, src in package_mod.TEMPLATE_SCHEMAS.items():
+            self.assertEqual((staged_tpl / "schema" / name).read_bytes(), src.read_bytes())
 
     def test_tools_prebuilt_windows_renders_cmd_python_commands(self) -> None:
         stage, _ = self._run_prebuilt_tools(windows=True)

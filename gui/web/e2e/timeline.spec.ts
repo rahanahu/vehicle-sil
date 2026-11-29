@@ -9,9 +9,10 @@ import { join } from 'node:path';
 import { REPOSITORY } from './support/gui-server';
 
 const ORIGIN = 'http://timeline.test';
-const PAGE = join(REPOSITORY, 'gui/timeline');
+const TIMELINE_SRC = join(REPOSITORY, 'gui/timeline');
+const PAGE = join(REPOSITORY, 'build/gui-timeline');
 const REFERENCES = join(REPOSITORY, 'tests/launch/timeline');
-const FIXTURES = join(PAGE, 'tests/fixtures');
+const FIXTURES = join(TIMELINE_SRC, 'tests/fixtures');
 /** The element that holds the data of a page that a tool made into one file. */
 const EMBEDDED = '<script type="application/json" id="timeline-data"></script>';
 /** The policy of the GUI server (gui/server/src/vehicle_sil_gui/server.py), which will serve the page too. */
@@ -51,7 +52,9 @@ async function serve(page: Page): Promise<string[]> {
     }
     const file = pathname.startsWith('/data/')
       ? join(REFERENCES, pathname.slice('/data/'.length))
-      : join(PAGE, pathname.slice(1));
+      : pathname.startsWith('/tests/fixtures/')
+        ? join(TIMELINE_SRC, pathname.slice(1))
+        : join(PAGE, pathname.slice(1));
     let body: Buffer;
     try {
       body = readFileSync(file);

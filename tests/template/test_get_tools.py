@@ -300,13 +300,22 @@ def test_schemas(tmp: Path) -> None:
     check(p.returncode == 1 and "--schema-dir" in p.stderr and "Traceback" not in p.stderr,
           f"schema/ cannot be written: exit code 1 and what to do, no traceback ({p.returncode}: {p.stderr})")
 
-    # What the tools archive must hold (package.py verify looks for these) covers every schema of the template, so
-    # that none of a project's copies stays at the old version.
-    template = {x.name for x in (ROOT / "template" / "schema").iterdir()}
+    # What the tools archive must hold (package.py verify looks for these) covers every schema staged for the
+    # template, so that none of a project's copies stays at the old version.
+    package = package_module()
+    template = set(package.TEMPLATE_SCHEMAS)
     packaged = set(re.findall(r'"schema/([a-z_-]+\.schema\.json)"', PACKAGE.read_text(encoding="utf-8")))
     check(template and template <= packaged,
-          f"every schema of template/schema is in the tools archive's schema/ (only in the template: "
+          f"every schema of TEMPLATE_SCHEMAS is in the tools archive's schema/ (only in the template: "
           f"{sorted(template - packaged)}): add it to the tools archive in scripts/package.py (tools and verify)")
+    staged = tmp / "staged-template"
+    package.copy_template(staged)
+    staged_names = {p.name for p in (staged / "schema").iterdir()} if (staged / "schema").is_dir() else set()
+    check(staged_names == template,
+          f"copy_template() stages exactly TEMPLATE_SCHEMAS ({sorted(staged_names)} != {sorted(template)})")
+    for name, source in package.TEMPLATE_SCHEMAS.items():
+        check((staged / "schema" / name).read_bytes() == source.read_bytes(),
+              f"copy_template() schema/{name} matches canonical source {source}")
 
 
 def package_module():
@@ -333,8 +342,10 @@ def test_timeline_page() -> None:
     check(set(package.TIMELINE_PAGE) == served,
           f"package.py's TIMELINE_PAGE {sorted(package.TIMELINE_PAGE)} is what the GUI server serves "
           f"({sorted(served)}): add the page's files to TIMELINE_PAGE in scripts/package.py")
-    missing = [name for name in package.TIMELINE_PAGE if not (ROOT / "gui" / "timeline" / name).is_file()]
-    check(not missing, f"gui/timeline has every file of TIMELINE_PAGE (missing: {missing})")
+    built_only = {"vehicle-sil-timeline.js"}
+    missing = [name for name in package.TIMELINE_PAGE if name not in built_only and not (ROOT / "gui" / "timeline" / name).is_file()]
+    check(not missing, f"gui/timeline has every source file of TIMELINE_PAGE (missing: {missing})")
+    check((ROOT / "gui" / "timeline" / "build.mjs").is_file(), "gui/timeline/build.mjs builds vehicle-sil-timeline.js")
 
 
 def test_version() -> None:

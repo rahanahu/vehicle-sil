@@ -247,15 +247,15 @@ What `launch_docs.integrate_ecus` (`tests/launch/integrate_ecus.cmake`) compares
 | `schema/scenario.schema.json` | Scenario |
 | `schema/scenario-template.schema.json` | Scenario template (`vehicle_sil_scenario_template: 1`) |
 | `schema/run-request.schema.json` | Request file of `check --request` and `run --request` (the code that reads it: `libs/launch/src/request/request_read.cpp`) |
-| `schema/timeline.schema.json` | The file that `run --timeline` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not in the template's `template/schema/` |
-| `schema/control-metrics.schema.json` | The file that `run --control-metrics` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not in the template's `template/schema/` |
+| `schema/timeline.schema.json` | The file that `run --timeline` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not staged into the template archive's `schema/` |
+| `schema/control-metrics.schema.json` | The file that `run --control-metrics` writes. It describes launcher output, for the tools that read it. It is in `schema/` of the tools archive, not staged into the template archive's `schema/` |
 | `gui/protocol/dashboard.schema.json` | Dashboard |
 
 The configuration file and scenario schemas are for completion and checking in editors; the launcher does not read them. The code that the launcher uses to read files is the configuration reader (`libs/config/src/config_reader.hpp` and `libs/config/src/config*.cpp`: `config.cpp`, `config_match.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp`) and the scenario's reader (`libs/scenario/src/scenario_reader.hpp` and the files it names).
 
 | Where the copies are | Details |
 |---|---|
-| `template/schema/` | Copies of the configuration, scenario, scenario template, request file and dashboard schemas |
+| `schema/` in the template archive | Staged automatically by `copy_template()` in `scripts/package.py` (`TEMPLATE_SCHEMAS`: configuration, scenario, scenario template, request file and dashboard schemas; no duplicate copies are tracked under `template/schema/`) |
 | `schema/` in the tools archive | The same schemas, `timeline.schema.json`, and `control-metrics.schema.json` (`template/get_tools.py` copies all of them to the project's `schema/`) |
 | Build directory | Copied at configure time when the examples are built (top-level `CMakeLists.txt`) |
 
@@ -270,7 +270,7 @@ What `test_schemas.py` checks:
 - Passing and failing samples are run through both the schemas and `check`
 - The keys of each mapping, the network kinds and the step kinds are the same as those that the launcher's error messages list
 - The keys are in the tables of the documentation
-- The template's copies are identical
+- `template/schema/` holds no tracked copies and `scripts/package.py`'s `TEMPLATE_SCHEMAS` covers every template YAML modeline target from its canonical source
 - Line 1 of the example and template YAML files points to a schema
 - A schema copy exists where line 1 of an example copied to the build directory points
 - The reference timeline files (`tests/launch/timeline/`), the fixtures of the timeline page (`gui/timeline/tests/fixtures/`) and the timeline file of an example run pass the timeline schema, and malformed files fail it
@@ -341,7 +341,7 @@ Where to change:
 
 Code and files to update:
 
-- `schema/run-request.schema.json` and its copy `template/schema/run-request.schema.json` (`schema.files_and_launcher` compares the keys with the launcher)
+- `schema/run-request.schema.json` (`schema.files_and_launcher` compares the keys with the launcher)
 - The fields that the GUI server validates and turns into a request file (`REQUEST_FIELDS`, `RunRequest` and `CheckTextRequest` in `gui/server/src/vehicle_sil_gui/contracts/`, `ConfigService.build_intent()` in `gui/server/src/vehicle_sil_gui/config_service.py`, and `request_text()` in `python/vehicle_sil_control/protocol.py`; see [the GUI map](code-map-gui.md#launcher-request-and-targets))
 
 Documentation to update:
@@ -361,11 +361,10 @@ Where to change:
 
 Code and files to update:
 
-- `schema/simulation.schema.json`, `schema/scenario.schema.json`: give every key a `description`. Editors show it as the description of the key.
-- The template's copies: `cp schema/*.schema.json template/schema/` (the dashboard schema comes from `gui/protocol/dashboard.schema.json`)
+- `schema/simulation.schema.json`, `schema/scenario.schema.json` (and `python3 tests/schema/test_schemas.py --sync` to sync `schema/scenario-template.schema.json`): give every key a `description`. Editors show it as the description of the key. (`scripts/package.py` stages the template archive's `schema/` directly from these canonical files and `gui/protocol/dashboard.schema.json`.)
 - The lists that the unknown-key error messages use (`k...Keys` at the top of `libs/config/src/config*.cpp` — `config.cpp`, `config_networks.cpp`, `config_participants.cpp`, `config_variables.cpp`, `config_variants.cpp`, `config_j1939.cpp` — and `libs/scenario/src/scenario_reader.hpp`)
 - The samples in `tests/schema/test_schemas.py` (`CONFIG_SAMPLES`, `SCENARIO_SAMPLES`)
-- For a key of the request file: `schema/run-request.schema.json` and its copy, `kKeys` in `request_read.cpp`, `REQUEST_SAMPLES`, the table of the keys in `docs/simulation-run.md`, and how `with_request_file()` lays an argument over it
+- For a key of the request file: `schema/run-request.schema.json`, `kKeys` in `request_read.cpp`, `REQUEST_SAMPLES`, the table of the keys in `docs/simulation-run.md`, and how `with_request_file()` lays an argument over it
 
 How the key branches relate to the lists:
 
