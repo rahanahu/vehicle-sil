@@ -53,11 +53,19 @@ npm run build</pre>
 """
 
 
+def candidates() -> tuple[Path, ...]:
+    """Where the screen is looked for: packaged with this module (vehicle_sil_gui/web), else the build of the
+    repository (gui/web/dist/browser), when this module runs from the repository's source tree."""
+    here = Path(__file__).resolve().parent
+    if len(here.parents) > 2:
+        return here / "web", here.parents[2] / "web" / "dist" / "browser"
+    return (here / "web",)
+
+
 def find_web_dir() -> Path | None:
     """The screen packaged with this module (vehicle_sil_gui/web), else the build of the repository
     (gui/web/dist/browser), when this module runs from the repository's source tree."""
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "web", here.parents[2] / "web" / "dist" / "browser"):
+    for candidate in candidates():
         if (candidate / "index.html").is_file():
             return candidate
     return None
