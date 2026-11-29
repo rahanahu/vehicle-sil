@@ -14,6 +14,12 @@ add_library(vehicle_sil_config STATIC
   src/check_rules.cpp
   src/compare_commands.cpp
   src/config.cpp
+  src/config_j1939.cpp
+  src/config_match.cpp
+  src/config_networks.cpp
+  src/config_participants.cpp
+  src/config_variables.cpp
+  src/config_variants.cpp
   src/connect.cpp
   src/describe_read.cpp
   src/seen_ecu.cpp
