@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "license": "MIT",
   "scripts": {
-    "build": "ng build"
+    "build": "node ../../timeline/build.mjs --styles-only && ng build"
   },
   "engines": {
     "node": "^24.15.0 || ^26.0.0"

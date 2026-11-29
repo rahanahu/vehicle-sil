@@ -814,6 +814,14 @@ PROTOCOL_SPECS = (
     "schemas/ws-command-event.schema.json",
     "schemas/cli-json.schema.json",
 )
+# Canonical schemas copied into schema/ of the project template archive (and during `package.py verify`).
+TEMPLATE_SCHEMAS: dict[str, Path] = {
+    "simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
+    "scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
+    "scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
+    "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
+    "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
+}
 
 
 def built_with(build: Path) -> str | None:
@@ -838,6 +846,7 @@ def tools_command(args: argparse.Namespace) -> int:
     web = Path(args.web).resolve()
     client = Path(args.client).resolve()
     client_package = Path(args.client_package).resolve() if args.client_package else client_package_path(version)
+    timeline = Path(args.timeline).resolve()
     out = Path(args.out).resolve()
     stage_root = build / "stage"
     stage = stage_root / top
@@ -882,6 +891,10 @@ def tools_command(args: argparse.Namespace) -> int:
             raise Usage(f"the client library's npm package {client_package_path(version).name} is missing ({client_package}):"
                         " make it with scripts/verify-web.py --skip-e2e (or in gui/web: npm run pack:client), or name it"
                         " with --client-package")
+        if not timeline.is_file():
+            raise Usage(f"the bundled timeline element ({timeline}) is missing: build it with "
+                        "scripts/verify-web.py --skip-e2e (or in gui/web: npm ci, npm run bundle:timeline), "
+                        "or name it with --timeline")
         if not web_licenses.is_file():
             raise Usage(f"{web_licenses} is missing: the screen's build writes the licenses of the packages it bundles "
                         "there (Angular's extractLicenses); build the screen again")
@@ -925,9 +938,11 @@ def tools_command(args: argparse.Namespace) -> int:
                *([] if WINDOWS else [SOCKETCAN_BRIDGE]), "--parallel", str(args.jobs)])
 
     python_dir = build / "python"
+    protocol_dir = build / "protocol"
 
     def python_step(s: Step) -> None:
         shutil.rmtree(python_dir, ignore_errors=True)
+        shutil.rmtree(protocol_dir, ignore_errors=True)
         python_dir.mkdir(parents=True)
         # What the GUI server and the client need, with gRPC; then what the stubs are made with.
         export = ["uv", "export", "--frozen", "--no-dev", "--no-emit-workspace", "--no-header", "--quiet"]
@@ -951,6 +966,10 @@ def tools_command(args: argparse.Namespace) -> int:
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *UV_MANAGED, "--python", python_versions(),
                "--with-requirements", build / "generator-requirements.txt", "python", "-P", "-m", "vehicle_sil_control.generate",
                "--out", python_dir / "_generated"], cwd=build, env=env)
+        gui_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT / "gui" / "server" / "src"), str(ROOT / "python")]))
+        s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *UV_MANAGED, "--python", python_versions(),
+               "--with-requirements", python_dir / "requirements.txt", "python", "-P", "-m", "vehicle_sil_gui.openapi",
+               "--write", "--out", protocol_dir], cwd=build, env=gui_env)
         s.notes.append(f"{requirements.count('==')} GUI packages, {control_requirements.count('==')} control packages pinned")
 
     def stage_step(s: Step) -> None:
@@ -992,7 +1011,8 @@ def tools_command(args: argparse.Namespace) -> int:
             shutil.copy2(bundle, py / "vehicle_sil_gui" / "client" / name)
         (py / "vehicle_sil_gui" / "timeline").mkdir()
         for name in TIMELINE_PAGE:
-            shutil.copy2(ROOT / "gui" / "timeline" / name, py / "vehicle_sil_gui" / "timeline" / name)
+            src = timeline if name == "vehicle-sil-timeline.js" else ROOT / "gui" / "timeline" / name
+            shutil.copy2(src, py / "vehicle_sil_gui" / "timeline" / name)
         copy_tree(ROOT / "python" / "vehicle_sil_control", py / "vehicle_sil_control")
         shutil.copytree(python_dir / "_generated", py / "vehicle_sil_control" / "_generated")
         shutil.copy2(python_dir / "requirements.txt", py / "requirements.txt")
@@ -1002,7 +1022,8 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.copy2(bundles[1], stage / "client" / CLIENT_BUNDLES[1])
         shutil.copy2(client_package, stage / "client" / client_package.name)
         for name in TIMELINE_ELEMENT:
-            shutil.copy2(ROOT / "gui" / "timeline" / name, stage / "client" / name)
+            src = timeline if name == "vehicle-sil-timeline.js" else ROOT / "gui" / "timeline" / name
+            shutil.copy2(src, stage / "client" / name)
         shutil.copytree(ROOT / "examples" / "gui_starter", stage / "gui_starter",
                         ignore=shutil.ignore_patterns(".*"))
         (stage / "schema").mkdir()
@@ -1016,7 +1037,7 @@ def tools_command(args: argparse.Namespace) -> int:
         for rel in PROTOCOL_SPECS:
             dst = stage / "protocol" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / "gui" / "protocol" / rel, dst)
+            shutil.copy2(protocol_dir / rel, dst)
         shutil.copy2(ROOT / "LICENSE", stage)
         shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", stage)
         stage_licenses(s, build, stage / "licenses", web_licenses, bundled, args.allow_missing_licenses,
@@ -1374,8 +1395,12 @@ def stage_msys2_licenses(s: Step, into: Path, dlls: list[Path], allow_missing: b
 def copy_template(into: Path) -> None:
     def ignore(directory: str, entries: list[str]) -> list[str]:
         top = Path(directory).resolve() == (ROOT / "template").resolve()
-        return [e for e in entries if e == "__pycache__" or (top and e in ("build", "bin", "tools"))]
+        return [e for e in entries if e == "__pycache__" or (top and e in ("build", "bin", "tools", "schema"))]
     shutil.copytree(ROOT / "template", into, ignore=ignore)
+    schema_dir = into / "schema"
+    schema_dir.mkdir(parents=True, exist_ok=True)
+    for name, source in TEMPLATE_SCHEMAS.items():
+        shutil.copy2(source, schema_dir / name)
 
 
 def minimal_path() -> str:
@@ -1806,6 +1831,8 @@ def main() -> int:
     tools.add_argument("--client-package",
                        help="the client library's npm package (default: build/gui-client/vehicle-sil-gui-client-"
                             "<version>.tgz)")
+    tools.add_argument("--timeline", default=str(ROOT / "build" / "gui-timeline" / "vehicle-sil-timeline.js"),
+                       help="the bundled timeline element (default: build/gui-timeline/vehicle-sil-timeline.js)")
     tools.add_argument("--out", default=str(DIST), help="where the archive goes (default: build/dist)")
     tools.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="build jobs (default: the CPUs)")
     tools.add_argument("--cmake-arg", action="append", metavar="ARG", help="one more configure argument (repeatable)")

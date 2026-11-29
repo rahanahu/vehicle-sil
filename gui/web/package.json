@@ -5,13 +5,14 @@
   "license": "MIT",
   "scripts": {
     "ng": "ng",
-    "start": "ng serve",
-    "build": "ng build",
-    "build:workbench": "npm --prefix workbench run build",
-    "watch": "ng build --watch --configuration development",
-    "test": "ng test --watch=false && node --test e2e/support/timeouts.unit.mjs",
+    "start": "npm run bundle:timeline && ng serve",
+    "build": "npm run bundle:timeline && ng build",
+    "build:workbench": "npm run bundle:timeline && npm --prefix workbench run build",
+    "watch": "npm run bundle:timeline && ng build --watch --configuration development",
+    "test": "npm run bundle:timeline && ng test --watch=false && node --test e2e/support/timeouts.unit.mjs",
     "test:client": "tsc -p ../client && vitest run --config ../client/vitest.config.mjs",
-    "test:timeline": "tsc -p ../timeline && node ../timeline/build.mjs --check && node --test \"../timeline/tests/*.test.mjs\"",
+    "test:protocol-contract": "vitest run --config ../client/vitest.contract.config.mjs",
+    "test:timeline": "node ../timeline/build.mjs && tsc -p ../timeline --noEmit && node --test \"../timeline/tests/*.test.mjs\"",
     "bundle:timeline": "node ../timeline/build.mjs",
     "lint": "ng lint && eslint ../client ../timeline",
     "build:client": "node node_modules/esbuild/bin/esbuild ../client/src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --outfile=../../build/gui-client/vehicle-sil-gui-client.mjs && node ../client/build-elements.mjs ../../build/gui-client/vehicle-sil-gui-elements.mjs ./vehicle-sil-gui-client.mjs",
@@ -21,7 +22,7 @@
     "e2e:dev": "playwright test -c playwright.dev.config.ts",
     "e2e:real": "playwright test -c playwright.real.config.ts",
     "format:check": "prettier --check . ../client ../timeline",
-    "i18n:extract": "ng extract-i18n --format json --output-path ../../build/i18n"
+    "i18n:extract": "npm run bundle:timeline && ng extract-i18n --format json --output-path ../../build/i18n"
   },
   "engines": {
     "node": "^24.15.0 || ^26.0.0",

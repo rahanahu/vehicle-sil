@@ -31,17 +31,12 @@ from vehicle_sil_gui import __version__
 from vehicle_sil_gui.contracts import ErrorCode, HTTP_ERROR_CODES
 from vehicle_sil_gui.launcher import REQUIRED_FEATURES
 from vehicle_sil_gui.openapi import (ERROR_DESCRIPTIONS, TARGETS as OPENAPI_TARGETS,
-                                     check_all as check_openapi_drift)
+                                     check_all as check_openapi_drift, default_protocol_dir,
+                                     render_all as render_openapi_all, write_all as write_openapi_all)
 from vehicle_sil_gui.server import route_specs
 
 PROTOCOL_DIR = Path(__file__).resolve().parents[2] / "protocol"
 DIRECTORY = PROTOCOL_DIR / "examples"
-OPENAPI_PATH = PROTOCOL_DIR / "openapi.yaml"
-SCHEMAS_DIR = PROTOCOL_DIR / "schemas"
-WS_COMMAND_SCHEMA_PATH = SCHEMAS_DIR / "ws-command-event.schema.json"
-WS_SERVER_SCHEMA_PATH = SCHEMAS_DIR / "ws-server.schema.json"
-WS_CLIENT_SCHEMA_PATH = SCHEMAS_DIR / "ws-client.schema.json"
-CLI_JSON_SCHEMA_PATH = SCHEMAS_DIR / "cli-json.schema.json"
 TIMELINE_SCHEMA_PATH = REPOSITORY / "schema" / "timeline.schema.json"
 UPDATE = os.environ.get("UPDATE_PROTOCOL_EXAMPLES") == "1"
 POSIX = sys.platform != "win32"
@@ -247,12 +242,18 @@ _EXACT_STRIP_STREAM_SEQ_WS = frozenset({
 
 
 @lru_cache(maxsize=1)
+def _rendered_protocol() -> dict[str, str]:
+    return render_openapi_all()
+
+
+@lru_cache(maxsize=1)
 def _openapi_document() -> dict:
-    return yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
+    return yaml.safe_load(_rendered_protocol()["openapi.yaml"])
 
 
 @lru_cache(maxsize=1)
 def _contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
+    rendered = _rendered_protocol()
     openapi_doc = _openapi_document()
     uri = "urn:vehicle-sil:gui:openapi"
     registry = Registry().with_resource(uri, DRAFT202012.create_resource(openapi_doc))
@@ -270,16 +271,16 @@ def _contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
             {"$ref": f"{uri}#/components/schemas/RunTarget"}, registry=registry
         ),
         "WsCommandEvent": jsonschema.Draft202012Validator(
-            json.loads(WS_COMMAND_SCHEMA_PATH.read_text(encoding="utf-8"))
+            json.loads(rendered["schemas/ws-command-event.schema.json"])
         ),
         "WsServerMessage": jsonschema.Draft202012Validator(
-            json.loads(WS_SERVER_SCHEMA_PATH.read_text(encoding="utf-8"))
+            json.loads(rendered["schemas/ws-server.schema.json"])
         ),
         "WsClientMessage": jsonschema.Draft202012Validator(
-            json.loads(WS_CLIENT_SCHEMA_PATH.read_text(encoding="utf-8"))
+            json.loads(rendered["schemas/ws-client.schema.json"])
         ),
         "CliReadyMessage": jsonschema.Draft202012Validator(
-            json.loads(CLI_JSON_SCHEMA_PATH.read_text(encoding="utf-8"))
+            json.loads(rendered["schemas/cli-json.schema.json"])
         ),
         "Timeline": (
             lambda s: jsonschema.validators.validator_for(s)(s)
@@ -1606,17 +1607,21 @@ def test_protocol_v4_validators_catch_drift() -> None:
         _validate_protocol_v4_example("ws-pass", bad_pass)
 
 
-def test_openapi_and_schemas_have_no_drift() -> None:
-    """Committed gui/protocol/openapi.yaml and schemas/*.schema.json match offline generation byte-for-byte."""
-    problems = check_openapi_drift(PROTOCOL_DIR)
-    assert problems == [], "\n".join(problems)
-    assert set(OPENAPI_TARGETS) == {
+def test_openapi_and_schemas_have_no_drift(tmp_path: Path) -> None:
+    """Offline OpenAPI and JSON Schema export is deterministic and writes all expected targets."""
+    assert default_protocol_dir() == REPOSITORY / "build" / "gui-protocol"
+    rendered = render_openapi_all()
+    assert set(rendered) == set(OPENAPI_TARGETS) == {
         "openapi.yaml",
         "schemas/ws-server.schema.json",
         "schemas/ws-client.schema.json",
         "schemas/ws-command-event.schema.json",
         "schemas/cli-json.schema.json",
     }
+    written = write_openapi_all(tmp_path)
+    assert len(written) == len(OPENAPI_TARGETS)
+    problems = check_openapi_drift(tmp_path)
+    assert problems == [], "\n".join(problems)
 
 
 def test_error_tables_match_contracts_catalog() -> None:
@@ -1676,8 +1681,14 @@ def test_protocol_contract_schemas_are_valid() -> None:
     assert "bearerAuth" in openapi_doc["components"]["securitySchemes"]
     for schema_name, schema in openapi_doc["components"]["schemas"].items():
         jsonschema.Draft202012Validator.check_schema(schema)
-    for schema_path in (WS_SERVER_SCHEMA_PATH, WS_CLIENT_SCHEMA_PATH, WS_COMMAND_SCHEMA_PATH, CLI_JSON_SCHEMA_PATH):
-        jsonschema.Draft202012Validator.check_schema(json.loads(schema_path.read_text(encoding="utf-8")))
+    rendered = _rendered_protocol()
+    for rel in (
+        "schemas/ws-server.schema.json",
+        "schemas/ws-client.schema.json",
+        "schemas/ws-command-event.schema.json",
+        "schemas/cli-json.schema.json",
+    ):
+        jsonschema.Draft202012Validator.check_schema(json.loads(rendered[rel]))
 
 
 def test_protocol_contract_schemas_catch_drift() -> None:

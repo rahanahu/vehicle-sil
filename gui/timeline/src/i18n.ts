@@ -3,7 +3,6 @@ import type { MessageArgs, MessageEntry, MessagePart } from './messages.ts';
 import type { VehicleSilTimelineMessages } from '../vehicle-sil-timeline.d.ts';
 
 export type Translator = (key: string, args?: MessageArgs) => string;
-export type RawTranslator = (key: string, args?: MessageArgs) => string | MessagePart[];
 
 let defaultLanguage: string = 'en';
 
@@ -65,19 +64,6 @@ export function text(
 /** A text of messages.ts in the default standalone language (used by globalThis.VehicleSilTimeline). */
 export function t(key: string, args?: MessageArgs): string {
   return text(defaultLanguage, key, args, null) as string;
-}
-
-/** Creates an instance-bound translator for a specific element's language and custom messages. */
-export function makeTranslator(lang: string, more?: VehicleSilTimelineMessages | null): Translator {
-  return (key, args) => text(lang, key, args, more) as string;
-}
-
-/** Creates an instance-bound translator that preserves rich MessagePart[] entries (for fill()). */
-export function makeRawTranslator(
-  lang: string,
-  more?: VehicleSilTimelineMessages | null,
-): RawTranslator {
-  return (key, args) => text(lang, key, args, more);
 }
 
 /** A step's or the scenario's status in the active language (an unknown one as the file writes it). */

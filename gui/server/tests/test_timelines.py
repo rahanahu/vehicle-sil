@@ -4,14 +4,18 @@ and the page (gui/timeline) served under timeline/ without a token."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
+import aiohttp
 import pytest
-from conftest import REPOSITORY, Client, gui_server, is_ended, is_synced, run_async, stop_server
+from aiohttp.test_utils import TestServer
+from conftest import CONFIGS, REPLAY, REPOSITORY, Client, free_port, gui_server, is_ended, is_synced, run_async, stop_server
 
-from vehicle_sil_gui.launcher import serve_run_command
-from vehicle_sil_gui.server import CSP
+from vehicle_sil_gui import timelines as timeline_files
+from vehicle_sil_gui.launcher import Launcher, serve_run_command
+from vehicle_sil_gui.server import CSP, GuiServer, Options
 from vehicle_sil_gui.timelines import KEPT, Timelines, api_path, find_page_dir, written_whole
 
 PASS, FAIL = "scenarios/throttle.yaml", "scenarios/fails.yaml"
@@ -293,35 +297,96 @@ def test_a_launcher_without_the_feature_is_given_no_timeline(tmp_path: Path) -> 
         run_async(talk, gui)
 
 
-def test_the_page_is_served_without_a_token_under_the_servers_checks(tmp_path: Path) -> None:
-    page = find_page_dir()
-    assert page == REPOSITORY / "gui" / "timeline"
-    with gui_server(tmp_path) as gui:
-        async def talk(c: Client) -> None:
-            for path, media, name in (("timeline/", "text/html", "timeline.html"),
-                                      ("timeline/timeline.html", "text/html", "timeline.html"),
-                                      ("timeline/vehicle-sil-timeline.js", "text/javascript",
+def _built_timeline_page(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "timeline.html").write_text("<!doctype html><vehicle-sil-timeline></vehicle-sil-timeline>\n", encoding="utf-8")
+    (directory / "vehicle-sil-timeline.js").write_text("window.VehicleSilTimeline = {};\n", encoding="utf-8")
+    (directory / "page.js").write_text("/* page */\n", encoding="utf-8")
+    (directory / "timeline.css").write_text(":host {}\n", encoding="utf-8")
+    return directory
+
+
+async def _fetch_page(server: TestServer, path: str, **headers) -> tuple[int, bytes, dict]:
+    async with aiohttp.ClientSession() as http:
+        url = server.make_url("/").with_path(path, encoded=True)
+        async with http.get(url, headers=headers, allow_redirects=False) as r:
+            return r.status, await r.read(), dict(r.headers)
+
+
+def _serving_timeline(page_dir: Path | None, monkeypatch) -> tuple[GuiServer, TestServer]:
+    monkeypatch.setattr(timeline_files, "find_page_dir", lambda: page_dir)
+    port = free_port()
+    server = GuiServer(Options(root=CONFIGS, launcher=Launcher(REPLAY), port=port, token="t"))
+    return server, TestServer(server.app(), host="127.0.0.1", port=port)
+
+
+def test_the_page_is_served_without_a_token_under_the_servers_checks(tmp_path: Path, monkeypatch) -> None:
+    page = _built_timeline_page(tmp_path / "gui-timeline")
+    _, ts = _serving_timeline(page, monkeypatch)
+
+    async def talk() -> None:
+        async with ts:
+            for path, media, name in (("/timeline/", "text/html", "timeline.html"),
+                                      ("/timeline/timeline.html", "text/html", "timeline.html"),
+                                      ("/timeline/vehicle-sil-timeline.js", "text/javascript",
                                        "vehicle-sil-timeline.js"),
-                                      ("timeline/page.js", "text/javascript", "page.js")):
-                status, body, headers = await get_raw(c, path, token=None)
+                                      ("/timeline/page.js", "text/javascript", "page.js")):
+                status, body, headers = await _fetch_page(ts, path)
                 assert status == 200, (path, body[:200])
                 assert body == (page / name).read_bytes()
                 assert headers["Content-Type"].startswith(media)
                 assert headers["Content-Security-Policy"] == CSP and headers["X-Content-Type-Options"] == "nosniff"
-            status, _, headers = await get_raw(c, "timeline", token=None)
+            status, _, headers = await _fetch_page(ts, "/timeline")
             assert status == 308 and headers["Location"] == "/timeline/"
             # The page's query (the file and the language) goes along
-            status, _, headers = await get_raw(c, "timeline?src=/api/timeline/inst-3&lang=ja", token=None)
-            assert status == 308 and headers["Location"] == "/timeline/?src=/api/timeline/inst-3&lang=ja"
+            async with aiohttp.ClientSession() as http:
+                async with http.get(ts.make_url("/timeline?src=/api/timeline/inst-3&lang=ja"), allow_redirects=False) as r:
+                    assert r.status == 308 and r.headers["Location"] == "/timeline/?src=/api/timeline/inst-3&lang=ja"
             # The sources of the one file, and the files to work on it, are not served
-            for path in ("timeline/eslint.config.js", "timeline/tests/viewer.test.js", "timeline/..%2Fweb",
-                         "timeline/x.js", "timeline/viewer.js", "timeline/messages.js", "timeline/bundle.js",
-                         "timeline/timeline.css"):
-                status, body, _ = await get_raw(c, path, token=None)
+            for path in ("/timeline/eslint.config.js", "/timeline/tests/viewer.test.js", "/timeline/..%2Fweb",
+                         "/timeline/x.js", "/timeline/viewer.js", "/timeline/messages.js", "/timeline/bundle.js",
+                         "/timeline/timeline.css"):
+                status, body, _ = await _fetch_page(ts, path)
                 assert status == 404, (path, body[:200])
-            status, body, _ = await get_raw(c, "timeline/", token=None, host="localhost:1")
+            status, body, _ = await _fetch_page(ts, "/timeline/", Host="localhost:1")
             assert status == 403 and json.loads(body)["error"]["code"] == "forbidden-host"
-        run_async(talk, gui)
+
+    asyncio.run(talk())
+
+
+def test_missing_timeline_build_returns_hint_without_leaking_paths_and_picks_up_lazily(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    packaged, built_dir = timeline_files.candidates()
+    assert packaged.name == "timeline"
+    assert built_dir == REPOSITORY / "build" / "gui-timeline"
+
+    _, ts = _serving_timeline(None, monkeypatch)
+
+    async def talk() -> None:
+        async with ts:
+            # Unknown names under /timeline/ return 404 without logging the missing-build warning.
+            status, _, _ = await _fetch_page(ts, "/timeline/unknown.js")
+            assert status == 404 and caplog.records == []
+
+            for path in ("/timeline/", "/timeline/vehicle-sil-timeline.js"):
+                status, body, _ = await _fetch_page(ts, path)
+                err = json.loads(body)["error"]
+                assert status == 404 and err["code"] == "not-found"
+                assert timeline_files.BUILD_COMMAND in err["message"] and "gui/web" in err["message"]
+                assert "tools archive" in err["message"]
+                for candidate in timeline_files.candidates():
+                    assert str(candidate) not in err["message"], err
+                    assert str(candidate) in timeline_files.missing_message(where=True)
+            assert [r.getMessage() for r in caplog.records] == [timeline_files.missing_message(where=True)]
+
+            # Once built after the server started, requests pick it up lazily.
+            page = _built_timeline_page(tmp_path / "gui-timeline")
+            monkeypatch.setattr(timeline_files, "find_page_dir", lambda: page)
+            status, body, _ = await _fetch_page(ts, "/timeline/vehicle-sil-timeline.js")
+            assert status == 200 and body == (page / "vehicle-sil-timeline.js").read_bytes()
+
+    asyncio.run(talk())
 
 
 # ---------------------------------------------------------------- without a server

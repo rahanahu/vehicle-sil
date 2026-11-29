@@ -5,6 +5,11 @@
 compile_commands.json
 __pycache__/
 /python/vehicle_sil_control/_generated/
+/template/schema/
+/gui/protocol/openapi.yaml
+/gui/protocol/schemas/
+/gui/timeline/src/styles.ts
+/gui/timeline/vehicle-sil-timeline.js
 
 # 画面（gui/web）
 /gui/web/node_modules/

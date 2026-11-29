@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from aiohttp import web
 from pydantic import ValidationError
 
-from . import client_files
+from . import client_files, timelines
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
 from .contracts import (AppResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
@@ -31,7 +31,7 @@ from .contracts import (AppResponse, CheckRequest, CheckResponse, ConfigGetRespo
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
 from .static import MAX_FILE_BYTES, NOT_BUILT, StaticFiles, TooLarge
-from .timelines import PAGE_FILES, find_page_dir, read_page_file
+from .timelines import PAGE_FILES, read_page_file
 from .ws_gateway import WsGateway, same_secret
 
 if TYPE_CHECKING:
@@ -296,7 +296,8 @@ class GuiServer:
         )
         self.runs.bind_hub(self.ws.hub, self.ws.wake_watches)
         self.static = StaticFiles(options.web_dir)
-        self.timeline_page = find_page_dir()
+        self.timeline_page = timelines.find_page_dir()
+        self._timeline_warned = False  # the timeline page is missing: said once on stderr, at the first request
         self.client_dir = client_files.find_dir()
         self._client_warned = False  # the files that vsil/ serves are missing: said once on stderr, at the first request
         port = options.port
@@ -525,7 +526,7 @@ class GuiServer:
                                                 "Cache-Control": "no-store"})
 
     async def get_timeline_page(self, request: web.Request) -> web.StreamResponse:
-        """The timeline viewer page (gui/timeline) under timeline/ (no token, as other screen assets)."""
+        """The timeline viewer page (build/gui-timeline or packaged) under timeline/ (no token, as other screen assets)."""
         if "name" not in request.match_info:
             query = request.query_string
             return web.Response(status=308, headers={"Location": "/timeline/" + (f"?{query}" if query else "")})
@@ -533,13 +534,22 @@ class GuiServer:
         if found is None:
             return error(404, "not-found", f"GET {request.path}: the timeline page has no such file")
         if self.timeline_page is None:
-            return error(404, "not-found", "the timeline page (gui/timeline) is not in this installation of the GUI "
-                                           "server: install the GUI from the tools archive, or run it from the "
-                                           "repository")
+            self.timeline_page = await asyncio.to_thread(timelines.find_page_dir)
+        if self.timeline_page is None:
+            self._warn_timeline_page(timelines.missing_message(where=True))
+            return error(404, "not-found", timelines.missing_message())
         body = await asyncio.to_thread(read_page_file, self.timeline_page, found[0])
         if body is None:
-            return error(404, "not-found", f"GET {request.path}: {found[0]} of the timeline page cannot be read")
+            message = (f"GET {request.path}: {found[0]} of the timeline page cannot be read: build it again with "
+                       f"`{timelines.BUILD_COMMAND}` in gui/web (in the tools archive: unpack it again)")
+            self._warn_timeline_page(message)
+            return error(404, "not-found", message)
         return web.Response(body=body, headers={"Content-Type": found[1]})
+
+    def _warn_timeline_page(self, message: str) -> None:
+        if not self._timeline_warned:
+            self._timeline_warned = True
+            log.warning("%s", message)
 
     async def get_client_file(self, request: web.Request) -> web.StreamResponse:
         """The client library and elements (client_files.FILES) under vsil/ (no token)."""

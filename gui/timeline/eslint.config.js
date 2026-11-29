@@ -75,11 +75,11 @@ const IN_DICTIONARY =
 const WORDS = '/[A-Za-z]{2,}\\s+[A-Za-z]{2,}/';
 const NO_TEXT = [
   {
-    selector: `Literal[value=${WORDS}]:not(Property[key.name='class'] > Literal):not(ExpressionStatement > Literal)`,
+    selector: `Literal[value=${WORDS}]:not(Property[key.name='class'] > Literal):not(Property[key.name='class'] > TSAsExpression > Literal):not(ExpressionStatement > Literal)`,
     message: IN_DICTIONARY,
   },
   {
-    selector: `TemplateElement[value.raw=${WORDS}]:not(Property[key.name='class'] > TemplateLiteral > TemplateElement)`,
+    selector: `TemplateElement[value.raw=${WORDS}]:not(Property[key.name='class'] > TemplateLiteral > TemplateElement):not(Property[key.name='class'] > TSAsExpression > TemplateLiteral > TemplateElement)`,
     message: IN_DICTIONARY,
   },
   {
@@ -87,7 +87,16 @@ const NO_TEXT = [
     message: IN_DICTIONARY,
   },
   {
+    selector:
+      'Property[key.name=/^(text|title)$/] > TSAsExpression > Literal[value=/[A-Za-z]{2,}/]',
+    message: IN_DICTIONARY,
+  },
+  {
     selector: "CallExpression[callee.name='h'] > Literal[value=/^[A-Z][a-z]/]",
+    message: IN_DICTIONARY,
+  },
+  {
+    selector: "CallExpression[callee.name='h'] > TSAsExpression > Literal[value=/^[A-Z][a-z]/]",
     message: IN_DICTIONARY,
   },
 ];

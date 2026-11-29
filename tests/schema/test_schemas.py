@@ -3,7 +3,7 @@
 launcher's readers say (libs/config/src/config.cpp, libs/scenario/src/scenario.cpp), no more.
 
     python tests/schema/test_schemas.py          (exit code 0 when every test passes)
-    python tests/schema/test_schemas.py --sync   (sync shared scenario definitions and template/schema copies)
+    python tests/schema/test_schemas.py --sync   (sync shared scenario definitions in schema/scenario-template.schema.json)
 
 Without the launcher (the files only):
   - the schemas are JSON Schemas, and every $ref in them leads somewhere;
@@ -12,7 +12,8 @@ Without the launcher (the files only):
     they say;
   - every key of the schemas is in the document of its file (docs/simulation-config.md, docs/scenario.md, and their
     Japanese pages in docs/ja/);
-  - the copies in template/schema/ are the files they are copies of, and the first line of each YAML file of examples/
+  - template/schema/ holds no tracked duplicate copies, scripts/package.py stages every template schema from its
+    canonical source, and the first line of each YAML file of examples/
     and template/ names the schema of its kind (# yaml-language-server: $schema=<relative path>);
   - the timeline files of tests/launch/timeline/ (what the scenario's engine writes for `run --timeline`) are valid
     for schema/timeline.schema.json, every key of that schema is described, and files with a mistake are not valid;
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import importlib.util
 import json
 import os
 import re
@@ -72,13 +74,13 @@ EXAMPLE_DIR = os.environ.get("VEHICLE_SIL_EXAMPLE_DIR", "")
 needs_launcher = unittest.skipUnless(
     LAUNCH, "VEHICLE_SIL_LAUNCH_EXE is not set: the comparison with the launcher is left out (CTest runs it)")
 
-# The copies a project made from the template has next to its YAML files.
-TEMPLATE_COPIES = {
-    "template/schema/simulation.schema.json": "schema/simulation.schema.json",
-    "template/schema/scenario.schema.json": "schema/scenario.schema.json",
-    "template/schema/scenario-template.schema.json": "schema/scenario-template.schema.json",
-    "template/schema/run-request.schema.json": "schema/run-request.schema.json",
-    "template/schema/dashboard.schema.json": "gui/protocol/dashboard.schema.json",
+# Canonical schema sources staged into schema/ of a project archive by scripts/package.py.
+TEMPLATE_SCHEMA_SOURCES = {
+    "simulation.schema.json": "schema/simulation.schema.json",
+    "scenario.schema.json": "schema/scenario.schema.json",
+    "scenario-template.schema.json": "schema/scenario-template.schema.json",
+    "run-request.schema.json": "schema/run-request.schema.json",
+    "dashboard.schema.json": "gui/protocol/dashboard.schema.json",
 }
 # Definitions in scenario-template.schema.json that intentionally keep template-specific wording/patterns
 # (templates allow relative '..' segments that do not escape the root scenario directory).
@@ -122,8 +124,8 @@ def sync_scenario_template_schema(scenario_schema: dict, template_schema: dict) 
 
 
 def sync_schemas(root: Path = ROOT) -> list[str]:
-    """Synchronize `schema/scenario-template.schema.json` from `schema/scenario.schema.json` and update every
-    copy listed in `TEMPLATE_COPIES`. Returns the relative POSIX paths of modified files."""
+    """Synchronize `schema/scenario-template.schema.json` from `schema/scenario.schema.json`.
+    Returns the relative POSIX paths of modified files."""
     updated: list[str] = []
     scenario_path = root / "schema" / "scenario.schema.json"
     template_path = root / "schema" / "scenario-template.schema.json"
@@ -134,14 +136,6 @@ def sync_schemas(root: Path = ROOT) -> list[str]:
     if template_path.read_text(encoding="utf-8") != rendered:
         template_path.write_text(rendered, encoding="utf-8", newline="\n")
         updated.append("schema/scenario-template.schema.json")
-    for copy_rel, source_rel in TEMPLATE_COPIES.items():
-        source_path = root / source_rel
-        copy_path = root / copy_rel
-        source_bytes = source_path.read_bytes()
-        if not copy_path.is_file() or copy_path.read_bytes() != source_bytes:
-            copy_path.parent.mkdir(parents=True, exist_ok=True)
-            copy_path.write_bytes(source_bytes)
-            updated.append(copy_rel)
     return updated
 # The schema of each kind of file, by the key that says the format version.
 KINDS = {
@@ -1154,18 +1148,16 @@ class SchemaFiles(unittest.TestCase):
     def test_sync_schemas_repairs_template_definitions_and_copies(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
-            for rel in {
+            for rel in (
                 "schema/scenario.schema.json",
                 "schema/scenario-template.schema.json",
-                *TEMPLATE_COPIES.values(),
-                *TEMPLATE_COPIES.keys(),
-            }:
+            ):
                 dst = tmp_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes((ROOT / rel).read_bytes())
 
             # Mutate a shared definition in scenario.schema.json and verify sync propagates it to
-            # scenario-template.schema.json and both template/schema/ copies.
+            # scenario-template.schema.json only (template/schema/ is staged by scripts/package.py).
             scen_path = tmp_root / "schema" / "scenario.schema.json"
             tpl_path = tmp_root / "schema" / "scenario-template.schema.json"
             updated_scen = json.loads(scen_path.read_text(encoding="utf-8"))
@@ -1173,19 +1165,10 @@ class SchemaFiles(unittest.TestCase):
             scen_path.write_text(json.dumps(updated_scen, indent=2) + "\n", encoding="utf-8", newline="\n")
 
             updated = sync_schemas(tmp_root)
-            self.assertIn("schema/scenario-template.schema.json", updated)
-            self.assertIn("template/schema/scenario-template.schema.json", updated)
-            self.assertIn("template/schema/scenario.schema.json", updated)
+            self.assertEqual(updated, ["schema/scenario-template.schema.json"])
             synced_tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
             self.assertEqual(synced_tpl["definitions"]["at_ms"]["description"], "updated at_ms description")
-            self.assertEqual(
-                (tmp_root / "template" / "schema" / "scenario-template.schema.json").read_bytes(),
-                tpl_path.read_bytes(),
-            )
-            self.assertEqual(
-                (tmp_root / "template" / "schema" / "scenario.schema.json").read_bytes(),
-                scen_path.read_bytes(),
-            )
+            self.assertFalse((tmp_root / "template" / "schema").exists())
             # Second sync is a no-op.
             self.assertEqual(sync_schemas(tmp_root), [])
 
@@ -1313,13 +1296,53 @@ class SchemaFiles(unittest.TestCase):
                         self.assertIn(key, words, f"{doc} does not name the key {key} ({where})")
 
     def test_the_copies_of_the_template_are_the_schemas(self):
-        for copy_path, source in TEMPLATE_COPIES.items():
-            self.assertTrue((ROOT / copy_path).is_file(),
-                            f"{copy_path} is missing: run `python3 tests/schema/test_schemas.py --sync`")
-            self.assertEqual((ROOT / copy_path).read_bytes(), (ROOT / source).read_bytes(),
-                             f"{copy_path} is not {source} any more: run `python3 tests/schema/test_schemas.py --sync`")
-        extra = {p.name for p in (ROOT / "template" / "schema").iterdir()} - {Path(c).name for c in TEMPLATE_COPIES}
-        self.assertEqual(extra, set(), "template/schema has files that are not copies of a schema")
+        # template/schema/ must not hold tracked duplicate copies in Git; scripts/package.py stages them.
+        git_ls = subprocess.run(
+            ["git", "ls-files", "template/schema"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if git_ls.returncode == 0:
+            tracked = [ln for ln in git_ls.stdout.splitlines() if ln.strip()]
+            self.assertEqual(tracked, [], f"template/schema must not hold tracked copies: {tracked}")
+
+        pkg_script = ROOT / "scripts" / "package.py"
+        spec = importlib.util.spec_from_file_location("vehicle_sil_test_package", pkg_script)
+        assert spec and spec.loader
+        pkg = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(pkg_script.parent))
+        try:
+            spec.loader.exec_module(pkg)
+        finally:
+            sys.path.remove(str(pkg_script.parent))
+
+        expected = {name: (ROOT / rel).resolve() for name, rel in TEMPLATE_SCHEMA_SOURCES.items()}
+        actual = {name: Path(src).resolve() for name, src in pkg.TEMPLATE_SCHEMAS.items()}
+        self.assertEqual(actual, expected)
+        for name, src in actual.items():
+            self.assertTrue(src.is_file(), f"canonical template schema source for {name} is missing: {src}")
+
+        # Every YAML modeline under template/ must resolve to a schema staged by TEMPLATE_SCHEMAS.
+        referenced: set[str] = set()
+        for path in yaml_files():
+            if not path.relative_to(ROOT).as_posix().startswith("template/"):
+                continue
+            first = path.read_text(encoding="utf-8").split("\n", 1)[0].rstrip("\r")
+            match = MODELINE.match(first)
+            if not match:
+                continue
+            target = (path.parent / match.group(1)).resolve()
+            rel = target.relative_to((ROOT / "template" / "schema").resolve())
+            self.assertEqual(len(rel.parts), 1, f"{path}: unexpected schema target {target}")
+            referenced.add(rel.name)
+        self.assertTrue(referenced, "expected at least one template YAML modeline referencing template/schema/")
+        self.assertTrue(
+            referenced <= set(actual),
+            f"scripts/package.py TEMPLATE_SCHEMAS is missing template YAML targets: {sorted(referenced - set(actual))}",
+        )
 
     def test_the_first_line_of_each_example_names_its_schema(self):
         seen = 0

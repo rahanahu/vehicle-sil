@@ -105,6 +105,7 @@ jobs:
           path: |
             gui/web/dist
             build/gui-client
+            build/gui-timeline
           retention-days: 7
 
   build-linux:

@@ -57,6 +57,7 @@ def build(root: Path, preset: str, example: bool = True, age_s: int = 0) -> Path
 
 def web(root: Path) -> None:
     touch(root / "gui" / "web" / "dist" / "browser" / "index.html")
+    touch(root / "build" / "gui-timeline" / "vehicle-sil-timeline.js")
 
 
 def probe(features: dict[str, list[str] | None]):
@@ -186,6 +187,13 @@ def test_everything_missing_is_said_at_once(root: Path) -> None:
     said = planned(root, {}, "--launcher", str(root / "no" / NAME), kind=run_gui.Usage)
     check(isinstance(said, str) and "--launcher " in said and "no such file" in said and "the screen is not built" in said,
           f"--launcher that is not there, and the screen ({said})")
+    # Screen built, but timeline bundle missing: still reports the build command hint.
+    touch(root / "gui" / "web" / "dist" / "browser" / "index.html")
+    said = planned(root, {"linux-gcc-control": ALL}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "run-gui: the timeline viewer is not built (build/gui-timeline/vehicle-sil-timeline.js is not there)" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing timeline bundle says how to build it ({said})")
     # uv alone has no command to type: no line about the directory, even from elsewhere.
     web(root)
     said = planned(root, {"linux-gcc-control": ALL}, uv=no_uv, cwd=root / "build", kind=run_gui.Missing)

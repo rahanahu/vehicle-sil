@@ -190,10 +190,12 @@ def bridge_dirs(launcher: Path) -> list[Path]:
 
 def find_web(root: Path) -> Path:
     index = root / "gui" / "web" / "dist" / "browser" / "index.html"
-    if not index.is_file():
-        raise Missing(f"the screen is not built ({shown(index, root)} is not there). Build it, then run this again:\n"
-                      "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n"
-                      "(needs Node.js and npm; scripts/doctor.py says whether this computer has the versions)")
+    timeline = root / "build" / "gui-timeline" / "vehicle-sil-timeline.js"
+    for path, what in ((index, "the screen"), (timeline, "the timeline viewer")):
+        if not path.is_file():
+            raise Missing(f"{what} is not built ({shown(path, root)} is not there). Build it, then run this again:\n"
+                          "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n"
+                          "(needs Node.js and npm; scripts/doctor.py says whether this computer has the versions)")
     return index.parent
 
 

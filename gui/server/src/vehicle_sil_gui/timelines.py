@@ -30,6 +30,7 @@ PAGE_FILES = {
     "page.js": ("page.js", "text/javascript; charset=utf-8"),
 }
 MAX_PAGE_FILE_BYTES = 4 * 1024 * 1024
+BUILD_COMMAND = "npm ci && npm run bundle:timeline"  # in gui/web
 
 log = logging.getLogger("vehicle_sil_gui")
 
@@ -49,14 +50,29 @@ def written_whole(result: object) -> bool:
         isinstance(f, dict) and f.get("code") == "timeline-write" for f in findings))
 
 
-def find_page_dir() -> Path | None:
-    """The page packaged with this module (vehicle_sil_gui/timeline), else gui/timeline of the repository, when this
-    module runs from the repository's source tree."""
+def candidates() -> tuple[Path, Path]:
+    """Where the timeline page files are looked for: packaged with this module (vehicle_sil_gui/timeline), else
+    build/gui-timeline of the repository, when this module runs from the repository's source tree."""
     here = Path(__file__).resolve().parent
-    for candidate in (here / "timeline", here.parents[2] / "timeline"):
+    return here / "timeline", here.parents[3] / "build" / "gui-timeline"
+
+
+def find_page_dir() -> Path | None:
+    """The directory of candidates() that has all PAGE_FILES, or None."""
+    for candidate in candidates():
         if all((candidate / name).is_file() for name, _ in PAGE_FILES.values()):
             return candidate
     return None
+
+
+def missing_message(*, where: bool = False) -> str:
+    """What to do when find_page_dir() is None. `where` adds the two directories that were searched: for the server's
+    own log only, never for an answer over HTTP (timeline/ needs no token, and the paths name this computer's
+    directories)."""
+    names = ", ".join(dict.fromkeys(name for name, _ in PAGE_FILES.values()))
+    found = f"is in neither {' nor '.join(map(str, candidates()))}" if where else "is not in this GUI server"
+    return (f"the timeline page ({names}) {found}: in the repository, run `{BUILD_COMMAND}` in gui/web; "
+            "in the tools archive, unpack it again")
 
 
 def read_page_file(directory: Path, name: str) -> bytes | None:

@@ -7,7 +7,7 @@
 //      (vehicle-sil-gui), the request carries the server's token: "#token=" in the address (taken out of it at
 //      once), else the one this tab keeps, as every screen of the server does;
 //   3. a file dropped on the page or chosen with "Open a file" (works when the page is opened as a file).
-// The language is ?lang= (en or ja), else the browser's, else English. Every text comes from messages.js.
+// The language is ?lang= (en or ja), else the browser's, else English. Every text comes from src/messages.ts.
 (function () {
   'use strict';
 
@@ -15,7 +15,7 @@
   const $ = (id) => document.getElementById(id);
 
   if (!T || !T.MESSAGES || !customElements.get('vehicle-sil-timeline')) {
-    // The one text not in messages.js: it says that the element's script is missing (in both languages).
+    // The one text not in src/messages.ts: it says that the element's script is missing (in both languages).
     document.body.textContent =
       // eslint-disable-next-line no-restricted-syntax
       'vehicle-sil-timeline.js is missing: put it next to timeline.html (it comes with the page). / ' +
@@ -27,7 +27,7 @@
   const lang = T.pickLanguage(location.search, navigator.languages ?? [navigator.language]);
   const t = (key, args) => T.text(lang, key, args);
 
-  /** A text of messages.js into an element: a string, or an array of strings and [tag, text] (never parsed). */
+  /** A text of src/messages.ts into an element: a string, or an array of strings and [tag, text] (never parsed). */
   function fill(el, value) {
     const parts = Array.isArray(value) ? value : [value];
     el.replaceChildren(

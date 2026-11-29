@@ -1,4 +1,4 @@
-// The element <vehicle-sil-timeline> (gui/timeline/vehicle-sil-timeline.js) on pages of a user's own: the plain
+// The element <vehicle-sil-timeline> (build/gui-timeline/vehicle-sil-timeline.js) on pages of a user's own: the plain
 // example gui/timeline/example.html, two elements on one page, each property, attribute and event, and that the
 // page's CSS and the element's do not meet. The pages are served at an address of their own under a stricter
 // policy than the GUI server's (no inline style at all), so the element must bring its CSS without a <style>.
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { REPOSITORY } from './support/gui-server';
 
 const ORIGIN = 'http://element.test';
-const TIMELINE = join(REPOSITORY, 'gui/timeline');
+const TIMELINE = join(REPOSITORY, 'build/gui-timeline');
 const REFERENCES = join(REPOSITORY, 'tests/launch/timeline');
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'";

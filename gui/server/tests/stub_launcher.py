@@ -12,7 +12,7 @@ import time
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(TESTS.parent / "src"))
-if not (TESTS / "stub_launcher_parts").is_dir():
+if not (TESTS / "stub_launcher_parts" / "common.py").is_file():
     _candidates: list[Path] = []
     if _rec := os.environ.get("REPLAY_RECORDINGS"):
         _candidates.append(Path(_rec).resolve().parent)
@@ -24,7 +24,7 @@ if not (TESTS / "stub_launcher_parts").is_dir():
     except Exception:
         pass
     for _cand in _candidates:
-        if (_cand / "stub_launcher_parts").is_dir():
+        if (_cand / "stub_launcher_parts" / "common.py").is_file():
             TESTS = _cand
             sys.path.insert(0, str(TESTS))
             sys.path.insert(0, str(TESTS.parent / "src"))

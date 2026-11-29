@@ -1,5 +1,5 @@
-/* The look of <vehicle-sil-timeline> (viewer.js), inside its shadow root: nothing here reaches the page around it,
-   and the page's CSS does not reach in. bundle.js puts this file into vehicle-sil-timeline.js.
+/* The look of <vehicle-sil-timeline> (src/), inside its shadow root: nothing here reaches the page around it,
+   and the page's CSS does not reach in. build.mjs puts this file into vehicle-sil-timeline.js.
    The colours: each is a public custom property --vst-<name> that a page sets on the element or on any element
    around it (:root, for example), else the default below. They are read here into private --_<name> and never set
    under their public names, so that a value from an ancestor reaches in (docs/gui.md lists them). light-dark()

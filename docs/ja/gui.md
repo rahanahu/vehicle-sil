@@ -34,7 +34,7 @@ flowchart LR
 | 部分 | 場所 | 役目 |
 |---|---|---|
 | GUI サーバー | `gui/server`（コマンドは `vehicle-sil-gui`） | ランチャーを起動し、API を提供し、画面の静的なファイルを配信します。 |
-| サーバーの API | [gui/protocol](../../gui/protocol/README.ja.md) | HTTP と WebSocket の形、バージョンと互換性のルール、認証を定めており、オフラインの OpenAPI 3.1（`openapi.yaml`）および Draft 2020-12 の WebSocket / CLI JSON Schema（`schemas/*.schema.json`、ビルド済みツールアーカイブの `protocol/` にも同梱）を備えています。どの言語からでも使えます。 |
+| サーバーの API | [gui/protocol](../../gui/protocol/README.ja.md) | HTTP と WebSocket の形、バージョンと互換性のルール、認証を定めており、オフライン生成の OpenAPI 3.1（`build/gui-protocol/openapi.yaml`）および Draft 2020-12 の WebSocket / CLI JSON Schema（`build/gui-protocol/schemas/*.schema.json`、ビルド済みツールアーカイブの `protocol/` にも同梱）を備えています。どの言語からでも使えます。 |
 | クライアントのライブラリ | [gui/client](../../gui/client/README.ja.md)（`@vehicle-sil/gui-client`） | 接続、実行と時間の操作、ECU の変数を扱う TypeScript のライブラリで、フレームワークに依存しません。`connect()` が返す正面の口は、画面が見せるもの（`status`、`clock`、`controls`）、Promise で返す操作、変数 1 つを持ちます。 |
 | サンプルの画面 | `gui/web`（Angular） | 上の 3 つだけで作ったリファレンス実装で、`--web` を指定しなければ GUI サーバーはこれを配信します。 |
 
@@ -560,7 +560,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 | 項目 | 内容 |
 |---|---|
-| ページ | GUI サーバーの `timeline/`（`gui/timeline` の `timeline.html`、`page.js`、`vehicle-sil-timeline.js`。ビルド済みの道具の圧縮ファイルでは GUI の中にあります）。リンクは `timeline/?src=/api/timeline/<run_id>&lang=<ja か en>` です。ページは要素 `<vehicle-sil-timeline>` 1 つで、この要素は自分の画面にも置けます（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」）。 |
+| ページ | GUI サーバーの `timeline/`（`gui/web` の `npm run bundle:timeline` または `npm run build` が `build/gui-timeline/` に出力する `timeline.html`、`page.js`、`vehicle-sil-timeline.js`。ビルド済みの道具の圧縮ファイルでは GUI の中にあります）。リンクは `timeline/?src=/api/timeline/<run_id>&lang=<ja か en>` です。ページは要素 `<vehicle-sil-timeline>` 1 つで、この要素は自分の画面にも置けます（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」）。 |
 | ファイル | `GET api/timeline/<run_id>`（ほかの API と同じく、トークンが要ります）。既定では最後の 4 つ（`--keep-runs N` で変更可、過去の成功 run より失敗 run を優先保持）のシナリオ実行のファイルを自分の一時ディレクトリ（`vehicle-sil-gui-timelines-*`）に置き、止まるときに消します。ファイルがなくなった実行は、ページが 404 `no-timeline` と言います。 |
 | `timeline` のないランチャー | サーバーは `--timeline` を渡さず、カードにリンクは出ません。 |
 | トークン | リンクにトークンは入れません。新しいタブは、GUI のタブの `sessionStorage`（GUI がトークンを持つ所）の写しを持って始まり、ページはそこからトークンを読んで `Authorization: Bearer` で送ります。ほかの開き方（アドレスのコピー、ブックマーク、ブラウザによっては中ボタンなど、開いたタブとのつながりのない開き方）ではトークンがなく、ページがそう言います（HTTP 401）。リンクを左クリックで開くか、サーバーが表示したアドレスの `#token=<トークン>` を、ページのアドレスの末尾に付けてください。ページはそれを読んでアドレスから消し、ファイルを読み込みます。 |
@@ -1291,7 +1291,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | GUI サーバーが配る画面（`--web`、カスタムパネル） | サーバーの `timeline/vehicle-sil-timeline.js`（画面のファイルと同じく、トークンなしで配ります） |
 | ビルド済みのツール | `client/vehicle-sil-timeline.js`。型は `client/vehicle-sil-timeline.d.ts` |
 | クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。要素を定義し、何も export しません） |
-| リポジトリ | `gui/timeline/vehicle-sil-timeline.js` と `.d.ts`。最小のページは `gui/timeline/example.html` |
+| リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
 - GUI サーバーの実行: `src` は、`/` とセッションの要約の `scenario.timeline_url`（ライブラリでは `timelineUrl`）です。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が、実行のシナリオに合わせて要素の `src` と `hidden` を設定し、ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
@@ -1535,7 +1535,7 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 | ライブラリのテスト | `verify-web.py` の `client` の手順 |
 | ライブラリを 1 つにまとめる | `verify-web.py` の `bundle` の手順 |
 | パッケージ | `verify-web.py` の `package` の手順 |
-| 時間の軸のページと要素 `gui/timeline` の単体テスト、`vehicle-sil-timeline.js` が元のファイルから作ったものと同じか | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`gui/timeline/src/` や `timeline.css` を変えたら、`gui/web` で `npm run bundle:timeline` を実行します |
+| 時間の軸のページと要素 `gui/timeline`（`build/gui-timeline/`）のビルドと単体テスト | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`npm run bundle:timeline`（`npm run build` や `npm run test:timeline` でも実行）が `build/gui-timeline/` と `gui/timeline/src/styles.ts` を出力します |
 | 画面のテンプレート `examples/gui_starter` を `--web` で配信してブラウザで動かす | e2e の `starter.spec.ts` |
 
 サーバーのテストは、起きるはずのことを `conftest.py` の `wait_until` と `Socket.until` で待ちます。ほかに待ちの上限を書くときは `scaled(seconds)` を通します。どれにも環境変数 `VEHICLE_SIL_TEST_TIMEOUT_SCALE` の倍率が掛かります（ルールは [code-map-testing.md](../code-map-testing.md#timeouts-and-the-scale-factor) の「Test names and how to run tests」の「Timeouts and the scale factor」）。
