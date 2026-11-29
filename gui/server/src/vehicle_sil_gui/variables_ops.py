@@ -1,0 +1,249 @@
+"""Pure write validation and operation-result tracking helpers for Variables.
+
+Contains only deterministic functions with no asyncio or I/O.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import math
+
+from pydantic import ValidationError
+
+from .contracts import WritePayload, format_validation_error
+from .source import OperationInfo
+from .variables_state import (
+    CONNECTING,
+    ENDED,
+    EXACT,
+    FINAL,
+    FORGOTTEN_OPEN,
+    INT64_MAX,
+    INT64_MIN,
+    NS_PER_MS,
+    OFF,
+    READY,
+    Limits,
+    Rejected,
+    _Peer,
+    cut,
+    peer_rank,
+)
+
+
+def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float:
+    """A value of the request as the variable's type takes it. Compared before any conversion: a whole number of
+    400 digits is out of range, not an overflow."""
+    name, type_ = entry["name"], entry["type"]
+
+    def bad(expected: str) -> Rejected:
+        shown = cut(repr(value), 60)
+        return Rejected(400, "invalid-field", f"{peer}'s {name} takes {expected}, not {shown}", detail)
+
+    if type_ == "bool":
+        if not isinstance(value, bool):
+            raise bad("true or false")
+        return value
+    if type_ == "enum":
+        items = entry["enum"] or []
+        listed = ", ".join(f"{i['name']} ({i['value']})" for i in items[:20])
+        if isinstance(value, str):
+            for item in items:
+                if item["name"] == value:
+                    return item["value"]
+            raise bad(f"one of {listed}")
+        if isinstance(value, bool) or not isinstance(value, int) or value not in [i["value"] for i in items]:
+            raise bad(f"one of {listed} (the name or the number)")
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise bad("a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise bad("a finite number")
+    low, high = entry["min"], entry["max"]
+    if type_ == "integer":
+        if isinstance(value, float):
+            if value != int(value) or abs(value) > EXACT:
+                raise bad("a whole number")
+            value = int(value)
+        if not INT64_MIN <= value <= INT64_MAX:
+            raise bad("a whole number of 64 bits")
+    elif isinstance(value, int) and abs(value) > 2 ** 1023:
+        raise bad("a number a double can hold")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise bad(f"a number from {'-inf' if low is None else format(low, 'g')} to "
+                  f"{'inf' if high is None else format(high, 'g')}")
+    return value if type_ == "integer" else float(value)
+
+
+def validate_write_payload(
+    body: dict,
+    *,
+    limits: Limits,
+    state: str,
+    reason: str | None,
+    source_present: bool,
+    peers: dict[str, _Peer],
+) -> tuple[list[tuple[str, str, object]], int | None, str]:
+    """Validates POST /api/write payload against current peer schemas and returns `(writes, at_ns, late)`."""
+    payload = {k: v for k, v in body.items() if k not in ("run_id", "instance")} if isinstance(body, dict) else body
+    try:
+        req = WritePayload.model_validate(payload, context={"limits": limits})
+    except ValidationError as exc:
+        _, message = format_validation_error(exc)
+        raise Rejected(400, "invalid-field", message) from None
+    writes, at_ms, late = req.writes, req.at_ms, req.late
+    if state != READY or not source_present:
+        why = {OFF: "this run has no variables", CONNECTING: "the variables are not read yet: wait for the "
+               "state ready", ENDED: "the run has ended"}.get(state, "the variables cannot be reached")
+        raise Rejected(409, "variables-not-ready", f"{why}{': ' + reason if reason else ''}")
+    out = []
+    for peer_name, variables in writes.items():
+        peer = peers.get(peer_name)
+        if peer is None:
+            raise Rejected(400, "unknown-variable",
+                           f"no peer named {cut(peer_name, 80)!r} has variables in this run: the peers are "
+                           f"{', '.join(list(peers)[:20]) or 'none'}", {"peer": cut(peer_name, 256)})
+        for name, value in variables.items():
+            entry = peer.index.get(name)
+            detail = {"peer": peer_name, "name": cut(name, 256)}
+            if entry is None:
+                raise Rejected(400, "unknown-variable", f"{peer_name} has no variable {cut(name, 80)!r}: the "
+                                                        "summary's variables.peers lists them", detail)
+            if not entry["writable"]:
+                raise Rejected(400, "not-writable", f"{peer_name}'s {name} is an output: only inputs and "
+                                                    "parameters can be written", detail)
+            out.append((peer_name, name, check_value(peer_name, entry, value, detail)))
+    return out, None if at_ms is None else at_ms * NS_PER_MS, late
+
+
+def merge_operation(prev: dict | None, op: OperationInfo, clean: Callable[[str], str]) -> dict:
+    incoming = {}
+    for t in op.targets:
+        incoming[t.peer] = {"state": t.status,
+                            "applied_at_ms": None if t.applied_at_ns is None else t.applied_at_ns // NS_PER_MS,
+                            "late": t.late, "reason": clean(t.reason) if t.reason else None,
+                            "applied_writes": t.applied_writes, "failed_write": t.failed_write}
+    if prev is None:
+        peers = incoming
+    else:
+        peers = dict(prev["peers"])
+        for name, new_p in incoming.items():
+            old_p = peers.get(name)
+            if old_p is None:
+                peers[name] = new_p
+            elif old_p["state"] not in FINAL and peer_rank(new_p["state"]) >= peer_rank(old_p["state"]):
+                peers[name] = new_p
+    states = [p["state"] for p in peers.values()]
+    done = op.done or (bool(states) and all(s in FINAL for s in states))
+    if not done:
+        state = "sent" if "sent" in states or not states else "queued"
+    else:  # every peer the same: that; else mixed (the peers say which)
+        state = "unknown" if not states else states[0] if len(set(states)) == 1 else "mixed"
+    return {"seq": op.seq, "state": state, "done": done, "peers": peers}
+
+
+def record_operation(
+    operations: dict[int, dict],
+    entry: dict,
+    *,
+    max_operations: int,
+    forgotten_open: set[int],
+    forgotten_max: int,
+) -> int:
+    """Stores an operation entry, evicting the oldest finished (or open) operation if over capacity."""
+    operations[entry["seq"]] = entry
+    if entry["done"]:
+        forgotten_open.discard(entry["seq"])
+    if len(operations) > max_operations:
+        done = next((seq for seq, e in operations.items() if e["done"]), None)
+        if done is None:  # only open ones: the oldest is forgotten, but for its number (it gets its end)
+            done = next(iter(operations))
+            if len(forgotten_open) < FORGOTTEN_OPEN:
+                forgotten_open.add(done)
+        forgotten_max = max(forgotten_max, done)
+        del operations[done]
+    return forgotten_max
+
+
+def operation_confirmed(
+    operations: dict[int, dict],
+    seq: int,
+    *,
+    forgotten_max: int,
+    forgotten_open: set[int],
+) -> bool:
+    existing = operations.get(seq)
+    if existing is not None:
+        return bool(existing["done"] or existing["state"] != "sent")
+    return seq <= forgotten_max and seq not in forgotten_open
+
+
+def close_open_operation(entry: dict) -> dict:
+    peers = {name: p if p["state"] in FINAL else
+             {**p, "state": "unknown", "reason": "the run ended before the result came"}
+             for name, p in entry["peers"].items()}
+    states = {p["state"] for p in peers.values()}
+    return {**entry, "done": True, "peers": peers,
+            "state": states.pop() if len(states) == 1 else "mixed" if states else "unknown"}
+
+
+def build_closed_write_operation(seq: int, existing: dict | None, writes: list[tuple[str, str, object]]) -> dict:
+    prev_peers = existing["peers"] if existing is not None else {}
+    target_names = dict.fromkeys([*prev_peers, *(w[0] for w in writes)])
+    peers = {}
+    for peer in target_names:
+        prev_p = prev_peers.get(peer)
+        if prev_p is not None and prev_p["state"] in FINAL:
+            peers[peer] = prev_p
+        elif prev_p is not None:
+            peers[peer] = {**prev_p, "state": "unknown", "reason": "the run ended before the result came"}
+        else:
+            peers[peer] = {"state": "unknown", "applied_at_ms": None, "late": False,
+                           "reason": "the run ended before the result came",
+                           "applied_writes": None, "failed_write": None}
+    states = {p["state"] for p in peers.values()}
+    return {"seq": seq, "done": True, "peers": peers,
+            "state": states.pop() if len(states) == 1 else "mixed" if states else "unknown"}
+
+
+def build_sent_operation(seq: int, writes: list[tuple[str, str, object]]) -> dict:
+    return {
+        "seq": seq,
+        "state": "sent",
+        "done": False,
+        "peers": {
+            peer: {"state": "sent", "applied_at_ms": None, "late": False, "reason": None,
+                   "applied_writes": None, "failed_write": None}
+            for peer in dict.fromkeys(w[0] for w in writes)
+        },
+    }
+
+
+def build_variables_summary(
+    *,
+    state: str,
+    reason: str | None,
+    peers: dict[str, _Peer],
+    peers_omitted: int,
+    variables_omitted: int,
+    operations: dict[int, dict],
+    operations_in_summary: int,
+    forgotten_max: int,
+    forgotten_open_count: int,
+) -> dict:
+    # the operations: every open one that is kept, and the last ones. Every operation from `from_seq` on is
+    # in the list; one that is not in it and has a lower number is done, unless open ones had to be forgotten
+    first_recent = len(operations) - operations_in_summary
+    listed, left_out = [], forgotten_max
+    for at, entry in enumerate(operations.values()):
+        if at >= first_recent or not entry["done"]:
+            listed.append(entry)
+        else:
+            left_out = max(left_out, entry["seq"])
+    return {
+        "state": state, "reason": reason,
+        "peers": [{"name": p.name, "connected": p.connected, "variables": p.variables} for p in peers.values()],
+        "peers_omitted": peers_omitted, "variables_omitted": variables_omitted,
+        "operations": listed, "operations_from_seq": left_out + 1,
+        "operations_open_omitted": forgotten_open_count,
+    }

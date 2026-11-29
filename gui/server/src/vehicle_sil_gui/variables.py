@@ -34,160 +34,98 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from collections.abc import Callable
-from dataclasses import dataclass
 
-from pydantic import ValidationError
-from vehicle_sil_control.protocol import STEP_MS_MAX as AT_MS_MAX
-
-from .contracts import (
-    DEFAULT_PERIOD_MS_MAX,
-    DEFAULT_PERIOD_MS_MIN,
-    DEFAULT_WATCH_VARIABLES,
-    DEFAULT_WRITES_PER_REQUEST,
-    WatchPayload,
-    WritePayload,
-    format_validation_error,
-)
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
                      TimeInfo)
+from .variables_ops import (
+    build_closed_write_operation,
+    build_sent_operation,
+    build_variables_summary,
+    check_value as _check_value,
+    close_open_operation,
+    merge_operation,
+    operation_confirmed,
+    record_operation,
+    validate_write_payload,
+)
+from .variables_state import (
+    AT_MS_MAX,
+    CONNECTING,
+    ENDED,
+    EXACT,
+    FAILED,
+    FINAL,
+    FORGOTTEN_OPEN,
+    INT64_MAX,
+    INT64_MIN,
+    NS_PER_MS,
+    OFF,
+    READY,
+    ROLES,
+    TYPES,
+    Limits,
+    Rejected,
+    Watch,
+    _Peer,
+    _Read,
+    apply_peer_schema,
+    build_availability_diff,
+    build_values_message,
+    check_watch,
+    clean_text,
+    compute_watch_moment,
+    cut,
+    finite_or_none as _finite_or_none,
+    is_count as _is_count,
+    merge_snapshot_reads,
+    normalize_variable,
+    peer_rank as _peer_rank,
+    plan_watch,
+    read_stands,
+    show_peer_availability,
+    update_omitted_counts,
+)
 
-OFF, CONNECTING, READY, FAILED, ENDED = "off", "connecting", "ready", "failed", "ended"
-NS_PER_MS = 1_000_000
-INT64_MIN, INT64_MAX = -2 ** 63, 2 ** 63 - 1
-EXACT = 2 ** 53  # whole numbers that a JSON number carries exactly
-TYPES = ("bool", "integer", "real", "enum")
-ROLES = ("input", "output", "parameter")
-FINAL = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
-FORGOTTEN_OPEN = 100_000  # numbers kept of open operations that were forgotten (they get their end with the run)
+__all__ = [
+    "AT_MS_MAX",
+    "CONNECTING",
+    "ENDED",
+    "EXACT",
+    "FAILED",
+    "FINAL",
+    "FORGOTTEN_OPEN",
+    "INITIAL_PEERS_GRACE_S",
+    "INT64_MAX",
+    "INT64_MIN",
+    "Limits",
+    "NS_PER_MS",
+    "OFF",
+    "READY",
+    "READ_FAILURES",
+    "ROLES",
+    "Rejected",
+    "STANDING_READ_S",
+    "TOLD_TOGETHER_S",
+    "TYPES",
+    "Variables",
+    "Watch",
+    "_Peer",
+    "_Read",
+    "_check_value",
+    "_finite_or_none",
+    "_is_count",
+    "_peer_rank",
+    "check_watch",
+    "cut",
+]
+
 STANDING_READ_S = 0.25  # while it stands still with every value read, the watched peers are read this often
 READ_FAILURES = 3  # reads in a row that gave nothing, before the summary says so (state ready, with a reason)
 TOLD_TOGETHER_S = 0.05  # the changes of the summary, and of the availability, of this long are told in one message
 INITIAL_PEERS_GRACE_S = 0.5  # fallback wait when synced arrives before any expected ECU joins the control server
 
 log = logging.getLogger("vehicle_sil_gui")
-
-
-@dataclass(frozen=True)
-class Limits:
-    peers: int = 256
-    variables: int = 10_000  # of all peers together; the others are counted in variables_omitted
-    enum_items: int = 256  # of one variable; a variable with more is left out
-    name_chars: int = 256  # a peer's or a variable's name; one with a longer name is left out
-    text_chars: int = 256  # a unit, a description, an enum item's name: cut
-    reason_chars: int = 500  # a reason from the source or from an ECU: cut
-    operations: int = 256  # kept for the server's own use (results that were dropped, the end of the run)
-    operations_in_summary: int = 32  # the last ones, for a screen opened later (the open ones are all in it)
-    watches: int = 16  # of one connection
-    watch_variables: int = DEFAULT_WATCH_VARIABLES  # named in one watch ("all" is not counted)
-    period_ms_min: int = DEFAULT_PERIOD_MS_MIN
-    period_ms_max: int = DEFAULT_PERIOD_MS_MAX
-    writes_per_request: int = DEFAULT_WRITES_PER_REQUEST
-    writes_waiting: int = 32  # concurrent api/write requests in flight (awaiting submission or ECU queue ack)
-    write_timeout_s: float = 5.0  # total budget for submission and WAIT_FOR_QUEUED acknowledgement
-    read_timeout_s: float = 2.0  # one read of the time and the values, or of an operation
-
-
-class Rejected(Exception):
-    """A request that the variables refuse: an HTTP status, a code of the protocol, a sentence."""
-
-    def __init__(self, status: int, code: str, message: str, detail: object = None):
-        super().__init__(message)
-        self.status, self.code, self.detail = status, code, detail
-
-
-def cut(text: object, limit: int) -> str:
-    text = text if isinstance(text, str) else ""
-    return text if len(text) <= limit else text[:limit] + "..."
-
-
-@dataclass(frozen=True)
-class _Read:
-    """A read of the source (Source.read_snapshot) as the peers read by it remember it."""
-    now_ns: int  # the time it gave (the values read are not older)
-    standing: bool  # it stood still at now_ns, and the values read are those of that moment
-    epoch: int  # Variables._epoch then: `standing` counts as long as that has not changed
-    at: float  # when it was taken (the event loop's clock)
-
-
-class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "variables", "index", "types", "slots", "sample", "decoded",
-                 "version", "read", "declared", "states")
-
-    def __init__(self, name: str):
-        self.name = name
-        self.incarnation = ""
-        self.connected = False
-        self.variables: list[dict] = []  # as the summary shows them
-        self.index: dict[str, dict] = {}  # by name
-        self.types: list[str] = []  # of every variable the source has for it, in the source's order
-        self.slots: list[dict | None] = []  # the summary's variable of each of those (None: left out)
-        self.sample: Sample | None = None
-        self.decoded: dict[str, object] | None = None  # the sample's values by name (made when first asked for)
-        self.version = 0  # counts the samples taken
-        self.read: _Read | None = None  # the read that `sample` (or its absence) is from (None: not from a read)
-        self.declared: list[str | None] = []  # the availability each variable starts with (None: does not report)
-        self.states: list[str] | None = None  # as `incarnation` last told it (None: nothing told: as declared)
-
-    def availability(self) -> list[str]:
-        """The availability of each variable now, in the source's order ("active": one that does not report)."""
-        states = self.states if self.states is not None and len(self.states) == len(self.declared) else self.declared
-        return [s if d is not None else "active" for s, d in zip(states, self.declared)]
-
-    def values(self) -> dict[str, object]:
-        if self.decoded is None:
-            raw = self.sample.decode(self.types) if self.sample is not None else None
-            self.decoded = {} if raw is None else {v["name"]: x for v, x in zip(self.slots, raw) if v is not None}
-        return self.decoded
-
-
-class Watch:
-    """One watch of one connection: the variables it names, how often, and what it was last sent. Its `values`
-    message is made when the connection's queue comes to it (hub.Client.put_deferred), so a screen that reads
-    slowly gets the latest values each time, and nothing waits for it in between."""
-
-    size = 0  # in a queue it holds no text
-
-    def __init__(self, id: int, wanted: list[tuple[str, str]] | None, period_s: float, now: float,
-                 render: Callable[["Watch"], str | None]):
-        self.id = id
-        self.wanted = wanted  # None: all
-        self.period_s = period_s
-        self.due = now
-        self.sent: object = None  # the stamp of what was sent last
-        self.plan: tuple[object, list[tuple[_Peer, list[str] | None]]] | None = None
-        self.cancelled = False
-        self._render = render
-
-    def render(self) -> str | None:
-        return None if self.cancelled else self._render(self)
-
-
-def check_watch(message: dict, limits: Limits) -> tuple[int, list[tuple[str, str]] | None, float]:
-    """A `watch` message of a screen: (id, the variables or None for all, the period in seconds). Rejected
-    (invalid-watch) with what to send instead."""
-    raw_id = message.get("id") if isinstance(message, dict) else None
-    payload = {k: v for k, v in message.items() if k != "type"} if isinstance(message, dict) else message
-    try:
-        watch = WatchPayload.model_validate(payload, context={"limits": limits})
-    except ValidationError as exc:
-        _, reason = format_validation_error(exc)
-        raise Rejected(
-            400,
-            "invalid-watch",
-            reason + ': send {"type":"watch","id":1,"variables":"all","period_ms":100}',
-            {"id": raw_id if _is_count(raw_id) else None},
-        ) from None
-    period = limits.period_ms_min if watch.period_ms is None else watch.period_ms
-    if watch.variables == "all":
-        return watch.id, None, period / 1000
-    wanted = list(dict.fromkeys((v.peer, v.name) for v in watch.variables))
-    return watch.id, wanted, period / 1000
-
-
-def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= EXACT
 
 
 class Variables:
@@ -303,9 +241,7 @@ class Variables:
             self._tell_schema()
 
     def _clean(self, text: str) -> str:
-        if self._secret:
-            text = text.replace(self._secret, "<token>")
-        return cut(text, self.limits.reason_chars)
+        return clean_text(text, secret=self._secret, limit=self.limits.reason_chars)
 
     @property
     def closed(self) -> bool:
@@ -316,21 +252,17 @@ class Variables:
         return self.state in (READY, ENDED)
 
     def summary(self) -> dict:
-        # the operations: every open one that is kept, and the last ones. Every operation from `from_seq` on is
-        # in the list; one that is not in it and has a lower number is done, unless open ones had to be forgotten
-        first_recent = len(self.operations) - self.limits.operations_in_summary
-        listed, left_out = [], self._forgotten_max
-        for at, entry in enumerate(self.operations.values()):
-            if at >= first_recent or not entry["done"]:
-                listed.append(entry)
-            else:
-                left_out = max(left_out, entry["seq"])
-        return {"state": self.state, "reason": self.reason,
-                "peers": [{"name": p.name, "connected": p.connected, "variables": p.variables}
-                          for p in self.peers.values()],
-                "peers_omitted": self.peers_omitted, "variables_omitted": self.variables_omitted,
-                "operations": listed, "operations_from_seq": left_out + 1,
-                "operations_open_omitted": len(self._forgotten_open)}
+        return build_variables_summary(
+            state=self.state,
+            reason=self.reason,
+            peers=self.peers,
+            peers_omitted=self.peers_omitted,
+            variables_omitted=self.variables_omitted,
+            operations=self.operations,
+            operations_in_summary=self.limits.operations_in_summary,
+            forgotten_max=self._forgotten_max,
+            forgotten_open_count=len(self._forgotten_open),
+        )
 
     def message(self) -> dict:
         return {"type": "variables", "run_id": self.run_id, "variables": self.summary()}
@@ -365,13 +297,7 @@ class Variables:
             self._tell_schema()
             return
         changed, self._availability_changed = self._availability_changed, set()
-        peers = {}
-        for peer in self.peers.values():
-            if peer.name in changed:
-                states = {v["name"]: v["availability"] for v, d in zip(peer.slots, peer.declared)
-                          if v is not None and d is not None}
-                if states:
-                    peers[peer.name] = states
+        peers = build_availability_diff(self.peers, changed)
         if peers:
             self._emit([{"type": "availability", "run_id": self.run_id, "peers": peers}])
 
@@ -404,10 +330,10 @@ class Variables:
             self._take_schema(peer, info.variables)
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
                              for v in info.variables]
-            self._show_availability(peer)
+            show_peer_availability(peer)
             if self._since_lost is not None:
                 self._since_lost.add(info.name)
-        self._count_omitted(peers, removed)
+        self.peers_omitted, self.variables_omitted = update_omitted_counts(self._seen, self.peers, peers, removed)
         self.schema_version += 1
         if self.state in (READY, ENDED):
             self._tell_schema(soon=True)
@@ -420,52 +346,13 @@ class Variables:
             elif self._ready_timer is None and not self._closed:
                 self._ready_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S, self._enter_ready)
 
-    def _count_omitted(self, peers: list[PeerInfo], removed: list[str]) -> None:
-        for name in removed:
-            self._seen.pop(name, None)
-        for info in peers:
-            self._seen[info.name] = len(info.variables)
-        self.peers_omitted = sum(1 for name in self._seen if name not in self.peers)
-        self.variables_omitted = sum(n for name, n in self._seen.items() if name not in self.peers) + \
-            sum(self._seen.get(p.name, 0) - len(p.variables) for p in self.peers.values())
-
     def _take_schema(self, peer: _Peer, variables: list[dict]) -> None:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
-        before = (peer.types, [v["name"] if v is not None else None for v in peer.slots])
-        peer.variables, peer.index, peer.types, peer.slots = [], {}, [], []
-        peer.decoded = None
-        for v in variables:
-            entry = self._variable(v) if len(peer.variables) < room else None
-            if entry is not None and entry["name"] in peer.index:
-                entry = None
-            peer.types.append(v.get("type") if v.get("type") in TYPES else "")
-            peer.slots.append(entry)
-            if entry is not None:
-                peer.variables.append(entry)
-                peer.index[entry["name"]] = entry
-        if before != (peer.types, [v["name"] if v is not None else None for v in peer.slots]):
+        if apply_peer_schema(peer, variables, room=room, limits=self.limits):
             self._too_large.discard(peer.name)
-            if peer.sample is not None:  # other variables under the same incarnation: read with the old ones
-                peer.sample, peer.read = None, None
-                peer.version += 1
-
-    def _show_availability(self, peer: _Peer) -> None:
-        for entry, state in zip(peer.slots, peer.availability()):
-            if entry is not None:
-                entry["availability"] = state
 
     def _variable(self, v: dict) -> dict | None:
-        name, type_, role, items = v.get("name"), v.get("type"), v.get("role"), v.get("enum") or []
-        if not isinstance(name, str) or not 0 < len(name) <= self.limits.name_chars or type_ not in TYPES or \
-                len(items) > self.limits.enum_items:
-            return None
-        n = self.limits.text_chars
-        return {"name": name, "type": type_, "role": role if role in ROLES else "output",
-                "writable": role in ("input", "parameter"), "builtin": v.get("builtin") is True,
-                "unit": cut(v.get("unit"), n),
-                "min": _finite_or_none(v.get("min")), "max": _finite_or_none(v.get("max")),
-                "step": _finite_or_none(v.get("step")), "description": cut(v.get("description"), n),
-                "enum": [{"name": cut(i[0], n), "value": i[1]} for i in items] if type_ == "enum" else None}
+        return normalize_variable(v, self.limits)
 
     def on_availability(self, name: str, incarnation: str, states: list[str]) -> None:
         """The availability of every variable of a peer now (source.Sink). Dropped when it is of another
@@ -483,7 +370,7 @@ class Variables:
         peer.states = list(states)
         if peer.availability() == before:  # sent again, unchanged
             return
-        self._show_availability(peer)
+        show_peer_availability(peer)
         if self.state in (READY, ENDED):
             self._availability_changed.add(name)
             self._tell_availability(soon=True)
@@ -579,11 +466,8 @@ class Variables:
             pending = again
         if not good:
             return None, {}, False, error
-        samples: dict[str, Sample | None] = {}
-        for answer in good:
-            samples.update(answer.samples)
-        time = min((a.time for a in good), key=lambda time: time.now_ns)
-        return time, samples, all(a.consistent and a.time.now_ns == time.now_ns for a in good), error
+        time, samples, standing = merge_snapshot_reads(good)
+        return time, samples, standing, error
 
     def _count_read(self, ok: bool, error: SourceError | None) -> None:
         """The values that stop coming do so with a reason: after READ_FAILURES reads in a row that gave nothing,
@@ -617,7 +501,7 @@ class Variables:
             peer.read = read if same else None
 
     def _stands(self, read: _Read | None) -> bool:
-        return read is not None and read.standing and read.epoch == self._epoch
+        return read_stands(read, self._epoch)
 
     def read_last(self) -> None:
         """The simulation has ended, and the source may close soon: reads every peer once more, so that the
@@ -671,45 +555,19 @@ class Variables:
             self._emit(messages)
 
     def _merge_operation(self, prev: dict | None, op: OperationInfo) -> dict:
-        incoming = {}
-        for t in op.targets:
-            incoming[t.peer] = {"state": t.status,
-                                "applied_at_ms": None if t.applied_at_ns is None else t.applied_at_ns // NS_PER_MS,
-                                "late": t.late, "reason": self._clean(t.reason) if t.reason else None,
-                                "applied_writes": t.applied_writes, "failed_write": t.failed_write}
-        if prev is None:
-            peers = incoming
-        else:
-            peers = dict(prev["peers"])
-            for name, new_p in incoming.items():
-                old_p = peers.get(name)
-                if old_p is None:
-                    peers[name] = new_p
-                elif old_p["state"] not in FINAL and _peer_rank(new_p["state"]) >= _peer_rank(old_p["state"]):
-                    peers[name] = new_p
-        states = [p["state"] for p in peers.values()]
-        done = op.done or (bool(states) and all(s in FINAL for s in states))
-        if not done:
-            state = "sent" if "sent" in states or not states else "queued"
-        else:  # every peer the same: that; else mixed (the peers say which)
-            state = "unknown" if not states else states[0] if len(set(states)) == 1 else "mixed"
-        return {"seq": op.seq, "state": state, "done": done, "peers": peers}
+        return merge_operation(prev, op, self._clean)
 
     def _operation(self, op: OperationInfo) -> dict:
         return self._merge_operation(None, op)
 
     def _keep_operation(self, entry: dict) -> None:
-        self.operations[entry["seq"]] = entry
-        if entry["done"]:
-            self._forgotten_open.discard(entry["seq"])
-        if len(self.operations) > self.limits.operations:
-            done = next((seq for seq, e in self.operations.items() if e["done"]), None)
-            if done is None:  # only open ones: the oldest is forgotten, but for its number (it gets its end)
-                done = next(iter(self.operations))
-                if len(self._forgotten_open) < FORGOTTEN_OPEN:
-                    self._forgotten_open.add(done)
-            self._forgotten_max = max(self._forgotten_max, done)
-            del self.operations[done]
+        self._forgotten_max = record_operation(
+            self.operations,
+            entry,
+            max_operations=self.limits.operations,
+            forgotten_open=self._forgotten_open,
+            forgotten_max=self._forgotten_max,
+        )
 
     def on_synced(self) -> None:
         """The source has sent what there is now: the peers, their values, the time."""
@@ -822,12 +680,7 @@ class Variables:
         await self._drain_cancelled(tasks)
         open_ones = [e for e in self.operations.values() if not e["done"]]
         for entry in open_ones:
-            peers = {name: p if p["state"] in FINAL else
-                     {**p, "state": "unknown", "reason": "the run ended before the result came"}
-                     for name, p in entry["peers"].items()}
-            states = {p["state"] for p in peers.values()}
-            closed = {**entry, "done": True, "peers": peers,
-                      "state": states.pop() if len(states) == 1 else "mixed" if states else "unknown"}
+            closed = close_open_operation(entry)
             self.operations[entry["seq"]] = closed
             self._emit([{"type": "operation", "run_id": self.run_id, **closed}])
         for seq in sorted(self._forgotten_open):  # open ones that were forgotten: their end, without the peers
@@ -865,76 +718,37 @@ class Variables:
 
     def _moment(self, plan: list[tuple[_Peer, list[str] | None]]) -> tuple[bool, int | None]:
         """(`paused`, `sim_ms`) of a message with these peers: see the top of this file."""
-        reads = [peer.read for peer, _ in plan]
-        times = {read.now_ns for read in reads if read is not None}
-        paused = self.state == READY and len(times) == 1 and all(self._stands(read) for read in reads)
-        # Not paused: the time of the (earliest) read, which the values are not older than; without a read, what
-        # the source last told.
-        now_ns = min(times) if times else self.time.now_ns if self.time is not None else None
-        return paused, None if now_ns is None else now_ns // NS_PER_MS
+        return compute_watch_moment(plan, state=self.state, epoch=self._epoch, time=self.time)
 
     def _plan(self, watch: Watch) -> list[tuple[_Peer, list[str] | None]]:
-        key = (self.run_id, self.schema_version)
-        if watch.plan is None or watch.plan[0] != key:
-            if watch.wanted is None:
-                plan = [(p, None) for p in self.peers.values()]
-            else:
-                by_peer: dict[str, list[str]] = {}
-                for peer, name in watch.wanted:
-                    if peer in self.peers and name in self.peers[peer].index:
-                        by_peer.setdefault(peer, []).append(name)
-                plan = [(self.peers[peer], names) for peer, names in by_peer.items()]
-            watch.plan = (key, plan)
-        return watch.plan[1]
+        return plan_watch(watch, run_id=self.run_id, schema_version=self.schema_version, peers=self.peers)
 
     def values_message(self, watch: Watch) -> dict:
         """The watch's variables as they are now, with the time they belong to. No await: one moment."""
-        peers = {}
-        for peer, names in self._plan(watch):
-            if peer.sample is None:
-                continue
-            values = peer.values()
-            peers[peer.name] = {"sample_ms": peer.sample.time_ns // NS_PER_MS,
-                                "values": values if names is None else {n: values[n] for n in names if n in values}}
-        paused, sim_ms = self._moment(self._plan(watch))
-        watch.sent = self.stamp(watch)
-        return {"type": "values", "id": watch.id, "watch_id": watch.id, "run_id": self.run_id, "sim_ms": sim_ms,
-                "paused": paused, "peers": peers}
+        return build_values_message(
+            watch,
+            run_id=self.run_id,
+            schema_version=self.schema_version,
+            state_version=self.state_version,
+            state=self.state,
+            epoch=self._epoch,
+            time=self.time,
+            peers=self.peers,
+        )
 
     # ------------------------------------------------------------ writes
 
     def check_write(self, body: dict) -> tuple[list[tuple[str, str, object]], int | None, str]:
         """The body of POST api/write as what the source is given: (the writes, at in ns or None, late).
         Rejected with what is wrong and what to send."""
-        payload = {k: v for k, v in body.items() if k not in ("run_id", "instance")} if isinstance(body, dict) else body
-        try:
-            req = WritePayload.model_validate(payload, context={"limits": self.limits})
-        except ValidationError as exc:
-            _, message = format_validation_error(exc)
-            raise Rejected(400, "invalid-field", message) from None
-        writes, at_ms, late = req.writes, req.at_ms, req.late
-        if self.state != READY or self.source is None:
-            why = {OFF: "this run has no variables", CONNECTING: "the variables are not read yet: wait for the "
-                   "state ready", ENDED: "the run has ended"}.get(self.state, "the variables cannot be reached")
-            raise Rejected(409, "variables-not-ready", f"{why}{': ' + self.reason if self.reason else ''}")
-        out = []
-        for peer_name, variables in writes.items():
-            peer = self.peers.get(peer_name)
-            if peer is None:
-                raise Rejected(400, "unknown-variable",
-                               f"no peer named {cut(peer_name, 80)!r} has variables in this run: the peers are "
-                               f"{', '.join(list(self.peers)[:20]) or 'none'}", {"peer": cut(peer_name, 256)})
-            for name, value in variables.items():
-                entry = peer.index.get(name)
-                detail = {"peer": peer_name, "name": cut(name, 256)}
-                if entry is None:
-                    raise Rejected(400, "unknown-variable", f"{peer_name} has no variable {cut(name, 80)!r}: the "
-                                                            "summary's variables.peers lists them", detail)
-                if not entry["writable"]:
-                    raise Rejected(400, "not-writable", f"{peer_name}'s {name} is an output: only inputs and "
-                                                        "parameters can be written", detail)
-                out.append((peer_name, name, _check_value(peer_name, entry, value, detail)))
-        return out, None if at_ms is None else at_ms * NS_PER_MS, late
+        return validate_write_payload(
+            body,
+            limits=self.limits,
+            state=self.state,
+            reason=self.reason,
+            source_present=self.source is not None,
+            peers=self.peers,
+        )
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
                     *, on_wrote: Callable[[int], None] | None = None) -> int:
@@ -980,33 +794,14 @@ class Variables:
                     # it here without calling wait_queued (a screen that waits for its write is told none will come)
                     existing = self.operations.get(seq)
                     if existing is None or not existing["done"]:
-                        prev_peers = existing["peers"] if existing is not None else {}
-                        target_names = dict.fromkeys([*prev_peers, *(w[0] for w in writes)])
-                        peers = {}
-                        for peer in target_names:
-                            prev_p = prev_peers.get(peer)
-                            if prev_p is not None and prev_p["state"] in FINAL:
-                                peers[peer] = prev_p
-                            elif prev_p is not None:
-                                peers[peer] = {**prev_p, "state": "unknown",
-                                               "reason": "the run ended before the result came"}
-                            else:
-                                peers[peer] = {"state": "unknown", "applied_at_ms": None, "late": False,
-                                               "reason": "the run ended before the result came",
-                                               "applied_writes": None, "failed_write": None}
-                        states = {p["state"] for p in peers.values()}
-                        entry = {"seq": seq, "done": True, "peers": peers,
-                                 "state": states.pop() if len(states) == 1 else "mixed" if states else "unknown"}
+                        entry = build_closed_write_operation(seq, existing, writes)
                         self._keep_operation(entry)
                         self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
                     if on_wrote is not None:
                         on_wrote(seq)
                     return seq
                 if seq not in self.operations:
-                    entry = {"seq": seq, "state": "sent", "done": False,
-                             "peers": {peer: {"state": "sent", "applied_at_ms": None, "late": False, "reason": None,
-                                              "applied_writes": None, "failed_write": None}
-                                       for peer in dict.fromkeys(w[0] for w in writes)}}
+                    entry = build_sent_operation(seq, writes)
                     self._keep_operation(entry)
                     self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
                 if on_wrote is not None:
@@ -1038,67 +833,9 @@ class Variables:
                            f"the control server no longer has operation {seq} before it was queued", detail)
 
     def _operation_confirmed(self, seq: int) -> bool:
-        existing = self.operations.get(seq)
-        if existing is not None:
-            return bool(existing["done"] or existing["state"] != "sent")
-        return seq <= self._forgotten_max and seq not in self._forgotten_open
-
-
-def _peer_rank(state: str) -> int:
-    if state in FINAL:
-        return 3
-    if state == "disconnected":
-        return 2
-    if state == "queued":
-        return 1
-    return 0
-
-
-def _finite_or_none(value: object) -> float | int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    return value
-
-
-def _check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float:
-    """A value of the request as the variable's type takes it. Compared before any conversion: a whole number of
-    400 digits is out of range, not an overflow."""
-    name, type_ = entry["name"], entry["type"]
-
-    def bad(expected: str) -> Rejected:
-        shown = cut(repr(value), 60)
-        return Rejected(400, "invalid-field", f"{peer}'s {name} takes {expected}, not {shown}", detail)
-
-    if type_ == "bool":
-        if not isinstance(value, bool):
-            raise bad("true or false")
-        return value
-    if type_ == "enum":
-        items = entry["enum"] or []
-        listed = ", ".join(f"{i['name']} ({i['value']})" for i in items[:20])
-        if isinstance(value, str):
-            for item in items:
-                if item["name"] == value:
-                    return item["value"]
-            raise bad(f"one of {listed}")
-        if isinstance(value, bool) or not isinstance(value, int) or value not in [i["value"] for i in items]:
-            raise bad(f"one of {listed} (the name or the number)")
-        return value
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise bad("a number")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise bad("a finite number")
-    low, high = entry["min"], entry["max"]
-    if type_ == "integer":
-        if isinstance(value, float):
-            if value != int(value) or abs(value) > EXACT:
-                raise bad("a whole number")
-            value = int(value)
-        if not INT64_MIN <= value <= INT64_MAX:
-            raise bad("a whole number of 64 bits")
-    elif isinstance(value, int) and abs(value) > 2 ** 1023:
-        raise bad("a number a double can hold")
-    if (low is not None and value < low) or (high is not None and value > high):
-        raise bad(f"a number from {'-inf' if low is None else format(low, 'g')} to "
-                  f"{'inf' if high is None else format(high, 'g')}")
-    return value if type_ == "integer" else float(value)
+        return operation_confirmed(
+            self.operations,
+            seq,
+            forgotten_max=self._forgotten_max,
+            forgotten_open=self._forgotten_open,
+        )
