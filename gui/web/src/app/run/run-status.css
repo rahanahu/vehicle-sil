@@ -31,13 +31,9 @@
 }
 
 /*
- * 押せるようになったばかりのボタン（ACTION_GUARD_MS の間は押しても何もしない）は薄く出し、押せるようになったら
- * 戻す（変わったことが見える）。
+ * 押せるようになったばかりのボタン（ACTION_GUARD_MS の間は disabledInteractive で aria-disabled="true"）から
+ * 押せる状態へ変わるときに、見た目も滑らかに戻す。
  */
-.actions button[data-armed='false']:not(.mat-mdc-button-disabled) {
-  opacity: 0.6;
-}
-
 .actions button {
   transition: opacity 150ms ease-out;
 }

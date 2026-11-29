@@ -177,7 +177,11 @@
               <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
             }
             @if (configs.value().truncated) {
-              <p class="hint" i18n>多すぎるので、一覧を途中で打ち切りました。</p>
+              <p class="hint" data-testid="configs-truncated" i18n>
+                上限（最大 1000 件・50,000 エントリ・深さ 6
+                階層）に達したため、一覧を途中で打ち切りました。--root &lt;dir&gt;
+                でディレクトリを絞り込んでください。
+              </p>
             }
           } @else if (configs.error()) {
             <p class="error" role="alert" i18n>構成ファイルの一覧を取得できませんでした。</p>

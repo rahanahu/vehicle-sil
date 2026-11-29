@@ -45,8 +45,9 @@ import {
 import { StopAction } from './run-session';
 
 /**
- * 操作のボタンが押せるようになってから、押しても何もしない時間（ミリ秒）。ダブルクリックの 2 回目や Enter の
- * 連打が、押せるようになったばかりの次の操作に届かないように（キーボードの Enter と Space も同じ）。
+ * 操作のボタンが押せるようになってから、押せるようになるまで待つ時間（ミリ秒）。その間も `aria-disabled="true"`
+ * （`disabledInteractive`）で押せないことを伝えつつフォーカスは保ち、ダブルクリックの 2 回目や Enter の連打が
+ * 押せるようになったばかりの次の操作に届かないようにする（キーボードの Enter と Space も同じ）。
  */
 export const ACTION_GUARD_MS = 800;
 
@@ -69,8 +70,9 @@ function around(
  * 状態の帯: いつも見えるところに、操作（開始 / 停止 / 待たずに止める）、結果、段階、経過と仮想時刻。
  * 画面の上に貼り付き、スクロールしても残る。狭い幅では折り返し、段階はいまの段階だけを出す。
  *
- * 開始と停止は別のボタンで、帯の決まった位置にいつも置く（押している最中に意味が入れ替わらない）。使えない方は
- * 押せなくする（フォーカスは受ける）。押せるようになったばかりのボタンは、ACTION_GUARD_MS の間は押しても何もしない。
+ * 開始と停止は別のボタンで、帯の決まった位置にいつも置く（押している最中に意味が入れ替わらない）。使えない方と、
+ * 押せるようになったばかりの ACTION_GUARD_MS の間は `disabledInteractive`（`aria-disabled="true"`）で押せなくする
+ * （フォーカスは受ける）。
  *
  * 帯の操作には、外から操作を足せる（`<app-run-status><app-time-buttons runStatusActions /></app-run-status>` のように、
  * `runStatusActions` の属性を付けた要素を中に置く）。開始と停止の後、「待たずに止める」の前に並ぶので、足した操作が
@@ -86,6 +88,7 @@ export class RunStatus {
   private readonly list = new Intl.ListFormat(inject(LOCALE_ID), { type: 'conjunction' });
   private readonly dialog = inject(MatDialog);
   private readonly document = inject(DOCUMENT);
+  private readonly hostElement = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly guardMs = inject(ACTION_GUARD);
   private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
 
@@ -438,7 +441,35 @@ export class RunStatus {
       const active = this.document.activeElement;
       if (!active || active === this.document.body) this.outcomeElement().nativeElement.focus();
     });
-    inject(DestroyRef).onDestroy(() => this.forceDialog?.close(false));
+    // 貼り付いた状態の帯の下に、スクロールやフォーカス移動した要素が隠れないよう scroll-padding-top を合わせる
+    let stickyTarget: HTMLElement | null = null;
+    const syncStickyPadding = () => {
+      const host = this.hostElement.nativeElement;
+      const target =
+        (host.closest('mat-sidenav-content') as HTMLElement | null) ??
+        this.document.documentElement;
+      if (stickyTarget && stickyTarget !== target) {
+        stickyTarget.style.removeProperty('--app-sticky-top');
+      }
+      stickyTarget = target;
+      const height = Math.ceil(host.getBoundingClientRect().height);
+      if (height > 0) {
+        target.style.setProperty('--app-sticky-top', `${height + 8}px`);
+      }
+    };
+    afterRenderEffect(() => {
+      syncStickyPadding();
+    });
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(syncStickyPadding);
+      resizeObserver.observe(this.hostElement.nativeElement);
+    }
+    inject(DestroyRef).onDestroy(() => {
+      this.forceDialog?.close(false);
+      resizeObserver?.disconnect();
+      stickyTarget?.style.removeProperty('--app-sticky-top');
+    });
   }
 
   protected pressStart(): void {

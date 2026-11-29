@@ -24,6 +24,10 @@ body {
   height: 100%;
 }
 
+html {
+  scroll-padding-top: var(--app-sticky-top, 0px);
+}
+
 body {
   margin: 0;
   background: var(--mat-sys-background);

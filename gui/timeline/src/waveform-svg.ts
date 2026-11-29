@@ -526,6 +526,28 @@ export function eventsLane(
   return lane;
 }
 
+export interface AxisLabels {
+  top: number;
+  bottom: number;
+  single: boolean;
+}
+
+/**
+ * Computes y-axis labels for a numeric lane. For `integer` variables, rounds inward from the
+ * padded scale `[lo, hi]` so padding fractions (like `2.16 / -0.16`) are never shown as axis
+ * labels, while keeping `[lo, hi]` unchanged for waveform rendering.
+ */
+export function axisLabels(type: string | undefined, lo: number, hi: number): AxisLabels {
+  if (type !== 'integer') return { top: hi, bottom: lo, single: false };
+  const norm = (n: number) => (n === 0 ? 0 : n);
+  const top = norm(Math.floor(hi));
+  const bottom = norm(Math.ceil(lo));
+  if (top > bottom) return { top, bottom, single: false };
+  if (top === bottom) return { top, bottom, single: true };
+  const mid = norm(Math.round((lo + hi) / 2));
+  return { top: mid, bottom: mid, single: true };
+}
+
 export function variableLane(
   c: TimelineContext,
   m: TimelineModel,
@@ -573,6 +595,7 @@ export function variableLane(
     if (keptValue(v.written, writtenEnd)) writtenStates.add('held');
   }
   const [fitLo, fitHi] = kind === 'number' ? laneRange(v, true) : [0, 1];
+  const fitLabels = axisLabels(info.type, fitLo, fitHi);
   const head = h(
     'div',
     {},
@@ -642,7 +665,10 @@ export function variableLane(
             'aria-pressed': fit ? 'true' : 'false',
             title: fit
               ? c.t('fit.toDeclared', { min: fmtNum(info.min), max: fmtNum(info.max) })
-              : c.t('fit.toValues', { min: fmtNum(fitLo), max: fmtNum(fitHi) }),
+              : c.t('fit.toValues', {
+                  min: fmtNum(fitLabels.bottom),
+                  max: fmtNum(fitLabels.top),
+                }),
             onclick: () => {
               if (c.state.fit.has(v.name)) c.state.fit.delete(v.name);
               else c.state.fit.add(v.name);
@@ -698,8 +724,14 @@ export function variableLane(
   if (kind === 'number') {
     const [lo, hi] = laneRange(v, fit);
     const y = (val: number) => area.y1 - ((val - lo) / (hi - lo || 1)) * (area.y1 - area.y0);
-    s('text', { class: 'range-label', x: 2, y: area.y0 + 9, text: fmtNum(hi) }, svg);
-    s('text', { class: 'range-label', x: 2, y: area.y1 - 2, text: fmtNum(lo) }, svg);
+    const labelsY = axisLabels(info.type, lo, hi);
+    if (labelsY.single) {
+      const midY = Math.min(area.y1 - 2, Math.max(area.y0 + 9, y(labelsY.top) + 3));
+      s('text', { class: 'range-label', x: 2, y: midY, text: fmtNum(labelsY.top) }, svg);
+    } else {
+      s('text', { class: 'range-label', x: 2, y: area.y0 + 9, text: fmtNum(labelsY.top) }, svg);
+      s('text', { class: 'range-label', x: 2, y: area.y1 - 2, text: fmtNum(labelsY.bottom) }, svg);
+    }
     drawBandsNumber(c, svg, v, scale, y, area, lo, hi);
     if (v.sampled)
       drawNumberSeries(

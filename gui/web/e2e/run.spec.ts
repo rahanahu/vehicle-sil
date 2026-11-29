@@ -1003,4 +1003,33 @@ test.describe('the screen at every width', () => {
     expect(r + g + b).toBeLessThan(3 * 80);
     await expect.poll(() => findLayoutProblems(page)).toEqual([]);
   });
+
+  test('sticky status bar does not overlap elements scrolled into view or keyboard-focused', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 600, height: 480 });
+    await choose(page, 'check-error.yaml');
+    const content = page.locator('mat-sidenav-content');
+    await expect
+      .poll(() =>
+        content.evaluate((el) => parseFloat(getComputedStyle(el).scrollPaddingTop || '0')),
+      )
+      .toBeGreaterThan(0);
+
+    // Scroll to bottom so elements below the sticky bar sit above the visible fold,
+    // then scroll the config combobox into view and focus it: it must clear the sticky bar.
+    await content.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    const target = page.getByTestId('config-select');
+    await target.evaluate((el) => {
+      el.scrollIntoView({ block: 'start' });
+      (el as HTMLElement).focus();
+    });
+    const [barBox, targetBox] = await Promise.all([
+      page.locator('app-run-status').boundingBox(),
+      target.boundingBox(),
+    ]);
+    expect(barBox).not.toBeNull();
+    expect(targetBox).not.toBeNull();
+    expect(targetBox!.y).toBeGreaterThanOrEqual(barBox!.y + barBox!.height - 1);
+  });
 });

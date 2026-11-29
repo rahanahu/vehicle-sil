@@ -716,3 +716,22 @@ test('timeline element: moved while it loads, it loads again and shows the file 
   expect((await events(page)).map(([, type]) => type)).toEqual(['load']);
   expect(problems).toEqual([]);
 });
+
+test('timeline element: Download JSON button works under strict CSP', async ({ page }) => {
+  const problems = await serve(
+    page,
+    '<vehicle-sil-timeline id="t" src="run.timeline.json"></vehicle-sil-timeline>',
+  );
+  await page.goto(`${ORIGIN}/test.html`);
+  const el = page.locator('#t');
+  const btn = el.getByRole('button', { name: 'Download JSON' });
+  await expect(btn).toBeVisible();
+  const [download] = await Promise.all([page.waitForEvent('download'), btn.click()]);
+  expect(download.suggestedFilename()).toBe('run.timeline.json');
+  const savedPath = await download.path();
+  expect(savedPath).toBeTruthy();
+  expect(readFileSync(savedPath!, 'utf8')).toBe(
+    readFileSync(join(REFERENCES, 'fails_beside.timeline.json'), 'utf8'),
+  );
+  expect(problems).toEqual([]);
+});

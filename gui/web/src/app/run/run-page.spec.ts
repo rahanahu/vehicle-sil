@@ -99,6 +99,29 @@ describe('RunPage', () => {
     expect(disabled(button(fixture, 'start'))).toBe(false);
   });
 
+  it('shows limits and --root guidance when the config list is truncated', async () => {
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http
+      .expectOne('api/configs')
+      .flush({ ...(response('configs') as object), truncated: true });
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    TestBed.tick();
+    const check = await checkRequest();
+    check.flush(response('check-passed'));
+    await settle();
+
+    const hint = text(fixture, 'configs-truncated');
+    expect(hint).toContain('1000');
+    expect(hint).toContain('50,000');
+    expect(hint).toContain('6');
+    expect(hint).toContain('--root <dir>');
+  });
+
   it('checks the chosen file, and checks again without a participant that is switched off', async () => {
     const fixture = await openWithFiles();
     // 起動のときのファイルがないので、一覧の最初のファイル

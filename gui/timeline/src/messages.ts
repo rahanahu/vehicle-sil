@@ -124,6 +124,7 @@ const en: MessageDictionary = {
   'page.panRight': 'Pan right',
   'page.unpinCursor': 'Unpin cursor',
   'page.clearRef': 'Clear Δt',
+  'page.download': 'Download JSON',
   'page.hint':
     'Drag: zoom · Shift+drag: pan · Ctrl+wheel: zoom · Click: pin cursor · Shift+click: Δt reference · Esc: unpin',
   'page.help':
@@ -548,6 +549,7 @@ const ja: MessageDictionary = {
   'page.panRight': '右へ移動',
   'page.unpinCursor': 'カーソル固定を解除',
   'page.clearRef': 'Δt を解除',
+  'page.download': 'JSON をダウンロード',
   'page.hint':
     'ドラッグ: 拡大 · Shift+ドラッグ: 移動 · Ctrl+ホイール: 拡大縮小 · クリック: カーソル固定 · Shift+クリック: Δt基準 · Esc: 解除',
   'page.help':

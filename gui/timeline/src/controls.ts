@@ -823,6 +823,51 @@ export function attachChartPointer(c: TimelineContext): void {
   });
 }
 
+/** Sanitizes a filename stem/basename so it contains no path separators or control characters. */
+function sanitizeName(raw: string, isPath: boolean): string {
+  const base = isPath ? (raw.replace(/\\/g, '/').split('/').pop() ?? '') : raw;
+  return Array.from(base, (ch) => (ch.charCodeAt(0) < 0x20 || /[<>:"/\\|?*]/.test(ch) ? '_' : ch))
+    .join('')
+    .replace(/^\.+/, '')
+    .trim();
+}
+
+/** Suggests a `.json` download filename for the currently loaded timeline. */
+export function downloadFileName(c: TimelineContext): string {
+  const file = c.state.file ? sanitizeName(c.state.file, true) : '';
+  if (file) return /\.json$/i.test(file) ? file : `${file}.timeline.json`;
+  const m = c.state.model;
+  const fromPath = nonEmptyString(m?.tl.scenario?.file) ?? nonEmptyString(m?.tl.file);
+  if (fromPath) {
+    const stem = sanitizeName(fromPath, true).replace(/\.ya?ml$/i, '');
+    if (stem) return /\.json$/i.test(stem) ? stem : `${stem}.timeline.json`;
+  }
+  const fromName = nonEmptyString(m?.name);
+  if (fromName) {
+    const stem = sanitizeName(fromName, false);
+    if (stem) return /\.json$/i.test(stem) ? stem : `${stem}.timeline.json`;
+  }
+  return 'timeline' + '.json';
+}
+
+/** Saves the currently displayed timeline JSON using a Blob and temporary `<a download>`. */
+export function downloadJsonImpl(c: TimelineContext): boolean {
+  if (!c.state.model || c.input === null) return false;
+  const jsonText = typeof c.input === 'string' ? c.input : JSON.stringify(c.input, null, 2);
+  const blob = new Blob([jsonText], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = downloadFileName(c);
+  a.rel = 'noopener';
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+  return true;
+}
+
 /** The buttons and keys of the chart. */
 export function attachControls(c: TimelineContext): void {
   attachChartPointer(c);
@@ -858,6 +903,9 @@ export function attachControls(c: TimelineContext): void {
   c.$('clear-ref')?.addEventListener('click', () => {
     c.state.refCursor = null;
     updateCursor(c);
+  });
+  c.$('download-json')?.addEventListener('click', () => {
+    downloadJsonImpl(c);
   });
   const chart = c.$('chart');
   if (!chart) return;

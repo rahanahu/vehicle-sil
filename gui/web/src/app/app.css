@@ -22,6 +22,10 @@
   min-height: 0;
 }
 
+mat-sidenav-content {
+  scroll-padding-top: var(--app-sticky-top, 0px);
+}
+
 /* ナビゲーションの幅は区分ごとに決まった値 */
 .nav {
   inline-size: var(--app-nav-width);

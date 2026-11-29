@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 SUFFIXES = (".yaml", ".yml")
+EXCLUDED_DIRS = frozenset({"build", "node_modules", "tools", "__pycache__"})
 MAX_DEPTH = 6  # directories below the root that the listing enters
 MAX_FILES = 1000  # files the listing returns
 MAX_ENTRIES = 50_000  # directory entries the listing looks at, in all
@@ -120,8 +121,8 @@ class ConfigRoot:
         return self.resolve(absolute.relative_to(self.root).as_posix()).relative
 
     def list(self) -> tuple[list[dict], bool]:
-        """([{path, modified, size, simulation}], truncated). Skips directories whose name starts with '.',
-        and does not follow links to directories."""
+        """([{path, modified, size, simulation}], truncated). Skips directories whose name starts with '.'
+        or is in EXCLUDED_DIRS, and does not follow links to directories."""
         files: list[dict] = []
         seen = 0
         truncated = False
@@ -141,6 +142,8 @@ class ConfigRoot:
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
+                        if entry.name in EXCLUDED_DIRS:
+                            continue
                         if depth < MAX_DEPTH:
                             stack.append((Path(entry.path), depth + 1))
                         else:
