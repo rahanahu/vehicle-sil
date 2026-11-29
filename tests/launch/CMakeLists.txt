@@ -9,6 +9,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_batch.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
+    test_cli_request.cpp
+    test_cli_spec.cpp
     test_config_executables.cpp
     test_connect_tool.cpp
     test_connections.cpp
@@ -30,6 +32,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
        vehicle_sil::control # the hub that the run's samples come from (test_traffic.cpp)
        vehicle_sil::control_silkit # the hub's transport of a real connection (test_run.cpp)
        vehicle_sil_cli # the other tools' exit codes and durations (test_shared_values.cpp)
+       vehicle_sil_launch_cli # pure CLI spec and request building of tools/launch (test_cli_*.cpp)
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)
        vehicle_sil::j1939) # the networks that the check's reports show (test_check_reports.cpp)
 # The tests of the units below the launcher's library are in tests/config, tests/scenario and tests/runner, with
