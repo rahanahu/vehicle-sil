@@ -1,0 +1,354 @@
+"""HTTP response models for app, configs, check, describe, connections, run acks, dashboard, scenarios, and recording."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import Field, StrictBool, StrictInt, StrictStr
+
+from .base import (
+    AtMs,
+    ContractModel,
+    ExactLiteral4,
+    FiniteFloat,
+    NonEmptyStr,
+    NonNegInt,
+    OpenContractModel,
+    ParamScalar,
+    PosInt,
+    RunTarget,
+    StampStr,
+    Utf8ParamScalar,
+    Utf8Str,
+    VariableRef,
+)
+
+
+class LauncherProblem(OpenContractModel):
+    code: StrictStr | None = None
+    message: StrictStr
+
+
+class LauncherVersionInfo(OpenContractModel):
+    vehicle_sil_launch: StrictInt
+    vehicle_sil: StrictStr
+    formats: dict[StrictStr, StrictInt] = Field(default_factory=dict)
+    features: list[StrictStr] = Field(default_factory=list)
+
+
+class LauncherInfo(ContractModel):
+    path: StrictStr
+    usable: StrictBool
+    problems: list[LauncherProblem]
+    version: LauncherVersionInfo | None
+
+
+class VariablesAvailability(ContractModel):
+    available: StrictBool
+    reason: StrictStr | None
+
+
+class ServerLimits(ContractModel):
+    log_lines_per_source: NonNegInt
+    check_timeout_s: StrictInt | FiniteFloat
+    speed_min: FiniteFloat
+    speed_max: FiniteFloat
+    step_ms_max: PosInt
+    watches: PosInt
+    watch_variables: PosInt
+    watch_period_ms_min: PosInt
+    watch_period_ms_max: PosInt
+    writes_per_request: PosInt
+    write_at_ms_max: PosInt
+    write_timeout_s: StrictInt | FiniteFloat
+
+
+class AppResponse(ContractModel):
+    vehicle_sil_gui: ExactLiteral4
+    version: NonEmptyStr
+    instance: NonEmptyStr
+    root: StrictStr
+    initial_file: StrictStr | None
+    launcher: LauncherInfo
+    variables: VariablesAvailability
+    limits: ServerLimits
+
+
+class ConfigEntry(ContractModel):
+    path: NonEmptyStr
+    modified: NonEmptyStr
+    size: NonNegInt
+    simulation: StrictBool
+
+
+class ConfigsResponse(ContractModel):
+    root: StrictStr
+    files: list[ConfigEntry]
+    truncated: StrictBool
+
+
+class ConfigGetResponse(ContractModel):
+    file: NonEmptyStr
+    text: StrictStr
+    stamp: StampStr
+
+
+class ConfigSaveResponse(ContractModel):
+    file: NonEmptyStr
+    stamp: StampStr
+
+
+class ScenarioCallFrame(OpenContractModel):
+    file: Utf8Str | None = None
+    line: NonNegInt | None = None
+    name: Utf8Str | None = None
+    params: dict[Utf8Str, Utf8ParamScalar] = Field(default_factory=dict)
+
+
+class FindingSummary(OpenContractModel):
+    severity: StrictStr
+    message: StrictStr
+    code: StrictStr | None = None
+    file: StrictStr | None = None
+    line: StrictInt | None = None
+    participant: StrictStr | None = None
+    network: StrictStr | None = None
+    key: StrictStr | None = None
+    detail: Any = None
+    call_stack: list[ScenarioCallFrame] | None = None
+
+
+class CheckParticipant(OpenContractModel):
+    name: StrictStr
+    line: StrictInt | None = None
+    command: list[StrictStr] | None = None
+    describe: StrictBool | None = None
+    required: StrictBool | None = None
+    enabled: StrictBool | None = None
+    manual: StrictBool | None = None
+    role: StrictStr | None = None
+    step_ms: StrictInt | None = None
+    status: StrictStr | None = None
+
+
+class CheckNetwork(OpenContractModel):
+    name: StrictStr
+    kind: StrictStr | None = None
+
+
+class CheckScenarioCaseDetail(OpenContractModel):
+    name: StrictStr
+    only: list[StrictStr] | None = None
+
+
+class CheckScenarioParamMeta(OpenContractModel):
+    name: StrictStr
+    type: StrictStr | None = None
+    values: list[StrictStr] | None = None
+    description: StrictStr | None = None
+
+
+class CheckScenarioParam(OpenContractModel):
+    name: StrictStr
+    value: ParamScalar
+    from_: StrictStr = Field(alias="from")
+    type: StrictStr | None = None
+    values: list[StrictStr] | None = None
+    description: StrictStr | None = None
+
+
+class CheckScenario(OpenContractModel):
+    file: StrictStr | None = None
+    name: StrictStr | None = None
+    case: StrictStr | None = None
+    cases: list[StrictStr] | None = None
+    case_details: list[CheckScenarioCaseDetail] | None = None
+    steps: NonNegInt | None = None
+    only: list[StrictStr] | None = None
+    params: list[CheckScenarioParam] | None = None
+    param_meta: list[CheckScenarioParamMeta] | None = None
+    missing_params: list[StrictStr] | None = None
+    skipped_steps: NonNegInt | None = None
+    unchecked_expects: NonNegInt | None = None
+    end_ms: NonNegInt | None = None
+
+
+class CheckObject(OpenContractModel):
+    result: StrictStr | None = None
+    variant: StrictStr | None = None
+    variants: list[StrictStr] | None = None
+    params: list[CheckScenarioParam] | None = None
+    participants: list[CheckParticipant] = Field(default_factory=list)
+    networks: list[CheckNetwork] | None = None
+    findings: list[FindingSummary] = Field(default_factory=list)
+    errors: NonNegInt | None = None
+    warnings: NonNegInt | None = None
+    notes: NonNegInt | None = None
+    stop_at_ms: PosInt | None = None
+    time_step_ms: PosInt | None = None
+    commands: StrictStr | None = None
+    scenario: CheckScenario | None = None
+
+
+class CheckResponse(ContractModel):
+    file: NonEmptyStr
+    disable: list[StrictStr]
+    manual: list[StrictStr]
+    scenario: StrictStr | None
+    exit_code: StrictInt
+    check: CheckObject
+
+
+class DescribeResponse(ContractModel):
+    file: NonEmptyStr
+    variant: StrictStr | None
+    exit_code: StrictInt
+    check: CheckObject
+
+
+class ConnectionTarget(OpenContractModel):
+    value: StrictStr
+    label: StrictStr | None = None
+    detail: StrictStr | None = None
+    usable: StrictBool
+    reason: StrictStr | None = None
+    in_use: StrictBool | None = None
+    in_use_by: list[StrictStr] | None = None
+    in_use_count: NonNegInt | None = None
+
+
+class ConnectionTargetList(OpenContractModel):
+    vehicle_sil_targets: StrictInt | None = None
+    tool: StrictStr | None = None
+    backend: StrictStr | None = None
+    source: StrictStr | None = None
+    targets: list[ConnectionTarget] = Field(default_factory=list)
+
+
+class ConnectionNetwork(OpenContractModel):
+    name: StrictStr
+    kind: StrictStr | None = None
+    tool: StrictStr | None = None
+    backend: StrictStr | None = None
+    tool_path: StrictStr | None = None
+    list: ConnectionTargetList | None = None
+
+
+class ConnectionsObject(OpenContractModel):
+    vehicle_sil_connections: StrictInt | None = None
+    vehicle_sil: StrictStr | None = None
+    file: StrictStr | None = None
+    result: StrictStr | None = None
+    networks: list[ConnectionNetwork] = Field(default_factory=list)
+    findings: list[FindingSummary] = Field(default_factory=list)
+
+
+class ConnectionsResponse(ContractModel):
+    file: NonEmptyStr
+    network: NonEmptyStr
+    exit_code: StrictInt
+    connections: ConnectionsObject
+
+
+class PrepareResponse(ContractModel):
+    instance: NonEmptyStr
+
+
+class RunResponse(RunTarget):
+    pass
+
+
+class StopSessionResponse(RunTarget):
+    pass
+
+
+class WriteResponse(ContractModel):
+    run_id: NonEmptyStr
+    operation: NonNegInt
+
+
+# ------------------------------------------------------------ Dashboard / Scenarios / Recording responses
+
+
+class DashboardErrorInfo(ContractModel):
+    line: NonNegInt
+    column: NonNegInt
+    at: StrictStr
+    message: StrictStr
+
+
+class DashboardPanel(ContractModel):
+    module: NonEmptyStr
+    url: NonEmptyStr
+
+
+class DashboardVariableItem(ContractModel):
+    variable: VariableRef
+    widget: StrictStr | None
+    label: StrictStr | None
+    options: dict[StrictStr, Any]
+
+
+class DashboardPanelItem(ContractModel):
+    panel: NonEmptyStr
+    label: StrictStr | None
+    options: dict[StrictStr, Any]
+    variables: list[VariableRef]
+
+
+class DashboardAutoItem(ContractModel):
+    auto: NonEmptyStr
+
+
+DashboardItem = DashboardVariableItem | DashboardPanelItem | DashboardAutoItem
+
+
+class DashboardSection(ContractModel):
+    title: StrictStr | None
+    collapsed: StrictBool
+    items: list[DashboardItem]
+
+
+class DashboardDocument(ContractModel):
+    title: StrictStr | None
+    panels: list[DashboardPanel]
+    sections: list[DashboardSection]
+
+
+class DashboardResponse(ContractModel):
+    file: NonEmptyStr
+    path: NonEmptyStr
+    found: StrictBool
+    errors: list[DashboardErrorInfo]
+    dashboard: DashboardDocument | None
+
+
+class ScenarioEntry(ContractModel):
+    path: NonEmptyStr
+    name: NonEmptyStr
+    size: NonNegInt
+
+
+class ScenariosResponse(ContractModel):
+    file: NonEmptyStr
+    directory: NonEmptyStr
+    found: StrictBool
+    scenarios: list[ScenarioEntry]
+    truncated: StrictBool
+
+
+class RecordingSummary(ContractModel):
+    run_id: NonEmptyStr
+    file: NonEmptyStr
+    state: Literal["running", "ended"]
+    available: StrictBool
+    reason: StrictStr | None
+    writes: NonNegInt
+    omitted: NonNegInt
+    steps: NonNegInt
+    end_ms: AtMs | None
+    yaml: StrictStr | None
+
+
+class RecordingResponse(ContractModel):
+    recording: RecordingSummary | None

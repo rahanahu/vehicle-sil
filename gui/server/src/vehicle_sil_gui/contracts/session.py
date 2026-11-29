@@ -1,0 +1,296 @@
+"""Variables, operations, and session summary contract models."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import StrictBool, StrictInt, StrictStr, ValidationInfo, field_validator
+
+from .base import (
+    CommandId,
+    ContractModel,
+    FiniteNumber,
+    NonEmptyStr,
+    NonEmptyUtf8Str,
+    NonNegInt,
+    OmitAfterScenario,
+    OmitAtMs,
+    OmitNonEmptyStr,
+    OmitNonEmptyUtf8Str,
+    OmitOnly,
+    OmitOptionalBool,
+    OmitRecordAfterFailMs,
+    OmitSpeedValue,
+    OmitStepMs,
+    OmitStr,
+    OpenContractModel,
+    ParamScalar,
+    PosInt,
+    RuntimeStatus,
+    ServerAllowed,
+    SpeedValue,
+    StepMs,
+    UniqueNameList,
+    Utf8Str,
+    CautionInfo,
+    _check_unique_names,
+)
+from .responses import CheckObject, CheckScenarioParam, FindingSummary, ScenarioCallFrame
+
+
+class VariableEnumItem(ContractModel):
+    name: StrictStr
+    value: StrictInt
+
+
+class VariableSpec(ContractModel):
+    name: NonEmptyStr
+    type: Literal["bool", "integer", "real", "enum"]
+    role: Literal["input", "output", "parameter"]
+    writable: StrictBool
+    builtin: StrictBool
+    unit: StrictStr
+    description: StrictStr
+    min: FiniteNumber | None
+    max: FiniteNumber | None
+    step: FiniteNumber | None
+    enum: list[VariableEnumItem] | None
+    availability: Annotated[Literal["active", "inactive", "unknown"] | None, OmitOnly] = None
+
+
+class VariablePeer(ContractModel):
+    name: NonEmptyStr
+    connected: StrictBool
+    variables: list[VariableSpec]
+
+
+class OperationPeerResult(ContractModel):
+    state: StrictStr
+    applied_at_ms: StrictInt | None
+    late: StrictBool
+    reason: StrictStr | None
+    applied_writes: NonNegInt | None
+    failed_write: NonNegInt | None
+
+
+class OperationRecord(ContractModel):
+    seq: NonNegInt
+    state: StrictStr
+    done: StrictBool
+    peers: dict[StrictStr, OperationPeerResult]
+
+
+class VariablesSummary(ContractModel):
+    state: Literal["off", "connecting", "ready", "failed", "ended"]
+    reason: StrictStr | None
+    peers: list[VariablePeer]
+    peers_omitted: NonNegInt
+    variables_omitted: NonNegInt
+    operations: list[OperationRecord]
+    operations_from_seq: NonNegInt
+    operations_open_omitted: NonNegInt
+
+
+class SessionLauncherSummary(ContractModel):
+    pid: StrictInt | None
+    running: StrictBool
+    exit_code: StrictInt | None
+    signal: StrictInt | None
+    silent_s: NonNegInt | None
+    mode: Literal["hot", "cold"]
+    process_alive: StrictBool
+
+
+class LogSourceStats(ContractModel):
+    kept: NonNegInt
+    dropped: NonNegInt
+
+
+class SessionProblem(ContractModel):
+    code: NonEmptyStr
+    message: StrictStr
+    detail: Any
+
+
+class ScenarioStepSummary(OpenContractModel):
+    index: PosInt
+    status: Utf8Str
+    file: Utf8Str | None = None
+    line: StrictInt | None = None
+    failed_line: PosInt | None = None
+    kind: Utf8Str | None = None
+    name: Utf8Str | None = None
+    text: Utf8Str | None = None
+    start_ms: FiniteNumber | None = None
+    at_ms: FiniteNumber | None = None
+    end_ms: FiniteNumber | None = None
+    code: Utf8Str | None = None
+    message: Utf8Str | None = None
+    call_stack: list[ScenarioCallFrame] | None = None
+
+
+class SessionScenarioSummary(ContractModel):
+    file: NonEmptyUtf8Str
+    name: Utf8Str | None
+    case: Utf8Str | None = None
+    params: list[CheckScenarioParam] | None = None
+    status: Utf8Str | None
+    step_count: NonNegInt | None
+    over_at_ms: FiniteNumber | None
+    steps: list[ScenarioStepSummary]
+    steps_omitted: NonNegInt
+    timeline_url: Utf8Str | None
+    handed_over: StrictBool
+
+
+class RegistrySummary(OpenContractModel):
+    uri: StrictStr | None
+    omitted_fields: list[StrictStr] | None = None
+
+
+class TimeSummary(OpenContractModel):
+    event: Literal["time"]
+    seq: NonNegInt | None = None
+    t_ms: NonNegInt | None = None
+    sim_ms: StrictInt
+    actual_speed: FiniteNumber | None = None
+    late_steps: NonNegInt | None = None
+    max_late_ms: NonNegInt | None = None
+    slipped_ms: NonNegInt | None = None
+    late_ms: NonNegInt | None = None
+    omitted_fields: list[StrictStr] | None = None
+
+
+class CommandSummary(OpenContractModel):
+    seq: NonNegInt | None = None
+    command: StrictStr | None = None
+    source: StrictStr | None = None
+    accepted: StrictBool
+    message: StrictStr | None = None
+    reason: StrictStr | None = None
+    ms: PosInt | None = None
+    at_ms: NonNegInt | None = None
+    asked_run: StrictStr | None = None
+    id: CommandId | None = None
+    omitted_fields: list[StrictStr] | None = None
+
+
+class LauncherAllowedItem(OpenContractModel):
+    ok: StrictBool
+    reason: StrictStr | None
+    message: StrictStr | None
+    caution: CautionInfo | None
+
+
+class LauncherStateSummary(OpenContractModel):
+    seq: NonNegInt
+    rev: CommandId
+    allowed: dict[StrictStr, LauncherAllowedItem]
+    handed_over: StrictBool = False
+    scenario_over_at_ms: NonNegInt | None = None
+
+
+class ParticipantControlLink(OpenContractModel):
+    state: StrictStr
+    name: StrictStr | None = None
+    variables: NonNegInt | None = None
+    version: StrictInt | StrictStr | None = None
+
+
+class ParticipantSummary(OpenContractModel):
+    name: StrictStr
+    state: OmitStr = None
+    pid: StrictInt | None = None
+    exit_code: StrictInt | None = None
+    signal: StrictStr | StrictInt | None = None
+    reason: StrictStr | None = None
+    stop_requested: StrictBool | None = None
+    control_link: ParticipantControlLink | None = None
+    omitted_fields: list[StrictStr] | None = None
+
+
+class ResultSummary(OpenContractModel):
+    result: StrictStr
+    ok: StrictBool
+    end: StrictStr | None = None
+    message: StrictStr | None = None
+
+
+class SessionIntentSummary(ContractModel):
+    """Root-relative run intent suitable for re-submitting to `POST /api/run` with `session.file`."""
+
+    variant: OmitNonEmptyStr = None
+    disable: Annotated[UniqueNameList | None, OmitOnly] = None
+    enable: Annotated[UniqueNameList | None, OmitOnly] = None
+    manual: Annotated[UniqueNameList | None, OmitOnly] = None
+    scenario: OmitNonEmptyStr = None
+    case: OmitNonEmptyUtf8Str = None
+    after_scenario: OmitAfterScenario = None
+    record: Annotated[list[NonEmptyUtf8Str] | None, OmitOnly] = None
+    record_after_fail_ms: OmitRecordAfterFailMs = None
+    record_events: OmitOptionalBool = None
+    record_can: OmitOptionalBool = None
+    params: Annotated[dict[StrictStr, ParamScalar] | None, OmitOnly] = None
+    strict: OmitOptionalBool = None
+    connect: Annotated[dict[NonEmptyStr, StrictStr] | None, OmitOnly] = None
+    time_policy: OmitNonEmptyStr = None
+    speed: OmitSpeedValue = None
+    start_paused: OmitOptionalBool = None
+    stop_at_ms: OmitStepMs = None
+    late_tolerance_ms: OmitAtMs = None
+
+    @field_validator("disable", "enable", "manual")
+    @classmethod
+    def _unique_participants(cls, value: list[str] | None, info: ValidationInfo) -> list[str] | None:
+        return _check_unique_names(info.field_name or "list", value)
+
+
+class SessionWsSummary(ContractModel):
+    """Session summary in WS `session` frames (omits `variables`)."""
+
+    id: NonEmptyStr
+    run_t0_ms: NonNegInt | None
+    file: NonEmptyStr
+    disable: list[StrictStr]
+    manual: list[StrictStr]
+    speed: SpeedValue | None
+    start_paused: StrictBool
+    started_at: NonEmptyStr
+    ended_at: StrictStr | None
+    state: Literal["running", "ended"]
+    launcher: SessionLauncherSummary
+    stop: Literal["none", "requested", "forced"]
+    phase: StrictStr | None
+    last_seq: NonNegInt | None
+    last_t_ms: NonNegInt | None
+    time: TimeSummary | None
+    check: CheckObject | None
+    registry: RegistrySummary | None
+    participants: list[ParticipantSummary]
+    participants_omitted: NonNegInt
+    findings: list[FindingSummary]
+    findings_omitted: NonNegInt
+    last_command: CommandSummary | None
+    launcher_state: LauncherStateSummary | None
+    allowed: ServerAllowed
+    result: ResultSummary | None
+    log: dict[StrictStr, LogSourceStats]
+    problems: list[SessionProblem]
+    problems_omitted: NonNegInt
+    scenario: SessionScenarioSummary | None
+    timeline_url: Utf8Str | None = None
+    stop_at_ms: StepMs | None = None
+    intent: SessionIntentSummary | None = None
+
+
+class SessionSummary(SessionWsSummary):
+    """Full session summary in `GET /api/session` and WS `hello` (includes `variables`)."""
+
+    variables: VariablesSummary
+
+
+class SessionResponse(ContractModel):
+    instance: NonEmptyStr
+    session: SessionSummary | None
+    allowed: ServerAllowed
+    runtime: RuntimeStatus
