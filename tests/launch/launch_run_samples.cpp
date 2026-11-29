@@ -31,10 +31,10 @@ void scenario_samples(const Options& o)
     const std::vector<Form> forms{
         {"a hold over a step that is wrong between two samples",
          "  - at_ms: 1000\n    expect: { Body.healthy: true }\n    hold_for_ms: 100\n",
-         "not true for 100 ms (from 1000 ms): at 1053 ms Body.healthy eq true, but it was false (its sample of 1053 ms)", "1100"},
+         "not true for 100 ms (from 1000 ms to 1100 ms): at 1053 ms Body.healthy eq true, but it was false (its sample of 1053 ms)", "1100"},
         {"a hold that has no sample of the ECU's own period in it",
          "  - at_ms: 1051\n    expect: { Body.healthy: true }\n    hold_for_ms: 8\n",
-         "not true for 8 ms (from 1051 ms): at 1053 ms Body.healthy eq true, but it was false (its sample of 1053 ms)", "1059"},
+         "not true for 8 ms (from 1051 ms to 1059 ms): at 1053 ms Body.healthy eq true, but it was false (its sample of 1053 ms)", "1059"},
         {"an expect at a time between two samples", "  - at_ms: 1053\n    expect: { Body.healthy: true }\n",
          "not true at 1053 ms: Body.healthy eq true, but it was false (its sample of 1053 ms)", "1053"},
     };

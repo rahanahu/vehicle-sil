@@ -2130,6 +2130,26 @@ TEST_CASE(behind_real_time_says_that_what_is_connected_outside_does_not_wait)
     // With --time-policy free the run is not kept to real time: the plain message.
     o.time_lock = TimeLock{false, {"ETH"}, {}};
     check_text(message(o), plain);
+
+    // When a run aborted due to participant failure (participant-failed), behind-real-time
+    // collapses to a concise 1-line summary instead of the verbose tuning paragraph.
+    RunOutcome aborted = o;
+    aborted.end.simulation = SimulationEnd::Aborted;
+    aborted.end.failed_participant = "Engine";
+    aborted.participants[0].ending = Ending::Exited;
+    aborted.participants[0].exit = ExitStatus{2, std::nullopt};
+    const std::string aborted_msg = message(aborted);
+    check_text(aborted_msg,
+               "the simulation fell behind real time before it aborted (3 of 100 paced steps late, max 40 ms, "
+               "slipped 90 ms; see participant-failed above)");
+    CHECK(aborted_msg.find("Lower the speed") == std::string::npos);
+
+    // A timeout-aborted run without participant-failed keeps the full behind-real-time paragraph.
+    RunOutcome timed_out = o;
+    timed_out.end.simulation = SimulationEnd::Aborted;
+    timed_out.end.timed_out = true;
+    timed_out.end.timeout_ms = 3000;
+    check_text(message(timed_out), plain);
 }
 
 TEST_CASE(two_networks_whose_bridges_report_one_device_under_two_names_are_connect_target_shared)

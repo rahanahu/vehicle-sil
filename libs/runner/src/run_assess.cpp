@@ -694,30 +694,44 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
     }
     if (const config::RunTiming& t = outcome.timing; t.late_steps > 0)
     {
-        const auto actual = t.actual_speed();
-        add(config::Severity::Warning, "behind-real-time",
-            "the simulation fell behind real time: " + std::to_string(t.late_steps) + " of " + std::to_string(t.paced_steps) +
-                " paced steps of the launcher's controller (" + std::to_string(t.time_step_ms) + " ms each) began more than " +
-                std::to_string(t.late_tolerance_ms) + " ms (late_tolerance_ms) after the real time they stand for, the latest by " +
-                std::to_string(t.max_late_ms) + " ms" +
-                (t.late_ms > 0 ? "; when the run ended, the next step was " + std::to_string(t.late_ms) +
-                                     " ms overdue (the simulation was not moving)"
-                               : std::string{}) +
-                ". The launcher does not catch up after a late step (the ECUs' periodic messages would leave in a burst): it "
-                "goes on at the speed from there, so the simulation came " +
-                std::to_string(t.slipped_ms) + " ms behind in all" +
-                (actual ? " and ran at " + config::speed_text(actual) + " times real time (pauses not counted)" : std::string{}) +
-                "; a device attached in real time got the ECUs' messages late by up to that" +
-                (outcome.time_lock.locked
-                     ? " (" + config::detail::connected_outside(outcome.time_lock) +
-                           ": what is connected there does not wait, so the run was that far off from it)"
-                     : std::string{}) +
-                ". Lower the speed (speed, run "
-                "--speed), or find what is slow: an ECU whose step takes long needs a lighter step (a larger step of that "
-                "ECU does not help), and many ECUs with small steps cost a round of synchronisation per step (larger ECU "
-                "steps and a larger time_step_ms help then). The launcher cannot tell which participant is slow: leave ECUs "
-                "out one at a time (--disable <name>) and compare",
-            nullptr);
+        const bool aborted_by_participant =
+            outcome.end.simulation == SimulationEnd::Aborted &&
+            std::any_of(out.begin(), out.end(), [](const config::Finding& f) { return f.code == "participant-failed"; });
+        if (aborted_by_participant)
+        {
+            add(config::Severity::Warning, "behind-real-time",
+                "the simulation fell behind real time before it aborted (" + std::to_string(t.late_steps) + " of " +
+                    std::to_string(t.paced_steps) + " paced steps late, max " + std::to_string(t.max_late_ms) +
+                    " ms, slipped " + std::to_string(t.slipped_ms) + " ms; see participant-failed above)",
+                nullptr);
+        }
+        else
+        {
+            const auto actual = t.actual_speed();
+            add(config::Severity::Warning, "behind-real-time",
+                "the simulation fell behind real time: " + std::to_string(t.late_steps) + " of " + std::to_string(t.paced_steps) +
+                    " paced steps of the launcher's controller (" + std::to_string(t.time_step_ms) + " ms each) began more than " +
+                    std::to_string(t.late_tolerance_ms) + " ms (late_tolerance_ms) after the real time they stand for, the latest by " +
+                    std::to_string(t.max_late_ms) + " ms" +
+                    (t.late_ms > 0 ? "; when the run ended, the next step was " + std::to_string(t.late_ms) +
+                                         " ms overdue (the simulation was not moving)"
+                                   : std::string{}) +
+                    ". The launcher does not catch up after a late step (the ECUs' periodic messages would leave in a burst): it "
+                    "goes on at the speed from there, so the simulation came " +
+                    std::to_string(t.slipped_ms) + " ms behind in all" +
+                    (actual ? " and ran at " + config::speed_text(actual) + " times real time (pauses not counted)" : std::string{}) +
+                    "; a device attached in real time got the ECUs' messages late by up to that" +
+                    (outcome.time_lock.locked
+                         ? " (" + config::detail::connected_outside(outcome.time_lock) +
+                               ": what is connected there does not wait, so the run was that far off from it)"
+                         : std::string{}) +
+                    ". Lower the speed (speed, run "
+                    "--speed), or find what is slow: an ECU whose step takes long needs a lighter step (a larger step of that "
+                    "ECU does not help), and many ECUs with small steps cost a round of synchronisation per step (larger ECU "
+                    "steps and a larger time_step_ms help then). The launcher cannot tell which participant is slow: leave ECUs "
+                    "out one at a time (--disable <name>) and compare",
+                nullptr);
+        }
     }
     std::ranges::move(time_changed_findings(outcome), std::back_inserter(out));
     std::ranges::move(nothing_received_findings(outcome), std::back_inserter(out));

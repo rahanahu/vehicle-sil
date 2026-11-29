@@ -70,7 +70,8 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
             const std::size_t index = watch.step;
             std::string message =
                 (watch.beside ? "not true during the " + std::string(step_kind_name(step.kind)) + " (" + during(index, watch) + ")"
-                              : "not true for " + std::to_string(*step.hold_for_ms) + " ms (from " + ms_text(watch.from) + " ms)") +
+                              : "not true for " + std::to_string(*step.hold_for_ms) + " ms (from " + ms_text(watch.from) + " ms to " +
+                                    ms_text(*watch.until) + " ms)") +
                 ": at " + ms_text(t) + " ms " + unmetNow;
             TimelineFailure failure = unmet_values(step, watch.beside ? std::optional<SimTime>(watch.from) : std::nullopt);
             watch.step = run_.steps.size();

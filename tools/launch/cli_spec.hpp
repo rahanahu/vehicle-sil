@@ -82,4 +82,12 @@ struct VersionArgs
 /// Optional features this build adds to `launch::kFeatures` for `version --json`.
 [[nodiscard]] std::vector<std::string_view> build_features(bool control_server_enabled);
 
+/// If `option_name` (without leading "--") is a `run`-only option that `test` does not accept,
+/// returns a clear usage diagnostic explaining why and pointing to `vehicle_sil_launch run`.
+[[nodiscard]] std::optional<std::string> test_run_only_option_error(std::string_view option_name);
+
+/// Scans `rest` (up to `--`) for a `run`-only option passed to `test`, skipping values of valid
+/// `test` options and stopping at any other unknown option so left-to-right error order is kept.
+[[nodiscard]] std::optional<std::string> find_test_run_only_option_error(const std::vector<std::string>& rest);
+
 } // namespace vehicle_sil::launch_cli

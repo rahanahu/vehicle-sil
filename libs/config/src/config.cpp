@@ -108,6 +108,8 @@ std::optional<SimulationConfig> Reader::read()
               "others or put them in files of their own");
     }
     bool hasVersion = false;
+    bool hasScenarioVersion = false;
+    bool hasScenarioTemplateVersion = false;
     bool hasNetworks = false;
     bool hasParticipants = false;
     std::size_t participantsLine = 0;
@@ -186,8 +188,27 @@ std::optional<SimulationConfig> Reader::read()
         }
         else
         {
+            if (key == "vehicle_sil_scenario")
+            {
+                hasScenarioVersion = true;
+            }
+            else if (key == "vehicle_sil_scenario_template")
+            {
+                hasScenarioTemplateVersion = true;
+            }
             unknown_key(child, key, "", kTopKeys);
         }
+    }
+    if (!hasVersion && (hasScenarioVersion || hasScenarioTemplateVersion))
+    {
+        const std::string what = hasScenarioVersion ? "a scenario (vehicle_sil_scenario)"
+                                                    : "a scenario template (vehicle_sil_scenario_template)";
+        findings_.insert(findings_.begin(),
+                         Finding{Severity::Error, "not-a-configuration",
+                                 "this file looks like " + what +
+                                     ", not a simulation configuration (vehicle_sil_simulation): pass the simulation "
+                                     "configuration file first, and scenario files after it (or with --scenario)",
+                                 0, "", ""});
     }
     if (!hasVersion)
     {

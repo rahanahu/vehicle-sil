@@ -1551,3 +1551,55 @@ TEST_CASE(test_file_validates_config_first_expands_default_scenarios_and_disting
         CHECK(inhCmd.find("--request bench.json") != std::string::npos);
     }
 }
+
+TEST_CASE(test_file_exits_4_without_scenario_table_when_config_check_fails)
+{
+    const auto dir = fresh_dir("batch-bad-config");
+    write(dir / "sim.yaml", kConfig);
+    write(dir / "scn.yaml", kPlain);
+    write(dir / "tpl.yaml", "vehicle_sil_scenario_template: 1\nsteps:\n  - set: { Engine.level: 1 }\n");
+    write(dir / "broken.yaml", "vehicle_sil_simulation: 2\nnetworks: []\n");
+
+    // Scenario passed first as <config> (even with sim.yaml passed as scenario): usage error (exit 4),
+    // dedicated first finding, no runs, no scenario table, no inverted run_alone command.
+    {
+        TestOptions opts;
+        opts.scenario_targets = {"sim.yaml"};
+        const TestReport rep = test_in(dir, "scn.yaml", opts);
+        CHECK(rep.result() == TestResult::Usage && rep.exit_code() == 4);
+        CHECK(rep.runs.empty());
+        CHECK(!rep.findings.empty());
+        check_text(rep.findings[0].code, "not-a-configuration");
+        CHECK(rep.findings[0].message.find("a scenario (vehicle_sil_scenario)") != std::string::npos);
+        const std::string text = format_test_text(rep);
+        CHECK(text.find("to see a failed run in full") == std::string::npos);
+        CHECK(text.find("usage: nothing was run\n") != std::string::npos);
+        const std::string json = format_test_json(rep);
+        CHECK(json.find("\"vehicle_sil_test\": 1,") != std::string::npos);
+        CHECK(json.find("\"result\": \"usage\",") != std::string::npos);
+        CHECK(json.find("\"runs\": [],") != std::string::npos);
+        CHECK(json.find("\"code\": \"not-a-configuration\"") != std::string::npos);
+    }
+
+    // Scenario template passed as <config> with no extra args fails before looking for scenarios/.
+    {
+        TestOptions opts;
+        const TestReport rep = test_in(dir, "tpl.yaml", opts);
+        CHECK(rep.result() == TestResult::Usage && rep.exit_code() == 4);
+        CHECK(rep.runs.empty());
+        CHECK(!rep.findings.empty());
+        check_text(rep.findings[0].code, "not-a-configuration");
+        CHECK(rep.findings[0].message.find("a scenario template (vehicle_sil_scenario_template)") != std::string::npos);
+    }
+
+    // Broken simulation config (missing participants) returns exit 4 without running scenarios.
+    {
+        TestOptions opts;
+        opts.scenario_targets = {"scn.yaml"};
+        const TestReport rep = test_in(dir, "broken.yaml", opts);
+        CHECK(rep.result() == TestResult::Usage && rep.exit_code() == 4);
+        CHECK(rep.runs.empty());
+        CHECK(!rep.findings.empty());
+        check_text(rep.findings[0].code, "missing-key");
+    }
+}

@@ -71,6 +71,12 @@ TEST_CASE(scenario_files_are_read_beside_the_scenario_file)
     CHECK(!read("none.csv", problem).has_value());
     CHECK(problem.rfind("does not exist (looked for ", 0) == 0);
     CHECK(problem.find("): the path is from the scenario file's directory; check it") != std::string::npos);
+    // Subdirectory missing CSV path uses consistent forward slashes (process::shown_path), never mixed separators.
+    CHECK(!read("traces/missing.csv", problem).has_value());
+    check_text(problem,
+               "does not exist (looked for " + process::shown_path(dir / "traces/missing.csv") +
+                   "): the path is from the scenario file's directory; check it");
+    CHECK(problem.find('\\') == std::string::npos);
 
     const auto readTpl = files_beside(dir / "s.yaml", "the template file");
     CHECK(!readTpl("traces", problem).has_value());

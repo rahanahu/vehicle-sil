@@ -1198,3 +1198,52 @@ TEST_CASE(scenario_nested_template_second_condition_failure_and_paren_filename)
         }
     }
 }
+
+TEST_CASE(scenario_template_shown_paths_use_consistent_forward_slashes)
+{
+    const std::string tpl =
+        "vehicle_sil_scenario_template: 1\n"
+        "steps:\n"
+        "  - set: { Body.level: 1 }\n";
+    const auto reader = [&tpl](const std::string& p, std::string& err) -> std::optional<std::string> {
+        if (p == "templates/init.yaml")
+        {
+            return tpl;
+        }
+        err = "does not exist";
+        return std::nullopt;
+    };
+    const std::string scen =
+        "vehicle_sil_scenario: 1\n"
+        "steps:\n"
+        "  - template: templates/init.yaml\n";
+
+    // Windows-style backslash scenario path produces forward-slash template path with no mixed separators.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "C:\\work\\scenarios\\main.yaml";
+        ctx.read_template = reader;
+        const ScenarioRead r = read_scenario(scen, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        check_text(r.scenario->steps[0].file, "C:/work/scenarios/templates/init.yaml");
+        CHECK(r.scenario->steps[0].file.find('\\') == std::string::npos);
+    }
+    // Windows drive-root scenario path.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "C:\\main.yaml";
+        ctx.read_template = reader;
+        const ScenarioRead r = read_scenario(scen, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        check_text(r.scenario->steps[0].file, "C:/templates/init.yaml");
+    }
+    // POSIX root scenario path preserves leading '/'.
+    {
+        ScenarioContext ctx;
+        ctx.scenario_file = "/main.yaml";
+        ctx.read_template = reader;
+        const ScenarioRead r = read_scenario(scen, catalog(), ctx);
+        CHECK(r.scenario.has_value());
+        check_text(r.scenario->steps[0].file, "/templates/init.yaml");
+    }
+}

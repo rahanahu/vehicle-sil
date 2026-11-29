@@ -1086,6 +1086,13 @@ int main(int argc, char** argv)
     std::optional<std::string> active_variant;
     try
     {
+        if (isTest)
+        {
+            if (const auto err = launch_cli::find_test_run_only_option_error(rest))
+            {
+                throw cli::UsageError(*err);
+            }
+        }
         const cli::Args args(rest, spec.value_options, spec.flags, spec.repeatable);
         code = isRun           ? run(args, active_control_metrics, active_variant)
                : isServe       ? serve(args, stream, serve_instance)

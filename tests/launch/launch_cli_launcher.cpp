@@ -1654,7 +1654,8 @@ void connect(const Options& o)
                 "run --disable bridge.ETH_EXT wrote:\n" + run.standard_output + run.standard_error);
     }
     expect_usage({"test", shown_path(config), "--connect", "ETH_EXT=eth0", shown_path(o.work_dir)},
-                 "unknown option --connect");
+                 "test does not accept --connect: use --request <file> for shared real-bus connections, "
+                 "or run one simulation with vehicle_sil_launch run --connect <network>=<target>");
     // The value after --connect is not the file.
     const Captured json =
         launch(o, {"run", "--json", "--connect", "ETH_EXT=eth0", "--disable", "bridge.ETH_EXT", shown_path(config)});

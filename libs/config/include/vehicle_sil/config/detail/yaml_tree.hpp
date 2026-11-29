@@ -18,7 +18,10 @@ namespace vehicle_sil::config::detail {
 class YamlSyntaxError : public std::runtime_error
 {
 public:
-    YamlSyntaxError(const std::string& text, std::size_t line) : std::runtime_error(text), line_(line) {}
+    YamlSyntaxError(const std::string& text, std::size_t line, std::string source_line = {})
+        : std::runtime_error(text), line_(line), source_line_(std::move(source_line))
+    {
+    }
     [[nodiscard]] std::size_t line() const noexcept { return line_; }
 
     /// The first line of the parser's text, without its "ERROR: ".
@@ -28,6 +31,10 @@ public:
         if (first.rfind("ERROR: ", 0) == 0)
         {
             first.erase(0, 7);
+        }
+        if (first == "parse error")
+        {
+            first += " (check preceding lines for an unclosed '{', '[', quote, or mismatched indentation)";
         }
         return first;
     }
@@ -39,6 +46,7 @@ public:
         const std::string text = what();
         const auto newline = text.find('\n');
         std::string out;
+        bool first_line = true;
         for (std::size_t at = newline == std::string::npos ? text.size() : newline + 1; at < text.size();)
         {
             const auto end = std::min(text.find('\n', at), text.size());
@@ -50,6 +58,27 @@ public:
                     line.erase(cut);
                 }
             }
+            if (first_line && !source_line_.empty() && line_ > 0)
+            {
+                // rapidyaml parses in-place on a mutable arena copy and may mutate characters when
+                // folding scalars across an unclosed flow construct. Replace the snippet after
+                // "<line>:<col>: " with the original unmodified source line.
+                const std::string line_prefix = std::to_string(line_) + ":";
+                if (line.rfind(line_prefix, 0) == 0)
+                {
+                    std::size_t col_end = line_prefix.size();
+                    while (col_end < line.size() && line[col_end] >= '0' && line[col_end] <= '9')
+                    {
+                        ++col_end;
+                    }
+                    if (col_end > line_prefix.size() && col_end + 1 < line.size() && line[col_end] == ':' &&
+                        line[col_end + 1] == ' ')
+                    {
+                        line = line.substr(0, col_end + 2) + source_line_;
+                    }
+                }
+            }
+            first_line = false;
             while (!line.empty() && (line.back() == ' ' || line.back() == '\r'))
             {
                 line.pop_back();
@@ -66,6 +95,7 @@ public:
 
 private:
     std::size_t line_;
+    std::string source_line_;
 };
 
 [[nodiscard]] inline std::string to_string(ryml::csubstr s)
@@ -79,7 +109,7 @@ class YamlDocument
 {
 public:
     explicit YamlDocument(std::string_view text) :
-      handler_(ryml::Callbacks(nullptr, nullptr, nullptr, &on_error)),
+      handler_(ryml::Callbacks(&source_, nullptr, nullptr, &on_error)),
       parser_(std::make_unique<ryml::Parser>(&handler_, ryml::ParserOptions().locations(true)))
     {
         if (text.substr(0, 3) == "\xEF\xBB\xBF")
@@ -92,9 +122,11 @@ public:
         {
             return;
         }
+        source_ = text;
         const ryml::csubstr content(text.data(), text.size());
         tree_ = text[first] == '{' ? ryml::parse_json_in_arena(parser_.get(), content)
                                    : ryml::parse_in_arena(parser_.get(), content);
+        source_ = {};
     }
 
     YamlDocument(const YamlDocument&) = delete;
@@ -147,12 +179,53 @@ public:
     [[nodiscard]] std::size_t line(ryml::id_type node) const { return parser_->location(tree_, node).line + 1; }
 
 private:
-    [[noreturn]] static void on_error(const char* message, std::size_t length, ryml::Location location, void*)
+    static std::string extract_source_line(std::string_view source, std::size_t line_no)
     {
-        // The parser counts the lines of its errors from 1 (those of the nodes from 0).
-        throw YamlSyntaxError(std::string(message, length), location.line);
+        if (line_no == 0 || source.empty())
+        {
+            return {};
+        }
+        std::size_t current = 1;
+        std::size_t pos = 0;
+        while (current < line_no && pos < source.size())
+        {
+            const auto nl = source.find('\n', pos);
+            if (nl == std::string_view::npos)
+            {
+                return {};
+            }
+            pos = nl + 1;
+            ++current;
+        }
+        if (current != line_no || pos >= source.size())
+        {
+            return {};
+        }
+        const auto end = std::min(source.find('\n', pos), source.size());
+        std::string_view line = source.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.remove_suffix(1);
+        }
+        if (line.size() >= 80)
+        {
+            return std::string(line.substr(0, 80)) + "...";
+        }
+        return std::string(line);
     }
 
+    [[noreturn]] static void on_error(const char* message, std::size_t length, ryml::Location location, void* user_data)
+    {
+        std::string source_line;
+        if (const auto* source = static_cast<const std::string_view*>(user_data); source != nullptr)
+        {
+            source_line = extract_source_line(*source, location.line);
+        }
+        // The parser counts the lines of its errors from 1 (those of the nodes from 0).
+        throw YamlSyntaxError(std::string(message, length), location.line, std::move(source_line));
+    }
+
+    std::string_view source_{};
     ryml::EventHandlerTree handler_;
     std::unique_ptr<ryml::Parser> parser_;
     ryml::Tree tree_;

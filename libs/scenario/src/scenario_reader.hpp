@@ -341,6 +341,10 @@ public:
             {
                 scenario_dir_prefix_.pop_back();
             }
+            if (scenario_dir_prefix_.empty() && !context_.scenario_file.empty() && context_.scenario_file.front() == '/')
+            {
+                scenario_dir_prefix_ = "/";
+            }
         }
         scopes_.frames.push_back(EvalScope{&doc, context_.scenario_file, ""});
     }

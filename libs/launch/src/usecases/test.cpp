@@ -856,6 +856,10 @@ TestReport test_file(const TestOptions& options)
         report.findings = file.findings;
         return report;
     }
+    if (!file.usage && file.errors() > 0)
+    {
+        return refuse(file.findings);
+    }
 
     std::vector<TestScenario> scenarios = options.scenarios;
     if (scenarios.empty())
