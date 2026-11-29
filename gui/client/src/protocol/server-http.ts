@@ -19,11 +19,9 @@ import { CheckResult, readCheckResult } from './launcher';
 import {
   AfterScenario,
   PROTOCOL_VERSION,
-  RuntimeStatus,
   ServerProblem,
   nonEmptyString,
   nonNegativeInteger,
-  readRuntimeStatus,
   readServerProblem,
 } from './server-common';
 
@@ -417,16 +415,13 @@ export interface PrepareRequest {
 
 export interface PrepareResponse {
   instance: string;
-  runtime?: RuntimeStatus;
 }
 
 export const readPrepareResponse = (value: unknown): PrepareResponse => {
   const path = 'response';
   const f = object(value, path);
-  const runtime = field(f, path, 'runtime', optional(readRuntimeStatus, undefined));
   return {
     instance: field(f, path, 'instance', nonEmptyString),
-    ...(runtime === undefined ? {} : { runtime }),
   };
 };
 

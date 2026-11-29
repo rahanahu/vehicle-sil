@@ -781,8 +781,8 @@ function drawLines(
       s('path', { d: `M${x0} 2 l4 4 l-4 4 l-4 -4 z` }, g);
       continue;
     }
-    let end = l.kind === 'dither' ? (l.until ?? m.domain[1]) : isNum(l.to_ms) ? l.to_ms : l.from_ms;
-    if (isNum(l.stopped_at_ms)) end = Math.min(end, l.stopped_at_ms);
+    const end =
+      l.kind === 'dither' ? (l.until ?? m.domain[1]) : isNum(l.to_ms) ? l.to_ms : l.from_ms;
     if (l.kind === 'dither' && !l.shape) {
       s('path', { d: `M${x0 - 3} 3 l6 6 m0 -6 l-6 6` }, g);
       continue;

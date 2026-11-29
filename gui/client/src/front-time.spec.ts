@@ -155,9 +155,9 @@ describe('the front door: time operations', () => {
       let done = false;
       const step = rig.front.time.step(25).then(() => (done = true));
       const id = rig.timeBody().id;
-      // Accepted; the launcher rounded 25 up to 30: the target is 500 + 30
+      // Accepted; the launcher rounded 25 up to 30 and reported at_ms: 530
       await rig.deliver(
-        event(commandEvent(60, 'step', id, { ms: 30 })),
+        event(commandEvent(60, 'step', id, { ms: 30, at_ms: 530 })),
         event(stateEvent(2, { paused: false })),
       );
       expect(done).toBe(false);
@@ -188,7 +188,7 @@ describe('the front door: time operations', () => {
       const rig = await running(pausedState(1));
       const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
       const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100 })));
+      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100, at_ms: 600 })));
       await rig.deliver(event(commandEvent(61, 'resume', 9)));
       expect(await step).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
     });
@@ -197,7 +197,7 @@ describe('the front door: time operations', () => {
       const rig = await running(pausedState(1));
       const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
       const id = rig.timeBody().id;
-      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100 })));
+      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100, at_ms: 600 })));
       await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
       expect(await step).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
       expect(rig.front.status.get().problem).toBeNull();
@@ -266,14 +266,14 @@ describe('the front door: time operations', () => {
       expect(other.front.status.get().problem?.code).toBe('interrupted');
     });
 
-    it('sends run_until with its time, and takes the time as the target', async () => {
+    it('sends run_until with its time, and takes the command event at_ms as the target', async () => {
       const rig = await running(pausedState(1));
       let done = false;
       const until = rig.front.time.runUntil(900).then(() => (done = true));
       const body = rig.timeBody();
       expect(body).toMatchObject({ command: 'run_until', at_ms: 900 });
       await rig.deliver(
-        event(commandEvent(60, 'run_until', body.id)),
+        event(commandEvent(60, 'run_until', body.id, { at_ms: 900 })),
         event(stateEvent(2, { paused: false })),
       );
       await rig.deliver(event(timeEvent(61, 900)), event(pausedState(3, 900)));
@@ -288,7 +288,7 @@ describe('the front door: time operations', () => {
       const until = rig.front.time.runUntil(900).then(() => (done = true));
       const body = rig.timeBody();
       await rig.deliver(
-        event(commandEvent(60, 'run_until', body.id)),
+        event(commandEvent(60, 'run_until', body.id, { at_ms: 900 })),
         event(stateEvent(2, { paused: false })),
       );
       // At the maximum speed it is paused but not yet standing at a time; the last time event (1000) is old
@@ -297,6 +297,14 @@ describe('the front door: time operations', () => {
       await rig.deliver(event(pausedState(4, 1010)));
       await until;
       expect(done).toBe(true);
+    });
+
+    it('rejects an accepted step or run_until whose command event omits at_ms', async () => {
+      const rig = await running(pausedState(1, 500));
+      const step = rig.front.time.step(100).catch((e: unknown) => e as ActionError);
+      const id = rig.timeBody().id;
+      await rig.deliver(event(commandEvent(60, 'step', id, { ms: 100 })));
+      expect(await step).toMatchObject({ code: 'no-answer', outcome: 'unknown' });
     });
 
     it('says the time operations are unsupported until the launcher has said what it accepts', async () => {

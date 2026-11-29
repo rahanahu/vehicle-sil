@@ -278,24 +278,6 @@ def test_config_service_validates_and_forwards_after_scenario(tmp_path: Path) ->
             )
         assert (exc_stop_at.value.status, exc_stop_at.value.code) == (400, "invalid-field")
 
-        # 4. Launcher without scenario-handover -> 409 launcher-unsupported for pause, omitted for stop
-        no_ho_features = [f for f in FakeLauncher().features if f != "scenario-handover"]
-        svc_old = ConfigService(root, FakeLauncher(features=no_ho_features))
-        with pytest.raises(Refused) as exc_unsup:
-            await svc_old.build_intent(
-                cfg_file,
-                RunRequest(file="simple.yaml", scenario="scenarios/a.yaml", after_scenario="pause"),
-                "scenarios/a.yaml",
-            )
-        assert (exc_unsup.value.status, exc_unsup.value.code) == (409, "launcher-unsupported")
-
-        old_stop_intent, _, _ = await svc_old.build_intent(
-            cfg_file,
-            RunRequest(file="simple.yaml", scenario="scenarios/a.yaml", after_scenario="stop"),
-            "scenarios/a.yaml",
-        )
-        assert "after_scenario" not in old_stop_intent
-
     asyncio.run(main())
 
 
@@ -326,20 +308,6 @@ def test_config_service_validates_and_forwards_record(tmp_path: Path) -> None:
         assert "record" not in intent_omitted
         intent_empty, _, _ = await svc.build_intent(cfg_file, RunRequest(file="simple.yaml", record=[]), None)
         assert "record" not in intent_empty
-
-        # 3. Launcher without record-signals -> 409 launcher-unsupported for non-empty record, ok for empty
-        no_rec_features = [f for f in FakeLauncher().features if f != "record-signals"]
-        svc_old = ConfigService(root, FakeLauncher(features=no_rec_features))
-        with pytest.raises(Refused) as exc_unsup:
-            await svc_old.build_intent(
-                cfg_file,
-                RunRequest(file="simple.yaml", record=["Engine.engine.mode"]),
-                None,
-            )
-        assert (exc_unsup.value.status, exc_unsup.value.code) == (409, "launcher-unsupported")
-
-        old_empty, _, _ = await svc_old.build_intent(cfg_file, RunRequest(file="simple.yaml", record=[]), None)
-        assert "record" not in old_empty
 
     asyncio.run(main())
 
@@ -389,17 +357,6 @@ def test_config_service_validates_and_forwards_record_after_fail_ms(tmp_path: Pa
         # 2. Omitted stays omitted from intent
         intent_omitted, _, _ = await svc.build_intent(cfg_file, RunRequest(file="simple.yaml"), None)
         assert "record_after_fail_ms" not in intent_omitted
-
-        # 3. Launcher without record-after-fail -> 409 launcher-unsupported
-        no_tail_features = [f for f in FakeLauncher().features if f != "record-after-fail"]
-        svc_old = ConfigService(root, FakeLauncher(features=no_tail_features))
-        with pytest.raises(Refused) as exc_unsup:
-            await svc_old.build_intent(
-                cfg_file,
-                RunRequest(file="simple.yaml", scenario="scenarios/fails.yaml", record_after_fail_ms=300),
-                "scenarios/fails.yaml",
-            )
-        assert (exc_unsup.value.status, exc_unsup.value.code) == (409, "launcher-unsupported")
 
     asyncio.run(main())
 
@@ -451,20 +408,13 @@ def test_config_service_validates_and_forwards_record_events(tmp_path: Path) -> 
         serialized = json.loads(request_text(intent))
         assert serialized["record_events"] is True
 
-        # 2. Omitted or False stays omitted from intent (even on launchers without record-events)
-        no_ev_features = [f for f in FakeLauncher().features if f != "record-events"]
-        svc_old = ConfigService(root, FakeLauncher(features=no_ev_features))
-        intent_omitted, _, _ = await svc_old.build_intent(cfg_file, RunRequest(file="simple.yaml"), None)
+        # 2. Omitted or False stays omitted from intent
+        intent_omitted, _, _ = await svc.build_intent(cfg_file, RunRequest(file="simple.yaml"), None)
         assert "record_events" not in intent_omitted
-        intent_false, _, _ = await svc_old.build_intent(
+        intent_false, _, _ = await svc.build_intent(
             cfg_file, RunRequest(file="simple.yaml", record_events=False), None,
         )
         assert "record_events" not in intent_false
-
-        # 3. Launcher without record-events + record_events=True -> 409 launcher-unsupported
-        with pytest.raises(Refused) as exc_unsup:
-            await svc_old.build_intent(cfg_file, RunRequest(file="simple.yaml", record_events=True), None)
-        assert (exc_unsup.value.status, exc_unsup.value.code) == (409, "launcher-unsupported")
 
     asyncio.run(main())
 
@@ -512,20 +462,13 @@ def test_config_service_validates_and_forwards_record_can(tmp_path: Path) -> Non
         serialized = json.loads(request_text(intent))
         assert serialized["record_can"] is True
 
-        # 2. Omitted or False stays omitted from intent (even on launchers without record-can)
-        no_can_features = [f for f in FakeLauncher().features if f != "record-can"]
-        svc_old = ConfigService(root, FakeLauncher(features=no_can_features))
-        intent_omitted, _, _ = await svc_old.build_intent(cfg_file, RunRequest(file="simple.yaml"), None)
+        # 2. Omitted or False stays omitted from intent
+        intent_omitted, _, _ = await svc.build_intent(cfg_file, RunRequest(file="simple.yaml"), None)
         assert "record_can" not in intent_omitted
-        intent_false, _, _ = await svc_old.build_intent(
+        intent_false, _, _ = await svc.build_intent(
             cfg_file, RunRequest(file="simple.yaml", record_can=False), None,
         )
         assert "record_can" not in intent_false
-
-        # 3. Launcher without record-can + record_can=True -> 409 launcher-unsupported
-        with pytest.raises(Refused) as exc_unsup:
-            await svc_old.build_intent(cfg_file, RunRequest(file="simple.yaml", record_can=True), None)
-        assert (exc_unsup.value.status, exc_unsup.value.code) == (409, "launcher-unsupported")
 
     asyncio.run(main())
 
@@ -667,12 +610,10 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
     asyncio.run(main())
 
 
-def test_case_validation_feature_gate_and_root_relative_session_intent(tmp_path: Path) -> None:
-    """case requires FEATURE_SCENARIO_CASES, rejects invalid values, writes config-relative scenario to
+def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> None:
+    """case rejects invalid values, writes config-relative scenario to
     launcher request while preserving root-relative Session.intent, and re-run still runs TOCTOU validation."""
     from pydantic import ValidationError
-    from fake_runtime import DEFAULT_FEATURES
-    from vehicle_sil_gui.launcher import FEATURE_SCENARIO_CASES
 
     root = tmp_path / "root"
     sub = root / "sub"
@@ -698,19 +639,6 @@ def test_case_validation_feature_gate_and_root_relative_session_intent(tmp_path:
     for bad in ("", None, 42, ["load"]):
         with pytest.raises(ValidationError):
             RunRequest.model_validate({"file": "sub/simple.yaml", "case": bad})
-
-    # Feature gate: launcher without scenario-cases refuses with 409 launcher-unsupported
-    async def check_feature_gate() -> None:
-        no_cases_launcher = FakeLauncher(features=tuple(f for f in DEFAULT_FEATURES if f != FEATURE_SCENARIO_CASES))
-        svc = ConfigService(root, no_cases_launcher)
-        try:
-            with pytest.raises(Refused) as exc:
-                await svc.check({"file": "sub/simple.yaml", "scenario": "sub/scenarios/cases.yaml", "case": "load"})
-            assert (exc.value.status, exc.value.code) == (409, "launcher-unsupported")
-        finally:
-            await svc.cleanup()
-
-    asyncio.run(check_feature_gate())
 
     # Subdirectory coordinate system + Session.intent round-trip + TOCTOU connect validation on re-run
     seen_intents: list[dict] = []

@@ -92,7 +92,7 @@ Ordered notifications (`session`, `event`, `allowed`, `runtime`, `variables`, `a
 | Type | `ClientRun` (`starting`, `stopping`, `currentStopping`, `stopWhileStarting`, `error`, `start`, `stop`, `forceStop`) |
 | Type | `StopAction` |
 
-`currentStopping` reports only pending stops of the current session or current start; `stopping` includes stops for earlier runs. Stop and force stop target the known session and instance. A confirmation dialog can pass the captured `RunTarget` to `front.run.forceStop(target)`; the action is refused if the target has changed or a new start is pending. A stop requested during this client's start waits for its answer; if that answer is lost, the stop is not sent and the error says so. Check the current session before retrying. An old server without targeted stop is rejected; overlapping starts on one client are rejected.
+`currentStopping` reports only pending stops of the current session or current start; `stopping` includes stops for earlier runs. Stop and force stop target the known session and instance. A confirmation dialog can pass the captured `RunTarget` to `front.run.forceStop(target)`; the action is refused if the target has changed or a new start is pending. A stop requested during this client's start waits for its answer; if that answer is lost, the stop is not sent and the error says so. Check the current session before retrying. Overlapping starts on one client are rejected.
 
 ### Time
 

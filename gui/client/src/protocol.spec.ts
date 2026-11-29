@@ -553,18 +553,8 @@ describe('the readers refuse what they cannot read', () => {
 
     const prep = readPrepareResponse({
       instance: 'inst-1',
-      runtime: {
-        mode: 'cold',
-        state: 'cold',
-        config: 'f.yaml',
-        reason: 'fixed-registry',
-        message: 'fixed',
-      },
     });
-    expect(prep).toMatchObject({
-      instance: 'inst-1',
-      runtime: { mode: 'cold', reason: 'fixed-registry' },
-    });
+    expect(prep).toEqual({ instance: 'inst-1' });
 
     expect(
       readSessionRuntime({ instance: 'inst-1', session: null, allowed: null }),

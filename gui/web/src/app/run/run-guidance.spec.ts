@@ -17,7 +17,6 @@ function baseBlockedInput() {
     pauseAfterScenario: false,
     stopAtInvalid: false,
     chosenScenario: null,
-    recordAfterFailSupported: false,
     recordAfterFailInvalid: false,
     paramInvalid: false,
     scenarioChoice: null,

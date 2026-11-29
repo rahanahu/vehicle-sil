@@ -275,14 +275,7 @@ export class RunControl implements ClientRun {
     return new Promise((resolve, reject) => {
       this.transport({ method: 'POST', path, body, timeoutMs }, (outcome) => {
         if (!outcome.ok) {
-          const failure =
-            path === 'api/stop-session' && outcome.error.status === 404
-              ? new HttpError(404, outcome.error.statusText, {
-                  code: 'targeted-stop-unsupported',
-                  message:
-                    'the GUI server cannot stop a particular session: no stop was sent; use the GUI server of this release',
-                })
-              : outcome.error;
+          const failure = outcome.error;
           const session = this.feed.session.get();
           this.failure.set({
             message: answerMissing(path, failure) ?? errorMessage(failure),
@@ -297,14 +290,7 @@ export class RunControl implements ClientRun {
         try {
           if (path === 'api/stop-session') {
             const target = body as RunTarget;
-            const raw =
-              typeof outcome.body === 'object' && outcome.body !== null
-                ? (outcome.body as Record<string, unknown>)
-                : {};
-            ack = readRunResponse({
-              instance: raw['instance'] ?? target.instance,
-              run_id: raw['run_id'],
-            });
+            ack = readRunResponse(outcome.body);
             if (ack.run_id !== target.run_id || ack.instance !== target.instance) {
               throw new Error('the stop answer did not identify the requested session');
             }

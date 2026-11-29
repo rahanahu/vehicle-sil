@@ -1034,10 +1034,6 @@
       "source": "一時停止して手動操作へ引き継ぐ",
       "target": "Pause and hand over to manual control"
     },
-    "3526889870580588277": {
-      "source": " このランチャーはシナリオ終了後の引き継ぎに対応していません。 ",
-      "target": " This launcher does not support handover after a scenario finishes. "
-    },
     "5556200658692147046": {
       "source": " シナリオが通ると、終了仮想時刻で一時停止して同じ実行のまま手動操作へ引き継ぎます。シナリオの実行中は、変数を書けません。 ",
       "target": " When the scenario passes, the run pauses at the scenario end virtual time and hands over to manual control in the same run. While a scenario runs, you cannot write variables. "

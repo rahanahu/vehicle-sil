@@ -197,7 +197,6 @@ export interface RawLine {
   file?: string | null;
   from_ms?: number | null;
   to_ms?: number | null;
-  stopped_at_ms?: number | null;
   until?: number | null;
   base?: number | boolean | null;
   base_source?: string | null;

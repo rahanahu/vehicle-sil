@@ -1,5 +1,5 @@
-"""The timeline of a scenario run started from the GUI: the timeline field in serve's run command (only with a
-launcher that has the feature), the file served under api/timeline/<run_id> with the token, how many files are kept,
+"""The timeline of a recorded run started from the GUI: the timeline field in serve's run command,
+the file served under api/timeline/<run_id> with the token, how many files are kept,
 and the page (gui/timeline) served under timeline/ without a token."""
 
 from __future__ import annotations
@@ -19,10 +19,6 @@ from vehicle_sil_gui.server import CSP, GuiServer, Options
 from vehicle_sil_gui.timelines import KEPT, Timelines, api_path, find_page_dir, written_whole
 
 PASS, FAIL = "scenarios/throttle.yaml", "scenarios/fails.yaml"
-WITHOUT_TIMELINE = (
-    "events,stdin-commands,request,check-variables,speed,start-paused,time-commands,"
-    "stdin-run-until,state,control-links,scenario,manual-participants,serve,check-file-only,serve-prepare"
-)
 
 
 def is_run_start_event(m: dict) -> bool:
@@ -80,7 +76,7 @@ def test_a_scenario_run_records_its_timeline_and_the_server_serves_it(tmp_path: 
             for wrong in (other["id"], "999", "x", "-1", "1e3", "１"):
                 status, body = await c.get(f"api/timeline/{wrong}")
                 assert (status, body["error"]["code"]) == (404, "no-timeline"), (wrong, body)
-                assert "the feature 'timeline'" in body["error"]["message"]
+                assert "records one" in body["error"]["message"]
             # The first run's file is still there
             status, _, _ = await get_raw(c, url)
             assert status == 200
@@ -121,26 +117,6 @@ def test_a_manual_run_with_record_writes_and_serves_a_timeline(tmp_path: Path) -
         run_async(talk, gui)
 
 
-def test_a_manual_run_with_record_gets_no_timeline_without_manual_timeline_feature(tmp_path: Path) -> None:
-    features = f"{WITHOUT_TIMELINE},timeline,run-stop-at,record-signals"
-    with gui_server(tmp_path, env={"REPLAY_FEATURES": features}) as gui:
-        async def talk(c: Client) -> None:
-            session, _ = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 1000,
-                    "record": ["Engine.engine.speed"],
-                },
-            )
-            assert session["scenario"] is None
-            assert session.get("timeline_url") is None
-            assert "timeline" not in session["result"]
-            status, body = await c.get(api_path(session["id"]))
-            assert (status, body["error"]["code"]) == (404, "no-timeline")
-        run_async(talk, gui)
-
-
 def test_a_manual_run_with_record_events_writes_and_serves_a_timeline(tmp_path: Path) -> None:
     with gui_server(tmp_path) as gui:
         async def talk(c: Client) -> None:
@@ -168,26 +144,6 @@ def test_a_manual_run_with_record_events_writes_and_serves_a_timeline(tmp_path: 
             assert tl["events"][0]["at_ms"] == 0
             assert tl["limits"]["events_dropped"] == []
             assert headers["Content-Disposition"] == 'inline; filename="simulation.timeline.json"'
-        run_async(talk, gui)
-
-
-def test_a_manual_run_with_record_events_gets_no_timeline_without_manual_timeline_feature(tmp_path: Path) -> None:
-    features = f"{WITHOUT_TIMELINE},timeline,run-stop-at,record-events"
-    with gui_server(tmp_path, env={"REPLAY_FEATURES": features}) as gui:
-        async def talk(c: Client) -> None:
-            session, _ = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 500,
-                    "record_events": True,
-                },
-            )
-            assert session["scenario"] is None
-            assert session.get("timeline_url") is None
-            assert "timeline" not in session["result"]
-            status, body = await c.get(api_path(session["id"]))
-            assert (status, body["error"]["code"]) == (404, "no-timeline")
         run_async(talk, gui)
 
 
@@ -243,26 +199,6 @@ def test_a_manual_run_with_record_can_writes_and_serves_a_timeline(tmp_path: Pat
         run_async(talk, gui)
 
 
-def test_a_manual_run_with_record_can_gets_no_timeline_without_manual_timeline_feature(tmp_path: Path) -> None:
-    features = f"{WITHOUT_TIMELINE},timeline,run-stop-at,record-can"
-    with gui_server(tmp_path, env={"REPLAY_FEATURES": features}) as gui:
-        async def talk(c: Client) -> None:
-            session, _ = await run_to_end(
-                c,
-                {
-                    "file": "simulation.yaml",
-                    "stop_at_ms": 500,
-                    "record_can": True,
-                },
-            )
-            assert session["scenario"] is None
-            assert session.get("timeline_url") is None
-            assert "timeline" not in session["result"]
-            status, body = await c.get(api_path(session["id"]))
-            assert (status, body["error"]["code"]) == (404, "no-timeline")
-        run_async(talk, gui)
-
-
 def test_a_scenario_run_with_record_can_includes_frames_and_omits_when_off(tmp_path: Path) -> None:
     with gui_server(tmp_path) as gui:
         async def talk(c: Client) -> None:
@@ -282,18 +218,6 @@ def test_a_scenario_run_with_record_can_includes_frames_and_omits_when_off(tmp_p
             tl_without = json.loads(body2)
             assert "can_frames" not in tl_without
             assert "can_dropped" not in tl_without["limits"]
-        run_async(talk, gui)
-
-
-def test_a_launcher_without_the_feature_is_given_no_timeline(tmp_path: Path) -> None:
-    with gui_server(tmp_path, env={"REPLAY_FEATURES": WITHOUT_TIMELINE}) as gui:
-        async def talk(c: Client) -> None:
-            session, run_start = await run_to_end(c, {"file": "simulation.yaml", "scenario": PASS})
-            assert "timeline" not in run_start
-            assert session["result"]["scenario"]["timeline"] is None
-            assert session["scenario"]["status"] == "passed" and session["scenario"]["timeline_url"] is None
-            status, body = await c.get(api_path(session["id"]))
-            assert (status, body["error"]["code"]) == (404, "no-timeline")
         run_async(talk, gui)
 
 

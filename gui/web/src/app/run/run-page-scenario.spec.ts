@@ -149,45 +149,6 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       speed: 1,
     });
     runReq.flush(response('run'));
-
-    // Unsupported launcher disables 'pause' radio and shows hint
-    await harness.reconfigure();
-    const appWithoutHandover = () => {
-      const base = response('app') as { launcher: { version: { features: string[] } } };
-      return {
-        ...base,
-        launcher: {
-          ...base.launcher,
-          version: {
-            ...base.launcher.version,
-            features: base.launcher.version.features.filter((f) => f !== 'scenario-handover'),
-          },
-        },
-      };
-    };
-    const unsupportedFixture = TestBed.createComponent(RunPage);
-    TestBed.tick();
-    harness.http.expectOne('api/app').flush(appWithoutHandover());
-    harness.http.expectOne('api/configs').flush(response('configs'));
-    harness.fake.last().open();
-    harness.fake.last().send(server('ws-pass')[0]);
-    harness.fake.last().send(server('ws-pass')[1]);
-    await advance(BATCH_MS);
-    TestBed.tick();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    const unsupportedPage = unsupportedFixture.componentInstance as unknown as {
-      selectScenario(s: string | null): void;
-    };
-    unsupportedPage.selectScenario(firstScenario);
-    TestBed.tick();
-    (await checkRequest()).flush(response('check-passed'));
-    await settle();
-    const unsupportedPauseRadio = (
-      unsupportedFixture.nativeElement as HTMLElement
-    ).querySelector<HTMLInputElement>('[data-testid="after-scenario-pause"] input[type="radio"]')!;
-    expect(unsupportedPauseRadio.disabled).toBe(true);
-    expect(text(unsupportedFixture, 'handover-unsupported')).toContain('対応していません');
   });
 
   it('keeps time controls and shows handover badge when handed over, and hides it on non-handover outcomes', async () => {

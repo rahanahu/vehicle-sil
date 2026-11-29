@@ -12,8 +12,6 @@ from . import __version__, control
 from .allowed import RunFacts
 from .contracts import PROTOCOL, StopSessionRequest, parse_time_command_request
 from .launcher import (
-    FEATURE_MANUAL_TIMELINE,
-    FEATURE_TIMELINE,
     NO_CONNECTION,
     SPEED_MAX,
     SPEED_MIN,
@@ -168,9 +166,8 @@ def no_timeline_refusal(run_id: str, kept: int) -> Refused:
     return Refused(
         404,
         "no-timeline",
-        f"run {run_id} has no timeline file on this server: a run with a recorded timeline started "
-        "from this GUI server records one when the launcher has the feature 'timeline' (and "
-        "'manual-timeline' for manual runs with recorded signals), and it can be read once the run "
+        f"run {run_id} has no timeline file on this server: a scenario run or a manual run with "
+        "recorded signals, events, or CAN frames records one, and it can be read once the run "
         f"has ended; the server keeps the files of the last {kept} such runs until "
         "it stops",
         {"run_id": run_id},
@@ -182,13 +179,10 @@ def needs_run_metadata(disable: list[str], manual: list[str], connect: dict) -> 
     return bool(disable or manual or has_external_connect)
 
 
-def should_record_timeline(features: tuple[str, ...] | list[str] | set[str], scenario: str | None, intent: dict) -> bool:
-    if FEATURE_TIMELINE not in features:
-        return False
+def should_record_timeline(scenario: str | None, intent: dict) -> bool:
     if scenario is not None:
         return True
-    has_recording = bool(intent.get("record")) or bool(intent.get("record_events")) or bool(intent.get("record_can"))
-    return has_recording and FEATURE_MANUAL_TIMELINE in features
+    return bool(intent.get("record")) or bool(intent.get("record_events")) or bool(intent.get("record_can"))
 
 
 def build_session_intent(intent: dict, scenario: str | None) -> dict:

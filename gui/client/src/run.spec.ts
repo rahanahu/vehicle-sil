@@ -308,16 +308,13 @@ describe('RunControl', () => {
     http.expectNone('api/stop-session');
   });
 
-  it('reports that an old server cannot safely stop a session', async () => {
+  it('propagates HTTP errors from api/stop-session without falling back to api/stop', async () => {
     seedSession();
     const stopped = client.run.stop();
     http.expectOne('api/stop-session').flush({}, { status: 404, statusText: 'Not Found' });
     await expect(stopped).rejects.toMatchObject({
       status: 404,
-      problem: {
-        code: 'targeted-stop-unsupported',
-        message: expect.stringContaining('no stop was sent'),
-      },
+      statusText: 'Not Found',
     });
     http.expectNone('api/stop');
   });

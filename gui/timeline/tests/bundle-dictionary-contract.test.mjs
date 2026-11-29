@@ -39,15 +39,7 @@ test('the one file is what the sources make, gives the same functions and CSS, a
   assert.equal(typeof one.VehicleSilTimeline?.buildModel, 'function');
   assert.equal(typeof one.VehicleSilTimeline?.decodeJ1939Id, 'function');
   assert.deepEqual(Object.keys(one.VehicleSilTimelineMessages).sort(), ['en', 'ja']);
-  assert.equal(
-    one.VehicleSilTimelineStyles,
-    '\n' +
-      fs
-        .readFileSync(path.join(TIMELINE_DIR, 'timeline.css'), 'utf8')
-        .replace(/\r\n/g, '\n')
-        .trimEnd() +
-      '\n',
-  );
+  assert.equal(one.VehicleSilTimelineStyles, undefined);
   // IIFE bundle has no module system: safe for <script src> and inline script tags.
   assert.doesNotMatch(iife, /\brequire\(|module\.exports|\bexport\s|^import\s/m);
   // Pure ESM bundle for @vehicle-sil/gui-client/timeline has export {} and no CommonJS branching.

@@ -53,18 +53,6 @@ CONTROL_SUMMARY_FIELD = "control_link"
 # A launcher with a control server (`control-server`) also has it during a scenario (read, time commands; it refuses
 # writes): the two features are always printed together.
 SCENARIO_STEP_EVENT = "scenario_step"
-# A run's timeline ("Recording a scenario run on a timeline" in docs/simulation-run.md): run --timeline <file>
-# writes recorded signals (and scenario steps, when present) to that file after the run.
-FEATURE_TIMELINE = "timeline"
-FEATURE_RUN_STOP_AT = "run-stop-at"
-FEATURE_SCENARIO_HANDOVER = "scenario-handover"
-FEATURE_SCENARIO_CASES = "scenario-cases"
-FEATURE_EXTERNAL_REGISTRY = "external-registry"
-FEATURE_RECORD_SIGNALS = "record-signals"
-FEATURE_RECORD_AFTER_FAIL = "record-after-fail"
-FEATURE_MANUAL_TIMELINE = "manual-timeline"
-FEATURE_RECORD_EVENTS = "record-events"
-FEATURE_RECORD_CAN = "record-can"
 
 
 def external_registry_uri_error(uri: str) -> str | None:
@@ -133,7 +121,6 @@ class Launcher:
     usable: bool = False
     problems: list[dict] = field(default_factory=list)
     version: dict | None = None
-    extra_features: tuple[str, ...] = ()
     _stamp: tuple | None = None
     track: set | None = field(default=None, repr=False)  # where a running `version --json` is put (see process)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -199,8 +186,7 @@ class Launcher:
                                  "message": f"this {LAUNCHER_NAME} ({self.path}) is vehicle-sil {theirs}, this GUI is "
                                             f"{__version__}: use the {LAUNCHER_NAME} of the same version"}])
             return
-        required = (*REQUIRED_FEATURES, *(f for f in self.extra_features if f not in REQUIRED_FEATURES))
-        missing = [f for f in required if f not in self.features]
+        missing = [f for f in REQUIRED_FEATURES if f not in self.features]
         self._set(version, [{"code": "missing-feature",
                              "message": f"{self.path} has no '{f}' (its features: "
                                         f"{', '.join(self.features) or 'none'}): this {LAUNCHER_NAME} is not "

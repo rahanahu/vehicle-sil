@@ -50,7 +50,6 @@ import {
   STOP_AT_MS_MAX,
   buildRunIntent,
   carriedFor,
-  fallbackSessionIntent,
   isInvalidPositiveInt,
   ownPageIntent,
   readRunChoices,
@@ -427,48 +426,6 @@ export class RunPage {
   });
   protected readonly paramInvalid = signal(false);
 
-  /** ランチャーがシナリオ終了後の手動操作への引き継ぎに対応しているか。 */
-  protected readonly handoverSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('scenario-handover'),
-  );
-  /** ランチャーがシナリオ外の追加信号記録（`record-signals`）に対応しているか。 */
-  protected readonly recordSignalsSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('record-signals'),
-  );
-  /** ランチャーが手動実行でのタイムライン出力（`manual-timeline`）に対応しているか。 */
-  protected readonly manualTimelineSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('manual-timeline'),
-  );
-  /** 記録する信号の選択欄を表示し、`intent.record` を送れるか。 */
-  protected readonly recordSignalsAvailable = computed(
-    () =>
-      this.recordSignalsSupported() &&
-      (this.chosenScenario() !== null || this.manualTimelineSupported()),
-  );
-  /** ランチャーが失敗後の追加記録（`record-after-fail`）に対応しているか。 */
-  protected readonly recordAfterFailSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('record-after-fail'),
-  );
-  /** ランチャーが仮想時刻付き ECU イベント記録（`record-events`）に対応しているか。 */
-  protected readonly recordEventsSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('record-events'),
-  );
-  /** 仮想時刻付き ECU イベント記録チェックボックスを表示し、`intent.record_events` を送れるか。 */
-  protected readonly recordEventsAvailable = computed(
-    () =>
-      this.recordEventsSupported() &&
-      (this.chosenScenario() !== null || this.manualTimelineSupported()),
-  );
-  /** ランチャーが仮想時刻付き CAN フレーム記録（`record-can`）に対応しているか。 */
-  protected readonly recordCanSupported = computed(
-    () => this.app.hasValue() && this.app.value().launcher.features.includes('record-can'),
-  );
-  /** 仮想時刻付き CAN フレーム記録チェックボックスを表示し、`intent.record_can` を送れるか。 */
-  protected readonly recordCanAvailable = computed(
-    () =>
-      this.recordCanSupported() &&
-      (this.chosenScenario() !== null || this.manualTimelineSupported()),
-  );
   /** 失敗後の追加記録（仮想時間 ms）。空欄で無効。 */
   private readonly recordAfterFailSource = computed(
     () =>
@@ -579,10 +536,7 @@ export class RunPage {
   });
   /** シナリオ終了後に一時停止して手動操作へ引き継ぐ設定か。 */
   protected readonly pauseAfterScenario = computed(
-    () =>
-      this.chosenScenario() !== null &&
-      this.handoverSupported() &&
-      this.afterScenario() === 'pause',
+    () => this.chosenScenario() !== null && this.afterScenario() === 'pause',
   );
 
   /**
@@ -621,16 +575,11 @@ export class RunPage {
         scenario: this.chosenScenario(),
         scenarioCase: this.caseChoice(),
         paramOverrides: this.paramOverrides(),
-        handoverSupported: this.handoverSupported(),
         afterScenario: this.afterScenario(),
-        recordSignalsAvailable: this.recordSignalsAvailable(),
         recordedSignals: this.recordedSignalsList(),
-        recordAfterFailSupported: this.recordAfterFailSupported(),
         recordAfterFailMs: this.recordAfterFailMs(),
         recordAfterFailInvalid: this.recordAfterFailInvalid(),
-        recordEventsAvailable: this.recordEventsAvailable(),
         recordEvents: this.recordEvents(),
-        recordCanAvailable: this.recordCanAvailable(),
         recordCan: this.recordCan(),
         speed: this.speed(),
         stopAt: this.stopAt(),
@@ -727,7 +676,8 @@ export class RunPage {
       !this.running() &&
       !this.run.starting() &&
       this.run.controls().start.ok &&
-      this.session()?.scenario != null,
+      this.session()?.scenario != null &&
+      this.session()?.intent != null,
   );
 
   /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
@@ -738,7 +688,6 @@ export class RunPage {
       pauseAfterScenario: this.pauseAfterScenario(),
       stopAtInvalid: this.stopAtInvalid(),
       chosenScenario: this.chosenScenario(),
-      recordAfterFailSupported: this.recordAfterFailSupported(),
       recordAfterFailInvalid: this.recordAfterFailInvalid(),
       paramInvalid: this.paramInvalid(),
       scenarioChoice: this.scenarioChoice(),
@@ -896,10 +845,9 @@ export class RunPage {
    */
   protected rerunSession(): void {
     const session = this.session();
-    if (!session || !this.rerunAllowed()) return;
-    const intent: Intent = session.intent ? { ...session.intent } : fallbackSessionIntent(session);
+    if (!session?.intent || !this.rerunAllowed()) return;
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start(intent, session.file);
+    this.run.start({ ...session.intent }, session.file);
   }
 
   /** 手動実行のタイムラインを別タブの時間の軸ページで開く URL。 */

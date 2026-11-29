@@ -7,7 +7,6 @@ import {
   buildRunIntent,
   carriedFor,
   carriedStopFor,
-  fallbackSessionIntent,
   isInvalidPositiveInt,
   ownPageIntent,
   readRunChoices,
@@ -156,7 +155,7 @@ describe('run-choices', () => {
     ).toBe(true);
   });
 
-  it('builds deterministic Intent, projects ownPageIntent, and builds fallbackSessionIntent', () => {
+  it('builds deterministic Intent and projects ownPageIntent', () => {
     const intent = buildRunIntent({
       disabled: new Set(['Z', 'A']),
       manual: ['M'],
@@ -164,16 +163,11 @@ describe('run-choices', () => {
       scenario: 's.yaml',
       scenarioCase: 'c1',
       paramOverrides: { b: 2, a: 1 },
-      handoverSupported: true,
       afterScenario: 'pause',
-      recordSignalsAvailable: true,
       recordedSignals: ['E.rpm'],
-      recordAfterFailSupported: true,
       recordAfterFailMs: '500',
       recordAfterFailInvalid: false,
-      recordEventsAvailable: true,
       recordEvents: true,
-      recordCanAvailable: true,
       recordCan: true,
       speed: 2,
       stopAt: '1000',
@@ -201,14 +195,5 @@ describe('run-choices', () => {
     expect('connect' in own).toBe(false);
     expect(own.stop_at_ms).toBeUndefined();
     expect(CLEARED_PAGE_INTENT.disable).toBeUndefined();
-
-    const fallback = fallbackSessionIntent(minimalSession({ intent: null, startPaused: true }));
-    expect(fallback).toEqual({
-      disable: ['Brake'],
-      manual: ['ManualEcu'],
-      variant: 'default',
-      speed: 2,
-      start_paused: true,
-    });
   });
 });

@@ -399,19 +399,8 @@ def test_recording_large_result_preserves_end_ms_and_not_started_omits_it(tmp_pa
 
 
 def test_after_scenario_validation_and_handover_lifecycle(tmp_path: Path, control_env: dict) -> None:
-    (tmp_path / "old").mkdir()
     (tmp_path / "ho").mkdir()
-    # 1. Validation against launcher without scenario-handover feature
-    old_features = ",".join(f for f in CONTROL_FEATURES.split(",") if f != "scenario-handover")
-    with gui_server(tmp_path / "old", env={**control_env, "REPLAY_FEATURES": old_features}) as gui_old:
-        async def talk_old(c: Client) -> None:
-            st, body = await c.post("api/run", {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause"})
-            assert (st, body["error"]["code"]) == (409, "launcher-unsupported"), body
-            st2, body2 = await c.post("api/check", {"file": "simulation.yaml", "scenario": PASS, "after_scenario": "pause"})
-            assert (st2, body2["error"]["code"]) == (409, "launcher-unsupported"), body2
-        run_async(talk_old, gui_old)
-
-    # 2. Handover lifecycle + request validation + negative invariants
+    # Handover lifecycle + request validation + negative invariants
     env = {**control_env, "REPLAY_FEATURES": CONTROL_FEATURES}
     with gui_server(tmp_path / "ho", env=env) as gui:
         async def talk(c: Client) -> None:

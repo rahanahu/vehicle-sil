@@ -416,16 +416,11 @@ export interface RunIntentInput {
   scenario: string | null;
   scenarioCase: string | null;
   paramOverrides: Readonly<Record<string, ScenarioParamValue>>;
-  handoverSupported: boolean;
   afterScenario: AfterScenario;
-  recordSignalsAvailable: boolean;
   recordedSignals: readonly string[];
-  recordAfterFailSupported: boolean;
   recordAfterFailMs: string;
   recordAfterFailInvalid: boolean;
-  recordEventsAvailable: boolean;
   recordEvents: boolean;
-  recordCanAvailable: boolean;
   recordCan: boolean;
   speed: Speed;
   stopAt: string;
@@ -442,13 +437,11 @@ export function buildRunIntent(input: RunIntentInput): Intent {
     paramKeys.length > 0
       ? Object.fromEntries(paramKeys.map((k) => [k, input.paramOverrides[k]!]))
       : null;
-  const pauseAfter =
-    input.scenario !== null && input.handoverSupported && input.afterScenario === 'pause';
-  const record = input.recordSignalsAvailable ? input.recordedSignals : [];
-  const recordAfterFail =
-    input.scenario !== null && input.recordAfterFailSupported ? input.recordAfterFailMs.trim() : '';
-  const recordEvents = input.recordEventsAvailable && input.recordEvents;
-  const recordCan = input.recordCanAvailable && input.recordCan;
+  const pauseAfter = input.scenario !== null && input.afterScenario === 'pause';
+  const record = input.recordedSignals;
+  const recordAfterFail = input.scenario !== null ? input.recordAfterFailMs.trim() : '';
+  const recordEvents = input.recordEvents;
+  const recordCan = input.recordCan;
   const paused = input.scenario === null && input.startPaused;
   const stopAt = pauseAfter ? '' : input.stopAt.trim();
   return {
@@ -525,19 +518,3 @@ export const CLEARED_PAGE_INTENT: Omit<Intent, 'connect'> = {
   start_paused: undefined,
   stop_at_ms: undefined,
 };
-
-/** サーバーが `session.intent` を持たない古いセッション要約から再実行用の意図を復元する。 */
-export function fallbackSessionIntent(session: SessionView): Intent {
-  const variant = session.check?.variant ?? undefined;
-  const scenario = session.scenario?.file ?? undefined;
-  const scenarioCase = session.scenario?.case ?? undefined;
-  return {
-    disable: [...session.disable],
-    manual: [...session.manual],
-    ...(variant ? { variant } : {}),
-    ...(scenario ? { scenario } : {}),
-    ...(scenario && scenarioCase ? { case: scenarioCase } : {}),
-    ...(session.speed !== null ? { speed: session.speed } : {}),
-    ...(session.startPaused ? { start_paused: true } : {}),
-  };
-}

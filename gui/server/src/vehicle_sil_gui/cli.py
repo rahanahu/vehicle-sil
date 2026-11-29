@@ -208,10 +208,9 @@ def main(argv: list[str] | None = None) -> int:
         found = launcher_module.find(args.launcher)
     except launcher_module.LauncherNotFound as e:
         return usage_error(str(e))
-    extra_features = (launcher_module.FEATURE_EXTERNAL_REGISTRY,) if args.external_registry else ()
     try:
         return asyncio.run(
-            serve(args, config_root.root, initial, launcher_module.Launcher(found, extra_features=extra_features), web_dir)
+            serve(args, config_root.root, initial, launcher_module.Launcher(found), web_dir)
         )
     except KeyboardInterrupt:
         return EXIT_OK

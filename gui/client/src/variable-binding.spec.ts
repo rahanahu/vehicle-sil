@@ -7,19 +7,13 @@ import {
   watch,
   type Front,
 } from './index';
-import { BATCH_MS, ConnectionState } from './connection';
+import { BATCH_MS } from './connection';
 import { isHolding } from './session-state';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExamples } from './testing/protocol-examples';
-import {
-  BoundVariable,
-  DROPPED_MESSAGE,
-  VariableBinder,
-  VariableBinding,
-} from './variable-binding';
-import { Writable } from './values';
-import { VariableRef, VariablesState } from './variables';
+import { BoundVariable, DROPPED_MESSAGE, VariableBinding } from './variable-binding';
+import { VariableRef } from './variables';
 
 // client.variables.bind: the value state of one variable, whether it can be written and why not, watching only while
 // visible, and binds of the same variable sharing the write status. The write status transitions themselves are tested
@@ -2056,52 +2050,6 @@ describe('client.variables.bind', () => {
 
       stopFront();
       demand.close();
-    });
-
-    it('falls back to connection === open when BindingSources.ready is omitted', () => {
-      const conn = new Writable<ConnectionState>('connecting');
-      const varsState = new Writable<VariablesState>({
-        session: '1',
-        status: 'ready',
-        reason: null,
-        peers: [
-          {
-            name: 'Engine',
-            connected: true,
-            variables: SCHEMA.map((v) => ({
-              ...v,
-              role: v.role as 'input' | 'output' | 'parameter',
-            })),
-          },
-        ],
-        availability: new Map(),
-        peersOmitted: 0,
-        variablesOmitted: 0,
-      });
-      const session = new Writable(null);
-      const binder = new VariableBinder({
-        variables: {
-          state: varsState,
-          watch: () => ({
-            values: new Writable({}),
-            value: () => undefined,
-            history: () => [],
-            close: () => undefined,
-          }),
-          write: () => Promise.reject(new Error('unused')),
-        },
-        connection: conn,
-        connectionEpoch: () => 0,
-        session,
-        onError: (e) => {
-          throw e;
-        },
-      });
-      expect(binder.connected()).toBe(false);
-      conn.set('open');
-      expect(binder.connected()).toBe(true);
-      conn.set('closed');
-      expect(binder.connected()).toBe(false);
     });
   });
 });

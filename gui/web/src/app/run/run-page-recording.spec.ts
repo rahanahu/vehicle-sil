@@ -26,20 +26,7 @@ describe('RunPage: recording options', () => {
     harness.teardown();
   });
 
-  it('shows Recorded signals only with a scenario when record-signals is advertised, resets drafts on file switch, and preserves cleared record across language switch', async () => {
-    const appWithRecord = () => {
-      const base = response('app') as { launcher: { version: { features: string[] } } };
-      return {
-        ...base,
-        launcher: {
-          ...base.launcher,
-          version: {
-            ...base.launcher.version,
-            features: [...new Set([...base.launcher.version.features, 'record-signals'])],
-          },
-        },
-      };
-    };
+  it('shows Recorded signals on manual and scenario runs, resets drafts on file switch, and preserves cleared record across language switch', async () => {
     const checkWithVars = () => {
       const base = response('check-passed') as {
         check: { participants: Record<string, unknown>[] };
@@ -107,7 +94,7 @@ describe('RunPage: recording options', () => {
 
     const fixture = TestBed.createComponent(RunPage);
     TestBed.tick();
-    harness.http.expectOne('api/app').flush(appWithRecord());
+    harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
     harness.fake.last().open();
     harness.fake.last().send(server('ws-pass')[0]);
@@ -120,8 +107,8 @@ describe('RunPage: recording options', () => {
     await settle();
 
     const host = fixture.nativeElement as HTMLElement;
-    // Hidden for manual runs (no scenario selected)
-    expect(host.querySelector('[data-testid="record-signals"]')).toBeNull();
+    // Available for manual runs too (closed and empty by default)
+    expect(host.querySelector('[data-testid="record-signals"]')).not.toBeNull();
 
     const page = fixture.componentInstance as unknown as {
       selectFile(f: string): void;
@@ -176,13 +163,13 @@ describe('RunPage: recording options', () => {
     });
     runReq.flush(response('run'));
 
-    // Switching back to manual hides selector and omits record from check/pageIntent
+    // Switching back to manual keeps selector visible and preserves selected record signals
     page.selectScenario(null);
     TestBed.tick();
-    expect(host.querySelector('[data-testid="record-signals"]')).toBeNull();
-    expect(pageIntent.get().record).toBeUndefined();
+    expect(host.querySelector('[data-testid="record-signals"]')).not.toBeNull();
+    expect(pageIntent.get().record).toEqual(['Dashboard.dashboard.speed']);
     const manualCheck = await checkRequest();
-    expect((manualCheck.request.body as Record<string, unknown>)['record']).toBeUndefined();
+    expect(manualCheck.request.body).toMatchObject({ record: ['Dashboard.dashboard.speed'] });
     manualCheck.flush(checkWithVars());
     await settle();
 
@@ -280,7 +267,7 @@ describe('RunPage: recording options', () => {
     await harness.reconfigure([{ provide: PAGE_RELOAD, useValue: vi.fn() }]);
     const reloaded = TestBed.createComponent(RunPage);
     TestBed.tick();
-    harness.http.expectOne('api/app').flush(appWithRecord());
+    harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
     harness.fake.last().open();
     harness.fake.last().send({
@@ -613,28 +600,14 @@ describe('RunPage: recording options', () => {
     expect(manualCard!.querySelector('app-timeline-view')).not.toBeNull();
   });
 
-  it('shows Record virtual-time ECU events checkbox when record-events is advertised, gates manual runs on manual-timeline, sends record_events, restores from session.intent, resets on file switch, and preserves unchecking across language switch', async () => {
-    const appWithFeatures = (features: string[]) => {
-      const base = response('app') as { launcher: { version: { features: string[] } } };
-      return {
-        ...base,
-        launcher: {
-          ...base.launcher,
-          version: {
-            ...base.launcher.version,
-            features: [...new Set([...base.launcher.version.features, ...features])],
-          },
-        },
-      };
-    };
+  it('shows Record virtual-time ECU events checkbox on manual and scenario runs, sends record_events, restores from session.intent, resets on file switch, and preserves unchecking across language switch', async () => {
     const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    // 1. Without manual-timeline, record-events checkbox is hidden on manual runs, shown on scenario runs
     const fixture = TestBed.createComponent(RunPage);
     TestBed.tick();
-    harness.http.expectOne('api/app').flush(appWithFeatures(['record-events']));
+    harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
     harness.fake.last().open();
     harness.fake.last().send(server('ws-pass')[0]);
@@ -647,14 +620,14 @@ describe('RunPage: recording options', () => {
     await settle();
 
     const host = fixture.nativeElement as HTMLElement;
-    expect(host.querySelector('[data-testid="record-events"]')).toBeNull();
+    expect(host.querySelector('[data-testid="record-events"]')).not.toBeNull();
 
     const page = fixture.componentInstance as unknown as {
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
     };
 
-    // Select a scenario -> checkbox appears (off by default)
+    // Select a scenario -> checkbox remains visible (off by default)
     page.selectScenario(firstScenario);
     TestBed.tick();
     const scenCheck = await checkRequest();
@@ -754,28 +727,14 @@ describe('RunPage: recording options', () => {
     localStorage.removeItem('vehicle-sil-gui-language');
   });
 
-  it('shows Record virtual-time CAN frames checkbox when record-can is advertised, gates manual runs on manual-timeline, sends record_can, restores from session.intent, resets on file switch, and preserves unchecking across language switch', async () => {
-    const appWithFeatures = (features: string[]) => {
-      const base = response('app') as { launcher: { version: { features: string[] } } };
-      return {
-        ...base,
-        launcher: {
-          ...base.launcher,
-          version: {
-            ...base.launcher.version,
-            features: [...new Set([...base.launcher.version.features, ...features])],
-          },
-        },
-      };
-    };
+  it('shows Record virtual-time CAN frames checkbox on manual and scenario runs, sends record_can, restores from session.intent, resets on file switch, and preserves unchecking across language switch', async () => {
     const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    // 1. Without manual-timeline, record-can checkbox is hidden on manual runs, shown on scenario runs
     const fixture = TestBed.createComponent(RunPage);
     TestBed.tick();
-    harness.http.expectOne('api/app').flush(appWithFeatures(['record-can']));
+    harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
     harness.fake.last().open();
     harness.fake.last().send(server('ws-pass')[0]);
@@ -788,14 +747,14 @@ describe('RunPage: recording options', () => {
     await settle();
 
     const host = fixture.nativeElement as HTMLElement;
-    expect(host.querySelector('[data-testid="record-can"]')).toBeNull();
+    expect(host.querySelector('[data-testid="record-can"]')).not.toBeNull();
 
     const page = fixture.componentInstance as unknown as {
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
     };
 
-    // Select a scenario -> checkbox appears (off by default)
+    // Select a scenario -> checkbox remains visible (off by default)
     page.selectScenario(firstScenario);
     TestBed.tick();
     const scenCheck = await checkRequest();

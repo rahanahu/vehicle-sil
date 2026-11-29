@@ -11,7 +11,7 @@ from vehicle_sil_control.protocol import EVENTS_FORMAT
 from vehicle_sil_gui import control, run_manager, run_state, runtime, runtime_protocol, static
 from vehicle_sil_gui.allowed import RunFacts
 from vehicle_sil_gui.contracts import StopSessionRequest
-from vehicle_sil_gui.launcher import FEATURE_MANUAL_TIMELINE, FEATURE_TIMELINE, NO_CONNECTION
+from vehicle_sil_gui.launcher import NO_CONNECTION
 from vehicle_sil_gui.refusal import Refused
 
 
@@ -170,11 +170,11 @@ def test_run_state_intent_timeline_and_finding_helpers() -> None:
     assert run_state.needs_run_metadata([], [], {"CAN1": "vcan0"})
     assert run_state.needs_run_metadata(["EcuA"], [], {})
 
-    assert not run_state.should_record_timeline((), "sc.yaml", {})
-    assert run_state.should_record_timeline((FEATURE_TIMELINE,), "sc.yaml", {})
-    assert not run_state.should_record_timeline((FEATURE_TIMELINE,), None, {"record": ["sig"]})
-    assert run_state.should_record_timeline((FEATURE_TIMELINE, FEATURE_MANUAL_TIMELINE), None, {"record": ["sig"]})
-    assert run_state.should_record_timeline((FEATURE_TIMELINE, FEATURE_MANUAL_TIMELINE), None, {"record_can": True})
+    assert run_state.should_record_timeline("sc.yaml", {})
+    assert not run_state.should_record_timeline(None, {})
+    assert run_state.should_record_timeline(None, {"record": ["sig"]})
+    assert run_state.should_record_timeline(None, {"record_events": True})
+    assert run_state.should_record_timeline(None, {"record_can": True})
 
     intent = {"variant": "v1", "disable": ["A"], "scenario": "old", "stop_at_ms": 500}
     built = run_state.build_session_intent(intent, "new.yaml")
