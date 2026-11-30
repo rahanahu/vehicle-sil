@@ -576,11 +576,17 @@ export interface CheckResult extends FromLauncher {
   scenario: CheckScenario | null;
 }
 
-/** Reads a check result. With u, part by part. */
-export const readCheckResult = (value: unknown, path: string, u?: Unreadable): CheckResult => {
-  const f = object(value, path);
+/**
+ * The check inside a run result (`check` of `run --json`, of the `result` event and of `test --json`): the check result
+ * without `participants` and `networks`. Only the check itself (the `check` event, `check --json`, `api/check`) carries
+ * them; the `check` event of the same run comes before its result.
+ */
+export type RunCheck = Omit<CheckResult, 'participants' | 'networks'>;
+
+/** The keys that a check result and the check of a run result share. */
+const readCheckFields = (f: Fields, path: string, u?: Unreadable): RunCheck => {
   version(f, path, 'vehicle_sil_check', 2, u);
-  return withRaw(f, {
+  return {
     file: field(f, path, 'file', soft(nullable(string), null, u)),
     result: field(f, path, 'result', lenient(string, '', u)),
     ...(f['variant'] === undefined
@@ -610,18 +616,6 @@ export const readCheckResult = (value: unknown, path: string, u?: Unreadable): C
     ...(f['time_step_ms'] === undefined
       ? {}
       : { time_step_ms: field(f, path, 'time_step_ms', soft(nullable(number), null, u)) }),
-    participants: field(
-      f,
-      path,
-      'participants',
-      items((v, p) => readCheckParticipant(v, p, u), u),
-    ),
-    networks: field(
-      f,
-      path,
-      'networks',
-      items((v, p) => readCheckNetwork(v, p, u), u),
-    ),
     findings: field(
       f,
       path,
@@ -638,7 +632,33 @@ export const readCheckResult = (value: unknown, path: string, u?: Unreadable): C
         u,
       ),
     ),
+  };
+};
+
+/** Reads a check result. With u, part by part. */
+export const readCheckResult = (value: unknown, path: string, u?: Unreadable): CheckResult => {
+  const f = object(value, path);
+  return withRaw(f, {
+    ...readCheckFields(f, path, u),
+    participants: field(
+      f,
+      path,
+      'participants',
+      items((v, p) => readCheckParticipant(v, p, u), u),
+    ),
+    networks: field(
+      f,
+      path,
+      'networks',
+      items((v, p) => readCheckNetwork(v, p, u), u),
+    ),
   });
+};
+
+/** Reads the check of a run result (keys it does not name, such as participants from an older launcher, are in raw). */
+export const readRunCheck = (value: unknown, path: string, u?: Unreadable): RunCheck => {
+  const f = object(value, path);
+  return withRaw(f, readCheckFields(f, path, u));
 };
 
 // --- Launcher: run result (same shape as run --json) ---------------------------------------------
@@ -962,7 +982,8 @@ export interface RunResult extends FromLauncher {
   timing: RunTiming | null;
   participants: RunParticipant[];
   findings: Finding[];
-  check: CheckResult | null;
+  /** The check of the run, without participants and networks (those are in the `check` event). */
+  check: RunCheck | null;
   /** Result of the scenario (only for a run with `--scenario`; null otherwise). */
   scenario: ScenarioResult | null;
   /**
@@ -1018,7 +1039,7 @@ export const readRunResult = (value: unknown, path: string, u?: Unreadable): Run
       path,
       'check',
       soft(
-        nullable((v, p) => readCheckResult(v, p, u)),
+        nullable((v, p) => readRunCheck(v, p, u)),
         null,
         u,
       ),

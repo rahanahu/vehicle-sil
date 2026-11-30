@@ -225,6 +225,11 @@ def allowed_map(
     }
 
 
+def run_check(chk_doc: dict) -> dict:
+    """The check of a run result: the check without participants and networks (the check event carries those)."""
+    return {k: v for k, v in chk_doc.items() if k not in ("participants", "networks")}
+
+
 def result_participants(started_parts: list[dict]) -> list[dict]:
     out: list[dict] = []
     for sp in started_parts:

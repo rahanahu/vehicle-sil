@@ -212,6 +212,7 @@ export type {
   Recording,
   Replay,
   RunAck,
+  RunCheck,
   RunParticipant,
   RunRequest,
   RunResult,

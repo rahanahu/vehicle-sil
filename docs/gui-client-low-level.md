@@ -159,7 +159,7 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 
 | Subject | Name |
 | --- | --- |
-| Types of the `gui/protocol` shapes | `SessionSummary`, `ServerMessage`, `LauncherEvent`, `CheckResult`, `RunResult`, `AppInfo` and others |
+| Types of the `gui/protocol` shapes | `SessionSummary`, `ServerMessage`, `LauncherEvent`, `CheckResult`, `RunResult`, `RunCheck` (`check` of a run result: a check result without `participants` and `networks`), `AppInfo` and others |
 | Constants and functions | `PROTOCOL_VERSION`, `PHASES`, `severityRank` |
 | Parsers | `readServerMessage`, `readAppInfo`, `readConfigList`, `readConfigText`, `readSavedConfig`, `readCheckResponse`, `readConnections`, `readDashboardResponse`, `readPrepareResponse`, `readRecording`, `readRunResponse`, `readRuntimeStatus`, `readScenarioList`, `readSessionAllowed`, `readSessionResponse`, `readSessionRuntime`, `readTimeResponse`, `readVariablesSummary`, `readWriteResponse` |
 | Shapes of the variable API | `VariablesSummary`, `VariableSummary`, `ValuesMessage`, `OperationReport`, `VariableAvailability`, `WatchMessage`, `WriteAnswer` |

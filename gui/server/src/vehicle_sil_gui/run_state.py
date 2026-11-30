@@ -212,8 +212,11 @@ def build_recording_for_run(why_not: str | None, scenario: str | None) -> Record
 
 
 def extract_passed_check_names(passed_check: dict) -> list[str] | None:
+    participants = passed_check.get("participants")
+    if not isinstance(participants, list):
+        return None  # the check of a run result (no check event came) carries no participants: it cannot say
     names = [
-        p["name"] for p in passed_check.get("participants", [])
+        p["name"] for p in participants
         if isinstance(p, dict) and isinstance(p.get("name"), str)
     ]
     if names or passed_check.get("result") not in ("usage",):

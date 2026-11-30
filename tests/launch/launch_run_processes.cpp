@@ -1111,9 +1111,15 @@ void disabled(const Options& o)
                            "        \"state\": \"none\",\n") &&
                 contains(json, "      \"name\": \"Brake\",\n      \"required\": true,\n      \"enabled\": true,\n      \"manual\": false,\n      \"for_network\": null,\n"
                                "      \"ended\": \"exited\",\n      \"exit_code\": 0,\n") &&
-                contains(json, "        \"enabled\": false,\n        \"manual\": false,\n        \"role\": \"ecu\",\n        \"step_ms\": null,\n        \"status\": \"disabled\",\n"),
+                !contains(json, "    \"participants\": ["),
             "the run's JSON for --disable Engine --enable Brake:\n" + json);
     require(fs::exists(dir / "Brake.pid") && !fs::exists(dir / "Engine.pid"), "Brake ran, Engine did not");
+    // The run's check leaves the participants to check --json, which says the same of them.
+    fs::remove(dir / "Brake.pid");
+    const Captured checked = launch(o, {"check", "--json", "--disable", "Engine", "--enable", "Brake", "sim.yaml"}, dir);
+    expect_code(checked, 0, "check --disable Engine --enable Brake");
+    require(contains(checked.standard_output, "      \"enabled\": false,\n      \"manual\": false,\n      \"role\": \"ecu\",\n      \"step_ms\": null,\n      \"status\": \"disabled\",\n"),
+            "check --json for --disable Engine --enable Brake:\n" + checked.standard_output);
 
     // A name the file does not have: nothing is started.
     fs::remove(dir / "Brake.pid");

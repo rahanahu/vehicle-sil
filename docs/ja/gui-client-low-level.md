@@ -159,7 +159,7 @@
 
 | 対象 | 名前 |
 | --- | --- |
-| `gui/protocol` の形の型 | `SessionSummary`、`ServerMessage`、`LauncherEvent`、`CheckResult`、`RunResult`、`AppInfo` など |
+| `gui/protocol` の形の型 | `SessionSummary`、`ServerMessage`、`LauncherEvent`、`CheckResult`、`RunResult`、`RunCheck`（実行結果の `check`。`participants` と `networks` のない照合結果）、`AppInfo` など |
 | 定数と関数 | `PROTOCOL_VERSION`、`PHASES`、`severityRank` |
 | 読み取り関数 | `readServerMessage`、`readAppInfo`、`readConfigList`、`readConfigText`、`readSavedConfig`、`readCheckResponse`、`readConnections`、`readDashboardResponse`、`readPrepareResponse`、`readRecording`、`readRunResponse`、`readRuntimeStatus`、`readScenarioList`、`readSessionAllowed`、`readSessionResponse`、`readSessionRuntime`、`readTimeResponse`、`readVariablesSummary`、`readWriteResponse` |
 | 変数の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer` |

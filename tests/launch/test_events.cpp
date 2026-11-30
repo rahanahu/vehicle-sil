@@ -1742,7 +1742,7 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "run": 3,
     "events": 4,
     "describe": 1,
-    "test": 1,
+    "test": 2,
     "timeline": 2,
     "connections": 1,
     "control_metrics": 1

@@ -20,8 +20,8 @@ RESULT = {
                       "ended": "exited", "exit_code": 0, "signal": None, "left_processes": False,
                       "log": "/tmp/a/T1.log", "control_link": {"state": "connected", "variables": 5}}],
     "outside": [], "traffic": {"networks": []}, "findings": [],
-    "check": {"result": "passed", "findings": [], "participants": [{"name": "T1", "status": "described"}],
-              "registry_uri": None},
+    "check": {"result": "passed", "findings": [], "registry_uri": None,
+              "time_lock": {"locked": False, "because": []}},
     "scenario": {"file": "vt0.yaml", "name": "vt0", "status": "passed", "over_at_ms": 510, "steps": []},
     "timeline": "/tmp/a/tl-0001.json",
 }
@@ -51,7 +51,7 @@ class DigestTest(unittest.TestCase):
                        lambda r, t: r.__setitem__("result", "failed"),
                        lambda r, t: r["participants"][0].__setitem__("exit_code", 3),
                        lambda r, t: r["findings"].append({"severity": "warning", "code": "x", "message": "m"}),
-                       lambda r, t: r["check"]["participants"][0].__setitem__("status", "describe-failed"),
+                       lambda r, t: r["check"]["time_lock"].__setitem__("locked", True),
                        lambda r, t: r["scenario"].__setitem__("over_at_ms", 520),
                        lambda r, t: t.__setitem__("recorded_to_ms", 510),
                        lambda r, t: t["series"][0]["points"].__setitem__(0, [10, 1])):

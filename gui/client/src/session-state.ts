@@ -13,6 +13,7 @@ import {
   PHASES,
   ParticipantState,
   Phase,
+  RunCheck,
   RunResult,
   ScenarioStatus,
   ScenarioStep,
@@ -25,6 +26,7 @@ import {
   StopRequest,
   TimeReport,
 } from './protocol';
+import { withRaw } from './protocol/read';
 
 /**
  * A reason: a code that stays the same (an entry of the owner's reason codes, or one the client names) and one English
@@ -534,7 +536,7 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
       : Math.max(session.elapsedMs, Math.max(0, summary.last_t_ms - runT0Ms));
   const phase = summary.phase ?? session.phase;
   const rank = phaseIndex(phase);
-  const check = summary.check ?? session.check ?? summary.result?.check ?? null;
+  const check = summary.check ?? session.check ?? checkOfResult(summary.result?.check);
   const result = summary.result ?? session.result;
   const known = new Map(session.participants.map((p) => [p.name, p]));
   const participants: readonly ParticipantView[] = summary.participants.map((p) => ({
@@ -904,7 +906,7 @@ function applyOne(session: SessionView, event: LauncherEvent, logs: LogLine[]): 
         result: event.result,
         phase: 'ended',
         phaseRank: phaseIndex('ended'),
-        check: next.check ?? event.result.check,
+        check: next.check ?? checkOfResult(event.result.check),
         participants: mergeResult(next.participants, event.result),
         scenario,
       };
@@ -912,6 +914,19 @@ function applyOne(session: SessionView, event: LauncherEvent, logs: LogLine[]): 
     default:
       return next;
   }
+}
+
+/**
+ * The check of a run result as the session's check, when there is no check event's check. The run result's check
+ * carries no participants and networks. A run result comes without an earlier check event only when nothing was
+ * checked (a usage error, the control server failing before the check), and then the whole check has none either; in a
+ * summary, the only other case is a check too large for the server to keep, where the result's check still gives the
+ * outcome and the findings.
+ */
+function checkOfResult(check: RunCheck | null | undefined): CheckResult | null {
+  if (!check) return null;
+  const whole: CheckResult = { ...check, participants: [], networks: [] };
+  return check.raw ? withRaw(check.raw, whole) : whole;
 }
 
 /**

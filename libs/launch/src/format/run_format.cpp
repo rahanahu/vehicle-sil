@@ -703,7 +703,7 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
         w.null("traffic");
     }
     detail::write_findings_json(w, report.check.file, report.findings);
-    detail::write_check_json(w, "check", report.check);
+    detail::write_check_json(w, "check", report.check, detail::CheckJsonParts::WithoutConfiguration);
     if (report.run && report.run->scenario.result)
     {
         // Only with --scenario: a result without one is as it was before scenarios.

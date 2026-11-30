@@ -194,6 +194,8 @@ def test_run_state_intent_timeline_and_finding_helpers() -> None:
     assert run_state.extract_passed_check_names({"result": "usage", "participants": []}) is None
     assert run_state.extract_passed_check_names({"result": "passed", "participants": []}) == []
     assert run_state.extract_passed_check_names({"result": "passed", "participants": [{"name": "A"}]}) == ["A"]
+    # The check of a run result has no participants: it says nothing of the names
+    assert run_state.extract_passed_check_names({"result": "passed", "findings": []}) is None
 
     long_msg = "x" * 260
     summary = run_state.first_finding_summary([

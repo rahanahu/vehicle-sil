@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from .common import allowed_map, emit, record_seen_request, version
+from .common import allowed_map, emit, record_seen_request, run_check, version
 from .inspect import inspect_config
 from .run import execute_run
 
@@ -242,7 +242,7 @@ def serve_main(argv: list[str]) -> int:
                     "result": res_kind, "end": res_kind, "ok": False, "simulation": "not_started",
                     "interrupted_by": None, "message": "check failed",
                     "errors": chk_doc["errors"], "warnings": chk_doc["warnings"],
-                    "notes": chk_doc["notes"], "check": chk_doc, "participants": [], "findings": chk_doc["findings"],
+                    "notes": chk_doc["notes"], "check": run_check(chk_doc), "participants": [], "findings": chk_doc["findings"],
                     "timeline": None,
                 }))
                 if once:
