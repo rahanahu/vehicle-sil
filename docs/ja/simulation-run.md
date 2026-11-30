@@ -2179,7 +2179,7 @@ CLI の `--param` の名前がどのシナリオにもなければ、引数の�
 | 順 | 内容 |
 |---|---|
 | 1 | 組ごとに 1 行の表 |
-| 2 | 失敗があれば、1 組だけを実行し直すコマンド |
+| 2 | 失敗した組ごとに、表で切られたときはエラーの全文と、その組だけを実行し直すコマンド |
 | 3 | `test` 全体の指摘（あれば） |
 | 4 | 結果の 1 行 |
 
@@ -2187,9 +2187,10 @@ CLI の `--param` の名前がどのシナリオにもなければ、引数の�
 variant  scenario        result
 small    scn/idle.yaml   passed
 small    scn/turbo.yaml  skipped  the scenario is only for medium (its only)
-medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was 640 (its sample of 100 ms)
+medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but ...
 medium   scn/turbo.yaml  passed   1 of 3 steps was skipped, 1 warning
 
+medium scn/idle.yaml: line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was 640 (its sample of 100 ms)
 to see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant medium --scenario scn/idle.yaml
 
 FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
@@ -2209,7 +2210,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - 機種のない設定ファイルでは、`variant` の列がありません。
 - 名前付きケースを持つ組が 1 つでもあるときは、`scenario` の後ろに `case` 列が表示されます（ケースなしの行は `-`）。
 
-1 組だけを実行し直すコマンド（`to see a failed run in full, ...`）は、最初に失敗した組のものです。`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。PowerShell も `'...'` をそのままの文字列として扱うので、コマンドはほぼそのまま貼れます。例外は 2 つです。値の中の `'`（`'\''` と表示されます）は `''` と書きます。引用符なしで表示された値のうち、`,` を含むものと `@` で始まるものは `'...'` で囲みます（PowerShell が配列やスプラットとして読むためです）。
+実行中、`test` は起動する participant を名前だけ（`starting Engine`）で知らせ、`run` が出す長い起動コマンドは出しません。全文が要るときは、下の `run` コマンドで見ます。右の列は 80 文字で切られ、末尾に `...` が付きます。表の下に、失敗した組ごとに、その組だけを実行し直すコマンド（`to see a failed run in full, ...`）が出ます（多いときは 10 組まで。残りは `and N more failed runs` で知らせます）。表でエラーが切られたとき、または複数の組が失敗したときは、コマンドの前の行に、その組（`<variant> <scenario> <case>`）とエラーの全文が出ます。コマンドには、`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。PowerShell も `'...'` をそのままの文字列として扱うので、コマンドはほぼそのまま貼れます。例外は 2 つです。値の中の `'`（`'\''` と表示されます）は `''` と書きます。引用符なしで表示された値のうち、`,` を含むものと `@` で始まるものは `'...'` で囲みます（PowerShell が配列やスプラットとして読むためです）。
 
 最後の行は、`passed`、`FAILED`、`interrupted` のどれかと、組の数です。`interrupted` と `not run` の数は、あるときだけ書きます。
 

@@ -10,6 +10,7 @@
 
 #include "vehicle_sil/runner/command.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,6 +75,11 @@ struct ControlSituation
     bool time_free = false;
     /// The scenario passed and handed over to manual control: control-server writes unlock.
     bool handed_over = false;
+    /// The virtual time in ms, while the simulation stands still at it (paused, after the start);
+    /// empty while it runs or before the controller is there. A run_until to an earlier time is
+    /// refused only when this is set: while it runs, the time may pass the target before the
+    /// request arrives, which is no mistake.
+    std::optional<std::int64_t> standing_ms = std::nullopt;
 };
 
 /// The codes of the refusals (lower case with hyphens), for a program to tell them apart without

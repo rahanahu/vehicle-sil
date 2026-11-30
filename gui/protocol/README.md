@@ -688,7 +688,7 @@ The API for using the launcher's `run --scenario` and `check --scenario` ([docs/
 |---|---|
 | `directory` | That directory (relative to the root) |
 | `found` | Whether the directory exists |
-| `scenarios` | `[{path, name, size}]` (`path` relative to the root) |
+| `scenarios` | `[{path, name, title, size}]` (`path` relative to the root; `title` is the `name:` the file gives the scenario, `null` when it has none) |
 
 - Not listed: names that start with `.`, subdirectories, anything that is not a regular file (including symbolic links), names that contain `:` or `\`, names longer than 255 characters.
 - If `scenarios` or a directory above it (under the root) is a symbolic link, `found` is `false`.

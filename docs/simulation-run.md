@@ -2179,7 +2179,7 @@ Stdout gets the following, in this order (no times of day, durations or process 
 | Order | Content |
 |---|---|
 | 1 | The table, one line per run |
-| 2 | If a run failed, the command to rerun one run alone |
+| 2 | For each failed run: the whole error when the table cut it, and the command to rerun that run alone |
 | 3 | Findings for the whole `test` (if any) |
 | 4 | The result line |
 
@@ -2187,9 +2187,10 @@ Stdout gets the following, in this order (no times of day, durations or process 
 variant  scenario        result
 small    scn/idle.yaml   passed
 small    scn/turbo.yaml  skipped  the scenario is only for medium (its only)
-medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was 640 (its sample of 100 ms)
+medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but ...
 medium   scn/turbo.yaml  passed   1 of 3 steps was skipped, 1 warning
 
+medium scn/idle.yaml: line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was 640 (its sample of 100 ms)
 to see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant medium --scenario scn/idle.yaml
 
 FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
@@ -2209,7 +2210,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - A configuration file without variants gives no `variant` column.
 - When any run is for a named case, a `case` column appears after `scenario` (with `-` for caseless rows).
 
-The command to rerun one run alone (`to see a failed run in full, ...`) is for the first failed run. It lists the options given to `test` that apply to that run, so executing it reproduces the exact same run and effective settings. The options listed are `--case` (when the run is for a named case), CLI `--param` (only names that are in that run's scenario; parameters from `--request` stay in `--request`), CLI `--disable`, CLI `--enable`, `--strict` or `--strict=false` (when overriding `--request`), `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max` when `test` ran at its default speed; it omits `--speed` when `speed` came from `--request` or when the run went at speed 1 under the time lock (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)), and includes `--time-policy free` or `--time-policy realtime` when explicitly set on the CLI to establish or override `--request`. If the configuration file name starts with `-`, it is placed at the end after `--`; option values starting with `--` use inline `--opt=<value>`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`. PowerShell takes `'...'` as a literal string too, so the command can be pasted there as it is, with two exceptions: write a `'` inside a value (shown as `'\''`) as `''`, and enclose in `'...'` a value shown without quotes that contains `,` or starts with `@` (PowerShell would read it as a list or a splat).
+While it runs, `test` names each participant it starts (`starting Engine`) without the long command line that `run` prints; use the `run` command below to see it. The right column is cut at 80 characters (`...` at the end). Below the table, each failed run has its command to rerun it alone (`to see a failed run in full, ...`), for up to 10 runs (then `and N more failed runs` says how to run the others). When the table cut the error, or when several runs failed, the line before the command gives the run (`<variant> <scenario> <case>`) and the whole error. The command lists the options given to `test` that apply to that run, so executing it reproduces the exact same run and effective settings. The options listed are `--case` (when the run is for a named case), CLI `--param` (only names that are in that run's scenario; parameters from `--request` stay in `--request`), CLI `--disable`, CLI `--enable`, `--strict` or `--strict=false` (when overriding `--request`), `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max` when `test` ran at its default speed; it omits `--speed` when `speed` came from `--request` or when the run went at speed 1 under the time lock (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)), and includes `--time-policy free` or `--time-policy realtime` when explicitly set on the CLI to establish or override `--request`. If the configuration file name starts with `-`, it is placed at the end after `--`; option values starting with `--` use inline `--opt=<value>`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`. PowerShell takes `'...'` as a literal string too, so the command can be pasted there as it is, with two exceptions: write a `'` inside a value (shown as `'\''`) as `''`, and enclose in `'...'` a value shown without quotes that contains `,` or starts with `@` (PowerShell would read it as a list or a splat).
 
 The last line is `passed`, `FAILED` or `interrupted`, followed by the counts of runs. The counts of `interrupted` and `not run` appear only when there are such runs.
 

@@ -265,3 +265,7 @@ mat-card-content {
   color: var(--mat-sys-on-surface-variant);
   font: var(--mat-sys-body-small);
 }
+
+.scenario-title {
+  opacity: 0.7;
+}

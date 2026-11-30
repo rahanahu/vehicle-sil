@@ -147,7 +147,7 @@ export function fakeFront(): FakeFront {
     step: vi.fn(async () => undefined),
     setSpeed: vi.fn(async () => undefined),
     runUntil: vi.fn(async () => undefined),
-    scenarios: vi.fn(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml' }]),
+    scenarios: vi.fn(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
     connections: vi.fn(async () => []),
     check: vi.fn(async () => ({ findings: [] }) as unknown as CheckResult),
   };
