@@ -197,8 +197,12 @@ void failing_start(const fs::path& ecu, const fs::path& dir)
                yaml_quote(process::shown_path(ecu)) + "]\n";
     std::ofstream(dir / "Engine.behaviour") << "variables\n";
     launch::RunRequest asked = sim_of(dir);
+    vehicle_sil::runner::StopRequests stops;
+    vehicle_sil::runner::RunControls controls(stops);
     vehicle_sil::runner::RunObservers watching;
     launch::RunLent lent;
+    lent.stops = &stops;
+    lent.controls = &controls;
     vehicle_sil::runner::RunLimits limits;
     watching.before_start = [](const std::shared_ptr<control::Hub>&) { throw std::runtime_error("the scenario could not be set up"); };
     std::string lines;
@@ -213,6 +217,11 @@ void failing_start(const fs::path& ecu, const fs::path& dir)
     require(report.findings.size() == 1 && report.findings[0].code == "before-start" &&
                 report.findings[0].message.find("the scenario could not be set up") != std::string::npos,
             "the finding says what failed" + shown);
+    const auto refused = controls.allowed(vehicle_sil::runner::Operation::RunUntil, vehicle_sil::runner::Entry::ControlServer);
+    require(!refused.ok && refused.reason == "not-running" &&
+                refused.message.find("what was to be done before it failed: the scenario could not be set up") !=
+                    std::string::npos,
+            "time commands are refused with why before_start failed: " + refused.message + shown);
     require(lines.find("the simulation started, but what was to be done before it failed") != std::string::npos,
             "the launcher says that the simulation had started" + shown);
     require(report.run->participants.at(0).control == vehicle_sil::runner::ControlLink::Connected, "Engine was connected" + shown);

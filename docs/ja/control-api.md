@@ -97,9 +97,10 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 
 | 項目 | 内容 |
 |---|---|
-| 待っている呼び出し（`Watch`、`WaitOperation`、`WaitPaused`） | サーバーを閉じる時点で終わります（`Watch` はストリームの終わり、`WaitPaused` は `FAILED_PRECONDITION` か `CANCELLED`）。 |
+| 待っている呼び出し（`Watch`、`WaitOperation`、`WaitPaused`） | `WaitPaused` は、シミュレーションが終わるとすぐに、下の時間の呼び出しと同じく断られて終わります（`FAILED_PRECONDITION`、理由 `not-running`、シミュレーションの終わり方）。先にサーバーが閉じたときは `CANCELLED` です。`Watch` と `WaitOperation` は、サーバーを閉じる時点で終わります（`Watch` はストリームの終わり）。 |
 | クライアントが接続したままのとき | ランチャーはクライアントを待たないので、終了は遅れません。 |
-| シミュレーションが終わってからサーバーを閉じるまでの間 | 終わった時点の値を読めます。 |
+| シミュレーションが終わってからサーバーを閉じるまでの間 | 終わった時点の値を読めます。時間の呼び出し（`Pause`、`Resume`、`RunUntil`、`Step`、`SetSpeed`、`Stop`、それに `WaitPaused`）は、`FAILED_PRECONDITION` と理由 `not-running` で断られ、そのメッセージがシミュレーションの終わり方を言います。例: `the simulation is not running: it was aborted because participant 'Bms' failed: its process exited with code 1; step works from the start of the run until the simulation ends`。 |
+| サーバーを閉じた後 | 呼び出しは `UNAVAILABLE` で失敗します。実行の終わり方は、その結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。 |
 
 ### 宛先の実行
 
@@ -915,7 +916,7 @@ python -m vehicle_sil_control stop
 | `INVALID_ARGUMENT` | 引数のエラーです（範囲の外の速度、0 以下のステップ、`snapshot()` の名前が 1024 個を超える）。 |
 | `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外につながっていて実時間を保つ実行での一時停止や速度の変更）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `--control-credentials` が有効なときに、Bearer トークンが欠落・不正（`UNAUTHENTICATED`）またはロールが不足（`PERMISSION_DENIED`）しています。 |
-| `CANCELLED` | 待っている間に、サーバーが閉じました（`WaitPaused`。`FAILED_PRECONDITION` のこともあります）。 |
+| `CANCELLED` | 待っている間に、サーバーが閉じました（`WaitPaused`。シミュレーションが終わったときは、ふつう `FAILED_PRECONDITION` と `not-running` で断られます）。 |
 | `DEADLINE_EXCEEDED` | 呼び出しの実時間期限が切れました（`Control.watch(..., timeout=...)` や応答遅延など）。 |
 | `RESOURCE_EXHAUSTED` | `snapshot()` のレスポンスが、1 つのメッセージの上限（4 MiB）を超えました。 |
 | `UNIMPLEMENTED` | そのアドレスは gRPC に答えますが、vehicle-sil の Control Server ではありません（その呼び出しがない）。 |
@@ -941,7 +942,7 @@ python -m vehicle_sil_control stop
 | 値の購読 | 最新値です（読む前に来た新しい値で置き換えます）。 |
 
 - 速度を指定して遅れたときは、遅れた分だけ後ろにずれたまま、指定の速度で進みます（[internals/virtual-time.md](../internals/virtual-time.md#how-lateness-is-measured) の「How lateness is measured」）。
-- participant の失敗は、実行の結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。実行が開いている間は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）にも出ます（[シミュレーションの状態](#シミュレーションの状態watchsimulationtrue)）。
+- participant の失敗は、実行の結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。実行が開いている間は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）にも出ます（[シミュレーションの状態](#シミュレーションの状態watchsimulationtrue)）。シミュレーションが終わった後、`not-running` で断られた時間の呼び出しも、どの participant がなぜ失敗したかを言います。ただし、それは実行の終わりのすぐ後にサーバーを閉じるまでです（[実行が終わるとき](#実行が終わるとき)）。
 - CAN / J1939 の生フレームを取りこぼしなく記録するには、`ecu_main` の ECU では `spy::Scope::on_frame` または `ecu.can().on_frame()` を使います（同一プロセス内で `Peer` や `LocalBench` を直接使う場合は `Peer::tap()` / `TapPort` も利用できますが、`Ecu` からは呼べません）。SIL Kit の `TraceSinks` は CAN ではそのまま使えません。同梱の `PcapFile` / `PcapPipe` は Ethernet 専用で CAN フレームに対して例外を投げ、`Mdf4File` には vehicle-sil に同梱されていない Vector 外部拡張 `SilKitExtension_Mdf` が必要です。
 
 | 上限（Server の既定） | 値 |

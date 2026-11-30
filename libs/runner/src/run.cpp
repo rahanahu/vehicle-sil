@@ -482,8 +482,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from
-    // now on would only cut short the end of the participants.
-    ctx_.commands.detach();
+    // now on would only cut short the end of the participants. A simulation that ran was detached
+    // with how it ended (RunWatch); one that did not gets why it did not (the first detach() keeps
+    // its clause).
+    ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
     if (!ran)
     {
         // As RunWatch::settle() does: an interrupt from here on comes while the participants end (a stop

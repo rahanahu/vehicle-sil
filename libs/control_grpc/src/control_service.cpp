@@ -828,12 +828,22 @@ public:
                                               state = options_.time->state();
                                               if (state.ended)
                                               {
+                                                  // If the simulation detached between wait_paused(slice)
+                                                  // and state(), let wait_paused(0) throw Refused(not-running)
+                                                  // with the end cause (standalone TimeControl returns nullopt).
+                                                  static_cast<void>(options_.time->wait_paused(std::chrono::milliseconds(0)));
                                                   monitor_->poll();
                                               }
                                           }
                                       }
                                       catch (const Refused& e)
                                       {
+                                          // The simulation is over (the time control says how): the
+                                          // peers' states as of the end, as below.
+                                          if (monitor_)
+                                          {
+                                              monitor_->poll();
+                                          }
                                           return refused_status(context, e);
                                       }
                                       catch (const std::exception& e)

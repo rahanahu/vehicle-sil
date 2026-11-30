@@ -7,6 +7,7 @@
 
 #include <silkit/services/orchestration/string_utils.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iterator>
@@ -20,6 +21,12 @@ namespace vehicle_sil::runner::detail {
 namespace {
 
 namespace orch = SilKit::Services::Orchestration;
+
+/// How a simulation that --timeout-ms ended ended, for the refusals of the time commands.
+std::string timeout_clause(std::int64_t timeout_ms)
+{
+    return "it was aborted because it did not end within --timeout-ms (" + std::to_string(timeout_ms) + " ms)";
+}
 
 } // namespace
 
@@ -40,6 +47,83 @@ std::optional<ScenarioWatchWait::State> wait_scenario_watch(const ScenarioWatchW
         }
     }
     return wait.controller(std::chrono::milliseconds(0));
+}
+
+std::string failure_clause(const OutcomeEnd& end, const std::vector<ParticipantRun>& participants,
+                           const std::vector<RunOutside>& outside)
+{
+    std::string out = "it was aborted because participant '" + end.failed_participant + "' failed";
+    const auto run = std::find_if(participants.begin(), participants.end(),
+                                  [&end](const ParticipantRun& p) { return p.name == end.failed_participant; });
+    if (run != participants.end() && stops_run(*run))
+    {
+        // A bridge that the run stopped itself, as the findings outside-device-shared and
+        // connect-lost say it (run_assess.cpp): the bridge did not fail, its network did.
+        const auto o = std::find_if(outside.begin(), outside.end(),
+                                    [&run](const RunOutside& n) { return n.network == run->for_network; });
+        if (o != outside.end() && o->link.shared_stop != OutsideLink::SharedStop::None)
+        {
+            return "it was aborted because the device of network '" + o->network + "' (" + o->target +
+                   ") was also used by a vehicle-sil bridge that is not part of this run, and --strict does not keep a "
+                   "run on a shared device";
+        }
+        if (o != outside.end() && !o->link.lost.empty())
+        {
+            return "it was aborted because the connection of network '" + o->network + "' to the real bus (" +
+                   o->target + ") was lost: " + run->name + " reported " + o->link.lost;
+        }
+    }
+    // As the finding participant-failed says it (run_assess.cpp): the exit first, if it is known.
+    if (run != participants.end() && run->exit && ended_by_itself(*run))
+    {
+        return out + ": its process " + exit_text(*run->exit);
+    }
+    if (!end.failure_reason.empty())
+    {
+        return out + ": it " + end.failure_reason;
+    }
+    return out;
+}
+
+std::string start_failure_clause(const RunOutcome& outcome)
+{
+    const OutcomeEnd& end = outcome.end;
+    const OutcomeStart& start = outcome.start;
+    if (!start.before_start_error.empty())
+    {
+        return before_start_clause(start.before_start_error);
+    }
+    if (!end.failed_participant.empty())
+    {
+        std::string out = "it did not start because participant '" + end.failed_participant + "' failed";
+        const auto run = std::find_if(outcome.participants.begin(), outcome.participants.end(),
+                                      [&end](const ParticipantRun& p) { return p.name == end.failed_participant; });
+        if (run != outcome.participants.end() && run->exit && ended_by_itself(*run))
+        {
+            out += ": its process " + exit_text(*run->exit);
+        }
+        return out;
+    }
+    if (!end.interrupted_by.empty())
+    {
+        return "it was " + end.stop_text() + " before it started";
+    }
+    if (start.timed_out_before_start)
+    {
+        return "it did not start within --timeout-ms" +
+               (end.timeout_ms ? " (" + std::to_string(*end.timeout_ms) + " ms)" : std::string{}) +
+               (start.timed_out_waiting_for.empty() ? std::string{} : ": " + start.timed_out_waiting_for);
+    }
+    if (start.timed_out)
+    {
+        return "it did not start: the required participants did not all join within " + std::to_string(start.timeout_ms) +
+               " ms";
+    }
+    if (!start.error.empty())
+    {
+        return "it did not start: " + start.error;
+    }
+    return {};
 }
 
 std::string StandStill::look(std::int64_t now_ms, bool paused, std::optional<std::chrono::nanoseconds> overdue,
@@ -187,7 +271,17 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         if (const auto shared = out_.outside_shared(std::chrono::steady_clock::now(), participants_.own_bridges(),
                                                     ctx_.plan.strict ? std::optional(kOutsideSharedAfter) : std::nullopt))
         {
-            outcome_.end.failed_participant = outcome_.participants[*shared].name;
+            const ParticipantRun& run = outcome_.participants[*shared];
+            // Marked as OutsideState marks it (its summary replaces this at the end): the clause
+            // of the abort says that the device was shared, not that the bridge failed.
+            for (RunOutside& o : outcome_.outside)
+            {
+                if (o.network == run.for_network)
+                {
+                    o.link.shared_stop = OutsideLink::SharedStop::AfterDelay;
+                }
+            }
+            outcome_.end.failed_participant = run.name;
             processFailed = true;
             return true;
         }
@@ -227,10 +321,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         outcome_.end.timed_out_while_holding = start_.hold_timed_out();
     }
     watch.before_abort = [this](const WatchResult& why) {
+        std::string clause;
         if (why.end == WatchEnd::TimedOut)
         {
             out_.say("the simulation did not end within --timeout-ms (" + std::to_string(ctx_.plan.timeout->count()) +
                 " ms): aborting it");
+            clause = timeout_clause(ctx_.plan.timeout->count());
         }
         else
         {
@@ -238,7 +334,18 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             notes_.note_failed(outcome_, who, why.failure ? "left_simulation" : "process_ended");
             out_.say("participant '" + who + "' failed" + (why.failure ? ": it " + why.failure->reason : std::string{}) +
                 "; aborting the simulation");
+            // Who failed and why, as settle() keeps it.
+            if (why.failure && outcome_.end.failed_participant.empty())
+            {
+                outcome_.end.failed_participant = why.failure->participant;
+                outcome_.end.failure_reason = why.failure->reason;
+            }
+            clause = failure_clause(outcome_.end, outcome_.participants, outcome_.outside);
         }
+        // The time commands end before the abort, which wakes whoever waits for the time: no call
+        // sees the simulation over before the refusals say how it ended (settle()'s detach() then
+        // changes nothing).
+        ctx_.commands.detach(std::move(clause));
     };
     WatchTarget target;
     std::uint64_t completionGeneration = 0;
@@ -283,6 +390,24 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     target.left_participant = [&controller] { return FailureCheck::left_participant(controller); };
     target.stop = [this, &controller, &forScenario, &stopping](std::string_view reason) {
         stopping = true;
+        std::string clause;
+        if (forScenario)
+        {
+            clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
+                                         : "it was stopped because the scenario was over";
+        }
+        else
+        {
+            if (outcome_.end.interrupted_by.empty())
+            {
+                ctx_.note_interrupt(outcome_.end);
+            }
+            clause = "it was " + outcome_.end.stop_text();
+        }
+        // End the time commands before stopping the controller so no waiting call sees the
+        // simulation over before the refusals say how it ended (settle()'s detach() then changes
+        // nothing).
+        ctx_.commands.detach(std::move(clause));
         controller.stop(!forScenario ? reason
                         : scenario_.refused() ? std::string_view("the scenario was not begun")
                                               : std::string_view("the scenario is over"));
@@ -301,19 +426,13 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
 {
     const WatchResult& watched = over.result;
     const bool forScenario = over.for_scenario;
-    scenario_.finish(controller, watched, forScenario, outcome_);
-    recorder_.finish(controller, watched, outcome_);
-    note_timing(controller);
-    // The run's end is known: what the participants' steps before it said of the networks. The
-    // hub's tap goes with it.
-    outcome_.traffic = samples_.finish(outcome_.timing.sim_ms);
+    // Last time event, then end the time commands right away (before finishing the scenario,
+    // recorder and samples), so no waiting call sees the simulation over without how it ended.
     notes_.note_time(controller, TimeNote::Last);
-    // No time command from here on: the simulation is over.
-    ctx_.commands.detach();
-    // The commands' threads (standard input, a control server) noted it; none is accepted any more.
-    outcome_.time_changed = ctx_.commands.first_time_change();
-    // An interrupt from here on comes while the launcher waits for the participants to end.
-    const int interrupts_at_end = ctx_.interrupts();
+    // How it ended: in the outcome, in the launcher's line, and in the clause that the refusals of
+    // the time commands give from now on. The line comes after the time commands have ended.
+    std::string line;
+    std::string clause;
     switch (watched.end)
     {
     case WatchEnd::Ended:
@@ -327,12 +446,18 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             outcome_.end.simulation = SimulationEnd::Ended;
             outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
         }
-        out_.say("the simulation ended");
+        line = "the simulation ended";
+        clause = outcome_.end.simulation == SimulationEnd::ReachedStopAt
+                     ? "it reached stop_at_ms (" + std::to_string(*ctx_.plan.stop_at_ms) + " ms) and ended"
+                 : outcome_.end.controller_state.empty()
+                     ? std::string("it ended")
+                     : "it ended in state " + outcome_.end.controller_state + " instead of shutting down";
         break;
     case WatchEnd::TimedOut:
         outcome_.end.simulation = SimulationEnd::Aborted;
         outcome_.end.timed_out = true;
-        out_.say("the simulation was aborted: it did not end within --timeout-ms");
+        line = "the simulation was aborted: it did not end within --timeout-ms";
+        clause = timeout_clause(ctx_.plan.timeout->count());
         break;
     case WatchEnd::Failed:
         outcome_.end.simulation = SimulationEnd::Aborted;
@@ -341,7 +466,8 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             outcome_.end.failed_participant = watched.failure->participant;
             outcome_.end.failure_reason = watched.failure->reason;
         }
-        out_.say("the simulation was aborted: participant '" + outcome_.end.failed_participant + "' failed");
+        line = "the simulation was aborted: participant '" + outcome_.end.failed_participant + "' failed";
+        clause = failure_clause(outcome_.end, outcome_.participants, outcome_.outside);
         break;
     case WatchEnd::Interrupted:
         if (forScenario)
@@ -352,20 +478,39 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             {
                 outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
             }
-            out_.say(scenario_.refused() ? "the scenario was not begun: the simulation was stopped before its first step"
-                                         : "the scenario is over: the simulation was stopped");
+            line = scenario_.refused() ? "the scenario was not begun: the simulation was stopped before its first step"
+                                       : "the scenario is over: the simulation was stopped";
+            clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
+                                         : "it was stopped because the scenario was over";
             break;
         }
         outcome_.end.simulation = SimulationEnd::Interrupted;
-        ctx_.note_interrupt(outcome_.end);
+        if (outcome_.end.interrupted_by.empty())
+        {
+            ctx_.note_interrupt(outcome_.end);
+        }
         if (watched.state != orch::ParticipantState::Shutdown)
         {
             // Stopped, but the simulation did not shut down: an error, as when the scenario's end stopped it.
             outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
         }
-        out_.say(outcome_.end.stop_text() + ": the simulation was stopped");
+        line = outcome_.end.stop_text() + ": the simulation was stopped";
+        clause = "it was " + outcome_.end.stop_text();
         break;
     }
+    // No time command from here on: the simulation is over, and their refusals say how it ended.
+    ctx_.commands.detach(clause);
+    // The commands' threads (standard input, a control server) noted it; none is accepted any more.
+    outcome_.time_changed = ctx_.commands.first_time_change();
+    scenario_.finish(controller, watched, forScenario, outcome_);
+    recorder_.finish(controller, watched, outcome_);
+    note_timing(controller);
+    // The run's end is known: what the participants' steps before it said of the networks. The
+    // hub's tap goes with it.
+    outcome_.traffic = samples_.finish(outcome_.timing.sim_ms);
+    // An interrupt from here on comes while the launcher waits for the participants to end.
+    const int interrupts_at_end = ctx_.interrupts();
+    out_.say(line);
     return interrupts_at_end;
 }
 

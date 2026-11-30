@@ -31,4 +31,7 @@ struct ControlServerOfRun
 /// In a build without the control server: throws std::invalid_argument.
 [[nodiscard]] ControlServerOfRun make_control_server_of_run(const ControlHost& asked, runner::RunControls& controls);
 
+/// Reads the endpoint's LaunchTimeControl::state().ended directly (tests only).
+[[nodiscard]] bool launch_time_ended_for_test(const ControlEndpoint& endpoint);
+
 } // namespace vehicle_sil::launch::detail

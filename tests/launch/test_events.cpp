@@ -1631,6 +1631,57 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
     CHECK(!commands.apply(stop, "control_server").accepted);
 }
 
+TEST_CASE(wait_paused_waits_for_detach_after_controller_abort_and_respects_timeout)
+{
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = std::chrono::milliseconds(10)};
+    SimulationController controller(options);
+    auto peer = std::make_unique<ParticipantRuntime>(
+        vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{std::chrono::milliseconds(10), std::nullopt}));
+    peer->set_step_handler([](SimTime, SimDuration) {});
+
+    TimeCommands commands(false);
+    commands.set_time_lock({});
+    vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
+    vehicle_sil::unit::start_together(controller, {peer.get()}, std::chrono::seconds(30));
+
+    std::atomic<bool> waiter_done{false};
+    std::optional<SimTime> waiter_result;
+    std::optional<Decision> waiter_refusal;
+    std::thread waiter([&] {
+        waiter_result = commands.wait_paused(std::chrono::seconds(10));
+        waiter_refusal = commands.ended_refusal("wait_paused");
+        waiter_done.store(true);
+    });
+    // Abort the controller BEFORE detach(): wait_paused() must not wake early without ended_refusal().
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    controller.abort();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(!waiter_done.load());
+    // A short wait_paused() without detach() still respects its timeout (never deadlocks).
+    CHECK(!commands.wait_paused(std::chrono::milliseconds(20)).has_value());
+    CHECK(!commands.ended_refusal("wait_paused").has_value());
+
+    const std::string cause = "it was aborted because participant 'Bms' failed: its process exited with code 1";
+    commands.detach(cause);
+    waiter.join();
+    CHECK(waiter_done.load());
+    CHECK(!waiter_result.has_value());
+    CHECK(waiter_refusal.has_value());
+    if (waiter_refusal)
+    {
+        CHECK(!waiter_refusal->ok);
+        CHECK(waiter_refusal->reason == "not-running");
+        CHECK(waiter_refusal->message ==
+              "the simulation is not running: " + cause + "; wait_paused works from the start of the run until the simulation ends");
+    }
+    static_cast<void>(peer->wait_until_finished(std::chrono::seconds(10)));
+    peer.reset();
+}
+
 TEST_CASE(the_commands_before_the_window_decide_whether_the_run_holds)
 {
     // Started paused, the run holds only if, when the window opens, it is to stand still at 0:

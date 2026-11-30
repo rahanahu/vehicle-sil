@@ -104,8 +104,8 @@ struct Rule
 //
 //   row                      entry           operation                          when
 //   scenario-running         control server  write                              a scenario plays
-//   not-running              stdin / api     all but stop                       detached
-//                            control server  all but write                      detached
+//   not-running              stdin / api     all but stop                       detached (the message says how
+//                            control server  all but write                      the simulation ended, if known)
 //   not-a-time-command       all             unknown                            always
 //                            stdin / api     write                              always
 //   outside-real-time        all             pause step run_until,              the time is locked (the run is
@@ -152,8 +152,11 @@ constexpr std::array<Rule, 11> kRules{{
                 !(q.entry == Entry::ControlServer && q.is(Operation::Write));
      },
      [](const Query& q) {
-         return "the simulation is not running (it is over, or it did not start): " + q.name_text() +
-                " works from the start of the run until the simulation ends";
+         // How it ended, once the run knows it (TimeCommands::detach()): who failed and why.
+         return "the simulation is not running" +
+                (q.situation.end.empty() ? std::string(" (it is over, or it did not start):")
+                                         : ": " + q.situation.end + ";") +
+                " " + q.name_text() + " works from the start of the run until the simulation ends";
      }},
     {reason::kNotATimeCommand,
      [](const Query& q) {

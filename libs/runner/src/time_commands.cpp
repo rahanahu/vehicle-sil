@@ -68,6 +68,8 @@ struct TimeCommands::State
     SimulationController* controller = nullptr;
     std::int64_t step_ms = 1;
     bool detached = false;
+    /// How the simulation ended (detach()); set with `detached`, never after it.
+    std::string end{};
     /// The run plays a scenario (fixed).
     bool scenario = false;
     /// The scenario passed and handed over to manual control.
@@ -112,7 +114,7 @@ template <typename S> ControlSituation situation_of(const S& s)
     const ControlStage stage = s.detached ? ControlStage::Detached
                                : s.controller == nullptr ? ControlStage::SettingUp
                                                          : ControlStage::Attached;
-    ControlSituation out{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, std::nullopt};
+    ControlSituation out{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, std::nullopt, s.end};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
         const TimeState t = s.controller->time_state();
@@ -482,7 +484,7 @@ void TimeCommands::set_on_detach(std::function<void(const ControllerSnapshot& sn
     s.on_detach = std::move(f);
 }
 
-void TimeCommands::detach()
+void TimeCommands::detach(std::string end)
 {
     State& s = *state_;
     {
@@ -497,6 +499,12 @@ void TimeCommands::detach()
             s.controller->set_gate_observer({});
         }
         const bool was_detached = s.detached;
+        // How it ended, in the same step as `detached`: no refusal says that the simulation is
+        // not running without saying how it ended (the first detach() says it for good).
+        if (!was_detached)
+        {
+            s.end = std::move(end);
+        }
         s.controller = nullptr;
         s.detached = true;
         s.holding = false;
@@ -717,25 +725,38 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
             if (SimulationController* c = s.controller)
             {
                 // As SimulationController::wait_until_paused(), without waiting under the gate's lock.
-                if (c->runtime().started() && has_finished(PeerStatus{c->runtime().state()}))
+                // A lifecycle that has ended will not stand still again: wait for detach() (or the
+                // timeout) instead of returning early while !s.detached, so that whoever waits
+                // sees the simulation over only once ended_refusal() says how.
+                if (!(c->runtime().started() && has_finished(PeerStatus{c->runtime().state()})))
                 {
-                    return std::nullopt;
-                }
-                const TimeState t = c->time_state();
-                if (t.paused)
-                {
-                    return t.now;
+                    if (const TimeState t = c->time_state(); t.paused)
+                    {
+                        return t.now;
+                    }
                 }
             }
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline)
+        if (std::chrono::steady_clock::now() >= deadline)
         {
             return std::nullopt;
         }
         std::unique_lock wlock(signal.mutex);
         signal.cv.wait_until(wlock, deadline, [&signal, generation] { return signal.generation != generation; });
     }
+}
+
+std::optional<Decision> TimeCommands::ended_refusal(std::string_view name) const
+{
+    const State& s = *state_;
+    const std::lock_guard lock(s.mutex);
+    if (!s.detached)
+    {
+        return std::nullopt;
+    }
+    // The row not-running answers every operation of a control server but a write: a wait for the
+    // time, which is no command, gets the refusal of the time commands with its own name.
+    return decide(situation_of(s), Entry::ControlServer, Operation::Unknown, name, nullptr);
 }
 
 } // namespace vehicle_sil::runner

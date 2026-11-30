@@ -199,7 +199,12 @@ public:
     /// detail::attach_controller()); detach() runs before the controller goes: the commands are
     /// refused from then on (those that still wait for the time lock too, each with its event),
     /// a hold ends and wait_paused() returns.
-    void detach();
+    ///
+    /// `end`: how the simulation ended, as a clause for the refusals from then on (ControlSituation::end;
+    /// empty: not known). Set in the same step as the detachment, under this object's mutex, so
+    /// every refusal that says the simulation is not running says how it ended too. The first
+    /// call's is kept: a later detach() changes nothing.
+    void detach(std::string end = {});
     /// `f` is called in detach() with the controller's final ended snapshot (if one is attached),
     /// under this object's mutex, before it goes: the last look at it (short, must not wait).
     /// Set before the run.
@@ -236,9 +241,15 @@ public:
     Stage inspect_left_participant(const std::function<void(const std::optional<LeftParticipant>& left)>& f);
 
     /// Waits up to `timeout` until the simulation stands still: the time it stands at (0 in the
-    /// hold), or empty on the timeout, once detached and once the controller's lifecycle has ended
-    /// (as the controller's wait_until_paused()).
+    /// hold), or empty on the timeout and once detached. Once the controller's lifecycle has ended
+    /// it waits for detach() (up to `timeout`) rather than returning early while still attached, so
+    /// that whoever waits learns that the simulation is over only when ended_refusal() says how.
     std::optional<SimTime> wait_paused(std::chrono::milliseconds timeout);
+
+    /// Once detached: the refusal of a call that waits for the time (`name`, as its message quotes
+    /// it, e.g. "wait_paused"), as the time commands are refused then (reason::kNotRunning, with how
+    /// the simulation ended); empty before.
+    [[nodiscard]] std::optional<Decision> ended_refusal(std::string_view name) const;
 
     /// The first accepted command that changed how the time goes (TimeChange), or empty. apply()
     /// notes it under this object's mutex; the run reads it after detach(), when no command is

@@ -415,7 +415,8 @@ class LauncherTest(unittest.TestCase):
         launch.wait_for_event("time", after=running)
         self.assertEqual(calls.waiting(), {"watch", "operation"} | ({"paused"} if with_paused else set()))
 
-    def check_ended_calls(self, calls: Calls):
+    def check_ended_calls(self, calls: Calls, end: str = ""):
+        """`end`: what the refusal of the waiting WaitPaused says of how the simulation ended."""
         self.assertTrue(calls.join(30), f"calls still wait: {calls.waiting()}")
         initial, ended = calls.outcome["watch"]
         self.assertTrue(initial, "the watch ended without its initial state")
@@ -428,6 +429,10 @@ class LauncherTest(unittest.TestCase):
             paused = calls.outcome["paused"]
             self.assertIsInstance(paused, ControlError)
             self.assertIn(paused.code, (grpc.StatusCode.FAILED_PRECONDITION, grpc.StatusCode.CANCELLED))
+            if paused.code == grpc.StatusCode.FAILED_PRECONDITION:
+                # Refused as the time commands are once the simulation is over: how it ended.
+                self.assertEqual(paused.reason, "not-running", paused)
+                self.assertIn(f"the simulation is not running: {end}", str(paused))
 
     def test_calls_that_wait_end_with_the_run(self):
         with self.launch("end", stop_at_ms=1500, start_paused=True, speed=1) as launch:
@@ -436,7 +441,7 @@ class LauncherTest(unittest.TestCase):
                 calls = Calls()
                 self.start_waiting_calls(c, launch, calls)
                 result = launch.wait(120)
-                self.check_ended_calls(calls)
+                self.check_ended_calls(calls, "it reached stop_at_ms (1500 ms) and ended")
         self.assertEqual((result["result"], result["simulation"]), ("passed", "reached_stop_at"))
         # What the server says once the run is over is where it ended (when the watch saw it).
         _, ended = calls.outcome["watch"]
@@ -451,7 +456,7 @@ class LauncherTest(unittest.TestCase):
                 calls = Calls()
                 self.start_waiting_calls(c, launch, calls)
                 result = launch.wait(120)
-                self.check_ended_calls(calls)
+                self.check_ended_calls(calls, "it was aborted because it did not end within --timeout-ms (4000 ms)")
         self.assertIn(("error", "timeout", None), findings_of(result))
 
     def test_calls_that_wait_end_when_a_participant_fails(self):
@@ -463,7 +468,10 @@ class LauncherTest(unittest.TestCase):
                 engine = launch.wait_for_event("participant", name="Engine", state="started")
                 os.kill(engine["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
                 result = launch.wait(120)
-                self.check_ended_calls(calls)
+                self.check_ended_calls(calls, "it was aborted because participant 'Engine' failed")
+                # The run ends its time commands before it aborts the simulation, and long before
+                # its server closes: the wait is refused with the cause, never cancelled.
+                self.assertEqual(calls.outcome["paused"].code, grpc.StatusCode.FAILED_PRECONDITION, calls.outcome["paused"])
         self.assertIn(("error", "participant-failed", "Engine"), findings_of(result))
 
     def test_a_participant_that_fails_in_the_hold_ends_the_start_at_once(self):
@@ -483,6 +491,10 @@ class LauncherTest(unittest.TestCase):
         self.assertIn(("error", "ended-before-start", "Engine"), findings_of(result))
         failed = [e for e in launch.events if e["event"] == "participant" and e["state"] == "failed"]
         self.assertEqual([(e["name"], e["reason"]) for e in failed], [("Engine", "ended_before_start")])
+        states = [e for e in launch.events if e["event"] == "state"]
+        self.assertEqual(states[-1]["allowed"]["run_until"]["reason"], "not-running")
+        self.assertIn("it did not start because participant 'Engine' failed",
+                      states[-1]["allowed"]["run_until"]["message"])
 
     def test_a_stop_on_standard_input_in_the_hold(self):
         with self.launch("hold_stop", start_paused=True) as launch:

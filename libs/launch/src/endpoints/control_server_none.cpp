@@ -14,4 +14,9 @@ ControlServerOfRun make_control_server_of_run(const ControlHost&, runner::RunCon
       "-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON (it needs gRPC) and build again, or leave `control` empty.");
 }
 
+bool launch_time_ended_for_test(const ControlEndpoint&)
+{
+    throw std::invalid_argument("this build has no control server");
+}
+
 } // namespace vehicle_sil::launch::detail

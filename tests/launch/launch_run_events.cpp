@@ -946,6 +946,14 @@ void events_findings(const Options& o)
     const auto failed = events_with(lines, {"\"event\":\"finding\"", "\"code\":\"participant-failed\""});
     require(failed.size() == 1 && contains(failed[0], "its process exited with code 1"),
             "one participant-failed finding, with how the process ended:\n" + findings);
+    // Once the simulation is over, a time command is refused with who failed it and why (as a
+    // client of the control server or a line on standard input is told): the state says so.
+    const auto states = events_with(lines, {"\"event\":\"state\""});
+    require(!states.empty() &&
+                contains(states.back(), "\"reason\":\"not-running\",\"message\":\"the simulation is not running: it was "
+                                        "aborted because participant 'Engine' failed: it"),
+            "the last state refuses the time commands with why the simulation was aborted:\n" +
+                (states.empty() ? std::string("(no state)") : states.back()));
     // That Engine failed is an event at once (never dropped, unlike the launcher's line): before
     // the others are stopped, before Engine's process has ended, before the finding.
     const auto seq = [&lines](const std::vector<std::string>& parts) {

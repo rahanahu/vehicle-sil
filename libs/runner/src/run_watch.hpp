@@ -33,6 +33,21 @@ struct ScenarioWatchWait
 [[nodiscard]] std::optional<ScenarioWatchWait::State> wait_scenario_watch(
     const ScenarioWatchWait& wait, std::chrono::milliseconds timeout);
 
+/// How a simulation that a participant failed ended, for the refusals of the time commands from
+/// then on (TimeCommands::detach()): "it was aborted because participant 'Bms' failed: " and why,
+/// as `end`, the participant's ParticipantRun and its network's RunOutside know it now. A bridge of
+/// --connect that the run stopped itself: its device was shared with a bridge outside the run
+/// (--strict; OutsideLink::shared_stop), or its link or bus stayed down (OutsideLink::lost). Else
+/// its process ended by itself ("its process exited with code 1"), else what the controller saw
+/// (OutcomeEnd::failure_reason), else nothing more.
+[[nodiscard]] std::string failure_clause(const OutcomeEnd& end, const std::vector<ParticipantRun>& participants,
+                                         const std::vector<RunOutside>& outside);
+
+/// How a run whose simulation did not get to run ended, for the same refusals: what was to be done
+/// before the start failed, a participant that failed before it, a stop request or --timeout-ms
+/// before it, or why the controller could not start it; empty if none of these is known.
+[[nodiscard]] std::string start_failure_clause(const RunOutcome& outcome);
+
 /// Watches the simulation from its start to its end (watch()), then settles what is known when it
 /// is over (settle(), which the run calls right after).
 ///

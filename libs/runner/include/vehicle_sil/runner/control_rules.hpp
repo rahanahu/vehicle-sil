@@ -80,6 +80,11 @@ struct ControlSituation
     /// refused only when this is set: while it runs, the time may pass the target before the
     /// request arrives, which is no mistake.
     std::optional<std::int64_t> standing_ms = std::nullopt;
+    /// Once detached: how the simulation ended, as a clause for the message of not-running ("it was
+    /// aborted because participant 'Bms' failed: its process exited with code 1";
+    /// TimeCommands::detach()). Empty: not known (the message says that the simulation is over or
+    /// did not start).
+    std::string end{};
 };
 
 /// The codes of the refusals (lower case with hyphens), for a program to tell them apart without
