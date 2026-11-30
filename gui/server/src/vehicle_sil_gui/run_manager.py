@@ -768,10 +768,12 @@ class RunManager:
             ))
 
     def _dispatch_messages(self, session: Session, messages: list[dict], run: Run | None) -> bool:
-        if run is not None and has_run_active_event(messages):
-            run.variables.on_run_active()
+        # session.feed_event() has already stamped stream_seq on `messages`; broadcast them
+        # before any side-effect (such as on_run_active()) that may emit follow-up frames.
         sent = self._hub.broadcast(messages, session.log_key)
         if run is not None:
+            if has_run_active_event(messages):
+                run.variables.on_run_active()
             for m in messages:
                 if m["type"] != "event":
                     continue

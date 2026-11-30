@@ -106,6 +106,21 @@ def test_session_projection_scenario_sanitization_and_merge() -> None:
         {"name": "p1", "value": 2, "from": "cli"},
         {"name": "p2", "value": "x", "from": "default"},
     ]
+    summary = session_projection.build_scenario_summary(
+        scenario="sc.yaml",
+        name="S",
+        case=None,
+        step_count=1,
+        steps={},
+        steps_omitted=0,
+        status=None,
+        over_at_ms=None,
+        handed_over=False,
+        params=sanitized,
+    )
+    assert summary is not None
+    assert summary["params"] == sanitized
+    assert summary["params"][0] is not sanitized[0]
 
 
 def test_session_logs_store_eviction_shared_bucket_and_replay_dedup() -> None:

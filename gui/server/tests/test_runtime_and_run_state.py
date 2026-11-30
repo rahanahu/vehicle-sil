@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fake_runtime import FakeLauncher, FakeRuntime
 from vehicle_sil_control.protocol import EVENTS_FORMAT
 
 from vehicle_sil_gui import control, run_manager, run_state, runtime, runtime_protocol, static
 from vehicle_sil_gui.allowed import RunFacts
+from vehicle_sil_gui.config_service import ConfigService
 from vehicle_sil_gui.contracts import StopSessionRequest
+from vehicle_sil_gui.hub import Hub
 from vehicle_sil_gui.launcher import NO_CONNECTION
 from vehicle_sil_gui.refusal import Refused
+from vehicle_sil_gui.run_manager import Run, RunManager
+from vehicle_sil_gui.session import Session
+from vehicle_sil_gui.source import PeerInfo
+from vehicle_sil_gui.variables import Variables
 
 
 def test_pure_helper_modules_do_not_import_asyncio_or_process() -> None:
@@ -269,3 +279,97 @@ def test_static_find_web_dir_prefers_packaged_web_dir(tmp_path: Path, monkeypatc
     (packaged_web / "index.html").write_text("<!doctype html>", encoding="utf-8")
     monkeypatch.setattr(static, "__file__", str(pkg / "static.py"))
     assert static.find_web_dir() == packaged_web.resolve()
+
+
+def test_has_run_active_event_classification() -> None:
+    assert run_state.has_run_active_event([{"type": "event", "event": {"event": "state"}}])
+    assert run_state.has_run_active_event([{"type": "event", "event": {"event": "phase", "phase": "running"}}])
+    assert not run_state.has_run_active_event([{"type": "event", "event": {"event": "phase", "phase": "stopping"}}])
+    assert not run_state.has_run_active_event([{"type": "session", "session": {"id": "r-1"}}])
+
+
+def test_relay_event_preserves_stream_seq_order_when_on_run_active_emits_variables(tmp_path: Path) -> None:
+    schema = [{"name": "rpm", "type": "real", "role": "output", "availability": "active"}]
+
+    async def scenario(mode: str) -> list[dict]:
+        configs = ConfigService(tmp_path, FakeLauncher())
+        manager = RunManager(instance="inst-1", launcher=FakeLauncher(), configs=configs, runtime=FakeRuntime())
+        hub = Hub(lambda *_: [], next_stream_seq=manager.next_stream_seq)
+        manager.bind_hub(hub, lambda: None)
+
+        async def _send(_text: str) -> None:
+            return None
+
+        client = hub.client(_send)
+        hub.clients.add(client)
+
+        session = Session("inst-1-1", "sim.yaml", [], None, False)
+        session.next_stream_seq = manager.next_stream_seq
+        variables = Variables("inst-1-1", manager._tell_variables)
+        session.variables = variables.summary
+        run = Run(session, SimpleNamespace(pid=None, mode="cold", waits_for_check=False, run_id="r-1"), variables)
+        manager.current = run
+        manager._runs.add(run)
+
+        try:
+            variables.expect()
+            hub.broadcast([manager.session_message(session)])
+
+            if mode == "connecting_state":
+                variables.set_expected_peers(2)
+                variables.on_synced()
+                variables.on_peers([PeerInfo("Engine", "e1", True, schema)], [])
+                assert variables.state == "connecting"
+                ev = {
+                    "event": "state", "seq": 1, "t_ms": 10, "rev": 1,
+                    "phase": "running", "paused": False, "allowed": {},
+                }
+            elif mode == "ready_flush_phase":
+                variables.on_peers([PeerInfo("Engine", "e1", True, schema)], [])
+                variables.on_synced()
+                assert variables.state == "ready"
+                variables.on_peers([PeerInfo("Body", "b1", True, schema)], [])
+                assert variables._schema_timer is not None
+                ev = {"event": "phase", "seq": 1, "t_ms": 10, "phase": "running"}
+            elif mode == "silence_recovery_state":
+                variables.on_peers([PeerInfo("Engine", "e1", True, schema)], [])
+                variables.on_synced()
+                variables.on_peers([PeerInfo("Body", "b1", True, schema)], [])
+                session.silent_s = 5
+                ev = {
+                    "event": "state", "seq": 1, "t_ms": 10, "rev": 1,
+                    "phase": "running", "paused": False, "allowed": {},
+                }
+            else:
+                raise AssertionError(mode)
+
+            client.items.clear()
+            size = len(json.dumps(ev).encode("utf-8"))
+            manager.relay_event(session, ev, size, run)
+            return [json.loads(item.text) for item in client.items]
+        finally:
+            await variables.close()
+
+    async def main() -> None:
+        frames_connecting = await scenario("connecting_state")
+        assert [f["type"] for f in frames_connecting] == ["event", "variables"]
+        assert frames_connecting[0]["event"]["event"] == "state"
+        assert frames_connecting[1]["variables"]["state"] == "ready"
+        seqs = [f["stream_seq"] for f in frames_connecting]
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+        frames_phase = await scenario("ready_flush_phase")
+        assert [f["type"] for f in frames_phase] == ["event", "variables"]
+        assert frames_phase[0]["event"]["event"] == "phase"
+        assert [p["name"] for p in frames_phase[1]["variables"]["peers"]] == ["Engine", "Body"]
+        seqs = [f["stream_seq"] for f in frames_phase]
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+        frames_silence = await scenario("silence_recovery_state")
+        assert [f["type"] for f in frames_silence] == ["session", "event", "variables"]
+        assert frames_silence[1]["event"]["event"] == "state"
+        assert [p["name"] for p in frames_silence[2]["variables"]["peers"]] == ["Engine", "Body"]
+        seqs = [f["stream_seq"] for f in frames_silence]
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+    asyncio.run(main())

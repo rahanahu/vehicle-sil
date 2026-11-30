@@ -221,7 +221,6 @@ def _check_unique_names(key: str, value: list[str] | None) -> list[str] | None:
 
 ExactLiteral1 = Annotated[Literal[1], BeforeValidator(_exact_int)]
 ExactLiteral2 = Annotated[Literal[2], BeforeValidator(_exact_int)]
-ExactLiteral3 = Annotated[Literal[3], BeforeValidator(_exact_int)]
 ExactLiteral5 = Annotated[Literal[5], BeforeValidator(_exact_int)]
 ExactLiteralTrue = Annotated[Literal[True], BeforeValidator(_exact_bool)]
 ExactLiteralFalse = Annotated[Literal[False], BeforeValidator(_exact_bool)]
