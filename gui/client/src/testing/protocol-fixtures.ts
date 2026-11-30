@@ -1352,7 +1352,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
               run: 3,
               events: 4,
               describe: 1,
-              test: 1,
+              test: 2,
               timeline: 2,
               connections: 1,
               control_metrics: 1,
