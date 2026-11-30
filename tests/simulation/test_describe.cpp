@@ -276,10 +276,22 @@ TEST_CASE(describe_leaves_the_declarations_open)
         const EcuDescription d = ecu.describe();
         CHECK_EQ(d.variables.size(), 3u);
         CHECK(d.variables[2].name == "b");
+        CHECK(d.variables[2].initial == control::Value{0.0});
         CHECK_EQ(d.networks.size(), 3u);
         CHECK(d.networks[2].name == "CAN2");
+        std::optional<control::Value> during_step;
+        ecu.on_step([&](SimTime) {
+            b = 42.0;
+            if (!during_step)
+            {
+                during_step = ecu.describe().variables[2].initial;
+            }
+        });
         sim.run_for(30ms);
-        CHECK_EQ(ecu.describe().variables.size(), 3u);
+        CHECK(during_step == control::Value{0.0});
+        const EcuDescription after = ecu.describe();
+        CHECK_EQ(after.variables.size(), 3u);
+        CHECK(after.variables[2].initial == control::Value{0.0});
     }
 }
 
