@@ -335,8 +335,5 @@ def build_scenario_summary(
         "handed_over": handed_over,
     }
     if params is not None:
-        out["params"] = [
-            {**p, "values": list(p["values"])} if isinstance(p.get("values"), list) else dict(p)
-            for p in params
-        ]
+        out["params"] = [dict(p) for p in params]
     return out

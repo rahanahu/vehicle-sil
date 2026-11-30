@@ -200,7 +200,7 @@ class Variables:
             self._tell_schema()
 
     def on_run_active(self) -> None:
-        """Called when the launcher transitions into active running/state so pending peer updates flush first."""
+        """Called when the launcher transitions into active running/state so pending peer updates flush immediately."""
         self._run_active = True
         if self.state == READY:
             self.flush_schema()
