@@ -120,9 +120,13 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
             TimeInfo(0, False, False, False), {"Engine": None, "Nobody": None}, False)
         assert await source.read_operation(99, 2) is None
 
-        seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", 1),
+        seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", "on"),
                                   ("Body", "body.demand", 3.0)], 100 * MS, "reject", 2)
         assert seq == 1
+        sent_writes = {w.name: w for w in server.write_requests[-1].writes}
+        assert sent_writes["engine.mode"].HasField("item") and not sent_writes["engine.mode"].HasField("value")
+        assert sent_writes["engine.mode"].item == "on"
+        assert sent_writes["engine.demand"].HasField("value") and not sent_writes["engine.demand"].HasField("item")
         queued = await source.wait_queued(1, 2)
         assert queued is not None and not queued.done
         assert [(t.peer, t.status) for t in queued.targets] == [("Engine", "queued"), ("Body", "queued")]

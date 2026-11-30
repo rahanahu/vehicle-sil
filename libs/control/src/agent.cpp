@@ -96,26 +96,6 @@ std::string format_range(const VariableInfo& info, bool as_integer)
     return {};
 }
 
-std::string format_enum_items(const std::vector<EnumItem>& items)
-{
-    constexpr std::size_t kMaxShown = 16;
-    const std::size_t shown = std::min(items.size(), kMaxShown);
-    std::string out;
-    for (std::size_t i = 0; i < shown; ++i)
-    {
-        if (i > 0)
-        {
-            out += ", ";
-        }
-        out += items[i].name + " (" + std::to_string(items[i].value) + ")";
-    }
-    if (items.size() > kMaxShown)
-    {
-        out += ", ... (" + std::to_string(items.size() - kMaxShown) + " more)";
-    }
-    return out;
-}
-
 } // namespace
 
 Agent::Agent(AgentOptions options) :
@@ -313,7 +293,7 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
         if (info.type == ValueType::Enum
             && std::none_of(info.items.begin(), info.items.end(), [v](const EnumItem& item) { return item.value == v; }))
         {
-            return fail(describe(value) + " is not one of its values (allowed: " + format_enum_items(info.items) + ")");
+            return fail(describe(value) + " is not one of its values (allowed: " + detail::format_enum_items(info.items) + ")");
         }
         break;
     }

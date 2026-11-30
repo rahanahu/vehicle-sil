@@ -224,4 +224,62 @@ inline std::string unknown_variable_reason(std::string_view peer, std::string_vi
     return reason;
 }
 
+inline std::string value_type_name(ValueType type)
+{
+    switch (type)
+    {
+    case ValueType::Bool:
+        return "bool";
+    case ValueType::Integer:
+        return "integer";
+    case ValueType::Real:
+        return "real";
+    case ValueType::Enum:
+        return "enum";
+    }
+    return "unknown";
+}
+
+inline std::string format_enum_items(const std::vector<EnumItem>& items)
+{
+    constexpr std::size_t kMaxShown = 16;
+    const std::size_t shown = std::min(items.size(), kMaxShown);
+    std::string out;
+    for (std::size_t i = 0; i < shown; ++i)
+    {
+        if (i > 0)
+        {
+            out += ", ";
+        }
+        out += items[i].name + " (" + std::to_string(items[i].value) + ")";
+    }
+    if (items.size() > kMaxShown)
+    {
+        out += ", ... (" + std::to_string(items.size() - kMaxShown) + " more)";
+    }
+    return out;
+}
+
+inline std::string unknown_enum_item_reason(std::string_view name, std::string_view item,
+                                            const std::vector<EnumItem>& items)
+{
+    std::vector<std::string> item_names;
+    item_names.reserve(items.size());
+    for (const EnumItem& e : items)
+    {
+        item_names.push_back(e.name);
+    }
+    std::string reason = std::string(name) + ": unknown enum item '" + std::string(item) + "'";
+    const std::string guess = closest_name(item, item_names);
+    if (!guess.empty())
+    {
+        reason += ": did you mean '" + guess + "'?";
+    }
+    if (!items.empty())
+    {
+        reason += " (allowed: " + format_enum_items(items) + ")";
+    }
+    return reason;
+}
+
 } // namespace vehicle_sil::control::detail

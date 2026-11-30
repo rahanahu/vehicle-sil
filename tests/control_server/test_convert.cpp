@@ -87,19 +87,56 @@ TEST_CASE(control_server_peer_info_names_the_source_of_a_mapped_variable)
 TEST_CASE(control_server_write_request_round_trips)
 {
     OperationRequest request;
-    request.writes = {{"Engine", "engine.level", std::int64_t{7}}, {"Body", "cabin.lamp", true}};
+    request.writes = {{"Engine", "engine.level", std::int64_t{7}},
+                      {"Body", "cabin.lamp", true},
+                      {"Vcu", "vcu.gear", std::nullopt, std::string("D")},
+                      {"Vcu", "vcu.empty", std::nullopt, std::string("")}};
     request.at = SimTime{} + std::chrono::milliseconds(105);
     request.late = LatePolicy::ApplyNext;
     v1::WriteRequest wire;
     to_proto(request, wire);
+    CHECK(wire.writes(0).has_value() && !wire.writes(0).has_item());
+    CHECK(!wire.writes(2).has_value() && wire.writes(2).has_item() && wire.writes(2).item() == "D");
+    CHECK(!wire.writes(3).has_value() && wire.writes(3).has_item() && wire.writes(3).item().empty());
     OperationRequest back;
     CHECK(from_proto(wire, back));
-    CHECK(back.writes.size() == 2 && back.writes[1].peer == "Body" && back.writes[1].name == "cabin.lamp");
-    CHECK(std::get<std::int64_t>(back.writes[0].value) == 7 && std::get<bool>(back.writes[1].value));
+    CHECK(back.writes.size() == 4 && back.writes[1].peer == "Body" && back.writes[1].name == "cabin.lamp");
+    CHECK(back.writes[0].value && std::get<std::int64_t>(*back.writes[0].value) == 7 && !back.writes[0].item);
+    CHECK(back.writes[1].value && std::get<bool>(*back.writes[1].value) && !back.writes[1].item);
+    CHECK(!back.writes[2].value && back.writes[2].item == std::optional<std::string>("D"));
+    CHECK(!back.writes[3].value && back.writes[3].item == std::optional<std::string>(""));
     CHECK(back.at == request.at && back.late == LatePolicy::ApplyNext);
-    wire.mutable_writes(0)->clear_value(); // a write without a value
-    OperationRequest refused;
-    CHECK(!from_proto(wire, refused));
+
+    // Neither value nor item set.
+    {
+        v1::WriteRequest bad = wire;
+        bad.mutable_writes(0)->clear_value();
+        OperationRequest refused;
+        std::string err;
+        CHECK(!from_proto(bad, refused, &err));
+        CHECK(err.find("either value or item") != std::string::npos);
+    }
+    // Both value and item set.
+    {
+        v1::WriteRequest bad = wire;
+        bad.mutable_writes(0)->set_item("D");
+        OperationRequest refused;
+        std::string err;
+        CHECK(!from_proto(bad, refused, &err));
+        CHECK(err.find("both value and item") != std::string::npos);
+    }
+    // Empty Value message (no kind set) and no item.
+    {
+        v1::WriteRequest bad;
+        auto* pw = bad.add_writes();
+        pw->set_peer("Engine");
+        pw->set_name("engine.level");
+        pw->mutable_value();
+        OperationRequest refused;
+        std::string err;
+        CHECK(!from_proto(bad, refused, &err));
+        CHECK(err.find("without a value") != std::string::npos);
+    }
 }
 
 TEST_CASE(control_convert_says_which_writes_took_effect_and_leaves_out_what_is_not_known)

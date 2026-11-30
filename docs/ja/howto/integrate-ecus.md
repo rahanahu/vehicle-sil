@@ -120,7 +120,7 @@ participants:
 | 1 行目のコメント | エディターが補完と検査に使う JSON Schema の場所で、なくても動きます。 |
 | `vehicle_sil_simulation` | 設定ファイルの形式のバージョンで、`2` と書きます。 |
 | `networks` | 手順 1 で決めたネットワーク名と種類を、1 つずつ書きます。 |
-| `participants[].name` | participant 名で、シミュレーションの中で重ならないようにします。 |
+| `participants[].name` | participant 名です。シミュレーションの中で重ならず、`-` で始まらず、`.` を含まない名前にします（シナリオは `<participant>.<variable>` を最初の `.` で分けます）。 |
 | `participants[].command` | 実行ファイルのパスで、相対パスは設定ファイルのあるディレクトリを基準にします。 |
 | `participants[].step_ms` | 手順 1 で伝えてもらったステップ幅で、書くと ECU の値と照合し、省略もできます。 |
 

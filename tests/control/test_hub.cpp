@@ -1755,3 +1755,94 @@ TEST_CASE(control_hub_reports_diagnostic_reasons_for_empty_and_invalid_writes)
         CHECK(target(op, "Engine").reason == "unknown variable 'zzzz_unrelated'");
     }
 }
+
+TEST_CASE(control_hub_resolves_enum_item_names_and_validates_item_writes)
+{
+    Hub hub(HubOptions{.first_seq = 1});
+
+    // Structural XOR validation: both value and item, or neither, throw std::invalid_argument.
+    CHECK(vehicle_sil::unit::throws_if<std::invalid_argument>(
+        [&] { hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::int64_t{3}, std::string("D")}})); },
+        [](const std::invalid_argument& e) { return std::string(e.what()).find("both value and item") != std::string::npos; }));
+    CHECK(vehicle_sil::unit::throws_if<std::invalid_argument>(
+        [&] { hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::nullopt}})); },
+        [](const std::invalid_argument& e) { return std::string(e.what()).find("either value or item") != std::string::npos; }));
+
+    FakePeer vcu("Vcu", "v1", hub);
+    std::int32_t gear = 0;
+    std::int32_t count = 0;
+    vcu.agent->input_enum("vcu.gear", &gear, {{"P", 0}, {"R", 1}, {"N", 2}, {"D", 3}});
+    vcu.agent->input("vcu.count", &count);
+    vcu.connect();
+
+    // Valid item write: resolved to integer 3 before reaching the agent, while Operation.request echoes item "D".
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("D")}}));
+        {
+            const std::lock_guard lock(vcu.link->mutex);
+            CHECK_EQ(vcu.link->queue.size(), std::size_t{1});
+            CHECK_EQ(vcu.link->queue.front().writes.size(), std::size_t{1});
+            CHECK(std::holds_alternative<std::int64_t>(vcu.link->queue.front().writes[0].value));
+            CHECK_EQ(std::get<std::int64_t>(vcu.link->queue.front().writes[0].value), std::int64_t{3});
+        }
+        vcu.step(at(10ms));
+        CHECK_EQ(gear, 3);
+        const OperationResult done = *hub.operation(seq);
+        CHECK(target(done, "Vcu").status == TargetStatus::Applied);
+        CHECK(!done.request.writes[0].value.has_value());
+        CHECK(done.request.writes[0].item == std::optional<std::string>("D"));
+    }
+
+    // Unknown enum item with close match (case typo 'd') suggests 'D' and lists allowed items.
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("d")}}));
+        const OperationResult op = *hub.operation(seq);
+        const TargetResult t = target(op, "Vcu");
+        CHECK(t.status == TargetStatus::Invalid);
+        CHECK(t.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(t.failed_write == std::optional<std::uint32_t>{0});
+        CHECK(t.reason == "vcu.gear: unknown enum item 'd': did you mean 'D'? (allowed: P (0), R (1), N (2), D (3))");
+    }
+
+    // Unknown enum item with no close match lists allowed items without a bogus suggestion.
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("sideways")}}));
+        const TargetResult t = target(*hub.operation(seq), "Vcu");
+        CHECK(t.status == TargetStatus::Invalid);
+        CHECK(t.reason == "vcu.gear: unknown enum item 'sideways' (allowed: P (0), R (1), N (2), D (3))");
+    }
+
+    // Empty item string is also rejected cleanly as an unknown enum item.
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("")}}));
+        const TargetResult t = target(*hub.operation(seq), "Vcu");
+        CHECK(t.status == TargetStatus::Invalid);
+        CHECK(t.reason == "vcu.gear: unknown enum item '' (allowed: P (0), R (1), N (2), D (3))");
+    }
+
+    // Item writes on non-enum variables (bool, integer, real) are rejected with failed_write pointing to the bad write.
+    for (const auto& [var, expected_type] :
+         std::vector<std::pair<std::string, std::string>>{{"lamp", "bool"}, {"vcu.count", "integer"}, {"level", "real"}})
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("P")},
+                                        PeerWrite{"Vcu", var, std::nullopt, std::string("D")}}));
+        const TargetResult t = target(*hub.operation(seq), "Vcu");
+        CHECK(t.status == TargetStatus::Invalid);
+        CHECK(t.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(t.failed_write == std::optional<std::uint32_t>{1});
+        CHECK(t.reason == var + ": enum item name 'D' is only valid for an enum variable (variable is " + expected_type + ")");
+    }
+
+    // Peer restarts with a new incarnation where 'D' maps to a different integer (7 instead of 3):
+    // Hub resolves against the new incarnation's schema.
+    FakePeer vcu2("Vcu", "v2", hub);
+    std::int32_t gear2 = 0;
+    vcu2.agent->input_enum("vcu.gear", &gear2, {{"P", 0}, {"D", 7}});
+    vcu2.connect();
+    {
+        const auto seq = hub.write(req({PeerWrite{"Vcu", "vcu.gear", std::nullopt, std::string("D")}}));
+        vcu2.step(at(20ms));
+        CHECK(target(*hub.operation(seq), "Vcu").status == TargetStatus::Applied);
+        CHECK_EQ(gear2, 7);
+    }
+}

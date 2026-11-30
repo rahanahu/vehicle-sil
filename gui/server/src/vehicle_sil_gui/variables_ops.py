@@ -31,7 +31,7 @@ from .variables_state import (
 )
 
 
-def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float:
+def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float | str:
     """A value of the request as the variable's type takes it. Compared before any conversion: a whole number of
     400 digits is out of range, not an overflow."""
     name, type_ = entry["name"], entry["type"]
@@ -45,15 +45,12 @@ def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | i
             raise bad("true or false")
         return value
     if type_ == "enum":
+        if isinstance(value, str):
+            return value
         items = entry["enum"] or []
         listed = ", ".join(f"{i['name']} ({i['value']})" for i in items[:20])
-        if isinstance(value, str):
-            for item in items:
-                if item["name"] == value:
-                    return item["value"]
-            raise bad(f"one of {listed}")
         if isinstance(value, bool) or not isinstance(value, int) or value not in [i["value"] for i in items]:
-            raise bad(f"one of {listed} (the name or the number)")
+            raise bad(f"one of {listed} (the name or the number)" if listed else "an enum item name or integer")
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise bad("a number")

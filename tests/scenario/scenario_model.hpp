@@ -207,7 +207,7 @@ public:
                 target->applied_writes = 0;
                 continue;
             }
-            if (w.name == "level" && (std::get<std::int64_t>(w.value) < 0 || std::get<std::int64_t>(w.value) > 100))
+            if (w.name == "level" && w.value && (std::get<std::int64_t>(*w.value) < 0 || std::get<std::int64_t>(*w.value) > 100))
             {
                 // The agent's check: the hub knows the write from the agent's number.
                 target->status = control::TargetStatus::Invalid;
@@ -222,7 +222,7 @@ public:
                 ecu->queue.push_back(ModelEcu::Command{ticket, time, {}});
                 command = ecu->queue.end() - 1;
             }
-            command->writes.emplace_back(w.name, w.value);
+            command->writes.emplace_back(w.name, w.value.value_or(control::Value{}));
         }
         // What the agents answered is known once the engine has waited (settle()); until then
         // every target is on its way, as in the hub.

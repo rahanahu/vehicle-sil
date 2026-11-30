@@ -949,16 +949,29 @@ std::uint64_t Hub::write(OperationRequest request)
     {
         throw std::invalid_argument("write requires at least one variable");
     }
+    for (const auto& w : request.writes)
+    {
+        if (w.value.has_value() && w.item.has_value())
+        {
+            throw std::invalid_argument("write to '" + w.peer + "." + w.name + "' cannot set both value and item");
+        }
+        if (!w.value.has_value() && !w.item.has_value())
+        {
+            throw std::invalid_argument("write to '" + w.peer + "." + w.name + "' must set either value or item");
+        }
+    }
     // The profiling trace (docs/internals/trace.md): from the request to the commands sent.
     trace::Span traceWrite("hub.write", request.at ? to_ns(*request.at) : -1);
     Operation op;
     op.request = std::move(request);
     // Group by peer, keeping the order in which the peers and their writes appear. Done before
     // taking the lock: its cost grows with the request, which comes from outside.
+    std::vector<std::vector<std::size_t>> target_request_indices;
     {
         std::unordered_map<std::string_view, std::size_t> index; // peer -> its target
-        for (const auto& w : op.request.writes)
+        for (std::size_t req_i = 0; req_i < op.request.writes.size(); ++req_i)
         {
+            const auto& w = op.request.writes[req_i];
             const auto [it, inserted] = index.try_emplace(w.peer, op.targets.size());
             if (inserted)
             {
@@ -966,8 +979,10 @@ std::uint64_t Hub::write(OperationRequest request)
                 target.result.peer = w.peer;
                 target.command = Command{0, {}, op.request.at, op.request.late};
                 op.targets.push_back(std::move(target));
+                target_request_indices.emplace_back();
             }
-            op.targets[it->second].command.writes.push_back({w.name, w.value});
+            op.targets[it->second].command.writes.push_back({w.name, w.value.value_or(Value{})});
+            target_request_indices[it->second].push_back(req_i);
         }
     }
     std::unique_lock lock(mutex_);
@@ -980,8 +995,9 @@ std::uint64_t Hub::write(OperationRequest request)
         t.writes = static_cast<std::uint32_t>(t.command.writes.size());
     }
     std::vector<std::string> to_flush;
-    for (auto& t : op.targets)
+    for (std::size_t ti = 0; ti < op.targets.size(); ++ti)
     {
+        auto& t = op.targets[ti];
         const auto entry = peers_.find(t.result.peer);
         std::string why;
         auto status = TargetStatus::Invalid;
@@ -1034,10 +1050,12 @@ std::uint64_t Hub::write(OperationRequest request)
         {
             t.incarnation = entry->second.info.incarnation;
             const auto& schema = entry->second.info.schema;
-            for (auto& w : t.command.writes)
+            for (std::size_t wi = 0; wi < t.command.writes.size(); ++wi)
             {
+                auto& w = t.command.writes[wi];
+                const auto& req_write = op.request.writes[target_request_indices[ti][wi]];
                 // The write at which the check stops, if it does.
-                t.result.failed_write = static_cast<std::uint32_t>(&w - t.command.writes.data());
+                t.result.failed_write = static_cast<std::uint32_t>(wi);
                 // A name of a mapping that was not applied is not what its writer takes it for.
                 if (const std::string* unfit = entry->second.mapped ? entry->second.mapped->not_writable(w.name) : nullptr)
                 {
@@ -1054,6 +1072,24 @@ std::uint64_t Hub::write(OperationRequest request)
                 {
                     why = w.name + ": an output is not writable";
                     break;
+                }
+                if (req_write.item)
+                {
+                    if (v->type != ValueType::Enum)
+                    {
+                        why = w.name + ": enum item name '" + *req_write.item
+                              + "' is only valid for an enum variable (variable is "
+                              + detail::value_type_name(v->type) + ")";
+                        break;
+                    }
+                    const auto item_it = std::find_if(v->items.begin(), v->items.end(),
+                                                      [&](const EnumItem& item) { return item.name == *req_write.item; });
+                    if (item_it == v->items.end())
+                    {
+                        why = detail::unknown_enum_item_reason(w.name, *req_write.item, v->items);
+                        break;
+                    }
+                    w.value = item_it->value;
                 }
                 t.writes_parameter = t.writes_parameter || v->causality == Causality::Parameter;
                 // Checked against the seen schema; from here the write is the executable's own

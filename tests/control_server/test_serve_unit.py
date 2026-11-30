@@ -2465,17 +2465,22 @@ class ServeUnitTest(unittest.TestCase):
             sys.modules.pop("vehicle_sil_control.__main__", None)
             cli_mod = importlib.import_module("vehicle_sil_control.__main__")
             try:
-                # 1. Invalid set values (enum name or non-finite float) give enum + `show <peer>` hint.
-                for bad_val in ("drive", "NaN", "inf", "-inf", "1e999"):
+                # 1. Non-finite floats and out-of-range integers fail locally before any RPC.
+                for bad_val, expected_word in (
+                    ("NaN", "non-finite"),
+                    ("inf", "non-finite"),
+                    ("-inf", "non-finite"),
+                    ("1e999", "non-finite"),
+                    ("999999999999999999999999", "64-bit"),
+                ):
                     err_buf = io.StringIO()
                     with mock.patch("sys.stderr", err_buf):
                         rc = cli_mod.main(["set", "Engine", f"engine.mode={bad_val}"])
-                    self.assertNotEqual(rc, 0, bad_val)
+                    self.assertEqual(rc, 2, bad_val)
                     stderr_text = err_buf.getvalue()
                     self.assertIn("error:", stderr_text)
                     self.assertIn("engine.mode", stderr_text)
-                    self.assertIn("enum", stderr_text)
-                    self.assertIn("show Engine", stderr_text)
+                    self.assertIn(expected_word, stderr_text)
                     self.assertNotIn("Traceback", stderr_text)
 
                 # 2. Invalid speed factor gives clean error without traceback.
@@ -2509,6 +2514,13 @@ class ServeUnitTest(unittest.TestCase):
                     self.assertNotIn("Traceback", stderr_text)
 
                 self.assertEqual(rpc_calls, [])
+
+                # 4. Non-numeric, non-boolean set values are forwarded as enum item names (str).
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    rc = cli_mod.main(["set", "Engine", "engine.mode=drive", "--wait", "none"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(rpc_calls, [("write", ({"Engine": {"engine.mode": "drive"}},))])
             finally:
                 sys.modules.pop("vehicle_sil_control.__main__", None)
 

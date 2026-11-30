@@ -178,6 +178,14 @@ void Reader::read_participants(ryml::id_type node, SimulationConfig& config)
                   who);
             usable = false;
         }
+        else if (name && name->find('.') != std::string::npos)
+        {
+            error("value", doc().line(nameNode),
+                  prefix + "a participant's name must not contain '.' (scenarios and tools split '<participant>.<variable>' "
+                           "at the first '.'; replace '.' with '_' or '-')",
+                  who);
+            usable = false;
+        }
         else if (name && *name == kControllerName)
         {
             error("reserved-name", doc().line(nameNode),

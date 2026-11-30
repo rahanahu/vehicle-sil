@@ -284,7 +284,6 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
                               (b'{"writes": {"Engine": {"engine.speed": 1}}}', "not-writable"),
                               (b'{"writes": {"Engine": {"engine.nothing": 1}}}', "unknown-variable"),
                               (b'{"writes": {"Nobody": {"x": 1}}}', "unknown-variable"),
-                              (b'{"writes": {"Engine": {"engine.mode": "sideways"}}}', "invalid-field"),
                               (b'{"writes": {"Engine": {"engine.demand": 1}}, "at_ms": -5}', "invalid-field"),
                               (b'[1]', "invalid-json"), (b'{"writes"', "invalid-json")):
                 # with the run's id and instance in front: the target is the right one, what follows is wrong
@@ -294,6 +293,19 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
             # None of them became an operation; and the checks of every API hold here too.
             _, body = await c.get("api/session")
             assert body["session"]["variables"]["operations"] == []
+            # Enum item names are forwarded to the control server (Hub is the source of truth):
+            # an unknown item name settles as invalid with the Hub's allowed-items diagnostic,
+            # while a valid item name is queued and applied.
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "sideways"}}})
+            assert status == 200
+            got = await ws.until(is_operation(body["operation"], "invalid"))
+            bad_item = got[-1]["peers"]["Engine"]
+            assert "unknown enum item 'sideways'" in bad_item["reason"]
+            assert "off (0), on (1)" in bad_item["reason"]
+            assert (bad_item["applied_writes"], bad_item["failed_write"]) == (0, 0)
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "on"}}})
+            assert status == 200
+            await ws.until(is_operation(body["operation"], "queued"))
             ok = {**target, "writes": {"Engine": {"engine.demand": 1}}}
             assert (await c.post("api/write", ok, token="wrong"))[0] == 401
             assert (await c.post("api/write", ok, origin="http://evil.example"))[0] == 403

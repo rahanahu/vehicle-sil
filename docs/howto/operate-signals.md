@@ -264,6 +264,7 @@ Other CLI commands:
 | What you do | Command (after `uv run python -m vehicle_sil_control`) |
 |---|---|
 | Write at a given time | `set Engine engine.throttle=50 --at-ms 600` |
+| Write an enum variable by item name | `set Body body.gear=drive` (Python: `c.write({"Body": {"body.gear": "drive"}})`) |
 | Pause | `pause` (with `--wait`, waits until the simulation is paused) |
 | Advance to a given time and pause | `run-until 700` |
 | Change the speed | `speed 1` (real-time speed), `speed max` (as fast as possible) |

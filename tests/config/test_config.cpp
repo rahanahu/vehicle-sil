@@ -408,6 +408,17 @@ TEST_CASE(names_twice_and_reserved_names_are_errors)
     CHECK(r.config->participants[0].valid && !r.config->participants[1].valid);
 }
 
+TEST_CASE(participant_name_must_not_contain_dot)
+{
+    check_text(read(with_participants("  - name: Engine.1\n    command: a\n  - name: .lead\n    command: b\n")),
+               "E 4 value: participant 'Engine.1': a participant's name must not contain '.' (scenarios and tools split "
+               "'<participant>.<variable>' at the first '.'; replace '.' with '_' or '-')\n"
+               "E 6 value: participant '.lead': a participant's name must not contain '.' (scenarios and tools split "
+               "'<participant>.<variable>' at the first '.'; replace '.' with '_' or '-')\n");
+    const ConfigRead r = read_config(with_participants("  - name: Engine.1\n    command: a\n  - name: Engine_1\n    command: b\n"));
+    CHECK(!r.config->participants[0].valid && r.config->participants[1].valid);
+}
+
 TEST_CASE(commands_must_be_texts)
 {
     check_text(read(with_participants("  - name: A\n    command: []\n  - name: B\n    command: [b, {registry_uri}]\n"

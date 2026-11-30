@@ -350,7 +350,7 @@ private:
 | 列挙のルール | 内容 |
 |---|---|
 | 項目 | 1 つ以上です。名前と値はそれぞれ重複せず、値は C++ の型に収まります。そうでなければ、宣言が `std::invalid_argument` を投げます。 |
-| 書き込み | クライアントは整数の値を書きます。項目にない値は `invalid` です。 |
+| 書き込み | クライアントは整数の値（`PeerWrite.value`）か項目名（`PeerWrite.item`。Python の `write()` では `str`、CLI の `set` では項目名をそのまま渡す）を書きます。サーバーが宛先の incarnation のスキーマで項目名を解決します。知らない項目名、項目にない値、列挙でない変数への `item` は `invalid` です。`value` と `item` を両方指定、またはどちらも未指定にすると `INVALID_ARGUMENT` になります。 |
 | 読み取り | クライアントは整数の値を読みます。Python では、`Variable.items`（`peers()` から）が名前から値への対応を持ち、`Values.text(name)` が読んだ値の名前を返します。 |
 
 | C++ の型 | 変数の型（`ValueType`） | `input()` / `output()` | `input_enum()` / `output_enum()` | 補足 |
@@ -893,6 +893,7 @@ export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEH
 python -m vehicle_sil_control peers
 python -m vehicle_sil_control show Engine
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # 既定は全員が積むまで待つ（--wait done で反映まで）
+python -m vehicle_sil_control set Body body.gear=drive                    # 列挙変数は項目名（数値・真偽値でない値）でも整数でも書ける
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # 実時間。max でできるだけ速く

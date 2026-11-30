@@ -256,6 +256,53 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
     CHECK_EQ(state.now_ns(), ns(350ms));
     CHECK(std::chrono::steady_clock::now() - before >= 40ms); // real time: about 50 ms
 
+    // Enum item write by name: resolved in Hub, applied to the ECU, and echoed in Operation.request.
+    {
+        v1::WriteRequest by_item;
+        auto* pw = by_item.add_writes();
+        pw->set_peer("Engine");
+        pw->set_name("engine.mode");
+        pw->set_item("eco");
+        v1::WriteReply item_reply;
+        CHECK(call(&v1::ControlService::Stub::Write, by_item, item_reply).ok());
+        CHECK(call(&v1::ControlService::Stub::Step, step, state).ok());
+        CHECK(call(&v1::ControlService::Stub::WaitPaused, wait_paused, state).ok());
+        v1::WaitOperationRequest wait_item;
+        wait_item.set_seq(item_reply.seq());
+        wait_item.set_timeout_ms(10000);
+        v1::Operation item_op;
+        CHECK(call(&v1::ControlService::Stub::WaitOperation, wait_item, item_op).ok());
+        CHECK(item_op.done() && item_op.targets(0).status() == v1::TARGET_STATUS_APPLIED);
+        CHECK(item_op.request().writes(0).has_item() && item_op.request().writes(0).item() == "eco");
+        CHECK(!item_op.request().writes(0).has_value());
+        CHECK(eventually([&] {
+            v1::GetValuesRequest request;
+            request.set_peer("Engine");
+            v1::GetValuesReply values;
+            return call(&v1::ControlService::Stub::GetValues, request, values).ok() && values.has_values()
+                   && values.snapshot().values(2).i() == 1;
+        }));
+    }
+
+    // Unknown enum item name: Hub refuses it as INVALID with allowed items.
+    {
+        v1::WriteRequest bad_item;
+        auto* b = bad_item.add_writes();
+        b->set_peer("Engine");
+        b->set_name("engine.mode");
+        b->set_item("ec");
+        v1::WriteReply refused;
+        CHECK(call(&v1::ControlService::Stub::Write, bad_item, refused).ok());
+        v1::WaitOperationRequest wait_refused;
+        wait_refused.set_seq(refused.seq());
+        wait_refused.set_timeout_ms(10000);
+        v1::Operation refused_op;
+        CHECK(call(&v1::ControlService::Stub::WaitOperation, wait_refused, refused_op).ok());
+        CHECK(refused_op.done() && refused_op.targets(0).status() == v1::TARGET_STATUS_INVALID);
+        CHECK(refused_op.targets(0).reason().find("did you mean 'eco'") != std::string::npos);
+        CHECK(refused_op.targets(0).applied_writes() == 0 && refused_op.targets(0).failed_write() == 0);
+    }
+
     // A value that is no item of the enum: the agent refuses it (a result, not a gRPC error).
     {
         v1::WriteRequest bad_mode;
@@ -308,10 +355,26 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         }));
     }
 
-    // Errors are reported as gRPC statuses.
+    // Errors are reported as gRPC statuses (empty request, both value & item, neither value nor item).
     v1::WriteRequest bad;
     v1::WriteReply bad_reply;
     CHECK(call(&v1::ControlService::Stub::Write, bad, bad_reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    {
+        v1::WriteRequest both;
+        auto* pw = both.add_writes();
+        pw->set_peer("Engine");
+        pw->set_name("engine.mode");
+        pw->mutable_value()->set_i(1);
+        pw->set_item("eco");
+        CHECK(call(&v1::ControlService::Stub::Write, both, bad_reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        v1::WriteRequest neither;
+        auto* pw = neither.add_writes();
+        pw->set_peer("Engine");
+        pw->set_name("engine.mode");
+        CHECK(call(&v1::ControlService::Stub::Write, neither, bad_reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
     v1::GetOperationRequest missing;
     missing.set_seq(1);
     CHECK(call(&v1::ControlService::Stub::GetOperation, missing, op).error_code() == grpc::StatusCode::NOT_FOUND);

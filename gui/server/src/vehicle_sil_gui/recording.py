@@ -170,6 +170,8 @@ def value_text(value: object, items: list[dict] | None) -> str:
     """A value of a set: true/false, a number, or an enum item's name (quoted)."""
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, str):
+        return quoted(value)
     if items is not None and isinstance(value, int):
         names = [i["name"] for i in items if i.get("value") == value and isinstance(i.get("name"), str)]
         if len(names) == 1 and sum(i.get("name") == names[0] for i in items) == 1:
