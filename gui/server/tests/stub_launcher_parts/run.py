@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .common import allowed_map, emit, result_participants, version
+from .common import allowed_map, emit, result_participants, run_check, version
 from .timeline import write_manual_timeline, write_scenario_timeline
 
 
@@ -348,7 +348,7 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
                 "result": "stopped", "end": "stopped", "ok": True,
                 "simulation": "not_started" if has_manual_wait else "ended",
                 "interrupted_by": "stop command", "message": "stopped by command",
-                "errors": 0, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
+                "errors": 0, "warnings": 0, "notes": 0, "check": run_check(ctx.chk_doc),
                 "participants": result_participants(ctx.started_parts), "findings": [],
                 "timing": {"speed": ctx.speed, "time_step_ms": ctx.time_step_ms, "wall_ms": 100, "paused_ms": 50,
                            "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "sim_ms": ctx.sim_ms},
@@ -437,7 +437,7 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
             "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "failed", "end": "failed", "ok": False, "simulation": "ended",
             "interrupted_by": None, "message": "The run failed: Dashboard exited with code 3",
-            "errors": 1, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
+            "errors": 1, "warnings": 0, "notes": 0, "check": run_check(ctx.chk_doc),
             "participants": result_participants(ctx.started_parts), "findings": [f_err],
             "timeline": None,
         }))
@@ -504,7 +504,7 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
             "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
             "interrupted_by": None, "message": "The run reached its end without errors",
-            "errors": 0, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
+            "errors": 0, "warnings": 0, "notes": 0, "check": run_check(ctx.chk_doc),
             "participants": result_participants(ctx.started_parts), "findings": [],
             "timeline": None,
         }))
@@ -517,7 +517,7 @@ def _apply_running_fault(ctx: _RunContext) -> tuple[bool, int | None]:
             "vehicle_sil_run": 3, "vehicle_sil": version(), "file": ctx.cfg,
             "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
             "interrupted_by": None, "message": "The run reached its end without errors",
-            "errors": 0, "warnings": 0, "notes": 0, "check": ctx.chk_doc,
+            "errors": 0, "warnings": 0, "notes": 0, "check": run_check(ctx.chk_doc),
             "participants": result_participants(ctx.started_parts), "findings": [],
             "timeline": None,
         }))
@@ -596,7 +596,7 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                     "result": "stopped", "end": "stopped", "ok": True, "simulation": "ended",
                     "interrupted_by": "stop command", "message": "stopped by command",
                     "errors": 0, "warnings": 0, "notes": 0,
-                    "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": [],
+                    "check": run_check(ctx.chk_doc), "participants": result_participants(ctx.started_parts), "findings": [],
                     "scenario": sc_res, "timeline": ctx.timeline_file,
                 }))
                 return True, (0 if ctx.once else None)
@@ -646,7 +646,7 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
             "result": "failed", "end": "failed", "ok": False, "simulation": "ended",
             "interrupted_by": None, "message": f"The run failed: {msg}",
             "errors": 1, "warnings": 0, "notes": 0,
-            "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": [f_sc],
+            "check": run_check(ctx.chk_doc), "participants": result_participants(ctx.started_parts), "findings": [f_sc],
             "scenario": sc_res, "timeline": ctx.timeline_file,
         }))
         return True, (1 if ctx.once else None)
@@ -708,7 +708,7 @@ def _finish_stopped_run(ctx: _RunContext) -> int | None:
         "interrupted_by": "stop command", "message": "stopped by command",
         "errors": 0, "warnings": len([f for f in res_findings if f["severity"] == "warning"]),
         "notes": len([f for f in res_findings if f["severity"] == "note"]),
-        "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": res_findings,
+        "check": run_check(ctx.chk_doc), "participants": result_participants(ctx.started_parts), "findings": res_findings,
         "timing": {
             "speed": ctx.speed, "time_step_ms": ctx.time_step_ms, "wall_ms": 1000,
             "paused_ms": ctx.paused_ms_total,
@@ -784,7 +784,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
         "result": "passed", "end": "completed", "ok": True, "simulation": "ended",
         "interrupted_by": None, "message": "The run reached its end without errors",
         "errors": 0, "warnings": len(end_findings), "notes": 0,
-        "check": ctx.chk_doc, "participants": result_participants(ctx.started_parts), "findings": end_findings,
+        "check": run_check(ctx.chk_doc), "participants": result_participants(ctx.started_parts), "findings": end_findings,
         "timing": {
             "speed": ctx.speed, "time_step_ms": ctx.time_step_ms, "wall_ms": 1000,
             "paused_ms": ctx.paused_ms_total, "late_steps": 0, "max_late_ms": 0, "slipped_ms": 0, "sim_ms": ctx.sim_ms,

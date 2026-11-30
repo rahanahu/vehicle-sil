@@ -646,7 +646,7 @@ The exit code is 1. `result.json` starts with the overall result, and `runs` lis
 <!-- scenario guide: test --json, an excerpt -->
 ```json
 {
-  "vehicle_sil_test": 1,
+  "vehicle_sil_test": 2,
   "file": "simulation.variants.yaml",
   "result": "failed",
   "passed": 6,
@@ -663,7 +663,7 @@ The exit code is 1. `result.json` starts with the overall result, and `runs` lis
 }
 ```
 
-The `run` key of each entry in `runs` holds the JSON that `run --json` prints for that run. Its `scenario.steps[]` has the `line`, `status`, `code` and `message` of each step.
+The `run` key of each entry in `runs` holds the JSON that `run --json` prints for that run. Its `scenario.steps[]` has the `line`, `status`, `code` and `message` of each step. Its `check` leaves out the participants with their variables and the networks, the same for every run of a variant: `vehicle_sil_launch check simulation.variants.yaml --variant full --json` gives them.
 
 In CI, these options are also useful:
 

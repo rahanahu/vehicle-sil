@@ -457,7 +457,7 @@ void test_command(const Options& o)
     const Captured json = launch(o, {"test", "sim.yaml", "scn", "--json"}, dir);
     expect_code(json, 1, "test --json");
     const std::string out = lf(json.standard_output);
-    require(out.rfind("{\n  \"vehicle_sil_test\": 1,\n  \"vehicle_sil\": \"", 0) == 0 &&
+    require(out.rfind("{\n  \"vehicle_sil_test\": 2,\n  \"vehicle_sil\": \"", 0) == 0 &&
                 contains(out, "  \"file\": \"sim.yaml\",\n  \"result\": \"failed\",\n  \"strict\": false,\n"
                               "  \"variants\": [\n    \"small\",\n    \"medium\"\n  ],\n"
                               "  \"scenarios\": [\n    \"scn/a_only.yaml\",\n    \"scn/b_fill.yaml\",\n    \"scn/c_fails.yaml\"\n  ],\n"
@@ -470,7 +470,10 @@ void test_command(const Options& o)
                               "        \"vehicle_sil_run\": 3,\n") &&
                 contains(out, "        \"file\": \"sim.yaml\",\n        \"result\": \"passed\",\n") &&
                 contains(out, "          \"file\": \"scn/c_fails.yaml\",\n") &&
-                contains(out, "\n  ],\n  \"findings\": []\n}\n"),
+                contains(out, "\n  ],\n  \"findings\": []\n}\n") &&
+                // Each run's check without the configuration and what the executables reported
+                // (check --json has them), so that they are not repeated for every run.
+                !contains(out, "          \"participants\": [") && !contains(out, "              \"outside\": "),
             "the JSON of the test:\n" + out);
     log("CHECK test --json: the counts and every run as run --json writes it -> ok");
 
@@ -657,7 +660,7 @@ void test_command(const Options& o)
     expect_code(unmanned, 0, "test with the manual participant left out");
     const Captured usage = launch(o, {"test", "sim.yaml", "--json"}, dir);
     expect_code(usage, 4, "test --json without default scenarios dir");
-    require(lf(usage.standard_output).rfind("{\n  \"vehicle_sil_test\": 1,\n", 0) == 0 &&
+    require(lf(usage.standard_output).rfind("{\n  \"vehicle_sil_test\": 2,\n", 0) == 0 &&
                 contains(lf(usage.standard_output), "  \"file\": \"sim.yaml\",\n  \"result\": \"usage\",\n") &&
                 contains(lf(usage.standard_output), "\"runs\": [],\n  \"findings\": [\n    {\n      \"severity\": \"error\",\n"
                                                     "      \"code\": \"usage\",\n"),

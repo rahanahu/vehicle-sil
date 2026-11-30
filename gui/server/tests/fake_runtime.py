@@ -47,7 +47,7 @@ class FakeLauncher(Launcher):
         self.version = {
             "vehicle_sil_launch": 1,
             "vehicle_sil": __version__,
-            "formats": {"check": 2, "run": 3, "events": 4, "describe": 1, "test": 1,
+            "formats": {"check": 2, "run": 3, "events": 4, "describe": 1, "test": 2,
                         "timeline": 2, "connections": 1, "control_metrics": 1},
             "features": list(features),
         }
@@ -90,7 +90,7 @@ _VERSION_FORMATS = {
     "run": 3,
     "events": 4,
     "describe": 1,
-    "test": 1,
+    "test": 2,
     "timeline": 2,
     "connections": 1,
     "control_metrics": 1,

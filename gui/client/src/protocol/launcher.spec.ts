@@ -85,7 +85,24 @@ describe('raw of the launcher objects', () => {
       { participant: 'Logger', reason: 'no_control_link' },
     ]);
     expect(result.participants.map((p) => p.log)).toContain(null);
-    expect(result.check?.participants.map((p) => p.role)).toContain('ecu');
+    const checked = (await httpExamples()).find((e) => e.name === 'check-passed');
+    const check = readCheckResult((checked?.response as { check: Fields }).check, 'check');
+    expect(check.participants.map((p) => p.role)).toContain('ecu');
+  });
+
+  it('reads the check of a run result, which has no participants and networks', async () => {
+    const launcher = await exampleRunResult('ws-pass');
+    const raw = launcher['check'] as Fields;
+    expect(raw).not.toHaveProperty('participants');
+    expect(raw).not.toHaveProperty('networks');
+    const u = new Unreadable('result');
+    const result = readRunResult(launcher, 'result', u);
+    expect(u.parts).toEqual([]);
+    expect(result.check?.result).toBe('passed');
+    expect(result.check?.findings.map((f) => f.code)).toEqual(['not-checked']);
+    expect(result.check?.raw).toBe(raw);
+    // The check itself must still have them
+    expect(() => readCheckResult(raw, 'check')).toThrow(ProtocolError);
   });
 
   it('is null for an older launcher that does not write the typed keys', async () => {

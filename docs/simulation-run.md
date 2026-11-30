@@ -1204,11 +1204,11 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `outside[]` | The networks that `--connect` connected to a real bus (see the table below), in the order of the networks in the file. Empty without `--connect` |
 | `traffic` | The traffic on each network (see [Network traffic](#network-traffic-traffic) and the table below). `null` if the simulation did not start |
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
-| `check` | The check result (the same object as `check --json`) |
+| `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
 | `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
 
-The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
+`check` leaves out the configuration of each participant and network and what each executable reported (`participants[]` with its variables, and `networks[]`), which every run of one configuration would repeat. Get them with `check --json` and the same options (`--variant`, `--disable`, `--enable`, `--manual`, `--request`, `--connect`), or from the event `check` of `serve`, which has the whole check. The run's own `participants[]` says how each participant ran. The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
 
 Values of `simulation`:
 
@@ -1434,184 +1434,6 @@ For a program that decides whether frames arrived, read `delivered` of each netw
     "stop_timeout_ms": 10000,
     "registry_uri": null,
     "commands": null,
-    "participants": [
-      {
-        "name": "Engine",
-        "line": 11,
-        "command": [
-          "engine/vehicle_sil_engine_ecu"
-        ],
-        "describe": true,
-        "required": true,
-        "enabled": true,
-        "manual": false,
-        "role": "ecu",
-        "step_ms": 10,
-        "status": "described",
-        "reported": {
-          "vehicle_sil": "<version>",
-          "name": "Engine",
-          "step_ns": 10000000,
-          "networks": [
-            {
-              "name": "J1939_CAN",
-              "kind": "can",
-              "use": "j1939",
-              "nodes": [
-                {
-                  "address": 0,
-                  "j1939_name": "0x00000000FE000001",
-                  "arbitrary_address_capable": false
-                }
-              ],
-              "mac": null
-            }
-          ]
-        },
-        "variables": [
-          {
-            "name": "ecu.connected",
-            "type": "bool",
-            "causality": "input",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
-            "initial": true,
-            "items": [],
-            "builtin": true
-          },
-          {
-            "name": "engine.throttle",
-            "type": "real",
-            "causality": "input",
-            "unit": "%",
-            "min": 0,
-            "max": 100,
-            "step": null,
-            "description": "accelerator pedal position",
-            "initial": 20,
-            "items": [],
-            "builtin": false
-          },
-          {
-            "name": "engine.speed",
-            "type": "integer",
-            "causality": "output",
-            "unit": "rpm",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "",
-            "initial": 0,
-            "items": [],
-            "builtin": false
-          }
-        ],
-        "network_map": null,
-        "j1939_nodes": null,
-        "control": {
-          "transport": "silkit",
-          "wire_version": 2,
-          "wire_revision": 1
-        }
-      },
-      {
-        "name": "Dashboard",
-        "line": 14,
-        "command": [
-          "dashboard/vehicle_sil_dashboard_ecu"
-        ],
-        "describe": true,
-        "required": true,
-        "enabled": true,
-        "manual": false,
-        "role": "ecu",
-        "step_ms": 5,
-        "status": "described",
-        "reported": {
-          "vehicle_sil": "<version>",
-          "name": "Dashboard",
-          "step_ns": 5000000,
-          "networks": [
-            {
-              "name": "J1939_CAN",
-              "kind": "can",
-              "use": "j1939",
-              "nodes": [
-                {
-                  "address": 40,
-                  "j1939_name": null,
-                  "arbitrary_address_capable": false
-                }
-              ],
-              "mac": null
-            }
-          ]
-        },
-        "variables": [
-          {
-            "name": "ecu.connected",
-            "type": "bool",
-            "causality": "input",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
-            "initial": true,
-            "items": [],
-            "builtin": true
-          },
-          {
-            "name": "dashboard.engine_speed",
-            "type": "integer",
-            "causality": "output",
-            "unit": "rpm",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "the speed shown",
-            "initial": 0,
-            "items": [],
-            "builtin": false
-          },
-          {
-            "name": "dashboard.engine_lost",
-            "type": "bool",
-            "causality": "output",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "no engine speed for more than 300 ms (it comes every 100 ms)",
-            "initial": false,
-            "items": [],
-            "builtin": false
-          }
-        ],
-        "network_map": null,
-        "j1939_nodes": null,
-        "control": {
-          "transport": "silkit",
-          "wire_version": 2,
-          "wire_revision": 1
-        }
-      }
-    ],
-    "networks": [
-      {
-        "name": "J1939_CAN",
-        "kind": "can",
-        "line": 8,
-        "participants": [
-          "Engine",
-          "Dashboard"
-        ],
-        "outside": null
-      }
-    ],
     "time_lock": {
       "locked": false,
       "because": []
@@ -2261,7 +2083,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 
 | Key | Value |
 |---|---|
-| `vehicle_sil_test` | Format version (currently 1) |
+| `vehicle_sil_test` | Format version (currently 2) |
 | `vehicle_sil` | vehicle-sil version of `vehicle_sil_launch` |
 | `file` | The configuration file (as given in the arguments) |
 | `result` | `"passed"`, `"failed"` (every case of exit code 1), `"interrupted"`, `"unreadable"`, `"usage"` |
@@ -2282,7 +2104,7 @@ Keys of `runs[]`:
 | `scenario` | The scenario |
 | `result` | `"passed"`, `"failed"`, `"skipped"`, `"interrupted"`, `"not_run"` |
 | `reason` | The right column of the table (`null` if empty) |
-| `run` | The same object as `run --json` for that run (`null` for `skipped` and `not_run`) |
+| `run` | The same object as `run --json` for that run (`null` for `skipped` and `not_run`): its `check` has no `participants` or `networks`; `check --json --variant <variant>` gives them once for each variant |
 | `case` | Present after `run` only when the run is for a named case (`cases:`) |
 
 `formats` of `version --json` has the version of this JSON as `test`; `features` has no entry for `test`.

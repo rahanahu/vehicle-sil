@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             "features": _features(),
             "formats": {
                 "check": 2, "run": 3, "events": 4, "describe": 1,
-                "test": 1, "timeline": 2, "connections": 1, "control_metrics": 1,
+                "test": 2, "timeline": 2, "connections": 1, "control_metrics": 1,
             },
         })
         return 0

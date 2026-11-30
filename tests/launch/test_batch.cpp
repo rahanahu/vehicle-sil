@@ -1590,7 +1590,7 @@ TEST_CASE(test_file_exits_4_without_scenario_table_when_config_check_fails)
         CHECK(text.find("to see a failed run in full") == std::string::npos);
         CHECK(text.find("usage: nothing was run\n") != std::string::npos);
         const std::string json = format_test_json(rep);
-        CHECK(json.find("\"vehicle_sil_test\": 1,") != std::string::npos);
+        CHECK(json.find("\"vehicle_sil_test\": 2,") != std::string::npos);
         CHECK(json.find("\"result\": \"usage\",") != std::string::npos);
         CHECK(json.find("\"runs\": [],") != std::string::npos);
         CHECK(json.find("\"code\": \"not-a-configuration\"") != std::string::npos);

@@ -594,7 +594,8 @@ std::string json_of(const Checked& checked)
 
 std::string format_json(const Checked& checked) { return json_of(checked); }
 
-void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view member, const Checked& checked)
+void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view member, const Checked& checked,
+                              CheckJsonParts parts)
 {
     const config::CheckReport& report = checked;
     const scenario::ScenarioCheck* const scenario = detail::scenario_of(checked);
@@ -656,256 +657,261 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
         // Only for a file with params: those of the common part with the variant's over them.
         write_params_json(w, "params", report.config->params);
     }
-    w.begin_array("participants");
-    if (report.config)
+    // The configuration and what each executable reported: not in a run's result, whose
+    // reader takes them from check --json or the event "check".
+    if (parts == CheckJsonParts::All)
     {
-        for (std::size_t i = 0; i < report.config->participants.size(); ++i)
+        w.begin_array("participants");
+        if (report.config)
         {
-            const config::ParticipantConfig& p = report.config->participants[i];
-            const config::ParticipantResult result = i < report.participants.size() ? report.participants[i] : config::ParticipantResult{};
-            w.begin_object();
-            optional_text("name", p.name);
-            w.integer("line", static_cast<std::int64_t>(p.line));
-            w.begin_array("command");
-            for (const auto& word : p.command)
+            for (std::size_t i = 0; i < report.config->participants.size(); ++i)
             {
-                w.string({}, word);
-            }
-            w.end_array();
-            w.boolean("describe", p.describe);
-            w.boolean("required", p.required);
-            w.boolean("enabled", p.enabled);
-            w.boolean("manual", p.manual);
-            w.string("role", to_string(p.role));
-            optional_integer("step_ms", p.step_ms);
-            w.string("status", status_name(result.status));
-            if (!result.ecu)
-            {
-                w.null("reported");
-            }
-            else
-            {
-                const config::SeenEcu seen(p, *result.ecu);
-                const EcuDescription& ecu = seen.as_described();
-                w.begin_object("reported");
-                optional_text("vehicle_sil", result.ecu->vehicle_sil_version);
-                optional_text("name", ecu.name);
-                optional_integer("step_ns", ecu.step ? std::optional<std::int64_t>(ecu.step->count()) : std::nullopt);
-                detail::write_reported_networks(w, ecu);
+                const config::ParticipantConfig& p = report.config->participants[i];
+                const config::ParticipantResult result = i < report.participants.size() ? report.participants[i] : config::ParticipantResult{};
+                w.begin_object();
+                optional_text("name", p.name);
+                w.integer("line", static_cast<std::int64_t>(p.line));
+                w.begin_array("command");
+                for (const auto& word : p.command)
+                {
+                    w.string({}, word);
+                }
+                w.end_array();
+                w.boolean("describe", p.describe);
+                w.boolean("required", p.required);
+                w.boolean("enabled", p.enabled);
+                w.boolean("manual", p.manual);
+                w.string("role", to_string(p.role));
+                optional_integer("step_ms", p.step_ms);
+                w.string("status", status_name(result.status));
+                if (!result.ecu)
+                {
+                    w.null("reported");
+                }
+                else
+                {
+                    const config::SeenEcu seen(p, *result.ecu);
+                    const EcuDescription& ecu = seen.as_described();
+                    w.begin_object("reported");
+                    optional_text("vehicle_sil", result.ecu->vehicle_sil_version);
+                    optional_text("name", ecu.name);
+                    optional_integer("step_ns", ecu.step ? std::optional<std::int64_t>(ecu.step->count()) : std::nullopt);
+                    detail::write_reported_networks(w, ecu);
+                    w.end_object();
+                }
+                if (result.ecu && result.ecu->variables_reported)
+                {
+                    // As the simulation sees them (the run's hub applies the same map).
+                    vehicle_sil::write_variables(w, "variables", config::SeenEcu(p, *result.ecu).variables().schema());
+                }
+                else
+                {
+                    w.null("variables");
+                }
+                // Only for an entry with "variables": the names on both sides.
+                if (!p.variables.empty())
+                {
+                    w.begin_array("variable_map");
+                    for (std::size_t m = 0; m < p.variables.size(); ++m)
+                    {
+                        const control::VariableMapping& mapping = p.variables[m];
+                        w.begin_object();
+                        w.string("name", mapping.name);
+                        w.integer("line", static_cast<std::int64_t>(p.variable_lines[m]));
+                        optional_text("from", mapping.from);
+                        w.boolean("absent", mapping.absent);
+                        w.real("scale", mapping.linear() ? std::optional<double>(mapping.scale.value_or(1.0)) : std::nullopt);
+                        w.real("offset", mapping.linear() ? std::optional<double>(mapping.offset.value_or(0.0)) : std::nullopt);
+                        if (mapping.unit)
+                        {
+                            w.string("unit", *mapping.unit);
+                        }
+                        else
+                        {
+                            w.null("unit");
+                        }
+                        if (mapping.map)
+                        {
+                            w.begin_array("map");
+                            for (const auto& item : *mapping.map)
+                            {
+                                w.begin_object();
+                                w.string("name", item.name);
+                                w.integer("value", item.value);
+                                w.end_object();
+                            }
+                            w.end_array();
+                        }
+                        else
+                        {
+                            w.null("map");
+                        }
+                        w.end_object();
+                    }
+                    w.end_array();
+                }
+                // For an entry with "network_names": the lines as written (also one that renames
+                // nothing), the simulation's name and the executable's; null without.
+                if (p.network_names.empty())
+                {
+                    w.null("network_map");
+                }
+                else
+                {
+                    w.begin_array("network_map");
+                    for (const config::NetworkName& entry : p.network_names)
+                    {
+                        w.begin_object();
+                        w.string("name", entry.name);
+                        w.integer("line", static_cast<std::int64_t>(entry.line));
+                        w.string("from", entry.from);
+                        w.end_object();
+                    }
+                    w.end_array();
+                }
+                // For an entry with "j1939_nodes": the entries as written (also one that changes
+                // nothing), and the node each takes with its values in the code and after the entry;
+                // null without.
+                if (p.j1939_nodes.empty())
+                {
+                    w.null("j1939_nodes");
+                }
+                else
+                {
+                    const std::vector<config::SeenNetwork> seen = p.enabled && result.status == config::ParticipantStatus::Described && result.ecu
+                                                              ? config::SeenEcu(p, *result.ecu).seen_networks()
+                                                              : std::vector<config::SeenNetwork>{};
+                    const auto number = [&w](const char* key, const auto& value) {
+                        if (value)
+                        {
+                            w.integer(key, static_cast<std::int64_t>(*value));
+                        }
+                        else
+                        {
+                            w.null(key);
+                        }
+                    };
+                    w.begin_array("j1939_nodes");
+                    for (std::size_t e = 0; e < p.j1939_nodes.size(); ++e)
+                    {
+                        const config::J1939NodeEntry& entry = p.j1939_nodes[e];
+                        w.begin_object();
+                        w.string("network", entry.network);
+                        w.integer("line", static_cast<std::int64_t>(entry.line));
+                        number("from", entry.node.from);
+                        number("address", entry.node.address);
+                        number("identity_number", entry.node.identity_number);
+                        number("function_instance", entry.node.function_instance);
+                        number("ecu_instance", entry.node.ecu_instance);
+                        const config::SeenNetwork* on = nullptr;
+                        const config::J1939NodeMatch* taken = nullptr;
+                        for (const config::SeenNetwork& n : seen)
+                        {
+                            for (const config::J1939NodeMatch& match : n.j1939_matches)
+                            {
+                                if (match.entry == e && match.result.match == j1939::NodeOverrideMatch::Applied)
+                                {
+                                    on = &n;
+                                    taken = &match;
+                                }
+                            }
+                        }
+                        if (taken != nullptr)
+                        {
+                            const J1939NodeDescription& node = on->network.nodes[taken->result.node];
+                            w.begin_object("node");
+                            w.integer("coded_address", on->coded_nodes[taken->result.node].address);
+                            w.integer("address", node.address);
+                            if (node.name)
+                            {
+                                w.string("j1939_name", vehicle_sil::json::hex64(node.name->value()));
+                            }
+                            else
+                            {
+                                w.null("j1939_name");
+                            }
+                            w.boolean("arbitrary_address_capable", node.arbitrary_address_capable());
+                            w.end_object();
+                        }
+                        else
+                        {
+                            w.null("node");
+                        }
+                        w.end_object();
+                    }
+                    w.end_array();
+                }
+                if (const std::optional<ControlOffer> offer = result.ecu ? config::SeenEcu(p, *result.ecu).control() : std::nullopt)
+                {
+                    w.begin_object("control");
+                    w.string("transport", offer->transport);
+                    w.integer("wire_version", offer->wire_version);
+                    w.integer("wire_revision", offer->wire_revision);
+                    w.end_object();
+                }
+                else
+                {
+                    w.null("control");
+                }
                 w.end_object();
             }
-            if (result.ecu && result.ecu->variables_reported)
+        }
+        w.end_array();
+        w.begin_array("networks");
+        if (report.config)
+        {
+            for (const auto& network : report.config->networks)
             {
-                // As the simulation sees them (the run's hub applies the same map).
-                vehicle_sil::write_variables(w, "variables", config::SeenEcu(p, *result.ecu).variables().schema());
-            }
-            else
-            {
-                w.null("variables");
-            }
-            // Only for an entry with "variables": the names on both sides.
-            if (!p.variables.empty())
-            {
-                w.begin_array("variable_map");
-                for (std::size_t m = 0; m < p.variables.size(); ++m)
+                w.begin_object();
+                w.string("name", network.name);
+                optional_text("kind", network.valid ? to_string(network.kind) : "");
+                w.integer("line", static_cast<std::int64_t>(network.line));
+                w.begin_array("participants");
+                for (std::size_t i = 0; i < report.config->participants.size() && i < report.participants.size(); ++i)
                 {
-                    const control::VariableMapping& mapping = p.variables[m];
-                    w.begin_object();
-                    w.string("name", mapping.name);
-                    w.integer("line", static_cast<std::int64_t>(p.variable_lines[m]));
-                    optional_text("from", mapping.from);
-                    w.boolean("absent", mapping.absent);
-                    w.real("scale", mapping.linear() ? std::optional<double>(mapping.scale.value_or(1.0)) : std::nullopt);
-                    w.real("offset", mapping.linear() ? std::optional<double>(mapping.offset.value_or(0.0)) : std::nullopt);
-                    if (mapping.unit)
+                    if (is_on(report.config->participants[i], report.participants[i], network))
                     {
-                        w.string("unit", *mapping.unit);
+                        w.string({}, report.config->participants[i].name);
                     }
-                    else
+                }
+                w.end_array();
+                // null on a network that --connect does not connect: no tool is looked for for it, so
+                // the output of a check without --connect does not depend on the tools this computer has.
+                const auto outside = std::find_if(report.outside.begin(), report.outside.end(),
+                                                  [&](const config::NetworkOutside& o) { return o.network == network.name; });
+                if (outside != report.outside.end())
+                {
+                    w.begin_object("outside");
+                    w.string("tool", outside->tool);
+                    optional_text("tool_path", outside->tool_path.empty() ? std::string{} : process::shown_path(outside->tool_path));
+                    w.string("target", outside->target);
+                    w.string("participant", outside->participant);
+                    // null: an error is about connecting the network (a command it would refuse).
+                    if (outside->arguments)
                     {
-                        w.null("unit");
-                    }
-                    if (mapping.map)
-                    {
-                        w.begin_array("map");
-                        for (const auto& item : *mapping.map)
+                        w.begin_array("command");
+                        w.string({}, outside->tool);
+                        for (const std::string& argument : *outside->arguments)
                         {
-                            w.begin_object();
-                            w.string("name", item.name);
-                            w.integer("value", item.value);
-                            w.end_object();
+                            w.string({}, argument);
                         }
                         w.end_array();
                     }
                     else
                     {
-                        w.null("map");
+                        w.null("command");
                     }
                     w.end_object();
-                }
-                w.end_array();
-            }
-            // For an entry with "network_names": the lines as written (also one that renames
-            // nothing), the simulation's name and the executable's; null without.
-            if (p.network_names.empty())
-            {
-                w.null("network_map");
-            }
-            else
-            {
-                w.begin_array("network_map");
-                for (const config::NetworkName& entry : p.network_names)
-                {
-                    w.begin_object();
-                    w.string("name", entry.name);
-                    w.integer("line", static_cast<std::int64_t>(entry.line));
-                    w.string("from", entry.from);
-                    w.end_object();
-                }
-                w.end_array();
-            }
-            // For an entry with "j1939_nodes": the entries as written (also one that changes
-            // nothing), and the node each takes with its values in the code and after the entry;
-            // null without.
-            if (p.j1939_nodes.empty())
-            {
-                w.null("j1939_nodes");
-            }
-            else
-            {
-                const std::vector<config::SeenNetwork> seen = p.enabled && result.status == config::ParticipantStatus::Described && result.ecu
-                                                          ? config::SeenEcu(p, *result.ecu).seen_networks()
-                                                          : std::vector<config::SeenNetwork>{};
-                const auto number = [&w](const char* key, const auto& value) {
-                    if (value)
-                    {
-                        w.integer(key, static_cast<std::int64_t>(*value));
-                    }
-                    else
-                    {
-                        w.null(key);
-                    }
-                };
-                w.begin_array("j1939_nodes");
-                for (std::size_t e = 0; e < p.j1939_nodes.size(); ++e)
-                {
-                    const config::J1939NodeEntry& entry = p.j1939_nodes[e];
-                    w.begin_object();
-                    w.string("network", entry.network);
-                    w.integer("line", static_cast<std::int64_t>(entry.line));
-                    number("from", entry.node.from);
-                    number("address", entry.node.address);
-                    number("identity_number", entry.node.identity_number);
-                    number("function_instance", entry.node.function_instance);
-                    number("ecu_instance", entry.node.ecu_instance);
-                    const config::SeenNetwork* on = nullptr;
-                    const config::J1939NodeMatch* taken = nullptr;
-                    for (const config::SeenNetwork& n : seen)
-                    {
-                        for (const config::J1939NodeMatch& match : n.j1939_matches)
-                        {
-                            if (match.entry == e && match.result.match == j1939::NodeOverrideMatch::Applied)
-                            {
-                                on = &n;
-                                taken = &match;
-                            }
-                        }
-                    }
-                    if (taken != nullptr)
-                    {
-                        const J1939NodeDescription& node = on->network.nodes[taken->result.node];
-                        w.begin_object("node");
-                        w.integer("coded_address", on->coded_nodes[taken->result.node].address);
-                        w.integer("address", node.address);
-                        if (node.name)
-                        {
-                            w.string("j1939_name", vehicle_sil::json::hex64(node.name->value()));
-                        }
-                        else
-                        {
-                            w.null("j1939_name");
-                        }
-                        w.boolean("arbitrary_address_capable", node.arbitrary_address_capable());
-                        w.end_object();
-                    }
-                    else
-                    {
-                        w.null("node");
-                    }
-                    w.end_object();
-                }
-                w.end_array();
-            }
-            if (const std::optional<ControlOffer> offer = result.ecu ? config::SeenEcu(p, *result.ecu).control() : std::nullopt)
-            {
-                w.begin_object("control");
-                w.string("transport", offer->transport);
-                w.integer("wire_version", offer->wire_version);
-                w.integer("wire_revision", offer->wire_revision);
-                w.end_object();
-            }
-            else
-            {
-                w.null("control");
-            }
-            w.end_object();
-        }
-    }
-    w.end_array();
-    w.begin_array("networks");
-    if (report.config)
-    {
-        for (const auto& network : report.config->networks)
-        {
-            w.begin_object();
-            w.string("name", network.name);
-            optional_text("kind", network.valid ? to_string(network.kind) : "");
-            w.integer("line", static_cast<std::int64_t>(network.line));
-            w.begin_array("participants");
-            for (std::size_t i = 0; i < report.config->participants.size() && i < report.participants.size(); ++i)
-            {
-                if (is_on(report.config->participants[i], report.participants[i], network))
-                {
-                    w.string({}, report.config->participants[i].name);
-                }
-            }
-            w.end_array();
-            // null on a network that --connect does not connect: no tool is looked for for it, so
-            // the output of a check without --connect does not depend on the tools this computer has.
-            const auto outside = std::find_if(report.outside.begin(), report.outside.end(),
-                                              [&](const config::NetworkOutside& o) { return o.network == network.name; });
-            if (outside != report.outside.end())
-            {
-                w.begin_object("outside");
-                w.string("tool", outside->tool);
-                optional_text("tool_path", outside->tool_path.empty() ? std::string{} : process::shown_path(outside->tool_path));
-                w.string("target", outside->target);
-                w.string("participant", outside->participant);
-                // null: an error is about connecting the network (a command it would refuse).
-                if (outside->arguments)
-                {
-                    w.begin_array("command");
-                    w.string({}, outside->tool);
-                    for (const std::string& argument : *outside->arguments)
-                    {
-                        w.string({}, argument);
-                    }
-                    w.end_array();
                 }
                 else
                 {
-                    w.null("command");
+                    w.null("outside");
                 }
                 w.end_object();
             }
-            else
-            {
-                w.null("outside");
-            }
-            w.end_object();
         }
+        w.end_array();
     }
-    w.end_array();
     if (report.config)
     {
         w.begin_object("time_lock");

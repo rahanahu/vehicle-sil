@@ -93,29 +93,6 @@ def _check(check: Optional[Mapping]) -> dict:
         )
     }
     out["findings"] = _findings(check.get("findings"))
-    out["participants"] = [
-        {
-            k: p.get(k)
-            for k in (
-                "name",
-                "command",
-                "describe",
-                "required",
-                "enabled",
-                "manual",
-                "role",
-                "step_ms",
-                "status",
-                "reported",
-                "variables",
-                "network_map",
-                "j1939_nodes",
-                "control",
-            )
-        }
-        for p in check.get("participants") or ()
-    ]
-    out["networks"] = check.get("networks")
     return out
 
 

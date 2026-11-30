@@ -646,7 +646,7 @@ vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000 --
 <!-- scenario guide: test --json, an excerpt -->
 ```json
 {
-  "vehicle_sil_test": 1,
+  "vehicle_sil_test": 2,
   "file": "simulation.variants.yaml",
   "result": "failed",
   "passed": 6,
@@ -663,7 +663,7 @@ vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000 --
 }
 ```
 
-各組の `run` には、その組を `run --json` で実行したときと同じ JSON が入っています。その中の `scenario.steps[]` に、手順ごとの `line`、`status`、`code`、`message` があります。
+各組の `run` には、その組を `run --json` で実行したときと同じ JSON が入っています。その中の `scenario.steps[]` に、手順ごとの `line`、`status`、`code`、`message` があります。その中の `check` には、参加者（変数を含む）と通信路は入りません。機種ごとに、どの組でも同じ内容だからです。これらは `vehicle_sil_launch check simulation.variants.yaml --variant full --json` で得られます。
 
 CI では、次の引数も使います。
 

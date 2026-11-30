@@ -564,6 +564,15 @@ function makeResultParticipant(
   };
 }
 
+/** The check of a run result: the check without participants and networks (as the launcher writes it). */
+function runCheck(check: JsonObject | null): JsonObject | null {
+  if (check === null) return null;
+  const rest = { ...check };
+  delete rest['participants'];
+  delete rest['networks'];
+  return rest;
+}
+
 function makeRunResult(opts?: {
   file?: string;
   result?: 'passed' | 'failed' | 'stopped';
@@ -609,10 +618,11 @@ function makeRunResult(opts?: {
       makeResultParticipant('Logger', 'ended'),
     ],
     findings,
-    check:
+    check: runCheck(
       opts?.check !== undefined
         ? opts.check
         : makeStandardCheck({ file, stopAtMs: opts?.stopAtMs ?? 1000 }),
+    ),
     scenario: opts?.scenario ?? null,
     timeline: opts?.timeline ?? null,
   };
@@ -1342,7 +1352,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
               run: 3,
               events: 4,
               describe: 1,
-              test: 1,
+              test: 2,
               timeline: 2,
               connections: 1,
               control_metrics: 1,

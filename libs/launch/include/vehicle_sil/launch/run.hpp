@@ -96,7 +96,8 @@ struct RunReport
 /// the result and the counts of both. LF line ends; no time, duration or process ID in it.
 [[nodiscard]] std::string format_run_text(const RunReport& report);
 
-/// The report as JSON (format kRunFormat), with the check's JSON as "check".
+/// The report as JSON (format kRunFormat), with the check's JSON as "check", without its
+/// "participants" and "networks" (check --json has them).
 [[nodiscard]] std::string format_run_json(const RunReport& report);
 
 /// serve: the members of a run's event "result": {"launcher_ends":<bool>[,"status":{...}],"result":{...}}

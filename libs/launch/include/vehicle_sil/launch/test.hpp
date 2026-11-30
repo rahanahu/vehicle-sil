@@ -19,7 +19,7 @@
 namespace vehicle_sil::launch {
 
 /// The version of the JSON of `vehicle_sil_launch test --json` (the key "vehicle_sil_test").
-inline constexpr int kTestFormat = 1;
+inline constexpr int kTestFormat = 2;
 
 /// One scenario file of a test.
 struct TestScenario
@@ -201,7 +201,8 @@ struct TestOptions
 [[nodiscard]] std::string format_test_text(const TestReport& report);
 
 /// The report as JSON (format kTestFormat): the counts, then "runs", each with the object of
-/// format_run_json() as "run" (null if nothing was run for it); "findings" has the remarks().
+/// format_run_json() as "run" (null if nothing was run for it), whose "check" has no participants
+/// or networks (check --json of the variant has them); "findings" has the remarks().
 [[nodiscard]] std::string format_test_json(const TestReport& report);
 
 } // namespace vehicle_sil::launch

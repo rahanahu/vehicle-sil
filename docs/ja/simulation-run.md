@@ -1204,11 +1204,11 @@ passed: 0 errors, 1 warning, 1 note
 | `outside[]` | `--connect` で実機のバスにつないだネットワーク（下の表）。ファイルのネットワークの順。`--connect` がなければ空 |
 | `traffic` | ネットワークごとの送受信（[ネットワークの送受信](#ネットワークの送受信traffic)。下の表）。シミュレーションが始まらなかったときは `null` |
 | `findings[]` | 実行の指摘（照合の `findings[]` と同じ形） |
-| `check` | 照合の結果（`check --json` と同じオブジェクト） |
+| `check` | 照合の結果。`check --json` のオブジェクトから `participants` と `networks` を除いたもの（下を参照） |
 | `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
 | `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
 
-選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
+`check` には、参加者と通信路ごとの設定と、各実行ファイルが報告した内容（変数を含む `participants[]` と `networks[]`）が入りません。同じ設定ファイルの実行では毎回同じ内容になるためです。これらは、同じオプション（`--variant`、`--disable`、`--enable`、`--manual`、`--request`、`--connect`）を付けた `check --json` で得るか、`serve` のイベント `check`（照合の結果をすべて持つ）から読みます。各参加者がどう動いたかは、実行の結果の `participants[]` にあります。選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
 
 `simulation` の値:
 
@@ -1434,184 +1434,6 @@ passed: 0 errors, 1 warning, 1 note
     "stop_timeout_ms": 10000,
     "registry_uri": null,
     "commands": null,
-    "participants": [
-      {
-        "name": "Engine",
-        "line": 11,
-        "command": [
-          "engine/vehicle_sil_engine_ecu"
-        ],
-        "describe": true,
-        "required": true,
-        "enabled": true,
-        "manual": false,
-        "role": "ecu",
-        "step_ms": 10,
-        "status": "described",
-        "reported": {
-          "vehicle_sil": "<version>",
-          "name": "Engine",
-          "step_ns": 10000000,
-          "networks": [
-            {
-              "name": "J1939_CAN",
-              "kind": "can",
-              "use": "j1939",
-              "nodes": [
-                {
-                  "address": 0,
-                  "j1939_name": "0x00000000FE000001",
-                  "arbitrary_address_capable": false
-                }
-              ],
-              "mac": null
-            }
-          ]
-        },
-        "variables": [
-          {
-            "name": "ecu.connected",
-            "type": "bool",
-            "causality": "input",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
-            "initial": true,
-            "items": [],
-            "builtin": true
-          },
-          {
-            "name": "engine.throttle",
-            "type": "real",
-            "causality": "input",
-            "unit": "%",
-            "min": 0,
-            "max": 100,
-            "step": null,
-            "description": "accelerator pedal position",
-            "initial": 20,
-            "items": [],
-            "builtin": false
-          },
-          {
-            "name": "engine.speed",
-            "type": "integer",
-            "causality": "output",
-            "unit": "rpm",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "",
-            "initial": 0,
-            "items": [],
-            "builtin": false
-          }
-        ],
-        "network_map": null,
-        "j1939_nodes": null,
-        "control": {
-          "transport": "silkit",
-          "wire_version": 2,
-          "wire_revision": 1
-        }
-      },
-      {
-        "name": "Dashboard",
-        "line": 14,
-        "command": [
-          "dashboard/vehicle_sil_dashboard_ecu"
-        ],
-        "describe": true,
-        "required": true,
-        "enabled": true,
-        "manual": false,
-        "role": "ecu",
-        "step_ms": 5,
-        "status": "described",
-        "reported": {
-          "vehicle_sil": "<version>",
-          "name": "Dashboard",
-          "step_ns": 5000000,
-          "networks": [
-            {
-              "name": "J1939_CAN",
-              "kind": "can",
-              "use": "j1939",
-              "nodes": [
-                {
-                  "address": 40,
-                  "j1939_name": null,
-                  "arbitrary_address_capable": false
-                }
-              ],
-              "mac": null
-            }
-          ]
-        },
-        "variables": [
-          {
-            "name": "ecu.connected",
-            "type": "bool",
-            "causality": "input",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
-            "initial": true,
-            "items": [],
-            "builtin": true
-          },
-          {
-            "name": "dashboard.engine_speed",
-            "type": "integer",
-            "causality": "output",
-            "unit": "rpm",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "the speed shown",
-            "initial": 0,
-            "items": [],
-            "builtin": false
-          },
-          {
-            "name": "dashboard.engine_lost",
-            "type": "bool",
-            "causality": "output",
-            "unit": "",
-            "min": null,
-            "max": null,
-            "step": null,
-            "description": "no engine speed for more than 300 ms (it comes every 100 ms)",
-            "initial": false,
-            "items": [],
-            "builtin": false
-          }
-        ],
-        "network_map": null,
-        "j1939_nodes": null,
-        "control": {
-          "transport": "silkit",
-          "wire_version": 2,
-          "wire_revision": 1
-        }
-      }
-    ],
-    "networks": [
-      {
-        "name": "J1939_CAN",
-        "kind": "can",
-        "line": 8,
-        "participants": [
-          "Engine",
-          "Dashboard"
-        ],
-        "outside": null
-      }
-    ],
     "time_lock": {
       "locked": false,
       "because": []
@@ -2261,7 +2083,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 
 | キー | 値 |
 |---|---|
-| `vehicle_sil_test` | 形式のバージョン（今は 1） |
+| `vehicle_sil_test` | 形式のバージョン（今は 2） |
 | `vehicle_sil` | `vehicle_sil_launch` の vehicle-sil のバージョン |
 | `file` | 設定ファイル（引数に書いたとおり） |
 | `result` | `"passed"`、`"failed"`（終了コード 1 の全部）、`"interrupted"`、`"unreadable"`、`"usage"` |
@@ -2282,7 +2104,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 | `scenario` | シナリオ |
 | `result` | `"passed"`、`"failed"`、`"skipped"`、`"interrupted"`、`"not_run"` |
 | `reason` | 表の右の列（なければ `null`） |
-| `run` | その組の `run --json` と同じオブジェクト（`skipped` と `not_run` では `null`） |
+| `run` | その組の `run --json` と同じオブジェクト（`skipped` と `not_run` では `null`）。その `check` には `participants` と `networks` がありません。機種ごとに 1 回、`check --json --variant <機種>` で得られます |
 | `case` | 名前付きケースを実行したときだけ `run` の後ろに入る |
 
 `version --json` の `formats` の `test` が、この JSON のバージョンです。`features` には `test` の項目はありません。

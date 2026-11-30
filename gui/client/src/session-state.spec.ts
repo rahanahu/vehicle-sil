@@ -585,7 +585,17 @@ describe('applyEvents', () => {
         },
       ],
       findings: [finding],
-      check: check([{ name: 'A' }, { name: 'B' }, { name: 'C', enabled: false }]),
+      // The check of a run result has no participants and networks (the check event has them)
+      check: {
+        file: 'sim.yaml',
+        result: 'passed',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        stop_at_ms: 1000,
+        findings: [],
+        scenario: null,
+      },
       scenario: null,
     } satisfies RunResult;
     const session = applyEvents(
@@ -594,7 +604,8 @@ describe('applyEvents', () => {
     );
     expect(session.phase).toBe('ended');
     expect(session.findings).toEqual([finding]);
-    expect(session.check).toBe(result.check);
+    // Without a check event, the check is the result's, with no participants and networks
+    expect(session.check).toEqual({ ...result.check, participants: [], networks: [] });
     expect(session.participants.map((p) => [p.name, p.state, p.exitCode])).toEqual([
       ['A', 'ended', 0],
       ['B', 'ended', 3],

@@ -660,6 +660,12 @@ TEST_CASE(the_json_report)
     // The check's JSON inside, indented one level, and top-level timeline at the end.
     CHECK(json.find("  \"check\": {\n    \"vehicle_sil_check\": 2,\n") != std::string::npos);
     CHECK(json.ends_with("  },\n  \"timeline\": null\n}\n"));
+    // Without the configuration and what each executable reported: check --json has them.
+    const std::string inner = json.substr(json.find("  \"check\": {"));
+    CHECK(inner.find("\"participants\"") == std::string::npos && inner.find("\"networks\"") == std::string::npos);
+    CHECK(inner.find("    \"time_lock\": {") != std::string::npos && inner.find("    \"findings\": [") != std::string::npos);
+    const std::string whole = format_json(report_of(o).check);
+    CHECK(whole.find("  \"participants\": [\n") != std::string::npos && whole.find("  \"networks\": []") != std::string::npos);
     // check --compare-commands is the check's alone: a run's check compares nothing.
     CHECK(json.find("    \"commands\": null,\n") != std::string::npos);
 #ifndef _WIN32
