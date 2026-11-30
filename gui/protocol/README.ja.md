@@ -688,7 +688,7 @@ participant ごとの `state` は次のとおりです。
 |---|---|
 | `directory` | そのディレクトリ（root からの相対） |
 | `found` | ディレクトリがあるか |
-| `scenarios` | `[{path, name, size}]`（`path` は root からの相対） |
+| `scenarios` | `[{path, name, title, size}]`（`path` は root からの相対。`title` はファイルがシナリオに付けた `name:`。なければ `null`） |
 
 - 一覧に入れないもの: `.` で始まる名前、サブディレクトリ、通常のファイルでないもの（シンボリックリンクを含む）、`:` や `\` を含む名前、255 文字を超える名前。
 - `scenarios` か、その上のディレクトリ（root の下）がシンボリックリンクなら、`found` は `false` です。

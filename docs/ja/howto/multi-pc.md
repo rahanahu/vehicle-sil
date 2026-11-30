@@ -110,6 +110,8 @@ participants:
 
 `Dashboard` の実行ファイルは、ランチャーを動かす PC にも置いておきます。`check` と `run` が、その実行ファイルを `--describe` を付けて実行し、設定ファイルと照合するためです（別の PC 上だけで動かす `ecu_main` 以外の外部 participant では、`describe: false` と `manual: true` を両方指定すると `command` を省略でき、ランチャー側の PC にローカル実行ファイルは不要です）。
 
+ECU の実行ファイルを別の PC にコピーするときは、Release のプリセット（例: `linux-gcc-release`）でビルドしたものを使います。Debug のビルドはデバッグ情報を含み、数倍の大きさになります（このリポジトリの例では ECU 1 つが 64〜77 MB）。
+
 設定ファイルを照合します。
 
 ```sh

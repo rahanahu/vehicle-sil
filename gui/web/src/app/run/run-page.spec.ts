@@ -294,6 +294,24 @@ describe('RunPage', () => {
     expect(disabled(button(fixture, 'resume'))).toBe(true);
   });
 
+  it('does not start between a change of the settings and the answer of the check that follows, and says why', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+    // The check of the new settings is not sent yet (it waits CHECK_DELAY_MS), and the answer of
+    // the old settings must not start the run.
+    toggle(fixture, 'Dashboard');
+    TestBed.tick();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+    expect(text(fixture, 'blocked')).toBe('照合しています。');
+    const next = await checkRequest();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+    next.flush(response('check-passed'));
+    await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+  });
+
   it('checks once after quick switches, after the answer to the check before', async () => {
     const fixture = await openWithFiles();
     const first = await checkRequest();

@@ -1650,8 +1650,18 @@ export function buildProtocolExamples(): Map<string, unknown> {
           directory: 'scenarios',
           found: true,
           scenarios: [
-            { path: 'scenarios/fails.yaml', name: 'fails.yaml', size: 294 },
-            { path: 'scenarios/throttle.yaml', name: 'throttle.yaml', size: 328 },
+            {
+              path: 'scenarios/fails.yaml',
+              name: 'fails.yaml',
+              title: 'speed too high',
+              size: 294,
+            },
+            {
+              path: 'scenarios/throttle.yaml',
+              name: 'throttle.yaml',
+              title: 'throttle up',
+              size: 328,
+            },
           ],
           truncated: false,
         },

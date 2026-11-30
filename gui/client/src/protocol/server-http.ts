@@ -261,6 +261,8 @@ export interface ScenarioFile {
   path: string;
   /** File name. */
   name: string;
+  /** The `name:` the scenario file gives itself, or null when it has none. */
+  title: string | null;
 }
 
 /** GET api/scenarios: the .yaml and .yml files in `scenarios` next to the configuration file. */
@@ -288,7 +290,11 @@ export const readScenarioList = (value: unknown): ScenarioList => {
       'scenarios',
       array((item, p) => {
         const g = object(item, p);
-        return { path: field(g, p, 'path', string), name: field(g, p, 'name', string) };
+        return {
+          path: field(g, p, 'path', string),
+          name: field(g, p, 'name', string),
+          title: field(g, p, 'title', nullable(string)),
+        };
       }),
     ),
     truncated: field(f, path, 'truncated', boolean),

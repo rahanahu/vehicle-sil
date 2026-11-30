@@ -308,11 +308,13 @@ void run_until_stdin(const Options& o)
     live.wait_standing(100);
     std::this_thread::sleep_for(300ms);
     require(events_with(live.lines(), {"\"sim_ms\":110,"}).empty(), "it stands still at 100 ms");
-    // A time that has passed while it stands still at 100: accepted, and nothing moves (the at_ms is
-    // the time asked for, rounded up, not a time it stops at).
+    // A time before the one it stands still at (100): refused with the time it stands at, and nothing
+    // moves. The same time as it stands at is no mistake: nothing to do.
     live.write("{\"command\":\"run_until\",\"at_ms\":50,\"id\":7}\n");
-    live.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,\"message\":null,\"reason\":null,"
-                   "\"at_ms\":50,\"id\":7}"});
+    live.wait_for({"\"command\":\"run_until\"", "\"accepted\":false", "run_until 50 ms is before the current time 100 ms",
+                   "\"reason\":\"out-of-range\",\"id\":7}"});
+    live.write("{\"command\":\"run_until\",\"at_ms\":100,\"id\":8}\n");
+    live.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,\"message\":null,\"reason\":null,\"at_ms\":100,\"id\":8}"});
     std::this_thread::sleep_for(300ms);
     require(events_with(live.lines(), {"\"sim_ms\":110,"}).empty(), "a time that has passed moves nothing");
     live.write("{\"command\":\"run_until\",\"id\":6}\n");

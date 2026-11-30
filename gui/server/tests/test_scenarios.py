@@ -32,6 +32,26 @@ def is_step(status: str, index: int | None = None):
 # ---------------------------------------------------------------- the listing and its limits
 
 
+def test_listing_gives_the_name_the_scenario_file_gives_itself(tmp_path: Path) -> None:
+    scenarios = tmp_path / "scenarios"
+    scenarios.mkdir()
+    texts = {
+        "plain.yaml": "vehicle_sil_scenario: 1\nname: speed tracking\nsteps: []\n",
+        "quoted.yaml": "# first\nname: 'engine: idle'  # note\nsteps: []\n",
+        "comment.yaml": 'name: "throttle up" # note\n',
+        "indented.yaml": "steps:\n  - name: not the scenario's\n",
+        "empty.yaml": "name:\n",
+    }
+    for name, text in texts.items():
+        (scenarios / name).write_text(text, encoding="utf-8")
+    (tmp_path / "sim.yaml").write_text("participants: []\n")
+    _, _, files, _ = list_scenarios(ConfigRoot(tmp_path), ConfigRoot(tmp_path).resolve("sim.yaml"))
+    assert {f["name"]: f["title"] for f in files} == {
+        "comment.yaml": "throttle up", "empty.yaml": None, "indented.yaml": None,
+        "plain.yaml": "speed tracking", "quoted.yaml": "engine: idle",
+    }
+
+
 def test_only_the_files_in_scenarios_next_to_the_configuration_are_listed_and_taken(tmp_path: Path) -> None:
     root = tmp_path / "root"
     (root / "bench" / "scenarios" / "deeper").mkdir(parents=True)
