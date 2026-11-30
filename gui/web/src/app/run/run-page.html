@@ -277,7 +277,17 @@
               >
                 <mat-option [value]="null" i18n>なし（自分で操作する）</mat-option>
                 @for (scenario of scenarios.value().scenarios; track scenario.path) {
-                  <mat-option [value]="scenario.path">{{ scenario.name }}</mat-option>
+                  <mat-option
+                    [value]="scenario.path"
+                    [attr.aria-label]="scenario.name"
+                    [attr.aria-description]="scenario.title"
+                    >{{ scenario.name }}
+                    @if (scenario.title) {
+                      <span class="scenario-title" data-testid="scenario-option-title">
+                        — {{ scenario.title }}</span
+                      >
+                    }
+                  </mat-option>
                 }
               </mat-select>
             </mat-form-field>

@@ -246,7 +246,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       file,
       directory: 'scenarios',
       found: true,
-      scenarios: [{ path: 'scenarios/a.yaml', name: 'a.yaml' }],
+      scenarios: [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }],
       truncated: false,
     });
 
@@ -256,7 +256,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const request = rig.http.expectOne('api/scenarios?file=sim.yaml');
       expect(request.request.method).toBe('GET');
       request.flush(answer('sim.yaml'));
-      expect(await list).toEqual([{ path: 'scenarios/a.yaml', name: 'a.yaml' }]);
+      expect(await list).toEqual([{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]);
     });
 
     it('asks for the start-up file when none is given (as run.start does), and rejects without one', async () => {

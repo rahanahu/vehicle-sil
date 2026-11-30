@@ -323,6 +323,7 @@ class DashboardResponse(ContractModel):
 class ScenarioEntry(ContractModel):
     path: NonEmptyStr
     name: NonEmptyStr
+    title: str | None
     size: NonNegInt
 
 

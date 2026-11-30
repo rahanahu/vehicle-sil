@@ -11,6 +11,7 @@ and the launcher's reading of it (whoever can write in the root can write the sc
 from __future__ import annotations
 
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -20,6 +21,28 @@ DIRECTORY = "scenarios"
 MAX_SCENARIOS = 200  # files the listing returns
 MAX_ENTRIES = 5000  # directory entries it looks at
 MAX_NAME_CHARS = 255
+TITLE_READ_BYTES = 16384  # how much of a file is read to find its `name:`
+MAX_TITLE_CHARS = 120
+_TITLE_LINE = re.compile(r"^name:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
+
+
+def scenario_title(file: Path) -> str | None:
+    """The scenario's own `name:` (a top-level line near the start of the file), or None. A plain read of that
+    one line, not a YAML parse: a file the listing cannot understand is still listed (the check says what is wrong)."""
+    try:
+        with open(file, "rb") as f:
+            head = f.read(TITLE_READ_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    found = _TITLE_LINE.search(head)
+    if found is None:
+        return None
+    text = found.group(1)
+    if text[:1] in ("'", '"') and len(text) >= 2 and text.find(text[0], 1) > 0:
+        text = text[1:text.find(text[0], 1)]
+    else:
+        text = re.split(r"[ \t]#", text, maxsplit=1)[0].strip()
+    return text[:MAX_TITLE_CHARS] or None
 
 
 def directory_of(config: ConfigFile) -> str:
@@ -40,8 +63,9 @@ def _real_directory(root: ConfigRoot, relative: str) -> Path | None:
 
 
 def list_scenarios(root: ConfigRoot, config: ConfigFile) -> tuple[str, bool, list[dict], bool]:
-    """(the directory's root-relative name, whether it is there, [{path, name, size}], truncated). `name` is the
-    file name; `path` is root-relative, as a request gives it back."""
+    """(the directory's root-relative name, whether it is there, [{path, name, title, size}], truncated). `name` is
+    the file name; `title` is the `name:` the scenario file gives itself (None when it has none); `path` is
+    root-relative, as a request gives it back."""
     relative = directory_of(config)
     directory = _real_directory(root, relative)
     if directory is None:
@@ -71,7 +95,7 @@ def list_scenarios(root: ConfigRoot, config: ConfigFile) -> tuple[str, bool, lis
             root.parts(path)  # the same checks as any path from the screen (no ':', no '\\', length)
         except PathRejected:
             continue
-        files.append({"path": path, "name": name, "size": info.st_size})
+        files.append({"path": path, "name": name, "title": scenario_title(Path(entry.path)), "size": info.st_size})
     return relative, True, files, truncated
 
 

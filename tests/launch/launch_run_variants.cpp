@@ -434,8 +434,11 @@ void test_command(const Options& o)
                 contains(table, "\nmedium   scn/a_only.yaml   passed\n"
                                 "medium   scn/b_fill.yaml   passed\n"
                                 "medium   scn/c_fails.yaml  FAILED   " + failure) &&
-                contains(table, "\n\nto see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant "
-                                "small --scenario scn/c_fails.yaml\n\n"
+                contains(table, "\n\nsmall scn/c_fails.yaml: " + failure) &&
+                contains(table, "\nto see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant "
+                                "small --scenario scn/c_fails.yaml\n\nmedium scn/c_fails.yaml: " + failure) &&
+                contains(table, "\nto see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant "
+                                "medium --scenario scn/c_fails.yaml\n\n"
                                 "FAILED: 6 runs, 3 passed, 2 failed, 1 skipped\n"),
             "the table of the test:\n" + table);
     const std::string said = lf(all.standard_error);
@@ -445,6 +448,9 @@ void test_command(const Options& o)
                            "[vehicle_sil_launch] test 2 of 6: variant small, scenario scn/b_fill.yaml\n") &&
                 contains(said, "[vehicle_sil_launch] test 6 of 6: variant medium, scenario scn/c_fails.yaml: FAILED (" + failure),
             "the lines of the test:\n" + said);
+    // The command line of an ECU is long and the same in every run: `test` names the participant only.
+    require(contains(said, "[vehicle_sil_launch] starting Body\n") && !contains(said, "starting Body: "),
+            "the participant of a test without its command line:\n" + said);
     log("CHECK test: every variant with every scenario of a directory, in the order of the names -> ok");
 
     // The same as JSON: the counts, and each run as run --json has it (nothing for a skipped one).

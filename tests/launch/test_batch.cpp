@@ -467,10 +467,11 @@ TEST_CASE(the_report_of_a_test_for_people_and_as_json)
              "variant  scenario        result\n"
              "small    scn/idle.yaml   passed\n"
              "small    scn/turbo.yaml  skipped  the scenario is only for medium (its only)\n"
-             "medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was "
-             "640 (its sample of 100 ms)\n"
+             "medium   scn/idle.yaml   FAILED   line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but ...\n"
              "medium   scn/turbo.yaml  passed   1 of 3 steps was skipped, 1 warning\n"
              "\n"
+             "medium scn/idle.yaml: line 4: expect Engine.rpm ge 650: not true at 100 ms: Engine.rpm ge 650, but it was 640 "
+             "(its sample of 100 ms)\n"
              "to see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml --speed max --variant medium --scenario "
              "scn/idle.yaml\n"
              "\n"
@@ -485,6 +486,20 @@ TEST_CASE(the_report_of_a_test_for_people_and_as_json)
     CHECK(json.find("      \"result\": \"skipped\",\n      \"reason\": \"the scenario is only for medium (its only)\",\n"
                     "      \"run\": null\n    },\n") != std::string::npos);
     CHECK(json.find("  ],\n  \"findings\": []\n}\n") != std::string::npos);
+
+    // Many failed runs: each of the first 10 has its line and command; the rest are counted.
+    TestReport many;
+    many.file = "sim.yaml";
+    for (int i = 0; i < 12; ++i)
+    {
+        many.scenarios.push_back("s" + std::to_string(i) + ".yaml");
+        many.runs.push_back({"", many.scenarios.back(), TestRunResult::Failed, "short", RunReport{}});
+    }
+    const std::string manyText = format_test_text(many);
+    CHECK(manyText.find("\ns9.yaml: short\nto see a failed run in full, run it alone: vehicle_sil_launch run sim.yaml") !=
+          std::string::npos);
+    CHECK(manyText.find("s10.yaml: short") == std::string::npos);
+    CHECK(manyText.find("\nand 2 more failed runs: run each alone the same way") != std::string::npos);
 
     // Without variants: no column for them; an interrupted test says what was left.
     TestReport plain;
