@@ -17,6 +17,7 @@ from ._stubs import pb, rpc
 from .grpc_helpers import (
     REASON_KEY,
     RUN_KEY,
+    add_proto_peer_write,
     enum_name as _enum_name,
     from_proto_value as _value,
     proto_target_fields,
@@ -26,6 +27,7 @@ from .grpc_helpers import (
 from .protocol import REASON_RUN_REQUIRED
 
 Number = Union[bool, int, float]
+WriteValue = Union[bool, int, float, str]
 
 NS_PER_MS = 1_000_000
 
@@ -585,9 +587,11 @@ class Control:
                                            schema, v.snapshot.values, builtin=builtin, enums=enums)
         return Snapshot(_time(reply.time), values, reply.consistent)
 
-    def write(self, writes: Mapping[str, Mapping[str, Number]], at: Optional[int] = None, late: str = "reject") -> int:
+    def write(self, writes: Mapping[str, Mapping[str, WriteValue]], at: Optional[int] = None, late: str = "reject") -> int:
         """Writes {peer: {variable: value}}; returns the operation's sequence number.
 
+        Enum variables accept either their integer value or item name (`str`); the server resolves
+        item names against the target incarnation's schema.
         `at` is a simulation time in ns (None: the next step; after a pause set `at > sim.time().now`
         except in the `--start-paused` pre-start hold). `late` decides what happens if `at` has
         already passed when a peer receives the write: `"reject"` (default) leaves the variable
@@ -598,7 +602,7 @@ class Control:
             request.at_ns = at
         for peer, variables in writes.items():
             for name, value in variables.items():
-                request.writes.add(peer=peer, name=name, value=_to_value(value))
+                add_proto_peer_write(request, peer, name, value, pb)
         return self._call(self._stub.Write, request).seq
 
     def operation(self, seq: int) -> Operation:

@@ -82,11 +82,14 @@ struct PeerInfo
 };
 
 /// One write of a client: a variable of a peer.
+/// Exactly one of `value` or `item` must be set (`item` names an enum item and is resolved by the
+/// hub against the target incarnation's schema before any variable mapping).
 struct PeerWrite
 {
     std::string peer;
     std::string name;
-    Value value;
+    std::optional<Value> value{};
+    std::optional<std::string> item{};
 };
 
 struct OperationRequest
@@ -382,9 +385,9 @@ public:
     /// become Unknown. @returns false if it is connected or unknown.
     bool forget_peer(const std::string& peer);
     /// Routes the writes (grouped per peer, in the order given) and returns the operation's
-    /// sequence number. std::invalid_argument if there are no writes. The calling thread may
-    /// also send commands of earlier operations to the same peers (one sender per peer), so it
-    /// may wait for AgentLink::send().
+    /// sequence number. std::invalid_argument if there are no writes or if any write sets both
+    /// `value` and `item` or sets neither. The calling thread may also send commands of earlier
+    /// operations to the same peers (one sender per peer), so it may wait for AgentLink::send().
     std::uint64_t write(OperationRequest request);
     [[nodiscard]] std::optional<OperationResult> operation(std::uint64_t seq) const;
     /// Waits until no target of `seq` is Sent any more, e.g. before resuming a paused simulation.

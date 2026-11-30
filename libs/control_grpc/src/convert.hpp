@@ -187,7 +187,14 @@ inline void to_proto(const OperationRequest& in, v1::WriteRequest& out)
         auto* pw = out.add_writes();
         pw->set_peer(w.peer);
         pw->set_name(w.name);
-        to_proto(w.value, *pw->mutable_value());
+        if (w.value)
+        {
+            to_proto(*w.value, *pw->mutable_value());
+        }
+        if (w.item)
+        {
+            pw->set_item(*w.item);
+        }
     }
     if (in.at)
     {
@@ -196,17 +203,45 @@ inline void to_proto(const OperationRequest& in, v1::WriteRequest& out)
     out.set_late(in.late == LatePolicy::ApplyNext ? v1::LATE_POLICY_APPLY_NEXT : v1::LATE_POLICY_REJECT);
 }
 
-/// A client's Write (without the client's name). @returns false if a write has no value.
-inline bool from_proto(const v1::WriteRequest& in, OperationRequest& out)
+/// A client's Write (without the client's name). @returns false if a write sets both value and
+/// item, sets neither, or has an empty value.
+inline bool from_proto(const v1::WriteRequest& in, OperationRequest& out, std::string* error = nullptr)
 {
     for (const auto& w : in.writes())
     {
+        const bool has_value = w.has_value();
+        const bool has_item = w.has_item();
+        if (has_value && has_item)
+        {
+            if (error != nullptr)
+            {
+                *error = "a write cannot set both value and item";
+            }
+            return false;
+        }
+        if (!has_value && !has_item)
+        {
+            if (error != nullptr)
+            {
+                *error = "a write must set either value or item";
+            }
+            return false;
+        }
+        if (has_item)
+        {
+            out.writes.push_back(PeerWrite{w.peer(), w.name(), std::nullopt, w.item()});
+            continue;
+        }
         Value value;
         if (!from_proto(w.value(), value))
         {
+            if (error != nullptr)
+            {
+                *error = "a write without a value";
+            }
             return false;
         }
-        out.writes.push_back({w.peer(), w.name(), value});
+        out.writes.push_back(PeerWrite{w.peer(), w.name(), value, std::nullopt});
     }
     if (in.has_at_ns())
     {

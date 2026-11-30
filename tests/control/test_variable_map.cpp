@@ -646,7 +646,8 @@ TEST_CASE(control_hub_writes_a_mapped_peer_in_the_executables_names_and_values)
     CHECK(done.targets.at(0).applied_at == SimTime{} + 30ms);
     // The record keeps what the client asked for.
     same(done.request.writes.at(0).name, std::string("engine.speed"));
-    CHECK(near(std::get<double>(done.request.writes.at(0).value), 1234.5));
+    CHECK(done.request.writes.at(0).value.has_value());
+    CHECK(near(std::get<double>(*done.request.writes.at(0).value), 1234.5));
     // And it reads back as written.
     CHECK(near(real_at(*hub.latest("Engine"), 0), 1234.5));
     CHECK(near(real_at(*hub.latest("Engine"), 1), 90.0));
@@ -756,4 +757,44 @@ TEST_CASE(control_hub_applies_a_variable_map_per_connection_and_says_what_does_n
     same(hub.peers().at(0).schema.at(0).name, std::string("rpm_x10"));
     CHECK(hub.peers().at(0).map_problems.empty());
     CHECK(hub.peers().at(0).sources.empty());
+}
+
+TEST_CASE(control_hub_resolves_enum_item_names_before_variable_map_conversion)
+{
+    Hub hub(HubOptions{.first_seq = 1});
+    hub.set_variable_map("Engine", engine_map());
+    Executable engine(hub, "a");
+    engine.step(SimTime{} + 10ms);
+
+    // Mapped enum ("gear" -> executable's "gear_raw", {P: 0, D: 3}):
+    // Hub resolves "D" -> 3 using the seen schema, then to_actual renames to "gear_raw" without
+    // double-converting or rejecting the resolved integer.
+    {
+        const auto seq = hub.write(request({PeerWrite{"Engine", "gear", std::nullopt, std::string("D")}}));
+        engine.step(SimTime{} + 20ms);
+        CHECK_EQ(engine.received.size(), std::size_t{1});
+        same(engine.received[0].writes.at(0).name, std::string("gear_raw"));
+        CHECK_EQ(std::get<std::int64_t>(engine.received[0].writes.at(0).value), std::int64_t{3});
+        CHECK_EQ(static_cast<int>(engine.gear_raw), 3);
+        const OperationResult done = *hub.operation(seq);
+        CHECK(done.targets.at(0).status == TargetStatus::Applied);
+        CHECK(!done.request.writes.at(0).value.has_value());
+        CHECK(done.request.writes.at(0).item == std::optional<std::string>("D"));
+    }
+
+    // Unknown item name on mapped enum is rejected with the mapped items (not the executable's raw names).
+    {
+        const auto seq = hub.write(request({PeerWrite{"Engine", "gear", std::nullopt, std::string("drive")}}));
+        const TargetResult t = hub.operation(seq)->targets.at(0);
+        CHECK(t.status == TargetStatus::Invalid);
+        same(t.reason, std::string("gear: unknown enum item 'drive' (allowed: P (0), D (3))"));
+    }
+
+    // Linear-mapped variable is seen as real: item write is rejected as non-enum.
+    {
+        const auto seq = hub.write(request({PeerWrite{"Engine", "engine.speed", std::nullopt, std::string("fast")}}));
+        const TargetResult t = hub.operation(seq)->targets.at(0);
+        CHECK(t.status == TargetStatus::Invalid);
+        same(t.reason, std::string("engine.speed: enum item name 'fast' is only valid for an enum variable (variable is real)"));
+    }
 }

@@ -343,9 +343,11 @@ public:
                                     "at most " + std::to_string(options_.max_writes_per_request) + " writes in one request");
             }
             OperationRequest r;
-            if (!from_proto(*request, r))
+            std::string parse_error;
+            if (!from_proto(*request, r, &parse_error))
             {
-                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "a write without a value");
+                audit(call, "write", "refused (" + parse_error + ")");
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, parse_error);
             }
             r.client = call.who.name + "@" + peer_of(*context);
             std::string what = "write";
@@ -353,6 +355,10 @@ public:
             for (std::size_t i = 0; i < r.writes.size() && i < kNamed; ++i)
             {
                 what += " " + r.writes[i].peer + "/" + r.writes[i].name;
+                if (r.writes[i].item)
+                {
+                    what += "=" + *r.writes[i].item;
+                }
             }
             if (r.writes.size() > kNamed)
             {

@@ -203,6 +203,13 @@ def to_proto_value(x: bool | int | float, pb: Any) -> Any:
     return pb.Value(d=float(x))
 
 
+def add_proto_peer_write(request: Any, peer: str, name: str, value: bool | int | float | str, pb: Any) -> Any:
+    """Append one `pb.PeerWrite` to `request.writes`, sending `str` via `item` and bool/int/float via `value`."""
+    if isinstance(value, str):
+        return request.writes.add(peer=peer, name=name, item=value)
+    return request.writes.add(peer=peer, name=name, value=to_proto_value(value, pb))
+
+
 def from_proto_value(v: Any, *, non_finite_none: bool = False) -> bool | int | float | None:
     """Extract a Python bool/int/float from a `pb.Value`."""
     kind = v.WhichOneof("kind")

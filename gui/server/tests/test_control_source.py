@@ -120,9 +120,13 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
             TimeInfo(0, False, False, False), {"Engine": None, "Nobody": None}, False)
         assert await source.read_operation(99, 2) is None
 
-        seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", 1),
+        seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", "on"),
                                   ("Body", "body.demand", 3.0)], 100 * MS, "reject", 2)
         assert seq == 1
+        sent_writes = {w.name: w for w in server.write_requests[-1].writes}
+        assert sent_writes["engine.mode"].HasField("item") and not sent_writes["engine.mode"].HasField("value")
+        assert sent_writes["engine.mode"].item == "on"
+        assert sent_writes["engine.demand"].HasField("value") and not sent_writes["engine.demand"].HasField("item")
         queued = await source.wait_queued(1, 2)
         assert queued is not None and not queued.done
         assert [(t.peer, t.status) for t in queued.targets] == [("Engine", "queued"), ("Body", "queued")]
@@ -137,6 +141,13 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         done = (await sink.until("operations"))[1][0]
         assert done.done and [(t.status, t.applied_at_ns) for t in done.targets] == [("applied", 100 * MS)] * 2
         assert await source.read_operation(1, 2) == done
+        # If the Hub rejects an enum item name (e.g. after an ECU restart/renumbering), the reason surfaces clearly.
+        bad_seq = await source.write([("Engine", "engine.mode", "sideways")], None, "reject", 2)
+        bad_op = await source.wait_queued(bad_seq, 2)
+        assert bad_op is not None and bad_op.done
+        assert bad_op.targets[0].status == "invalid"
+        assert "unknown enum item 'sideways'" in bad_op.targets[0].reason
+        assert "off (0), on (1)" in bad_op.targets[0].reason
         assert "samples" not in sink.kinds()  # the values are read when asked for, not sent along
         # Standing still at 200: the time and the values of that moment, in one call.
         read = await source.read_snapshot(["Body", "Engine", "Body"], 2)

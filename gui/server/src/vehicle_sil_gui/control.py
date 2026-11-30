@@ -43,6 +43,7 @@ from vehicle_sil_control.grpc_helpers import (
     REASON_RUN_CHANGED,
     RUN_METADATA,
     SCENARIO_CLIENT,
+    add_proto_peer_write,
     check_loopback_address as check_address,
     credentials_file,
     decode_proto_snapshot_values,
@@ -53,7 +54,6 @@ from vehicle_sil_control.grpc_helpers import (
     remove_file as remove,
     repository,
     resolve_stubs_directory,
-    to_proto_value,
     trailing_reason,
 )
 
@@ -256,7 +256,7 @@ class GrpcSource:
         if at_ns is not None:
             request.at_ns = at_ns
         for peer, name, value in writes:
-            request.writes.add(peer=peer, name=name, value=to_proto_value(value, pb))  # type: ignore[arg-type]
+            add_proto_peer_write(request, peer, name, value, pb)  # type: ignore[arg-type]
         return (await self._unary(self._stub.Write, request, timeout_s)).seq
 
     _NO_DEFAULT = object()

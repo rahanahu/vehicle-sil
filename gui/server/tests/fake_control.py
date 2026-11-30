@@ -143,6 +143,7 @@ class FakeControl:
         self.max_snapshot_bytes = 4 * 1024 * 1024
         self.last_step_ms: int | None = None  # the time the last step that ran began at
         self.requests: list = []  # the WatchRequests taken
+        self.write_requests: list = []  # the WriteRequests taken
         self.changed = threading.Condition()
         self.version = 0
         self.peers = peers
@@ -425,27 +426,59 @@ class FakeControl:
             context.set_trailing_metadata((("vehicle-sil-reason", "scenario-running"),))
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, self.refuse_writes)
         with self.changed:
+            self.write_requests.append(request)
             self.seq += 1
             self.version += 1
-            by_peer: dict[str, list] = {}
+            raw_by_peer: dict[str, list[tuple[str, object, bool]]] = {}
             for w in request.writes:
-                by_peer.setdefault(w.peer, []).append((w.name, getattr(w.value, w.value.WhichOneof("kind"))))
+                has_value = w.HasField("value")
+                has_item = w.HasField("item")
+                if has_value and has_item:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a write cannot set both value and item")
+                if not has_value and not has_item:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a write must set either value or item")
+                if has_item:
+                    raw_by_peer.setdefault(w.peer, []).append((w.name, w.item, True))
+                else:
+                    kind = w.value.WhichOneof("kind")
+                    if not kind:
+                        context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a write without a value")
+                    raw_by_peer.setdefault(w.peer, []).append((w.name, getattr(w.value, kind), False))
+            by_peer: dict[str, list[tuple[str, object]]] = {}
             targets, queued = [], False
-            for peer, writes in by_peer.items():
+            for peer, writes in raw_by_peer.items():
                 variables = {v["name"]: v for v in self.peers.get(peer, [])}
                 problem, failed = None, None
+                resolved_writes: list[tuple[str, object]] = []
                 if peer not in self.peers:
                     problem = f"no peer {peer}"
                 elif self.time["ended"]:
                     problem = "the simulation has ended"
-                for i, (name, _) in enumerate(writes):
+                for i, (name, val, is_item) in enumerate(writes):
                     v = variables.get(name)
                     if problem is None and v is None:
                         problem, failed = f"no variable {name}", i
                     elif problem is None and v["causality"] == "output":
                         problem, failed = f"{name} is an output", i
-                    elif problem is None and v["causality"] == "parameter" and self.steps > 0:
+                    elif problem is None and is_item:
+                        if v["type"] != "enum":
+                            problem, failed = (
+                                f"{name}: enum item name '{val}' is only valid for an enum variable "
+                                f"(variable is {v['type']})",
+                                i,
+                            )
+                        else:
+                            items = v.get("items") or []
+                            match = next((it["value"] for it in items if it["name"] == val), None)
+                            if match is None:
+                                allowed = ", ".join(f"{it['name']} ({it['value']})" for it in items)
+                                problem, failed = f"{name}: unknown enum item '{val}' (allowed: {allowed})", i
+                            else:
+                                val = match
+                    if problem is None and v is not None and v["causality"] == "parameter" and self.steps > 0:
                         problem, failed = f"{name} is a parameter: it can be written before the first step only", i
+                    resolved_writes.append((name, val))
+                by_peer[peer] = resolved_writes
                 if problem is not None:
                     targets.append({"peer": peer, "status": "INVALID", "reason": problem, "applied_writes": 0,
                                     "failed_write": failed})

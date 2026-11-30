@@ -2192,7 +2192,10 @@ def test_session_ended_sim_ms_and_handover_invariants() -> None:
     assert rec.entries == []
     rec.wrote(10, [("E", "x", 1)], {"seq": 10, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 0}}})
     rec.wrote(11, [("E", "y", 2)], {"seq": 11, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": STEP_MS_MAX}}})
-    assert [(e[0], e[3], e[4]) for e in rec.entries] == [(0, "x", 1), (STEP_MS_MAX, "y", 2)]
+    rec.wrote(12, [("E", "mode", "D")], {"seq": 12, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}})
+    assert [(e[0], e[3], e[4]) for e in rec.entries] == [(0, "x", 1), (STEP_MS_MAX, "y", 2), (10, "mode", "D")]
+    yaml_out = rec.to_json("1", "s.yaml", "ended", {}, STEP_MS_MAX)["yaml"]
+    assert yaml_out is not None and 'E.mode: "D"' in yaml_out
     rec_unavail = Recording(available=False, reason="scenario")
     assert rec_unavail.to_json("1", "s.yaml", "ended", {}, 500)["end_ms"] is None
 

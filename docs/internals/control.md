@@ -324,11 +324,11 @@ If `forget_peer()` removes a disconnected peer, its unsettled operations become 
 
 ### Writes and operation state (`write()`)
 
-- `write(request)` groups the writes per peer outside the lock.
+- `write(request)` validates upfront (before taking the lock) that `request.writes` is non-empty and that each `PeerWrite` sets exactly one of `value` or `item` (setting both or neither throws `std::invalid_argument`, and gRPC `Write` returns `INVALID_ARGUMENT`), then groups the writes per peer outside the lock.
 - Each operation gets a sequence number that increases across the whole Hub (by default it starts from the wall-clock time in microseconds, so it is larger than before even after the Server restarts).
 - The Hub sends one `Command` per peer, with that number as `seq`.
-- The Hub checks only that the peer is connected, that the variable exists and is writable, and that the peer has fewer unfinished operations than `max_pending` (received in the hello; if not, Busy).
-- The Agent decides the type, the range and the step that applies the write.
+- Under the lock, the Hub checks that the peer is connected, that the variable exists and is writable, and that the peer has fewer unfinished operations than `max_pending` (received in the hello; if not, Busy). For a `PeerWrite` with `item` set, the Hub resolves the item name to its `int64` value using **that write's `incarnation` schema**, after variable lookup and **before** `MappedSchema::to_actual()` (so mapped enums are resolved against the seen schema once and not double-converted). `item` is accepted only for `ValueType::Enum` variables; non-enum variables and unknown item names settle the target as `Invalid` (with `failed_write` and allowed-items / closest-name diagnostics). The Agent–Hub wire protocol (v2) is unchanged and carries only the resolved integer value, while `Operation::request` echoes the client's original `PeerWrite` (preserving `item`) and the gRPC audit log records `<peer>/<name>=<item>`.
+- The Agent decides the numeric type, the range, numeric enum membership and the step that applies the write.
 - The Hub counts a peer's unfinished operations by looking only at the operations that are not finished, so the cost does not grow with the finished operations it keeps (`max_operations`).
 
 For each peer, the state goes from Sent to Queued (the Agent queued it), then to one of Applied, Late, Rejected and Cancelled. It can also be Disconnected, Invalid, Busy or Unknown. Every state except Sent, Queued and Disconnected is final and never changes.

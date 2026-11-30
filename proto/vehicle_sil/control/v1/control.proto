@@ -163,7 +163,11 @@ message GetValuesReply {
 message PeerWrite {
   string peer = 1;
   string name = 2;
+  // Exactly one of value or item must be set (setting both or neither is rejected with
+  // INVALID_ARGUMENT). item names an item of an enum variable and is resolved by the server
+  // against the target incarnation's schema.
   Value value = 3;
+  optional string item = 4;
 }
 
 // Not resent by the client: a Write whose reply was lost may have been taken (sending it again

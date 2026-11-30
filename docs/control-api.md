@@ -350,7 +350,7 @@ private:
 | Enum rule | Details |
 |---|---|
 | Items | At least one. Names and values are unique, and each value fits the C++ type. Otherwise the declaration throws `std::invalid_argument`. |
-| Writing | Clients write the integer value. A value that is not one of the items is `invalid`. |
+| Writing | Clients write either the integer value (`PeerWrite.value`) or the item name (`PeerWrite.item`; in Python pass a `str` to `write()`, in the CLI pass the name to `set`). The server resolves item names against the target incarnation's schema. An unknown item name, a value not among the items, or `item` on a non-enum variable is `invalid`; setting both `value` and `item`, or neither, fails with `INVALID_ARGUMENT`. |
 | Reading | Clients read the integer value. In Python, `Variable.items` (from `peers()`) maps each name to its value, and `Values.text(name)` gives the name of the value read. |
 
 | C++ type | Variable type (`ValueType`) | `input()` / `output()` | `input_enum()` / `output_enum()` | Notes |
@@ -893,6 +893,7 @@ export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEH
 python -m vehicle_sil_control peers
 python -m vehicle_sil_control show Engine
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # by default waits until every participant has queued it (--wait done: until applied)
+python -m vehicle_sil_control set Body body.gear=drive                    # enum variables accept item names (non-numeric, non-boolean values) or integers
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # real time; max for as fast as possible

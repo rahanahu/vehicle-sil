@@ -133,7 +133,7 @@ participants:
 
 形式 1 から移行する場合は、`vehicle_sil_simulation: 2` に変更し、`stop_at_ms` と `speed` を Run の引数か要求ファイルに、`late_tolerance_ms` を要求ファイルに移します。`start_timeout_ms` と `stop_timeout_ms` はホストの起動引数 `--participant-start-timeout-ms`、`--participant-stop-timeout-ms` に移します。
 
-**`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらない名前にします。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
+**`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらず、`.` を含まない名前にします（シナリオやツールは `<participant>.<variable>` を最初の `.` で分けるため、代わりに `_` や `-` を使います）。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
 
 **`participants[].command`**: 引数がなければ、文字列 1 つでもかまいません（空白で分けません）。`manual: true` かつ `describe: false` のときだけ `command` を省略できます（ほかの PC で起動する外部 SIL Kit participant など）。空の `command: []` や `command: ""` は引き続きエラーです。
 

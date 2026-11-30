@@ -374,10 +374,70 @@ class ConversionTest(unittest.TestCase):
                 elif callable(member):
                     self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
 
+    def test_write_and_cli_send_enum_item_names(self):
+        from concurrent import futures
+        import grpc
+        from vehicle_sil_control import __version__
+        from vehicle_sil_control._stubs import pb, rpc
+
+        received = []
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                return pb.PingReply(text=request.text, server_version="vehicle-sil control v1", vehicle_sil=__version__)
+
+            def Write(self, request, context):
+                received.append(request)
+                return pb.WriteReply(seq=len(received))
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+        address = f"127.0.0.1:{port}"
+
+        with Control(address) as c:
+            seq = c.write({"Vcu": {"vcu.gear": "D", "vcu.speed": 42, "vcu.ok": True, "vcu.gain": 1.5}})
+            self.assertEqual(seq, 1)
+
+        self.assertEqual(len(received), 1)
+        by_name = {w.name: w for w in received[0].writes}
+        self.assertTrue(by_name["vcu.gear"].HasField("item"))
+        self.assertFalse(by_name["vcu.gear"].HasField("value"))
+        self.assertEqual(by_name["vcu.gear"].item, "D")
+        self.assertFalse(by_name["vcu.speed"].HasField("item"))
+        self.assertEqual(by_name["vcu.speed"].value.i, 42)
+        self.assertTrue(by_name["vcu.ok"].value.b)
+        self.assertEqual(by_name["vcu.gain"].value.d, 1.5)
+
+        out = subprocess.run(
+            [
+                sys.executable, "-m", "vehicle_sil_control", "--server", address,
+                "set", "Vcu", "vcu.gear=D", "vcu.flag=true", "vcu.count=7", "vcu.gain=2.5", "--wait", "none",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(received), 2)
+        cli_by_name = {w.name: w for w in received[1].writes}
+        self.assertTrue(cli_by_name["vcu.gear"].HasField("item"))
+        self.assertFalse(cli_by_name["vcu.gear"].HasField("value"))
+        self.assertEqual(cli_by_name["vcu.gear"].item, "D")
+        self.assertTrue(cli_by_name["vcu.flag"].value.b)
+        self.assertEqual(cli_by_name["vcu.count"].value.i, 7)
+        self.assertEqual(cli_by_name["vcu.gain"].value.d, 2.5)
+
     def test_cli_numeric_value_error_subprocess(self):
         env = dict(os.environ)
         for args, expected in (
-            (["set", "Engine", "engine.mode=drive"], "show Engine"),
+            (["set", "Engine", "engine.throttle=nan"], "non-finite"),
+            (["set", "Engine", "engine.throttle=inf"], "non-finite"),
+            (["set", "Engine", "engine.throttle=-inf"], "non-finite"),
+            (["set", "Engine", "engine.throttle=1e999"], "non-finite"),
+            (["set", "Engine", "engine.count=99999999999999999999999999"], "64-bit"),
             (["speed", "fast"], "'max'"),
         ):
             out = subprocess.run(
@@ -387,7 +447,7 @@ class ConversionTest(unittest.TestCase):
                 text=True,
                 timeout=30,
             )
-            self.assertNotEqual(out.returncode, 0, (args, out.stdout, out.stderr))
+            self.assertEqual(out.returncode, 2, (args, out.stdout, out.stderr))
             self.assertIn("error:", out.stderr)
             self.assertIn(expected, out.stderr)
             self.assertNotIn("Traceback", out.stderr)

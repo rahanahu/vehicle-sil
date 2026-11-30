@@ -80,7 +80,7 @@
         "properties": {
           "name": {
             "$ref": "#/definitions/name",
-            "description": "The participant's name, on one line, not starting with '-'. An ecu_main executable gets it with --name. SimulationController is taken (the launcher's controller).",
+            "description": "The participant's name, on one line, not starting with '-', and containing no '.'. An ecu_main executable gets it with --name. SimulationController is taken (the launcher's controller).",
             "examples": ["Engine"]
           },
           "command": {

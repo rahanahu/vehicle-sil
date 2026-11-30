@@ -285,15 +285,20 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
                               (b'{"writes": {"Engine": {"engine.nothing": 1}}}', "unknown-variable"),
                               (b'{"writes": {"Nobody": {"x": 1}}}', "unknown-variable"),
                               (b'{"writes": {"Engine": {"engine.mode": "sideways"}}}', "invalid-field"),
+                              (b'{"writes": {"Engine": {"engine.mode": "sideways"}, "Body": {"body.demand": 5}}}', "invalid-field"),
                               (b'{"writes": {"Engine": {"engine.demand": 1}}, "at_ms": -5}', "invalid-field"),
                               (b'[1]', "invalid-json"), (b'{"writes"', "invalid-json")):
                 # with the run's id and instance in front: the target is the right one, what follows is wrong
                 status, body = await c.post("api/write", raw=raw.replace(b'{"writes"', b'{"run_id": "%s", "instance": "%s", "writes"' % (sid, inst)))
                 assert (status, body["error"]["code"]) == (400, code), raw[:60]
                 assert len(body["error"]["message"]) < 400
-            # None of them became an operation; and the checks of every API hold here too.
+            # None of them became an operation (all-or-nothing across peers); and the checks of every API hold here too.
             _, body = await c.get("api/session")
             assert body["session"]["variables"]["operations"] == []
+            # Valid enum item names pass pre-validation and forward as PeerWrite.item to the Hub.
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "on"}}})
+            assert status == 200
+            await ws.until(is_operation(body["operation"], "queued"))
             ok = {**target, "writes": {"Engine": {"engine.demand": 1}}}
             assert (await c.post("api/write", ok, token="wrong"))[0] == 401
             assert (await c.post("api/write", ok, origin="http://evil.example"))[0] == 403

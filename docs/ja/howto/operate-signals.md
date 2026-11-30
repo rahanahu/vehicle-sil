@@ -264,6 +264,7 @@ CLI のほかのコマンドは、次のとおりです。
 | すること | コマンド（`uv run python -m vehicle_sil_control` の後） |
 |---|---|
 | 時刻を指定して書き込む | `set Engine engine.throttle=50 --at-ms 600` |
+| 列挙変数を項目名で書き込む | `set Body body.gear=drive`（Python: `c.write({"Body": {"body.gear": "drive"}})`） |
 | 一時停止する | `pause`（`--wait` を付けると、一時停止するまで待つ） |
 | 指定した時刻まで進めて一時停止する | `run-until 700` |
 | 速度を変える | `speed 1`（実時間と同じ速度）、`speed max`（最速） |

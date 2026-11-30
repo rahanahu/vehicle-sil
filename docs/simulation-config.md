@@ -133,7 +133,7 @@ For the steps to let participants join from other computers, see the guide [Run 
 
 To migrate from format 1, set `vehicle_sil_simulation: 2`, move `stop_at_ms` and `speed` to run arguments or the request file, and move `late_tolerance_ms` to the request file. Move `start_timeout_ms` and `stop_timeout_ms` to the host options `--participant-start-timeout-ms` and `--participant-stop-timeout-ms`.
 
-**`participants[].name`**: The name must not be empty, must fit on one line (no control characters) and must not start with `-`. `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
+**`participants[].name`**: The name must not be empty, must fit on one line (no control characters), must not start with `-`, and must not contain `.` (scenarios and tools split `<participant>.<variable>` at the first `.`; use `_` or `-` instead). `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
 
 **`participants[].command`**: If there are no arguments, a single string is enough. The string is not split at spaces. `command` may be omitted only when `manual: true` and `describe: false` (for example, an external SIL Kit participant started on another computer); an empty `command: []` or `command: ""` is still an error.
 

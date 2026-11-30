@@ -13,17 +13,29 @@ import sys
 from .client import Control, ControlError, EventInfo, Operation, Peer, Values, ms
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
 def _parse_value(text: str):
     lowered = text.lower()
     if lowered in ("true", "false"):
         return lowered == "true"
     try:
-        return int(text, 0)
+        value = int(text, 0)
     except ValueError:
-        value = float(text)
-        if not math.isfinite(value):
-            raise ValueError(f"non-finite value: {text!r}") from None
+        pass
+    else:
+        if not (_INT64_MIN <= value <= _INT64_MAX):
+            raise ValueError(f"integer value out of 64-bit range: {text!r}")
         return value
+    try:
+        value = float(text)
+    except ValueError:
+        return text
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite value: {text!r}")
+    return value
 
 
 def _parse_ms(value: float, label: str) -> int:
@@ -133,12 +145,8 @@ def main(argv=None) -> int:
                         parser.error(f"expected NAME=VALUE, got {a}")
                     try:
                         variables[name] = _parse_value(text)
-                    except ValueError:
-                        print(
-                            f"error: invalid value {text!r} for {name}: expected a finite number or true/false "
-                            f"(enum values are written numerically; run `show {args.peer}` to list items)",
-                            file=sys.stderr,
-                        )
+                    except ValueError as e:
+                        print(f"error: invalid value {text!r} for {name}: {e}", file=sys.stderr)
                         return 2
                 at = None if args.at_ms is None else _parse_ms(args.at_ms, "--at-ms")
                 seq = c.write({args.peer: variables}, at=at, late="apply_next" if args.apply_late else "reject")
