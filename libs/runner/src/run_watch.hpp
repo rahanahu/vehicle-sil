@@ -33,6 +33,13 @@ struct ScenarioWatchWait
 [[nodiscard]] std::optional<ScenarioWatchWait::State> wait_scenario_watch(
     const ScenarioWatchWait& wait, std::chrono::milliseconds timeout);
 
+/// How a simulation that a participant failed ended, for the refusals of the time commands from
+/// then on (TimeCommands::detach()): "it was aborted because participant 'Bms' failed: " and why,
+/// as `end` and the participant's ParticipantRun know it now: its process ended by itself ("its
+/// process exited with code 1"), else what the controller saw (OutcomeEnd::failure_reason), else
+/// nothing more.
+[[nodiscard]] std::string failure_clause(const OutcomeEnd& end, const std::vector<ParticipantRun>& participants);
+
 /// Watches the simulation from its start to its end (watch()), then settles what is known when it
 /// is over (settle(), which the run calls right after).
 ///

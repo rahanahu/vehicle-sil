@@ -37,6 +37,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -2256,6 +2257,34 @@ TEST_CASE(why_a_run_ended_is_decided_by_the_setup_then_by_what_asked_first_then_
     check_text(vehicle_sil::runner::end_reason_name(EndReason::Interrupted), "interrupted");
     check_text(vehicle_sil::runner::end_reason_name(EndReason::Failed), "failed");
     check_text(vehicle_sil::runner::end_reason_name(EndReason::SetupFailed), "setup_failed");
+}
+
+TEST_CASE(the_end_of_a_failed_simulation_says_who_failed_and_why_as_far_as_it_is_known)
+{
+    using vehicle_sil::runner::detail::failure_clause;
+    OutcomeEnd end;
+    end.failed_participant = "Bms";
+    std::vector<ParticipantRun> participants(2);
+    participants[0].name = "Vcu";
+    participants[1].name = "Bms";
+    // Only who (a bridge whose link stayed down, for one).
+    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed");
+    // What the controller saw.
+    end.failure_reason = "left the simulation (state Error): it failed or lost its connection; see its log for the cause";
+    check_text(failure_clause(end, participants),
+               "it was aborted because participant 'Bms' failed: it left the simulation (state Error): it failed or lost "
+               "its connection; see its log for the cause");
+    // Its process ended by itself: how, as the finding participant-failed says it.
+    participants[1].ending = Ending::Exited;
+    participants[1].exit = ExitStatus{1, std::nullopt};
+    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed: its process exited with code 1");
+    participants[1].exit = ExitStatus{0, SIGABRT};
+    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed: its process was ended by signal SIGABRT");
+    // The exit of a process that the launcher ended is not why it failed.
+    participants[1].ending = Ending::Killed;
+    check_text(failure_clause(end, participants),
+               "it was aborted because participant 'Bms' failed: it left the simulation (state Error): it failed or lost "
+               "its connection; see its log for the cause");
 }
 
 TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_runs)

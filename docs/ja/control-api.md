@@ -99,7 +99,8 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 |---|---|
 | 待っている呼び出し（`Watch`、`WaitOperation`、`WaitPaused`） | サーバーを閉じる時点で終わります（`Watch` はストリームの終わり、`WaitPaused` は `FAILED_PRECONDITION` か `CANCELLED`）。 |
 | クライアントが接続したままのとき | ランチャーはクライアントを待たないので、終了は遅れません。 |
-| シミュレーションが終わってからサーバーを閉じるまでの間 | 終わった時点の値を読めます。 |
+| シミュレーションが終わってからサーバーを閉じるまでの間 | 終わった時点の値を読めます。時間の呼び出し（`Pause`、`Resume`、`RunUntil`、`Step`、`SetSpeed`、`Stop`）は、`FAILED_PRECONDITION` と理由 `not-running` で断られ、そのメッセージがシミュレーションの終わり方を言います。例: `the simulation is not running: it was aborted because participant 'Bms' failed: its process exited with code 1; step works from the start of the run until the simulation ends`。 |
+| サーバーを閉じた後 | 呼び出しは `UNAVAILABLE` で失敗します。実行の終わり方は、その結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。 |
 
 ### 宛先の実行
 
@@ -940,7 +941,7 @@ python -m vehicle_sil_control stop
 | 値の購読 | 最新値です（読む前に来た新しい値で置き換えます）。 |
 
 - 速度を指定して遅れたときは、遅れた分だけ後ろにずれたまま、指定の速度で進みます（[internals/virtual-time.md](../internals/virtual-time.md#how-lateness-is-measured) の「How lateness is measured」）。
-- participant の失敗は、実行の結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。実行が開いている間は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）にも出ます（[シミュレーションの状態](#シミュレーションの状態watchsimulationtrue)）。
+- participant の失敗は、実行の結果（`Launch.wait()`、`RunHandle.wait()`）で読みます。実行が開いている間は、シミュレーションの状態（`watch(simulation=True)` の `failed_participant` と `failure_reason`）にも出ます（[シミュレーションの状態](#シミュレーションの状態watchsimulationtrue)）。シミュレーションが終わった後、`not-running` で断られた時間の呼び出しも、どの participant がなぜ失敗したかを言います。ただし、それは実行の終わりのすぐ後にサーバーを閉じるまでです（[実行が終わるとき](#実行が終わるとき)）。
 - CAN / J1939 の生フレームを取りこぼしなく記録するには、`ecu_main` の ECU では `spy::Scope::on_frame` または `ecu.can().on_frame()` を使います（同一プロセス内で `Peer` や `LocalBench` を直接使う場合は `Peer::tap()` / `TapPort` も利用できますが、`Ecu` からは呼べません）。SIL Kit の `TraceSinks` は CAN ではそのまま使えません。同梱の `PcapFile` / `PcapPipe` は Ethernet 専用で CAN フレームに対して例外を投げ、`Mdf4File` には vehicle-sil に同梱されていない Vector 外部拡張 `SilKitExtension_Mdf` が必要です。
 
 | 上限（Server の既定） | 値 |

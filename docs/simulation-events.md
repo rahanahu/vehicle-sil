@@ -270,7 +270,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 |---|---|
 | `not-set-up` | The launcher has not set up the simulation yet (`step`, `run_until`, `pause` with a time). Also: more than 256 commands arrived before the launcher had read the configuration file (see [When time commands are accepted](#when-time-commands-are-accepted)) |
 | `not-paused` | `step` while the simulation is not paused |
-| `not-running` | The simulation has ended, or did not start |
+| `not-running` | The simulation has ended, or did not start. Once a simulation that ran is over, the message says how it ended (who failed it and why, `--timeout-ms`, a stop, `stop_at_ms`) |
 | `scenario-running` | The run plays a scenario: a client cannot write variables until a successful `after_scenario: "pause"` handover (`handed_over: true`; it can move time, as stdin can) |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
 | `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |

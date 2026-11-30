@@ -68,6 +68,8 @@ struct TimeCommands::State
     SimulationController* controller = nullptr;
     std::int64_t step_ms = 1;
     bool detached = false;
+    /// How the simulation ended (detach()); set with `detached`, never after it.
+    std::string end{};
     /// The run plays a scenario (fixed).
     bool scenario = false;
     /// The scenario passed and handed over to manual control.
@@ -112,7 +114,7 @@ template <typename S> ControlSituation situation_of(const S& s)
     const ControlStage stage = s.detached ? ControlStage::Detached
                                : s.controller == nullptr ? ControlStage::SettingUp
                                                          : ControlStage::Attached;
-    return ControlSituation{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over};
+    return ControlSituation{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, s.end};
 }
 
 /// The facts of `s` now. Under its mutex; reads the gate unless `pre_read` supplies a snapshot
@@ -473,7 +475,7 @@ void TimeCommands::set_on_detach(std::function<void(const ControllerSnapshot& sn
     s.on_detach = std::move(f);
 }
 
-void TimeCommands::detach()
+void TimeCommands::detach(std::string end)
 {
     State& s = *state_;
     {
@@ -488,6 +490,12 @@ void TimeCommands::detach()
             s.controller->set_gate_observer({});
         }
         const bool was_detached = s.detached;
+        // How it ended, in the same step as `detached`: no refusal says that the simulation is
+        // not running without saying how it ended (the first detach() says it for good).
+        if (!was_detached)
+        {
+            s.end = std::move(end);
+        }
         s.controller = nullptr;
         s.detached = true;
         s.holding = false;

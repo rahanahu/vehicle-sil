@@ -99,7 +99,8 @@ When the run ends, whether normally, by a stop request, by `--timeout-ms` or by 
 |---|---|
 | Calls that are waiting (`Watch`, `WaitOperation`, `WaitPaused`) | End when the server closes (`Watch` with the end of its stream, `WaitPaused` with `FAILED_PRECONDITION` or `CANCELLED`). |
 | Clients that stay connected | The launcher does not wait for clients, so they do not delay its exit. |
-| Between the end of the simulation and the closing of the server | Clients can read the values as of the end. |
+| Between the end of the simulation and the closing of the server | Clients can read the values as of the end. A time call (`Pause`, `Resume`, `RunUntil`, `Step`, `SetSpeed`, `Stop`) is refused with `FAILED_PRECONDITION` and the reason `not-running`, and its message says how the simulation ended: for example `the simulation is not running: it was aborted because participant 'Bms' failed: its process exited with code 1; step works from the start of the run until the simulation ends`. |
+| After the server has closed | Calls fail with `UNAVAILABLE`. Read how the run ended from its result (`Launch.wait()`, `RunHandle.wait()`). |
 
 ### The run a call is for
 
@@ -940,7 +941,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Value subscriptions | Latest value only. A newer value that arrives before the client reads replaces the older one. |
 
 - When a run at a set speed falls behind, it keeps going at the set speed, shifted back by the lateness (see "How lateness is measured" in [internals/virtual-time.md](internals/virtual-time.md#how-lateness-is-measured)).
-- Read participant failures from the result of the run (`Launch.wait()`, `RunHandle.wait()`). While the run is open, the simulation state shows them too (`failed_participant` and `failure_reason` of `watch(simulation=True)`; see [Simulation state](#simulation-state-watchsimulationtrue)).
+- Read participant failures from the result of the run (`Launch.wait()`, `RunHandle.wait()`). While the run is open, the simulation state shows them too (`failed_participant` and `failure_reason` of `watch(simulation=True)`; see [Simulation state](#simulation-state-watchsimulationtrue)). Once the simulation is over, a time call that is refused with `not-running` says who failed and why, but only until the server closes, soon after the run ends (see [When the run ends](#when-the-run-ends)).
 - To record every raw CAN/J1939 frame without missing intermediate frames, use `spy::Scope::on_frame` or `ecu.can().on_frame()` in an `ecu_main` ECU (or `Peer::tap()` / `TapPort` when driving a `Peer` or `LocalBench` directly in-process; `TapPort` is not exposed on `Ecu`). Do not rely on SIL Kit `TraceSinks` for CAN: the bundled `PcapFile`/`PcapPipe` sinks are Ethernet-only and throw on CAN frames, and `Mdf4File` requires Vector's external `SilKitExtension_Mdf` extension, which is not bundled with vehicle-sil.
 
 | Limit (server default) | Value |

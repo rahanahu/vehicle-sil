@@ -293,6 +293,39 @@ TEST_CASE(control_rules_row_not_running_refuses_everything_once_detached_but_a_s
     CHECK(decide_command(s, Entry::Stdin, step).reason == "not-running");
 }
 
+TEST_CASE(control_rules_row_not_running_says_how_the_simulation_ended_when_it_is_known)
+{
+    ControlSituation s = situation(ControlStage::Detached, true);
+    s.end = "it was aborted because participant 'Bms' failed: its process exited with code 1";
+    for (const Entry entry : kEntries)
+    {
+        for (const Operation o : kTimeOperations)
+        {
+            const Command c = command(o);
+            check_refused(decide_command(s, entry, c), "not-running",
+                          "the simulation is not running: it was aborted because participant 'Bms' failed: its process "
+                          "exited with code 1; " +
+                              *c.name + " works from the start of the run until the simulation ends");
+        }
+    }
+    // The state's answer is the same (allowed() of the state event).
+    check_text(allowed(s, Entry::ControlServer, Operation::RunUntil).message,
+               "the simulation is not running: it was aborted because participant 'Bms' failed: its process exited with "
+               "code 1; run_until works from the start of the run until the simulation ends");
+    // What the row refuses and with which code does not depend on it.
+    for (const Entry entry : kEntries)
+    {
+        for (const Operation o : kAllOperations)
+        {
+            const Command c = command(o);
+            const Decision with = decide_command(s, entry, c);
+            const Decision without = decide_command(situation(ControlStage::Detached, true), entry, c);
+            CHECK(with.ok == without.ok);
+            check_text(with.reason, without.reason, "reason");
+        }
+    }
+}
+
 TEST_CASE(control_rules_row_not_a_time_command_refuses_other_names)
 {
     for (const ControlStage stage : {ControlStage::SettingUp, ControlStage::Attached})
@@ -954,6 +987,102 @@ TEST_CASE(time_commands_that_wait_are_refused_when_the_run_ends_without_a_time_l
     commands.set_time_lock(kNotOutside); // too late to change anything
     CHECK_EQ(told.all().size(), std::size_t{4});
     CHECK(!commands.apply(command(Operation::Pause), "stdin").accepted);
+}
+
+TEST_CASE(time_commands_say_how_the_simulation_ended_in_every_refusal_from_the_detach_on)
+{
+    const std::string end = "it was aborted because participant 'Bms' failed: its process exited with code 1";
+    const auto refused = [&end](const char* name) {
+        return "the simulation is not running: " + end + "; " + name +
+               " works from the start of the run until the simulation ends";
+    };
+    {
+        // A command that still waited for the time lock is refused with it too.
+        std::vector<std::string> messages;
+        TimeCommands commands(false, [&messages](const Command& c, std::string_view) { messages.push_back(c.message); });
+        CHECK(commands.apply(command(Operation::Pause), "stdin").pending);
+        CHECK(commands.apply(command(Operation::RunUntil), "control_server").pending);
+        commands.detach(end);
+        CHECK_EQ(messages.size(), std::size_t{2});
+        if (messages.size() >= 2)
+        {
+            check_text(messages[0], refused("pause"));
+            check_text(messages[1], refused("run_until"));
+        }
+        // The first detach() says it for good.
+        commands.detach("it ended");
+        commands.detach();
+        check_text(commands.apply(command(Operation::Resume), "control_server").message, refused("resume"));
+        check_text(commands.apply(command(Operation::RunUntil), "control_server").message, refused("run_until"));
+        check_text(commands.allowed(Operation::Step, Entry::Stdin).message, refused("step"));
+        commands.look([&end](const TimeFacts& facts) { check_text(facts.situation.end, end); });
+    }
+    // Set in the same step as the detachment, under the mutex: whatever other threads apply, ask
+    // or are told meanwhile, nothing says that the simulation is not running without saying how
+    // it ended.
+    for (int round = 0; round < 50; ++round)
+    {
+        std::mutex mutex;
+        std::vector<std::string> wrong;
+        const auto note = [&mutex, &wrong](std::string what) {
+            const std::lock_guard lock(mutex);
+            wrong.push_back(std::move(what));
+        };
+        TimeCommands commands;
+        commands.set_on_change([&end, &note](const TimeFacts& facts) {
+            if (facts.situation.stage == ControlStage::Detached && facts.situation.end != end)
+            {
+                note("a state: '" + facts.situation.end + "'");
+            }
+        });
+        commands.set_time_lock(kNotOutside);
+        std::atomic<int> going{0};
+        std::thread applier([&] {
+            ++going;
+            for (;;)
+            {
+                const Command c = commands.apply(command(Operation::Pause), "control_server");
+                if (!c.accepted)
+                {
+                    if (c.message != refused("pause"))
+                    {
+                        note("a command: " + c.message);
+                    }
+                    return;
+                }
+            }
+        });
+        std::thread asker([&] {
+            ++going;
+            for (;;)
+            {
+                const Allowed a = commands.allowed(Operation::Speed, Entry::Api);
+                if (!a.ok)
+                {
+                    if (a.message != refused("speed"))
+                    {
+                        note("an answer: " + a.message);
+                    }
+                    return;
+                }
+            }
+        });
+        while (going.load() < 2)
+        {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        commands.detach(end);
+        applier.join();
+        asker.join();
+        const std::lock_guard lock(mutex);
+        CHECK(wrong.empty());
+        const std::string what = "round " + std::to_string(round);
+        for (const std::string& w : wrong)
+        {
+            check_text(w, "", what.c_str());
+        }
+    }
 }
 
 TEST_CASE(time_commands_keep_a_limited_number_of_commands_for_the_time_lock)

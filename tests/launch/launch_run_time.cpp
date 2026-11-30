@@ -368,6 +368,33 @@ void run_until_stdin(const Options& o)
         require(!times.empty() && value_of(times.back(), "sim_ms") == where,
                 "the last time event is of the time the state says it stands at (" + where + "):\n" + (times.empty() ? "" : times.back()));
     }
+    // A participant fails and the launcher aborts the simulation while its process lingers:
+    // a run_until sent then is refused with not-running and names the failed participant and cause.
+    {
+        const fs::path aborted = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 2\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: Engine\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Brake\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"Engine", "throw-at-ms 200 linger-ms 1500"}});
+        Live run(o, aborted, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
+        run.wait_standing(0);
+        run.write("{\"command\":\"run_until\",\"at_ms\":1000,\"id\":8}\n");
+        run.wait_for({"\"command\":\"run_until\"", "\"accepted\":true,", "\"id\":8}"});
+        // Detached right after the abort, while Engine lingers for 1.5 s.
+        run.wait_for({"\"event\":\"state\"", "\"reason\":\"not-running\""});
+        run.write("{\"command\":\"run_until\",\"at_ms\":2000,\"id\":9}\n");
+        const std::string refused =
+            run.wait_for({"\"command\":\"run_until\"", "\"accepted\":false", "\"reason\":\"not-running\"", "\"id\":9"});
+        require(contains(refused, "the simulation is not running: it was aborted because participant 'Engine' failed: it"),
+                "run_until after abort names the failed participant and cause:\n" + refused);
+        const auto [ended, out] = run.finish();
+        require(ended && ended->code == 1, "aborted run: 1, not " + code_text(ended));
+    }
 }
 
 void state_on_arrival(const Options& o)

@@ -7,6 +7,7 @@
 
 #include <silkit/services/orchestration/string_utils.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iterator>
@@ -40,6 +41,23 @@ std::optional<ScenarioWatchWait::State> wait_scenario_watch(const ScenarioWatchW
         }
     }
     return wait.controller(std::chrono::milliseconds(0));
+}
+
+std::string failure_clause(const OutcomeEnd& end, const std::vector<ParticipantRun>& participants)
+{
+    std::string out = "it was aborted because participant '" + end.failed_participant + "' failed";
+    // As the finding participant-failed says it (run_assess.cpp): the exit first, if it is known.
+    const auto run = std::find_if(participants.begin(), participants.end(),
+                                  [&end](const ParticipantRun& p) { return p.name == end.failed_participant; });
+    if (run != participants.end() && run->exit && ended_by_itself(*run))
+    {
+        return out + ": its process " + exit_text(*run->exit);
+    }
+    if (!end.failure_reason.empty())
+    {
+        return out + ": it " + end.failure_reason;
+    }
+    return out;
 }
 
 std::string StandStill::look(std::int64_t now_ms, bool paused, std::optional<std::chrono::nanoseconds> overdue,
@@ -308,12 +326,10 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
     // hub's tap goes with it.
     outcome_.traffic = samples_.finish(outcome_.timing.sim_ms);
     notes_.note_time(controller, TimeNote::Last);
-    // No time command from here on: the simulation is over.
-    ctx_.commands.detach();
-    // The commands' threads (standard input, a control server) noted it; none is accepted any more.
-    outcome_.time_changed = ctx_.commands.first_time_change();
-    // An interrupt from here on comes while the launcher waits for the participants to end.
-    const int interrupts_at_end = ctx_.interrupts();
+    // How it ended: in the outcome, in the launcher's line, and in the clause that the refusals of
+    // the time commands give from now on. The line comes after the time commands have ended.
+    std::string line;
+    std::string clause;
     switch (watched.end)
     {
     case WatchEnd::Ended:
@@ -327,12 +343,19 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             outcome_.end.simulation = SimulationEnd::Ended;
             outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
         }
-        out_.say("the simulation ended");
+        line = "the simulation ended";
+        clause = outcome_.end.simulation == SimulationEnd::ReachedStopAt
+                     ? "it reached stop_at_ms (" + std::to_string(*ctx_.plan.stop_at_ms) + " ms) and ended"
+                 : outcome_.end.controller_state.empty()
+                     ? std::string("it ended")
+                     : "it ended in state " + outcome_.end.controller_state + " instead of shutting down";
         break;
     case WatchEnd::TimedOut:
         outcome_.end.simulation = SimulationEnd::Aborted;
         outcome_.end.timed_out = true;
-        out_.say("the simulation was aborted: it did not end within --timeout-ms");
+        line = "the simulation was aborted: it did not end within --timeout-ms";
+        clause = "it was aborted because it did not end within --timeout-ms (" +
+                 std::to_string(ctx_.plan.timeout->count()) + " ms)";
         break;
     case WatchEnd::Failed:
         outcome_.end.simulation = SimulationEnd::Aborted;
@@ -341,7 +364,8 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             outcome_.end.failed_participant = watched.failure->participant;
             outcome_.end.failure_reason = watched.failure->reason;
         }
-        out_.say("the simulation was aborted: participant '" + outcome_.end.failed_participant + "' failed");
+        line = "the simulation was aborted: participant '" + outcome_.end.failed_participant + "' failed";
+        clause = failure_clause(outcome_.end, outcome_.participants);
         break;
     case WatchEnd::Interrupted:
         if (forScenario)
@@ -352,8 +376,10 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             {
                 outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
             }
-            out_.say(scenario_.refused() ? "the scenario was not begun: the simulation was stopped before its first step"
-                                         : "the scenario is over: the simulation was stopped");
+            line = scenario_.refused() ? "the scenario was not begun: the simulation was stopped before its first step"
+                                       : "the scenario is over: the simulation was stopped";
+            clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
+                                         : "it was stopped because the scenario was over";
             break;
         }
         outcome_.end.simulation = SimulationEnd::Interrupted;
@@ -363,9 +389,17 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             // Stopped, but the simulation did not shut down: an error, as when the scenario's end stopped it.
             outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
         }
-        out_.say(outcome_.end.stop_text() + ": the simulation was stopped");
+        line = outcome_.end.stop_text() + ": the simulation was stopped";
+        clause = "it was " + outcome_.end.stop_text();
         break;
     }
+    // No time command from here on: the simulation is over, and their refusals say how it ended.
+    ctx_.commands.detach(clause);
+    // The commands' threads (standard input, a control server) noted it; none is accepted any more.
+    outcome_.time_changed = ctx_.commands.first_time_change();
+    // An interrupt from here on comes while the launcher waits for the participants to end.
+    const int interrupts_at_end = ctx_.interrupts();
+    out_.say(line);
     return interrupts_at_end;
 }
 

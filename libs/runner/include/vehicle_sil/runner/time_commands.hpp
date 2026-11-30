@@ -199,7 +199,12 @@ public:
     /// detail::attach_controller()); detach() runs before the controller goes: the commands are
     /// refused from then on (those that still wait for the time lock too, each with its event),
     /// a hold ends and wait_paused() returns.
-    void detach();
+    ///
+    /// `end`: how the simulation ended, as a clause for the refusals from then on (ControlSituation::end;
+    /// empty: not known). Set in the same step as the detachment, under this object's mutex, so
+    /// every refusal that says the simulation is not running says how it ended too. The first
+    /// call's is kept: a later detach() changes nothing.
+    void detach(std::string end = {});
     /// `f` is called in detach() with the controller's final ended snapshot (if one is attached),
     /// under this object's mutex, before it goes: the last look at it (short, must not wait).
     /// Set before the run.

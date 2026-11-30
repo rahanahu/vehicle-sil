@@ -937,6 +937,8 @@ In such a run, in every phase, `give_up` watches for a stop request (an interrup
 
 `TimeCommands::detach()` captures the final `ControllerSnapshot` (the last time counted the same way as the result's `sim_ms`, the participants and the participant that left) and passes it to the function set with `set_on_detach()` before detaching the controller. `LaunchTimeControl` stores that snapshot, and `GetTime` after detachment returns those values.
 
+`RunWatch::settle()` passes `detach()` how the simulation ended (a clause such as `it was aborted because participant 'Bms' failed: its process exited with code 1`). `detach()` sets it in the same step as `detached`, under the `TimeCommands` mutex, and keeps the first one. The rules (`ControlSituation::end`) put it into the message of every `not-running` refusal from then on, so no refusal and no `state` says that the simulation is not running without saying how it ended. It adds no lock and no call under the mutex.
+
 ### How it ends
 
 - The launcher does not wait for clients.
