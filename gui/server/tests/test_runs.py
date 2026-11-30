@@ -319,6 +319,39 @@ def test_the_intent_goes_to_the_launcher_in_a_request_file_that_is_removed_after
         run_async(main, gui)
 
 
+def test_default_speed_is_real_time_when_omitted_and_exposed_in_app(tmp_path: Path) -> None:
+    """Omitting speed on POST api/run runs at real time (1), exposed in GET api/app limits.speed_default;
+    an explicit speed such as 'max' overrides it, while POST api/check does not inject a default."""
+    seen = tmp_path / "seen"
+    seen.mkdir()
+
+    def made() -> list[dict]:
+        return [json.loads(f.read_text()) for f in sorted(seen.iterdir(), key=lambda f: int(f.stem))]
+
+    async def main(c: Client) -> None:
+        status, app = await c.get("api/app")
+        assert status == 200 and app["limits"]["speed_default"] == 1, app
+
+        # Start without speed -> server fills speed=1 (real time) in request file and session
+        got = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
+        end = got[-1]["session"]
+        assert end["result"]["result"] == "passed"
+        assert end["speed"] == 1
+        assert end["intent"]["speed"] == 1
+        assert json.loads(made()[-1]["text"]) == {"vehicle_sil_run_request": 1, "speed": 1, "stop_at_ms": 1000}
+
+        # Explicit speed: "max" overrides the GUI server default
+        got_max = await run_to_end(c, {"file": "simulation.yaml", "speed": "max", "stop_at_ms": 1000})
+        end_max = got_max[-1]["session"]
+        assert end_max["result"]["result"] == "passed"
+        assert end_max["speed"] == "max"
+        assert end_max["intent"]["speed"] == "max"
+        assert json.loads(made()[-1]["text"]) == {"vehicle_sil_run_request": 1, "speed": "max", "stop_at_ms": 1000}
+
+    with gui_server(tmp_path, env={"REPLAY_SEEN_REQUESTS": str(seen)}) as gui:
+        run_async(main, gui)
+
+
 @pytest.mark.skipif(not POSIX, reason="file modes")
 def test_the_launchers_words_do_not_name_the_temporary_request_file(tmp_path: Path) -> None:
     """The launcher says where in its request file a value is wrong, naming the file that this server made: the
@@ -1061,6 +1094,7 @@ def test_multicase_check_usage_and_subdirectory_intent_rerun_http(tmp_path: Path
             "case": "idle",
             "params": {"mode": "sport"},
             "stop_at_ms": 1000,
+            "speed": 1,
         }
 
         # 4. Re-run directly from GET /api/session intent

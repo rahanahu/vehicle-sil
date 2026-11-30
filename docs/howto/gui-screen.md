@@ -162,7 +162,7 @@ The parts of this page:
 | Element | What it shows or does |
 |---|---|
 | `<vsil-status>` | The connection, the run, the virtual time and the one problem to tell you now (such as a refused start) |
-| `<vsil-run-controls>` | **Start** and **Stop**. **Start** runs the file of the last run (at first, the configuration file that you gave the server at startup). Unless the page chooses a speed, the run goes as fast as possible (see below). |
+| `<vsil-run-controls>` | **Start** and **Stop**. **Start** runs the file of the last run (at first, the configuration file that you gave the server at startup). Unless the page chooses a speed, the run goes at real time (see below). |
 | `<vsil-value variable="...">` | The value with its unit. When it is not a live value, a sentence says why (no run yet, paused, stale, the run has ended). |
 
 Attributes of `<vsil-value>` that this page does not use:
@@ -174,7 +174,7 @@ Attributes of `<vsil-value>` that this page does not use:
 
 All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements); the template uses most of them (a slider, a button that writes a value, a lamp, time controls, and scenario/case controls such as `<vsil-scenario-select>`, `<vsil-case-select>`, and `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update `pageIntent` (`pageIntent.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`.
 
-`<vsil-run-controls>` sends a speed only when the page has chosen one, so its **Start** runs at the launcher's default speed: as fast as possible. The sample screens start at real time instead. To start at real time, call `pageIntent.update({ speed: 1 })` from a script of your own (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`), or set `speed` in the part's `intent` property. `<vsil-time-controls>` changes the speed of a run that has started.
+`<vsil-run-controls>` sends a speed only when the page has chosen one. Without it the GUI server starts the run at real time: a run that the GUI starts goes at real time by default, and one that the command line or Python starts goes as fast as possible. To start faster, call `pageIntent.update({ speed: 'max' })` from a script of your own (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`), or set `speed` in the part's `intent` property. `<vsil-time-controls>` shows the speed of the next run before **Start** (the page's choice, else the server's default) and lets you change it; once the run has started, it changes the speed of that run.
 
 The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for styling the parts; see its README). The parts have no look of their own: the template's `style.css` shows how to style what they mark with `data-*` attributes.
 

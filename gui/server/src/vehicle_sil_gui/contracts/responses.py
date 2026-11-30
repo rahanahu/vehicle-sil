@@ -53,6 +53,7 @@ class ServerLimits(ContractModel):
     check_timeout_s: StrictInt | FiniteFloat
     speed_min: FiniteFloat
     speed_max: FiniteFloat
+    speed_default: FiniteFloat
     step_ms_max: PosInt
     watches: PosInt
     watch_variables: PosInt
