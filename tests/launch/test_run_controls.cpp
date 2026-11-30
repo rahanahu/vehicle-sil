@@ -862,3 +862,52 @@ TEST_CASE(ended_control_server_survives_controls_destruction_after_start_and_end
         controls->time().detach();
     }
 }
+
+TEST_CASE(launch_time_control_reports_ended_only_after_detach)
+{
+    auto stops = std::make_unique<StopRequests>();
+    auto controls = std::make_unique<RunControls>(*stops);
+    controls->set_control_server(true);
+    controls->set_time_lock({});
+    vehicle_sil::launch::ControlHost host;
+    host.listen = "127.0.0.1:0";
+    std::shared_ptr<vehicle_sil::launch::ControlEndpoint> endpoint;
+    try
+    {
+        auto made = vehicle_sil::launch::detail::make_control_server_of_run(host, *controls);
+        CHECK(made.findings.empty() && made.server != nullptr);
+        endpoint = std::move(made.server);
+    }
+    catch (const std::invalid_argument& e)
+    {
+        CHECK(std::string(e.what()).find("this build has no control server") != std::string::npos);
+        return;
+    }
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    vehicle_sil::SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms};
+    vehicle_sil::SimulationController controller(options);
+    auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(
+        vehicle_sil::unit::coordinated_options("Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+    peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+    vehicle_sil::runner::detail::attach_controller(controls->time(), controller, 10, std::nullopt);
+    vehicle_sil::unit::start_together(controller, {peer.get()}, 30s);
+
+    // Abort the controller while TimeCommands is still Attached: LaunchTimeControl::state().ended
+    // must stay false until TimeCommands::detach() has recorded how the simulation ended.
+    controller.abort();
+    CHECK(controller.wait_until_finished(10s).has_value());
+    CHECK(!vehicle_sil::launch::detail::launch_time_ended_for_test(*endpoint));
+
+    controls->time().detach("it was aborted because participant 'Member' failed");
+    CHECK(vehicle_sil::launch::detail::launch_time_ended_for_test(*endpoint));
+
+    endpoint->end();
+    endpoint.reset();
+    static_cast<void>(peer->wait_until_finished(10s));
+    peer.reset();
+}

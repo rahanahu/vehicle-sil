@@ -390,6 +390,24 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     target.left_participant = [&controller] { return FailureCheck::left_participant(controller); };
     target.stop = [this, &controller, &forScenario, &stopping](std::string_view reason) {
         stopping = true;
+        std::string clause;
+        if (forScenario)
+        {
+            clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
+                                         : "it was stopped because the scenario was over";
+        }
+        else
+        {
+            if (outcome_.end.interrupted_by.empty())
+            {
+                ctx_.note_interrupt(outcome_.end);
+            }
+            clause = "it was " + outcome_.end.stop_text();
+        }
+        // End the time commands before stopping the controller so no waiting call sees the
+        // simulation over before the refusals say how it ended (settle()'s detach() then changes
+        // nothing).
+        ctx_.commands.detach(std::move(clause));
         controller.stop(!forScenario ? reason
                         : scenario_.refused() ? std::string_view("the scenario was not begun")
                                               : std::string_view("the scenario is over"));
@@ -467,7 +485,10 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
             break;
         }
         outcome_.end.simulation = SimulationEnd::Interrupted;
-        ctx_.note_interrupt(outcome_.end);
+        if (outcome_.end.interrupted_by.empty())
+        {
+            ctx_.note_interrupt(outcome_.end);
+        }
         if (watched.state != orch::ParticipantState::Shutdown)
         {
             // Stopped, but the simulation did not shut down: an error, as when the scenario's end stopped it.

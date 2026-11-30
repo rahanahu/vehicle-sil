@@ -51,6 +51,7 @@ public:
     std::optional<LeftParticipant> left;
     std::optional<SimTime> wait_paused_result;
     std::optional<std::pair<std::string, std::string>> wait_paused_refused;
+    std::function<void(ScriptedTime&)> after_wait_paused_once;
     std::string participants_fail; ///< not empty: participants() throws this
     mutable std::atomic<int> state_reads{0};
     mutable std::atomic<int> participant_reads{0};
@@ -80,7 +81,14 @@ public:
         {
             throw control_grpc::Refused(wait_paused_refused->first, wait_paused_refused->second);
         }
-        return wait_paused_result;
+        const auto result = wait_paused_result;
+        if (after_wait_paused_once)
+        {
+            auto hook = std::move(after_wait_paused_once);
+            after_wait_paused_once = nullptr;
+            hook(*this);
+        }
+        return result;
     }
     void stop(const std::string&) override {}
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override
@@ -801,4 +809,56 @@ TEST_CASE(control_server_get_time_and_waiting_slices_do_not_poll_monitor)
     }
     CHECK_EQ(time.participant_reads.load(), initial_participant_reads + 3);
     CHECK(server.simulation()->snapshot().state_of("Engine") == "Error");
+
+    // Slice-boundary TOCTOU: wait_paused(slice) returns nullopt right before detach() sets ended=true
+    // and Refused(not-running). ControlServiceImpl::WaitPaused sees state.ended, re-checks wait_paused(0),
+    // and surfaces FAILED_PRECONDITION + vehicle-sil-reason=not-running + end cause.
+    const std::string slice_ended_msg =
+        "the simulation is not running: it reached stop_at_ms (60 ms) and ended; "
+        "wait_paused works from the start of the run until the simulation ends";
+    time.change([&](ScriptedTime& t) {
+        t.view.ended = false;
+        t.view.paused = false;
+        t.wait_paused_result.reset();
+        t.wait_paused_refused.reset();
+        t.after_wait_paused_once = [slice_ended_msg](ScriptedTime& s) {
+            s.view.ended = true;
+            s.wait_paused_refused = std::make_pair(std::string("not-running"), slice_ended_msg);
+        };
+    });
+    {
+        grpc::ClientContext context;
+        v1::WaitPausedRequest request;
+        request.set_timeout_ms(500);
+        v1::TimeState reply;
+        const grpc::Status status = stub->WaitPaused(&context, request, &reply);
+        CHECK(status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(status.error_message() == slice_ended_msg);
+        const auto& trailing = context.GetServerTrailingMetadata();
+        const auto it = trailing.find("vehicle-sil-reason");
+        CHECK(it != trailing.end() && std::string(it->second.data(), it->second.size()) == "not-running");
+    }
+    CHECK_EQ(time.participant_reads.load(), initial_participant_reads + 4);
+
+    // Standalone TimeControl (e.g. time_control_of): wait_paused(0) returns nullopt without throwing
+    // Refused, so WaitPaused preserves its generic "the simulation has ended" message.
+    time.change([](ScriptedTime& t) {
+        t.view.ended = true;
+        t.view.paused = false;
+        t.wait_paused_result.reset();
+        t.wait_paused_refused.reset();
+        t.after_wait_paused_once = nullptr;
+    });
+    {
+        grpc::ClientContext context;
+        v1::WaitPausedRequest request;
+        request.set_timeout_ms(500);
+        v1::TimeState reply;
+        const grpc::Status status = stub->WaitPaused(&context, request, &reply);
+        CHECK(status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(status.error_message() == "the simulation has ended");
+        const auto& trailing = context.GetServerTrailingMetadata();
+        CHECK(trailing.find("vehicle-sil-reason") == trailing.end());
+    }
+    CHECK_EQ(time.participant_reads.load(), initial_participant_reads + 5);
 }

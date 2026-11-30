@@ -124,6 +124,8 @@ public:
         // Kept under TimeCommands' mutex too: a later look never loses to an earlier one.
         const auto stage = commands->inspect_time([&](const TimeView& view) {
             v = view;
+            // Not ended until TimeCommands::detach() has run and recorded how the simulation ended.
+            v.ended = false;
             const std::lock_guard lock(mutex_);
             last_view_ = v;
         });
@@ -382,6 +384,8 @@ public:
         }
     }
 
+    [[nodiscard]] TimeView time_state() const { return time_->state(); }
+
 private:
     std::mutex end_mutex_;
     control_grpc::ServerOptions options_;
@@ -539,6 +543,16 @@ ControlServerOfRun make_control_server_of_run(const ControlHost& asked, runner::
         out.findings.push_back(config::Finding{config::Severity::Error, "usage", refused.message, 0, "", ""});
     }
     return out;
+}
+
+bool launch_time_ended_for_test(const ControlEndpoint& endpoint)
+{
+    const auto* server = dynamic_cast<const Server*>(&endpoint);
+    if (server == nullptr)
+    {
+        throw std::invalid_argument("endpoint is not a launch control server");
+    }
+    return server->time_state().ended;
 }
 
 } // namespace detail
