@@ -24,6 +24,10 @@ from .runtime_protocol import HotDecision
 from .session import Limits, Session
 from .variables import AT_MS_MAX, Limits as VariableLimits
 
+# The speed of a run that the GUI protocol starts without one: real time. The launcher's own default (`max`) is for
+# the command line; this is the only place that decides the GUI's (it is also told to clients in `limits.speed_default`).
+SPEED_DEFAULT = 1
+
 
 @dataclass(frozen=True)
 class _ResolvedRun:
@@ -136,6 +140,7 @@ def build_app_payload(
         "variables": {"available": why_no_variables is None, "reason": why_no_variables},
         "limits": {"log_lines_per_source": limits.log_lines_per_source,
                    "check_timeout_s": check_timeout_s, "speed_min": SPEED_MIN, "speed_max": SPEED_MAX,
+                   "speed_default": SPEED_DEFAULT,
                    "step_ms_max": STEP_MS_MAX,
                    "watches": v.watches, "watch_variables": v.watch_variables,
                    "watch_period_ms_min": v.period_ms_min, "watch_period_ms_max": v.period_ms_max,

@@ -427,6 +427,7 @@ The launcher advances time; the GUI only passes commands and shows the results. 
 | During the run | The **Time** card | See the virtual time, the current speed, the actual speed and whether the run is paused; step (enter milliseconds) and change the speed. |
 | After the end | The **Result** card | See how time went (speed, virtual time, real time taken, actual speed, time paused, lateness when the speed was paced). |
 
+- A run that the GUI starts without a `speed` goes at real time (`1`); the launcher's own default (`max`) applies to the command line and to Python. The server tells the default in `limits.speed_default` of `api/app`.
 - The launcher's `time-commands`, `stdin-run-until`, `state`, `speed` and `start-paused` are required when the server starts, so the server does not check them per command.
 - In a run that is connected outside the simulation (a `role: bridge` participant in the file, or `connect` in the request of the run), the launcher refuses pause, step and a speed other than 1 with the reason `outside-real-time`, as it does on the command line (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)). The rule is the launcher's: the GUI server has none of its own and passes the answer on. `time_policy` (`"free"`) in the request lifts it, and the check's `time_lock` says whether the run keeps real time. The **Time** card shows the launcher's reason under pause and step, and the speeds other than **Real time** cannot be chosen (the card says that this run can go at real time only).
 - Whether each time control can be used, why not, and the range of a step and of the speed come from the client library's `controls` (see [gui/client/README.md](../gui/client/README.md) and "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" below); the screen has no rule of its own. A reason that the screen has words for appears in the screen's language; any other reason appears in the launcher's English sentence. A caution (the command is accepted, but something is worth knowing first, such as `outside-not-real-time`) appears in the same place.
@@ -475,7 +476,7 @@ On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`
 
 - **Precedence**: on the CLI, an explicit `--time-policy` (including `--time-policy realtime`) overrides `time_policy` in a `--request` file. When omitted in both (or omitted in GUI `Intent.time_policy`), the default is `realtime`.
 - **Under `realtime` (default)**: when connected outside (`connect` or an enabled `role: bridge` participant), speed is locked to `1` (real time). Omitting speed runs at `1` with note `outside-speed-set`; requesting any speed other than `1`, `start_paused: true`, or `after_scenario: 'pause'` fails check with error `outside-real-time`.
-- **Under `free`**: the time lock is lifted, so speed falls back to the normal non-locked default — explicit `speed` / `--speed`, otherwise the configuration default, otherwise **`max` (as fast as possible)**, not `1`. If you want real-time pacing while keeping pause/step available, set both `time_policy: 'free'` and `speed: 1` explicitly.
+- **Under `free`**: the time lock is lifted, so speed falls back to the normal non-locked default — explicit `speed` / `--speed`, otherwise the entry point's default (`1` real time from the GUI server; `max` as fast as possible from the CLI or Python). On the CLI or Python, set both `time_policy: 'free'` and `speed: 1` if you want real-time pacing with pause/step; from the GUI, pass `speed: 'max'` if you want fastest.
 
 ### Start paused
 
@@ -509,7 +510,7 @@ While the run is paced at a numeric speed (not as fast as possible), the screen 
 
 | Request | What it does |
 |---|---|
-| `speed` and `start_paused` of `POST api/run` | The launcher's `--speed` and `--start-paused` (returns `{instance, run_id}` Ack on success, or synchronous `422 check-failed` on check failure without clearing the prior run screen) |
+| `speed` and `start_paused` of `POST api/run` | The launcher's `--speed` and `--start-paused`. A run that starts without `speed` goes at real time (`1`): runs started from the GUI go at real time by default, runs started from the command line or Python at `max` (returns `{instance, run_id}` Ack on success, or synchronous `422 check-failed` on check failure without clearing the prior run screen) |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "pause"}` or `"resume"` | Pause, resume (returns `{run_id, command}` Ack) |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "step", "ms": <ms>}` | Step (only while paused; the launcher rounds up to a multiple of the time step; returns `{run_id, command}` Ack) |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "run_until", "at_ms": <ms>}` | Run until `at_ms` and pause (whether currently paused or running; returns `{run_id, command}` Ack) |

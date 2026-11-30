@@ -570,6 +570,44 @@ public:
         const std::size_t n = declared_ ? std::min(*declared_, schema.size()) : schema.size();
         return {schema.begin(), schema.begin() + static_cast<std::ptrdiff_t>(n)};
     }
+    /// variables() with the value each one had before the first step (`initial`). Before the first
+    /// step, each call refreshes the values from the getters so variables declared after an earlier
+    /// description are included; once the first step begins, the last pre-step snapshot is kept so
+    /// later descriptions (also from a step) say the same. If no description was made before the
+    /// first step, the values are unknown (null): the getters then return what the steps made of them.
+    [[nodiscard]] std::vector<control::VariableInfo> described_variables() const
+    {
+        auto out = variables();
+        if (agent_)
+        {
+            if (!begun_)
+            {
+                initial_ = agent_->read_values();
+            }
+            else if (!initial_)
+            {
+                initial_ = std::vector<std::optional<control::Value>>(out.size());
+            }
+            const auto& values = *initial_;
+            for (std::size_t i = 0; i < out.size() && i < values.size(); ++i)
+            {
+                out[i].initial = values[i];
+            }
+        }
+        else if (!out.empty())
+        {
+            // Only the built-in connection variable: its getter needs no agent of ours.
+            control::Agent described;
+            BusConnection unused;
+            unused.declare(described);
+            const auto values = described.read_values();
+            for (std::size_t i = 0; i < out.size() && i < values.size(); ++i)
+            {
+                out[i].initial = values[i];
+            }
+        }
+        return out;
+    }
     /// The implementation's completion function (control::Agent::bind_driver()) calls it before
     /// it registers variables of its own (a Peer's monitoring outputs), which variables() then
     /// leaves out.
@@ -592,6 +630,7 @@ public:
     /// Before the application of the step at `now`: applies the writes whose time has come.
     void begin(SimTime now)
     {
+        begun_ = true;
         connection_.begin_step(now);
         if (agent_)
         {
@@ -639,6 +678,9 @@ private:
     std::unique_ptr<control::Agent> agent_;
     /// end_declarations(): the number of the ECU's own variables.
     std::optional<std::size_t> declared_;
+    /// What the getters returned at the last description before the first step.
+    mutable std::optional<std::vector<std::optional<control::Value>>> initial_;
+    bool begun_ = false; ///< the first step has begun (begin())
     bool finished_ = false;
 };
 
@@ -717,7 +759,7 @@ private:
     out.name = std::move(name);
     out.step = step;
     out.networks = std::move(networks).networks();
-    out.variables = agent.variables();
+    out.variables = agent.described_variables();
     return out;
 }
 

@@ -28,6 +28,7 @@ from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
 from .run_sink import MAX_LINE, Run, _RunSink
 from .run_state import (
+    SPEED_DEFAULT,
     _ResolvedRun,
     build_app_payload,
     build_recording_for_run,
@@ -399,6 +400,7 @@ class RunManager:
         intent, disable, manual = await self._configs.build_intent(
             config, req, scenario, known_participants=known_participants, fetch_names=False,
         )
+        intent.setdefault("speed", SPEED_DEFAULT)
         return _ResolvedRun(
             config, scenario, intent, disable, manual, inspection.hot,
             known_networks, checked_stamp, checked_sha256,

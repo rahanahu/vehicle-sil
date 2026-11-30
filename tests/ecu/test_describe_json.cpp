@@ -93,16 +93,20 @@ TEST_CASE(full_description)
     d.networks.push_back({"ETH1", NetworkUse::Ethernet, {}, vehicle_sil::eth::MacAddress{{0x02, 0x00, 0x00, 0xAB, 0xCD, 0x01}}});
     d.networks.push_back({"ETH2", NetworkUse::Ethernet, {}});
     // A variable every ECU has ("builtin": true) and the ECU's own ("builtin": false).
-    d.variables.push_back(variable("ecu.connected", control::ValueType::Bool));
+    control::VariableInfo connected = variable("ecu.connected", control::ValueType::Bool);
+    connected.initial = true;
+    d.variables.push_back(connected);
     control::VariableInfo throttle = variable("engine.throttle");
     throttle.unit = "%";
     throttle.min = 0.0;
     throttle.max = 100.0;
     throttle.step = 0.1;
     throttle.description = "pedal";
+    throttle.initial = 12.5;
     d.variables.push_back(throttle);
     control::VariableInfo mode = variable("engine.mode", control::ValueType::Enum);
     mode.causality = control::Causality::Parameter;
+    mode.initial = std::int64_t{2};
     mode.min = -1.0;
     mode.max = 2.0;
     mode.items = {{"off", -1}, {"idle", 0}, {"run", 2}, {"far", (std::int64_t{1} << 60) + 1},
@@ -115,6 +119,7 @@ TEST_CASE(full_description)
     count.causality = control::Causality::Output;
     count.min = -9007199254740993.0; // not exact as a double: written as the double it is
     count.max = 1e300;
+    count.initial = std::int64_t{42};
     d.variables.push_back(count);
     d.features = {"map-network", "a \"later\" one"};
 
@@ -190,6 +195,7 @@ TEST_CASE(full_description)
       "max": null,
       "step": null,
       "description": "",
+      "initial": true,
       "items": [],
       "builtin": true
     },
@@ -202,6 +208,7 @@ TEST_CASE(full_description)
       "max": 100,
       "step": 0.1,
       "description": "pedal",
+      "initial": 12.5,
       "items": [],
       "builtin": false
     },
@@ -214,6 +221,7 @@ TEST_CASE(full_description)
       "max": 2,
       "step": null,
       "description": "",
+      "initial": 2,
       "items": [
         {
           "name": "off",
@@ -247,6 +255,7 @@ TEST_CASE(full_description)
       "max": null,
       "step": null,
       "description": "",
+      "initial": null,
       "items": [],
       "builtin": false
     },
@@ -259,6 +268,7 @@ TEST_CASE(full_description)
       "max": 1e+300,
       "step": null,
       "description": "",
+      "initial": 42,
       "items": [],
       "builtin": false
     }

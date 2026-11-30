@@ -1208,7 +1208,7 @@ passed: 0 errors, 1 warning, 1 note
 | `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
 | `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
 
-`check` には、参加者と通信路ごとの設定と、各実行ファイルが報告した内容（変数を含む `participants[]` と `networks[]`）が入りません。同じ設定ファイルの実行では毎回同じ内容になるためです。これらは、同じオプション（`--variant`、`--disable`、`--enable`、`--manual`、`--request`、`--connect`）を付けた `check --json` で得るか、`--events` や `serve` の実行のイベント `check`（照合の結果をすべて持つ）から読みます。各参加者がどう動いたかは、実行の結果の `participants[]` にあります。選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
+`check` には、参加者と通信路ごとの設定と、各実行ファイルが報告した内容（変数を含む `participants[]` と `networks[]`）が入りません。同じ設定ファイルの実行では毎回同じ内容になるためです。これらは、同じオプション（`--variant`、`--disable`、`--enable`、`--manual`、`--request`、`--connect`）を付けた `check --json` で得るか、`serve` のイベント `check`（照合の結果をすべて持つ）から読みます。各参加者がどう動いたかは、実行の結果の `participants[]` にあります。選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
 
 `simulation` の値:
 

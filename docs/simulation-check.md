@@ -487,7 +487,7 @@ Keys of each element of `participants[]`:
 
 **`reported`**: The keys are `vehicle_sil`, `name`, `step_ns` and `networks` (in the same form as the `--describe` JSON). The network names in it are the executable's names, before `network_names` is applied, and the addresses and NAMEs of the nodes are those in the executable's code, before `j1939_nodes` is applied. The variables are in `variables`, described next.
 
-**`variables`**: The names, types, ranges and units after the variable map (`variables` in the configuration file) is applied. They are what scenarios and the Control API see. Without a variable map, they are as the ECU reported them. Each element has the same form as `variables[]` of the `--describe` JSON (`name`, `type`, `causality`, `unit`, `min`, `max`, `step`, `description`, `items`, `builtin`; see "JSON format" in [ecu-executable.md](ecu-executable.md#json-format)). Use it to see which ECU has which variables before you run.
+**`variables`**: The names, types, ranges and units after the variable map (`variables` in the configuration file) is applied. They are what scenarios and the Control API see. Without a variable map, they are as the ECU reported them. Each element has the same form as `variables[]` of the `--describe` JSON (`name`, `type`, `causality`, `unit`, `min`, `max`, `step`, `description`, `initial`, `items`, `builtin`; see "JSON format" in [ecu-executable.md](ecu-executable.md#json-format)). `initial` is the value when the ECU's declarations ended (after the variable map's scale and offset), before its first step; the ECU may set another value at start-up, so the value at 0 ms can differ, and it is `null` if it could not be read. Use it to see which ECU has which variables before you run.
 
 | Value of `variables` | Meaning |
 |---|---|
@@ -620,6 +620,7 @@ participants:
           "max": null,
           "step": null,
           "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+          "initial": true,
           "items": [],
           "builtin": true
         },
@@ -632,6 +633,7 @@ participants:
           "max": 100,
           "step": null,
           "description": "accelerator pedal position",
+          "initial": 20,
           "items": [],
           "builtin": false
         },
@@ -644,6 +646,7 @@ participants:
           "max": null,
           "step": null,
           "description": "",
+          "initial": 0,
           "items": [],
           "builtin": false
         }

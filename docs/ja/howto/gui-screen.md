@@ -162,7 +162,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | 要素 | 見せるもの、すること |
 |---|---|
 | `<vsil-status>` | 接続、実行、仮想時間と、いま伝える問題 1 つ（断られた開始など） |
-| `<vsil-run-controls>` | 「Start」と「Stop」。「Start」は、最後の実行のファイル（最初は、サーバーの起動時に渡した設定ファイル）を実行します。ページが速さを選ばないと、実行は最速で進みます（下を参照）。 |
+| `<vsil-run-controls>` | 「Start」と「Stop」。「Start」は、最後の実行のファイル（最初は、サーバーの起動時に渡した設定ファイル）を実行します。ページが速さを選ばないと、実行は実時間で進みます（下を参照）。 |
 | `<vsil-value variable="...">` | 単位つきの値。生きている値でないときは、理由の文が出ます（まだ実行がない、一時停止、古い、実行が終わった）。 |
 
 このページで使っていない `<vsil-value>` の属性です。
@@ -174,7 +174,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 
 部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。テンプレートは、そのほとんど（スライダー、値を書き込むボタン、ランプ、時間の操作、`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>` などのシナリオ/ケース部品）を使っています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
 
-`<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。そのため、その「Start」はランチャーの既定の速さ、つまり最速で実行します。サンプルの画面は、これと違って等速で始めます。等速で始めるには、自分のスクリプトから `pageIntent.update({ speed: 1 })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。始まった実行の速さは `<vsil-time-controls>` で変えます。
+`<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。選ばないと、GUI サーバーが実時間で始めます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で最速です。もっと速く始めるには、自分のスクリプトから `pageIntent.update({ speed: 'max' })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。`<vsil-time-controls>` は、「Start」の前は次の実行の速さ（ページの選択、なければサーバーの既定）を表示して変えられます。始まった後は、その実行の速さを変えます。
 
 このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と部品の見た目の付け方の見本としてです。その README を見てください）。部品には自分の見た目がありません。`data-*` 属性が付いた部品の見た目の付け方は、テンプレートの `style.css` にあります。
 

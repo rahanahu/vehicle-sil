@@ -122,15 +122,16 @@ test.describe('forever.yaml with control server', () => {
     await expect(button('time', 'Pause')).toHaveAttribute('aria-disabled', 'true');
     await expect(button('run', 'Stop')).toHaveAttribute('aria-disabled', 'true');
     expect(await described(button('run', 'Stop'))).toMatch(/\w+/);
-    await expect(page.getByTestId('time').locator('select')).toHaveAttribute(
-      'aria-disabled',
-      'true',
-    );
+    // Before a run, the speed selector shows the server's default (real time) and can be changed for the next run
+    const speedSelect = page.getByTestId('time').locator('select');
+    await expect(speedSelect).toHaveAttribute('aria-disabled', 'false');
+    await expect(speedSelect).toHaveValue('1');
 
     await button('run', 'Start').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     expect(runs).toHaveLength(1);
     expect(runs[0]).not.toHaveProperty('scenario');
+    expect(runs[0]).not.toHaveProperty('speed');
     await expect(button('run', 'Start')).toHaveAttribute('aria-disabled', 'true');
     await expect(button('run', 'Start')).toHaveAttribute('data-reason', /.+/);
     await expect(button('run', 'Stop')).toHaveAttribute('aria-disabled', 'false');

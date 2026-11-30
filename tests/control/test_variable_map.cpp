@@ -203,6 +203,28 @@ TEST_CASE(a_negative_scale_swaps_the_ends_of_the_range)
     same(written(s, "x", 81.0), std::string("refused: x: 81 is out of range"));
 }
 
+TEST_CASE(a_variable_map_converts_initial_values)
+{
+    std::vector<VariableInfo> actual = executable();
+    actual[0].initial = std::int64_t{8005}; // rpm_x10 -> 800.5
+    actual[1].initial = 293.15;             // temp_k -> 20.0
+    actual[2].initial = std::int64_t{3};    // gear_raw -> enum 3
+    actual[4].initial = true;               // lamp -> bool true
+    // actual[5] (boost) has no initial (std::nullopt) -> stays nullopt after linear conversion
+    const MappedSchema s = MappedSchema::make(
+        actual, {linear("engine.speed", "rpm_x10", 0.1), linear("coolant.temperature", "temp_k", 1.0, -273.15),
+                 named("gear", "gear_raw", {{"P", 0}, {"D", 3}}), renamed("cabin.lamp", "lamp"),
+                 linear("boost.kpa", "boost", 100.0, 5.0)});
+    same(problems(s), std::string());
+    CHECK(seen(s, "engine.speed").initial.has_value());
+    CHECK(near(std::get<double>(*seen(s, "engine.speed").initial), 800.5));
+    CHECK(seen(s, "coolant.temperature").initial.has_value());
+    CHECK(near(std::get<double>(*seen(s, "coolant.temperature").initial), 20.0));
+    CHECK(seen(s, "gear").initial == Value{std::int64_t{3}});
+    CHECK(seen(s, "cabin.lamp").initial == Value{true});
+    CHECK(!seen(s, "boost.kpa").initial.has_value());
+}
+
 TEST_CASE(a_sample_is_converted_place_by_place)
 {
     const MappedSchema s = MappedSchema::make(

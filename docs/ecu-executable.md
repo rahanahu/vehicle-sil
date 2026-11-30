@@ -496,6 +496,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `variables[].min`, `max` | Range (both ends included). `null` if none |
 | `variables[].step` | Suggested increment for editing the value. `null` if none |
 | `variables[].description` | Description (`""` if none) |
+| `variables[].initial` | The value when the ECU's declarations ended, before the first step: a boolean, an integer (an `"enum"`: its `value`) or a number. The ECU may set another value in its first step or start-up, so the value at 0 ms can differ. `null` if it could not be read |
 | `variables[].items` | Array of the values of an `"enum"` (`name` and a 64-bit integer `value`). Empty for other types |
 | `variables[].builtin` | `true`: a variable that vehicle-sil gives every ECU (its name starts with `ecu.`; `ecu.connected`). `false`: a variable that the ECU declared |
 | `control` | How this executable exposes its variables to the simulation under `--registry-uri`. `null` if it does not (`--no-control`) |
@@ -553,6 +554,7 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
       "max": null,
       "step": null,
       "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+      "initial": true,
       "items": [],
       "builtin": true
     },
@@ -565,6 +567,7 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
       "max": 100,
       "step": null,
       "description": "accelerator pedal position",
+      "initial": 20,
       "items": [],
       "builtin": false
     },
@@ -577,6 +580,7 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
       "max": null,
       "step": null,
       "description": "",
+      "initial": 0,
       "items": [],
       "builtin": false
     }

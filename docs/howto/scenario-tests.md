@@ -164,6 +164,7 @@ The `variables` of Engine include this entry:
           "max": 100,
           "step": null,
           "description": "accelerator pedal position",
+          "initial": 20,
           "items": [],
           "builtin": false
         },
