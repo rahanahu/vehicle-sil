@@ -58,6 +58,31 @@ const char* causality_name(control::Causality causality)
     bad_value("control::Causality", static_cast<int>(causality));
 }
 
+namespace {
+
+/// "initial": a boolean, an integer (also an enum's value) or a number; null if it was not read.
+void write_initial(json::JsonWriter& w, const control::VariableInfo& variable)
+{
+    if (const auto* flag = variable.initial ? std::get_if<bool>(&*variable.initial) : nullptr)
+    {
+        w.boolean("initial", *flag);
+    }
+    else if (const auto* integer = variable.initial ? std::get_if<std::int64_t>(&*variable.initial) : nullptr)
+    {
+        w.integer("initial", *integer);
+    }
+    else if (const auto* number = variable.initial ? std::get_if<double>(&*variable.initial) : nullptr)
+    {
+        w.real("initial", *number);
+    }
+    else
+    {
+        w.null("initial");
+    }
+}
+
+} // namespace
+
 void write_variables(json::JsonWriter& w, std::string_view key, const std::vector<control::VariableInfo>& variables)
 {
     w.begin_array(key);
@@ -72,6 +97,7 @@ void write_variables(json::JsonWriter& w, std::string_view key, const std::vecto
         w.real("max", variable.max);
         w.real("step", variable.step);
         w.string("description", variable.description);
+        write_initial(w, variable);
         w.begin_array("items");
         for (const auto& item : variable.items)
         {

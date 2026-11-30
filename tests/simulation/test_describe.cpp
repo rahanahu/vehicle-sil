@@ -193,6 +193,71 @@ TEST_CASE(describe_works_from_a_step)
     check_text(seen.at(0), before, "from a step");
 }
 
+/// A variable that cannot be read yet, one that a step changes, and an enum.
+class Initials
+{
+public:
+    explicit Initials(Ecu& ecu)
+    {
+        ecu.output("g.broken", [this]() -> double {
+            if (!ready_)
+            {
+                throw std::runtime_error("not ready");
+            }
+            return 1.0;
+        });
+        ecu.output("h.counter", &counter_);
+        ecu.output_enum("i.state", [] { return 2; }, {{"two", 2}});
+        ecu.on_step([this](SimTime) {
+            ready_ = true;
+            counter_ += 7;
+        });
+    }
+
+private:
+    bool ready_ = false;
+    std::int32_t counter_ = 5;
+};
+
+TEST_CASE(describe_gives_the_initial_values_of_the_variables)
+{
+    // Full: a real, a bool, an enum and an integer, each as it was declared.
+    {
+        Simulation sim;
+        sim.add<Full>("Full", 5ms);
+        const EcuDescription d = sim.ecu("Full").describe();
+        CHECK(d.variables[0].initial == control::Value{true}); // ecu.connected
+        CHECK(d.variables[1].initial == control::Value{0.0});
+        CHECK(d.variables[2].initial == control::Value{false});
+        CHECK(d.variables[3].initial == control::Value{std::int64_t{0}}); // an enum: its value
+        CHECK(d.variables[4].initial == control::Value{std::int64_t{0}});
+        CHECK(to_json(d).find("\"initial\": 0,") != std::string::npos);
+    }
+    // A getter that throws gives null; the first description keeps its values for the later ones.
+    {
+        Simulation sim;
+        sim.add<Initials>("Initials", 5ms);
+        Ecu& ecu = sim.ecu("Initials");
+        const EcuDescription before = ecu.describe();
+        CHECK(!before.variables[1].initial);
+        CHECK(before.variables[2].initial == control::Value{std::int64_t{5}});
+        CHECK(before.variables[3].initial == control::Value{std::int64_t{2}});
+        CHECK(to_json(before).find("\"initial\": null,") != std::string::npos);
+        sim.run_for(20ms);
+        check_text(to_json(ecu.describe()), to_json(before), "after the run");
+    }
+    // No description before the first step: the values are unknown, not what the steps made of them.
+    {
+        Simulation sim;
+        sim.add<Full>("Full", 5ms);
+        sim.run_for(20ms);
+        for (const auto& variable : sim.ecu("Full").describe().variables)
+        {
+            CHECK(!variable.initial);
+        }
+    }
+}
+
 TEST_CASE(describe_leaves_the_declarations_open)
 {
     for (const bool silkit : {false, true})
@@ -354,6 +419,7 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
       "max": null,
       "step": null,
       "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+      "initial": true,
       "items": [],
       "builtin": true
     },
@@ -366,6 +432,7 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
       "max": null,
       "step": null,
       "description": "",
+      "initial": 1,
       "items": [],
       "builtin": false
     },
@@ -378,6 +445,7 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
       "max": null,
       "step": null,
       "description": "",
+      "initial": 0,
       "items": [],
       "builtin": false
     }
@@ -427,6 +495,7 @@ TEST_CASE(describe_gives_the_text_of_a_real_time_peer)
       "max": null,
       "step": null,
       "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+      "initial": true,
       "items": [],
       "builtin": true
     }

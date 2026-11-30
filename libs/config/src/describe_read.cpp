@@ -253,6 +253,23 @@ private:
         out.max = real(member(node, "max", at), at + ".max");
         out.step = real(member(node, "step", at), at + ".step");
         out.description = text(member(node, "description", at), at + ".description");
+        // Absent (an executable of an earlier vehicle-sil) or null: not read.
+        if (const auto initial = find(node, "initial"); initial != ryml::NONE && !is_null(initial))
+        {
+            switch (out.type)
+            {
+            case control::ValueType::Bool:
+                out.initial = boolean(initial, at + ".initial");
+                break;
+            case control::ValueType::Integer:
+            case control::ValueType::Enum:
+                out.initial = integer(initial, at + ".initial");
+                break;
+            case control::ValueType::Real:
+                out.initial = *real(initial, at + ".initial");
+                break;
+            }
+        }
         const auto items = member(node, "items", at);
         if (!tree_.is_seq(items))
         {
