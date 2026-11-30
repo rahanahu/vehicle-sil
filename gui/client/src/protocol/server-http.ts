@@ -45,6 +45,7 @@ export interface AppInfo {
   limits: {
     speed_min: number;
     speed_max: number;
+    speed_default: number;
     /** Upper limit of the ms of a step. */
     step_ms_max: number;
     /** Time limit of a check (s; `--check-timeout`). */
@@ -94,6 +95,7 @@ export const readAppInfo = (value: unknown): AppInfo => {
     limits: {
       speed_min: field(limits, lim, 'speed_min', number),
       speed_max: field(limits, lim, 'speed_max', number),
+      speed_default: field(limits, lim, 'speed_default', number),
       step_ms_max: field(limits, lim, 'step_ms_max', number),
       check_timeout_s: field(limits, lim, 'check_timeout_s', number),
       watch_period_ms_min: field(limits, lim, 'watch_period_ms_min', number),
@@ -259,6 +261,8 @@ export interface ScenarioFile {
   path: string;
   /** File name. */
   name: string;
+  /** The `name:` the scenario file gives itself, or null when it has none. */
+  title: string | null;
 }
 
 /** GET api/scenarios: the .yaml and .yml files in `scenarios` next to the configuration file. */
@@ -286,7 +290,11 @@ export const readScenarioList = (value: unknown): ScenarioList => {
       'scenarios',
       array((item, p) => {
         const g = object(item, p);
-        return { path: field(g, p, 'path', string), name: field(g, p, 'name', string) };
+        return {
+          path: field(g, p, 'path', string),
+          name: field(g, p, 'name', string),
+          title: field(g, p, 'title', nullable(string)),
+        };
       }),
     ),
     truncated: field(f, path, 'truncated', boolean),

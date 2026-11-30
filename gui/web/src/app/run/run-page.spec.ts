@@ -294,6 +294,24 @@ describe('RunPage', () => {
     expect(disabled(button(fixture, 'resume'))).toBe(true);
   });
 
+  it('does not start between a change of the settings and the answer of the check that follows, and says why', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+    // The check of the new settings is not sent yet (it waits CHECK_DELAY_MS), and the answer of
+    // the old settings must not start the run.
+    toggle(fixture, 'Dashboard');
+    TestBed.tick();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+    expect(text(fixture, 'blocked')).toBe('照合しています。');
+    const next = await checkRequest();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+    next.flush(response('check-passed'));
+    await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+  });
+
   it('checks once after quick switches, after the answer to the check before', async () => {
     const fixture = await openWithFiles();
     const first = await checkRequest();
@@ -538,6 +556,26 @@ describe('RunPage', () => {
     } finally {
       pageIntent.update({ connect: undefined });
     }
+  });
+
+  it('takes the initial speed from limits.speed_default of api/app rather than hardcoding 1', async () => {
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    const customApp = structuredClone(response('app')) as { limits: { speed_default: number } };
+    customApp.limits.speed_default = 2;
+    harness.http.expectOne('api/app').flush(customApp);
+    harness.http.expectOne('api/configs').flush(response('configs'));
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    const first = await checkRequest();
+    expect(first.request.body).toMatchObject({ file: 'bad-lines.yaml', speed: 2 });
+    first.flush(response('check-passed'));
+    await settle();
+    expect(fixture.nativeElement).toBeTruthy();
   });
 
   it('does not send a participant both left out and started by hand', async () => {

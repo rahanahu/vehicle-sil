@@ -97,7 +97,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/recording` | いまの（最後の）実行の、反映された書き込みをシナリオの YAML にしたもの: `{recording}`（実行がなければ `null`） | `recording.json` |
 | `GET api/timeline/<run_id>` | 時間の軸を記録した実行のファイル。ランチャーが書いたそのまま（オブジェクトで包まない） | — |
 
-- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s` などがあります。
+- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s` などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
@@ -123,7 +123,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 `speed`（`"max"`、数）と `start_paused`（`true`）は、選ぶときだけ書きます。選ばないときはフィールドを省きます。`null` は、どのフィールドでも断ります（400 `invalid-field`）。
 
 - `speed` の数の範囲は `limits.speed_min` から `limits.speed_max` までです（ランチャーと同じ）。
-- `speed` を省くと、外部接続による実時間固定が速度 1 を課す場合を除き、最速で実行します。
+- `speed` を省くと、実時間（`limits.speed_default`、`1`）で実行します。コマンドラインと Python から始める実行の既定は最速で、GUI の既定は実時間です。
 
 ### ネットワークを外につなぐ（`connect`、`time_policy`、`api/connections`）
 
@@ -688,7 +688,7 @@ participant ごとの `state` は次のとおりです。
 |---|---|
 | `directory` | そのディレクトリ（root からの相対） |
 | `found` | ディレクトリがあるか |
-| `scenarios` | `[{path, name, size}]`（`path` は root からの相対） |
+| `scenarios` | `[{path, name, title, size}]`（`path` は root からの相対。`title` はファイルがシナリオに付けた `name:`。なければ `null`） |
 
 - 一覧に入れないもの: `.` で始まる名前、サブディレクトリ、通常のファイルでないもの（シンボリックリンクを含む）、`:` や `\` を含む名前、255 文字を超える名前。
 - `scenarios` か、その上のディレクトリ（root の下）がシンボリックリンクなら、`found` は `false` です。

@@ -10,6 +10,7 @@
 
 #include "vehicle_sil/runner/command.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,6 +75,11 @@ struct ControlSituation
     bool time_free = false;
     /// The scenario passed and handed over to manual control: control-server writes unlock.
     bool handed_over = false;
+    /// The virtual time in ms, while the simulation stands still at it (paused, after the start);
+    /// empty while it runs or before the controller is there. A run_until to an earlier time is
+    /// refused only when this is set: while it runs, the time may pass the target before the
+    /// request arrives, which is no mistake.
+    std::optional<std::int64_t> standing_ms = std::nullopt;
     /// Once detached: how the simulation ended, as a clause for the message of not-running ("it was
     /// aborted because participant 'Bms' failed: its process exited with code 1";
     /// TimeCommands::detach()). Empty: not known (the message says that the simulation is over or

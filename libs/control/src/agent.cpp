@@ -600,6 +600,24 @@ void Agent::on_step_end(SimTime now)
     }
 }
 
+std::vector<std::optional<Value>> Agent::read_values() const
+{
+    std::vector<std::optional<Value>> out;
+    out.reserve(variables_.size());
+    for (const Variable& variable : variables_)
+    {
+        try
+        {
+            out.emplace_back(variable.get());
+        }
+        catch (...)
+        {
+            out.emplace_back(std::nullopt);
+        }
+    }
+    return out;
+}
+
 const Snapshot& Agent::sample(SimTime now)
 {
     auto& buffer = buffers_[back_];

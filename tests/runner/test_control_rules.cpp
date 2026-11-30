@@ -457,6 +457,31 @@ TEST_CASE(control_rules_rows_of_the_arguments_refuse_what_is_out_of_range_or_mis
     }
 }
 
+TEST_CASE(control_rules_run_until_before_the_time_it_stands_still_at_is_refused_only_while_standing_still)
+{
+    for (const Entry entry : kEntries)
+    {
+        ControlSituation standing = situation(ControlStage::Attached, true);
+        standing.standing_ms = 1000;
+        Command until = command(Operation::RunUntil);
+        until.at_ms = 500;
+        check_refused(decide_command(standing, entry, until), "out-of-range",
+                      "run_until 500 ms is before the current time 1000 ms, where the simulation stands still, and "
+                      "time does not go back: give a time of 1000 ms or later");
+        until.at_ms = 1000; // the same time: nothing to do, as before
+        CHECK(decide_command(standing, entry, until).ok);
+        until.at_ms = 1001;
+        CHECK(decide_command(standing, entry, until).ok);
+        // Running: the time may pass the target before the request arrives, which is no mistake.
+        until.at_ms = 500;
+        CHECK(decide_command(situation(ControlStage::Attached, false), entry, until).ok);
+        // Only run_until: a pause at a time keeps its meaning.
+        Command pause = command(Operation::Pause);
+        pause.at_ms = 500;
+        CHECK(decide_command(standing, entry, pause).ok);
+    }
+}
+
 TEST_CASE(control_rules_rows_not_set_up_and_not_paused_refuse_a_step_or_a_time_too_early)
 {
     for (const Entry entry : kEntries)

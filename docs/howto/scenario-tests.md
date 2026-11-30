@@ -164,6 +164,7 @@ The `variables` of Engine include this entry:
           "max": 100,
           "step": null,
           "description": "accelerator pedal position",
+          "initial": 20,
           "items": [],
           "builtin": false
         },
@@ -593,7 +594,7 @@ vehicle_sil_launch test simulation.variants.yaml my_tests/ --param speed=3000
 <!-- scenario guide: test simulation.variants.yaml my_tests/ --param speed=3000 -->
 ```text
 variant      scenario                       result
-full         my_tests/dashboard_speed.yaml  FAILED   line 7: expect Dashboard.dashboard.engine_speed near 3000 (tolerance 50) (within 600 ms): not true at any time within 600 ms (from 0 ms to 600 ms): at the end Dashboard.dashboard.engine_speed near 3000 (tolerance 50), but it was 1800 (its sample of 600 ms)
+full         my_tests/dashboard_speed.yaml  FAILED   line 7: expect Dashboard.dashboard.engine_speed near 3000 (tolerance 50) (wit...
 full         my_tests/response_time.yaml    passed
 full         my_tests/throttle_motion.yaml  passed
 full         my_tests/throttle_up.yaml      passed
@@ -602,6 +603,7 @@ engine_only  my_tests/response_time.yaml    passed   1 warning
 engine_only  my_tests/throttle_motion.yaml  passed   1 warning
 engine_only  my_tests/throttle_up.yaml      passed   1 warning
 
+full my_tests/dashboard_speed.yaml: line 7: expect Dashboard.dashboard.engine_speed near 3000 (tolerance 50) (within 600 ms): not true at any time within 600 ms (from 0 ms to 600 ms): at the end Dashboard.dashboard.engine_speed near 3000 (tolerance 50), but it was 1800 (its sample of 600 ms)
 to see a failed run in full, run it alone: vehicle_sil_launch run simulation.variants.yaml --speed max --variant full --scenario my_tests/dashboard_speed.yaml --param speed=3000
 
 FAILED: 8 runs, 6 passed, 1 failed, 1 skipped

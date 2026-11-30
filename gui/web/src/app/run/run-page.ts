@@ -280,11 +280,11 @@ export class RunPage {
     const session = this.session();
     return isRunActive(session) && !session!.result;
   });
-  /** 速度。前の実行のもの（なければ等速）から始める。 */
+  /** 速度。前の実行のもの（なければサーバーの既定）から始める。 */
   protected readonly speed = linkedSignal<Speed>(() => {
     const session = this.session();
     const carried = carriedFor(this.carried, session?.id ?? null);
-    return (carried ? carried.speed : session?.speed) ?? 1;
+    return (carried ? carried.speed : session?.speed) ?? this.speedRange().speed_default;
   });
   /** 速度の倍率の欄が範囲の外。 */
   protected readonly speedInvalid = signal(false);

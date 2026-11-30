@@ -59,6 +59,7 @@ import { ErrorSink, Readable, Writable } from './values';
 export const DEFAULT_LIMITS: AppInfo['limits'] = {
   speed_min: 0.000001,
   speed_max: 1000000,
+  speed_default: 1,
   step_ms_max: 1e12,
   check_timeout_s: 120,
   watch_period_ms_min: 20,

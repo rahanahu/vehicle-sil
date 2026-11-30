@@ -114,7 +114,16 @@ template <typename S> ControlSituation situation_of(const S& s)
     const ControlStage stage = s.detached ? ControlStage::Detached
                                : s.controller == nullptr ? ControlStage::SettingUp
                                                          : ControlStage::Attached;
-    return ControlSituation{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, s.end};
+    ControlSituation out{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, std::nullopt, s.end};
+    if (stage == ControlStage::Attached && s.controller != nullptr)
+    {
+        const TimeState t = s.controller->time_state();
+        if (t.paused)
+        {
+            out.standing_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
+        }
+    }
+    return out;
 }
 
 /// The facts of `s` now. Under its mutex; reads the gate unless `pre_read` supplies a snapshot

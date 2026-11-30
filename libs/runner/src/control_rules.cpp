@@ -115,6 +115,8 @@ struct Rule
 //   out-of-range (step)      all             step                               ms not 1..kMaxMillis
 //   missing-argument         all             run_until                          no at_ms
 //   out-of-range (time)      all             pause at a time, run_until         at_ms not 0..kMaxMillis
+//   out-of-range (past)      all             run_until                          at_ms before the time the simulation
+//                                                                               stands still at (not while it runs)
 //   not-set-up               all             step, pause at a time, run_until   setting up
 //   not-paused               all             step                               not paused
 //
@@ -131,7 +133,7 @@ struct Rule
 // scenario's writes and checks are by the virtual time alone, so where the time stands still and
 // how fast it goes changes neither its result nor its timeline (with every participant in the
 // time synchronization). The time lock refuses them in a run with a scenario as in any other.
-constexpr std::array<Rule, 10> kRules{{
+constexpr std::array<Rule, 11> kRules{{
     {reason::kScenarioRunning,
      [](const Query& q) {
          return q.entry == Entry::ControlServer && q.situation.scenario && !q.situation.handed_over &&
@@ -201,6 +203,17 @@ constexpr std::array<Rule, 10> kRules{{
      [](const Query& q) { return q.at_ms() != nullptr && !(*q.at_ms() >= 0 && *q.at_ms() <= config::kMaxMillis); },
      [](const Query& q) {
          return q.name_text() + " at a time needs a time from 0 to " + std::to_string(config::kMaxMillis) + " ms";
+     }},
+    {reason::kOutOfRange,
+     [](const Query& q) {
+         return q.is(Operation::RunUntil) && q.at_ms() != nullptr && q.situation.standing_ms &&
+                *q.at_ms() < *q.situation.standing_ms;
+     },
+     [](const Query& q) {
+         return "run_until " + std::to_string(*q.at_ms()) + " ms is before the current time " +
+                std::to_string(*q.situation.standing_ms) +
+                " ms, where the simulation stands still, and time does not go back: give a time of " +
+                std::to_string(*q.situation.standing_ms) + " ms or later";
      }},
     {reason::kNotSetUp,
      [](const Query& q) {
@@ -275,7 +288,7 @@ std::optional<Decision> always_refused(bool scenario, Entry entry, Operation ope
             // No lock, the lock, and the time left to the user (never both of the last two).
             for (const int outside : {0, 1, 2})
             {
-                Decision d = decide(ControlSituation{stage, paused, scenario, outside == 1, outside == 2}, entry,
+                Decision d = decide(ControlSituation{stage, paused, scenario, outside == 1, outside == 2, false, std::nullopt}, entry,
                                     operation, operation_name(operation), nullptr);
                 if (d.ok || (first && first->reason != d.reason))
                 {

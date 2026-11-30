@@ -110,6 +110,8 @@ You can also write a single address of this computer in `registry_uri`, as in `s
 
 Put the `Dashboard` executable on the launcher computer too: `check` and `run` run it with `--describe` to check the configuration file against it. (For an external non-`ecu_main` participant that runs only on another computer, set both `describe: false` and `manual: true`; `command` may then be omitted and no local executable is needed on the launcher computer.)
 
+To copy an ECU executable to the other computer, build it with a Release preset (for example `linux-gcc-release`). A Debug build carries debug information and is several times larger (64 to 77 MB per ECU in the repository's examples).
+
 Check the configuration file:
 
 ```sh

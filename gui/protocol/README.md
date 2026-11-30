@@ -97,7 +97,7 @@ Every `api/` request has these conditions:
 | `GET api/recording` | The applied writes of the current (last) run as scenario YAML: `{recording}` (`null` if there is no run) | `recording.json` |
 | `GET api/timeline/<run_id>` | The timeline file of a run with a recorded timeline, as the launcher wrote it (not wrapped in an object) | — |
 
-- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `step_ms_max`, and for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s` and others.
+- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, and for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s` and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
@@ -123,7 +123,7 @@ A participant in `manual` is passed to the launcher in its request file; the lau
 Send `speed` (`"max"` or a number) and `start_paused` (`true`) to choose them. Leave the field out to choose nothing: a `null` is refused (400 `invalid-field`), as for every field.
 
 - A numeric `speed` must be from `limits.speed_min` to `limits.speed_max` (the same as the launcher).
-- Without `speed`, the run goes as fast as possible unless the external real-time lock sets speed 1.
+- Without `speed`, the run goes at real time (`limits.speed_default`, `1`). A run started from the command line or Python goes as fast as possible by default; the GUI's default is real time.
 
 ### Connecting a network outside (`connect`, `time_policy`, `api/connections`)
 
@@ -688,7 +688,7 @@ The API for using the launcher's `run --scenario` and `check --scenario` ([docs/
 |---|---|
 | `directory` | That directory (relative to the root) |
 | `found` | Whether the directory exists |
-| `scenarios` | `[{path, name, size}]` (`path` relative to the root) |
+| `scenarios` | `[{path, name, title, size}]` (`path` relative to the root; `title` is the `name:` the file gives the scenario, `null` when it has none) |
 
 - Not listed: names that start with `.`, subdirectories, anything that is not a regular file (including symbolic links), names that contain `:` or `\`, names longer than 255 characters.
 - If `scenarios` or a directory above it (under the root) is a symbolic link, `found` is `false`.

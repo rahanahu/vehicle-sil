@@ -1078,7 +1078,20 @@ TestReport test_file(const TestOptions& options)
         CheckOptions check;
         check.params_for_many = true;
         check.fastest_by_default = options.fastest_by_default;
-        RunReport result = run_file(one, options.observers, options.lent, options.limits, check);
+        // The full command line of each ECU ("starting X: /path/to/ecu --name ...") is long and the
+        // same in every run: `test` says only that it starts the participant. `run` prints it.
+        runner::RunObservers observers = options.observers;
+        if (options.observers.write_line)
+        {
+            const std::string starting = std::string(runner::detail::kLauncherTag) + "starting ";
+            observers.write_line = [inner = options.observers.write_line, starting](std::string_view line) {
+                const std::size_t colon = line.find(": ", starting.size());
+                inner(line.compare(0, starting.size(), starting) == 0 && colon != std::string_view::npos
+                          ? line.substr(0, colon)
+                          : line);
+            };
+        }
+        RunReport result = run_file(one, observers, options.lent, options.limits, check);
         if (result.check.usage)
         {
             // Of the command line, so of every run: nothing more is run.
@@ -1104,6 +1117,34 @@ TestReport test_file(const TestOptions& options)
     }
     return report;
 }
+
+namespace
+{
+/// The width of the right column of the table; a longer text is cut and shown whole below it.
+constexpr std::size_t kReasonColumnWidth = 80;
+/// How many failed runs get their command to run alone below the table.
+constexpr std::size_t kFailedRunsShown = 10;
+
+/// `text` cut to `width` bytes (without cutting a UTF-8 character), ending in "..." when cut.
+std::string cut_text(const std::string& text, std::size_t width)
+{
+    if (text.size() <= width)
+    {
+        return text;
+    }
+    std::size_t end = width - 3;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U)
+    {
+        --end;
+    }
+    return text.substr(0, end) + "...";
+}
+
+std::string run_label(const TestRun& run)
+{
+    return (run.variant.empty() ? "" : run.variant + " ") + run.scenario + (run.case_name.empty() ? "" : " " + run.case_name);
+}
+} // namespace
 
 std::string format_test_text(const TestReport& report)
 {
@@ -1137,16 +1178,32 @@ std::string format_test_text(const TestReport& report)
         rows.push_back(std::move(cells));
     };
     row("variant", "scenario", "case", "result", "");
-    const TestRun* failed = nullptr;
+    std::vector<const TestRun*> failed;
     for (const TestRun& run : report.runs)
     {
-        row(run.variant, run.scenario, run.case_name.empty() ? "-" : run.case_name, result_text(run.result), run.reason);
-        failed = failed == nullptr && run.result == TestRunResult::Failed ? &run : failed;
+        row(run.variant, run.scenario, run.case_name.empty() ? "-" : run.case_name, result_text(run.result),
+            cut_text(run.reason, kReasonColumnWidth));
+        if (run.result == TestRunResult::Failed)
+        {
+            failed.push_back(&run);
+        }
     }
     std::string out = detail::table_text(rows) + "\n";
-    if (failed != nullptr)
+    // Below the table, for each failed run: the whole error when the table cut it (always when
+    // several runs failed, to say which run the command is for), and the command to run it alone.
+    for (std::size_t i = 0; i < failed.size() && i < kFailedRunsShown; ++i)
     {
-        out += "to see a failed run in full, run it alone: " + run_alone(report, *failed) + "\n\n";
+        const TestRun& run = *failed[i];
+        if (failed.size() > 1 || run.reason.size() > kReasonColumnWidth)
+        {
+            out += run_label(run) + ": " + run.reason + "\n";
+        }
+        out += "to see a failed run in full, run it alone: " + run_alone(report, run) + "\n\n";
+    }
+    if (failed.size() > kFailedRunsShown)
+    {
+        out += "and " + std::to_string(failed.size() - kFailedRunsShown) +
+               " more failed runs: run each alone the same way (with its --variant, --scenario and --case)\n\n";
     }
     out += detail::findings_text(report.file, report.remarks());
     const auto count = [&report](TestRunResult which, const char* word, bool always) {

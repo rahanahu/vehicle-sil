@@ -436,6 +436,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 | 終了の後 | 「結果」のカード | 時間の進み方（速度、仮想時間、かかった実時間、実際の速度、一時停止していた時間、速度を合わせたときの遅れ）を見ます。 |
 
 - ランチャーの `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused` は起動時に必須として確かめるので、サーバーはコマンドごとには確かめません。
+- GUI が `speed` なしで始めた実行は実時間（`1`）で進みます。ランチャーの既定（`max`）はコマンドラインと Python のものです。サーバーは既定を `api/app` の `limits.speed_default` で伝えます。
 - シミュレーションの外につながる実行（ファイルに `role: bridge` の participant がいる、または実行の要求に `connect` がある）では、ランチャーが、一時停止、ステップ、1 以外の速さを、理由 `outside-real-time` で断ります。コマンドラインのときと同じです（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」）。これはランチャーの規則です。GUI サーバーは自分の規則を持たず、答えを中継します。要求の `time_policy`（`"free"`）がこれを外し、実行が実時間を守るかは、照合の `time_lock` が言います。「時刻」のカードは、一時停止とステップの下にランチャーの理由を出し、「等速」のほかの速さは選べません（カードが、この実行で選べる速さは等速だけだと言います）。
 - 時間の操作ごとの、使えるか、使えない理由、ステップと速さの範囲は、クライアントのライブラリの `controls` から来ます（[gui/client/README.ja.md](../../gui/client/README.ja.md) および下の「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」）。画面は自分の規則を持ちません。画面に言葉のある理由は画面の言語で、ほかの理由はランチャーの英語の文のままで出ます。注意（コマンドは受け付けるが、先に知っておくとよいこと。`outside-not-real-time` など）も同じ場所に出ます。
 - 途中から開いた画面や、別のタブも、同じ時間の状態を表示します（サーバーの要約に、最後の `time` と `command` のイベントがあるため）。
@@ -483,7 +484,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 - **優先順位**: CLI で明示した `--time-policy`（`--time-policy realtime` を明示した場合を含む）は、`--request` ファイル内の `time_policy` より優先されます。どちらにも指定がない場合（または GUI の `Intent.time_policy` を省略した場合）の既定は `realtime` です。
 - **`realtime`（既定）のとき**: 外部接続がある場合（`connect` または有効な `role: bridge`）、速度は `1`（実時間）に固定されます。速度を省略すると注記 `outside-speed-set` 付きで `1` で実行され、`1` 以外の速度・`start_paused: true`・`after_scenario: 'pause'` は照合エラー `outside-real-time` になります。
-- **`free` のとき**: 時間ロックが外れるため、速度は通常の非ロック時と同じ規則に従います — 明示した `speed` / `--speed`、なければ構成の既定、それもなければ `1` ではなく **`max`（最速）** になります。一時停止・ステップを許可しつつ等速で動かしたい場合は、`time_policy: 'free'` と `speed: 1` の両方を明示してください。
+- **`free` のとき**: 時間ロックが外れるため、速度は通常の非ロック時と同じ既定に従います — 明示した `speed` / `--speed`、なければ起動元の既定（GUI サーバーからは `1` の実時間、CLI と Python からは `max` の最速）。CLI・Python で一時停止やステップを許可しつつ実時間で動かしたい場合は `time_policy: 'free'` と `speed: 1` の両方を明示し、GUI から最速にしたい場合は `speed: 'max'` を渡してください。
 
 ### 止めた状態で始める
 
@@ -517,7 +518,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 | リクエスト | すること |
 |---|---|
-| `POST api/run` の `speed`、`start_paused` | ランチャーの `--speed`、`--start-paused`（成功時は `{instance, run_id}` の Ack を返し、照合失敗時は前の実行画面を消さずに同期で `422 check-failed` を返します） |
+| `POST api/run` の `speed`、`start_paused` | ランチャーの `--speed`、`--start-paused`。`speed` なしで始めた実行は実時間（`1`）で進みます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で `max` です（成功時は `{instance, run_id}` の Ack を返し、照合失敗時は前の実行画面を消さずに同期で `422 check-failed` を返します） |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "pause"}` または `"resume"` | 一時停止、再開（`{run_id, command}` の Ack を返す） |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "step", "ms": <ms>}` | ステップ実行（一時停止している間だけ。ランチャーがステップ幅の倍数に切り上げ、`{run_id, command}` の Ack を返す） |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "run_until", "at_ms": <ms>}` | `at_ms` まで進めて一時停止（一時停止中・実行中のどちらでも可。`{run_id, command}` の Ack を返す） |
@@ -533,7 +534,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 | 項目 | 内容 |
 |---|---|
-| 置き場所 | 設定ファイルの隣の `scenarios`（`simulation.yaml` なら同じディレクトリの `scenarios/`）直下の `.yaml` と `.yml` が一覧に出ます。`scenarios/templates/` などのサブディレクトリは除外されるため、再利用用のテンプレートファイルが選択欄に混ざりません。 |
+| 置き場所 | 設定ファイルの隣の `scenarios`（`simulation.yaml` なら同じディレクトリの `scenarios/`）直下の `.yaml` と `.yml` が一覧に出ます。`scenarios/templates/` などのサブディレクトリは除外されるため、再利用用のテンプレートファイルが選択欄に混ざりません。選択肢には、ファイル名に続けて、シナリオ自身の `name:`（あれば）も出るので、選ぶ前にシナリオを見分けられます。 |
 | バリアントとケース | 設定ファイルに `variants:` があると「バリアント」欄が、シナリオに `cases:` があると「ケース」欄が表示されます。選択中バリアントが `only:` の対象外となるケースは理由付きで選択不可になります。必須のバリアントやケースが未選択のときは、赤い誤り件数ではなく「バリアントを選んでください。」「シナリオのケースを選んでください。」と案内します。GUI の 1 回の実行は選んだ 1 ケースを実行します（`1 POST /api/run = 1 Session = 1 Timeline`）。全ケース一括実行は CLI の `vehicle_sil_launch test` を使います。 |
 | パラメータ | シナリオにパラメータやテンプレートの型定義（`params`・`param_meta`・`missing_params`）がある場合、「パラメータ」表に実効値・由来バッジ（`シナリオ`・`構成`・`バリアント`・`ケース`・`上書き`・`未指定（必須）`）・型に応じた入力欄（`values` は選択欄、`boolean` は選択、`integer`/`number` は数値、`string` は `"0123"` などを文字列のまま保持）と個別「戻す」・「すべてリセット」が表示されます。未指定の必須パラメータは強調表示されます。 |
 | 照合 | シナリオを選ぶと、選んだ `variant`・`case`・型付き `params` を含めてシナリオつきで照合（`check --scenario`）し、シナリオのエラーは元のファイルと行（テンプレート内の `file:line` や呼び出し履歴を含む）の付いた指摘として表示されます。 |

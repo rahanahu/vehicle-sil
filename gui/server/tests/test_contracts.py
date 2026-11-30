@@ -477,7 +477,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                                      "formats": {"check": 2, "run": 3, "events": 4}, "features": ["events"]}},
             "variables": {"available": True, "reason": None},
             "limits": {
-                "log_lines_per_source": 2000, "check_timeout_s": 120, "speed_min": 1e-6, "speed_max": 1000000.0,
+                "log_lines_per_source": 2000, "check_timeout_s": 120, "speed_min": 1e-6, "speed_max": 1000000.0, "speed_default": 1,
                 "step_ms_max": 1000000000000, "watches": 16, "watch_variables": 2000, "watch_period_ms_min": 20,
                 "watch_period_ms_max": 60000, "writes_per_request": 256, "write_at_ms_max": 1000000000000,
                 "write_timeout_s": 5.0,

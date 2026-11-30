@@ -1360,6 +1360,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
           check_timeout_s: 120,
           speed_min: 1e-6,
           speed_max: 1_000_000.0,
+          speed_default: 1,
           step_ms_max: 1_000_000_000_000,
           watches: 16,
           watch_variables: 2000,
@@ -1649,8 +1650,18 @@ export function buildProtocolExamples(): Map<string, unknown> {
           directory: 'scenarios',
           found: true,
           scenarios: [
-            { path: 'scenarios/fails.yaml', name: 'fails.yaml', size: 294 },
-            { path: 'scenarios/throttle.yaml', name: 'throttle.yaml', size: 328 },
+            {
+              path: 'scenarios/fails.yaml',
+              name: 'fails.yaml',
+              title: 'speed too high',
+              size: 294,
+            },
+            {
+              path: 'scenarios/throttle.yaml',
+              name: 'throttle.yaml',
+              title: 'throttle up',
+              size: 328,
+            },
           ],
           truncated: false,
         },

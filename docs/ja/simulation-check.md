@@ -487,7 +487,7 @@ failed: 3 errors, 1 warning, 0 notes
 
 **`reported`**: キーは `vehicle_sil`、`name`、`step_ns`、`networks` です（`--describe` の JSON と同じ形）。ネットワークの名前は実行ファイルの名前のままで、`network_names` を当てる前です。ノードのアドレスと NAME も、実行ファイルのコードの値のままで、`j1939_nodes` を当てる前です。変数は、次の `variables` にあります。
 
-**`variables`**: 設定ファイルの `variables`（対応表）を反映した後の名前、型、範囲、単位です。シナリオと Control API が見るものと同じです。対応表がなければ、ECU が出力したままです。要素の形は `--describe` の JSON の `variables[]` と同じです（`name`、`type`、`causality`、`unit`、`min`、`max`、`step`、`description`、`items`、`builtin`。[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。実行の前に、どの ECU にどの変数があるかを見るのに使います。
+**`variables`**: 設定ファイルの `variables`（対応表）を反映した後の名前、型、範囲、単位です。シナリオと Control API が見るものと同じです。対応表がなければ、ECU が出力したままです。要素の形は `--describe` の JSON の `variables[]` と同じです（`name`、`type`、`causality`、`unit`、`min`、`max`、`step`、`description`、`initial`、`items`、`builtin`。[ecu-executable.md](ecu-executable.md) の「JSON の形式」）。`initial` は ECU の宣言が終わった時点（最初のステップより前）の値で、対応表の倍率とオフセットを反映します。ECU が開始処理で別の値を設定すると 0 ms の値は違うことがあり、読めなかったときは `null` です。実行の前に、どの ECU にどの変数があるかを見るのに使います。
 
 | `variables` の値 | 意味 |
 |---|---|
@@ -620,6 +620,7 @@ participants:
           "max": null,
           "step": null,
           "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+          "initial": true,
           "items": [],
           "builtin": true
         },
@@ -632,6 +633,7 @@ participants:
           "max": 100,
           "step": null,
           "description": "accelerator pedal position",
+          "initial": 20,
           "items": [],
           "builtin": false
         },
@@ -644,6 +646,7 @@ participants:
           "max": null,
           "step": null,
           "description": "",
+          "initial": 0,
           "items": [],
           "builtin": false
         }
