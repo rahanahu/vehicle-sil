@@ -2,7 +2,7 @@
 import { watch } from '../index';
 import type { Front, FrontControls, Intent } from '../index';
 import { pageIntent } from './page-intent';
-import { Part, h, quietly, setData } from './part';
+import { Part, h, isQuietReason, quietly, setData } from './part';
 import { reasonText } from './reasons';
 
 /** `<vsil-status>`: the connection, the run, the virtual time (marked when it falls behind real time) and the one problem. */
@@ -112,7 +112,10 @@ const speedValue = (text: string): number | 'max' | null => {
 };
 
 /** Whether the run takes the speed of an option now (`controls.speed`: its range, and `fastest` for `max`). */
-const takes = (text: string, range: FrontControls['speed']): boolean => {
+const takes = (
+  text: string,
+  range: Pick<FrontControls['speed'], 'min' | 'max' | 'fastest'>,
+): boolean => {
   const value = speedValue(text);
   return value === 'max'
     ? range.fastest
@@ -190,9 +193,20 @@ export class VsilTimeControlsElement extends Part {
     };
     for (const text of this.text('speeds', '0.5 1 5 max').split(/\s+/))
       if (speedValue(text) !== null) addSpeed(text);
+    // Before a run (and after one): the speed of the next run is the page's choice, else the server's default.
+    const idle = () => ['none', 'ended', 'crashed'].includes(client.status.get().run);
+    const speedRange = (): Pick<FrontControls['speed'], 'min' | 'max' | 'fastest'> => {
+      if (!idle()) return client.controls.get().speed;
+      const limits = client.low.limits.get();
+      return {
+        min: limits.speed_min,
+        max: limits.speed_max,
+        fastest: limits.speed_min !== limits.speed_max,
+      };
+    };
     // A speed that the run does not take cannot be chosen; the fastest is not offered at all then.
     const markSpeeds = () => {
-      const range = client.controls.get().speed;
+      const range = speedRange();
       for (const option of speed.options) {
         if (option.value === '') continue;
         option.disabled = !takes(option.value, range);
@@ -201,7 +215,9 @@ export class VsilTimeControlsElement extends Part {
     };
     // The select shows the speed that the clock says; after a refused change or an ignored choice it goes back to it.
     const showSpeed = () => {
-      const { speed: now } = client.clock.get();
+      const now = idle()
+        ? (pageIntent.get().speed ?? client.low.limits.get().speed_default)
+        : client.clock.get().speed;
       const text = now === null ? '' : String(now);
       if (text !== '' && !speeds.includes(text)) {
         addSpeed(text);
@@ -211,7 +227,10 @@ export class VsilTimeControlsElement extends Part {
     };
     speed.addEventListener('change', () => {
       const value = speedValue(speed.value);
-      if (
+      if (idle()) {
+        if (value !== null && takes(speed.value, speedRange())) pageIntent.update({ speed: value });
+        showSpeed();
+      } else if (
         value === null ||
         speed.getAttribute('aria-disabled') === 'true' ||
         !takes(speed.value, client.controls.get().speed)
@@ -236,13 +255,48 @@ export class VsilTimeControlsElement extends Part {
       h('label', {}, 'Speed ', speed),
       speedWhy,
     );
+    // Idle: the choice is for the next run, so the "no run is going" refusal of the speed control does not apply.
+    // Leaving idle (e.g. 'starting' before controls.speed changes) restores the control's own refusal state.
+    const syncSpeedState = () => {
+      if (idle()) {
+        speed.setAttribute('aria-disabled', 'false');
+        setData(speed, 'reason', null);
+        setData(speed, 'caution', null);
+        speedWhy.textContent = '';
+        speedWhy.hidden = true;
+        return;
+      }
+      const { ok, reason, caution } = client.controls.get().speed;
+      speed.setAttribute('aria-disabled', String(!ok));
+      setData(speed, 'reason', reason?.code ?? null);
+      setData(speed, 'caution', caution?.code ?? null);
+      const shown = reason ?? caution;
+      const text = shown ? reasonText(shown) : '';
+      speedWhy.textContent = text;
+      speedWhy.hidden = text === '' || (shown !== null && isQuietReason(shown.code));
+    };
     this.own(
       watch(client.controls, (controls) => {
         stepMs.min = String(controls.step.min_ms);
         stepMs.max = String(controls.step.max_ms);
         markSpeeds();
+        syncSpeedState();
       }),
     );
     this.own(watch(client.clock, showSpeed));
+    this.own(
+      watch(client.low.limits, () => {
+        markSpeeds();
+        showSpeed();
+      }),
+    );
+    this.own(
+      watch(client.status, () => {
+        markSpeeds();
+        showSpeed();
+        syncSpeedState();
+      }),
+    );
+    this.own(pageIntent.subscribe(showSpeed));
   }
 }

@@ -739,6 +739,7 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
                 "after_scenario": "pause",
                 "params": {"rpm": 3000, "dry": False},
                 "connect": {"CAN1": "lab"},
+                "speed": 1,
             }
             assert summary["scenario"]["case"] == "load"
             assert summary["scenario"]["params"] == [

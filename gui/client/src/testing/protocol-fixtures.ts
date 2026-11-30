@@ -1360,6 +1360,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
           check_timeout_s: 120,
           speed_min: 1e-6,
           speed_max: 1_000_000.0,
+          speed_default: 1,
           step_ms_max: 1_000_000_000_000,
           watches: 16,
           watch_variables: 2000,

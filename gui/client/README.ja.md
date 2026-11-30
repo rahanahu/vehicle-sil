@@ -366,7 +366,7 @@ if (controls) {
 
 `setReasonText(fn)` で英語の理由文を差し替えられます（`fn(reason)` が文字列を返すと置き換わり、`null`/`undefined` で英語のまま。`setReasonText(null)` で解除）。部品をページへ置く前に呼んでください。部品の自前の語（`ready`、`writing…`、`(no scenario)`、`(no cases)`、`(choose a case)`、`fastest`、`behind real time` 等）は英語固定です。`pageIntent`（`get()`、`subscribe(fn)`、`update(patch)`）は**次の**実行の意図を保持します（実行中のセッションで上書きされません）。`<vsil-scenario-select>` が `scenario` を書き（シナリオが変わると `case` を消去）、`<vsil-case-select>` は `pageIntent` の `scenario` と `variant` を読んでケース一覧を取得し `case` を書き込みます。`<vsil-run-controls>` は `{ ...pageIntent.get(), ...controls.intent }` で開始します。
 
-`<vsil-run-controls>` は、意図に `speed` があるときだけ送ります。ないと、実行はランチャーの既定の速さ、つまり最速（`fastest`）で進みます。標準の GUI は、これと違って等速（`1`）で始めます。同じにするには、「Start」の前に `pageIntent.update({ speed: 1 })` を呼びます（または `controls.intent = { speed: 1 }`）。実行が始まった後の速さは `<vsil-time-controls>` で変えます。
+`<vsil-run-controls>` は、意図に `speed` があるときだけ送ります。ないと、GUI サーバーが実時間（`limits.speed_default`、`1`）で始めます。コマンドラインと Python から始める実行の既定は `max` です。もっと速く始めるには、「Start」の前に `pageIntent.update({ speed: 'max' })` を呼びます（または `controls.intent = { speed: 'max' }`）。「Start」の前は、`<vsil-time-controls>` が次の実行の速さ（`pageIntent.speed`、なければサーバーの既定）を表示し、選んだ値を `pageIntent.speed` へ書きます。始まった後は、その実行の速さを変えます。
 
 ### 部品でネットワークを外につなぐ
 

@@ -45,6 +45,7 @@ export interface AppInfo {
   limits: {
     speed_min: number;
     speed_max: number;
+    speed_default: number;
     /** Upper limit of the ms of a step. */
     step_ms_max: number;
     /** Time limit of a check (s; `--check-timeout`). */
@@ -94,6 +95,7 @@ export const readAppInfo = (value: unknown): AppInfo => {
     limits: {
       speed_min: field(limits, lim, 'speed_min', number),
       speed_max: field(limits, lim, 'speed_max', number),
+      speed_default: field(limits, lim, 'speed_default', number),
       step_ms_max: field(limits, lim, 'step_ms_max', number),
       check_timeout_s: field(limits, lim, 'check_timeout_s', number),
       watch_period_ms_min: field(limits, lim, 'watch_period_ms_min', number),

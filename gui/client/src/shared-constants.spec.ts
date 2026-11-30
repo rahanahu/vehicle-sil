@@ -23,6 +23,7 @@ describe('shared repository constants', () => {
       limits: {
         speed_min: speedRange.minimum,
         speed_max: speedRange.maximum,
+        speed_default: 1,
         step_ms_max: maxMillis,
         check_timeout_s: 30,
         watch_period_ms_min: 20,

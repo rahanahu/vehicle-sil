@@ -27,7 +27,7 @@ const described = (b: HTMLElement) => document.getElementById(b.getAttribute('ar
 afterEach(() => {
   document.body.replaceChildren();
   setReasonText(null);
-  pageIntent.update({ scenario: '', variant: '' });
+  pageIntent.update({ scenario: '', variant: '', speed: '' });
 });
 
 describe('<vsil-status>', () => {
@@ -233,6 +233,7 @@ describe('the buttons', () => {
 describe('<vsil-time-controls>', () => {
   it('calls the time operations with the inputs, and the speed with the chosen value', async () => {
     const front = fakeFront();
+    front.cells.status.patch({ run: 'running' });
     const part = await mount('vsil-time-controls', front, { speeds: '1 max', 'step-ms': '25' });
     const [step, until] = [...part.querySelectorAll('input')];
     expect(step!.value).toBe('25');
@@ -266,8 +267,50 @@ describe('<vsil-time-controls>', () => {
     expect(described(button(part, 'Pause')).textContent).toBe('Already paused.');
   });
 
+  it('before a run shows the speed of the next run (the page choice, else the server default) and lets it be chosen', async () => {
+    const front = fakeFront();
+    front.cells.controls.patch({
+      speed: { ...refused('not-running', 'No run is going.'), min: 0.1, max: 100, fastest: true },
+    });
+    const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 max' });
+    const speed = part.querySelector('select')!;
+    expect(speed.value).toBe('1'); // limits.speed_default
+    expect(speed.getAttribute('aria-disabled')).toBe('false');
+    expect(described(speed).textContent).toBe('');
+    // Server limits arriving after mount update the shown default when pageIntent has no speed
+    front.cells.limits.patch({ speed_default: 0.5 });
+    expect(speed.value).toBe('0.5');
+    front.cells.limits.patch({ speed_default: 1 });
+    expect(speed.value).toBe('1');
+    speed.value = 'max';
+    speed.dispatchEvent(new Event('change'));
+    expect(pageIntent.get().speed).toBe('max');
+    expect(front.spies.setSpeed).not.toHaveBeenCalled();
+    expect(speed.value).toBe('max');
+    pageIntent.update({ speed: undefined });
+    expect(speed.value).toBe('1');
+    // Leaving idle for 'starting' restores the refusal state even when controls.speed itself did not change
+    front.cells.status.patch({ run: 'starting' });
+    expect(speed.getAttribute('aria-disabled')).toBe('true');
+    expect(speed.dataset['reason']).toBe('not-running');
+    expect(described(speed).textContent).toBe('No run is going.');
+    speed.value = 'max';
+    speed.dispatchEvent(new Event('change'));
+    expect(front.spies.setSpeed).not.toHaveBeenCalled();
+    // Ending a run that was locked to real time re-opens all speeds in server limits for the next run
+    front.cells.controls.patch({
+      speed: { ...refused('not-running', 'No run is going.'), min: 1, max: 1, fastest: false },
+    });
+    front.cells.status.patch({ run: 'ended' });
+    expect(speed.getAttribute('aria-disabled')).toBe('false');
+    expect([...speed.options].filter((o) => o.disabled)).toEqual([]);
+    expect([...speed.options].find((o) => o.value === 'max')!.hidden).toBe(false);
+    expect(speed.value).toBe('1');
+  });
+
   it('describes the speed like a button, and goes back to the clock when it is refused', async () => {
     const front = fakeFront();
+    front.cells.status.patch({ run: 'running' });
     front.cells.controls.patch({
       speed: { ...refused('not-running', 'No run is going.'), min: 0.1, max: 100, fastest: true },
     });
@@ -293,6 +336,7 @@ describe('<vsil-time-controls>', () => {
 
   it('does not let a speed be chosen that the run does not take, nor offer the fastest when it does not take it', async () => {
     const front = fakeFront();
+    front.cells.status.patch({ run: 'running' });
     const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 5 max' });
     const speed = part.querySelector('select')!;
     const option = (value: string) => [...speed.options].find((o) => o.value === value)!;

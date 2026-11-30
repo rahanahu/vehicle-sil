@@ -88,6 +88,7 @@ export interface FakeFront extends Front {
     timelineUrl: Cell<string | null>;
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
+    limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
   };
   variables: Map<string, FakeVariable>;
   spies: Record<
@@ -137,6 +138,7 @@ export function fakeFront(): FakeFront {
   const timelineUrl = new Cell<string | null>(null);
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
+  const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
   const variables = new Map<string, FakeVariable>();
   const spies = {
     start: vi.fn(async () => undefined),
@@ -152,7 +154,7 @@ export function fakeFront(): FakeFront {
     check: vi.fn(async () => ({ findings: [] }) as unknown as CheckResult),
   };
   const front = {
-    low: { session: { session } },
+    low: { session: { session }, limits },
     status,
     clock,
     controls,
@@ -209,7 +211,7 @@ export function fakeFront(): FakeFront {
       return variable;
     },
     close: vi.fn(),
-    cells: { status, clock, controls, scenario, timelineUrl, session, outside },
+    cells: { status, clock, controls, scenario, timelineUrl, session, outside, limits },
     variables,
     spies,
     subscriptions: () =>
@@ -221,6 +223,7 @@ export function fakeFront(): FakeFront {
         timelineUrl,
         session,
         outside,
+        limits,
         ...[...variables.values()].map((v) => v.cell),
       ].reduce((sum, cell) => sum + cell.listeners.size, 0),
   };
