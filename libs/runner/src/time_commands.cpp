@@ -725,25 +725,38 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
             if (SimulationController* c = s.controller)
             {
                 // As SimulationController::wait_until_paused(), without waiting under the gate's lock.
-                if (c->runtime().started() && has_finished(PeerStatus{c->runtime().state()}))
+                // A lifecycle that has ended will not stand still again: wait for detach() (or the
+                // timeout) instead of returning early while !s.detached, so that whoever waits
+                // sees the simulation over only once ended_refusal() says how.
+                if (!(c->runtime().started() && has_finished(PeerStatus{c->runtime().state()})))
                 {
-                    return std::nullopt;
-                }
-                const TimeState t = c->time_state();
-                if (t.paused)
-                {
-                    return t.now;
+                    if (const TimeState t = c->time_state(); t.paused)
+                    {
+                        return t.now;
+                    }
                 }
             }
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline)
+        if (std::chrono::steady_clock::now() >= deadline)
         {
             return std::nullopt;
         }
         std::unique_lock wlock(signal.mutex);
         signal.cv.wait_until(wlock, deadline, [&signal, generation] { return signal.generation != generation; });
     }
+}
+
+std::optional<Decision> TimeCommands::ended_refusal(std::string_view name) const
+{
+    const State& s = *state_;
+    const std::lock_guard lock(s.mutex);
+    if (!s.detached)
+    {
+        return std::nullopt;
+    }
+    // The row not-running answers every operation of a control server but a write: a wait for the
+    // time, which is no command, gets the refusal of the time commands with its own name.
+    return decide(situation_of(s), Entry::ControlServer, Operation::Unknown, name, nullptr);
 }
 
 } // namespace vehicle_sil::runner

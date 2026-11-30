@@ -27,6 +27,14 @@
 
 namespace vehicle_sil::runner::detail {
 
+/// How a simulation ended that the launcher aborted right after its start because what was to be
+/// done before it failed (RunObservers::before_start threw `error`): the clause for the refusals of
+/// the time commands (TimeCommands::detach()).
+[[nodiscard]] inline std::string before_start_clause(const std::string& error)
+{
+    return "it was aborted right after it started because what was to be done before it failed: " + error;
+}
+
 /// What the main thread (RunStart) and the start window's thread (RunStartWindow) share while
 /// the simulation starts. Nothing else of the run is touched by both.
 ///

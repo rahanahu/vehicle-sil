@@ -2267,24 +2267,91 @@ TEST_CASE(the_end_of_a_failed_simulation_says_who_failed_and_why_as_far_as_it_is
     std::vector<ParticipantRun> participants(2);
     participants[0].name = "Vcu";
     participants[1].name = "Bms";
-    // Only who (a bridge whose link stayed down, for one).
-    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed");
+    const std::vector<RunOutside> none;
+    // Only who.
+    check_text(failure_clause(end, participants, none), "it was aborted because participant 'Bms' failed");
     // What the controller saw.
     end.failure_reason = "left the simulation (state Error): it failed or lost its connection; see its log for the cause";
-    check_text(failure_clause(end, participants),
+    check_text(failure_clause(end, participants, none),
                "it was aborted because participant 'Bms' failed: it left the simulation (state Error): it failed or lost "
                "its connection; see its log for the cause");
     // Its process ended by itself: how, as the finding participant-failed says it.
     participants[1].ending = Ending::Exited;
     participants[1].exit = ExitStatus{1, std::nullopt};
-    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed: its process exited with code 1");
+    check_text(failure_clause(end, participants, none), "it was aborted because participant 'Bms' failed: its process exited with code 1");
     participants[1].exit = ExitStatus{0, SIGABRT};
-    check_text(failure_clause(end, participants), "it was aborted because participant 'Bms' failed: its process was ended by signal SIGABRT");
+    check_text(failure_clause(end, participants, none),
+               "it was aborted because participant 'Bms' failed: its process was ended by signal " +
+                   vehicle_sil::process::signal_name(SIGABRT));
     // The exit of a process that the launcher ended is not why it failed.
     participants[1].ending = Ending::Killed;
-    check_text(failure_clause(end, participants),
+    check_text(failure_clause(end, participants, none),
                "it was aborted because participant 'Bms' failed: it left the simulation (state Error): it failed or lost "
                "its connection; see its log for the cause");
+}
+
+TEST_CASE(the_end_of_a_simulation_that_the_run_stopped_for_its_bridge_says_what_happened_to_the_network)
+{
+    using vehicle_sil::runner::detail::failure_clause;
+    OutcomeEnd end;
+    end.failed_participant = "bridge.can0";
+    std::vector<ParticipantRun> participants(2);
+    participants[0].name = "Vcu";
+    participants[1].name = "bridge.can0";
+    participants[1].for_network = "CAN";
+    std::vector<RunOutside> outside(1);
+    outside[0].network = "CAN";
+    outside[0].target = "can0";
+    outside[0].participant = "bridge.can0";
+    // Neither: as any participant.
+    check_text(failure_clause(end, participants, outside), "it was aborted because participant 'bridge.can0' failed");
+    // Its link stayed down (RunWatch, OutsideState::lost()): the bridge went on, the network was lost.
+    outside[0].link.lost = "link down for 30 s";
+    check_text(failure_clause(end, participants, outside),
+               "it was aborted because the connection of network 'CAN' to the real bus (can0) was lost: bridge.can0 "
+               "reported link down for 30 s");
+    // --strict and a device that a bridge outside the run uses too: the run's own bridge is not to blame.
+    outside[0].link.shared_stop = OutsideLink::SharedStop::AfterDelay;
+    check_text(failure_clause(end, participants, outside),
+               "it was aborted because the device of network 'CAN' (can0) was also used by a vehicle-sil bridge that is "
+               "not part of this run, and --strict does not keep a run on a shared device");
+    // A participant that is no bridge of the network is told as before, whatever the network says.
+    end.failed_participant = "Vcu";
+    check_text(failure_clause(end, participants, outside), "it was aborted because participant 'Vcu' failed");
+}
+
+TEST_CASE(the_end_of_a_run_whose_simulation_did_not_run_says_why_as_far_as_it_is_known)
+{
+    using vehicle_sil::runner::StopKind;
+    using vehicle_sil::runner::detail::start_failure_clause;
+    RunOutcome o = passed_run();
+    o.end.simulation = SimulationEnd::NotStarted;
+    o.end.failed_participant.clear();
+    // Nothing known: the refusals say that the simulation is over or did not start.
+    check_text(start_failure_clause(o), "");
+    o.start.error = "the registry refused the controller";
+    check_text(start_failure_clause(o), "it did not start: the registry refused the controller");
+    o.start.timed_out = true;
+    o.start.timeout_ms = 30000;
+    check_text(start_failure_clause(o), "it did not start: the required participants did not all join within 30000 ms");
+    o.start.timed_out_before_start = true;
+    o.start.timed_out_waiting_for = "Late (manual) has not joined";
+    o.end.timeout_ms = 5000;
+    check_text(start_failure_clause(o), "it did not start within --timeout-ms (5000 ms): Late (manual) has not joined");
+    o.end.interrupted_by = "control server stop";
+    o.end.interrupted_kind = StopKind::Operator;
+    check_text(start_failure_clause(o), "it was stopped by a stop request before it started");
+    // A participant that failed before the start, with how its process ended.
+    o.end.failed_participant = o.participants.at(0).name;
+    o.participants.at(0).ending = Ending::ExitedBeforeStart;
+    o.participants.at(0).exit = ExitStatus{3, std::nullopt};
+    check_text(start_failure_clause(o),
+               "it did not start because participant '" + o.participants.at(0).name + "' failed: its process exited with code 3");
+    // What was to be done before the start failed: the simulation had started and was aborted.
+    o.start.before_start_error = "the scenario could not be set up";
+    check_text(start_failure_clause(o),
+               "it was aborted right after it started because what was to be done before it failed: the scenario could "
+               "not be set up");
 }
 
 TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_runs)

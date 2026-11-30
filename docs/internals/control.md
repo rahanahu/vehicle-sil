@@ -894,7 +894,7 @@ The time lock (see "Time of a run that is connected outside (`--time-policy`)" i
 - `TimeCommands::inspect()` calls the function that the caller passes (the Server's read of the controller) inside the mutex, only while the controller is attached.
 - After detachment (`detach()`, called before the controller is destroyed, however the run ends), it returns the values read last (`ended` is true).
 - A gRPC thread therefore never accesses a destroyed controller.
-- `WaitPaused` is `TimeCommands::wait_paused()`. It waits without holding the mutex, and returns at once on detachment.
+- `WaitPaused` is `TimeCommands::wait_paused()`. It waits without holding the mutex, and returns at once on detachment. Once the controller's lifecycle has ended, it waits for the detachment (up to its timeout) rather than returning early while still attached, and `LaunchTimeControl` then throws the `not-running` refusal of `TimeCommands::ended_refusal()`, so a waiting `WaitPaused` learns that the simulation is over only together with how it ended.
 
 ### The launcher's `GetSnapshot`
 
@@ -937,7 +937,7 @@ In such a run, in every phase, `give_up` watches for a stop request (an interrup
 
 `TimeCommands::detach()` captures the final `ControllerSnapshot` (the last time counted the same way as the result's `sim_ms`, the participants and the participant that left) and passes it to the function set with `set_on_detach()` before detaching the controller. `LaunchTimeControl` stores that snapshot, and `GetTime` after detachment returns those values.
 
-`RunWatch::settle()` passes `detach()` how the simulation ended (a clause such as `it was aborted because participant 'Bms' failed: its process exited with code 1`). `detach()` sets it in the same step as `detached`, under the `TimeCommands` mutex, and keeps the first one. The rules (`ControlSituation::end`) put it into the message of every `not-running` refusal from then on, so no refusal and no `state` says that the simulation is not running without saying how it ended. It adds no lock and no call under the mutex.
+The run passes `detach()` how the simulation ended (a clause such as `it was aborted because participant 'Bms' failed: its process exited with code 1`): `RunWatch` right before it aborts the simulation (a participant failed, `--timeout-ms`) and otherwise in `settle()`, `RunStart` right before it aborts a simulation whose `before_start` failed, and `RunnerImpl::run()` with why a simulation did not start. Detaching before the abort keeps the abort from waking a waiting call before the clause is there; for an aborted simulation the final snapshot is therefore of the moment before the abort. `detach()` sets it in the same step as `detached`, under the `TimeCommands` mutex, and keeps the first one. The rules (`ControlSituation::end`) put it into the message of every `not-running` refusal from then on, so no refusal and no `state` says that the simulation is not running without saying how it ended. It adds no lock and no call under the mutex.
 
 ### How it ends
 

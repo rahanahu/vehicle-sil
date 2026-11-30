@@ -828,6 +828,12 @@ public:
                                       }
                                       catch (const Refused& e)
                                       {
+                                          // The simulation is over (the time control says how): the
+                                          // peers' states as of the end, as below.
+                                          if (monitor_)
+                                          {
+                                              monitor_->poll();
+                                          }
                                           return refused_status(context, e);
                                       }
                                       catch (const std::exception& e)

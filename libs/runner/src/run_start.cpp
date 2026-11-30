@@ -580,6 +580,9 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         // It runs (every participant got to its first step), but not as it was to: ended here.
         out_.say("the simulation started, but what was to be done before it failed (" + outcome_.start.before_start_error +
             "): aborting it");
+        // The time commands end before the abort wakes anyone who waits for the time: from then on
+        // they are refused with how the simulation ended (the run's later detach() changes nothing).
+        ctx_.commands.detach(before_start_clause(outcome_.start.before_start_error));
         controller.abort();
         outcome_.end.simulation = SimulationEnd::Aborted;
         before_start_failed_ = true;

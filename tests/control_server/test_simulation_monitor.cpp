@@ -50,6 +50,7 @@ public:
     std::vector<std::pair<std::string, std::string>> members{{"Engine", ""}, {"Body", ""}};
     std::optional<LeftParticipant> left;
     std::optional<SimTime> wait_paused_result;
+    std::optional<std::pair<std::string, std::string>> wait_paused_refused;
     std::string participants_fail; ///< not empty: participants() throws this
     mutable std::atomic<int> state_reads{0};
     mutable std::atomic<int> participant_reads{0};
@@ -75,6 +76,10 @@ public:
     std::optional<SimTime> wait_paused(std::chrono::milliseconds) override
     {
         const std::lock_guard lock(mutex);
+        if (wait_paused_refused)
+        {
+            throw control_grpc::Refused(wait_paused_refused->first, wait_paused_refused->second);
+        }
         return wait_paused_result;
     }
     void stop(const std::string&) override {}
@@ -772,4 +777,28 @@ TEST_CASE(control_server_get_time_and_waiting_slices_do_not_poll_monitor)
     }
     CHECK_EQ(time.participant_reads.load(), initial_participant_reads + 2);
     CHECK(server.simulation()->snapshot().version > after_wait_version);
+
+    // WaitPaused refused (simulation ended): polls the monitor and surfaces FAILED_PRECONDITION + reason + message.
+    const std::string ended_msg =
+        "the simulation is not running: it was aborted because participant 'Engine' failed: its process exited with code 1; "
+        "wait_paused works from the start of the run until the simulation ends";
+    time.change([&](ScriptedTime& t) {
+        t.view.ended = true;
+        t.members[0].second = "Error";
+        t.wait_paused_refused = std::make_pair(std::string("not-running"), ended_msg);
+    });
+    {
+        grpc::ClientContext context;
+        v1::WaitPausedRequest request;
+        request.set_timeout_ms(500);
+        v1::TimeState reply;
+        const grpc::Status status = stub->WaitPaused(&context, request, &reply);
+        CHECK(status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(status.error_message() == ended_msg);
+        const auto& trailing = context.GetServerTrailingMetadata();
+        const auto it = trailing.find("vehicle-sil-reason");
+        CHECK(it != trailing.end() && std::string(it->second.data(), it->second.size()) == "not-running");
+    }
+    CHECK_EQ(time.participant_reads.load(), initial_participant_reads + 3);
+    CHECK(server.simulation()->snapshot().state_of("Engine") == "Error");
 }

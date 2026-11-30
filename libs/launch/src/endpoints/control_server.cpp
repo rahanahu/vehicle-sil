@@ -40,6 +40,8 @@ namespace vehicle_sil::launch {
 namespace {
 
 constexpr const char* kSource = "control_server";
+/// A wait for the time (WaitPaused), as the refusals of the run's rules quote it.
+constexpr const char* kWaitName = "wait_paused";
 
 /// Nanoseconds as whole milliseconds, rounded up (the controller stands still only at whole ones).
 std::int64_t ceil_ms(std::int64_t ns)
@@ -75,12 +77,24 @@ public:
     /// reference to RunControls and may outlive it.
     void detach()
     {
+        // The refusal of a wait once the run is over, kept for the calls after this: read before
+        // mutex_ is taken (TimeCommands' mutex comes first).
+        runner::TimeCommands* current = nullptr;
+        {
+            const std::lock_guard lock(mutex_);
+            current = commands_;
+        }
+        std::optional<runner::Decision> ended = current != nullptr ? current->ended_refusal(kWaitName) : std::nullopt;
         runner::TimeCommands* commands = nullptr;
         std::function<void()> stop;
         {
             const std::lock_guard lock(mutex_);
             commands = std::exchange(commands_, nullptr);
             stop = std::exchange(stop_, {});
+            if (commands != nullptr && ended)
+            {
+                ended_wait_ = std::move(ended);
+            }
         }
         if (commands != nullptr)
         {
@@ -155,15 +169,31 @@ public:
     std::optional<SimTime> wait_paused(std::chrono::milliseconds timeout) override
     {
         runner::TimeCommands* commands = nullptr;
+        std::optional<runner::Decision> ended;
         {
             const std::lock_guard lock(mutex_);
             commands = commands_;
+            ended = ended_wait_;
         }
         if (commands == nullptr)
         {
+            if (ended)
+            {
+                throw control_grpc::Refused(ended->reason, ended->message);
+            }
             return std::nullopt;
         }
-        return commands->wait_paused(timeout);
+        const std::optional<SimTime> at = commands->wait_paused(timeout);
+        // Over: refused as the time commands are, with how the simulation ended (the run's rules
+        // say it, not this server), so that a client that waited learns why.
+        if (!at)
+        {
+            if (const auto refused = commands->ended_refusal(kWaitName))
+            {
+                throw control_grpc::Refused(refused->reason, refused->message);
+            }
+        }
+        return at;
     }
     void stop(const std::string&) override
     {
@@ -299,6 +329,8 @@ private:
     mutable std::mutex mutex_; ///< after TimeCommands' mutex
     runner::TimeCommands* commands_;
     std::function<void()> stop_;
+    /// Once detach() has let go of the run's time commands: the refusal of a wait (ended_refusal()).
+    std::optional<runner::Decision> ended_wait_{};
     mutable control_grpc::TimeView last_view_{};
     mutable std::vector<std::pair<std::string, std::string>> last_participants_{};
     mutable std::optional<LeftParticipant> last_left_{};

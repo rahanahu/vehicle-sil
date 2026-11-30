@@ -42,6 +42,8 @@ public:
     virtual void run_until(SimTime t) = 0;
     virtual void step(SimDuration d) = 0;
     virtual void set_speed(std::optional<double> speed) = 0;
+    /// The time it stands still at, or empty on the timeout and once the simulation is over (or
+    /// Refused, which then says why it is over).
     virtual std::optional<SimTime> wait_paused(std::chrono::milliseconds timeout) = 0;
     /// Asks the simulation to stop; does not wait for it.
     virtual void stop(const std::string& reason) = 0;

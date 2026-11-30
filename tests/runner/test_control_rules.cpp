@@ -1025,6 +1025,8 @@ TEST_CASE(time_commands_say_how_the_simulation_ended_in_every_refusal_from_the_d
         // A command that still waited for the time lock is refused with it too.
         std::vector<std::string> messages;
         TimeCommands commands(false, [&messages](const Command& c, std::string_view) { messages.push_back(c.message); });
+        // A wait for the time is not refused while the run lasts.
+        CHECK(!commands.ended_refusal("wait_paused").has_value());
         CHECK(commands.apply(command(Operation::Pause), "stdin").pending);
         CHECK(commands.apply(command(Operation::RunUntil), "control_server").pending);
         commands.detach(end);
@@ -1041,6 +1043,29 @@ TEST_CASE(time_commands_say_how_the_simulation_ended_in_every_refusal_from_the_d
         check_text(commands.apply(command(Operation::RunUntil), "control_server").message, refused("run_until"));
         check_text(commands.allowed(Operation::Step, Entry::Stdin).message, refused("step"));
         commands.look([&end](const TimeFacts& facts) { check_text(facts.situation.end, end); });
+        // A wait for the time ends at once, and is refused as the time commands are, with its name.
+        CHECK(!commands.wait_paused(std::chrono::seconds(10)).has_value());
+        const auto wait = commands.ended_refusal("wait_paused");
+        CHECK(wait.has_value());
+        if (wait)
+        {
+            CHECK(!wait->ok);
+            check_text(wait->reason, "not-running");
+            check_text(wait->message, refused("wait_paused"));
+        }
+    }
+    {
+        // Without a clause (a run that detaches without knowing how it ended): the general words.
+        TimeCommands commands;
+        commands.detach();
+        const auto wait = commands.ended_refusal("wait_paused");
+        CHECK(wait.has_value());
+        if (wait)
+        {
+            check_text(wait->reason, "not-running");
+            check_text(wait->message, "the simulation is not running (it is over, or it did not start): wait_paused works "
+                                      "from the start of the run until the simulation ends");
+        }
     }
     // Set in the same step as the detachment, under the mutex: whatever other threads apply, ask
     // or are told meanwhile, nothing says that the simulation is not running without saying how
