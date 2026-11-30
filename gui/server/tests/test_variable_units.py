@@ -753,7 +753,7 @@ def ready():
     ({"throttle": math.nan}, "invalid-field"), ({"throttle": math.inf}, "invalid-field"),
     ({"throttle": 10 ** 400}, "invalid-field"), ({"free": 10 ** 400}, "invalid-field"), ({"free": -1e308}, -1e308),
     ({"free": 2 ** 70}, float(2 ** 70)), ({"free": -math.inf}, "invalid-field"),
-    ({"gear": 3}, 3), ({"gear": "D"}, "D"), ({"gear": 1}, "invalid-field"), ({"gear": "R"}, "R"),
+    ({"gear": 3}, 3), ({"gear": "D"}, "D"), ({"gear": 1}, "invalid-field"), ({"gear": "R"}, "invalid-field"),
     ({"gear": 3.0}, "invalid-field"), ({"gear": True}, "invalid-field"),
     ({"lamp": True}, True), ({"lamp": 1}, "invalid-field"), ({"lamp": "true"}, "invalid-field"),
     ({"count": 5}, 5), ({"count": -5.0}, -5), ({"count": 6}, "invalid-field"), ({"count": 1.5}, "invalid-field"),

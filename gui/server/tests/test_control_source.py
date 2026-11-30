@@ -141,6 +141,13 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         done = (await sink.until("operations"))[1][0]
         assert done.done and [(t.status, t.applied_at_ns) for t in done.targets] == [("applied", 100 * MS)] * 2
         assert await source.read_operation(1, 2) == done
+        # If the Hub rejects an enum item name (e.g. after an ECU restart/renumbering), the reason surfaces clearly.
+        bad_seq = await source.write([("Engine", "engine.mode", "sideways")], None, "reject", 2)
+        bad_op = await source.wait_queued(bad_seq, 2)
+        assert bad_op is not None and bad_op.done
+        assert bad_op.targets[0].status == "invalid"
+        assert "unknown enum item 'sideways'" in bad_op.targets[0].reason
+        assert "off (0), on (1)" in bad_op.targets[0].reason
         assert "samples" not in sink.kinds()  # the values are read when asked for, not sent along
         # Standing still at 200: the time and the values of that moment, in one call.
         read = await source.read_snapshot(["Body", "Engine", "Body"], 2)

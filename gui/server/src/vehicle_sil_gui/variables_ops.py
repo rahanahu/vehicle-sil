@@ -45,12 +45,15 @@ def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | i
             raise bad("true or false")
         return value
     if type_ == "enum":
-        if isinstance(value, str):
-            return value
         items = entry["enum"] or []
         listed = ", ".join(f"{i['name']} ({i['value']})" for i in items[:20])
+        expected = f"one of {listed} (the name or the number)" if listed else "an enum item name or integer"
+        if isinstance(value, str):
+            if value not in [i["name"] for i in items]:
+                raise bad(expected)
+            return value
         if isinstance(value, bool) or not isinstance(value, int) or value not in [i["value"] for i in items]:
-            raise bad(f"one of {listed} (the name or the number)" if listed else "an enum item name or integer")
+            raise bad(expected)
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise bad("a number")

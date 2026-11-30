@@ -149,6 +149,9 @@ def test_variables_ops_value_validation_and_operation_lifecycle() -> None:
     enum_entry = {"name": "mode", "type": "enum", "enum": [{"name": "OFF", "value": 0}, {"name": "ON", "value": 1}]}
     assert variables_ops.check_value("Ecu", enum_entry, "ON", {}) == "ON"
     assert variables_ops.check_value("Ecu", enum_entry, 0, {}) == 0
+    with pytest.raises(variables_state.Rejected) as bad_item:
+        variables_ops.check_value("Ecu", enum_entry, "BOGUS", {})
+    assert (bad_item.value.status, bad_item.value.code) == (400, "invalid-field")
     with pytest.raises(variables_state.Rejected):
         variables_ops.check_value("Ecu", enum_entry, True, {})
 
