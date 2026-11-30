@@ -140,6 +140,14 @@ TEST_CASE(refuses_what_is_not_a_description)
     const ReportedEcu read = read_description(vars + "[" + var + R"("items": [], "later": 1}]})");
     CHECK(read.variables_reported && read.description.variables.size() == 1);
     CHECK(read.description.variables[0].max == 1.5 && !read.description.variables[0].min);
+    // "initial": a value of the variable's type, or null (absent: not read).
+    CHECK(!read.description.variables[0].initial);
+    const ReportedEcu with = read_description(vars + "[" + var + R"("initial": 2.5, "items": []}]})");
+    CHECK(with.description.variables[0].initial == control::Value{2.5});
+    const ReportedEcu none = read_description(vars + "[" + var + R"("initial": null, "items": []}]})");
+    CHECK(!none.description.variables[0].initial);
+    check_text(refused(vars + "[" + var + R"("initial": true, "items": []}]})"),
+               "variables[0].initial is not a number or null");
 }
 
 // --- what a run of --describe means ---------------------------------------------------------

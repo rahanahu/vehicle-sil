@@ -1478,6 +1478,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": null,
             "step": null,
             "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+            "initial": true,
             "items": [],
             "builtin": true
           },
@@ -1490,6 +1491,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": 100,
             "step": null,
             "description": "accelerator pedal position",
+            "initial": 20,
             "items": [],
             "builtin": false
           },
@@ -1502,6 +1504,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": null,
             "step": null,
             "description": "",
+            "initial": 0,
             "items": [],
             "builtin": false
           }
@@ -1557,6 +1560,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": null,
             "step": null,
             "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+            "initial": true,
             "items": [],
             "builtin": true
           },
@@ -1569,6 +1573,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": null,
             "step": null,
             "description": "the speed shown",
+            "initial": 0,
             "items": [],
             "builtin": false
           },
@@ -1581,6 +1586,7 @@ passed: 0 errors, 1 warning, 1 note
             "max": null,
             "step": null,
             "description": "no engine speed for more than 300 ms (it comes every 100 ms)",
+            "initial": false,
             "items": [],
             "builtin": false
           }

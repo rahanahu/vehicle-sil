@@ -313,6 +313,7 @@ TEST_CASE(the_json_report_has_every_key_in_a_fixed_order)
     mode.causality = control::Causality::Parameter;
     mode.min = 0;
     mode.description = "how it runs";
+    mode.initial = std::int64_t{1};
     mode.items = {{"off", 0}, {"on", 1}};
     r.participants[0].ecu->description.variables = {mode};
     r.participants[0].ecu->variables_reported = true;
@@ -384,6 +385,7 @@ TEST_CASE(the_json_report_has_every_key_in_a_fixed_order)
           "max": null,
           "step": null,
           "description": "how it runs",
+          "initial": 1,
           "items": [
             {
               "name": "off",
@@ -697,9 +699,11 @@ TEST_CASE(the_json_report_shows_the_seen_variables_and_the_map_of_an_entry_that_
     rpm.causality = control::Causality::Output;
     rpm.unit = "0.1 rpm";
     rpm.max = 80000;
+    rpm.initial = std::int64_t{6000};
     control::VariableInfo gear;
     gear.name = "gear_raw";
     gear.type = control::ValueType::Integer;
+    gear.initial = std::int64_t{3};
     r.participants[0].ecu->description.variables = {rpm, gear};
     r.participants[0].ecu->variables_reported = true;
     control::VariableMapping speed;
@@ -731,6 +735,7 @@ TEST_CASE(the_json_report_shows_the_seen_variables_and_the_map_of_an_entry_that_
           "max": 40000,
           "step": null,
           "description": "",
+          "initial": 3000,
           "items": [],
           "builtin": false
         },
@@ -743,6 +748,7 @@ TEST_CASE(the_json_report_shows_the_seen_variables_and_the_map_of_an_entry_that_
           "max": null,
           "step": null,
           "description": "",
+          "initial": 3,
           "items": [
             {
               "name": "P",

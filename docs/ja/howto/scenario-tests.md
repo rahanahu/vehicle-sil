@@ -164,6 +164,7 @@ Engine の `variables` に、次の項目があります。
           "max": 100,
           "step": null,
           "description": "accelerator pedal position",
+          "initial": 20,
           "items": [],
           "builtin": false
         },

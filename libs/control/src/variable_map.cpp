@@ -302,6 +302,18 @@ MappedSchema MappedSchema::make(const std::vector<VariableInfo>& actual, const V
                 return v ? std::optional<double>(rounded_to_15_digits(*v * rule.scale + rule.offset)) : std::nullopt;
             };
             info.type = ValueType::Real;
+            if (const auto* integer = info.initial ? std::get_if<std::int64_t>(&*info.initial) : nullptr)
+            {
+                info.initial = seen(static_cast<double>(*integer));
+            }
+            else if (const auto* real = info.initial ? std::get_if<double>(&*info.initial) : nullptr)
+            {
+                info.initial = seen(*real);
+            }
+            else
+            {
+                info.initial.reset(); // a bool has no linear form
+            }
             info.min = seen(rule.scale > 0 ? actual[i].min : actual[i].max);
             info.max = seen(rule.scale > 0 ? actual[i].max : actual[i].min);
             if (info.step)

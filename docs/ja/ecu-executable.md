@@ -496,6 +496,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `variables[].min`、`max` | 範囲（両端を含む）。なければ `null` |
 | `variables[].step` | 値を編集するときの増減の幅の目安。なければ `null` |
 | `variables[].description` | 説明（なければ `""`） |
+| `variables[].initial` | ECU の宣言が終わった時点、最初のステップより前の値。真偽値、整数（`"enum"` は `value`）または数値。ECU が最初のステップや開始処理で別の値を設定すると、0 ms の値はこれと違うことがある。読めなかったときは `null` |
 | `variables[].items` | `"enum"` の値の配列（`name` と、64 ビットの整数の `value`）。ほかの型では空 |
 | `variables[].builtin` | `true` は vehicle-sil がどの ECU にも付ける変数（名前が `ecu.` で始まる。`ecu.connected`）、`false` は ECU が宣言した変数 |
 | `control` | この実行ファイルが `--registry-uri` のときに変数をシミュレーションに公開するなら、その方法。公開しない（`--no-control`）なら `null` |
@@ -553,6 +554,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
       "max": null,
       "step": null,
       "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+      "initial": true,
       "items": [],
       "builtin": true
     },
@@ -565,6 +567,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
       "max": 100,
       "step": null,
       "description": "accelerator pedal position",
+      "initial": 20,
       "items": [],
       "builtin": false
     },
@@ -577,6 +580,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
       "max": null,
       "step": null,
       "description": "",
+      "initial": 0,
       "items": [],
       "builtin": false
     }

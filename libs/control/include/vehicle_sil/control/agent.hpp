@@ -85,6 +85,10 @@ struct VariableInfo
     /// it starts with (VariableOptions::availability). Empty: it does not report (always Active).
     /// The state it has now is not here: Agent::availability(), and AvailabilityUpdate of a hub.
     std::optional<Availability> availability = std::nullopt; // an initializer: the lists that end before it stay complete
+    /// The value when the declarations ended, before the first step. Only the description of an
+    /// executable (--describe) fills it (Agent::read_values()); the agent's own schema() leaves it empty.
+    /// Empty: not read (the getter threw) or not described. The ECU may set another value in its first step.
+    std::optional<Value> initial = std::nullopt;
 
     friend bool operator==(const VariableInfo&, const VariableInfo&) = default;
 };
@@ -424,6 +428,9 @@ public:
     /// Goes up by one each time set_availability() changes a state (0: every variable still has
     /// the state of its declaration). For the step thread only, as availability().
     [[nodiscard]] std::uint64_t availability_version() const noexcept { return availability_version_; }
+    /// What each variable's getter returns now, in schema() order; empty for a getter that throws.
+    /// For before the first step, when no step thread runs (the description of an executable).
+    [[nodiscard]] std::vector<std::optional<Value>> read_values() const;
     /// After the last step (no step runs any more, and none will): every command still waiting
     /// is Cancelled, and later submit() calls are Invalid.
     void finish();
