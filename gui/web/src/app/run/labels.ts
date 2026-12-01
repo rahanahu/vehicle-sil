@@ -2,14 +2,14 @@
 import {
   ControlLink,
   FrontResult,
-  ParticipantState,
   OperationName,
+  ParamProvenance,
+  ParticipantState,
   Phase,
   RunResultName,
   Speed,
 } from '@vehicle-sil/gui-client';
 import { isTimeOperation } from '../widgets/control-labels';
-import { ParamProvenance } from './scenario-param-model';
 
 function label(table: Record<string, string>, value: string): string {
   return table[value] ?? value;

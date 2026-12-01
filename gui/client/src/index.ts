@@ -271,4 +271,23 @@ export type {
 export { createWaveforms } from './waveforms';
 export type { Waveforms, WaveformSeries } from './waveforms';
 export { createVariableEditor } from './variable-editor';
-export type { VariableEditor, VariableEditorState } from './variable-editor';
+export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';
+export {
+  buildScenarioParamRows,
+  caseOptionsFor,
+  checkSelectionGuidance,
+  coerceSelectParamValue,
+  controlKindFor,
+  formatParamValue,
+  isParamRecord,
+  normalizeProvenance,
+  parseScenarioParamText,
+} from './scenario-params';
+export type {
+  CaseOption,
+  ParamControlKind,
+  ParamProvenance,
+  ParamRow,
+  SelectionGuidance,
+} from './scenario-params';
+export type { DashboardPanelProps } from './panel';

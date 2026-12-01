@@ -5,12 +5,12 @@ import {
   type FrontStatus,
   type Intent,
   type LogLine,
+  type ParamProvenance,
   type ScenarioParamValue,
   type SessionView,
   type VariableInfo,
   type VariablePeer,
 } from '@vehicle-sil/gui-client';
-import type { ParamProvenance } from '../../src/app/run/scenario-param-model';
 import { refKey } from './workbench-waves';
 
 export const TAB_NAMES = [
