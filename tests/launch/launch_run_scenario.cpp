@@ -1266,10 +1266,11 @@ void dynamic_scenarios(const Options& o)
 
         // --strict refuses scenario warnings (e.g. scenario-wave-undersampled) with scenario-check-failed.
         once.write("{\"command\":\"run_scenario\",\"id\":7,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
-                   "  - wave: { Body.level: { pulse: { to: 10, width_ms: 5 } } }\\n\"}\n");
+                   "  - wave: { Body.level: { pulse: { value: 10, width_ms: 5 } } }\\n\"}\n");
         const std::string strictRefusal = once.wait_for({"\"event\":\"command\"", "\"id\":7"});
         require(contains(strictRefusal, "\"accepted\":false") &&
-                    contains(strictRefusal, "\"reason\":\"scenario-check-failed\""),
+                    contains(strictRefusal, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(strictRefusal, "shorter than the step"),
                 "strict dynamic warning rejected:\n" + strictRefusal);
 
         once.write("{\"command\":\"stop\",\"id\":8}\n");

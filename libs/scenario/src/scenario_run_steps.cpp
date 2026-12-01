@@ -199,7 +199,7 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time)
         {
             on_step_(run_.steps[index]);
         }
-        if (done_ == run_.steps.size() && (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
+        if (done_ == run_.steps.size() && (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
         {
             finish(ScenarioStatus::Passed);
         }

@@ -551,7 +551,7 @@ class ServeClientTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         run.run_scenario(yaml=big_yaml, id=(1 << 53) + 1, timeout=scaled(10.0))
                     with self.assertRaises(ValueError):
-                        run.run_scenario(yaml="vehicle_sil_scenario: 1\nsteps: []\n", timeout=float("nan"))
+                        run.run_scenario(yaml=big_yaml, timeout=float("nan"))
                     with self.assertRaises(ValueError):
                         run.wait_scenario(timeout=float("nan"))
                     res = run.run_scenario(yaml=big_yaml, wait=True, timeout=scaled(60.0))

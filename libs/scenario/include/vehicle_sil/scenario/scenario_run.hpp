@@ -131,9 +131,9 @@ struct ScenarioRun
 [[nodiscard]] std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept;
 
 /// Common virtual-time step alignment period for anchoring a dynamic scenario (`lcm` of controller
-/// `step` and all participant steps referenced by `scenario` when any step is not skipped). Returns
+/// `step` and step periods of participants used by non-skipped steps or top-level `inputs`). Returns
 /// empty on non-positive `step` or 64-bit overflow.
-[[nodiscard]] std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step) noexcept;
+[[nodiscard]] std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step);
 
 /// Smallest multiple of `align_ms` greater than or equal to `min_origin_ms`, or empty on overflow
 /// past `config::kMaxMillis` or invalid arguments.

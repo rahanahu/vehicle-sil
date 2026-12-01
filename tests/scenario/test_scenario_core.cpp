@@ -1286,6 +1286,51 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         CHECK(rSkip.start_at == std::optional<SimTime>(at(30ms)));
         CHECK(rSkip.over_at == std::optional<SimTime>(at(30ms)));
 
+        // Paused all-skipped scenario with end_ms: 0 must be over immediately after begin_at() (no tick needed).
+        Scenario allSkippedZero = allSkipped;
+        allSkippedZero.end_ms = 0;
+        World zeroWorld;
+        ScenarioEngine zeroEngine(allSkippedZero, 10ms, zeroWorld, {}, nullptr, std::nullopt, 0ms, at(30ms));
+        zeroEngine.begin_at(at(20ms), {}, {});
+        CHECK(zeroEngine.over());
+        const ScenarioRun rZero = zeroEngine.run();
+        CHECK(rZero.status == ScenarioStatus::Passed);
+        CHECK(rZero.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rZero.over_at == std::optional<SimTime>(at(30ms)));
+
+        // Skipped step referencing coarse participant + active step on fine participant must NOT fold coarse step,
+        // whereas top-level inputs dither on coarse participant DOES fold its step even if steps are all skipped.
+        Scenario mixedAlign;
+        mixedAlign.participants.push_back(ScenarioParticipant{"Fast", 5ms});
+        mixedAlign.participants.push_back(ScenarioParticipant{"Slow", 100ms});
+        ScenarioVariable vFast;
+        vFast.participant = 0;
+        vFast.name = "Fast.level";
+        ScenarioVariable vSlow;
+        vSlow.participant = 1;
+        vSlow.name = "Slow.level";
+        mixedAlign.variables.push_back(vFast);
+        mixedAlign.variables.push_back(vSlow);
+        mixedAlign.steps.push_back(skippedStep);
+        ScenarioStep activeFast;
+        activeFast.kind = StepKind::Set;
+        activeFast.line = 4;
+        activeFast.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{1}}, "Fast.level = 1"});
+        mixedAlign.steps.push_back(activeFast);
+        CHECK(scenario_origin_align(mixedAlign, 5ms) == std::optional<SimDuration>(5ms));
+
+        Scenario inputDitherAlign;
+        inputDitherAlign.participants.push_back(ScenarioParticipant{"Slow", 100ms});
+        ScenarioVariable vSlowOnly;
+        vSlowOnly.participant = 0;
+        vSlowOnly.name = "Slow.level";
+        inputDitherAlign.variables.push_back(vSlowOnly);
+        ScenarioOverlay ov;
+        ov.variable = 0;
+        inputDitherAlign.inputs.push_back(ov);
+        inputDitherAlign.steps.push_back(skippedStep);
+        CHECK(scenario_origin_align(inputDitherAlign, 5ms) == std::optional<SimDuration>(100ms));
+
         // Non-skipped multi-rate participant step folds into lcm.
         const Scenario active = read("vehicle_sil_scenario: 1\nsteps:\n"
                                      "  - set: { Body.level: 5 }\n");

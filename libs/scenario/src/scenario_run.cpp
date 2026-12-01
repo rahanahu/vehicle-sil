@@ -199,32 +199,76 @@ std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept
     return max_ms;
 }
 
-std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step) noexcept
+std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step)
 {
     std::int64_t align_ns = step.count();
     if (align_ns <= 0)
     {
         return std::nullopt;
     }
-    const bool has_active_step =
-        std::any_of(scenario.steps.begin(), scenario.steps.end(), [](const ScenarioStep& s) { return s.skipped.empty(); });
-    if (has_active_step)
-    {
-        for (const ScenarioParticipant& sp : scenario.participants)
+    std::vector<bool> used(scenario.participants.size(), false);
+    const auto mark_var = [&](std::size_t var_index) {
+        if (var_index < scenario.variables.size())
         {
-            const std::int64_t b = sp.step.count();
-            if (b <= 0)
+            const std::size_t participant = scenario.variables[var_index].participant;
+            if (participant < used.size())
             {
-                continue;
+                used[participant] = true;
             }
-            const std::int64_t g = std::gcd(align_ns, b);
-            const std::int64_t q = b / g;
-            if (align_ns > std::numeric_limits<std::int64_t>::max() / q)
-            {
-                return std::nullopt;
-            }
-            align_ns *= q;
         }
+    };
+    for (const ScenarioOverlay& in : scenario.inputs)
+    {
+        mark_var(in.variable);
+    }
+    for (const ScenarioStep& s : scenario.steps)
+    {
+        if (!s.skipped.empty())
+        {
+            continue;
+        }
+        for (const ScenarioWrite& w : s.writes)
+        {
+            mark_var(w.variable);
+        }
+        for (const ScenarioMotion& m : s.motions)
+        {
+            mark_var(m.variable);
+        }
+        for (const ScenarioOverlay& ov : s.overlays)
+        {
+            mark_var(ov.variable);
+        }
+        for (const ScenarioCondition& cond : s.conditions)
+        {
+            mark_var(cond.variable);
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                if (comp.rhs_variable)
+                {
+                    mark_var(*comp.rhs_variable);
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; i < scenario.participants.size(); ++i)
+    {
+        if (!used[i])
+        {
+            continue;
+        }
+        const std::int64_t b = scenario.participants[i].step.count();
+        if (b <= 0)
+        {
+            continue;
+        }
+        const std::int64_t g = std::gcd(align_ns, b);
+        const std::int64_t q = b / g;
+        if (align_ns > std::numeric_limits<std::int64_t>::max() / q)
+        {
+            return std::nullopt;
+        }
+        align_ns *= q;
     }
     return SimDuration(align_ns);
 }

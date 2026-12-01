@@ -3046,6 +3046,7 @@ class ServeUnitTest(unittest.TestCase):
                     run.wait_scenario(1, timeout=0.05)
                 self.assertIn("within", str(to_ctx.exception))
 
+                cmd_count = len(procs[0].stdin.commands)
                 with self.assertRaises(ValueError):
                     run.run_scenario(yaml="steps: []", id=-1, timeout=5.0)
                 with self.assertRaises(ValueError):
@@ -3054,10 +3055,13 @@ class ServeUnitTest(unittest.TestCase):
                     runner._register_pending(-1, "status")
                 with self.assertRaises(ValueError):
                     runner._register_pending(MAX_COMMAND_ID + 1, "status")
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as nan_ctx:
                     run.run_scenario(yaml="steps: []", timeout=float("nan"))
-                with self.assertRaises(ValueError):
+                self.assertIn("must not be NaN", str(nan_ctx.exception))
+                with self.assertRaises(ValueError) as wait_nan_ctx:
                     run.wait_scenario(timeout=float("nan"))
+                self.assertIn("must not be NaN", str(wait_nan_ctx.exception))
+                self.assertEqual(len(procs[0].stdin.commands), cmd_count)
 
                 run.stop()
                 self.assertEqual(run.wait()["result"], "stopped")
