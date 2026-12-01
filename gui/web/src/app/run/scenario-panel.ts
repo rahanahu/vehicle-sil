@@ -5,10 +5,11 @@ import {
   ScenarioCallFrame,
   ScenarioStep,
   ScenarioView,
+  formatParamValue,
+  normalizeProvenance,
 } from '@vehicle-sil/gui-client';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { paramProvenanceLabel, scenarioOutcomeLabel, stepStateLabel } from './labels';
-import { formatParamValue, normalizeProvenance } from './scenario-param-model';
 import { TimelineView } from './timeline-view';
 
 /**

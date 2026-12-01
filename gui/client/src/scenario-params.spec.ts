@@ -1,13 +1,16 @@
-import { CheckResult, CheckScenario } from '@vehicle-sil/gui-client';
 import {
-  buildParamRows,
+  buildScenarioParamRows,
   caseOptionsFor,
   checkSelectionGuidance,
   coerceSelectParamValue,
+  controlKindFor,
+  formatParamValue,
   isParamRecord,
   normalizeProvenance,
-  parseParamText,
-} from './scenario-param-model';
+  parseScenarioParamText,
+  type CheckResult,
+  type CheckScenario,
+} from './index';
 
 function checkResult(overrides: Partial<CheckResult> = {}): CheckResult {
   return {
@@ -25,9 +28,11 @@ function checkResult(overrides: Partial<CheckResult> = {}): CheckResult {
   };
 }
 
-describe('scenario-param-model', () => {
+describe('scenario-params', () => {
   describe('checkSelectionGuidance', () => {
     it('identifies missing variant and missing case usage checks', () => {
+      expect(checkSelectionGuidance(null)).toBeNull();
+      expect(checkSelectionGuidance(undefined)).toBeNull();
       expect(
         checkSelectionGuidance(
           checkResult({ result: 'usage', variant: null, variants: ['small', 'big'] }),
@@ -60,6 +65,7 @@ describe('scenario-param-model', () => {
 
   describe('caseOptionsFor', () => {
     it('disables cases whose only restriction excludes the selected variant', () => {
+      expect(caseOptionsFor(null, 'small')).toEqual([]);
       const scenario: CheckScenario = {
         file: 'scenarios/cases.yaml',
         name: null,
@@ -80,14 +86,17 @@ describe('scenario-param-model', () => {
     });
   });
 
-  describe('parseParamText & coerceSelectParamValue', () => {
+  describe('parseScenarioParamText & coerceSelectParamValue', () => {
     it('keeps string-typed inputs as strings without numeric or boolean coercion', () => {
-      expect(parseParamText('0123', 'string', 'string', '0000')).toEqual({
+      expect(parseScenarioParamText('0123', 'string', 'string', '0000')).toEqual({
         ok: true,
         value: '0123',
       });
-      expect(parseParamText('50', 'string', 'string', '10')).toEqual({ ok: true, value: '50' });
-      expect(parseParamText('true', 'string', 'string', 'false')).toEqual({
+      expect(parseScenarioParamText('50', 'string', 'string', '10')).toEqual({
+        ok: true,
+        value: '50',
+      });
+      expect(parseScenarioParamText('true', 'string', 'string', 'false')).toEqual({
         ok: true,
         value: 'true',
       });
@@ -95,39 +104,59 @@ describe('scenario-param-model', () => {
     });
 
     it('validates integer, number, and boolean inputs strictly', () => {
-      expect(parseParamText('42', 'integer', 'integer', 10)).toEqual({ ok: true, value: 42 });
-      expect(parseParamText('0x1F', 'integer', 'integer', 10)).toEqual({ ok: true, value: 31 });
-      expect(parseParamText('3.5', 'integer', 'integer', 10)).toEqual({ ok: false });
-      expect(parseParamText('', 'integer', 'integer', 10)).toEqual({ ok: false });
+      expect(parseScenarioParamText('42', 'integer', 'integer', 10)).toEqual({
+        ok: true,
+        value: 42,
+      });
+      expect(parseScenarioParamText('0x1F', 'integer', 'integer', 10)).toEqual({
+        ok: true,
+        value: 31,
+      });
+      expect(parseScenarioParamText('3.5', 'integer', 'integer', 10)).toEqual({ ok: false });
+      expect(parseScenarioParamText('', 'integer', 'integer', 10)).toEqual({ ok: false });
 
-      expect(parseParamText('3.5', 'number', 'number', 1)).toEqual({ ok: true, value: 3.5 });
-      expect(parseParamText('abc', 'number', 'number', 1)).toEqual({ ok: false });
+      expect(parseScenarioParamText('3.5', 'number', 'number', 1)).toEqual({
+        ok: true,
+        value: 3.5,
+      });
+      expect(parseScenarioParamText('abc', 'number', 'number', 1)).toEqual({ ok: false });
 
-      expect(parseParamText('true', 'boolean', 'boolean', false)).toEqual({
+      expect(parseScenarioParamText('true', 'boolean', 'boolean', false)).toEqual({
         ok: true,
         value: true,
       });
-      expect(parseParamText('false', 'boolean', 'boolean', true)).toEqual({
+      expect(parseScenarioParamText('false', 'boolean', 'boolean', true)).toEqual({
         ok: true,
         value: false,
       });
-      expect(parseParamText('yes', 'boolean', 'boolean', true)).toEqual({ ok: false });
+      expect(parseScenarioParamText('yes', 'boolean', 'boolean', true)).toEqual({ ok: false });
 
       expect(coerceSelectParamValue('100', 'integer', 50)).toBe(100);
       expect(coerceSelectParamValue('true', 'boolean', false)).toBe(true);
     });
 
     it('handles untyped missing parameters without corrupting leading-zero codes', () => {
-      expect(parseParamText('50', 'string', null, undefined)).toEqual({ ok: true, value: 50 });
-      expect(parseParamText('0123', 'string', null, undefined)).toEqual({
+      expect(parseScenarioParamText('50', 'string', null, undefined)).toEqual({
+        ok: true,
+        value: 50,
+      });
+      expect(parseScenarioParamText('0123', 'string', null, undefined)).toEqual({
         ok: true,
         value: '0123',
       });
-      expect(parseParamText('true', 'string', null, undefined)).toEqual({ ok: true, value: true });
+      expect(parseScenarioParamText('true', 'string', null, undefined)).toEqual({
+        ok: true,
+        value: true,
+      });
     });
   });
 
-  describe('buildParamRows', () => {
+  describe('buildScenarioParamRows', () => {
+    it('returns an empty list when scenario is null or undefined', () => {
+      expect(buildScenarioParamRows(null, {}, {})).toEqual([]);
+      expect(buildScenarioParamRows(undefined, {}, {})).toEqual([]);
+    });
+
     it('merges params, param_meta, missing_params, overrides, and drafts with missing first', () => {
       const scenario: CheckScenario = {
         file: 'scenarios/t.yaml',
@@ -146,7 +175,7 @@ describe('scenario-param-model', () => {
         ],
         missing_params: ['req_code'],
       };
-      const rows = buildParamRows(scenario, { throttle: 80 }, { throttle: 'bad' });
+      const rows = buildScenarioParamRows(scenario, { throttle: 80 }, { throttle: 'bad' });
       expect(rows.map((r) => r.name)).toEqual(['req_code', 'throttle', 'mode', 'flag']);
       expect(rows[0]).toMatchObject({
         missing: true,
@@ -183,7 +212,7 @@ describe('scenario-param-model', () => {
           { name: 'tag', type: 'string', values: ['', '0123', '50'] },
         ],
       };
-      const initial = buildParamRows(scenario, {}, {});
+      const initial = buildScenarioParamRows(scenario, {}, {});
       expect(initial[0]).toMatchObject({
         control: 'select',
         effectiveValue: 1,
@@ -195,7 +224,7 @@ describe('scenario-param-model', () => {
         displayText: '',
       });
 
-      const overridden = buildParamRows(scenario, { gain: 0 }, {});
+      const overridden = buildScenarioParamRows(scenario, { gain: 0 }, {});
       expect(overridden[0]).toMatchObject({
         overridden: true,
         effectiveValue: 0,
@@ -204,7 +233,18 @@ describe('scenario-param-model', () => {
     });
   });
 
-  describe('normalizeProvenance & isParamRecord', () => {
+  describe('controlKindFor, formatParamValue, normalizeProvenance & isParamRecord', () => {
+    it('picks control kinds and formats scalar values', () => {
+      expect(controlKindFor('string', ['a', 'b'], 'a')).toBe('select');
+      expect(controlKindFor(null, null, true)).toBe('boolean');
+      expect(controlKindFor(null, null, 42)).toBe('number');
+      expect(controlKindFor(null, null, undefined)).toBe('string');
+      expect(formatParamValue(undefined)).toBe('');
+      expect(formatParamValue(false)).toBe('false');
+      expect(formatParamValue(42)).toBe('42');
+      expect(formatParamValue('0123')).toBe('0123');
+    });
+
     it('normalizes launcher provenance strings and validates parameter records', () => {
       expect(normalizeProvenance('request_file', false, false)).toBe('override');
       expect(normalizeProvenance('command_line', false, false)).toBe('override');

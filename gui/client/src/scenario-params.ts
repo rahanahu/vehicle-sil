@@ -1,4 +1,4 @@
-import {
+import type {
   CheckResult,
   CheckScenario,
   CheckScenarioCaseDetail,
@@ -6,7 +6,7 @@ import {
   CheckScenarioParamMeta,
   ScenarioParamType,
   ScenarioParamValue,
-} from '@vehicle-sil/gui-client';
+} from './protocol';
 
 /** Why a `usage` check result only needs a user selection rather than showing an error count. */
 export type SelectionGuidance = 'variant' | 'case' | null;
@@ -166,7 +166,7 @@ const UNTYPED_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
  * - Untyped missing parameters (`type === null && resolvedValue === undefined`) parse bare
  *   non-leading-zero numbers and `true`/`false` booleans, keeping leading-zero strings like `"0123"` as string.
  */
-export function parseParamText(
+export function parseScenarioParamText(
   raw: string,
   control: ParamControlKind,
   type: ScenarioParamType | null,
@@ -224,7 +224,7 @@ export function formatParamValue(value: ScenarioParamValue | undefined): string 
  * Merges `check.scenario.params`, `param_meta`, `missing_params`, user `overrides`, and in-progress `drafts`
  * into ordered parameter rows. Missing required parameters are listed first for visibility.
  */
-export function buildParamRows(
+export function buildScenarioParamRows(
   scenario: CheckScenario | null | undefined,
   overrides: Readonly<Record<string, ScenarioParamValue>>,
   drafts: Readonly<Record<string, string>>,
@@ -276,7 +276,8 @@ export function buildParamRows(
     } else {
       displayText = formatParamValue(effectiveValue);
     }
-    const invalid = hasDraft && !parseParamText(drafts[name], control, type, resolved?.value).ok;
+    const invalid =
+      hasDraft && !parseScenarioParamText(drafts[name], control, type, resolved?.value).ok;
     const provenance = normalizeProvenance(resolved?.from, overridden, missing);
     return {
       name,

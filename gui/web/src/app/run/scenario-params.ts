@@ -3,14 +3,15 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
-import { CheckScenario, ScenarioParamValue } from '@vehicle-sil/gui-client';
-import { paramProvenanceLabel } from './labels';
 import {
+  CheckScenario,
   ParamRow,
-  buildParamRows,
+  ScenarioParamValue,
+  buildScenarioParamRows,
   coerceSelectParamValue,
-  parseParamText,
-} from './scenario-param-model';
+  parseScenarioParamText,
+} from '@vehicle-sil/gui-client';
+import { paramProvenanceLabel } from './labels';
 
 /**
  * シナリオのパラメータ確認・上書き表:
@@ -281,7 +282,7 @@ export class ScenarioParamsPanel {
   protected readonly String = String;
 
   protected readonly rows = computed<ParamRow[]>(() =>
-    buildParamRows(this.scenario(), this.overrides(), this.drafts()),
+    buildScenarioParamRows(this.scenario(), this.overrides(), this.drafts()),
   );
   protected readonly missingCount = computed(() => this.rows().filter((row) => row.missing).length);
   protected readonly hasInvalid = computed(() => this.rows().some((row) => row.invalid));
@@ -334,7 +335,7 @@ export class ScenarioParamsPanel {
 
   protected onTextInput(row: ParamRow, raw: string): void {
     this.drafts.update((current) => ({ ...current, [row.name]: raw }));
-    const parsed = parseParamText(raw, row.control, row.type, row.resolvedValue);
+    const parsed = parseScenarioParamText(raw, row.control, row.type, row.resolvedValue);
     if (parsed.ok) {
       this.setOverride(row.name, parsed.value);
     }

@@ -3,7 +3,7 @@ import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { Injectable } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
-import { GUI_CLIENT, SOCKET_FACTORY } from '../core/session/gui-client';
+import { GUI_CLIENT, GUI_FRONT, SOCKET_FACTORY } from '../core/session/gui-client';
 import { DashboardPanel } from './dashboard-spec';
 import { PanelHost, PanelModules } from './panel-host';
 
@@ -76,6 +76,7 @@ describe('PanelHost', () => {
     const element = host.querySelector('test-good-panel') as HTMLElement & Record<string, unknown>;
     expect(element.textContent).toBe('max 4000, 1 variable');
     expect(element['client']).toBe(TestBed.inject(GUI_CLIENT));
+    expect(element['front']).toBe(TestBed.inject(GUI_FRONT));
     expect(element['variables']).toEqual([{ peer: 'Engine', name: 'engine.speed' }]);
     expect(host.querySelector('header')?.textContent).toBe('Speed');
     expect(host.querySelector('[data-testid="panel-problem"]')).toBeNull();
