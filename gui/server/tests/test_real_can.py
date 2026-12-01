@@ -70,10 +70,11 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
         seen_networks: list[str] = []
         seen_recording = False
         seen_ended = False
+        expected_total: int | None = None
         session_ended = False
 
         def handle_msg(msg: dict) -> bool:
-            nonlocal seen_networks, seen_recording, seen_ended, session_ended
+            nonlocal seen_networks, seen_recording, seen_ended, expected_total, session_ended
             mtype = msg.get("type")
             if mtype == "can_status" and msg.get("run_id") == run_id:
                 state = msg["can"]["state"]
@@ -81,6 +82,7 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
                     seen_recording = True
                 elif state == "ended":
                     seen_ended = True
+                    expected_total = msg["can"]["total_frames"]
             elif mtype == "can_frames" and msg.get("run_id") == run_id:
                 seen_networks = msg["networks"]
                 seen_frames.extend(msg["frames"])
@@ -88,7 +90,17 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
                 assert msg["dropped"]["total"] == 0
             elif is_ended(msg):
                 session_ended = True
-            return session_ended and seen_ended and any(f[3] == 0x200 for f in seen_frames)
+                if expected_total is None and isinstance(msg.get("session"), dict):
+                    can_info = msg["session"].get("can")
+                    if isinstance(can_info, dict) and isinstance(can_info.get("total_frames"), int):
+                        expected_total = can_info["total_frames"]
+            return (
+                session_ended
+                and seen_ended
+                and expected_total is not None
+                and len(seen_frames) >= expected_total
+                and any(f[3] == 0x200 for f in seen_frames)
+            )
 
         await ws.until(handle_msg, timeout=RUN_TIMEOUT_S)
         await ws.send({"type": "unwatch_can"})

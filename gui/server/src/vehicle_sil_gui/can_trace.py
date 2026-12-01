@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from pydantic import ValidationError
@@ -108,8 +109,8 @@ class CanWatch:
         return None if self.cancelled else self._render(self)
 
 
-def check_can_watch(message: dict[str, Any], limits: CanLimits) -> tuple[int, float]:
-    """Validates a `watch_can` WS frame and returns `(after_seq, clamped_period_s)`."""
+def check_can_watch(message: dict[str, Any], limits: CanLimits) -> tuple[int, float, str | None]:
+    """Validates a `watch_can` WS frame and returns `(after_seq, clamped_period_s, run_id)`."""
     payload = {k: v for k, v in message.items() if k != "type"} if isinstance(message, dict) else message
     try:
         watch = WatchCanPayload.model_validate(payload)
@@ -124,7 +125,7 @@ def check_can_watch(message: dict[str, Any], limits: CanLimits) -> tuple[int, fl
     after_seq = 0 if watch.after_seq is None else watch.after_seq
     raw_period = limits.ws_period_ms_default if watch.period_ms is None else watch.period_ms
     clamped_ms = max(limits.ws_period_ms_min, min(limits.ws_period_ms_max, raw_period))
-    return after_seq, clamped_ms / 1000.0
+    return after_seq, clamped_ms / 1000.0, watch.run_id
 
 
 class CanTraceStore:
@@ -352,7 +353,7 @@ class CanTraceStore:
                 networks=list(self._networks),
                 frames=[],
                 dropped=dropped,
-                client_dropped=self._latest_seq - after_seq,
+                client_dropped=0,
                 cursor=self._latest_seq,
                 latest_seq=self._latest_seq,
                 has_more=False,
@@ -360,26 +361,40 @@ class CanTraceStore:
 
         oldest = next(iter(self._frames))
         effective_start = max(after_seq, oldest - 1)
-        client_dropped = effective_start - after_seq
+        span = self._latest_seq - effective_start
 
-        backlog = self._latest_seq - effective_start
-        if backlog_cap > 0 and backlog > backlog_cap:
-            skip = backlog - backlog_cap
-            effective_start += skip
-            client_dropped += skip
+        if effective_start < oldest:
+            kept_count = len(self._frames)
+            skip_count = (kept_count - backlog_cap) if (backlog_cap > 0 and kept_count > backlog_cap) else 0
+            frames = [pair[0] for pair in islice(self._frames.values(), skip_count, skip_count + limit)]
+            has_more = (skip_count + len(frames)) < kept_count
+            cursor = frames[-1][0] if (has_more and frames) else self._latest_seq
+            client_dropped = skip_count
+        elif (backlog_cap <= 0 or span <= backlog_cap) and span <= len(self._frames):
+            frames = []
+            cursor = effective_start
+            has_more = False
+            for seq in range(effective_start + 1, self._latest_seq + 1):
+                pair = self._frames.get(seq)
+                if pair is None:
+                    continue
+                if len(frames) >= limit:
+                    has_more = True
+                    break
+                frames.append(pair[0])
+                cursor = seq
+            if not has_more:
+                cursor = self._latest_seq
+            client_dropped = 0
+        else:
+            kept_after = [pair[0] for seq, pair in self._frames.items() if seq > effective_start]
+            kept_count = len(kept_after)
+            skip_count = (kept_count - backlog_cap) if (backlog_cap > 0 and kept_count > backlog_cap) else 0
+            frames = kept_after[skip_count : skip_count + limit]
+            has_more = (skip_count + len(frames)) < kept_count
+            cursor = frames[-1][0] if (has_more and frames) else self._latest_seq
+            client_dropped = skip_count
 
-        frames: list[list[Any]] = []
-        cursor = effective_start
-        for seq in range(effective_start + 1, self._latest_seq + 1):
-            pair = self._frames.get(seq)
-            cursor = seq
-            if pair is None:
-                continue
-            frames.append(pair[0])
-            if len(frames) >= limit:
-                break
-
-        has_more = cursor < self._latest_seq
         return CanReadResult(
             networks=list(self._networks),
             frames=frames,

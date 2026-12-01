@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +14,10 @@ from fake_runtime import DEFAULT_FEATURES, in_process_gui
 from vehicle_sil_gui.can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, CanTraceStore, check_can_watch
 from vehicle_sil_gui.session import Session
 from vehicle_sil_gui.variables_state import Rejected
+
+ROOT = Path(__file__).resolve().parents[3]
+CLIENT_BUNDLE = ROOT / "build" / "gui-client" / "vehicle-sil-gui-client.mjs"
+NODE = shutil.which("node")
 
 
 # ------------------------------------------------------------ CanTraceStore unit tests
@@ -163,12 +169,18 @@ def test_can_trace_store_read_after_chunking_and_slow_client_drops() -> None:
 
 
 def test_check_can_watch_validation_and_period_clamping() -> None:
-    assert check_can_watch({"type": "watch_can"}, CAN_LIMITS) == (0, 0.1)
-    assert check_can_watch({"type": "watch_can", "after_seq": 42, "period_ms": 250}, CAN_LIMITS) == (42, 0.25)
-    assert check_can_watch({"type": "watch_can", "after_seq": 0, "period_ms": 1}, CAN_LIMITS) == (0, 0.05)
-    assert check_can_watch({"type": "watch_can", "after_seq": 0, "period_ms": 99_999}, CAN_LIMITS) == (0, 5.0)
+    assert check_can_watch({"type": "watch_can"}, CAN_LIMITS) == (0, 0.1, None)
+    assert check_can_watch({"type": "watch_can", "run_id": None}, CAN_LIMITS) == (0, 0.1, None)
+    assert check_can_watch(
+        {"type": "watch_can", "run_id": "run-1", "after_seq": 42, "period_ms": 250}, CAN_LIMITS
+    ) == (42, 0.25, "run-1")
+    assert check_can_watch({"type": "watch_can", "after_seq": 0, "period_ms": 1}, CAN_LIMITS) == (0, 0.05, None)
+    assert check_can_watch({"type": "watch_can", "after_seq": 0, "period_ms": 99_999}, CAN_LIMITS) == (0, 5.0, None)
 
     for bad in (
+        {"type": "watch_can", "run_id": ""},
+        {"type": "watch_can", "run_id": 123},
+        {"type": "watch_can", "run_id": True},
         {"type": "watch_can", "after_seq": -1},
         {"type": "watch_can", "after_seq": True},
         {"type": "watch_can", "after_seq": "0"},
@@ -180,6 +192,90 @@ def test_check_can_watch_validation_and_period_clamping() -> None:
         with pytest.raises(Rejected) as exc:
             check_can_watch(bad, CAN_LIMITS)
         assert exc.value.code == "invalid-watch"
+
+
+def test_can_trace_store_disjoint_buffer_and_client_drops_including_asymmetric_multibus_and_oversized() -> None:
+    # 1. Oversized single frame: accounted in dropped.buffer only, never double-counted in client_dropped
+    tiny = CanTraceStore(
+        limits=CanLimits(max_frames=100, max_frames_per_network=100, max_bytes=150),
+        record_can=True,
+    )
+    tiny.add_batch(["CAN_A"], [[1.0, 0, 0x100, 0, 64, "AA" * 64]])
+    assert tiny.total_frames == 1
+    assert tiny.kept_frames == 0
+    r_tiny = tiny.read_after(0)
+    assert r_tiny.frames == []
+    assert r_tiny.dropped["buffer"] == 1
+    assert r_tiny.client_dropped == 0
+    assert r_tiny.cursor == 1
+    assert r_tiny.has_more is False
+    assert r_tiny.dropped["buffer"] + r_tiny.client_dropped == 1
+
+    # 2. Single-bus late joiner exceeding both max_frames_per_network and backlog_cap
+    # 120 frames, max_frames_per_network=50 -> 70 buffer-evicted, 50 kept; backlog_cap=24 -> 26 client_dropped, 24 delivered
+    store = CanTraceStore(
+        limits=CanLimits(max_frames=100, max_frames_per_network=50, ws_batch_frames=3),
+        record_can=True,
+    )
+    store.add_batch(["CAN_A"], [[float(i), 0, 0x100, 0, 1, "00"] for i in range(120)])
+    cursor = 0
+    received_seqs: list[int] = []
+    total_client_dropped = 0
+    while True:
+        res = store.read_after(cursor)
+        total_client_dropped += res.client_dropped
+        received_seqs.extend(f[0] for f in res.frames)
+        cursor = res.cursor
+        if not res.has_more:
+            break
+    assert store.dropped_dict()["buffer"] == 70
+    assert total_client_dropped == 26
+    assert len(received_seqs) == 24
+    assert received_seqs[0] == 97 and received_seqs[-1] == 120
+    assert store.dropped_dict()["buffer"] + total_client_dropped + len(received_seqs) == store.total_frames
+
+    # 3. Asymmetric multi-bus per-network eviction where raw seq span > backlog_cap, but kept frames <= backlog_cap:
+    # SLOW keeps seq=1, FAST floods 600 frames with max_frames_per_network=20 (buffer=580), backlog_cap=40 -> kept=21 <= 40
+    asym = CanTraceStore(
+        limits=CanLimits(max_frames=100, max_frames_per_network=20, ws_batch_frames=5),
+        record_can=True,
+    )
+    asym.add_batch(["SLOW"], [[0.0, 0, 0x111, 0, 1, "01"]])
+    asym.add_batch(["FAST"], [[float(i), 0, 0x222, 0, 1, "02"] for i in range(1, 601)])
+    assert asym.kept_frames == 21
+    assert asym.dropped_dict()["buffer"] == 580
+    r_asym_0 = asym.read_after(0)
+    assert r_asym_0.client_dropped == 0
+    assert r_asym_0.frames[0][0] == 1  # SLOW's surviving seq=1 is preserved!
+    assert r_asym_0.frames[1][0] == 582
+
+    # Reading from after_seq=1 skips only evicted FAST holes with client_dropped=0
+    r_asym_1 = asym.read_after(1)
+    assert r_asym_1.client_dropped == 0
+    assert r_asym_1.frames[0][0] == 582
+
+    # 4. Asymmetric multi-bus eviction where surviving kept frames ALSO exceed backlog_cap:
+    # SLOW keeps seq=1, FAST keeps 50 (evicts 50), backlog_cap=24 -> kept=51 > 24 -> client_dropped=27, received=24
+    asym2 = CanTraceStore(
+        limits=CanLimits(max_frames=200, max_frames_per_network=50, ws_batch_frames=3),
+        record_can=True,
+    )
+    asym2.add_batch(["SLOW"], [[0.0, 0, 0x111, 0, 1, "01"]])
+    asym2.add_batch(["FAST"], [[float(i), 0, 0x222, 0, 1, "02"] for i in range(1, 101)])
+    cursor = 0
+    got_seqs: list[int] = []
+    client_skipped = 0
+    while True:
+        res = asym2.read_after(cursor)
+        client_skipped += res.client_dropped
+        got_seqs.extend(f[0] for f in res.frames)
+        cursor = res.cursor
+        if not res.has_more:
+            break
+    assert asym2.dropped_dict()["buffer"] == 50
+    assert client_skipped == 27
+    assert len(got_seqs) == 24
+    assert asym2.dropped_dict()["buffer"] + client_skipped + len(got_seqs) == asym2.total_frames
 
 
 # ------------------------------------------------------------ Session Events v4 ingestion
@@ -309,11 +405,11 @@ def test_ws_slow_client_drop_accounting_and_buffer_flood_isolation() -> None:
             assert g.server.runs.session.can_trace.kept_frames == 30
             assert g.server.runs.session.can_trace.oldest_seq == 71
 
-            # Client asks for after_seq=0 -> falls behind oldest_seq=71 -> reports exact client_dropped=70
+            # Client asks for after_seq=0 -> 70 server buffer-evicted, 30 surviving <= backlog_cap(40) -> client_dropped=0
             await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
             got = await sock.until(lambda m: m["type"] == "can_frames")
             first = got[-1]
-            assert first["client_dropped"] == 70
+            assert first["client_dropped"] == 0
             assert first["dropped"]["buffer"] == 70
             assert first["frames"][0][0] == 71
             assert len(first["frames"]) == 5
@@ -369,5 +465,232 @@ def test_can_status_visibility_reasons_not_requested_unsupported_and_no_networks
             assert got[-1]["can"]["reason"] == "no-can-networks"
             await run.finish()
             await sock.close()
+
+    asyncio.run(scenario())
+
+
+def test_ws_watch_can_resets_after_seq_on_run_id_mismatch_and_silence_stream_seq_order() -> None:
+    async def scenario() -> None:
+        async with in_process_gui(can_limits=CanLimits(ws_period_ms_min=50, ws_period_ms_default=50)) as g:
+            st, started = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st == 200
+            run = g.runtime.runs[-1]
+            await run.started.wait()
+            run.emit("run_start", run=started["run_id"], id=1)
+            run.emit("can_status", run=started["run_id"], state="recording", networks=["CAN_A"])
+            run.emit(
+                "can_batch",
+                run=started["run_id"],
+                networks=["CAN_A"],
+                frames=[[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 21)],
+            )
+
+            # Reconnecting client sends stale run_id + after_seq=15 -> server resets after_seq to 0 and delivers 1..20
+            sock = await g.client.ws()
+            await sock.until(is_synced)
+            await sock.send({"type": "watch_can", "run_id": "stale-run-id", "after_seq": 15, "period_ms": 50})
+            got = await sock.until(lambda m: m["type"] == "can_frames" and len(m["frames"]) == 20)
+            assert [f[0] for f in got[-1]["frames"]] == list(range(1, 21))
+            assert got[-1]["client_dropped"] == 0
+
+            # Silence recovery followed by can_status must have strictly ascending stream_seq
+            assert g.server.runs.session is not None
+            g.server.runs.session.silent_s = 12
+            before_count = len(sock.received)
+            run.emit("can_status", run=started["run_id"], state="ended", networks=["CAN_A"])
+            await sock.until(lambda m: m["type"] == "can_status" and m["can"]["state"] == "ended")
+            tail = [m for m in sock.received[before_count:] if "stream_seq" in m]
+            seqs = [m["stream_seq"] for m in tail]
+            assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+            run.emit("result", run=started["run_id"], result={"result": "passed", "ok": True})
+            await run.finish()
+            await sock.until(is_ended)
+            await sock.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(
+    NODE is None or not CLIENT_BUNDLE.is_file(),
+    reason="requires node and built build/gui-client/vehicle-sil-gui-client.mjs",
+)
+def test_real_gui_client_reconnect_and_connected_run_switch_regression() -> None:
+    """Real GuiServer + real GuiClient (default batchMs=100) regression for B1 (reconnect) and B2 (connected burst)."""
+    assert NODE is not None
+    bundle_url = CLIENT_BUNDLE.resolve().as_uri()
+    node_script = f"""
+import readline from 'node:readline';
+import {{ createClient }} from {json.dumps(bundle_url)};
+
+const [baseUrl, token] = process.argv.slice(1);
+const client = createClient({{ baseUrl, token }});
+client.connect();
+const stopWatch = client.can.watch({{ periodMs: 50 }});
+
+const snapSummary = () => {{
+  const s = client.can.state();
+  return {{
+    runId: s.runId,
+    frames: s.frames.length,
+    firstSeq: s.frames[0]?.seq ?? null,
+    lastSeq: s.frames.at(-1)?.seq ?? null,
+    latestSeq: s.latestSeq,
+    clientDropped: s.clientDropped,
+    connection: client.connection.state.get(),
+  }};
+}};
+
+const waitFor = (pred, timeoutMs = 15000) => new Promise((resolve, reject) => {{
+  const check = () => {{
+    const s = snapSummary();
+    if (pred(s)) {{
+      clearTimeout(timer);
+      unsubCan();
+      unsubConn();
+      resolve(s);
+    }}
+  }};
+  const timer = setTimeout(() => {{
+    unsubCan();
+    unsubConn();
+    reject(new Error('timeout waiting; last=' + JSON.stringify(snapSummary())));
+  }}, timeoutMs);
+  const unsubCan = client.can.subscribe(check);
+  const unsubConn = client.connection.state.subscribe(check);
+  check();
+}});
+
+const rl = readline.createInterface({{ input: process.stdin }});
+rl.on('line', async (line) => {{
+  const cmd = JSON.parse(line);
+  try {{
+    if (cmd.op === 'wait') {{
+      const s = await waitFor(
+        (cur) => cur.runId === cmd.runId && cur.latestSeq >= cmd.latestSeq,
+      );
+      // Allow an extra 250 ms for any spurious duplicate watch_can response (B2 guard)
+      await new Promise((r) => setTimeout(r, 250));
+      process.stdout.write(JSON.stringify({{ ok: true, snap: snapSummary(), initial: s }}) + '\\n');
+    }} else if (cmd.op === 'wait_closed') {{
+      const s = await waitFor((cur) => cur.connection !== 'open');
+      process.stdout.write(JSON.stringify({{ ok: true, snap: s }}) + '\\n');
+    }} else if (cmd.op === 'quit') {{
+      stopWatch();
+      client.close();
+      process.stdout.write(JSON.stringify({{ ok: true }}) + '\\n');
+      process.exit(0);
+    }}
+  }} catch (err) {{
+    process.stdout.write(JSON.stringify({{ ok: false, error: String(err) }}) + '\\n');
+    process.exit(1);
+  }}
+}});
+"""
+
+    async def scenario() -> None:
+        limits = CanLimits(ws_batch_frames=100, ws_period_ms_min=50, ws_period_ms_default=50)
+        async with in_process_gui(can_limits=limits) as g:
+            base_url = f"http://127.0.0.1:{g.port}/"
+            proc = await asyncio.create_subprocess_exec(
+                NODE,
+                "--input-type=module",
+                "-e",
+                node_script,
+                base_url,
+                g.token,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+
+            async def ask(cmd: dict) -> dict:
+                proc.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=20)
+                assert raw, f"node exited early: {await proc.stderr.read() if proc.stderr else b''}"
+                resp = json.loads(raw.decode("utf-8"))
+                assert resp.get("ok"), resp
+                return resp
+
+            try:
+                # --- B1: WS disconnect across run switch -> frames 1..80 delivered, clientDropped == 0 ---
+                st, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+                assert st == 200
+                run1 = g.runtime.runs[-1]
+                await run1.started.wait()
+                run1.emit("run_start", run=r1["run_id"], id=1)
+                run1.emit("can_status", run=r1["run_id"], state="recording", networks=["CAN_A"])
+                run1.emit(
+                    "can_batch",
+                    run=r1["run_id"],
+                    networks=["CAN_A"],
+                    frames=[[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 61)],
+                )
+                resp1 = await ask({"op": "wait", "runId": r1["run_id"], "latestSeq": 60})
+                assert resp1["snap"]["frames"] == 60
+                assert resp1["snap"]["clientDropped"] == 0
+
+                # Drop client WS while switching from run 1 -> run 2 (80 frames)
+                for ws in list(g.server.ws._sockets):
+                    await ws.close(code=1001, message=b"simulated-drop")
+                await ask({"op": "wait_closed"})
+
+                run1.emit("can_status", run=r1["run_id"], state="ended", networks=["CAN_A"])
+                run1.emit("result", run=r1["run_id"], result={"result": "passed", "ok": True})
+                await run1.finish()
+
+                st, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+                assert st == 200
+                run2 = g.runtime.runs[-1]
+                await run2.started.wait()
+                run2.emit("run_start", run=r2["run_id"], id=2)
+                run2.emit("can_status", run=r2["run_id"], state="recording", networks=["CAN_A"])
+                run2.emit(
+                    "can_batch",
+                    run=r2["run_id"],
+                    networks=["CAN_A"],
+                    frames=[[float(i), 0, 0x200, 0, 1, "BB"] for i in range(1, 81)],
+                )
+
+                resp2 = await ask({"op": "wait", "runId": r2["run_id"], "latestSeq": 80})
+                assert resp2["snap"]["frames"] == 80
+                assert resp2["snap"]["firstSeq"] == 1
+                assert resp2["snap"]["lastSeq"] == 80
+                assert resp2["snap"]["clientDropped"] == 0
+
+                # --- B2: Connected run switch bursting past backlog_cap (800) -> clientDropped == 200 (never 400) ---
+                run2.emit("can_status", run=r2["run_id"], state="ended", networks=["CAN_A"])
+                run2.emit("result", run=r2["run_id"], result={"result": "passed", "ok": True})
+                await run2.finish()
+
+                st, r3 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+                assert st == 200
+                run3 = g.runtime.runs[-1]
+                await run3.started.wait()
+                run3.emit("run_start", run=r3["run_id"], id=3)
+                run3.emit("can_status", run=r3["run_id"], state="recording", networks=["CAN_A"])
+                run3.emit(
+                    "can_batch",
+                    run=r3["run_id"],
+                    networks=["CAN_A"],
+                    frames=[[float(i), 0, 0x300, 0, 1, "CC"] for i in range(1, 1001)],
+                )
+
+                resp3 = await ask({"op": "wait", "runId": r3["run_id"], "latestSeq": 1000})
+                assert resp3["snap"]["frames"] == 800
+                assert resp3["snap"]["firstSeq"] == 201
+                assert resp3["snap"]["lastSeq"] == 1000
+                assert resp3["snap"]["clientDropped"] == 200
+
+                run3.emit("can_status", run=r3["run_id"], state="ended", networks=["CAN_A"])
+                run3.emit("result", run=r3["run_id"], result={"result": "passed", "ok": True})
+                await run3.finish()
+                await ask({"op": "quit"})
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
 
     asyncio.run(scenario())

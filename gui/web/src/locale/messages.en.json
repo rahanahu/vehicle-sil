@@ -54,90 +54,6 @@
       "source": "言語（Language）: {$language}",
       "target": "Language: {$language}"
     },
-    "7698381377817405864": {
-      "source": "シミュレーション制御",
-      "target": "Simulation controls"
-    },
-    "3733201445584599627": {
-      "source": "目標速度",
-      "target": "Target speed"
-    },
-    "72022720000230524": {
-      "source": "実速度",
-      "target": "Actual"
-    },
-    "3152664278801110906": {
-      "source": "遅延",
-      "target": "Lag"
-    },
-    "7181536990766699085": {
-      "source": "{$INTERPOLATION} ms",
-      "target": "{$INTERPOLATION} ms"
-    },
-    "5622577318708264383": {
-      "source": "仮想時刻",
-      "target": "Virtual time"
-    },
-    "3969642018190845113": {
-      "source": "{$INTERPOLATION} s",
-      "target": "{$INTERPOLATION} s"
-    },
-    "7163441862337537378": {
-      "source": "接続中",
-      "target": "Connecting"
-    },
-    "871108098716324405": {
-      "source": "未接続",
-      "target": "Offline"
-    },
-    "7112485787729610337": {
-      "source": "起動中",
-      "target": "Starting"
-    },
-    "3272676266885958350": {
-      "source": "参加待ち",
-      "target": "Waiting"
-    },
-    "headerStatusStopping": {
-      "source": "停止中",
-      "target": "Stopping"
-    },
-    "1483151911201142225": {
-      "source": "一時停止中",
-      "target": "Paused"
-    },
-    "4790358423910213729": {
-      "source": "実行中",
-      "target": "Running"
-    },
-    "headerStatusEnded": {
-      "source": "終了",
-      "target": "Ended"
-    },
-    "5561109810048431292": {
-      "source": "成功",
-      "target": "Passed"
-    },
-    "4584084038807311533": {
-      "source": "失敗",
-      "target": "Failed"
-    },
-    "headerStatusStopped": {
-      "source": "停止",
-      "target": "Stopped"
-    },
-    "7315996398969477706": {
-      "source": "異常終了",
-      "target": "Crashed"
-    },
-    "1301276980482358704": {
-      "source": "待機中",
-      "target": "Idle"
-    },
-    "2003932294110602969": {
-      "source": "ネットワークの設計",
-      "target": "Network design"
-    },
     "870048647450167629": {
       "source": "CAN モニター",
       "target": "CAN monitor"
@@ -185,6 +101,10 @@
     "2273894035185406870": {
       "source": " サーバーとの接続が切れています。表示中のフレームは古い可能性があります。 ",
       "target": " Disconnected from the server. Displayed frames may be stale. "
+    },
+    "1625242719182437802": {
+      "source": " サーバーへ接続しています… ",
+      "target": " Connecting to the server... "
     },
     "7737355667145533642": {
       "source": " 実行が接続されていません。{$START_LINK}「実行」の画面{$CLOSE_LINK}で「仮想時刻付き CAN フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。 ",
@@ -322,9 +242,9 @@
       "source": " さらに表示 ",
       "target": " Load earlier "
     },
-    "5757539610760010083": {
-      "source": " 最新 300 件に戻す ",
-      "target": " Back to latest 300 "
+    "6114924418406179054": {
+      "source": " 最新 {$INTERPOLATION} 件に戻す ",
+      "target": " Back to latest {$INTERPOLATION} "
     },
     "2380662066263994604": {
       "source": "{$INTERPOLATION} 件中 0 件を表示しています。",
@@ -473,6 +393,78 @@
     "4046957617045845893": {
       "source": "0xFF (グローバル)",
       "target": "0xFF (Global)"
+    },
+    "7698381377817405864": {
+      "source": "シミュレーション制御",
+      "target": "Simulation controls"
+    },
+    "3733201445584599627": {
+      "source": "目標速度",
+      "target": "Target speed"
+    },
+    "72022720000230524": {
+      "source": "実速度",
+      "target": "Actual"
+    },
+    "3152664278801110906": {
+      "source": "遅延",
+      "target": "Lag"
+    },
+    "7181536990766699085": {
+      "source": "{$INTERPOLATION} ms",
+      "target": "{$INTERPOLATION} ms"
+    },
+    "5622577318708264383": {
+      "source": "仮想時刻",
+      "target": "Virtual time"
+    },
+    "3969642018190845113": {
+      "source": "{$INTERPOLATION} s",
+      "target": "{$INTERPOLATION} s"
+    },
+    "7163441862337537378": {
+      "source": "接続中",
+      "target": "Connecting"
+    },
+    "7112485787729610337": {
+      "source": "起動中",
+      "target": "Starting"
+    },
+    "3272676266885958350": {
+      "source": "参加待ち",
+      "target": "Waiting"
+    },
+    "headerStatusStopping": {
+      "source": "停止中",
+      "target": "Stopping"
+    },
+    "1483151911201142225": {
+      "source": "一時停止中",
+      "target": "Paused"
+    },
+    "4790358423910213729": {
+      "source": "実行中",
+      "target": "Running"
+    },
+    "headerStatusEnded": {
+      "source": "終了",
+      "target": "Ended"
+    },
+    "5561109810048431292": {
+      "source": "成功",
+      "target": "Passed"
+    },
+    "4584084038807311533": {
+      "source": "失敗",
+      "target": "Failed"
+    },
+    "headerStatusStopped": {
+      "source": "停止",
+      "target": "Stopped"
+    },
+    "7315996398969477706": {
+      "source": "異常終了",
+      "target": "Crashed"
     },
     "2003932294110602969": {
       "source": "ネットワークの設計",
@@ -1529,6 +1521,14 @@
     "609699167774193630": {
       "source": "CAN 待機中",
       "target": "CAN waiting"
+    },
+    "6131806942336747955": {
+      "source": "CAN ネットワークなし",
+      "target": "No CAN networks"
+    },
+    "2950415635154199428": {
+      "source": "ライブ CAN 非対応",
+      "target": "Live CAN unsupported"
     },
     "4183586689754806617": {
       "source": "CAN 記録が有効",

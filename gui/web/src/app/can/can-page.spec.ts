@@ -6,7 +6,7 @@ import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { CanPage, DEFAULT_RENDER_WINDOW } from './can-page';
+import { CanPage, DEFAULT_RENDER_WINDOW, formatDeltaMs } from './can-page';
 
 describe('CanPage', () => {
   let fake: FakeWebSockets;
@@ -416,5 +416,22 @@ describe('CanPage', () => {
     TestBed.tick();
     expect(rows()).toHaveLength(count);
     expect(rows()[0].getAttribute('data-seq')).toBe('1');
+  });
+
+  it('shows connecting banner while connecting instead of unattached and formats negative deltaMs cleanly', async () => {
+    // Before socket opens, connectionState is 'connecting'
+    expect(byId('can-banner-connecting')).not.toBeNull();
+    expect(byId('can-banner-unattached')).toBeNull();
+
+    fake.last().open();
+    sendHello(null, null);
+    await advance();
+    expect(byId('can-banner-connecting')).toBeNull();
+    expect(byId('can-banner-unattached')).not.toBeNull();
+
+    expect(formatDeltaMs(null)).toBe('—');
+    expect(formatDeltaMs(0)).toBe('+0.000');
+    expect(formatDeltaMs(1.5)).toBe('+1.500');
+    expect(formatDeltaMs(-1.5)).toBe('-1.500');
   });
 });

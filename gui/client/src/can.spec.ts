@@ -324,13 +324,19 @@ describe('ClientCan / CanFeed', () => {
       const stop1 = client.can.watch();
       expect(sock1.sent.at(-1)).toEqual({
         type: 'watch_can',
+        run_id: 'run-1',
         after_seq: 0,
         period_ms: CAN_WATCH_PERIOD_MS,
       });
 
       // Second watcher asks for 10 ms -> clamped to 50 ms
       const stop2 = client.can.watch({ periodMs: 10 });
-      expect(sock1.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 0, period_ms: 50 });
+      expect(sock1.sent.at(-1)).toEqual({
+        type: 'watch_can',
+        run_id: 'run-1',
+        after_seq: 0,
+        period_ms: 50,
+      });
 
       // Receive 2 frames and slow-client drop count
       sock1.send({
@@ -353,24 +359,35 @@ describe('ClientCan / CanFeed', () => {
       // Stopping faster watcher restores 100 ms with after_seq=6
       stop2();
       stop2(); // idempotent
-      expect(sock1.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 6, period_ms: 100 });
+      expect(sock1.sent.at(-1)).toEqual({
+        type: 'watch_can',
+        run_id: 'run-1',
+        after_seq: 6,
+        period_ms: 100,
+      });
 
-      // Disconnect -> visibility becomes unattached; reconnect -> auto-re-watches from latestSeq=6
+      // Disconnect -> visibility becomes unattached; reconnect does NOT send watch_can before hello
       sock1.close(1006, 'dropped');
       expect(client.can.state().visibility).toBe('unattached');
       vi.advanceTimersByTime(2000);
       const sock2 = sockets.last();
       expect(sock2).not.toBe(sock1);
       sock2.open();
-      expect(sock2.sent).toEqual(
-        expect.arrayContaining([{ type: 'watch_can', after_seq: 6, period_ms: 100 }]),
-      );
+      expect(sock2.sent.some((m) => (m as { type?: string }).type === 'watch_can')).toBe(false);
 
-      // Same run hello keeps frames; switching to run-2 resets buffer and re-watches from 0
+      // Same instance + same run hello keeps frames and sends watch_can from latestSeq=6
       sock2.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
       vi.advanceTimersByTime(100);
       expect(client.can.state().frames).toHaveLength(2);
+      expect(sock2.sent.at(-1)).toEqual({
+        type: 'watch_can',
+        run_id: 'run-1',
+        after_seq: 6,
+        period_ms: 100,
+      });
 
+      // Connected run switch to run-2 resets client buffer without sending a redundant watch_can
+      const sentBeforeSwitch = sock2.sent.length;
       sock2.send({
         type: 'session',
         stream_seq: 2,
@@ -382,7 +399,7 @@ describe('ClientCan / CanFeed', () => {
       expect(client.can.state().clientDropped).toBe(0);
       expect(client.can.state().latestSeq).toBe(0);
       expect(client.can.state().visibility).toBe('waiting');
-      expect(sock2.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 0, period_ms: 100 });
+      expect(sock2.sent).toHaveLength(sentBeforeSwitch);
 
       // Stopping last watcher sends unwatch_can
       stop1();
@@ -480,6 +497,138 @@ describe('ClientCan / CanFeed', () => {
 
       unsub();
       front.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends watch_can with after_seq=0 upon hello after reconnect across run switch or server restart (B1)', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        socket: sockets.factory,
+      });
+      client.connect();
+      const sock1 = sockets.last();
+      sock1.open();
+      const stop = client.can.watch({ periodMs: 50 });
+      sock1.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
+      sock1.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['J1939_CAN'],
+        frames: Array.from({ length: 60 }, (_, i) => [i + 1, i * 1.0, 0, 0x100, 0, 1, 'aa']),
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 60,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().latestSeq).toBe(60);
+
+      // Disconnect while run-1 ends and run-2 starts -> reconnect
+      sock1.close(1006, 'dropped');
+      vi.advanceTimersByTime(2000);
+      const sock2 = sockets.last();
+      sock2.open();
+      // Must NOT send watch_can before hello arrives
+      expect(sock2.sent.some((m) => (m as { type?: string }).type === 'watch_can')).toBe(false);
+
+      // Server sends hello for run-2 -> client sends watch_can(run_id: 'run-2', after_seq: 0)
+      sock2.send(makeHelloPayload('inst-1', makeSessionPayload('run-2', makeCanSummary())));
+      sock2.send({ type: 'synced', stream_seq: 2, run_id: 'run-2', last_seq: 1 });
+      vi.advanceTimersByTime(100);
+      expect(sock2.sent.filter((m) => (m as { type?: string }).type === 'watch_can')).toEqual([
+        { type: 'watch_can', run_id: 'run-2', after_seq: 0, period_ms: 50 },
+      ]);
+
+      // Server delivers frames 1..80 of run-2 -> all 80 retained with clientDropped=0
+      sock2.send({
+        type: 'can_frames',
+        run_id: 'run-2',
+        networks: ['J1939_CAN'],
+        frames: Array.from({ length: 80 }, (_, i) => [i + 1, i * 1.0, 0, 0x200, 0, 1, 'bb']),
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 80,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().frames).toHaveLength(80);
+      expect(client.can.state().frames[0].seq).toBe(1);
+      expect(client.can.state().latestSeq).toBe(80);
+      expect(client.can.state().clientDropped).toBe(0);
+
+      // Reconnect to new server instance (inst-2) even with same run_id ('run-2') resets after_seq=0
+      sock2.close(1006, 'restarted');
+      vi.advanceTimersByTime(2000);
+      const sock3 = sockets.last();
+      sock3.open();
+      sock3.send(makeHelloPayload('inst-2', makeSessionPayload('run-2', makeCanSummary())));
+      vi.advanceTimersByTime(100);
+      expect(sock3.sent.filter((m) => (m as { type?: string }).type === 'watch_can')).toEqual([
+        { type: 'watch_can', run_id: 'run-2', after_seq: 0, period_ms: 50 },
+      ]);
+
+      stop();
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not double-count clientDropped on connected run switch under default batchMs (B2)', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        socket: sockets.factory,
+      });
+      client.connect();
+      const sock = sockets.last();
+      sock.open();
+      const stop = client.can.watch({ periodMs: 50 });
+      sock.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
+      vi.advanceTimersByTime(100);
+
+      const watchCountBefore = sock.sent.filter(
+        (m) => (m as { type?: string }).type === 'watch_can',
+      ).length;
+
+      // Connected run switch: session(run-2) and first burst can_frames arrive within one 100ms batch
+      sock.send({
+        type: 'session',
+        stream_seq: 2,
+        session: makeSessionPayload('run-2', makeCanSummary({ state: 'recording' })),
+      });
+      sock.send({
+        type: 'can_frames',
+        run_id: 'run-2',
+        networks: ['J1939_CAN'],
+        frames: Array.from({ length: 100 }, (_, i) => [201 + i, i * 1.0, 0, 0x300, 0, 1, 'cc']),
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 200,
+        latest_seq: 1000,
+        has_more: true,
+      });
+      vi.advanceTimersByTime(100);
+
+      // No redundant watch_can sent on connected session switch -> clientDropped stays exact (200)
+      const watchCountAfter = sock.sent.filter(
+        (m) => (m as { type?: string }).type === 'watch_can',
+      ).length;
+      expect(watchCountAfter).toBe(watchCountBefore);
+      expect(client.can.state().runId).toBe('run-2');
+      expect(client.can.state().clientDropped).toBe(200);
+      expect(client.can.state().frames[0].seq).toBe(201);
+
+      stop();
+      client.close();
     } finally {
       vi.useRealTimers();
     }

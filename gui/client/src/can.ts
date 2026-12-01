@@ -183,6 +183,8 @@ export class CanFeed implements ClientCan {
   private clientEvicted = 0;
   private lastTimedAtMs: number | null = null;
   private connected: boolean;
+  private helloReceived: boolean;
+  private pendingAfterSeq: number | undefined;
   private nextWatcherId = 0;
   private readonly watchers = new Map<number, WatcherEntry>();
   private sentPeriodMs: number | null = null;
@@ -197,11 +199,16 @@ export class CanFeed implements ClientCan {
     private readonly maxFrames: number = MAX_CLIENT_CAN_FRAMES,
   ) {
     this.connected = connectionState ? connectionState.get() === 'open' : true;
+    this.helloReceived = connectionState === undefined;
     this.snapshotValue = new Writable<CanSnapshot>(this.buildSnapshot(), Object.is, onError);
     link.onBatch((batch, current) => this.receive(batch, current));
     if (connectionState) {
       this.stopConnectionSub = connectionState.subscribe((state) => {
         const nextConnected = state === 'open';
+        if (!nextConnected) {
+          this.helloReceived = false;
+          this.sentPeriodMs = null;
+        }
         if (nextConnected === this.connected) return;
         this.connected = nextConnected;
         this.publish();
@@ -231,10 +238,13 @@ export class CanFeed implements ClientCan {
         ? options.afterSeq
         : undefined;
 
-    if (!wasWatching || explicitAfterSeq !== undefined || periodMs !== this.sentPeriodMs) {
+    if (!this.helloReceived) {
+      if (explicitAfterSeq !== undefined) {
+        this.pendingAfterSeq = explicitAfterSeq;
+      }
+    } else if (!wasWatching || explicitAfterSeq !== undefined || periodMs !== this.sentPeriodMs) {
       const afterSeq = explicitAfterSeq !== undefined ? explicitAfterSeq : this.latestSeq;
-      this.sentPeriodMs = periodMs;
-      this.link.send({ type: 'watch_can', after_seq: afterSeq, period_ms: periodMs });
+      this.sendWatch(afterSeq);
     }
     if (!wasWatching) {
       this.publish();
@@ -247,14 +257,18 @@ export class CanFeed implements ClientCan {
       this.watchers.delete(id);
       if (this.watchers.size === 0) {
         this.sentPeriodMs = null;
-        this.link.send({ type: 'unwatch_can' });
+        this.pendingAfterSeq = undefined;
+        if (this.helloReceived) {
+          this.link.send({ type: 'unwatch_can' });
+        }
         this.publish();
         return;
       }
-      const nextPeriod = this.effectivePeriodMs();
-      if (nextPeriod !== this.sentPeriodMs) {
-        this.sentPeriodMs = nextPeriod;
-        this.link.send({ type: 'watch_can', after_seq: this.latestSeq, period_ms: nextPeriod });
+      if (this.helloReceived) {
+        const nextPeriod = this.effectivePeriodMs();
+        if (nextPeriod !== this.sentPeriodMs) {
+          this.sendWatch(this.latestSeq);
+        }
       }
     };
   }
@@ -271,12 +285,29 @@ export class CanFeed implements ClientCan {
 
   // --- Connection & Run Lifecycle Hooks --------------------------------------------------------
 
-  /** Messages sent right after authenticating on connect / reconnect. */
-  resume(): WatchCanMessage[] {
-    if (this.watchers.size === 0) return [];
-    const periodMs = this.effectivePeriodMs();
-    this.sentPeriodMs = periodMs;
-    return [{ type: 'watch_can', after_seq: this.latestSeq, period_ms: periodMs }];
+  /**
+   * Handles server `hello`: resets run state if `instance` or `runId` changed, and sends `watch_can`
+   * with `after_seq: 0` on change or `this.latestSeq` only when reconnecting to the same instance + run.
+   */
+  onHello(instance: string, runId: string | null): boolean {
+    const instanceChanged = this.instanceId !== null && this.instanceId !== instance;
+    this.instanceId = instance;
+    const switchedRun = instanceChanged || runId !== this.runId;
+    this.helloReceived = true;
+    if (switchedRun) {
+      this.resetRunState(runId);
+    }
+    const pendingAfterSeq = this.pendingAfterSeq;
+    this.pendingAfterSeq = undefined;
+    if (this.watchers.size > 0) {
+      const afterSeq = switchedRun
+        ? 0
+        : pendingAfterSeq !== undefined
+          ? pendingAfterSeq
+          : this.latestSeq;
+      this.sendWatch(afterSeq);
+    }
+    return switchedRun;
   }
 
   dispose(): void {
@@ -285,30 +316,17 @@ export class CanFeed implements ClientCan {
 
   beforeRunSwitch(
     beforeBatch: readonly unknown[],
-    skippedBatch: readonly unknown[],
+    _skippedBatch: readonly unknown[],
     current: () => boolean = () => true,
   ): void {
-    let sawResync = false;
     const preSwitch: unknown[] = [];
     for (const message of beforeBatch) {
-      if (isObject(message) && message['type'] === 'resync') {
-        sawResync = true;
-      } else {
+      if (isObject(message) && message['type'] !== 'resync') {
         preSwitch.push(message);
       }
     }
     if (preSwitch.length > 0) {
       this.receive(preSwitch, current);
-      if (!current()) return;
-    }
-    for (const message of skippedBatch) {
-      if (!current()) return;
-      if (isObject(message) && message['type'] === 'resync') {
-        sawResync = true;
-      }
-    }
-    if (sawResync && current() && this.watchers.size > 0) {
-      this.sendWatch(this.latestSeq);
     }
   }
 
@@ -321,9 +339,6 @@ export class CanFeed implements ClientCan {
     const changed = instanceChanged || sessionId !== this.runId;
     if (!changed) return () => undefined;
     this.resetRunState(sessionId);
-    if (this.watchers.size > 0 && sessionId !== null) {
-      this.sendWatch(0);
-    }
     return this.snapshotValue.setDeferred(this.buildSnapshot());
   }
 
@@ -353,22 +368,13 @@ export class CanFeed implements ClientCan {
       if (!message) continue;
       switch (message.type) {
         case 'resync': {
-          if (this.watchers.size > 0) {
-            this.sendWatch(this.latestSeq);
-          }
+          this.helloReceived = false;
+          this.sentPeriodMs = null;
           break;
         }
         case 'hello': {
-          const nextInstance = message.instance;
-          const instanceChanged = this.instanceId !== null && this.instanceId !== nextInstance;
-          this.instanceId = nextInstance;
           const nextRunId = message.session?.id ?? null;
-          const switchedRun = instanceChanged || nextRunId !== this.runId;
-          if (switchedRun) {
-            this.resetRunState(nextRunId);
-            if (this.watchers.size > 0 && nextRunId !== null) {
-              this.sendWatch(0);
-            }
+          if (this.onHello(message.instance, nextRunId)) {
             dirty = true;
           }
           if (message.session?.can) {
@@ -384,9 +390,6 @@ export class CanFeed implements ClientCan {
           const nextRunId = message.session.id;
           if (nextRunId !== this.runId) {
             this.resetRunState(nextRunId);
-            if (this.watchers.size > 0) {
-              this.sendWatch(0);
-            }
             dirty = true;
           }
           if (message.session.can) {
@@ -495,6 +498,9 @@ export class CanFeed implements ClientCan {
   }
 
   private resetRunState(nextRunId: string | null): void {
+    if (this.runId !== null) {
+      this.pendingAfterSeq = undefined;
+    }
     this.runId = nextRunId;
     this.summary = null;
     this.frames = [];
@@ -526,7 +532,13 @@ export class CanFeed implements ClientCan {
   private sendWatch(afterSeq: number): void {
     const periodMs = this.effectivePeriodMs();
     this.sentPeriodMs = periodMs;
-    this.link.send({ type: 'watch_can', after_seq: afterSeq, period_ms: periodMs });
+    const message: WatchCanMessage = {
+      type: 'watch_can',
+      ...(this.runId !== null ? { run_id: this.runId } : {}),
+      after_seq: afterSeq,
+      period_ms: periodMs,
+    };
+    this.link.send(message);
   }
 
   private buildSnapshot(): CanSnapshot {
