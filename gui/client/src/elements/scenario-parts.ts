@@ -1,5 +1,5 @@
-// The parts of the scenario: choose the one of the next run, choose its case, show the result of the run's scenario.
-import { watch } from '../index';
+// The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
+import { caseOptionsFor, watch } from '../index';
 import type { Front, ScenarioParamValue } from '../index';
 import { pageIntent } from './page-intent';
 import { Part, h, setData } from './part';
@@ -10,6 +10,20 @@ function formatParamValue(value: ScenarioParamValue): string {
 
 /** `<vsil-scenario-select>`: chooses the scenario of the next run, among the scenarios next to the run's configuration file. */
 export class VsilScenarioSelectElement extends Part {
+  static override observedAttributes = ['file'];
+
+  get file(): string {
+    return this.getAttribute('file') ?? '';
+  }
+  set file(value: string | null) {
+    this.reflectNonEmpty('file', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('file');
+  }
+
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const select = h('select', {}, new Option('(no scenario)', ''));
     root.append(select);
@@ -20,8 +34,9 @@ export class VsilScenarioSelectElement extends Part {
     let file: string | null | undefined;
     this.own(
       watch(client.status, (status) => {
-        if (status.file === file) return;
-        file = status.file;
+        const nextFile = (this.getAttribute('file') || null) ?? status.file;
+        if (nextFile === file) return;
+        file = nextFile;
         const asked = file;
         const options = asked === null ? Promise.resolve([]) : client.scenarios({ file: asked });
         options.then(
@@ -40,8 +55,111 @@ export class VsilScenarioSelectElement extends Part {
   }
 }
 
+/** `<vsil-variant-select>`: chooses the variant of the configuration file for the next run. */
+export class VsilVariantSelectElement extends Part {
+  static override observedAttributes = ['file'];
+
+  get file(): string {
+    return this.getAttribute('file') ?? '';
+  }
+  set file(value: string | null) {
+    this.reflectNonEmpty('file', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('file');
+  }
+
+  protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const select = h('select', { disabled: '' }, new Option('(no variants)', ''));
+    root.append(select);
+    setData(this, 'variants', 'none');
+    select.addEventListener('change', () => pageIntent.update({ variant: select.value }));
+
+    let lastFile: string | null | undefined;
+    let controller: AbortController | null = null;
+    const abort = () => {
+      controller?.abort();
+      controller = null;
+    };
+    const resetDom = () => {
+      select.replaceChildren(new Option('(no variants)', ''));
+      select.disabled = true;
+      setData(this, 'variants', 'none');
+    };
+    const clear = () => {
+      resetDom();
+      if (pageIntent.get().variant) pageIntent.update({ variant: '' });
+    };
+    const refresh = () => {
+      const file = (this.getAttribute('file') || null) ?? client.status.get().file;
+      if (file === lastFile) {
+        const wanted = pageIntent.get().variant ?? '';
+        if ([...select.options].some((o) => o.value === wanted && !o.disabled)) {
+          select.value = wanted;
+        }
+        return;
+      }
+      lastFile = file;
+      abort();
+      if (!file) {
+        clear();
+        return;
+      }
+      resetDom();
+      const nextController = new AbortController();
+      controller = nextController;
+      client.check({}, { file, signal: nextController.signal }).then(
+        (checked) => {
+          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
+          const variants = checked.variants ?? [];
+          if (variants.length === 0) {
+            clear();
+            return;
+          }
+          select.replaceChildren(new Option('(choose a variant)', ''));
+          for (const variant of variants) select.add(new Option(variant, variant));
+          select.disabled = false;
+          setData(this, 'variants', 'available');
+          const wanted = pageIntent.get().variant ?? '';
+          const valid = wanted === '' || variants.includes(wanted);
+          select.value = valid ? wanted : '';
+          if (!valid) pageIntent.update({ variant: '' });
+        },
+        () => {
+          if (!alive() || lastFile !== file || nextController.signal.aborted) return;
+          clear();
+          lastFile = undefined;
+        },
+      );
+    };
+
+    this.own(pageIntent.subscribe(refresh));
+    this.own(watch(client.status, refresh));
+    this.own(() => {
+      abort();
+      setData(this, 'variants', null);
+    });
+  }
+}
+
 /** `<vsil-case-select>`: chooses the named case of the selected scenario for the next run. */
 export class VsilCaseSelectElement extends Part {
+  static override observedAttributes = ['file'];
+
+  get file(): string {
+    return this.getAttribute('file') ?? '';
+  }
+  set file(value: string | null) {
+    this.reflectNonEmpty('file', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('file');
+  }
+
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const select = h('select', { disabled: '' }, new Option('(no cases)', ''));
     root.append(select);
@@ -64,7 +182,7 @@ export class VsilCaseSelectElement extends Part {
       if (pageIntent.get().case) pageIntent.update({ case: '' });
     };
     const refresh = () => {
-      const file = client.status.get().file;
+      const file = (this.getAttribute('file') || null) ?? client.status.get().file;
       const intent = pageIntent.get();
       const scenario = intent.scenario ?? '';
       const variant = intent.variant ?? '';
@@ -89,19 +207,18 @@ export class VsilCaseSelectElement extends Part {
       client.check(checkIntent, { file, signal: nextController.signal }).then(
         (checked) => {
           if (!alive() || key !== nextKey || nextController.signal.aborted) return;
-          const cases = checked.scenario?.cases ?? [];
-          if (cases.length === 0) {
+          const activeVariant = variant || (checked.variant ?? '');
+          const options = caseOptionsFor(checked.scenario, activeVariant);
+          if (options.length === 0) {
             clear();
             return;
           }
-          const activeVariant = variant || (checked.variant ?? '');
           select.replaceChildren(new Option('(choose a case)', ''));
-          for (const detail of cases) {
-            const option = new Option(detail.name, detail.name);
-            const only = detail.only ?? null;
-            if (activeVariant && only && !only.includes(activeVariant)) {
+          for (const item of options) {
+            const option = new Option(item.name, item.name);
+            if (item.disabled && item.only) {
               option.disabled = true;
-              option.title = `Only for variants: ${only.join(', ')}`;
+              option.title = `Only for variants: ${item.only.join(', ')}`;
             }
             select.add(option);
           }
@@ -206,26 +323,105 @@ export class VsilScenarioResultElement extends Part {
 /**
  * `<vsil-timeline>`: ties the `<vehicle-sil-timeline>` inside it to the run's recorded timeline (both scenario runs
  * and manual runs with recorded signals). The page's own `<vehicle-sil-timeline>` (with its attributes) is used; when
- * there is none, the part adds a default one. The part changes only `src` and `hidden` of it, and does not load the
- * element's script: the page does.
+ * there is none, the part adds a default one. Fetches timeline JSON over the authenticated client (`client.timeline()`)
+ * and assigns `data` on the child element (falling back to `src` when `client.timeline` is unavailable).
  */
 export class VsilTimelineElement extends Part {
-  protected draw(client: Front): void {
+  protected draw(client: Front, _root: HTMLElement, alive: () => boolean): void {
     let timeline = this.querySelector<HTMLElement>('vehicle-sil-timeline');
     if (!timeline) {
       const own = (timeline = document.createElement('vehicle-sil-timeline'));
       this.append(own);
       this.own(() => own.remove()); // only what the part made
     }
-    const shown = timeline;
-    const apply = (url: string | null) => {
-      shown.hidden = url === null;
-      setData(this, 'timeline', url === null ? 'none' : 'shown');
-      // The attribute, not the property: it also reaches an element that is defined later. The same file is not set again.
-      if (url !== null && shown.getAttribute('src') !== `/${url}`)
-        shown.setAttribute('src', `/${url}`);
+    const shown = timeline as HTMLElement & { data?: unknown };
+    let currentUrl: string | null = null;
+    let loadedUrl: string | null = null;
+    let controller: AbortController | null = null;
+    let warnedMissing = false;
+    let waitingForDefine = false;
+
+    const abort = () => {
+      controller?.abort();
+      controller = null;
     };
+
+    const markTimelineState = () => {
+      if (currentUrl === null) {
+        setData(this, 'timeline', 'none');
+        return;
+      }
+      if (customElements.get('vehicle-sil-timeline')) {
+        setData(this, 'timeline', 'shown');
+        return;
+      }
+      setData(this, 'timeline', 'missing-element');
+      if (!warnedMissing) {
+        warnedMissing = true;
+        console.warn(
+          '<vsil-timeline>: <vehicle-sil-timeline> is not defined. Import "@vehicle-sil/gui-client/timeline" or load "/timeline/vehicle-sil-timeline.js" to render the timeline.',
+        );
+      }
+      if (!waitingForDefine) {
+        waitingForDefine = true;
+        void customElements.whenDefined('vehicle-sil-timeline').then(() => {
+          if (alive() && currentUrl !== null) setData(this, 'timeline', 'shown');
+        });
+      }
+    };
+
+    const apply = (url: string | null) => {
+      if (url === null) {
+        abort();
+        currentUrl = null;
+        loadedUrl = null;
+        shown.hidden = true;
+        shown.removeAttribute('src');
+        shown.data = null;
+        setData(this, 'error', null);
+        setData(this, 'timeline', 'none');
+        return;
+      }
+      currentUrl = url;
+      shown.hidden = false;
+      markTimelineState();
+      if (loadedUrl === url) return;
+      abort();
+      loadedUrl = url;
+      setData(this, 'error', null);
+      if (typeof client.timeline === 'function') {
+        const nextController = new AbortController();
+        controller = nextController;
+        const { signal } = nextController;
+        client.timeline({ url, signal }).then(
+          (doc) => {
+            if (!alive() || currentUrl !== url || signal.aborted) return;
+            shown.removeAttribute('src');
+            shown.data = doc;
+            setData(this, 'error', null);
+          },
+          (error: unknown) => {
+            if (!alive() || currentUrl !== url || signal.aborted) return;
+            const code: unknown = Reflect.get(Object(error), 'code');
+            setData(this, 'error', typeof code === 'string' && code !== '' ? code : 'error');
+            loadedUrl = null;
+          },
+        );
+      } else {
+        // Fallback for custom/older Front implementations without `timeline()`.
+        if (shown.getAttribute('src') !== `/${url}`) shown.setAttribute('src', `/${url}`);
+      }
+    };
+
     this.own(watch(client.timelineUrl, apply));
-    this.own(() => setData(this, 'timeline', null));
+    this.own(() => {
+      abort();
+      currentUrl = null;
+      loadedUrl = null;
+      setData(this, 'timeline', null);
+      setData(this, 'error', null);
+      shown.data = null;
+      shown.removeAttribute('src');
+    });
   }
 }

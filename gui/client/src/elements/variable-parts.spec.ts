@@ -1,12 +1,29 @@
 import { userEvent } from 'vitest/browser';
 import { ActionError } from '../index';
-import type { QueuedWrite, WriteResult } from '../index';
+import type { QueuedWrite, VariableInfo, WriteResult } from '../index';
 import { fakeFront, viewOf } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function infoOf(fields: Partial<VariableInfo> = {}): VariableInfo {
+  return {
+    name: 'v',
+    type: 'real',
+    role: 'input',
+    writable: true,
+    builtin: false,
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+    ...fields,
+  };
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -18,11 +35,10 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-async function mount<K extends 'vsil-value' | 'vsil-slider' | 'vsil-write'>(
-  tag: K,
-  front: FakeFront,
-  attributes: Record<string, string>,
-): Promise<HTMLElementTagNameMap[K]> {
+async function mount<
+  K extends
+    'vsil-value' | 'vsil-slider' | 'vsil-number' | 'vsil-select' | 'vsil-switch' | 'vsil-write',
+>(tag: K, front: FakeFront, attributes: Record<string, string>): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
   part.client = front;
@@ -45,22 +61,86 @@ describe('data-availability', () => {
     const parts = [
       await mount('vsil-value', front, { variable: 'E.e.a' }),
       await mount('vsil-slider', front, { variable: 'E.e.a' }),
+      await mount('vsil-number', front, { variable: 'E.e.a' }),
+      await mount('vsil-select', front, { variable: 'E.e.a' }),
+      await mount('vsil-switch', front, { variable: 'E.e.a' }),
       await mount('vsil-write', front, { variable: 'E.e.a', value: '1' }),
     ];
     const cell = front.variables.get('E.e.a')!.cell;
-    expect(parts.map((p) => p.dataset['availability'])).toEqual(['active', 'active', 'active']);
-    cell.set(viewOf({ availability: 'inactive', min: 0, max: 10, value: 5 }));
+    expect(parts.map((p) => p.dataset['availability'])).toEqual([
+      'active',
+      'active',
+      'active',
+      'active',
+      'active',
+      'active',
+    ]);
+    cell.set(
+      viewOf({
+        availability: 'inactive',
+        min: 0,
+        max: 10,
+        value: 5,
+        info: infoOf({ enum: [{ name: 'FIVE', value: 5 }] }),
+      }),
+    );
     expect(parts.map((p) => p.dataset['availability'])).toEqual([
       'inactive',
       'inactive',
       'inactive',
+      'inactive',
+      'inactive',
+      'inactive',
     ]);
-    expect(parts.map((p) => p.dataset['canWrite'])).toEqual(['true', 'true', 'true']);
-    expect(parts[1].querySelector('input')!.disabled).toBe(false);
-    expect(parts[2].querySelector('button')!.getAttribute('aria-disabled')).toBe('false');
+    expect(parts.map((p) => p.dataset['canWrite'])).toEqual([
+      'true',
+      'true',
+      'true',
+      'true',
+      'true',
+      'true',
+    ]);
+    expect(parts[1]!.querySelector('input')!.disabled).toBe(false);
+    expect(parts[2]!.querySelector('input')!.disabled).toBe(false);
+    expect(parts[3]!.querySelector('select')!.disabled).toBe(false);
+    expect(parts[5]!.querySelector('button')!.getAttribute('aria-disabled')).toBe('false');
     expect(parts.some((p) => p.hasAttribute('aria-disabled'))).toBe(false);
     cell.set(viewOf({ availability: 'unknown', min: 0, max: 10, value: 5 }));
-    expect(parts.map((p) => p.dataset['availability'])).toEqual(['unknown', 'unknown', 'unknown']);
+    expect(parts.map((p) => p.dataset['availability'])).toEqual([
+      'unknown',
+      'unknown',
+      'unknown',
+      'unknown',
+      'unknown',
+      'unknown',
+    ]);
+  });
+});
+
+describe('period-ms attribute', () => {
+  it('forwards valid period-ms to variable.subscribe and re-subscribes when changed', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-value', front, { variable: 'E.e.speed', 'period-ms': '50' });
+    const variable = front.variables.get('E.e.speed')!;
+    expect(variable.subscribeOptions).toEqual([{ periodMs: 50 }]);
+
+    part.periodMs = 200;
+    await settle();
+    expect(variable.subscribeOptions).toEqual([{ periodMs: 50 }, { periodMs: 200 }]);
+
+    part.periodMs = null;
+    await settle();
+    expect(variable.subscribeOptions).toEqual([{ periodMs: 50 }, { periodMs: 200 }, undefined]);
+  });
+
+  it('surfaces invalid-argument via data-error and alert for out-of-range or non-numeric period-ms', async () => {
+    for (const bad of ['10', '60001', 'abc', 'Infinity']) {
+      const front = fakeFront();
+      const part = await mount('vsil-value', front, { variable: 'E.e.speed', 'period-ms': bad });
+      expect(part.dataset['error']).toBe('invalid-argument');
+      expect(part.querySelector('[role=alert]')?.textContent).toContain('period-ms');
+      expect(front.variables.has('E.e.speed')).toBe(false);
+    }
   });
 });
 
@@ -724,6 +804,431 @@ describe('<vsil-slider>', () => {
     await settle();
     expect(variable.enqueue).toHaveBeenCalledTimes(1);
     expect(events).toEqual([]);
+  });
+
+  it('supports min, max, and step attributes including attribute-only range, step="any", invalid fallbacks, and coalescing', async () => {
+    const front = fakeFront();
+    // Attribute-only range when v.min/v.max are null
+    const part = await mount('vsil-slider', front, {
+      variable: 'Engine.e.throttle',
+      min: '0',
+      max: '50',
+      step: '0.5',
+    });
+    const variable = front.variables.get('Engine.e.throttle')!;
+    variable.cell.set(viewOf({ value: 25, text: '25', min: null, max: null, step: null }));
+    const input = part.querySelector('input')!;
+    expect(input.disabled).toBe(false);
+    expect([input.min, input.max, input.step, input.value]).toEqual(['0', '50', '0.5', '25']);
+
+    // Coalesced pending flush works when range comes only from attributes
+    const enq1 = deferred<QueuedWrite>();
+    const enq2 = deferred<QueuedWrite>();
+    variable.enqueue.mockReturnValueOnce(enq1.promise).mockReturnValueOnce(enq2.promise);
+    input.value = '10';
+    input.dispatchEvent(new Event('change'));
+    input.value = '40';
+    input.dispatchEvent(new Event('change'));
+    enq1.resolve({
+      session: 's1',
+      seq: 1,
+      peer: 'Engine',
+      name: 'e.throttle',
+      value: 10,
+      applied: async () => ({
+        session: 's1',
+        seq: 1,
+        peer: 'Engine',
+        name: 'e.throttle',
+        value: 10,
+        appliedAtMs: 10,
+        late: false,
+      }),
+    });
+    await settle();
+    expect(variable.enqueue).toHaveBeenCalledTimes(2);
+    expect(variable.enqueue).toHaveBeenNthCalledWith(2, 40);
+
+    // step="any" overrides numeric v.step
+    part.step = 'any';
+    await settle();
+    variable.cell.set(viewOf({ value: 25, text: '25', min: 0, max: 100, step: 5 }));
+    expect(part.querySelector('input')!.step).toBe('any');
+
+    // Invalid min/max/step attributes fall back cleanly to variable metadata
+    part.setAttribute('min', 'bad');
+    part.setAttribute('max', 'NaN');
+    part.setAttribute('step', '-2');
+    await settle();
+    const input2 = part.querySelector('input')!;
+    expect(input2.disabled).toBe(false);
+    expect([input2.min, input2.max, input2.step]).toEqual(['0', '100', '5']);
+
+    // Inverted range disables slider cleanly
+    part.min = 100;
+    part.max = 10;
+    await settle();
+    expect(part.querySelector('input')!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-range');
+  });
+});
+
+describe('<vsil-number>', () => {
+  it('preserves user draft while editing, restores on Escape, and ignores IME composing Enter', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm', label: 'Set' });
+    const variable = front.variables.get('Engine.e.rpm')!;
+    variable.cell.set(viewOf({ value: 1200, text: '1200', unit: 'rpm', min: 0, max: 6000 }));
+
+    const input = part.querySelector('input')!;
+    const unit = part.querySelector('.vsil-unit')!;
+    const button = part.querySelector('button')!;
+    expect(input.value).toBe('1200');
+    expect(unit.textContent).toBe('rpm');
+    expect(button.textContent).toBe('Set');
+
+    // Editing preserves draft across incoming variable updates
+    input.value = '2500';
+    input.dispatchEvent(new Event('input'));
+    variable.cell.set(viewOf({ value: 1300, text: '1300', unit: 'rpm', min: 0, max: 6000 }));
+    expect(input.value).toBe('2500');
+
+    // IME composing Enter does not submit
+    input.dispatchEvent(new CompositionEvent('compositionstart'));
+    const enterDuringIme = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+    input.dispatchEvent(enterDuringIme);
+    expect(enterDuringIme.defaultPrevented).toBe(true);
+    part.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    input.dispatchEvent(new CompositionEvent('compositionend'));
+
+    // Escape discards draft and restores current value
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(input.value).toBe('1300');
+  });
+
+  it('validates finite number, integer type, and effective min/max range before enqueuing', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-number', front, {
+      variable: 'Engine.e.gear',
+      min: '1',
+      max: '6',
+    });
+    const variable = front.variables.get('Engine.e.gear')!;
+    variable.cell.set(
+      viewOf({
+        value: 2,
+        text: '2',
+        min: 0,
+        max: 10,
+        info: infoOf({ type: 'integer' }),
+      }),
+    );
+
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+    const form = part.querySelector('form')!;
+    const input = part.querySelector('input')!;
+
+    // 1. Empty / non-finite
+    input.value = '';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(note(part)).toContain('finite number');
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(false);
+    if (!results[0]!.ok) expect(results[0]!.error.code).toBe('invalid-argument');
+
+    // 2. Non-integer for integer variable
+    input.value = '2.5';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    expect(note(part)).toContain('whole number');
+
+    // 3. Below effective min (attr min=1 overrides view min=0)
+    input.value = '0';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    expect(note(part)).toContain('at least 1');
+
+    // 4. Above effective max (attr max=6 overrides view max=10)
+    input.value = '8';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    expect(note(part)).toContain('at most 6');
+    expect(results).toHaveLength(4);
+  });
+
+  it('enqueues valid submit, disables controls while sending, emits lifecycle events, and handles failures', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm' });
+    const variable = front.variables.get('Engine.e.rpm')!;
+    variable.cell.set(viewOf({ value: 1000, text: '1000', min: 0, max: 6000 }));
+
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    const enq = deferred<QueuedWrite>();
+    const app = deferred<WriteResult>();
+    variable.enqueue.mockReturnValueOnce(enq.promise);
+
+    const form = part.querySelector('form')!;
+    const input = part.querySelector('input')!;
+    const button = part.querySelector('button')!;
+    expect(button.textContent).toBe('Apply');
+
+    input.value = '3000';
+    input.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+
+    expect(variable.enqueue).toHaveBeenCalledWith(3000);
+    expect(input.disabled).toBe(true);
+    expect(button.disabled).toBe(true);
+    expect(part.dataset['writeStatus']).toBe('sending');
+
+    enq.resolve({
+      session: 's1',
+      seq: 3,
+      peer: 'Engine',
+      name: 'e.rpm',
+      value: 3000,
+      applied: () => app.promise,
+    });
+    await settle();
+    expect(input.disabled).toBe(false);
+    expect(button.disabled).toBe(false);
+    expect(part.dataset['writeStatus']).toBe('queued');
+    expect(queued).toEqual([{ session: 's1', seq: 3, peer: 'Engine', name: 'e.rpm', value: 3000 }]);
+
+    app.resolve({
+      session: 's1',
+      seq: 3,
+      peer: 'Engine',
+      name: 'e.rpm',
+      value: 3000,
+      appliedAtMs: 55,
+      late: false,
+    });
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('applied');
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(true);
+
+    // Pre-queue failure re-enables controls and emits failure outcome
+    const err = new ActionError('write-busy', 'busy', 'refused');
+    variable.enqueue.mockRejectedValueOnce(err);
+    input.value = '4000';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    expect(input.disabled).toBe(false);
+    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(results).toHaveLength(2);
+    expect(results[1]).toEqual({
+      ok: false,
+      peer: 'Engine',
+      name: 'e.rpm',
+      value: 4000,
+      error: err,
+    });
+  });
+});
+
+describe('<vsil-select>', () => {
+  it('shows disabled (no options) with data-reason="no-enum" when enum metadata is absent or empty', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-select', front, { variable: 'Engine.e.mode' });
+    const select = part.querySelector('select')!;
+    expect(select.disabled).toBe(true);
+    expect(select.options).toHaveLength(1);
+    expect(select.options[0]!.textContent).toBe('(no options)');
+    expect(select.options[0]!.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('no-enum');
+    expect(noteEl(part).hidden).toBe(false);
+  });
+
+  it('populates options once without rebuilding DOM nodes on unchanged enum updates, and writes on change', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-select', front, { variable: 'Engine.e.mode' });
+    const variable = front.variables.get('Engine.e.mode')!;
+    const enumItems = [
+      { name: 'Off', value: 0 },
+      { name: 'Eco', value: 1 },
+      { name: 'Sport', value: 2 },
+    ];
+    variable.cell.set(
+      viewOf({ value: 1, text: 'Eco', info: infoOf({ type: 'enum', enum: enumItems }) }),
+    );
+
+    const select = part.querySelector('select')!;
+    expect(select.disabled).toBe(false);
+    expect(select.value).toBe('1');
+    expect([...select.options].map((o) => [o.textContent, o.value])).toEqual([
+      ['Off', '0'],
+      ['Eco', '1'],
+      ['Sport', '2'],
+    ]);
+
+    // Capture exact option DOM node identity; subsequent ticks with identical enum must NOT rebuild them.
+    const firstOption = select.options[0];
+    variable.cell.set(
+      viewOf({
+        value: 2,
+        text: 'Sport',
+        info: infoOf({
+          type: 'enum',
+          enum: [
+            { name: 'Off', value: 0 },
+            { name: 'Eco', value: 1 },
+            { name: 'Sport', value: 2 },
+          ],
+        }),
+      }),
+    );
+    expect(select.options[0]).toBe(firstOption);
+    expect(select.value).toBe('2');
+
+    // User change enqueues numeric value and emits lifecycle events
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    select.value = '0';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+    expect(variable.enqueue).toHaveBeenCalledWith(0);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.value).toBe(0);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(true);
+    expect(part.dataset['writeStatus']).toBe('applied');
+
+    // Enum change rebuilds options cleanly
+    variable.cell.set(
+      viewOf({
+        value: 10,
+        text: 'Track',
+        info: infoOf({ type: 'enum', enum: [{ name: 'Track', value: 10 }] }),
+      }),
+    );
+    expect(select.options[0]).not.toBe(firstOption);
+    expect([...select.options].map((o) => [o.textContent, o.value])).toEqual([['Track', '10']]);
+    expect(select.value).toBe('10');
+
+    // Unwritable disables select
+    variable.cell.set(
+      viewOf({
+        value: 10,
+        can_write: false,
+        why: { code: 'ended', message: 'Ended.' },
+        info: infoOf({ type: 'enum', enum: [{ name: 'Track', value: 10 }] }),
+      }),
+    );
+    expect(select.disabled).toBe(true);
+    expect(part.dataset['reason']).toBe('ended');
+  });
+});
+
+describe('<vsil-switch>', () => {
+  it('renders switch role, aria-checked, data-on, custom on/off labels, and disables on non-boolean or unwritable', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-switch', front, {
+      variable: 'E.e.enable',
+      on: 'ENABLED',
+      off: 'DISABLED',
+    });
+    const variable = front.variables.get('E.e.enable')!;
+    const button = part.querySelector('button')!;
+
+    expect(button.getAttribute('role')).toBe('switch');
+    // Default viewOf value is number 1 (non-boolean) -> disabled, '-', no data-on
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.getAttribute('aria-checked')).toBe('false');
+    expect(button.textContent).toBe('-');
+    expect(part.dataset['on']).toBeUndefined();
+
+    // Null value -> disabled, '-', no data-on
+    variable.cell.set(viewOf({ value: null }));
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.textContent).toBe('-');
+    expect(part.dataset['on']).toBeUndefined();
+
+    // Boolean false
+    variable.cell.set(viewOf({ value: false }));
+    expect(button.getAttribute('aria-disabled')).toBe('false');
+    expect(button.getAttribute('aria-checked')).toBe('false');
+    expect(button.textContent).toBe('DISABLED');
+    expect(part.dataset['on']).toBe('false');
+
+    // Click toggles false -> true and disables while sending
+    const enq = deferred<QueuedWrite>();
+    const app = deferred<WriteResult>();
+    variable.enqueue.mockReturnValueOnce(enq.promise);
+    const queued: WriteQueuedInfo[] = [];
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-queued', (e) => queued.push(e.detail));
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+
+    button.click();
+    expect(variable.enqueue).toHaveBeenCalledWith(true);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(part.dataset['writeStatus']).toBe('sending');
+    // Second click while sending is ignored
+    button.click();
+    expect(variable.enqueue).toHaveBeenCalledTimes(1);
+
+    enq.resolve({
+      session: 's1',
+      seq: 7,
+      peer: 'E',
+      name: 'e.enable',
+      value: true,
+      applied: () => app.promise,
+    });
+    await settle();
+    expect(queued).toEqual([{ session: 's1', seq: 7, peer: 'E', name: 'e.enable', value: true }]);
+    expect(part.dataset['writeStatus']).toBe('queued');
+
+    variable.cell.set(viewOf({ value: true }));
+    expect(button.getAttribute('aria-checked')).toBe('true');
+    expect(button.textContent).toBe('ENABLED');
+    expect(part.dataset['on']).toBe('true');
+
+    app.resolve({
+      session: 's1',
+      seq: 7,
+      peer: 'E',
+      name: 'e.enable',
+      value: true,
+      appliedAtMs: 70,
+      late: false,
+    });
+    await settle();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(true);
+    expect(part.dataset['writeStatus']).toBe('applied');
+
+    // Click toggles true -> false; pre-queue failure sets failed and emits error
+    const err = new ActionError('rejected', 'no', 'refused');
+    variable.enqueue.mockRejectedValueOnce(err);
+    button.click();
+    await settle();
+    expect(variable.enqueue).toHaveBeenLastCalledWith(false);
+    expect(part.dataset['writeStatus']).toBe('failed');
+    expect(results[1]).toEqual({
+      ok: false,
+      peer: 'E',
+      name: 'e.enable',
+      value: false,
+      error: err,
+    });
+
+    // Disconnect clears data-on
+    part.remove();
+    expect(part.dataset['on']).toBeUndefined();
   });
 });
 

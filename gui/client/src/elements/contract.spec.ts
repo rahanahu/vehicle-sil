@@ -53,6 +53,7 @@ const _writableVsil: CheckWritable = {
     el.labelStart = p.labelStart;
     el.labelStop = p.labelStop;
     el.labelForceStop = p.labelForceStop;
+    el.file = p.file;
   },
   'vsil-time-controls': (el, p) => {
     el.client = p.client;
@@ -66,6 +67,7 @@ const _writableVsil: CheckWritable = {
   'vsil-value': (el, p) => {
     el.client = p.client;
     el.variable = p.variable;
+    el.periodMs = p.periodMs;
     el.on = p.on;
     el.off = p.off;
     el.noUnit = p.noUnit;
@@ -73,18 +75,50 @@ const _writableVsil: CheckWritable = {
   'vsil-slider': (el, p) => {
     el.client = p.client;
     el.variable = p.variable;
+    el.periodMs = p.periodMs;
+    el.step = p.step;
+    el.min = p.min;
+    el.max = p.max;
+  },
+  'vsil-number': (el, p) => {
+    el.client = p.client;
+    el.variable = p.variable;
+    el.periodMs = p.periodMs;
+    el.step = p.step;
+    el.min = p.min;
+    el.max = p.max;
+    el.label = p.label;
+  },
+  'vsil-select': (el, p) => {
+    el.client = p.client;
+    el.variable = p.variable;
+    el.periodMs = p.periodMs;
+  },
+  'vsil-switch': (el, p) => {
+    el.client = p.client;
+    el.variable = p.variable;
+    el.periodMs = p.periodMs;
+    el.on = p.on;
+    el.off = p.off;
   },
   'vsil-write': (el, p) => {
     el.client = p.client;
     el.variable = p.variable;
+    el.periodMs = p.periodMs;
     el.value = p.value;
     el.label = p.label;
   },
   'vsil-scenario-select': (el, p) => {
     el.client = p.client;
+    el.file = p.file;
+  },
+  'vsil-variant-select': (el, p) => {
+    el.client = p.client;
+    el.file = p.file;
   },
   'vsil-case-select': (el, p) => {
     el.client = p.client;
+    el.file = p.file;
   },
   'vsil-scenario-result': (el, p) => {
     el.client = p.client;
@@ -120,11 +154,24 @@ const _writableTimeline = (
   el.hide = p.hide;
   el.compact = p.compact;
   el.theme = p.theme;
+  el.lang = p.lang;
   el.messages = p.messages;
 };
 
 const _sliderEventsMatch: AssertExact<
   VsilElementContracts['vsil-slider']['events'],
+  VsilWriteEventMap
+> = true;
+const _numberEventsMatch: AssertExact<
+  VsilElementContracts['vsil-number']['events'],
+  VsilWriteEventMap
+> = true;
+const _selectEventsMatch: AssertExact<
+  VsilElementContracts['vsil-select']['events'],
+  VsilWriteEventMap
+> = true;
+const _switchEventsMatch: AssertExact<
+  VsilElementContracts['vsil-switch']['events'],
   VsilWriteEventMap
 > = true;
 const _writeEventsMatch: AssertExact<
@@ -133,6 +180,9 @@ const _writeEventsMatch: AssertExact<
 > = true;
 const _typedWriteListeners = (
   slider: VsilElementContracts['vsil-slider']['element'],
+  numberEl: VsilElementContracts['vsil-number']['element'],
+  selectEl: VsilElementContracts['vsil-select']['element'],
+  switchEl: VsilElementContracts['vsil-switch']['element'],
   write: VsilElementContracts['vsil-write']['element'],
 ) => {
   const onQueued = (e: CustomEvent<WriteQueuedInfo>) => {
@@ -152,6 +202,18 @@ const _typedWriteListeners = (
   slider.removeEventListener('vsil-write-queued', onQueued);
   slider.addEventListener('vsil-write-result', onResult);
   slider.removeEventListener('vsil-write-result', onResult);
+  numberEl.addEventListener('vsil-write-queued', onQueued);
+  numberEl.removeEventListener('vsil-write-queued', onQueued);
+  numberEl.addEventListener('vsil-write-result', onResult);
+  numberEl.removeEventListener('vsil-write-result', onResult);
+  selectEl.addEventListener('vsil-write-queued', onQueued);
+  selectEl.removeEventListener('vsil-write-queued', onQueued);
+  selectEl.addEventListener('vsil-write-result', onResult);
+  selectEl.removeEventListener('vsil-write-result', onResult);
+  switchEl.addEventListener('vsil-write-queued', onQueued);
+  switchEl.removeEventListener('vsil-write-queued', onQueued);
+  switchEl.addEventListener('vsil-write-result', onResult);
+  switchEl.removeEventListener('vsil-write-result', onResult);
   write.addEventListener('vsil-write-queued', onQueued);
   write.removeEventListener('vsil-write-queued', onQueued);
   write.addEventListener('vsil-write-result', onResult);
@@ -164,6 +226,9 @@ void [
   _writableVsil,
   _writableTimeline,
   _sliderEventsMatch,
+  _numberEventsMatch,
+  _selectEventsMatch,
+  _switchEventsMatch,
   _writeEventsMatch,
   _typedWriteListeners,
 ];
@@ -174,8 +239,12 @@ const ALL_VSIL_TAGS: (keyof VsilElementContracts)[] = [
   'vsil-time-controls',
   'vsil-value',
   'vsil-slider',
+  'vsil-number',
+  'vsil-select',
+  'vsil-switch',
   'vsil-write',
   'vsil-scenario-select',
+  'vsil-variant-select',
   'vsil-case-select',
   'vsil-scenario-result',
   'vsil-timeline',
@@ -188,7 +257,7 @@ afterEach(() => {
 });
 
 describe('vsil-* element contracts and property reflection', () => {
-  it('exposes a camelCase getter/setter pair for all 19 observedAttributes across the 12 parts', () => {
+  it('exposes a camelCase getter/setter pair for all 41 observedAttributes across the 16 parts', () => {
     let totalObserved = 0;
     for (const tag of ALL_VSIL_TAGS) {
       const ctor = customElements.get(tag) as
@@ -203,7 +272,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(19);
+    expect(totalObserved).toBe(41);
   });
 
   it('reflects vsil-run-controls label properties to attributes and rendered buttons', async () => {
@@ -402,5 +471,91 @@ describe('vsil-* element contracts and property reflection', () => {
     await settle();
     expect(el.hasAttribute('file')).toBe(false);
     expect(el.file).toBe('');
+  });
+
+  it('reflects periodMs, step, min, max, label, on, off, and file properties on new and updated elements', async () => {
+    const front = fakeFront();
+
+    const slider = document.createElement('vsil-slider');
+    slider.client = front;
+    slider.variable = 'Engine.e.throttle';
+    slider.periodMs = 50;
+    slider.min = 0;
+    slider.max = 100;
+    slider.step = 0.5;
+    document.body.append(slider);
+    await settle();
+    expect(slider.periodMs).toBe('50');
+    expect(slider.min).toBe('0');
+    expect(slider.max).toBe('100');
+    expect(slider.step).toBe('0.5');
+    slider.periodMs = null;
+    slider.step = 'any';
+    expect(slider.hasAttribute('period-ms')).toBe(false);
+    expect(slider.step).toBe('any');
+
+    const num = document.createElement('vsil-number');
+    num.client = front;
+    num.variable = 'Engine.e.rpm';
+    num.periodMs = 100;
+    num.min = 0;
+    num.max = 6000;
+    num.step = 10;
+    num.label = 'Set';
+    document.body.append(num);
+    await settle();
+    expect([num.variable, num.periodMs, num.min, num.max, num.step, num.label]).toEqual([
+      'Engine.e.rpm',
+      '100',
+      '0',
+      '6000',
+      '10',
+      'Set',
+    ]);
+    expect(num.querySelector('button')!.textContent).toBe('Set');
+
+    const sel = document.createElement('vsil-select');
+    sel.client = front;
+    sel.variable = 'Engine.e.mode';
+    sel.periodMs = 200;
+    document.body.append(sel);
+    await settle();
+    expect([sel.variable, sel.periodMs]).toEqual(['Engine.e.mode', '200']);
+
+    const sw = document.createElement('vsil-switch');
+    sw.client = front;
+    sw.variable = 'Engine.e.enabled';
+    sw.periodMs = 50;
+    sw.on = 'ACTIVE';
+    sw.off = 'IDLE';
+    document.body.append(sw);
+    await settle();
+    expect([sw.variable, sw.periodMs, sw.on, sw.off]).toEqual([
+      'Engine.e.enabled',
+      '50',
+      'ACTIVE',
+      'IDLE',
+    ]);
+
+    const runControls = document.createElement('vsil-run-controls');
+    runControls.file = 'alt.yaml';
+    expect(runControls.file).toBe('alt.yaml');
+    expect(runControls.getAttribute('file')).toBe('alt.yaml');
+    runControls.file = null;
+    expect(runControls.hasAttribute('file')).toBe(false);
+
+    const variantSel = document.createElement('vsil-variant-select');
+    variantSel.file = 'alt.yaml';
+    expect(variantSel.file).toBe('alt.yaml');
+    variantSel.file = '';
+    expect(variantSel.hasAttribute('file')).toBe(false);
+
+    const scenarioSel = document.createElement('vsil-scenario-select');
+    scenarioSel.file = 'alt.yaml';
+    expect(scenarioSel.file).toBe('alt.yaml');
+
+    const caseSel = document.createElement('vsil-case-select');
+    caseSel.file = 'alt.yaml';
+    expect(caseSel.file).toBe('alt.yaml');
   });
 });

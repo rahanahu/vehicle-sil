@@ -22,8 +22,16 @@ import {
   VsilScenarioResultElement,
   VsilScenarioSelectElement,
   VsilTimelineElement,
+  VsilVariantSelectElement,
 } from './scenario-parts';
-import { VsilSliderElement, VsilValueElement, VsilWriteElement } from './variable-parts';
+import {
+  VsilNumberElement,
+  VsilSelectElement,
+  VsilSliderElement,
+  VsilSwitchElement,
+  VsilValueElement,
+  VsilWriteElement,
+} from './variable-parts';
 
 export { pageIntent, setReasonText };
 export type {
@@ -41,15 +49,19 @@ export type {
 export {
   VsilCaseSelectElement,
   VsilConnectElement,
+  VsilNumberElement,
   VsilOutsideElement,
   VsilRunControlsElement,
   VsilScenarioResultElement,
   VsilScenarioSelectElement,
+  VsilSelectElement,
   VsilSliderElement,
   VsilStatusElement,
+  VsilSwitchElement,
   VsilTimeControlsElement,
   VsilTimelineElement,
   VsilValueElement,
+  VsilVariantSelectElement,
   VsilWriteElement,
 };
 
@@ -60,8 +72,12 @@ declare global {
     'vsil-time-controls': VsilTimeControlsElement;
     'vsil-value': VsilValueElement;
     'vsil-slider': VsilSliderElement;
+    'vsil-number': VsilNumberElement;
+    'vsil-select': VsilSelectElement;
+    'vsil-switch': VsilSwitchElement;
     'vsil-write': VsilWriteElement;
     'vsil-scenario-select': VsilScenarioSelectElement;
+    'vsil-variant-select': VsilVariantSelectElement;
     'vsil-case-select': VsilCaseSelectElement;
     'vsil-scenario-result': VsilScenarioResultElement;
     'vsil-timeline': VsilTimelineElement;
@@ -76,8 +92,12 @@ const PARTS: [string, CustomElementConstructor][] = [
   ['vsil-time-controls', VsilTimeControlsElement],
   ['vsil-value', VsilValueElement],
   ['vsil-slider', VsilSliderElement],
+  ['vsil-number', VsilNumberElement],
+  ['vsil-select', VsilSelectElement],
+  ['vsil-switch', VsilSwitchElement],
   ['vsil-write', VsilWriteElement],
   ['vsil-scenario-select', VsilScenarioSelectElement],
+  ['vsil-variant-select', VsilVariantSelectElement],
   ['vsil-case-select', VsilCaseSelectElement],
   ['vsil-scenario-result', VsilScenarioResultElement],
   ['vsil-timeline', VsilTimelineElement],
