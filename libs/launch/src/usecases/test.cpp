@@ -441,45 +441,68 @@ std::string shell_word(std::string_view text)
     return out + "'";
 }
 
-/// Formats `--<option>` with `value` so `cli::Args` parses it cleanly even when `value` starts with `--`.
-std::string option_arg(std::string_view option, std::string_view value)
+/// Appends `--<option>` and `value` to `args` so `cli::Args` parses it cleanly even when `value` starts with `--`.
+void push_option_arg(std::vector<std::string>& args, std::string_view option, std::string_view value)
 {
-    const bool needs_inline = value.rfind("--", 0) == 0;
-    return " " + std::string(option) + (needs_inline ? "=" : " ") + shell_word(value);
+    if (value.rfind("--", 0) == 0)
+    {
+        args.push_back(std::string(option) + "=" + std::string(value));
+    }
+    else
+    {
+        args.emplace_back(option);
+        args.emplace_back(value);
+    }
 }
 
-/// The command that runs `run` alone as the test ran it: the options of the test that a run
-/// takes. A --param only if the run's scenario has a parameter of that name (run refuses one it
-/// does not have); none if the scenario was not read that far.
-std::string run_alone(const TestReport& report, const TestRun& run)
+/// The arguments (excluding the executable name) that run `run` alone as the test ran it: the
+/// options of the test that a run takes. A --param only if the run's scenario has a parameter of
+/// that name (run refuses one it does not have); none if the scenario was not read that far.
+std::vector<std::string> run_alone_args(const TestReport& report, const TestRun& run)
 {
     // The time lock already selects speed 1; a request-file speed comes from --request.
     // Otherwise reproduce the checked starting speed (default max).
     const bool locked = run.run && run.run->check.time_lock.locked;
     const std::optional<double> speed = run.run && run.run->check.run_timing ? run.run->check.run_timing->speed : std::nullopt;
     const bool dash_file = !report.file.empty() && report.file.front() == '-';
-    std::string time_policy_arg;
+    std::vector<std::string> args;
+    args.emplace_back("run");
+    if (!dash_file)
+    {
+        args.push_back(report.file);
+    }
+    if (!report.given.speed_from_request && !locked)
+    {
+        args.emplace_back("--speed");
+        args.push_back(config::speed_text(speed));
+    }
     if (report.given.cli_time_policy)
     {
         if (*report.given.cli_time_policy == config::TimePolicy::Free)
         {
-            time_policy_arg = " --time-policy free";
+            args.emplace_back("--time-policy");
+            args.emplace_back("free");
         }
         else if (!report.given.request_file.empty())
         {
-            time_policy_arg = " --time-policy realtime";
+            args.emplace_back("--time-policy");
+            args.emplace_back("realtime");
         }
     }
     else if (report.given.time_policy == config::TimePolicy::Free && !report.given.time_policy_from_request)
     {
-        time_policy_arg = " --time-policy free";
+        args.emplace_back("--time-policy");
+        args.emplace_back("free");
     }
-    std::string out = "vehicle_sil_launch run" + (dash_file ? std::string{} : " " + shell_word(report.file)) +
-                      (report.given.speed_from_request || locked ? std::string{} : " --speed " + config::speed_text(speed)) +
-                      time_policy_arg +
-                      (run.variant.empty() ? std::string{} : option_arg("--variant", run.variant)) +
-                      option_arg("--scenario", run.scenario) +
-                      (run.case_name.empty() ? std::string{} : option_arg("--case", run.case_name));
+    if (!run.variant.empty())
+    {
+        push_option_arg(args, "--variant", run.variant);
+    }
+    push_option_arg(args, "--scenario", run.scenario);
+    if (!run.case_name.empty())
+    {
+        push_option_arg(args, "--case", run.case_name);
+    }
     if (run.run && run.run->check.scenario)
     {
         const std::vector<config::ParamValue>& has = run.run->check.scenario->params;
@@ -487,66 +510,104 @@ std::string run_alone(const TestReport& report, const TestRun& run)
         {
             if (std::any_of(has.begin(), has.end(), [&param](const config::ParamValue& one) { return one.name == param.name; }))
             {
-                out += option_arg("--param", param.name + "=" + param.text);
+                push_option_arg(args, "--param", param.name + "=" + param.text);
             }
         }
     }
     for (const std::string& name : report.given.disable)
     {
-        out += option_arg("--disable", name);
+        push_option_arg(args, "--disable", name);
     }
     for (const std::string& name : report.given.enable)
     {
-        out += option_arg("--enable", name);
+        push_option_arg(args, "--enable", name);
     }
     if (report.given.strict)
     {
         if (*report.given.strict)
         {
-            out += " --strict";
+            args.emplace_back("--strict");
         }
         else if (!report.given.request_file.empty())
         {
-            out += " --strict=false";
+            args.emplace_back("--strict=false");
         }
     }
     else if (report.strict && !report.given.strict_from_request)
     {
-        out += " --strict";
+        args.emplace_back("--strict");
     }
     if (!report.given.request_file.empty())
     {
-        out += option_arg("--request", report.given.request_file);
+        push_option_arg(args, "--request", report.given.request_file);
     }
     if (report.given.stop_at_ms)
     {
-        out += " --stop-at-ms " + std::to_string(*report.given.stop_at_ms);
+        args.emplace_back("--stop-at-ms");
+        args.push_back(std::to_string(*report.given.stop_at_ms));
     }
     if (report.given.participant_start_timeout_ms)
     {
-        out += " --participant-start-timeout-ms " + std::to_string(*report.given.participant_start_timeout_ms);
+        args.emplace_back("--participant-start-timeout-ms");
+        args.push_back(std::to_string(*report.given.participant_start_timeout_ms));
     }
     if (report.given.participant_stop_timeout_ms)
     {
-        out += " --participant-stop-timeout-ms " + std::to_string(*report.given.participant_stop_timeout_ms);
+        args.emplace_back("--participant-stop-timeout-ms");
+        args.push_back(std::to_string(*report.given.participant_stop_timeout_ms));
     }
     if (report.given.timeout)
     {
-        out += " --timeout-ms " + std::to_string(report.given.timeout->count());
+        args.emplace_back("--timeout-ms");
+        args.push_back(std::to_string(report.given.timeout->count()));
     }
     if (report.given.describe_timeout)
     {
-        out += " --describe-timeout-ms " + std::to_string(report.given.describe_timeout->count());
+        args.emplace_back("--describe-timeout-ms");
+        args.push_back(std::to_string(report.given.describe_timeout->count()));
     }
     if (!report.given.external_registry_uri.empty())
     {
-        out += option_arg("--external-registry", report.given.external_registry_uri);
+        push_option_arg(args, "--external-registry", report.given.external_registry_uri);
     }
     if (dash_file)
     {
-        out += " -- " + shell_word(report.file);
+        args.emplace_back("--");
+        args.push_back(report.file);
+    }
+    return args;
+}
+
+/// Formats `args` as a POSIX shell command invoking `vehicle_sil_launch`.
+std::string format_shell_command(const std::vector<std::string>& args)
+{
+    std::string out = "vehicle_sil_launch";
+    bool after_double_dash = false;
+    for (const std::string& arg : args)
+    {
+        if (!after_double_dash && arg == "--")
+        {
+            after_double_dash = true;
+            out += " --";
+            continue;
+        }
+        if (!after_double_dash && arg.rfind("--", 0) == 0)
+        {
+            if (const std::size_t eq = arg.find('='); eq != std::string::npos)
+            {
+                out += " " + arg.substr(0, eq + 1) + shell_word(arg.substr(eq + 1));
+                continue;
+            }
+        }
+        out += " " + shell_word(arg);
     }
     return out;
+}
+
+/// The command that runs `run` alone as the test ran it.
+std::string run_alone(const TestReport& report, const TestRun& run)
+{
+    return format_shell_command(run_alone_args(report, run));
 }
 
 /// "variant small" / "variants small and medium".
@@ -1293,6 +1354,17 @@ std::string format_test_json(const TestReport& report)
         if (!run.case_name.empty())
         {
             w.string("case", run.case_name);
+        }
+        if (run.result == TestRunResult::Failed)
+        {
+            const std::vector<std::string> args = run_alone_args(report, run);
+            w.string("rerun_command", format_shell_command(args));
+            w.begin_array("rerun_args");
+            for (const std::string& arg : args)
+            {
+                w.string({}, arg);
+            }
+            w.end_array();
         }
         w.end_object();
     }

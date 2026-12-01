@@ -25,6 +25,7 @@ from aiohttp import web
 from . import __version__, launcher as launcher_module
 from .contracts import PROTOCOL
 from .paths import ConfigRoot, PathRejected
+from .project import PROJECT_FILE, load_project
 from .run_manager import END_BUDGET_S, RUNNER_SHUTDOWN_S
 from .server import CHECK_TIMEOUT_S, GuiServer, Options
 from .session import SILENT_AFTER_S
@@ -198,12 +199,21 @@ def main(argv: list[str] | None = None) -> int:
         config_root = ConfigRoot(root)
     except (OSError, NotADirectoryError) as e:
         return usage_error(f"--root {root}: not a directory ({e})")
+    try:
+        project_cfg = load_project(config_root)
+    except PathRejected as e:
+        return usage_error(f"{root / PROJECT_FILE}: {e}")
     initial = None
     if config is not None:
         try:
             initial = config_root.relative(config)
         except PathRejected as e:
             return usage_error(f"{config}: {e} (give --root a directory that contains it)")
+    elif project_cfg is not None and project_cfg.simulation is not None:
+        try:
+            initial = config_root.configuration(project_cfg.simulation).relative
+        except (PathRejected, OSError) as e:
+            return usage_error(f"{root / PROJECT_FILE}: simulation: {e}")
     try:
         found = launcher_module.find(args.launcher)
     except launcher_module.LauncherNotFound as e:

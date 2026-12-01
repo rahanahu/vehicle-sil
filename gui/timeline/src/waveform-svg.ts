@@ -1,3 +1,4 @@
+import { activeBandSlice } from './bands.ts';
 import type { TimelineContext } from './context.ts';
 import { h, s, tooltip } from './dom.ts';
 import type { PinCursorCallback } from './drawers.ts';
@@ -25,6 +26,7 @@ import {
   pointState,
   sameStartGroups,
   stateBandLayout,
+  truncateLabel,
   unapplied,
 } from './layout.ts';
 import { statusClass } from './summary-tables.ts';
@@ -40,6 +42,7 @@ import {
   nonEmptyString,
 } from './types.ts';
 import type {
+  ConditionMark,
   HoldSegment,
   PointState,
   RawVariable,
@@ -330,11 +333,13 @@ export function stepLane(
     const y = clusterH + rows[i] * STEP_ROW + 4;
     const bh = STEP_ROW - 6;
     const chosen = it.st.index === c.state.step ? ' selected' : '';
+    const isDiamond = it.point && it.st.status !== 'skipped';
     const g = s(
       'g',
       {
-        class: `step st-${statusClass(it.st.status)}${chosen}`,
+        class: `step st-${statusClass(it.st.status)}${isDiamond ? ' step-point' : ''}${chosen}`,
         'data-step': it.st.index,
+        'data-step-point': isDiamond ? 'true' : null,
         tabindex: '0',
         role: 'button',
         'aria-label': c.t('step.ariaLabel', {
@@ -358,7 +363,8 @@ export function stepLane(
     const x1 = scale.x(it.end);
     if (it.st.status === 'skipped') {
       s('rect', { class: 'skipped', x: x0 - 5, y, width: 10, height: bh }, g);
-    } else if (it.point) {
+    } else if (isDiamond) {
+      s('rect', { class: 'marker-hit', x: x0 - 14, y: y - 3, width: 28, height: bh + 6, rx: 4 }, g);
       s(
         'path',
         { class: 'marker', d: `M${x0} ${y} l6 ${bh / 2} l-6 ${bh / 2} l-6 ${-bh / 2} z` },
@@ -425,23 +431,25 @@ export function stepLane(
         g,
       );
     }
-    const stName = nonEmptyString(it.st.name);
-    const stFrames = callStackFrames(it.st.call_stack, m.tl.scenario?.file ?? null, c.t);
-    const lines = [
-      stepTitle(it.st, m.tl.scenario?.file ?? null, c.t),
-      stName,
-      String(it.st.text ?? ''),
-      ...stFrames.map((fr) => `${c.t('failure.calledFrom')} ${fr}`),
-      c.t('step.times', {
-        start: fmtMs(it.st.start_ms),
-        decided: fmtMs(it.st.at_ms),
-        end: fmtMs(it.st.end_ms),
-      }),
-    ].filter((x): x is string => x !== null && x !== '');
-    if (it.st.message) lines.push(it.st.message);
-    if (typeof it.st.expect_skipped === 'string')
-      lines.push(c.t('step.expectSkipped', { why: it.st.expect_skipped }));
-    tooltip(g, lines.join('\n'));
+    if (!isDiamond) {
+      const stName = nonEmptyString(it.st.name);
+      const stFrames = callStackFrames(it.st.call_stack, m.tl.scenario?.file ?? null, c.t);
+      const lines = [
+        stepTitle(it.st, m.tl.scenario?.file ?? null, c.t),
+        stName,
+        String(it.st.text ?? ''),
+        ...stFrames.map((fr) => `${c.t('failure.calledFrom')} ${fr}`),
+        c.t('step.times', {
+          start: fmtMs(it.st.start_ms),
+          decided: fmtMs(it.st.at_ms),
+          end: fmtMs(it.st.end_ms),
+        }),
+      ].filter((x): x is string => x !== null && x !== '');
+      if (it.st.message) lines.push(it.st.message);
+      if (typeof it.st.expect_skipped === 'string')
+        lines.push(c.t('step.expectSkipped', { why: it.st.expect_skipped }));
+      tooltip(g, lines.join('\n'));
+    }
   });
   commonFront(svg, m, scale, height);
   return lane;
@@ -658,6 +666,7 @@ export function variableLane(
         : null,
       writtenStates.has('held') ? h('span', { class: 'key held' }, c.t('legend.held')) : null,
       v.written && v.written.base ? h('span', { class: 'key base' }, c.t('legend.base')) : null,
+      v.bands.length ? h('span', { class: 'key expect' }, c.t('legend.expect')) : null,
       kind === 'number' && isNum(info.min) && isNum(info.max)
         ? h('button', {
             type: 'button',
@@ -682,15 +691,17 @@ export function variableLane(
     ...v.notes.map((n) => h('div', { class: 'note small', text: c.t('lane.note', { text: n }) })),
   );
   const { lane, svg } = laneShell(head, height, scale, v.failing ? 'failing' : '');
-  const hoverValue = h('span');
+  const hoverValue = h('span', { class: 'hover-value' });
+  const hoverExpect = h('span', { class: 'hover-expect', hidden: true });
   const hover = h(
     'div',
     { class: 'hover-readout small', 'aria-hidden': 'true' },
     h('strong', { text: label ?? v.name }),
     hoverValue,
+    hoverExpect,
   );
   svg.parentElement?.append(hover);
-  c.state.readouts.push({ el: readout, hoverValue, v });
+  c.state.readouts.push({ el: readout, hoverValue, hoverExpect, v });
   svg.setAttribute('aria-label', c.t('lane.label', { name: label ?? v.name }));
   commonBack(svg, m, scale, height);
   if (strip) drawLines(c, svg, m, v, scale);
@@ -724,15 +735,27 @@ export function variableLane(
   if (kind === 'number') {
     const [lo, hi] = laneRange(v, fit);
     const y = (val: number) => area.y1 - ((val - lo) / (hi - lo || 1)) * (area.y1 - area.y0);
+    const yOfMark = (val: ScalarValue) =>
+      isNum(val) ? y(Math.min(hi, Math.max(lo, val))) : (area.y0 + area.y1) / 2;
     const labelsY = axisLabels(info.type, lo, hi);
+    const rangeBoxes: LabelBox[] = [];
     if (labelsY.single) {
+      const topText = fmtNum(labelsY.top);
       const midY = Math.min(area.y1 - 2, Math.max(area.y0 + 9, y(labelsY.top) + 3));
-      s('text', { class: 'range-label', x: 2, y: midY, text: fmtNum(labelsY.top) }, svg);
+      s('text', { class: 'range-label', x: 2, y: midY, text: topText }, svg);
+      rangeBoxes.push({ x0: 0, y0: midY - 10, x1: estimateTextWidth(topText) + 6, y1: midY + 2 });
     } else {
-      s('text', { class: 'range-label', x: 2, y: area.y0 + 9, text: fmtNum(labelsY.top) }, svg);
-      s('text', { class: 'range-label', x: 2, y: area.y1 - 2, text: fmtNum(labelsY.bottom) }, svg);
+      const topText = fmtNum(labelsY.top);
+      const botText = fmtNum(labelsY.bottom);
+      s('text', { class: 'range-label', x: 2, y: area.y0 + 9, text: topText }, svg);
+      s('text', { class: 'range-label', x: 2, y: area.y1 - 2, text: botText }, svg);
+      rangeBoxes.push(
+        { x0: 0, y0: area.y0, x1: estimateTextWidth(topText) + 6, y1: area.y0 + 12 },
+        { x0: 0, y0: area.y1 - 12, x1: estimateTextWidth(botText) + 6, y1: area.y1 },
+      );
     }
-    drawBandsNumber(c, svg, v, scale, y, area, lo, hi);
+    const ngBadgeBoxes = collectNgBadgeBoxes(c, v, scale, yOfMark, area, m);
+    drawBandsNumber(c, svg, v, scale, y, area, lo, hi, rangeBoxes, ngBadgeBoxes);
     if (v.sampled)
       drawNumberSeries(
         c,
@@ -747,14 +770,7 @@ export function variableLane(
       if (v.written.base) drawBase(svg, segs, scale, y);
       drawNumberSeries(c, svg, segs, scale, y, 'sent');
     }
-    drawMarks(
-      c,
-      svg,
-      v,
-      scale,
-      (val) => (isNum(val) ? y(Math.min(hi, Math.max(lo, val))) : (area.y0 + area.y1) / 2),
-      area,
-    );
+    drawMarks(c, svg, v, scale, yOfMark, area, m);
   } else {
     const bands: [string, SeriesModel, number | null, SeriesGap | undefined][] = [];
     if (v.written) bands.push(['sent', v.written, writtenEnd, v.gaps.written]);
@@ -764,6 +780,18 @@ export function variableLane(
     const condMarked = new Set(
       v.marks.filter((mk) => mk.kind === 'condition' || mk.kind === 'compared').map((mk) => mk.at),
     );
+    const yOfMark = () => area.y0 + (BAND_HEIGHT - 4) / 2;
+    const ngBadgeBoxes = collectNgBadgeBoxes(c, v, scale, yOfMark, area, m);
+    const markCircleBoxes: LabelBox[] = v.marks
+      .filter(
+        (mk) => mk.kind === 'condition' && isNum(mk.at) && mk.at >= scale.t0 && mk.at <= scale.t1,
+      )
+      .map((mk) => {
+        const mx = scale.x(mk.at as number);
+        const my = yOfMark();
+        return { x0: mx - 7, y0: my - 7, x1: mx + 7, y1: my + 7 };
+      });
+    const discreteReservedBoxes: LabelBox[] = [...ngBadgeBoxes, ...markCircleBoxes];
     bands.forEach(([cls, series, end, gap], i) => {
       const y0 = area.y0 + i * BAND_HEIGHT;
       drawStateBand(
@@ -778,10 +806,11 @@ export function variableLane(
         info,
         cls === 'sent' ? marked : new Set(),
         condMarked,
+        discreteReservedBoxes,
       );
     });
-    drawBandsState(c, svg, v, scale, area, info);
-    drawMarks(c, svg, v, scale, () => area.y0 + (BAND_HEIGHT - 4) / 2, area, m);
+    drawBandsState(c, svg, v, scale, area, info, discreteReservedBoxes);
+    drawMarks(c, svg, v, scale, yOfMark, area, m);
   }
   if (!v.written && !v.sampled && !v.notes.length) {
     s('text', { class: 'empty-label', x: 6, y: height / 2 + 4, text: c.t('lane.noValues') }, svg);
@@ -925,6 +954,7 @@ function drawStateBand(
   info: RawVariable,
   marked: Set<number | null>,
   condMarked: Set<number | null>,
+  reservedBoxes: readonly LabelBox[] = [],
 ): void {
   const stateTitle = (st: string) => c.t(STATE_TITLES[st]);
   let before: { from: number; y: number; x1: number } | null = null;
@@ -977,16 +1007,30 @@ function drawStateBand(
     const said = suffixMap[seg.state];
     const label = said && w > (name + said).length * 6.5 + 6 ? name + said : name;
     if (w > label.length * 6.5 + 6) {
-      s(
-        'text',
-        {
-          class: `state-label ${seg.state}`,
-          x: Math.max(x0, 0) + 3,
-          y: y + rh - 6,
-          text: label,
-        },
-        svg,
+      const segVisX0 = Math.max(x0, 0);
+      const segVisX1 = Math.min(x0 + w, scale.width);
+      const labelW = Math.max(label.length * 6.5, estimateTextWidth(label));
+      const baseY = y + rh - 6;
+      const lx = placeDiscreteLabelX(
+        segVisX0,
+        segVisX1,
+        labelW,
+        baseY - 11,
+        baseY + 3,
+        reservedBoxes,
       );
+      if (lx !== null) {
+        s(
+          'text',
+          {
+            class: `state-label ${seg.state}`,
+            x: lx,
+            y: baseY,
+            text: label,
+          },
+          svg,
+        );
+      }
     } else if (
       seg.from === seg.to &&
       !unapplied(seg.state) &&
@@ -1001,17 +1045,27 @@ function drawStateBand(
         const edgeText = `→ ${name}`;
         const edgeW = estimateTextWidth(edgeText) + 6;
         const placeLeft = x0 + edgeW + 4 > scale.width;
-        s(
-          'text',
-          {
-            class: 'state-edge-label',
-            x: placeLeft ? x0 - 4 : x0 + 4,
-            y: y + rh - 5,
-            'text-anchor': placeLeft ? 'end' : 'start',
-            text: edgeText,
-          },
-          svg,
-        );
+        const baseY = y + rh - 5;
+        const ex0 = placeLeft ? x0 - 4 - edgeW : x0 + 4;
+        const edgeBox: LabelBox = {
+          x0: ex0 - 2,
+          y0: baseY - 11,
+          x1: ex0 + Math.ceil(edgeW * 1.12) + 2,
+          y1: baseY + 3,
+        };
+        if (!reservedBoxes.some((rb) => boxesOverlap(edgeBox, rb))) {
+          s(
+            'text',
+            {
+              class: 'state-edge-label',
+              x: placeLeft ? x0 - 4 : x0 + 4,
+              y: baseY,
+              'text-anchor': placeLeft ? 'end' : 'start',
+              text: edgeText,
+            },
+            svg,
+          );
+        }
       }
     }
   }
@@ -1044,6 +1098,49 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
   });
 }
 
+interface LabelBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
+  return a.x0 < b.x1 + 2 && a.x1 + 2 > b.x0 && a.y0 < b.y1 + 1 && a.y1 + 1 > b.y0;
+}
+
+/**
+ * Picks a horizontal start x for a discrete-lane text label inside `[visX0, visX1]` that avoids
+ * `reservedBoxes` (e.g. NG diff badges and failure circles). Prefers `visX0 + 3`; shifts past
+ * colliding obstacles when room remains inside the segment/band, or returns `null` to suppress.
+ */
+function placeDiscreteLabelX(
+  visX0: number,
+  visX1: number,
+  textW: number,
+  y0: number,
+  y1: number,
+  reservedBoxes: readonly LabelBox[],
+): number | null {
+  const defaultX = visX0 + 3;
+  if (!reservedBoxes.length) return defaultX;
+  const boxW = Math.ceil(textW * 1.12) + 4;
+  const makeBox = (lx: number): LabelBox => ({ x0: lx - 2, y0, x1: lx + boxW, y1 });
+  const fitsFree = (lx: number) => !reservedBoxes.some((rb) => boxesOverlap(makeBox(lx), rb));
+  if (fitsFree(defaultX)) return defaultX;
+  const maxRight = visX1 - boxW - 2;
+  const candidates: number[] = [];
+  const sorted = [...reservedBoxes].sort((a, b) => a.x0 - b.x0);
+  for (const rb of sorted) candidates.push(rb.x1 + 5);
+  candidates.push(maxRight);
+  for (const rb of sorted) candidates.push(rb.x0 - boxW - 5);
+  for (const cx of candidates) {
+    if (cx < defaultX || cx > maxRight) continue;
+    if (fitsFree(cx)) return cx;
+  }
+  return null;
+}
+
 function drawBandsNumber(
   c: TimelineContext,
   svg: SVGElement,
@@ -1053,8 +1150,11 @@ function drawBandsNumber(
   area: { y0: number; y1: number },
   lo: number,
   hi: number,
+  rangeBoxes: readonly LabelBox[] = [],
+  reservedBoxes: readonly LabelBox[] = [],
 ): void {
   const clampY = (val: number) => y(Math.min(hi, Math.max(lo, val)));
+  const placedBoxes: LabelBox[] = [...rangeBoxes, ...reservedBoxes];
   for (const b of v.bands) {
     const bandEnd = b.limit !== null ? Math.max(b.to, b.limit) : b.to;
     if (bandEnd < scale.t0 || b.from > scale.t1) continue;
@@ -1062,6 +1162,7 @@ function drawBandsNumber(
     const x1 = Math.max(scale.x(b.to), x0 + 3);
     const g = tooltip(s('g', { class: `band ${bandClass(b)}` }, svg), bandTitle(c, b, v.info));
     const slices = Array.isArray(b.slices) ? b.slices : [];
+    let labelAnchorY: number | null = null;
     for (const sl of slices) {
       if (sl.discrete || sl.to < scale.t0 || sl.from > scale.t1) continue;
       const sx0 = scale.x(sl.from);
@@ -1105,6 +1206,7 @@ function drawBandsNumber(
         if (drawn.has(key)) return;
         drawn.add(key);
         const ty = clampY(val);
+        if (labelAnchorY === null) labelAnchorY = ty;
         s(
           'line',
           { class: `threshold${ne ? ' ne' : ''}`, x1: sx0, x2: sx1, y1: ty, y2: ty },
@@ -1123,6 +1225,13 @@ function drawBandsNumber(
           if (r.value === sl.hi) drawLine(sl.hi, false);
         }
       }
+      if (sl.hasBound && sl.lo !== sl.hi) {
+        for (const boundVal of [sl.lo, sl.hi]) {
+          if (!isNum(boundVal) || drawn.has(`th:${boundVal}`)) continue;
+          const by = clampY(boundVal);
+          s('line', { class: 'threshold-bound', x1: sx0, x2: sx1, y1: by, y2: by }, target);
+        }
+      }
     }
     if (b.limit !== null && b.limit > b.to) {
       const xl = scale.x(b.limit);
@@ -1132,7 +1241,81 @@ function drawBandsNumber(
           ? (b.compare[0].value as number)
           : null;
       const ty = limitVal !== null ? clampY(limitVal) : (area.y0 + area.y1) / 2;
+      if (labelAnchorY === null) labelAnchorY = ty;
       s('line', { class: 'threshold limit', x1, x2: xl, y1: ty, y2: ty }, g);
+    }
+
+    // Place a legible expect label pill on the band (outside .band-slice so slice titles stay exact).
+    const visX0 = Math.max(0, x0);
+    const visX1 = Math.min(scale.width, x1);
+    const coveredByNgBadge =
+      b.failed &&
+      visX1 - visX0 < 48 &&
+      v.marks.some(
+        (mk) =>
+          mk.kind === 'condition' && isNum(mk.at) && mk.at >= b.from - 1e-6 && mk.at <= b.to + 1e-6,
+      );
+    const compareStr = compareText(b.compare, v.info, c.t);
+    if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
+      const fullLabel = c.t('band.expect', { compare: compareStr });
+      const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
+      const label = truncateLabel(fullLabel, maxLabelPx);
+      const pillH = 14;
+      const pillW = Math.min(scale.width - 8, Math.ceil(estimateTextWidth(label) + 10));
+      const anchorY = labelAnchorY ?? (area.y0 + area.y1) / 2;
+      const clampYBox = (topY: number) =>
+        Math.min(Math.max(area.y0 + 1, topY), Math.max(area.y0 + 1, area.y1 - pillH - 1));
+      const candidateYs: number[] = [clampYBox(anchorY - pillH - 3), clampYBox(anchorY + 3)];
+      for (const rb of reservedBoxes) {
+        candidateYs.push(clampYBox(rb.y1 + 2), clampYBox(rb.y0 - pillH - 2));
+      }
+      candidateYs.push(area.y0 + 1, clampYBox(area.y1 - pillH - 1));
+      const baseLeft =
+        visX0 + 4 + pillW <= scale.width - 4
+          ? Math.max(4, visX0 + 4)
+          : Math.max(4, Math.min(visX1, scale.width - 4) - pillW);
+      let chosenBox: LabelBox | null = null;
+      for (const cy of candidateYs) {
+        let lx = baseLeft;
+        let box: LabelBox = { x0: lx, y0: cy, x1: lx + pillW, y1: cy + pillH };
+        // Nudge past y-axis range labels on the left edge when they collide.
+        for (const rb of rangeBoxes) {
+          if (boxesOverlap(box, rb)) {
+            lx = Math.min(Math.max(4, scale.width - pillW - 4), rb.x1 + 4);
+            box = { x0: lx, y0: cy, x1: lx + pillW, y1: cy + pillH };
+          }
+        }
+        if (!placedBoxes.some((pb) => boxesOverlap(box, pb))) {
+          chosenBox = box;
+          break;
+        }
+      }
+      if (chosenBox) {
+        placedBoxes.push(chosenBox);
+        const tag = s('g', { class: 'expect-tag' }, g);
+        s(
+          'rect',
+          {
+            class: 'expect-label-bg',
+            x: chosenBox.x0,
+            y: chosenBox.y0,
+            width: chosenBox.x1 - chosenBox.x0,
+            height: pillH,
+            rx: 3,
+          },
+          tag,
+        );
+        s(
+          'text',
+          {
+            class: 'expect-label',
+            x: chosenBox.x0 + 5,
+            y: chosenBox.y0 + pillH - 3.5,
+            text: label,
+          },
+          tag,
+        );
+      }
     }
   }
 }
@@ -1144,7 +1327,9 @@ function drawBandsState(
   scale: Scale,
   area: { y0: number; y1: number },
   info: RawVariable,
+  reservedBoxes: readonly LabelBox[] = [],
 ): void {
+  const placedBoxes: LabelBox[] = [...reservedBoxes];
   for (const b of v.bands) {
     if (b.to < scale.t0 || b.from > scale.t1) continue;
     const g = tooltip(s('g', { class: `band ${bandClass(b)}` }, svg), bandTitle(c, b, info));
@@ -1164,9 +1349,22 @@ function drawBandsState(
         },
         g,
       );
+      const visX0 = Math.max(0, x0);
+      const visX1 = Math.min(scale.width, x1);
       const textVal = c.t('band.expect', { compare: compareText(b.compare, info, c.t) });
-      if (x1 - x0 > textVal.length * 6 + 4)
-        s('text', { class: 'expect-label', x: x0 + 3, y: area.y1 - 1, text: textVal }, g);
+      const textW = estimateTextWidth(textVal);
+      if (visX1 - visX0 > textW + 6) {
+        const lx = placeDiscreteLabelX(visX0, visX1, textW, area.y1 - 12, area.y1 + 2, placedBoxes);
+        if (lx !== null) {
+          placedBoxes.push({
+            x0: lx - 2,
+            y0: area.y1 - 12,
+            x1: lx + Math.ceil(textW * 1.12) + 4,
+            y1: area.y1 + 2,
+          });
+          s('text', { class: 'expect-label', x: lx, y: area.y1 - 1, text: textVal }, g);
+        }
+      }
       continue;
     }
     for (const sl of slices) {
@@ -1194,13 +1392,157 @@ function drawBandsState(
         },
         sg,
       );
+      const visSx0 = Math.max(0, sx0);
+      const visSx1 = Math.min(scale.width, sx1);
+      const visW = visSx1 - visSx0;
       const label = c.t('band.expect', { compare: resolvedText });
-      if (sx1 - sx0 > label.length * 6 + 4)
-        s('text', { class: 'expect-label', x: sx0 + 3, y: area.y1 - 1, text: label }, sg);
-      else if (sx1 - sx0 > resolvedText.length * 6 + 4)
-        s('text', { class: 'expect-label', x: sx0 + 3, y: area.y1 - 1, text: resolvedText }, sg);
+      const candidates: [string, number][] = [
+        [label, estimateTextWidth(label)],
+        [resolvedText, estimateTextWidth(resolvedText)],
+      ];
+      for (const [textVal, textW] of candidates) {
+        if (visW <= textW + 6) continue;
+        const lx = placeDiscreteLabelX(
+          visSx0,
+          visSx1,
+          textW,
+          area.y1 - 12,
+          area.y1 + 2,
+          placedBoxes,
+        );
+        if (lx !== null) {
+          placedBoxes.push({
+            x0: lx - 2,
+            y0: area.y1 - 12,
+            x1: lx + Math.ceil(textW * 1.12) + 4,
+            y1: area.y1 + 2,
+          });
+          s('text', { class: 'expect-label', x: lx, y: area.y1 - 1, text: textVal }, sg);
+          break;
+        }
+      }
     }
   }
+}
+
+function expectedForConditionMark(
+  c: TimelineContext,
+  v: VariableModel,
+  at: number,
+  value: ScalarValue,
+  m?: TimelineModel,
+): string | null {
+  const failedBand =
+    v.bands.find((b) => b.failed && at >= b.from - 1e-6 && at <= b.to + 1e-6) ??
+    v.bands.find((b) => b.failed);
+  if (failedBand) {
+    const sl = activeBandSlice(failedBand, at);
+    if (failedBand.dynamic && sl) {
+      const resolved = compareText(sl.resolved, v.info, c.t);
+      if (resolved) return resolved;
+    }
+    const raw = compareText(failedBand.compare, v.info, c.t);
+    if (raw) return raw;
+  }
+  const fConds = m?.failure?.conditions;
+  if (Array.isArray(fConds)) {
+    const match =
+      fConds.find(
+        (fc) =>
+          fc.variable === v.name &&
+          (fc.sampleMs ?? m?.failure?.at) === at &&
+          fc.value === value &&
+          fc.compare,
+      ) ?? fConds.find((fc) => fc.variable === v.name && fc.compare);
+    if (match?.compare) return match.compare;
+  }
+  return null;
+}
+
+interface NgBadgeLayout {
+  badgeText: string;
+  badgeW: number;
+  badgeH: number;
+  bx: number;
+  by: number;
+  endEdgeFlip: boolean;
+  box: LabelBox;
+}
+
+function layoutNgBadge(
+  c: TimelineContext,
+  v: VariableModel,
+  mk: ConditionMark,
+  scale: Scale,
+  yOf: (val: ScalarValue) => number,
+  area: { y0: number; y1: number },
+  discrete: boolean,
+  m?: TimelineModel,
+): NgBadgeLayout | null {
+  if (!isNum(mk.at) || mk.at < scale.t0 || mk.at > scale.t1) return null;
+  const x = scale.x(mk.at);
+  const cy = yOf(mk.value);
+  const endEdgeFlip = Boolean(
+    discrete &&
+    m &&
+    m.recordedTo === mk.at &&
+    v.sampled &&
+    v.sampled.t.length > 0 &&
+    v.sampled.t[v.sampled.t.length - 1] === mk.at,
+  );
+  const baseLabel = mk.text === null ? c.t('mark.noValue') : mk.text;
+  const actualLabel = endEdgeFlip && mk.text !== null ? `→ ${baseLabel}` : baseLabel;
+  const expected = expectedForConditionMark(c, v, mk.at, mk.value, m);
+  if (!expected) return null;
+
+  const rawBadge = c.t('mark.ngDiff', { expected, actual: actualLabel });
+  const rightRoom = Math.max(0, scale.width - x - 11);
+  const leftRoom = Math.max(0, x - 11);
+  const fullW = Math.ceil(estimateTextWidth(rawBadge) + 12);
+  const placeRight = fullW <= rightRoom || (fullW > leftRoom && rightRoom >= leftRoom);
+  const sideRoom = Math.floor(placeRight ? rightRoom : leftRoom);
+  const availBadgeW = Math.max(20, Math.min(scale.width - 4, sideRoom));
+  const rawTextW = estimateTextWidth(rawBadge);
+  const maxBadgeTextPx =
+    rawTextW <= availBadgeW - 12 ? availBadgeW - 12 : Math.max(8, availBadgeW - 16);
+  const badgeText = truncateLabel(rawBadge, maxBadgeTextPx);
+  const badgeW = Math.min(availBadgeW, Math.ceil(estimateTextWidth(badgeText) + 12));
+  const badgeH = 16;
+  const bx = placeRight
+    ? Math.max(2, Math.min(scale.width - badgeW - 2, x + 9))
+    : Math.max(2, Math.min(scale.width - badgeW - 2, x - 9 - badgeW));
+  const preferredTop = cy - badgeH - 4;
+  const by =
+    preferredTop >= area.y0
+      ? preferredTop
+      : Math.min(Math.max(area.y0, cy + 6), Math.max(area.y0, area.y1 - badgeH));
+  return {
+    badgeText,
+    badgeW,
+    badgeH,
+    bx,
+    by,
+    endEdgeFlip,
+    box: { x0: bx, y0: by, x1: bx + badgeW, y1: by + badgeH },
+  };
+}
+
+function collectNgBadgeBoxes(
+  c: TimelineContext,
+  v: VariableModel,
+  scale: Scale,
+  yOf: (val: ScalarValue) => number,
+  area: { y0: number; y1: number },
+  m?: TimelineModel,
+): LabelBox[] {
+  const discrete = laneKind(v) !== 'number';
+  const boxes: LabelBox[] = [];
+  for (const mk of v.marks) {
+    if (mk.kind !== 'condition') continue;
+    const layout = layoutNgBadge(c, v, mk, scale, yOf, area, discrete, m);
+    if (layout) boxes.push(layout.box);
+  }
+  return boxes;
 }
 
 function drawMarks(
@@ -1225,27 +1567,55 @@ function drawMarks(
           : c.t('mark.was', { value: mk.text, at: fmtMs(mk.at) }),
       );
       s('circle', { cx: x, cy, r: 5 }, g);
-      const endEdgeFlip =
-        discrete &&
-        m &&
-        m.recordedTo === mk.at &&
-        v.sampled &&
-        v.sampled.t.length > 0 &&
-        v.sampled.t[v.sampled.t.length - 1] === mk.at;
-      const baseLabel = mk.text === null ? c.t('mark.noValue') : mk.text;
-      const label = endEdgeFlip && mk.text !== null ? `→ ${baseLabel}` : baseLabel;
-      const left = x + estimateTextWidth(label) + 12 > scale.width;
-      s(
-        'text',
-        {
-          class: endEdgeFlip ? 'state-edge-label' : null,
-          x: left ? x - 8 : x + 8,
-          y: Math.max(area.y0 + 10, cy - 4),
-          'text-anchor': left ? 'end' : 'start',
-          text: label,
-        },
-        g,
-      );
+      const ngLayout = layoutNgBadge(c, v, mk, scale, yOf, area, discrete, m);
+      if (ngLayout) {
+        const badge = s('g', { class: 'ng-diff-badge', 'data-testid': 'ng-diff-badge' }, g);
+        s(
+          'rect',
+          {
+            class: 'ng-diff-bg',
+            x: ngLayout.bx,
+            y: ngLayout.by,
+            width: ngLayout.badgeW,
+            height: ngLayout.badgeH,
+            rx: 3,
+          },
+          badge,
+        );
+        s(
+          'text',
+          {
+            class: `ng-diff-text${ngLayout.endEdgeFlip ? ' state-edge-label' : ''}`,
+            x: ngLayout.bx + 6,
+            y: ngLayout.by + ngLayout.badgeH - 4,
+            text: ngLayout.badgeText,
+          },
+          badge,
+        );
+      } else {
+        const endEdgeFlip = Boolean(
+          discrete &&
+          m &&
+          m.recordedTo === mk.at &&
+          v.sampled &&
+          v.sampled.t.length > 0 &&
+          v.sampled.t[v.sampled.t.length - 1] === mk.at,
+        );
+        const baseLabel = mk.text === null ? c.t('mark.noValue') : mk.text;
+        const actualLabel = endEdgeFlip && mk.text !== null ? `→ ${baseLabel}` : baseLabel;
+        const left = x + estimateTextWidth(actualLabel) + 12 > scale.width;
+        s(
+          'text',
+          {
+            class: endEdgeFlip ? 'state-edge-label' : null,
+            x: left ? x - 8 : x + 8,
+            y: Math.max(area.y0 + 10, cy - 4),
+            'text-anchor': left ? 'end' : 'start',
+            text: actualLabel,
+          },
+          g,
+        );
+      }
     } else if (mk.kind === 'compared') {
       const g = tooltip(
         s('g', { class: 'mark bad compared' }, svg),

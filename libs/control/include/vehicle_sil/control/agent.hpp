@@ -401,6 +401,11 @@ public:
 
     // ---- step thread --------------------------------------------------------------------
 
+    /// Updates the timestamp stamped by log() for the current step before on_step_begin() runs
+    /// (for callbacks that run earlier in the step, such as bus receive handlers). Does not apply
+    /// writes, advance last_step_ for late-command checks, or mark the first step as started for
+    /// parameter-write rejection. Step thread only.
+    void set_log_time(SimTime now) noexcept;
     /// At the start of the step at `now`, before the application: applies the commands whose
     /// time has come. `now` increases from step to step (std::logic_error otherwise). The first
     /// step closes the registration; std::logic_error if bind_driver() was given a completion
@@ -507,6 +512,7 @@ private:
     std::vector<Pending> waiting_; ///< not yet due; capacity max_pending
     std::vector<Due> due_;         ///< capacity max_pending
     std::optional<SimTime> last_step_;
+    std::optional<SimTime> log_time_;
     std::optional<SimTime> next_sample_;
     StepSink step_sink_; ///< set before the first step, then read by the step thread only
     /// One per variable, filled from the declarations when the schema is completed and never

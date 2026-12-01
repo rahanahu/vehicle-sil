@@ -344,6 +344,7 @@ export interface ResolvedComparison {
 export interface NumericBandSlice {
   from: number;
   to: number;
+  atEnd?: boolean;
   discrete: false;
   lo: number;
   loOpen: boolean;
@@ -357,6 +358,7 @@ export interface NumericBandSlice {
 export interface DiscreteBandSlice {
   from: number;
   to: number;
+  atEnd?: boolean;
   discrete: true;
   value: number | boolean | null;
   excluded: (number | boolean)[];

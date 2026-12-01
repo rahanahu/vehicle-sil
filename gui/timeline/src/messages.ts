@@ -81,6 +81,10 @@ const en: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value} (not applied; the ECU has ${has})`,
   'readout.hasUnknown': 'a value that is not known',
   'readout.hasEarlier': 'its earlier value',
+  'readout.expectOk': ({ expected }) => `expected ${expected} (OK)`,
+  'readout.expectNg': ({ expected, delta }) =>
+    delta ? `expected ${expected} (NG, ${delta})` : `expected ${expected} (NG)`,
+  'readout.expectPending': ({ expected }) => `expected ${expected}`,
 
   // --- the writes of a failed step
   'writes.heading': ({ at }) => `Writes for ${at}`,
@@ -278,6 +282,7 @@ const en: MessageDictionary = {
     `All conditions must match together at least once between ${from} and ${to}`,
   'step.matchAt': ({ from }) => `Must match at ${from}`,
   'step.matchThroughout': ({ from, to }) => `Must match throughout ${from} to ${to}`,
+  'step.tooltipLine': ({ line, file }) => (file ? `${file} · line ${line}` : `line ${line}`),
   'lane.range': ({ min, max }) => `${min} to ${max}`,
   'lane.ecuStep': ({ ms }) => `step ${ms}`,
   'lane.label': ({ name }) => `${name}: values over virtual time`,
@@ -295,6 +300,7 @@ const en: MessageDictionary = {
   'legend.notKnown': 'not known',
   'legend.held': 'kept in the ECU',
   'legend.base': 'base',
+  'legend.expect': 'expect',
   'fit.toDeclared': ({ min, max }) => `Scale to declared range (${min} to ${max})`,
   'fit.toValues': ({ min, max }) => `Scale to fit values (${min} to ${max})`,
   'fit.declared': 'Y: Declared',
@@ -330,6 +336,7 @@ const en: MessageDictionary = {
   'mark.comparedWas': ({ value, at, variable }) =>
     `Compared value was ${value} (sample of ${at}) for ${variable}`,
   'mark.noValue': 'no value',
+  'mark.ngDiff': ({ expected, actual }) => `NG · Expected ${expected} / Actual ${actual}`,
   'mark.applied': 'applied',
   'mark.notSent': 'not sent',
   'mark.notApplied': 'not applied',
@@ -506,6 +513,10 @@ const ja: MessageDictionary = {
   'readout.notApplied': ({ value, has }) => `${value}（入らなかった。ECU の値は ${has}）`,
   'readout.hasUnknown': 'わからない値',
   'readout.hasEarlier': '前の値',
+  'readout.expectOk': ({ expected }) => `期待 ${expected}（OK）`,
+  'readout.expectNg': ({ expected, delta }) =>
+    delta ? `期待 ${expected}（NG、${delta}）` : `期待 ${expected}（NG）`,
+  'readout.expectPending': ({ expected }) => `期待 ${expected}`,
 
   // --- 失敗した手順の書き込み
   'writes.heading': ({ at }) => `${at} の書き込み`,
@@ -699,6 +710,7 @@ const ja: MessageDictionary = {
   'step.matchOnce': ({ from, to }) => `${from} から ${to} までにすべての条件が同時に成立すれば成功`,
   'step.matchAt': ({ from }) => `${from} に成立すること`,
   'step.matchThroughout': ({ from, to }) => `${from} から ${to} まで成立し続けること`,
+  'step.tooltipLine': ({ line, file }) => (file ? `${file} · ${line} 行` : `${line} 行`),
   'lane.range': ({ min, max }) => `${min} から ${max}`,
   'lane.ecuStep': ({ ms }) => `刻み ${ms}`,
   'lane.label': ({ name }) => `${name}: 仮想時刻での値`,
@@ -715,6 +727,7 @@ const ja: MessageDictionary = {
   'legend.notKnown': '不明',
   'legend.held': 'ECU に残った値',
   'legend.base': '基準',
+  'legend.expect': '期待値',
   'fit.toDeclared': ({ min, max }) => `宣言の範囲（${min} 〜 ${max}）に切替`,
   'fit.toValues': ({ min, max }) => `値に合わせた範囲（${min} 〜 ${max}）に切替`,
   'fit.declared': 'Y: 範囲',
@@ -740,7 +753,7 @@ const ja: MessageDictionary = {
   'band.stepStatus': ({ status }) => `手順は ${status}`,
   'band.title': ({ step, mode, compare, range, limit, result }) =>
     `手順 ${step}（${mode}）: ${compare}、${range}${limit}: ${result}`,
-  'band.expect': ({ compare }) => `expect ${compare}`,
+  'band.expect': ({ compare }) => `期待 ${compare}`,
   'band.sliceRange': ({ compare, from, to }) => `${compare}（${from} から ${to}）`,
   'mark.noValueAt': ({ at }) => `${at} に値がない`,
   'mark.was': ({ value, at }) => `値は ${value}（${at} のサンプル）: 条件は成り立たなかった`,
@@ -749,6 +762,7 @@ const ja: MessageDictionary = {
   'mark.comparedWas': ({ value, at, variable }) =>
     `比較対象の値は ${value}（${at} のサンプル）: ${variable} の条件`,
   'mark.noValue': '値なし',
+  'mark.ngDiff': ({ expected, actual }) => `NG · 期待 ${expected} / 実測 ${actual}`,
   'mark.applied': '入った',
   'mark.notSent': '送っていない',
   'mark.notApplied': '入らなかった',

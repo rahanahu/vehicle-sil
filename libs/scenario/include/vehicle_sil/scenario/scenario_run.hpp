@@ -38,6 +38,50 @@ enum class StepStatus
 /// The same for people: "not run", "running", "ok", "FAILED", "unfinished", "skipped".
 [[nodiscard]] const char* step_result_text(StepStatus status);
 
+/// One expected comparison of a failed condition (self-contained, for run --json).
+struct StepExpectedComparison
+{
+    Compare op = Compare::Eq;
+    std::optional<control::Value> value{}; ///< literal expected value; empty when comparing against `variable`
+    std::string variable{};                ///< right-hand "<participant>.<name>" when comparing two variables
+    std::optional<double> tolerance{};     ///< Compare::Near only
+};
+
+/// A right-hand variable value observed on a failed condition (self-contained, for run --json).
+struct StepComparedValue
+{
+    std::string variable{};
+    std::optional<control::Value> value{};
+    std::optional<SimTime> sample{};
+};
+
+/// A condition that a failed step did not meet (self-contained, for run --json).
+struct StepFailedCondition
+{
+    std::string variable{};
+    std::vector<StepExpectedComparison> expected{};
+    std::optional<control::Value> actual{};
+    std::optional<SimTime> sample{};
+    std::vector<StepComparedValue> compared{};
+};
+
+/// A write of the request a failed step failed on (self-contained, for run --json).
+struct StepFailedWrite
+{
+    std::string variable{};
+    SimTime at{};
+    std::optional<control::Value> value{};
+    std::optional<bool> applied{false};
+    std::string reason{};
+};
+
+/// Self-contained failure detail of a failed step (populated even without --timeline).
+struct StepFailure
+{
+    std::vector<StepFailedCondition> conditions{};
+    std::vector<StepFailedWrite> writes{};
+};
+
 /// What became of one step.
 struct ScenarioStepRun
 {
@@ -69,6 +113,8 @@ struct ScenarioStepRun
     std::string name{};
     std::vector<SourceFrame> call_stack{};
     std::size_t failed_line = 0; ///< 1-based line of the specific failing clause/write if different from `line`
+    /// Failed: self-contained structured failure detail, populated even without --timeline.
+    std::optional<StepFailure> failure{};
 };
 
 enum class ScenarioStatus

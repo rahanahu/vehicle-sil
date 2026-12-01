@@ -77,6 +77,9 @@ struct TimelineFailedWrite
     /// Whether the ECU applied it: true, false (also: not sent), or empty if that is not known
     /// (no result came, or the result does not say which writes of its command took effect).
     std::optional<bool> applied{false};
+    /// Why this write failed or was refused (empty when applied, skipped after an earlier refusal,
+    /// or no reason is known). Used by run --json; not emitted in timeline.json v2.
+    std::string reason{};
 };
 
 /// What a failed step failed of, as numbers (its message says the same for people).

@@ -4,6 +4,7 @@ import {
   attachControls,
   downloadJsonImpl,
   focusStepImpl,
+  hideStepTooltip,
   jumpToFailureImpl,
   pinCursorImpl,
   renderChart,
@@ -263,6 +264,7 @@ export function createTimelineElementClass(
     disconnectedCallback(): void {
       // A load under way stops, and starts again when the element is put back (a framework may move it).
       const c = this.#c;
+      hideStepTooltip(c);
       if (c.abort) {
         stopLoad(c);
         c.changes.add('source');

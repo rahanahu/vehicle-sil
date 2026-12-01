@@ -1240,6 +1240,9 @@ uv run vehicle-sil-gui --port 8765 --dev-origin http://127.0.0.1:5173 simulation
 
 The command above is the form for the repository. With the prebuilt tools, leave out `uv run`: `vehicle-sil-gui --port 8765 ...`.
 
+> [!IMPORTANT]
+> **Open `dev_url` (with `#token=...`), not `url`:** With `--dev-origin`, the GUI server outputs two URLs—`dev_url` on stderr (`http://127.0.0.1:5173/#token=...`, `"dev_url"` in `--json`) and `url` on stdout (`http://127.0.0.1:8765/#token=...`, `"url"` in `--json`). You **must open `dev_url` including `#token=...`** in the browser for the development-server page to connect and authenticate (unless `--no-auth` is passed); opening `url` shows the GUI server's own screen instead, and opening `http://127.0.0.1:5173/` without `#token=...` fails token authentication because tokens are stored per origin.
+
 - The GUI server prints the URL through the development server (`http://127.0.0.1:5173/#token=...`) to stderr (`dev_url` with `--json`) and opens it in the browser.
 - The GUI server still serves its own screens at the URL on stdout (`url` with `--json`): the sample screens, or the screen of `--web`. So you can keep the sample screens open beside your screen under development, on the same run: paste that URL, with its `#token=...`, into another tab (a tab keeps the token per origin, so each page needs its own URL).
 - During local development where you restart the GUI server often, you can add `--no-auth` so the browser does not have to re-open a new `#token=...` URL on every restart (`127.0.0.1`, `Host`, `Origin`, no-CORS and `--root` checks still apply, but any local process on the machine can call the API; see "[Security](#security)").

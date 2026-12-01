@@ -186,14 +186,14 @@ API_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
               tags=("configs",), query_params=("file",), response_model=DashboardResponse,
-              error_statuses=(400, 401, 403, 404)),
+              error_statuses=(400, 401, 403, 404, 422)),
     RouteSpec("GET", "/api/scenarios", "get_scenarios", "listScenarios",
               "List scenario files next to a configuration file",
               tags=("configs",), query_params=("file",), response_model=ScenariosResponse,
-              error_statuses=(400, 401, 403, 404)),
+              error_statuses=(400, 401, 403, 404, 422)),
     RouteSpec("GET", "/api/recording", "get_recording", "getRecording",
               "Export applied variable writes of the current run as scenario YAML",
-              tags=("artifacts",), response_model=RecordingResponse, error_statuses=(401, 403)),
+              tags=("artifacts",), response_model=RecordingResponse, error_statuses=(400, 401, 403, 422)),
     RouteSpec("GET", "/api/timeline/{run_id}", "get_timeline", "getTimeline",
               "Read the recorded timeline JSON file of a completed scenario run",
               tags=("artifacts",), path_params=("run_id",), response_model=None,
@@ -261,12 +261,13 @@ class GuiServer:
             command_changes_allowed=options.command_changes_allowed,
             check_runner=options.check_runner,
         )
+        initial_file = options.initial_file if options.initial_file is not None else self.configs.default_simulation()
         self.runs = RunManager(
             instance=self.instance,
             launcher=options.launcher,
             configs=self.configs,
             runtime=options.runtime,
-            initial_file=options.initial_file,
+            initial_file=initial_file,
             stop_timeout_s=options.stop_timeout_s,
             participant_start_timeout_ms=options.participant_start_timeout_ms,
             participant_stop_timeout_ms=options.participant_stop_timeout_ms,
@@ -497,7 +498,8 @@ class GuiServer:
         return web.json_response(await self.configs.scenarios(request.query.get("file")))
 
     async def get_recording(self, request: web.Request) -> web.Response:
-        return web.json_response(self.runs.get_recording())
+        directory = await self.configs.recordings_directory()
+        return web.json_response(self.runs.get_recording(directory=directory))
 
     async def get_timeline(self, request: web.Request) -> web.StreamResponse:
         path, name = await self.runs.get_timeline_file(request.match_info["run_id"])

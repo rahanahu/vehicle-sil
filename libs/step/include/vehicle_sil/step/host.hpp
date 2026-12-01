@@ -131,6 +131,10 @@ public:
     /// The earliest Member::next_deadline() of the members (empty: none).
     [[nodiscard]] std::optional<SimTime> next_deadline() const noexcept;
 
+    /// Runs at the start of each step, before the members' begin(now) (stage 1). Optional.
+    /// Only before the first step.
+    void set_before_step(Application hook);
+
     /// The application's work for each step (stage 4). Optional. Only before the first step.
     void set_application(Application application);
 
@@ -163,6 +167,7 @@ private:
     void discard_posted() noexcept;
 
     std::vector<Member*> members_;
+    Application before_step_;
     Application application_;
     std::optional<TimeDomain> domain_;
     std::optional<TimeDomain> required_domain_;

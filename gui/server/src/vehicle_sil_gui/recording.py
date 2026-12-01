@@ -27,8 +27,11 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .launcher import STEP_MS_MAX
+from .paths import ConfigRoot
+from .project import load_project, validate_directory_chain
 
 FORMAT = 1  # vehicle_sil_scenario
 MAX_WRITES = 2000  # values kept per run; later ones are counted in `omitted`
@@ -36,6 +39,25 @@ MAX_OPEN = 512  # writes waiting for their result; the oldest are given up beyon
 
 # A plain key: a letter or '_' first, and a '.' (as every `<participant>.<name>` has): never a bool, null or number
 PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]*)+$")
+
+
+def recordings_directory(root: ConfigRoot) -> str | None:
+    """The configured root-relative recordings directory from `vehicle-sil.yaml`, or `None` when absent."""
+    project = load_project(root)
+    return project.recordings if project is not None else None
+
+
+def resolve_recordings_dir(root: ConfigRoot) -> Path | None:
+    """The resolved recordings directory under `root.root` when `paths.recordings` is configured, else `None`.
+
+    Validates that every existing component in the directory chain is a real directory under `root.root`
+    (no symbolic links or escapes).
+    """
+    relative = recordings_directory(root)
+    if relative is None:
+        return None
+    _, resolved = validate_directory_chain(root, relative, field="paths.recordings")
+    return resolved
 
 
 @dataclass
@@ -97,9 +119,10 @@ class Recording:
         self.entries.append((at_ms, self._order, peer, name, value))
 
     def to_json(self, run_id: str, file: str, state: str, enums: dict[tuple[str, str], list[dict]],
-                end_ms: int | None = None) -> dict:
+                end_ms: int | None = None, directory: str | None = None) -> dict:
         """What GET api/recording answers for this run. enums: the items of each enum variable, by (peer, name);
-        end_ms: the virtual time the run ended at, when finalized (None while running or if not started)."""
+        end_ms: the virtual time the run ended at, when finalized (None while running or if not started);
+        directory: optional root-relative recordings directory from `vehicle-sil.yaml`."""
         text, steps, skipped = (None, 0, 0)
         reason = self.reason
         final_end_ms = _valid_end_ms(end_ms) if self.available else None
@@ -112,9 +135,14 @@ class Recording:
             if steps == 0:
                 reason = ("no write made through this GUI server has been applied in this run yet: write variables "
                           "(the variables screen, or POST api/write), then save again")
-        return {"run_id": str(run_id), "file": file, "state": state, "available": self.available,
-                "reason": reason if text is None else None, "writes": len(self.entries) - skipped,
-                "omitted": self.omitted + skipped, "steps": steps, "end_ms": final_end_ms, "yaml": text}
+        out: dict[str, object] = {
+            "run_id": str(run_id), "file": file, "state": state, "available": self.available,
+            "reason": reason if text is None else None, "writes": len(self.entries) - skipped,
+            "omitted": self.omitted + skipped, "steps": steps, "end_ms": final_end_ms, "yaml": text,
+        }
+        if directory is not None:
+            out["directory"] = directory
+        return out
 
 
 # ------------------------------------------------------------ YAML

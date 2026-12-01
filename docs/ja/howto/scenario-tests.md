@@ -674,6 +674,19 @@ CI では、次の引数も使います。
 | `--log-dir <dir>` | `run` で、ECU ごとの出力をファイルに残します。 |
 | `serve [--once]` | 経過を 1 行に 1 つの NDJSON イベント（`vehicle_sil_events: 4`）で書きます。手順が始まったときと結果が決まったときに、イベント `scenario_step` が出力されます。 |
 
+### タイムラインの記録（`--timeline`）
+
+`--timeline <file>` を付けると、タイムラインビューアー（`timeline.html`）向けの仮想時刻 JSON を記録できます。シナリオが参照する変数以外のデータも記録したいときは、`--record*` オプションを追加します。
+
+| オプション | 記録されるもの | 必要になる場面 |
+|---|---|---|
+| `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` + `sampled`） | 標準のシナリオのグラフ表示や失敗調査 |
+| `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`）を追加 | シナリオが参照しない ECU 変数を確認したいとき（または `--scenario` なしの手動実行） |
+| `--record-events` | `events[]` を追加: 仮想時刻付きの `Ecu::log()` / `control::Agent::log()` イベント（J1939 アドレス獲得や `ecu.connected` イベントを含む） | 仮想時間軸で ECU のログを突き合わせたいとき |
+| `--record-can` | `can_frames[]` を追加: すべての `can` ネットワークの仮想時刻付き CAN フレーム | J1939 や生の CAN バスのフレームを確認したいとき |
+
+形式の詳細、上限、手動実行での使い方は、[simulation-run.md](../simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する（`--timeline`）」にあります。
+
 | 知りたいこと | 読む所 |
 |---|---|
 | `run --json` の `scenario` のキー | [scenario.md](../scenario.md) の「出力」 |
@@ -778,6 +791,7 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 | 症状 | 原因 | 直し方 |
 |---|---|---|
 | `set` と同じ時刻の `expect` が、別の（下流）ECU の出力で失敗する | `within_ms` のない `expect` は時刻 `T` のサンプルだけを見るため、CAN/LIN バス伝搬や下流 ECU の次ステップ実行を待ちません。 | 下流 ECU の反応を見るには、`within_ms` つきの `expect` か `wait_until` を使います。 |
+| `hold_for_ms` の `expect` が、直後の `set` が書いた値で `T + hold_for_ms` に失敗する | `hold_for_ms` は閉区間 `[T, T + hold_for_ms]` を検査するのに対し、`after_ms` のない後続の `set`（`after_ms: 0`）は `T + hold_for_ms` に実行され、サンプル取得より前に反映されます。 | `hold_for_ms` の後の `set` には少なくとも 1 ECU ステップ以上の `after_ms`（例: `after_ms: 10`）を付けます（下の例）。 |
 | `samples: as_sent` で、`set` と同じ時刻の `expect` が、設定する前の値を見て失敗する | その時刻に始まる ECU のステップが、サンプルを取らないことがあります。 | `samples: as_sent` を消します。または、値が反映されたことを、`within_ms` を付けた `expect` で確認します。 |
 | `samples: as_sent` で、短いパルスが、`within_ms` でも `hold_for_ms` でも見えない | サンプルとサンプルの間に変化して戻った値は、条件に現れません。 | `samples: as_sent` を消して、ECU がステップごとにサンプルを送信するようにします。 |
 | 最初のステップの前に、実行が `scenario-not-observed` で失敗する | シナリオが値を読む ECU が、ステップより粗い頻度で値を送信しています。その実行ファイルが `--sample-every-step` を受け取らないか、受け取ると言って従っていません（自分で control agent を作る実行ファイル）。どちらかは、指摘の文にあります。 | 実行ファイルをこの vehicle-sil で作り直すか、ステップごとに値を送信するようにします（`sample_period` を 0）。できなければ、シナリオの最上位に `samples: as_sent` を書きます。 |
@@ -787,6 +801,15 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 | ある participant の変数を、シナリオで使えない | 無効にした participant、`describe: false` の participant、実時間で動く participant の変数は使えません。 | [scenario.md](../scenario.md) の「一緒に使えない引数と制限」を確認します。 |
 
 サンプルのルールは、[scenario.md](../scenario.md) の「値の見え方」にあります。
+
+`hold_for_ms` の直後に監視対象の状態を変えるときは、保持の終わりと `set` の間に少なくとも 1 ECU ステップ以上の間隔を入れます。
+
+```yaml
+  - expect: { Engine.engine.throttle: 50 }
+    hold_for_ms: 100
+  - after_ms: 10   # at least one ECU step so T + 100 samples 50 before changing it
+    set: { Engine.engine.throttle: 0 }
+```
 
 ## 補足
 

@@ -489,8 +489,10 @@ void ScenarioEngine::superseded()
         {
             step.status = StepStatus::Running;
             step.at.reset();
+            step.failed_line = 0;
             step.code.clear();
             step.message.clear();
+            step.failure.reset();
         }
     }
     run_.over_at.reset();

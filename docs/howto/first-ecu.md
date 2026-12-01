@@ -209,7 +209,7 @@ Follow these rules:
 - Call `ecu_main()` at the end of `main()` and return its result, as above. With `--describe`, everything the program writes to stdout goes to stderr until the process ends, even after `ecu_main()` returns; only the JSON goes to stdout.
 - An ECU can have variables and no network, like this one.
 
-For the supported C++ variable types (note that `std::uint64_t` is supported for `output()` only, not `input()`), `AgentOptions`, and the kinds of declaration, see "ECU variables" in [control-api.md](../control-api.md#ecu-variables). For `vehicle_sil::SimTime` and converting it to nanoseconds with `vehicle_sil::to_ns()`, see "Virtual time (`SimTime`)" in [j1939-guide.md](../j1939-guide.md#virtual-time-simtime). You verify the code by building it in the next step.
+For the supported C++ variable types (note that `std::uint64_t` is supported for `output()` only, not `input()`), `AgentOptions`, and the kinds of declaration, see "ECU variables" in [control-api.md](../control-api.md#ecu-variables). For `vehicle_sil::SimTime` and converting it to nanoseconds with `vehicle_sil::to_ns()`, see "Virtual time (`SimTime`)" in [j1939-guide.md](../j1939-guide.md#virtual-time-simtime). For the exact 1-step execution order (network receive, applying variable writes, `on_step`/`every`/`at`, LIN, variable sampling, network transmit), see "Order within one step" in [internals/execution.md](../internals/execution.md#order-within-one-step). You verify the code by building it in the next step.
 
 ## Step 3: Add the ECU to CMake and build it
 
