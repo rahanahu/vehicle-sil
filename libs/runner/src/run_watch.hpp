@@ -60,9 +60,10 @@ class RunWatch
 {
 public:
     RunWatch(const RunContext& ctx, RunOutput& out, RunNotes& notes, RunSamples& samples, RunScenario& scenario,
-             RunRecorder& recorder, const RunStart& start, RunParticipants& participants, RunOutcome& outcome) :
-      ctx_(ctx), out_(out), notes_(notes), samples_(samples), scenario_(scenario), recorder_(recorder), start_(start),
-      participants_(participants), outcome_(outcome)
+             RunRecorder& recorder, RunCanRecorder& can_recorder, const RunStart& start, RunParticipants& participants,
+             RunOutcome& outcome) :
+      ctx_(ctx), out_(out), notes_(notes), samples_(samples), scenario_(scenario), recorder_(recorder),
+      can_recorder_(can_recorder), start_(start), participants_(participants), outcome_(outcome)
     {
     }
 
@@ -82,10 +83,16 @@ public:
     /// end).
     [[nodiscard]] int settle(SimulationController& controller, const Watched& over);
 
+    /// Flushes any remaining live CAN frames/drops and emits can_status("ended", ...) if live
+    /// recording had started. Safe to call if live recording never started or already ended.
+    void finish_live_can();
+
 private:
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.
     void note_timing(SimulationController& controller);
+    void drain_live_can();
+    void emit_live_can_taken(const RunCanRecorder::Taken& taken);
 
     const RunContext& ctx_;
     RunOutput& out_;
@@ -93,6 +100,7 @@ private:
     RunSamples& samples_;
     RunScenario& scenario_;
     RunRecorder& recorder_;
+    RunCanRecorder& can_recorder_;
     const RunStart& start_;
     RunParticipants& participants_;
     RunOutcome& outcome_; ///< the main thread's

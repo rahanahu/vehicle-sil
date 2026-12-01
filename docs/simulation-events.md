@@ -41,6 +41,9 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `control_link` | Right after the simulation starts (before `phase` `running`), once per participant | `name`, `state`, `variables`, `version` |
 | `log` | A participant or `vehicle_sil_launch` writes a line | `source`, `line` |
 | `log_dropped` | In place of `log` events that could not be written because the reader is slow | `count`, `sources` |
+| `can_status` | Live CAN capture (`record_can`) starts or ends | `state`, `networks` |
+| `can_batch` | Live CAN frames (`record_can`) were captured | `networks`, `frames` |
+| `can_dropped` | CAN frames were dropped in the capture ring, rejected as untimed, or skipped because the reader is slow | `count`, `queue`, `stream`, `untimed` |
 | `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
 | `scenario_step` | A step of the `--scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result (without `failure`) |
@@ -107,6 +110,19 @@ The phases advance in this order and never go back. A phase can be skipped: if t
 | `log_dropped` | `sources` | Object with the count per `source` (example: `{"Engine": 120, "vehicle_sil_launch": 1}`) |
 
 `log_dropped` appears when the reader is slow (see [Slow readers and readers that stop reading](#slow-readers-and-readers-that-stop-reading)).
+
+`can_status`, `can_batch` and `can_dropped` (only when `record_can` is `true`):
+
+| Event | Key | Value |
+|---|---|---|
+| `can_status` | `state` | `"recording"`, `"no_can_networks"`, or `"ended"` |
+| `can_status` | `networks` | Array of tapped CAN network names in configuration order (`[]` when `state` is `"no_can_networks"`) |
+| `can_batch` | `networks` | Array of CAN network names indexed by each frame's `net_idx` |
+| `can_batch` | `frames` | Array of `[at_ms, net_idx, id, flags, dlc, data_hex]` tuples (`at_ms`: finite virtual time in ms; `flags`: bitmask `1` extended, `2` RTR, `4` CAN FD; `data_hex`: uppercase hex payload, `""` when RTR or zero length) |
+| `can_dropped` | `count` | Total number of dropped CAN frames across `queue`, `stream`, and `untimed` |
+| `can_dropped` | `queue` | Object of frames overwritten in the launcher's fixed capture ring per network |
+| `can_dropped` | `stream` | Object of frames dropped from `can_batch` events because the reader is slow, per network |
+| `can_dropped` | `untimed` | Object of frames rejected because SIL Kit delivered `timestamp < 0`, per network |
 
 The keys of `finding` are `severity`, `code`, `file`, `line`, `participant`, `network`, `message` and `detail`.
 
@@ -344,6 +360,8 @@ The first line is `hello` and the last line is `result`. Nothing is written afte
 | `outside` | After the `started` of that network's bridge, and before `result` (see [Counts of a connected network (`outside`)](#counts-of-a-connected-network-outside)) |
 | `participant` with `joined` | Only for participants that join through the SIL Kit lifecycle |
 | `control_link` | After `joined` of all required participants and before `phase` `running`, in configuration file order |
+| `can_status` | With `"recording"` or `"no_can_networks"` before `phase` `running`; with `"ended"` when live recording ends, before `phase` `stopping` |
+| `can_batch`, `can_dropped` | Between `can_status` `"recording"` and `can_status` `"ended"`, including after `after_scenario: "pause"` handover |
 | `participant` with `failed` | Immediately when the failure is decided |
 | `command` | Before what the command causes (such as `phase` `stopping`) |
 | `state` | Normally after the event of what changed it; one older `state` can come in between, and the last `state` is correct (see [The `state` event](#the-state-event)) |
@@ -458,16 +476,17 @@ When events pile up because they cannot be written:
 | Event | Handling |
 |---|---|
 | `log` | While more than 4096 lines or 1 MiB of `log` are waiting, new ones are counted instead of written. |
+| `can_batch` | While more than 64 batches or 512 KiB of `can_batch` are waiting, new ones are counted by network in `can_dropped` (`stream`) instead of written. |
 | `time` that only reports that virtual time advanced | Not created while other events are waiting to be written. |
 | `time` that reports the time at which the simulation is paused | Created. |
 | Other events | Never dropped. |
 
-The counted `log` events are reported by one `log_dropped` line in their place (the reader receives it when it reads again). `count` and `sources` cover what was counted up to the moment that line is written.
+The counted `log` events are reported by one `log_dropped` line in their place (the reader receives it when it reads again). `count` and `sources` cover what was counted up to the moment that line is written. Dropped `can_batch` frames and capture-ring / untimed CAN drops are coalesced the same way into one `can_dropped` line (`count`, `queue`, `stream`, `untimed`).
 
 In either of these cases, the launcher treats the reader as gone (see [When the reader goes away](#when-the-reader-goes-away)):
 
 - Writing makes no progress at all for 30 seconds.
-- More than 4096 events other than `log` are waiting.
+- More than 4096 events other than `log` and `can_batch` are waiting.
 
 How "no progress for 30 seconds" is measured:
 
@@ -711,7 +730,8 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "record-after-fail",
     "manual-timeline",
     "record-events",
-    "record-can"
+    "record-can",
+    "can-live"
   ]
 }
 ```
@@ -791,6 +811,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `manual-timeline` | `run --record ... --timeline <file>` (and `serve` runs with `record` + `timeline`) without `--scenario`: passive manual-run timeline recording (`scenario: null`, top-level `recorded_to_ms`, and top-level `timeline` in `run --json`) |
 | `record-events` | `--record-events` on `check` and `run`, `"record_events"` in request files and `serve` inline `intent`, and bounded virtual-timestamped structured ECU events (`events[]` and `limits.events_*`) in `--timeline` |
 | `record-can` | `--record-can` on `check` and `run`, `"record_can"` in request files and `serve` inline `intent`, and bounded virtual-timestamped CAN frames (`can_frames[]` and `limits.can_*`) via passive SIL Kit CAN observers in `--timeline` |
+| `can-live` | Live CAN events (`can_status`, `can_batch`, `can_dropped`) in `serve` and `serve --once` when `record_can` is `true`, decoupled from `--timeline` |
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
 | `scenario-time` | Control Server clients can move time while a scenario runs (only in builds with the Control Server) |
@@ -829,6 +850,7 @@ Each name indicates that the following are present:
 | `manual-timeline` | `--timeline` without `--scenario` when `--record` / `"record"` is non-empty, `scenario: null` with top-level `recorded_to_ms` in `--timeline`, and top-level `timeline` in `run --json` for manual runs |
 | `record-events` | `--record-events`, `"record_events"` in request files and `serve` `intent`, `--timeline` without `--scenario` when `record_events` is true, and optional `events[]`, `limits.events_per_participant`, `limits.events_total` and `limits.events_dropped[]` in `--timeline` |
 | `record-can` | `--record-can`, `"record_can"` in request files and `serve` `intent`, `--timeline` without `--scenario` when `record_can` is true, and optional `can_frames[]`, `limits.can_frames_per_network`, `limits.can_frames_total` and `limits.can_dropped[]` in `--timeline` |
+| `can-live` | The events `can_status`, `can_batch`, and `can_dropped` in `serve [--once]` when `record_can` is `true` (with or without `timeline`), bounded `Kind::Can` stream drop coalescing, and uninterrupted live CAN streaming across `after_scenario: "pause"` handover |
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).
 
@@ -849,7 +871,7 @@ The example above is the output of a build without the Control Server. A build w
 | `hello` | Launcher (once, first) | `"vehicle_sil_events": 4`, `"vehicle_sil"`, `"pid"`, `"file"`, `"arguments"`, and `"launcher": "<instance>"` |
 | `status` | Launcher (no `run`) | Emitted on launcher state transitions (`unprepared`, `cold_only`, `preparing`, `ready`, `running`, `ending`, `contaminated`) and in reply to `{"command":"status"}`: `"id"`, `"instance"`, `"status_rev"`, `"launcher_state"`, `"config"`, `"eligibility"`, `"launcher_allowed"`, `"active_run_id"`, `"last_run_id"`, and `"run_state"` |
 | `run_start` | Run (`"run": "<ID>"`) | Opens a run's window; `"id"` echoes the `run` command's `"id"` (`null` if omitted) |
-| Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `outside`, `finding`, `scenario_step`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
+| Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `can_status`, `can_batch`, `can_dropped`, `outside`, `finding`, `scenario_step`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
 | `result` | Run (`"run": "<ID>"`) | Closes the run's window; carries `"launcher_ends": <bool>`, `"status": {...}` (settled `ExecutionStatus`), and `"result": {...}`. No event with that `"run"` is written after its `result` |
 | `command` | Launcher (no `run`) | Refusal by the launcher itself (`accepted: false`): adds `"asked_run"` (`null` if the command named no run) |
 | `prepare` | Launcher (no `run`) | Reply to `{"command":"prepare"}`: `"id"`, `"accepted"`, `"reason"`, `"message"`, `"status"` (`ExecutionStatus`), `"metadata"` (`participants`, `networks`, `variants`, `file_sha256`; `null` when `!accepted`), and `"findings"` |
@@ -869,7 +891,7 @@ If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without 
 
 - `prepare`: verifies the bound `<file>` with `--file-only` semantics (optional `"variant"` string and `"disable"`, `"enable"`, `"manual"` arrays) and replies with a `prepare` event containing `status`, `metadata` (including `file_sha256`), and `findings`. Refused (`accepted: false`) with `"busy"`, `"launcher-ending"`, or `"contaminated"` when a run is active or ending.
 - `status`: replies with a `status` event holding the current launcher and active run state (`run_state` is `null` when no run is active).
-- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. Recording fields (`"record"`, `"record_after_fail_ms"`, `"record_events"`, `"record_can"`) without `"timeline"` emit the note `request-record-unused` rather than failing fast. Refused with `"busy"` while a run or prepare is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, `"not-prepared"` if no configuration is set, or the eligibility reason when `cold_only`.
+- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. `"record_can": true` streams live CAN events (`can_status`, `can_batch`, `can_dropped`) even without `"timeline"`; timeline-only recording fields (`"record"`, `"record_after_fail_ms"`, `"record_events"`) without `"timeline"` emit the note `request-record-unused` rather than failing fast. Refused with `"busy"` while a run or prepare is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, `"not-prepared"` if no configuration is set, or the eligibility reason when `cold_only`.
 - `stop`, `pause`, `resume`, `step`, `run_until`, `speed`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Unknown keys for any command (including `"run"` on `run`, `prepare`, or `status`, or `"config"` on `prepare`) are refused with `"invalid-argument"`.
 - Closing stdin (EOF) ends the launcher (exit code 0 when idle; stops the active run and exits with 130 when a run is in progress). An un-interrupted contaminated run ends the launcher with `"launcher_ends": true` and exit code 6 (even if EOF follows afterwards).
 

@@ -117,6 +117,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.record_after_fail = choices.record_after_fail;
     plan.record_events = choices.record_events;
     plan.record_can = choices.record_can;
+    plan.live_can = choices.live_can;
     for (const config::NetworkConfig& net : check.config->networks)
     {
         if (net.valid && net.kind == NetworkKind::Can)

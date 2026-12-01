@@ -138,7 +138,7 @@ void check_start_boundary(bool deadline)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, participants, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -546,12 +546,13 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         const std::array<std::uint8_t, 8> bytes{0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB, 0xCC, 0xDD};
         ev.frame.dataField = SilKit::Util::Span<const std::uint8_t>(bytes.data(), bytes.size());
 
-        // Before recording_begins(): ignored.
+        // Before timeline_begins(): ignored.
         rec.feed_for_test(0, ev);
-        CHECK(rec.take().frames.empty());
+        CHECK(rec.take_timeline().frames.empty());
 
-        rec.recording_begins();
+        rec.timeline_begins();
         CHECK(rec.recording());
+        CHECK(rec.timeline_recording());
         // Negative timestamp: dropped and counted, NEVER enqueued.
         sk::CanFrameEvent untimed = ev;
         untimed.timestamp = std::chrono::nanoseconds{-1};
@@ -568,7 +569,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         rtrEv.frame.dlc = 4;
         rec.feed_for_test(1, rtrEv);
 
-        const RunCanRecorder::Taken taken = rec.take();
+        const RunCanRecorder::Taken taken = rec.take_timeline();
         CHECK_EQ(taken.untimed_dropped.size(), std::size_t{2});
         CHECK_EQ(taken.untimed_dropped[0], std::uint64_t{2});
         CHECK_EQ(taken.untimed_dropped[1], std::uint64_t{1});
@@ -588,8 +589,8 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         CHECK_EQ(taken.frames[1].dlc, std::uint8_t{4});
         CHECK_EQ(taken.frames[1].data_len, std::uint8_t{0});
 
-        // Second take() returns empty deltas.
-        const RunCanRecorder::Taken empty = rec.take();
+        // Second take_timeline() returns empty deltas.
+        const RunCanRecorder::Taken empty = rec.take_timeline();
         CHECK(empty.frames.empty());
         CHECK_EQ(empty.untimed_dropped[0], std::uint64_t{0});
         CHECK_EQ(empty.untimed_dropped[1], std::uint64_t{0});
@@ -599,7 +600,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         CHECK(!rec.tapped());
         CHECK(!rec.recording());
         rec.feed_for_test(0, ev);
-        CHECK(rec.take().frames.empty());
+        CHECK(rec.take_timeline().frames.empty());
     }
 
     // 2. Real SIL Kit test: RunCanRecorder on a time-synchronized SimulationController (matching
@@ -617,7 +618,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         RunCanRecorder recorder;
         recorder.tap(controller.runtime(), {"CAN_SYNC"});
         CHECK(recorder.tapped());
-        controller.set_start_window([&recorder](const StartWindow&) { recorder.recording_begins(); });
+        controller.set_start_window([&recorder](const StartWindow&) { recorder.timeline_begins(); });
 
         ParticipantRuntime syncSender(
             vehicle_sil::unit::coordinated_options("SyncSender", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
@@ -649,7 +650,7 @@ TEST_CASE(run_can_recorder_rejects_untimed_frames_and_captures_virtual_time_fram
         const auto state = controller.wait_until_finished(vehicle_sil::test::scaled_timeout(30s));
         CHECK(state && *state == SilKit::Services::Orchestration::ParticipantState::Shutdown);
 
-        const RunCanRecorder::Taken taken = recorder.take_and_end();
+        const RunCanRecorder::Taken taken = recorder.take_timeline_and_end();
         recorder.untap();
         CHECK(!recorder.recording());
 
@@ -778,8 +779,8 @@ TEST_CASE(after_scenario_pause_handover_stops_can_recorder_and_drops_post_handov
     controller.step(80ms);
     CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{130ms}));
     CHECK(sentPostHandover.load(std::memory_order_relaxed) >= 8);
-    // Zero frames may have accumulated in RunCanRecorder's queue after handover.
-    const RunCanRecorder::Taken post = can_recorder.take();
+    // Zero frames may have accumulated in RunCanRecorder's timeline queue after handover.
+    const RunCanRecorder::Taken post = can_recorder.take_timeline();
     CHECK(post.frames.empty());
 
     controls.time().detach();
@@ -2388,8 +2389,8 @@ TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_
             RunNotes notes(ctx, participants);
             RunScenario scenario(ctx, output, control, samples, can_recorder);
             RunRecorder recorder(ctx, control, samples, can_recorder);
-            RunStart start(ctx, output, control, notes, scenario, recorder, participants, outcome);
-            RunWatch watch(ctx, output, notes, samples, scenario, recorder, start, participants, outcome);
+            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
+            RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
 
             vehicle_sil::unit::InProcessRegistry registry;
             SimulationControllerOptions options;
@@ -2692,6 +2693,15 @@ TEST_CASE(note_time_emits_time_and_state_from_one_gate_snapshot)
         void control_link(const std::string&, std::string_view, std::optional<std::size_t>, std::optional<int>) override {}
         void scenario_step(const ScenarioStepRun&) override {}
         void log(const std::string&, const std::string&) override {}
+        void can_status(std::string_view, const std::vector<std::string>&) override {}
+        void can_batch(const std::vector<std::string>&,
+                       std::span<const vehicle_sil::runner::CapturedCanFrame>) override
+        {
+        }
+        void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>&,
+                         const std::vector<std::pair<std::string, std::uint64_t>>&) override
+        {
+        }
         void outside(const std::string&, std::uint64_t, std::uint64_t) override {}
         void finding(const std::string&, const Finding&) override {}
         void time(const TimeEvent& e) override
@@ -2818,4 +2828,423 @@ TEST_CASE(exit_code_text_explains_windows_dll_ntstatus_without_duplicating_prefi
                "exited with code 0xC0000135 (Windows did not find a DLL that it needs)");
     check_text(exit_text(ExitStatus{mismatch, std::nullopt}),
                "exited with code 0xC0000139 (a DLL that it needs is of another version: a function in it is missing)");
+}
+
+TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
+{
+    using namespace vehicle_sil::runner::detail;
+    namespace sk = SilKit::Services::Can;
+
+    RunCanRecorder rec;
+    rec.initialize_for_test({"CAN_A", "CAN_B"}, RunCanRecorder::TapOptions{.timeline = true, .live = true});
+    CHECK(rec.tapped());
+    CHECK(!rec.timeline_recording());
+    CHECK(!rec.live_recording());
+
+    rec.timeline_begins();
+    rec.live_begins();
+    CHECK(rec.timeline_recording());
+    CHECK(rec.live_recording());
+
+    // Untimed frames (timestamp < 0) are counted independently per consumer and per network.
+    sk::CanFrameEvent untimed{};
+    untimed.timestamp = std::chrono::nanoseconds{-1};
+    rec.feed_for_test(0, untimed);
+    rec.feed_for_test(0, untimed);
+    rec.feed_for_test(1, untimed);
+
+    // Feed kLiveRingCapacity + 25 = 4121 timed frames alternating on CAN_A (even i) and CAN_B (odd i).
+    // Oldest 25 frames (i = 0..24: 13 on CAN_A, 12 on CAN_B) overflow the 4096-frame live ring,
+    // while all 4121 frames fit inside the 16384-frame timeline ring without a single timeline drop!
+    const std::size_t burst = RunCanRecorder::kLiveRingCapacity + 25;
+    for (std::size_t i = 0; i < burst; ++i)
+    {
+        sk::CanFrameEvent ev{};
+        ev.timestamp = std::chrono::milliseconds(static_cast<std::int64_t>(i));
+        ev.frame.canId = static_cast<std::uint32_t>(0x100u + (i & 0xFFu));
+        ev.frame.dlc = 2;
+        const std::array<std::uint8_t, 2> payload{static_cast<std::uint8_t>((i >> 8) & 0xFFu),
+                                                  static_cast<std::uint8_t>(i & 0xFFu)};
+        ev.frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+        rec.feed_for_test(static_cast<std::uint16_t>(i % 2), ev);
+    }
+
+    // Drain live ring in 512-frame chunks: 8 chunks of 512 = 4096 newest frames (i = 25..4120).
+    std::vector<CapturedCanFrame> liveAll;
+    for (std::size_t chunk = 0; chunk < 9; ++chunk)
+    {
+        const RunCanRecorder::Taken part = rec.take_live(512);
+        if (chunk == 0)
+        {
+            CHECK_EQ(part.frames.size(), std::size_t{512});
+            CHECK((part.queue_dropped == std::vector<std::uint64_t>{13, 12}));
+            CHECK((part.untimed_dropped == std::vector<std::uint64_t>{2, 1}));
+        }
+        else if (chunk < 8)
+        {
+            CHECK_EQ(part.frames.size(), std::size_t{512});
+            CHECK((part.queue_dropped == std::vector<std::uint64_t>{0, 0}));
+            CHECK((part.untimed_dropped == std::vector<std::uint64_t>{0, 0}));
+        }
+        else
+        {
+            CHECK(part.empty());
+        }
+        liveAll.insert(liveAll.end(), part.frames.begin(), part.frames.end());
+    }
+    CHECK_EQ(liveAll.size(), RunCanRecorder::kLiveRingCapacity);
+    CHECK(liveAll.front().at == SimTime{25ms});
+    CHECK(liveAll.back().at == SimTime{std::chrono::milliseconds(static_cast<std::int64_t>(burst - 1))});
+
+    // Timeline ring remained completely unaffected by live draining and had zero queue drops!
+    const RunCanRecorder::Taken tl1 = rec.take_timeline();
+    CHECK_EQ(tl1.frames.size(), burst);
+    CHECK(tl1.frames.front().at == SimTime{0ms});
+    CHECK(tl1.frames.back().at == SimTime{std::chrono::milliseconds(static_cast<std::int64_t>(burst - 1))});
+    CHECK((tl1.queue_dropped == std::vector<std::uint64_t>{0, 0}));
+    CHECK((tl1.untimed_dropped == std::vector<std::uint64_t>{2, 1}));
+
+    // End live consumer, then overflow timeline ring (kTimelineRingCapacity + 7 = 16391 frames:
+    // oldest 4 on CAN_A at 10, 20, 30, 40 ms and oldest 3 on CAN_B at 15, 25, 35 ms).
+    rec.live_ends();
+    CHECK(!rec.live_recording());
+    CHECK(rec.timeline_recording());
+
+    const std::size_t tlOverflow = RunCanRecorder::kTimelineRingCapacity + 7;
+    for (std::size_t i = 0; i < tlOverflow; ++i)
+    {
+        sk::CanFrameEvent ev{};
+        const std::uint16_t net = (i < 7) ? static_cast<std::uint16_t>(i % 2) : std::uint16_t{0};
+        const std::int64_t t_ms = (i < 7) ? (10 + static_cast<std::int64_t>(i) * 5)
+                                          : (100 + static_cast<std::int64_t>(i));
+        ev.timestamp = std::chrono::milliseconds(t_ms);
+        ev.frame.canId = 0x222u;
+        ev.frame.dlc = 0;
+        rec.feed_for_test(net, ev);
+    }
+    CHECK(rec.take_live().empty());
+
+    const RunCanRecorder::Taken tl2 = rec.take_timeline_and_end();
+    CHECK(!rec.timeline_recording());
+    CHECK_EQ(tl2.frames.size(), RunCanRecorder::kTimelineRingCapacity);
+    CHECK((tl2.queue_dropped == std::vector<std::uint64_t>{4, 3}));
+    CHECK(tl2.queue_dropped_from[0] == std::optional<SimTime>(SimTime{10ms}));
+    CHECK(tl2.queue_dropped_from[1] == std::optional<SimTime>(SimTime{15ms}));
+    CHECK(tl2.frames.front().at == SimTime{107ms});
+
+    // Fold queue_dropped into TimelineRecord and verify CanDrop::dropped & dropped_from / dropped_before.
+    scenario::TimelineRecord record(std::span<const scenario::RecordedVariable>{});
+    record.enable_can();
+    for (std::size_t n = 0; n < tl2.queue_dropped.size(); ++n)
+    {
+        record.note_can_dropped(rec.network_name(static_cast<std::uint16_t>(n)), tl2.queue_dropped[n],
+                                tl2.queue_dropped_from[n]);
+    }
+    record.can_frame("CAN_A", tl2.frames.front().at, tl2.frames.front().id, false, false, false, 0, {});
+    record.close(SimTime{200ms});
+    CHECK_EQ(record.dropped_can(), std::uint64_t{7});
+    CHECK_EQ(record.can_dropped().size(), std::size_t{2});
+    CHECK(record.can_dropped()[0].network == "CAN_A");
+    CHECK_EQ(record.can_dropped()[0].dropped, std::uint64_t{4});
+    CHECK(record.can_dropped()[0].dropped_from == std::optional<SimTime>(SimTime{10ms}));
+    CHECK(record.can_dropped()[0].dropped_before == std::optional<SimTime>(SimTime{107ms}));
+    CHECK(record.can_dropped()[1].network == "CAN_B");
+    CHECK_EQ(record.can_dropped()[1].dropped, std::uint64_t{3});
+    CHECK(record.can_dropped()[1].dropped_from == std::optional<SimTime>(SimTime{15ms}));
+    CHECK(!record.can_dropped()[1].dropped_before.has_value());
+}
+
+TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_can_networks)
+{
+    using namespace vehicle_sil::runner::detail;
+    namespace sk = SilKit::Services::Can;
+
+    struct LiveCanEvents final : RunEvents
+    {
+        std::mutex mu;
+        std::vector<std::pair<std::string, std::vector<std::string>>> statuses;
+        std::vector<CapturedCanFrame> frames;
+        std::uint64_t queue_drops = 0;
+        std::uint64_t untimed_drops = 0;
+
+        void can_status(std::string_view state, const std::vector<std::string>& networks) override
+        {
+            const std::lock_guard lock(mu);
+            statuses.emplace_back(std::string(state), networks);
+        }
+        void can_batch(const std::vector<std::string>&, std::span<const CapturedCanFrame> batch) override
+        {
+            const std::lock_guard lock(mu);
+            frames.insert(frames.end(), batch.begin(), batch.end());
+        }
+        void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& q,
+                         const std::vector<std::pair<std::string, std::uint64_t>>& u) override
+        {
+            const std::lock_guard lock(mu);
+            for (const auto& [_, c] : q)
+            {
+                queue_drops += c;
+            }
+            for (const auto& [_, c] : u)
+            {
+                untimed_drops += c;
+            }
+        }
+        void registry(const std::string&) override {}
+        void control_server(const std::string&, bool, bool) override {}
+        void participant(const std::string&, ParticipantState) override {}
+        void participant_not_started(const std::string&, const std::string&) override {}
+        void participant_failed(const std::string&, std::string_view, const std::string&) override {}
+        void participant_started(const std::string&, long, const std::vector<std::string>&, const std::string&) override {}
+        void participant_ended(const std::string&, const ExitStatus&) override {}
+        void participant_manual(const std::string&, const std::vector<std::string>&, const std::string&,
+                                const std::string&, const std::vector<std::pair<std::string, std::string>>&) override
+        {
+        }
+        void control_link(const std::string&, std::string_view, std::optional<std::size_t>, std::optional<int>) override {}
+        void scenario_step(const ScenarioStepRun&) override {}
+        void log(const std::string&, const std::string&) override {}
+        void outside(const std::string&, std::uint64_t, std::uint64_t) override {}
+        void finding(const std::string&, const Finding&) override {}
+        void time(const TimeEvent&) override {}
+        std::size_t waiting_events() const override { return 0; }
+    };
+
+    // 1. No CAN networks + live_can: emits can_status("no_can_networks", {}) and NO "ended".
+    {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Member";
+        member.manual = true;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+
+        RunChoices choices;
+        choices.live_can = true;
+        choices.stop_at_ms = 20;
+        RunPlan plan = plan_run(check, nullptr, ".", choices);
+
+        LiveCanEvents events;
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Member"}, TrafficPlan{});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Member"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+        ctrlOpts.stop_at = 20ms;
+        SimulationController controller(ctrlOpts);
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntime peer(
+            vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread joiner([&] { peer.start(vehicle_sil::test::scaled_timeout(30s)); });
+        CHECK(start.wait_for_start(controller, transport));
+        joiner.join();
+        const RunWatch::Watched over = watch.watch(controller);
+        static_cast<void>(watch.settle(controller, over));
+        peer.stop("done");
+
+        CHECK_EQ(events.statuses.size(), std::size_t{1});
+        CHECK(events.statuses[0].first == "no_can_networks");
+        CHECK(events.statuses[0].second.empty());
+        CHECK(events.frames.empty());
+    }
+
+    // 2. Simultaneous timeline + live_can across after_scenario: pause handover:
+    //    timeline stops at 50 ms while live_can keeps streaming post-handover CAN frames!
+    {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Member";
+        member.manual = true;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+        NetworkConfig canNet;
+        canNet.name = "CAN_HO";
+        canNet.kind = NetworkKind::Can;
+        check.config->networks.push_back(canNet);
+        check.checked_after_scenario = AfterScenario::Pause;
+
+        Scenario read;
+        read.end_ms = 50;
+        scenario::ScenarioCheck scCheck;
+        scCheck.file = "s.yaml";
+        scCheck.end_ms = 50;
+        scCheck.scenario = read;
+
+        RunChoices choices;
+        choices.timeline = "handover.json";
+        choices.record_can = true;
+        choices.live_can = true;
+        choices.after_scenario = AfterScenario::Pause;
+        RunLimits limits;
+        limits.poll = 10ms;
+        RunPlan plan = plan_run(check, &scCheck, ".", choices, limits);
+
+        LiveCanEvents events;
+        RunObservers observers;
+        StopRequests stops;
+        std::mutex stateMu;
+        std::condition_variable stateCv;
+        bool handedOver = false;
+        RunControls::Observers ctrlObs;
+        ctrlObs.on_state = [&](const RunState& s) {
+            if (s.handed_over && s.paused)
+            {
+                const std::lock_guard lock(stateMu);
+                handedOver = true;
+                stateCv.notify_all();
+            }
+        };
+        RunControls controls(stops, /*start_paused=*/false, std::move(ctrlObs), /*scenario=*/true);
+        controls.set_control_server(true);
+        controls.set_time_lock({});
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, &events, &read, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Member"}, TrafficPlan{});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Member"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .speed = std::nullopt};
+        SimulationController controller(ctrlOpts);
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+
+        can_recorder.tap(controller.runtime(), plan.can_networks,
+                         RunCanRecorder::TapOptions{.timeline = true, .live = true});
+        scenario.prepare(10ms);
+        controller.guard_from(SimTime{});
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntime peer(
+            vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        auto* peerCan = peer.participant().CreateCanController("CAN", "CAN_HO");
+        peer.add_communication_ready_handler([peerCan] { peerCan->Start(); });
+        peer.set_step_handler([peerCan](SimTime now, SimDuration) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            const std::array<std::uint8_t, 2> payload{static_cast<std::uint8_t>(ms & 0xFF), 0x5A};
+            sk::CanFrame frame{};
+            frame.canId = 0x18FEF100u;
+            frame.flags = static_cast<sk::CanFrameFlagMask>(sk::CanFrameFlag::Ide);
+            frame.dlc = 2;
+            frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+            peerCan->SendFrame(frame);
+        });
+
+        std::thread joiner([&] { peer.start(vehicle_sil::test::scaled_timeout(30s)); });
+        CHECK(start.wait_for_start(controller, transport));
+        joiner.join();
+        scenario.start(controller, outcome);
+
+        std::thread driver([&] {
+            {
+                std::unique_lock lock(stateMu);
+                static_cast<void>(stateCv.wait_for(lock, vehicle_sil::test::scaled_timeout(20s), [&] { return handedOver; }));
+            }
+            static_cast<void>(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)));
+            // At handover: timeline consumer stopped, live consumer STILL active!
+            CHECK(!can_recorder.timeline_recording());
+            CHECK(can_recorder.live_recording());
+
+            // Step 50 ms manually (50..90 ms steps execute, reaching paused at 100 ms).
+            Command stepCmd;
+            stepCmd.name = "step";
+            stepCmd.ms = 50;
+            stepCmd.accepted = true;
+            CHECK(controls.time().apply(stepCmd, "stdin").accepted);
+            const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                const TimeState ts = controller.time_state();
+                if (ts.paused && ts.now >= SimTime{100ms})
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(10ms);
+            }
+            // Wait until RunWatch::watch() drains post-handover frames (50..90 ms) live while still paused!
+            bool drainedWhilePaused = false;
+            const auto drainDeadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(5s);
+            while (std::chrono::steady_clock::now() < drainDeadline)
+            {
+                {
+                    const std::lock_guard lock(events.mu);
+                    if (events.frames.size() >= 10 && events.frames.back().at >= SimTime{90ms})
+                    {
+                        drainedWhilePaused = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(10ms);
+            }
+            CHECK(drainedWhilePaused);
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        const RunWatch::Watched over = watch.watch(controller);
+        static_cast<void>(watch.settle(controller, over));
+        driver.join();
+        peer.stop("done");
+        can_recorder.untap();
+
+        CHECK_EQ(events.statuses.size(), std::size_t{2});
+        CHECK(events.statuses[0].first == "recording");
+        CHECK((events.statuses[0].second == std::vector<std::string>{"CAN_HO"}));
+        CHECK(events.statuses[1].first == "ended");
+        CHECK((events.statuses[1].second == std::vector<std::string>{"CAN_HO"}));
+
+        // Timeline stopped strictly before 50 ms (frames at 0, 10, 20, 30, 40 ms = 5 frames).
+        CHECK(outcome.scenario.timeline_record != nullptr);
+        CHECK_EQ(outcome.scenario.timeline_record->can_frames().size(), std::size_t{5});
+        for (const auto& f : outcome.scenario.timeline_record->can_frames())
+        {
+            CHECK(f.at < SimTime{50ms});
+        }
+
+        // Live CAN received BOTH pre-handover (0..40 ms) AND post-handover (50..90 ms, plus optional 100 ms stop step) frames!
+        CHECK(events.frames.size() >= std::size_t{10});
+        CHECK(events.frames.front().at == SimTime{0ms});
+        CHECK(events.frames.back().at >= SimTime{90ms});
+        CHECK_EQ(events.queue_drops, std::uint64_t{0});
+        CHECK_EQ(events.untimed_drops, std::uint64_t{0});
+    }
 }

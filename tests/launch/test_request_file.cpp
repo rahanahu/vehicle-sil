@@ -1117,6 +1117,26 @@ TEST_CASE(request_overrides_allow_bidirectional_cli_override_and_note_unused_rec
     withTimeline.host.timeline = "out.json";
     CHECK(codes(check_file(withTimeline, runCheck), "request-record-unused").empty());
 
+    // In serve / serve --once (live_can = true), record_can is active for live CAN streaming even
+    // without --timeline, so record_can must NOT emit request-record-unused while timeline-only
+    // record_events still does!
+    CheckOptions liveCanCheck;
+    liveCanCheck.note_unused_record = true;
+    liveCanCheck.live_can = true;
+    const Checked bothWithLiveCan = check_file(fromReq, liveCanCheck);
+    check_text(codes(bothWithLiveCan, "request-record-unused"), "request-record-unused ");
+    for (const Finding& f : bothWithLiveCan.findings)
+    {
+        if (f.code == "request-record-unused")
+        {
+            CHECK(f.message.find("record_events in bench.json is not used") != std::string::npos);
+            CHECK(f.message.find("record_can") == std::string::npos);
+        }
+    }
+    const RunRequest canOnlyReq = with_request_file(base, file_of(with("\"record_can\": true")), RequestOverrides{});
+    CHECK(codes(check_file(canOnlyReq, liveCanCheck), "request-record-unused").empty());
+    check_text(codes(check_file(canOnlyReq, runCheck), "request-record-unused"), "request-record-unused ");
+
     // When CLI explicitly disables record_events and record_can, no note is emitted either.
     RequestOverrides disableRec;
     disableRec.record_events = true;

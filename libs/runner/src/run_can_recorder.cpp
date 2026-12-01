@@ -26,11 +26,110 @@ RunCanRecorder::~RunCanRecorder()
     untap();
 }
 
-void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> networks)
+void RunCanRecorder::init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count)
+{
+    ring.enabled = enabled;
+    ring.active = false;
+    ring.head = 0;
+    ring.size = 0;
+    if (enabled)
+    {
+        ring.storage.assign(capacity, CapturedCanFrame{});
+        ring.queue_dropped.assign(net_count, 0);
+        ring.queue_dropped_from.assign(net_count, std::nullopt);
+        ring.untimed_dropped.assign(net_count, 0);
+    }
+    else
+    {
+        ring.storage.clear();
+        ring.queue_dropped.clear();
+        ring.queue_dropped_from.clear();
+        ring.untimed_dropped.clear();
+    }
+}
+
+void RunCanRecorder::reset_ring(ConsumerRing& ring, bool active) noexcept
+{
+    ring.active = active && ring.enabled;
+    ring.head = 0;
+    ring.size = 0;
+    std::fill(ring.queue_dropped.begin(), ring.queue_dropped.end(), 0);
+    std::fill(ring.queue_dropped_from.begin(), ring.queue_dropped_from.end(), std::nullopt);
+    std::fill(ring.untimed_dropped.begin(), ring.untimed_dropped.end(), 0);
+}
+
+void RunCanRecorder::push_ring(ConsumerRing& ring, const CapturedCanFrame& frame) noexcept
+{
+    const std::size_t cap = ring.storage.size();
+    if (cap == 0)
+    {
+        return;
+    }
+    if (ring.size < cap)
+    {
+        ring.storage[(ring.head + ring.size) % cap] = frame;
+        ++ring.size;
+        return;
+    }
+    const CapturedCanFrame& evicted = ring.storage[ring.head];
+    if (evicted.net_idx < ring.queue_dropped.size())
+    {
+        ++ring.queue_dropped[evicted.net_idx];
+        auto& oldest = ring.queue_dropped_from[evicted.net_idx];
+        oldest = oldest ? std::min(*oldest, evicted.at) : evicted.at;
+    }
+    ring.storage[ring.head] = frame;
+    ring.head = (ring.head + 1) % cap;
+}
+
+RunCanRecorder::Taken RunCanRecorder::drain_ring(ConsumerRing& ring, std::size_t max_frames, bool end_after)
+{
+    Taken out;
+    if (!ring.enabled)
+    {
+        return out;
+    }
+    const std::size_t net_count = ring.untimed_dropped.size();
+    const std::size_t take_count = std::min(ring.size, max_frames);
+    // Reserve/allocate output buffers before mutating ring state so an allocation failure leaves
+    // the ring completely intact.
+    if (take_count > 0)
+    {
+        out.frames.resize(take_count);
+    }
+    out.queue_dropped.resize(net_count, 0);
+    out.queue_dropped_from.resize(net_count, std::nullopt);
+    out.untimed_dropped.resize(net_count, 0);
+
+    const std::size_t cap = ring.storage.size();
+    for (std::size_t i = 0; i < take_count; ++i)
+    {
+        out.frames[i] = ring.storage[(ring.head + i) % cap];
+    }
+    ring.size -= take_count;
+    ring.head = ring.size == 0 ? 0 : (ring.head + take_count) % cap;
+
+    for (std::size_t i = 0; i < net_count; ++i)
+    {
+        out.queue_dropped[i] = std::exchange(ring.queue_dropped[i], 0);
+        out.queue_dropped_from[i] = std::exchange(ring.queue_dropped_from[i], std::nullopt);
+        out.untimed_dropped[i] = std::exchange(ring.untimed_dropped[i], 0);
+    }
+    if (end_after)
+    {
+        ring.active = false;
+        ring.head = 0;
+        ring.size = 0;
+    }
+    return out;
+}
+
+void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> networks, TapOptions options)
 {
     untap();
-    if (networks.empty())
+    if (networks.empty() || (!options.timeline && !options.live))
     {
+        networks_.clear();
         return;
     }
     if (networks.size() > std::numeric_limits<std::uint16_t>::max())
@@ -38,7 +137,8 @@ void RunCanRecorder::tap(ParticipantRuntime& runtime, std::vector<std::string> n
         throw std::invalid_argument("RunCanRecorder: too many CAN networks");
     }
     auto state = std::make_shared<State>();
-    state->untimed_dropped.assign(networks.size(), 0);
+    init_ring(state->timeline, options.timeline, kTimelineRingCapacity, networks.size());
+    init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     networks_ = std::move(networks);
     state_ = state;
     tapped_ = true;
@@ -82,12 +182,31 @@ void RunCanRecorder::untap() noexcept
     {
         const std::lock_guard lock(state_->mutex);
         state_->closed = true;
-        state_->recording = false;
-        state_->queue.clear();
-        std::fill(state_->untimed_dropped.begin(), state_->untimed_dropped.end(), 0);
+        reset_ring(state_->timeline, false);
+        reset_ring(state_->live, false);
     }
     state_.reset();
     tapped_ = false;
+}
+
+bool RunCanRecorder::timeline_recording() const noexcept
+{
+    if (!state_)
+    {
+        return false;
+    }
+    const std::lock_guard lock(state_->mutex);
+    return !state_->closed && state_->timeline.active;
+}
+
+bool RunCanRecorder::live_recording() const noexcept
+{
+    if (!state_)
+    {
+        return false;
+    }
+    const std::lock_guard lock(state_->mutex);
+    return !state_->closed && state_->live.active;
 }
 
 bool RunCanRecorder::recording() const noexcept
@@ -97,7 +216,7 @@ bool RunCanRecorder::recording() const noexcept
         return false;
     }
     const std::lock_guard lock(state_->mutex);
-    return !state_->closed && state_->recording;
+    return !state_->closed && (state_->timeline.active || state_->live.active);
 }
 
 std::string_view RunCanRecorder::network_name(std::uint16_t net_idx) const noexcept
@@ -105,7 +224,7 @@ std::string_view RunCanRecorder::network_name(std::uint16_t net_idx) const noexc
     return net_idx < networks_.size() ? std::string_view(networks_[net_idx]) : std::string_view{};
 }
 
-void RunCanRecorder::recording_begins() noexcept
+void RunCanRecorder::timeline_begins() noexcept
 {
     if (!state_)
     {
@@ -116,63 +235,98 @@ void RunCanRecorder::recording_begins() noexcept
     {
         return;
     }
-    state_->recording = true;
-    state_->queue.clear();
-    std::fill(state_->untimed_dropped.begin(), state_->untimed_dropped.end(), 0);
+    reset_ring(state_->timeline, true);
 }
 
-void RunCanRecorder::recording_ends() noexcept
+void RunCanRecorder::timeline_ends() noexcept
 {
     if (!state_)
     {
         return;
     }
     const std::lock_guard lock(state_->mutex);
-    state_->recording = false;
-    state_->queue.clear();
-    std::fill(state_->untimed_dropped.begin(), state_->untimed_dropped.end(), 0);
+    reset_ring(state_->timeline, false);
 }
 
-RunCanRecorder::Taken RunCanRecorder::take()
+RunCanRecorder::Taken RunCanRecorder::take_timeline()
 {
-    Taken out;
     if (!state_)
     {
-        return out;
+        return {};
     }
     const std::lock_guard lock(state_->mutex);
-    out.frames.swap(state_->queue);
-    out.untimed_dropped.resize(state_->untimed_dropped.size());
-    for (std::size_t i = 0; i < state_->untimed_dropped.size(); ++i)
-    {
-        out.untimed_dropped[i] = std::exchange(state_->untimed_dropped[i], 0);
-    }
-    return out;
+    return drain_ring(state_->timeline, std::numeric_limits<std::size_t>::max(), false);
 }
 
-RunCanRecorder::Taken RunCanRecorder::take_and_end()
+RunCanRecorder::Taken RunCanRecorder::take_timeline_and_end()
 {
-    Taken out;
     if (!state_)
     {
-        return out;
+        return {};
     }
     const std::lock_guard lock(state_->mutex);
-    out.frames.swap(state_->queue);
-    out.untimed_dropped.resize(state_->untimed_dropped.size());
-    for (std::size_t i = 0; i < state_->untimed_dropped.size(); ++i)
-    {
-        out.untimed_dropped[i] = std::exchange(state_->untimed_dropped[i], 0);
-    }
-    state_->recording = false;
-    return out;
+    return drain_ring(state_->timeline, std::numeric_limits<std::size_t>::max(), true);
 }
 
-void RunCanRecorder::initialize_for_test(std::vector<std::string> networks)
+void RunCanRecorder::live_begins() noexcept
+{
+    if (!state_)
+    {
+        return;
+    }
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed)
+    {
+        return;
+    }
+    reset_ring(state_->live, true);
+}
+
+void RunCanRecorder::live_ends() noexcept
+{
+    if (!state_)
+    {
+        return;
+    }
+    const std::lock_guard lock(state_->mutex);
+    reset_ring(state_->live, false);
+}
+
+RunCanRecorder::Taken RunCanRecorder::take_live(std::size_t max_frames)
+{
+    if (!state_)
+    {
+        return {};
+    }
+    const std::lock_guard lock(state_->mutex);
+    return drain_ring(state_->live, max_frames, false);
+}
+
+RunCanRecorder::Taken RunCanRecorder::take_live_and_end()
+{
+    if (!state_)
+    {
+        return {};
+    }
+    const std::lock_guard lock(state_->mutex);
+    return drain_ring(state_->live, std::numeric_limits<std::size_t>::max(), true);
+}
+
+void RunCanRecorder::initialize_for_test(std::vector<std::string> networks, TapOptions options)
 {
     untap();
+    if (networks.empty() || (!options.timeline && !options.live))
+    {
+        networks_.clear();
+        return;
+    }
+    if (networks.size() > std::numeric_limits<std::uint16_t>::max())
+    {
+        throw std::invalid_argument("RunCanRecorder: too many CAN networks");
+    }
     auto state = std::make_shared<State>();
-    state->untimed_dropped.assign(networks.size(), 0);
+    init_ring(state->timeline, options.timeline, kTimelineRingCapacity, networks.size());
+    init_ring(state->live, options.live, kLiveRingCapacity, networks.size());
     networks_ = std::move(networks);
     state_ = std::move(state);
     tapped_ = true;
@@ -189,7 +343,7 @@ void RunCanRecorder::feed_for_test(std::uint16_t net_idx, const sk::CanFrameEven
 void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::CanFrameEvent& event) noexcept
 {
     const std::lock_guard lock(state.mutex);
-    if (state.closed || !state.recording)
+    if (state.closed || (!state.timeline.active && !state.live.active))
     {
         return;
     }
@@ -197,9 +351,13 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     // than fabricating a virtual timestamp.
     if (event.timestamp.count() < 0)
     {
-        if (net_idx < state.untimed_dropped.size())
+        if (state.timeline.active && net_idx < state.timeline.untimed_dropped.size())
         {
-            ++state.untimed_dropped[net_idx];
+            ++state.timeline.untimed_dropped[net_idx];
+        }
+        if (state.live.active && net_idx < state.live.untimed_dropped.size())
+        {
+            ++state.live.untimed_dropped[net_idx];
         }
         return;
     }
@@ -222,13 +380,13 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     {
         std::copy_n(in.dataField.data(), len, f.data.begin());
     }
-    try
+    if (state.timeline.active)
     {
-        state.queue.push_back(f);
+        push_ring(state.timeline, f);
     }
-    catch (...)
+    if (state.live.active)
     {
-        // Allocation failure on callback thread: do not throw across SIL Kit C++ callback boundary.
+        push_ring(state.live, f);
     }
 }
 
