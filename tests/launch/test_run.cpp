@@ -2305,11 +2305,12 @@ TEST_CASE(run_json_emits_structured_step_failure_only_on_failed_steps_and_end_de
     passingWithTimeout.end.timeout_ms = 5000;
     CHECK(format_run_json(report_of(passingWithTimeout)).find("\"end_detail\"") == std::string::npos);
 
-    // 3. Aborted by participant failure emits end_detail.
+    // 3. Aborted by participant failure emits end_detail (and timeout_ms stays null even if --timeout-ms was configured).
     RunOutcome crashed = passed_run();
     crashed.end.simulation = SimulationEnd::Aborted;
     crashed.end.failed_participant = "Engine";
     crashed.end.failure_reason = "left the simulation (state Error)";
+    crashed.end.timeout_ms = 15000;
     crashed.participants[0] = exited(participant("Engine", 5), 1);
     const std::string crashedJson = format_run_json(report_of(crashed));
     CHECK(crashedJson.find(

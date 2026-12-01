@@ -739,7 +739,7 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
             w.string("failure_reason", end.failure_reason);
         }
         w.boolean("timed_out", end.timed_out);
-        if (end.timeout_ms)
+        if (end.timed_out && end.timeout_ms)
         {
             w.integer("timeout_ms", *end.timeout_ms);
         }

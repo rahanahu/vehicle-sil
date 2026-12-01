@@ -46,7 +46,7 @@ std::string format_did_you_mean(const std::vector<std::string>& matches)
 } // namespace
 
 std::string unknown_participant_hint(const ScenarioCatalog& catalog, std::string_view text,
-                                     std::string_view participant, std::string_view name)
+                                     std::string_view participant, std::string_view name, bool allow_absent)
 {
     std::vector<std::string> participant_names;
     participant_names.reserve(catalog.size());
@@ -66,6 +66,14 @@ std::string unknown_participant_hint(const ScenarioCatalog& catalog, std::string
                 }
                 all_full_names.push_back(std::move(full));
             }
+            if (allow_absent && std::find(c.absent.begin(), c.absent.end(), text) != c.absent.end())
+            {
+                std::string full = c.name + "." + std::string(text);
+                if (std::find(exact_var_matches.begin(), exact_var_matches.end(), full) == exact_var_matches.end())
+                {
+                    exact_var_matches.push_back(std::move(full));
+                }
+            }
         }
     }
     if (!exact_var_matches.empty())
@@ -77,44 +85,47 @@ std::string unknown_participant_hint(const ScenarioCatalog& catalog, std::string
     {
         const auto gp = std::find_if(catalog.begin(), catalog.end(),
                                      [&guess](const CatalogParticipant& c) { return c.name == guess; });
-        if (gp != catalog.end())
+        if (gp != catalog.end() && !gp->not_in_variant && gp->unusable.empty())
         {
-            if (gp->not_in_variant ||
-                std::find(gp->absent.begin(), gp->absent.end(), name) != gp->absent.end())
+            if (allow_absent)
             {
-                return "did you mean '" + guess + "." + std::string(name) + "'?";
-            }
-            if (gp->unusable.empty())
-            {
-                std::vector<std::string> gp_vars;
-                gp_vars.reserve(gp->variables.size());
-                for (const control::VariableInfo& v : gp->variables)
+                if (std::find(gp->absent.begin(), gp->absent.end(), text) != gp->absent.end())
                 {
-                    gp_vars.push_back(v.name);
+                    return "did you mean '" + guess + "." + std::string(text) + "'?";
                 }
-                if (std::find(gp_vars.begin(), gp_vars.end(), name) != gp_vars.end())
+                if (std::find(gp->absent.begin(), gp->absent.end(), name) != gp->absent.end())
                 {
                     return "did you mean '" + guess + "." + std::string(name) + "'?";
                 }
-                if (const std::string by_full = config::detail::closest(text, gp_vars); !by_full.empty())
+            }
+            std::vector<std::string> gp_vars;
+            gp_vars.reserve(gp->variables.size());
+            for (const control::VariableInfo& v : gp->variables)
+            {
+                gp_vars.push_back(v.name);
+            }
+            if (std::find(gp_vars.begin(), gp_vars.end(), name) != gp_vars.end())
+            {
+                return "did you mean '" + guess + "." + std::string(name) + "'?";
+            }
+            if (const std::string by_full = config::detail::closest(text, gp_vars); !by_full.empty())
+            {
+                return "did you mean '" + guess + "." + by_full + "'?";
+            }
+            if (const std::string by_name = config::detail::closest(name, gp_vars); !by_name.empty())
+            {
+                return "did you mean '" + guess + "." + by_name + "'?";
+            }
+            if (const std::vector<std::string> by_fuzzy = config::detail::closest_matches(name, gp_vars, 3);
+                !by_fuzzy.empty())
+            {
+                std::vector<std::string> full_matches;
+                full_matches.reserve(by_fuzzy.size());
+                for (const std::string& m : by_fuzzy)
                 {
-                    return "did you mean '" + guess + "." + by_full + "'?";
+                    full_matches.push_back(guess + "." + m);
                 }
-                if (const std::string by_name = config::detail::closest(name, gp_vars); !by_name.empty())
-                {
-                    return "did you mean '" + guess + "." + by_name + "'?";
-                }
-                if (const std::vector<std::string> by_fuzzy = config::detail::closest_matches(name, gp_vars, 3);
-                    !by_fuzzy.empty())
-                {
-                    std::vector<std::string> full_matches;
-                    full_matches.reserve(by_fuzzy.size());
-                    for (const std::string& m : by_fuzzy)
-                    {
-                        full_matches.push_back(guess + "." + m);
-                    }
-                    return format_did_you_mean(full_matches);
-                }
+                return format_did_you_mean(full_matches);
             }
         }
     }
@@ -130,7 +141,7 @@ std::string unknown_participant_hint(const ScenarioCatalog& catalog, std::string
            (participant_names.empty() ? std::string("none") : config::detail::join(participant_names));
 }
 
-std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::string_view text)
+std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::string_view text, bool allow_absent)
 {
     if (text.empty())
     {
@@ -146,6 +157,14 @@ std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::strin
                 if (v.name == text)
                 {
                     exact.push_back(c.name + "." + v.name);
+                }
+            }
+            if (allow_absent && std::find(c.absent.begin(), c.absent.end(), text) != c.absent.end())
+            {
+                std::string full = c.name + "." + std::string(text);
+                if (std::find(exact.begin(), exact.end(), full) == exact.end())
+                {
+                    exact.push_back(std::move(full));
                 }
             }
         }
@@ -264,7 +283,8 @@ RecordedVariablesCheck check_recorded_variables(std::span<const std::string> req
         const auto dot = text.find('.');
         if (dot == std::string::npos || dot == 0 || dot + 1 == text.size())
         {
-            const std::string hint = dot == std::string::npos ? detail::missing_dot_variable_hint(catalog, text) : std::string{};
+            const std::string hint =
+                dot == std::string::npos ? detail::missing_dot_variable_hint(catalog, text, /*allow_absent=*/false) : std::string{};
             out.findings.push_back(config::Finding{
                 config::Severity::Error, "record-variable-format",
                 "record '" + text + "' is not a variable: write <participant>.<variable>" +
@@ -282,7 +302,7 @@ RecordedVariablesCheck check_recorded_variables(std::span<const std::string> req
                 config::Severity::Error, "record-unknown-participant",
                 "record '" + text + "': the configuration has no participant '" + participant +
                     "' (the name ends at the first '.'): " +
-                    detail::unknown_participant_hint(catalog, text, participant, name),
+                    detail::unknown_participant_hint(catalog, text, participant, name, /*allow_absent=*/false),
                 0, "", ""});
             continue;
         }

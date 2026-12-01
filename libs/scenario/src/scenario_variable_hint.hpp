@@ -15,11 +15,16 @@ namespace vehicle_sil::scenario::detail {
 /// `participant` does not exist in `catalog`. Only suggests real `<participant>.<variable>`
 /// candidates (handling omitted participant prefixes such as `engine.throttle` ->
 /// `Engine.engine.throttle`), falling back to listing the configuration's participants.
+/// When `allow_absent` is true (scenarios), variables explicitly declared `absent` on active
+/// participants are also eligible candidates; when false (`--record`), absent variables are
+/// excluded because recording rejects them.
 [[nodiscard]] std::string unknown_participant_hint(const ScenarioCatalog& catalog, std::string_view text,
-                                                   std::string_view participant, std::string_view name);
+                                                   std::string_view participant, std::string_view name,
+                                                   bool allow_absent = true);
 
 /// Returns a "did you mean ..." clause when a dotless reference `text` matches a real variable
 /// name of one or more usable participants in `catalog`, or empty when none matches.
-[[nodiscard]] std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::string_view text);
+[[nodiscard]] std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::string_view text,
+                                                    bool allow_absent = true);
 
 } // namespace vehicle_sil::scenario::detail

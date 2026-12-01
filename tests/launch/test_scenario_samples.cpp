@@ -467,6 +467,33 @@ TEST_CASE(check_recorded_variables_validates_every_case_and_deduplicates)
               bogus.findings[0].code == "record-unknown-participant");
         CHECK(bogus.findings[0].message.find("Body.totally_unknown") == std::string::npos);
         CHECK(bogus.findings[0].message.find("its participants are ") != std::string::npos);
+
+        // not_in_variant participants must never fabricate nonexistent suggestions in --record.
+        const RecordedVariablesCheck notInVarBogus =
+            check_recorded_variables(std::vector<std::string>{"OtherVarian.totally_bogus"}, dotted);
+        CHECK(notInVarBogus.variables.empty() && notInVarBogus.findings.size() == 1 &&
+              notInVarBogus.findings[0].code == "record-unknown-participant");
+        CHECK(notInVarBogus.findings[0].message.find("OtherVariant.totally_bogus") == std::string::npos);
+        CHECK(notInVarBogus.findings[0].message.find("its participants are ") != std::string::npos);
+
+        const RecordedVariablesCheck notInVarPrefix =
+            check_recorded_variables(std::vector<std::string>{"othervariant.engine_speed"}, dotted);
+        CHECK(notInVarPrefix.variables.empty() && notInVarPrefix.findings.size() == 1 &&
+              notInVarPrefix.findings[0].code == "record-unknown-participant");
+        CHECK(notInVarPrefix.findings[0].message.find("OtherVariant.") == std::string::npos);
+
+        // --record rejects absent variables, so it must never suggest absent variables in did-you-mean.
+        const RecordedVariablesCheck absentTypo =
+            check_recorded_variables(std::vector<std::string>{"Boby.legacy.absent"}, dotted);
+        CHECK(absentTypo.variables.empty() && absentTypo.findings.size() == 1 &&
+              absentTypo.findings[0].code == "record-unknown-participant");
+        CHECK(absentTypo.findings[0].message.find("Body.legacy.absent") == std::string::npos);
+
+        const RecordedVariablesCheck absentPrefix =
+            check_recorded_variables(std::vector<std::string>{"legacy.absent"}, dotted);
+        CHECK(absentPrefix.variables.empty() && absentPrefix.findings.size() == 1 &&
+              absentPrefix.findings[0].code == "record-unknown-participant");
+        CHECK(absentPrefix.findings[0].message.find("Body.legacy.absent") == std::string::npos);
     }
 
     // Every unusable participant case.

@@ -1231,6 +1231,35 @@ TEST_CASE(scenario_variable_did_you_mean_handles_missing_participant_prefix_and_
     check_text(errors(kHead + "  - set: { flat_var: 1 }\n"),
                "E 3 scenario-variable: 'flat_var' is not a variable: write <participant>.<variable>: did you mean "
                "'Dashboard.flat_var'?\n");
+
+    // not_in_variant participants have no described variables: never fabricate nonexistent suggestions for them.
+    {
+        ScenarioCatalog variantCat;
+        variantCat.push_back(cat[0]); // Engine (active)
+        variantCat[0].absent = {"ghost_var", "engine.ghost_dotted"};
+        CatalogParticipant leftOut;
+        leftOut.name = "Dashboard";
+        leftOut.not_in_variant = true;
+        variantCat.push_back(std::move(leftOut));
+        const auto varErrors = [&variantCat](const std::string& text) { return lines(read_scenario(text, variantCat).findings); };
+
+        // Omitted prefix or bogus name against a not_in_variant participant must never fabricate 'Dashboard.*'.
+        const std::string omittedNotInVariant = varErrors(kHead + "  - expect: { dashboard.engine_speed: 1 }\n");
+        CHECK(omittedNotInVariant.find("Dashboard.engine_speed") == std::string::npos);
+        CHECK(omittedNotInVariant.find("Dashboard.") == std::string::npos);
+
+        check_text(varErrors(kHead + "  - expect: { Dashboar.totally_bogus: 1 }\n"),
+                   "E 3 scenario-variable: 'Dashboar.totally_bogus': the configuration has no participant 'Dashboar' "
+                   "(the name ends at the first '.'): its participants are Engine, Dashboard\n");
+
+        // Scenarios skip steps on declared absent variables of active participants, matching both name and full text.
+        check_text(varErrors(kHead + "  - expect: { Engin.ghost_var: 1 }\n"),
+                   "E 3 scenario-variable: 'Engin.ghost_var': the configuration has no participant 'Engin' (the name "
+                   "ends at the first '.'): did you mean 'Engine.ghost_var'?\n");
+        check_text(varErrors(kHead + "  - expect: { engine.ghost_dotted: 1 }\n"),
+                   "E 3 scenario-variable: 'engine.ghost_dotted': the configuration has no participant 'engine' (the "
+                   "name ends at the first '.'): did you mean 'Engine.engine.ghost_dotted'?\n");
+    }
 }
 
 TEST_CASE(scenario_engine_populates_step_failure_without_timeline_and_clears_on_superseded)

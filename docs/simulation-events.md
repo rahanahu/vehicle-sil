@@ -43,7 +43,7 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `log_dropped` | In place of `log` events that could not be written because the reader is slow | `count`, `sources` |
 | `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
-| `scenario_step` | A step of the `--scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result |
+| `scenario_step` | A step of the `--scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result (without `failure`) |
 | `time` | Virtual time advances, the simulation pauses at another time, or the run is late | `sim_ms`, `actual_speed`, `late_steps`, `max_late_ms`, `slipped_ms`, `late_ms` |
 | `state` | Where the run stands, or what it accepts, has changed | `rev`, `phase`, `paused`, `paused_at_ms`, `holding`, `speed`, `pacing`, `stop`, `scenario`, `handed_over`, `scenario_over_at_ms`, `allowed`, `outside` |
 | `command` | A command arrives | `command`, `source`, `accepted`, `message`, `reason`, `ms`, `at_ms`, `id` |
