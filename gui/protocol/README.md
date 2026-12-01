@@ -12,6 +12,7 @@ The public specification of the HTTP and WebSocket API of the GUI server (`gui/s
 | The `code` of a rejected request | "Error codes (`code`)" |
 | How to receive the progress of a run | "WebSocket (`ws`)", "Summary (`session`)" |
 | The list, values and writes of ECU variables | "ECU variables" |
+| Live CAN trace streaming | "Live CAN trace" |
 | Scenarios, recording actions, dashboard files | Their own sections |
 | How much the server keeps; request sizes | "Limits" |
 
@@ -97,7 +98,7 @@ Every `api/` request has these conditions:
 | `GET api/recording` | The applied writes of the current (last) run as scenario YAML: `{recording}` (`null` if there is no run) | `recording.json` |
 | `GET api/timeline/<run_id>` | The timeline file of a run with a recorded timeline, as the launcher wrote it (not wrapped in an object) | — |
 
-- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, and for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s` and others.
+- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
@@ -332,11 +333,11 @@ After authentication, the server sends, in this order:
 2. `dropped` (if any): the number of log lines after `after_stream_seq` that the server cannot send because it no longer keeps them (per source).
 3. `event`: the kept log lines after `after_stream_seq`, in `stream_seq` and `seq` order.
 4. `synced`: `{stream_seq, run_id, last_seq}`. The end of the replay.
-5. From then on, as things happen: `event`, `session`, `allowed`, `runtime`, `error`, `dropped`, `resync`, `variables`, `values`, `operation`, `availability`.
+5. From then on, as things happen: `event`, `session`, `allowed`, `runtime`, `error`, `dropped`, `resync`, `variables`, `values`, `operation`, `availability`, `can_status`, `can_frames`.
 
 If `instance` or `run_id` differs from the current instance and the `id` of the `hello` summary, or `after_stream_seq` does not belong to the current session, the replay starts from the beginning (`replay.after_stream_seq` is `null`).
 
-After authentication, a screen can send variable `watch` and `unwatch` messages ("ECU variables" below). A JSON object whose `type` is not a string gets an `error` (`code: invalid-message`); an unknown `type` is skipped. Either way, the connection stays open.
+After authentication, a screen can send variable `watch` and `unwatch` messages ("ECU variables" below) as well as `watch_can` and `unwatch_can` messages ("Live CAN trace" below). A JSON object whose `type` is not a string gets an `error` (`code: invalid-message`); an unknown `type` is skipped. Either way, the connection stays open.
 
 ### Message types
 
@@ -355,6 +356,8 @@ After authentication, a screen can send variable `watch` and `unwatch` messages 
 | `values` | `{watch_id, run_id, sim_ms, paused, peers}`. The last values of the watched variables ("ECU variables" below; outside `stream_seq`) | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`. The result of a write changed ("ECU variables" below). Sent to every connection, never dropped | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`. Whether the ECUs use their variables changed ("ECU variables" below). Sent to every connection | `ws-availability.json` ("Availability" below) |
+| `can_status` | `{stream_seq, run_id, can}`. Live CAN trace state or network list changed ("Live CAN trace" below). Sent to every connection | `ws-can.json` |
+| `can_frames` | `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}`. Throttled live CAN frame batch for connections that sent `watch_can` ("Live CAN trace" below; outside `stream_seq`) | `ws-can.json` |
 
 The server sends `session` at these times:
 
@@ -362,7 +365,7 @@ The server sends `session` at these times:
 - When a run ends (`launcher.running` is `false` and `state` is `ended`; after the launcher's last event).
 - When the launcher stops writing anything (when `launcher.silent_s` changes), and when it starts writing again.
 
-The server sends `variables` right after a run starts (immediately after that `session` notification) and whenever it changes. Every ordered notification on the WebSocket stream carries a monotonic `stream_seq` within the server `instance`, so `session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation` and `error` share one total order without separate per-channel revision counters. **Replay `stream_seq` ordering (`hello` → replay → `synced`)**: `hello.stream_seq` is the current server head, whereas replayed `event` messages sent between `hello` and `synced` carry their older historical `stream_seq` values (monotonically increasing within the replay, and often lower than `hello.stream_seq`). Live monotonic ordering resumes from `synced.stream_seq` (which is `>= hello.stream_seq`); clients must not discard replayed events for having `stream_seq < hello.stream_seq`. `dropped`, `resync`, and delayed `values` notifications are outside `stream_seq` (`values` carries `{watch_id, run_id}`). A later complete variable snapshot includes the current availability; a delta replaces only its named peers.
+The server sends `variables` right after a run starts (immediately after that `session` notification) and whenever it changes. Every ordered notification on the WebSocket stream carries a monotonic `stream_seq` within the server `instance`, so `session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation`, `can_status` and `error` share one total order without separate per-channel revision counters. **Replay `stream_seq` ordering (`hello` → replay → `synced`)**: `hello.stream_seq` is the current server head, whereas replayed `event` messages sent between `hello` and `synced` carry their older historical `stream_seq` values (monotonically increasing within the replay, and often lower than `hello.stream_seq`). Live monotonic ordering resumes from `synced.stream_seq` (which is `>= hello.stream_seq`); clients must not discard replayed events for having `stream_seq < hello.stream_seq`. `dropped`, `resync`, delayed `values`, and delayed `can_frames` notifications are outside `stream_seq` (`values` carries `{watch_id, run_id}`; `can_frames` carries `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}`). A later complete variable snapshot includes the current availability; a delta replaces only its named peers.
 
 The fields of `dropped` (the numbers in `ws-slow-client.json` are examples). A screen shows "N lines dropped here" at that position in that source's log.
 
@@ -383,7 +386,9 @@ For a screen that receives slowly, the server does the following, in order:
 2. Collapses `time` and `state` events into the last one of each, and drops `heartbeat` without counting.
 3. Only if it still cannot catch up: `resync`.
 
-`values` is built from the latest values when it is sent (the queue has room for one per watch; values are not stored while they cannot be sent). `variables`, `operation` and `availability` are never dropped. An ECU that switches the availability of its variables in every step sends at most one `availability` notification per short time (about 20 a second), so a screen that cannot read even those reaches `resync`.
+`values` is built from the latest values when it is sent (the queue has room for one per watch; values are not stored while they cannot be sent). `variables`, `operation`, `availability` and `can_status` are never dropped. An ECU that switches the availability of its variables in every step sends at most one `availability` notification per short time (about 20 a second), so a screen that cannot read even those reaches `resync`.
+
+Live CAN trace frames (`can_frames`) are also isolated from slow clients outside `stream_seq`: launcher `can_status`, `can_batch`, and `can_dropped` events are ingested into the server's bounded CAN trace ring buffer rather than broadcast as generic `event` messages, and `can_frames` is built lazily from that shared ring buffer only when a `watch_can` subscriber's send queue is ready (keeping only an O(1) sequence cursor per connection). If a watching client cannot keep up, frames already evicted from the server ring buffer are counted in `dropped.buffer` while `client_dropped` counts only surviving kept frames skipped by that client's backlog cap (`limits.can.ws_batch_frames * 8`), keeping `client_dropped` disjoint from `dropped.buffer` and never triggering `resync`.
 
 ### The `code` of `error` messages
 
@@ -393,7 +398,7 @@ Notifications from the server.
 |---|---|
 | `unauthorized` | Authentication error |
 | `invalid-message` | What the screen sent is not a JSON object with a `type` |
-| `invalid-watch`, `too-many-watches` | The shape or range of a `watch` is wrong; the connection's watches exceed the limit |
+| `invalid-watch`, `too-many-watches` | The shape or range of a `watch` or `watch_can` is wrong; the connection's variable watches exceed the limit |
 | `launcher-output` | The launcher wrote a line that is not an event |
 | `bad-event` | A field of a known event has the wrong type, or the server could not relay the event |
 | `line-too-long` | A line exceeds the limit (16 MiB). It is discarded |
@@ -409,7 +414,7 @@ Notifications from the server.
 
 - `unauthorized`: `run_id` is `null`. The connection is then closed with 4401.
 - `invalid-message`: `run_id` is `null`. Sent only to that connection; the connection stays open.
-- `invalid-watch`, `too-many-watches`: `run_id` is `null` and `detail.id` holds the watch id. Sent only to that connection; the connection stays open.
+- `invalid-watch`, `too-many-watches`: `run_id` is `null`; for `watch`, `detail.id` holds the watch id (for `watch_can`, `detail` is `null`). Sent only to that connection; the connection stays open.
 - `launcher-output`: a line that is not a JSON object, has no `event`, or whose `seq` is not an integer from 0 to 2^53. Lines that contain a non-finite number such as `1e999` also go here.
 - `bad-event`: includes a `t_ms` that is not an integer from 0 to 2^53, a `count` or `sources` value of `log_dropped` that is not a number, a `rev` of `state` that is not an integer from 0 to 2^53 or an `allowed` that is not an object, and an `id` of `command` that is neither `null` nor an integer from 0 to 2^53. The event is discarded (neither relayed nor applied to the summary).
 - `launcher-stderr`: the first 20 lines are sent at once. After that, only the last 30 lines are sent, when the run ends. If lines were dropped in between, one message comes before them (`detail.skipped`: the number of dropped lines).
@@ -446,6 +451,7 @@ Notifications from the server.
 | `scenario` | The progress of the scenario run (`scenario` of `api/run`). `null` for a run without a scenario ("Scenarios" below) |
 | `timeline_url` | Top-level URL where the server serves the run's timeline file (`api/timeline/<run_id>`), set once the run ends with a recorded timeline — both for scenario runs and for manual runs with `record`, `record_events: true`, or `record_can: true`; `null` until available or for runs without a timeline |
 | `intent` | Run options used to start this session (`{}` if none; keys such as `variant`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`), with `scenario` preserved as the GUI API root-relative path so clients can re-run via `POST api/run` with `{"file": session.file, ...session.intent}` |
+| `can` | Live CAN trace capture summary (`{state, reason, networks, total_frames, kept_frames, oldest_seq, latest_seq, dropped}`; "Live CAN trace" below) |
 
 Notes on the fields:
 
@@ -676,6 +682,58 @@ The per-participant `state`:
 - A write that the launcher received at the moment the run ended gets its number in the response and is completed and sent as `unknown`.
 - Operations that completed while the connection between the GUI server and the Control Server was down, and changes the Control Server could not deliver to the GUI server, are read again and sent on reconnection (or when the server learns that delivery failed).
 
+## Live CAN trace
+
+When a run is started with `record_can: true` and the launcher supports `can-live` (see [docs/simulation-events.md](../../docs/simulation-events.md)), the GUI server ingests the launcher's `can_status`, `can_batch`, and `can_dropped` events into a bounded per-run ring buffer instead of broadcasting raw `can_batch` / `can_dropped` lines as generic `event` messages. Example: `ws-can.json`.
+
+### Status (`session.can`, `can_status`)
+
+`session.can` (in `hello`, `session`, and `api/session`) and `{"type": "can_status", "stream_seq", "run_id", "can"}` share the same `CanSummary` shape:
+
+`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
+
+| Field | Contents |
+|---|---|
+| `state` | `"off"`, `"waiting"`, `"recording"`, or `"ended"` |
+| `reason` | Non-null only when `state` is `"off"`: `"not-requested"`, `"unsupported"` (launcher lacks `can-live`), or `"no-can-networks"` |
+| `networks` | Ordered list of CAN network names indexed by `net_idx` in `can_frames` |
+| `total_frames` | Total timed frames ingested by the server during this run |
+| `kept_frames` | Number of frames currently retained in the server ring buffer |
+| `oldest_seq` | Lowest `frame_seq` still retained in the server ring buffer (`null` when `kept_frames` is 0) |
+| `latest_seq` | Highest `frame_seq` assigned in this run (`0` before any frame) |
+| `dropped` | `{total, queue, stream, untimed, buffer, by_network}` (`by_network` maps network name to `{total, queue, stream, untimed, buffer}` for networks with `total > 0`) |
+
+- `dropped.queue`: frames overwritten in the launcher's fixed capture ring.
+- `dropped.stream`: frames dropped from `can_batch` by the launcher because its reader was slow.
+- `dropped.untimed`: frames rejected by the launcher because SIL Kit delivered `timestamp < 0`.
+- `dropped.buffer`: frames dropped or evicted by the GUI server's bounded ring buffer (`limits.can.max_frames`, `limits.can.max_frames_per_network`, `limits.can.max_bytes`).
+- `can_status` is ordered on `stream_seq` and broadcast to every authenticated connection whenever `state`, `reason`, or `networks` changes (on `can_status` events and on the first `can_batch` transition from `"waiting"` to `"recording"`).
+
+### Streaming frames (`watch_can`, `unwatch_can`, `can_frames`)
+
+A WebSocket connection opts in after authentication:
+
+- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>}`: starts or updates CAN frame streaming (`after_seq` defaults to `0`; `period_ms` defaults to `limits.can.ws_period_ms_default`, `100`, and is clamped to `limits.can.ws_period_ms_min`–`limits.can.ws_period_ms_max`, `50`–`5000`). Invalid shapes or types return `error` (`code: invalid-watch`, `detail: null`) and keep the connection open.
+- `{"type": "unwatch_can"}`: stops CAN frame streaming on this connection (no-op if not watching).
+- Like variable watches, `watch_can` persists across runs on the same WebSocket connection (resetting its cursor to `0` when the run changes) and is cleared when the connection closes.
+
+For watching connections, the server sends `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "latest_seq", "has_more"}` (outside `stream_seq`):
+
+| Field | Contents |
+|---|---|
+| `run_id` | Run identifier for this batch |
+| `networks` | Network name table matching `net_idx` in `frames` |
+| `frames` | Array of compact 7-element tuples `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` (up to `limits.can.ws_batch_frames` frames) |
+| `dropped` | Server/launcher drop counts (same shape as `session.can.dropped`) |
+| `client_dropped` | Surviving kept frames skipped for this slow WebSocket connection because its backlog exceeded `limits.can.ws_batch_frames * 8` |
+| `latest_seq` | Highest `frame_seq` assigned on the server for this run |
+| `has_more` | `true` when additional kept frames remain beyond this batch |
+
+Each tuple `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` contains: `frame_seq` (1-based monotonic server sequence within the run), `at_ms` (finite virtual time in ms, or `null`), `net_idx` (0-based index into `networks`), `id` (raw 11-bit or 29-bit CAN arbitration ID), `flags` (bitmask: `1` extended, `2` RTR, `4` CAN FD), `dlc` (`0`–`15`), and `data_hex` (uppercase hex payload, `""` for RTR or zero length).
+
+- **Slow-client isolation**: `can_frames` is outside `stream_seq` and is rendered lazily from the shared ring buffer only when the connection's send queue is ready, holding only an O(1) cursor per watcher so slow readers never copy frames or trigger `resync`.
+- **`client_dropped` semantics**: if a connection's cursor falls behind `oldest_seq - 1`, it advances past frames already evicted from the server ring (which are already counted in `dropped.buffer`). Only surviving kept frames still present in the ring beyond the per-client backlog cap (`limits.can.ws_batch_frames * 8`, default `4096`) are skipped and counted in `client_dropped`, so `client_dropped` and `dropped.buffer` are strictly disjoint and never double-count.
+
 ## Scenarios
 
 The API for using the launcher's `run --scenario` and `check --scenario` ([docs/scenario.md](../../docs/scenario.md)) from a screen. The launcher needs the feature `request` (as for every request of this server). Examples: `scenarios.json`, `check-scenario.json`, `ws-scenario.json`, `error-scenario-not-listed.json`, `error-scenario-running.json`.
@@ -703,7 +761,7 @@ If `scenario` of `api/check` and `api/run` is omitted, there is no scenario (`nu
 - Optional `after_scenario` (`"stop"` or `"pause"`, default `"stop"` when omitted) chooses what happens when the scenario completes with `passed`. `"pause"` requires `scenario` to be set and `stop_at_ms` to be omitted (400 `invalid-field` otherwise). When `"pause"` is used and the scenario passes, the launcher emits `state` with `handed_over: true` and `scenario_over_at_ms`, pauses at that virtual time on the same run (even at `speed: "max"`) until `step` or `resume`, and lifts the `scenario-running` refusal (`launcher_state.allowed.write.ok: true`). Failed, stopped, `stop_at_ms`, or incomplete runs never hand over (`handed_over` stays `false`).
 - Optional `record_after_fail_ms` (integer `1`–`600000`, omitted = off) keeps advancing virtual time and recording sampled signals on the timeline for the requested duration after a normal scenario assertion or wait-timeout failure without sending further scenario writes.
 - Optional `record_events` (boolean, omitted/`false` = off) records bounded virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`) in the timeline file's `events` array. Raw `stdout`/`stderr` pipes are never placed on the virtual-time axis.
-- Optional `record_can` (boolean, omitted/`false` = off) records bounded virtual-timestamped CAN frames passively observed on configured `can` networks in the timeline file's `can_frames` array. Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with `timestamp < 0` (such as before step 0) are dropped and counted in `limits.can_dropped[].untimed_dropped`, whereas once virtual time is running (`t >= 0`), SIL Kit stamps unsynchronized/bridge senders with the controller's step time.
+- Optional `record_can` (boolean, omitted/`false` = off) opts in to bounded passive CAN observation on configured `can` networks. In `POST api/run`, when the launcher supports `can-live`, the GUI server streams live `can_status` updates and opt-in `can_frames` batches ("Live CAN trace" above) with or without a timeline; runs that write a timeline (scenario runs, or manual runs with `record`, `record_events: true`, or `record_can: true`) also write bounded virtual-timestamped frames to `can_frames` and `limits.can_*` in the timeline file. Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with `timestamp < 0` (such as before step 0) are dropped and counted in `dropped.untimed` (live) and `limits.can_dropped[].untimed_dropped` (timeline), whereas once virtual time is running (`t >= 0`), SIL Kit stamps unsynchronized/bridge senders with the controller's step time.
 
 What you can do while a scenario runs:
 
@@ -909,13 +967,23 @@ Required fields kept even beyond 4 KiB. If these alone exceed 4 KiB, the item is
 - One call reads the participants of all watches whose period has come. Only when a response would not fit the limit and is split does one read issue several calls at once.
 - If the Control Server has not sent its current state 10 seconds after connecting, the server reconnects.
 
+### Live CAN trace (`limits.can`)
+
+| What | Limit | When exceeded |
+|---|---|---|
+| Frames kept per run (`max_frames`) | 20000 | Oldest evicted globally (`dropped.buffer`) |
+| Frames kept per network (`max_frames_per_network`) | 10000 | Oldest of that network evicted (`dropped.buffer`) |
+| Ring buffer memory budget (`max_bytes`) | 8 MiB (8388608) | Oldest evicted globally (`dropped.buffer`) |
+| Frames per `can_frames` message (`ws_batch_frames`) | 512 | Remaining frames sent in later batches (`has_more: true`); client backlog cap `ws_batch_frames * 8` (4096, excess surviving kept frames counted in `client_dropped`) |
+| `watch_can` batch period (`ws_period_ms_min`–`ws_period_ms_max`, default `ws_period_ms_default`) | 50 ms to 5000 ms (default 100 ms) | Clamped to `[ws_period_ms_min, ws_period_ms_max]` |
+
 ## Generated wire examples
 
-The 60 canonical HTTP and WebSocket JSON examples referenced in the tables above are not tracked in Git; they are generated and verified live by `gui/server/tests/test_protocol_examples.py` against the Events v4 stand-in launcher (`gui/server/tests/stub_launcher.py`, `serve [--once]`), the contract validator (`gui/server/tests/fake_runtime.py`), Pydantic typed models, and the offline-generated `openapi.yaml` and Draft 2020-12 schemas (`schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, `schemas/ws-command-event.schema.json`, and `schemas/cli-json.schema.json`).
+The 61 canonical HTTP and WebSocket JSON examples referenced in the tables above (including `ws-can.json`) are not tracked in Git; they are generated and verified live by `gui/server/tests/test_protocol_examples.py` against the Events v4 stand-in launcher (`gui/server/tests/stub_launcher.py`, `serve [--once]`), the contract validator (`gui/server/tests/fake_runtime.py`), Pydantic typed models, and the offline-generated `openapi.yaml` and Draft 2020-12 schemas (`schemas/ws-server.schema.json`, `schemas/ws-client.schema.json`, `schemas/ws-command-event.schema.json`, and `schemas/cli-json.schema.json`).
 
 - Export the schemas to `build/gui-protocol/` offline with `uv run python -m vehicle_sil_gui.openapi --write` (and check determinism with `--check`).
-- Export the 60 normalized JSON conversation captures to `build/gui-protocol/examples/` with `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py`.
-- `scripts/verify-gui.py` runs both exports and cross-checks all 60 real Python captures and the TypeScript fixtures (`gui/client/src/testing/protocol-fixtures.ts`) against the client library parsers (`gui/client/src/protocol/`) and generated schemas via `npm --prefix gui/web run test:protocol-contract`.
+- Export the 61 normalized JSON conversation captures to `build/gui-protocol/examples/` with `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py`.
+- `scripts/verify-gui.py` runs both exports and cross-checks all 61 real Python captures and the TypeScript fixtures (`gui/client/src/testing/protocol-fixtures.ts`) against the client library parsers (`gui/client/src/protocol/`) and generated schemas via `npm --prefix gui/web run test:protocol-contract`.
 - Process IDs, times, instances, paths of this computer, and numbers that change with each run are replaced with fixed values (`t_ms` is `seq × 10`, and `"<instance>-<n>"` run IDs are normalized to `"<n>"` in the exported JSON captures).
 
 ## See also
