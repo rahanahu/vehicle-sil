@@ -56,6 +56,22 @@ struct Command
         return c;
     }
 
+    /// Constructs a refused command with `reason` and `message`.
+    [[nodiscard]] static Command refused(std::string reason, std::string message, std::string name = {},
+                                         std::optional<std::int64_t> id = std::nullopt)
+    {
+        Command c;
+        if (!name.empty())
+        {
+            c.name = std::move(name);
+        }
+        c.id = id;
+        c.accepted = false;
+        c.reason = std::move(reason);
+        c.message = std::move(message);
+        return c;
+    }
+
     /// Whether this command already carries a refusal (e.g. from parse_command() before apply()).
     [[nodiscard]] bool is_refused() const noexcept
     {
@@ -64,7 +80,7 @@ struct Command
 
     [[nodiscard]] bool is_stop() const { return accepted && name == "stop"; }
     /// pause, resume, step, run_until or speed (TimeCommands applies it).
-    [[nodiscard]] bool is_time() const { return accepted && name && *name != "stop"; }
+    [[nodiscard]] bool is_time() const { return accepted && name && *name != "stop" && *name != "run_scenario"; }
 };
 
 } // namespace vehicle_sil::runner

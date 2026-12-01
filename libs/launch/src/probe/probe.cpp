@@ -366,9 +366,9 @@ DescribeSource describe_by_running(std::chrono::milliseconds timeout, const std:
 }
 
 std::function<std::optional<std::string>(const std::string&, std::string&)>
-files_beside(const std::filesystem::path& scenario, std::string_view file_kind)
+files_in_directory(const std::filesystem::path& directory, std::string_view file_kind)
 {
-    return [directory = scenario.parent_path(),
+    return [directory,
             kind = std::string(file_kind)](const std::string& name, std::string& problem) -> std::optional<std::string> {
         const std::filesystem::path path = directory / process::path_from_utf8(name);
         std::error_code ec;
@@ -405,6 +405,12 @@ files_beside(const std::filesystem::path& scenario, std::string_view file_kind)
         }
         return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     };
+}
+
+std::function<std::optional<std::string>(const std::string&, std::string&)>
+files_beside(const std::filesystem::path& scenario, std::string_view file_kind)
+{
+    return files_in_directory(scenario.parent_path(), file_kind);
 }
 
 } // namespace vehicle_sil::launch

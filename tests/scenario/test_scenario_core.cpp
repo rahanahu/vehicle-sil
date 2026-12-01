@@ -1160,6 +1160,184 @@ TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint
           std::string::npos);
 }
 
+TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_and_rejects_parameters)
+{
+    // 1. ScenarioContext::dynamic rejects Causality::Parameter writes at check time.
+    {
+        ScenarioContext ctx;
+        ctx.dynamic = true;
+        const ScenarioRead r = read_scenario(kHead + "  - set: { Body.gain: 5 }\n", catalog(), ctx);
+        CHECK(!r.scenario.has_value());
+        CHECK(!r.findings.empty());
+        check_text(r.findings[0].code, "scenario-not-writable");
+        CHECK(r.findings[0].message.find("parameter") != std::string::npos);
+    }
+
+    // 2. Dynamic anchor T_base = P + tick shifts at_ms, end_ms, and start_at; ramp without from:
+    //    is seeded from < P snapshot (not 0).
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\n"
+                                "name: dynamic ramp\n"
+                                "end_ms: 60\n"
+                                "steps:\n"
+                                "  - ramp: { Body.level: { to: 80, over_ms: 30 } }\n"
+                                "  - expect: { Body.level: 80 }\n");
+        CHECK_EQ(scenario_max_nominal_ms(s), std::int64_t{60});
+
+        World world;
+        world.tick = 10ms;
+        // Pre-seed Body.level = 20 during free-run before guard_p = 90 ms (origin T_base = 100 ms).
+        world.ecus[0].level = 20;
+        const ScenarioRun run = world.run_at(s, at(90ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.start_at == std::optional<SimTime>(at(100ms)));
+        CHECK(run.over_at == std::optional<SimTime>(at(160ms)));
+        // Ramp from 20 -> 80 over 30 ms anchored at 100 ms: 20@100, 40@110, 60@120, 80@130.
+        check_text(applied(world, "Body.level"), "20@100 40@110 60@120 80@130 ");
+    }
+
+    // 3. Dither phase is shift-invariant relative to origin_ (t - origin_), including when ecu_step < tick.
+    {
+        const Scenario s = read(kDitherHead + "end_ms: 50\n"
+                                              "inputs:\n"
+                                              "  Body.level: { dither: { square: { amplitude: 2, period_ms: 20 } } }\n"
+                                              "steps:\n"
+                                              "  - at_ms: 0\n"
+                                              "    set: { Body.level: 50 }\n"
+                                              "  - at_ms: 20\n"
+                                              "    expect: { Body.level: 52 }\n");
+        World atZero;
+        atZero.tick = 10ms;
+        atZero.ecus[0].step = 5ms;
+        const ScenarioRun r0 = atZero.run(s);
+        CHECK(r0.status == ScenarioStatus::Passed);
+
+        World atHundred;
+        atHundred.tick = 10ms;
+        atHundred.ecus[0].step = 5ms;
+        // guard_p = 100 ms (valid 10 ms controller tick) -> origin = 110 ms (NOT a multiple of period_ms 20 ms!)
+        const ScenarioRun r1 = atHundred.run_at(s, at(100ms));
+        CHECK(r1.status == ScenarioStatus::Passed);
+        CHECK(r1.start_at == std::optional<SimTime>(at(110ms)));
+        CHECK(r1.over_at == std::optional<SimTime>(at(160ms)));
+        // Exact shift-invariance: every applied value at t0 in r0 equals the value at t0 + 110 in r1
+        // (and no grid write is emitted at < 110 ms even when ecu_step < tick).
+        check_text(applied(atZero, "Body.level"), "52@0 48@10 52@20 48@30 52@40 ");
+        check_text(applied(atHundred, "Body.level"), "52@110 48@120 52@130 48@140 52@150 ");
+    }
+
+    // 4. stopped_at / cut_short / superseded work cleanly at T_base > 0.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 60\nsteps:\n"
+                                "  - at_ms: 10\n    expect: { Body.level: 0 }\n");
+        World early;
+        early.tick = 10ms;
+        early.stop_at = at(140ms);
+        const ScenarioRun rEarly = early.run_at(s, at(90ms));
+        CHECK(rEarly.status == ScenarioStatus::Incomplete);
+        CHECK(rEarly.start_at == std::optional<SimTime>(at(100ms)));
+
+        World exact;
+        exact.tick = 10ms;
+        exact.stop_at = at(160ms);
+        const ScenarioRun rExact = exact.run_at(s, at(90ms));
+        CHECK(rExact.status == ScenarioStatus::Passed);
+        CHECK(rExact.over_at == std::optional<SimTime>(at(160ms)));
+
+        const Scenario failing = read("vehicle_sil_scenario: 1\nsteps:\n"
+                                      "  - at_ms: 10\n    expect: { Body.level: 99 }\n");
+        World sup;
+        sup.tick = 10ms;
+        sup.superseded = true;
+        const ScenarioRun rSup = sup.run_at(failing, at(90ms));
+        CHECK(rSup.status == ScenarioStatus::Incomplete);
+    }
+
+    // 5. Multi-rate origin alignment helpers & immediate-over begin_at over_at == start_at invariant.
+    {
+        const Scenario empty;
+        CHECK(scenario_origin_align(empty, 5ms) == std::optional<SimDuration>(5ms));
+        CHECK(align_origin_ms(15, 10) == std::optional<std::int64_t>(20));
+        CHECK(align_origin_ms(20, 10) == std::optional<std::int64_t>(20));
+        CHECK(align_origin_ms(config::kMaxMillis, 10) == std::optional<std::int64_t>(config::kMaxMillis));
+        CHECK(!align_origin_ms(config::kMaxMillis - 5, 30).has_value());
+        CHECK(!align_origin_ms(config::kMaxMillis + 1, 10).has_value());
+
+        World emptyWorld;
+        emptyWorld.tick = 10ms;
+        const ScenarioRun rEmpty = emptyWorld.run_at(empty, at(20ms));
+        CHECK(rEmpty.status == ScenarioStatus::Passed);
+        CHECK(rEmpty.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rEmpty.over_at == std::optional<SimTime>(at(30ms)));
+
+        Scenario allSkipped;
+        allSkipped.participants.push_back(ScenarioParticipant{"Body", 10ms});
+        ScenarioStep skippedStep;
+        skippedStep.kind = StepKind::Set;
+        skippedStep.line = 3;
+        skippedStep.text = "set Body.level = 5";
+        skippedStep.skipped = "absent in variant";
+        allSkipped.steps.push_back(skippedStep);
+        CHECK(scenario_origin_align(allSkipped, 5ms) == std::optional<SimDuration>(5ms));
+        World skipWorld;
+        skipWorld.tick = 10ms;
+        const ScenarioRun rSkip = skipWorld.run_at(allSkipped, at(20ms));
+        CHECK(rSkip.status == ScenarioStatus::Passed);
+        CHECK(rSkip.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rSkip.over_at == std::optional<SimTime>(at(30ms)));
+
+        // Paused all-skipped scenario with end_ms: 0 must be over immediately after begin_at() (no tick needed).
+        Scenario allSkippedZero = allSkipped;
+        allSkippedZero.end_ms = 0;
+        World zeroWorld;
+        ScenarioEngine zeroEngine(allSkippedZero, 10ms, zeroWorld, {}, nullptr, std::nullopt, 0ms, at(30ms));
+        zeroEngine.begin_at(at(20ms), {}, {});
+        CHECK(zeroEngine.over());
+        const ScenarioRun rZero = zeroEngine.run();
+        CHECK(rZero.status == ScenarioStatus::Passed);
+        CHECK(rZero.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rZero.over_at == std::optional<SimTime>(at(30ms)));
+
+        // Skipped step referencing coarse participant + active step on fine participant must NOT fold coarse step,
+        // whereas top-level inputs dither on coarse participant DOES fold its step even if steps are all skipped.
+        Scenario mixedAlign;
+        mixedAlign.participants.push_back(ScenarioParticipant{"Fast", 5ms});
+        mixedAlign.participants.push_back(ScenarioParticipant{"Slow", 100ms});
+        ScenarioVariable vFast;
+        vFast.participant = 0;
+        vFast.name = "Fast.level";
+        ScenarioVariable vSlow;
+        vSlow.participant = 1;
+        vSlow.name = "Slow.level";
+        mixedAlign.variables.push_back(vFast);
+        mixedAlign.variables.push_back(vSlow);
+        mixedAlign.steps.push_back(skippedStep);
+        ScenarioStep activeFast;
+        activeFast.kind = StepKind::Set;
+        activeFast.line = 4;
+        activeFast.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{1}}, "Fast.level = 1"});
+        mixedAlign.steps.push_back(activeFast);
+        CHECK(scenario_origin_align(mixedAlign, 5ms) == std::optional<SimDuration>(5ms));
+
+        Scenario inputDitherAlign;
+        inputDitherAlign.participants.push_back(ScenarioParticipant{"Slow", 100ms});
+        ScenarioVariable vSlowOnly;
+        vSlowOnly.participant = 0;
+        vSlowOnly.name = "Slow.level";
+        inputDitherAlign.variables.push_back(vSlowOnly);
+        ScenarioOverlay ov;
+        ov.variable = 0;
+        inputDitherAlign.inputs.push_back(ov);
+        inputDitherAlign.steps.push_back(skippedStep);
+        CHECK(scenario_origin_align(inputDitherAlign, 5ms) == std::optional<SimDuration>(100ms));
+
+        // Non-skipped multi-rate participant step folds into lcm.
+        const Scenario active = read("vehicle_sil_scenario: 1\nsteps:\n"
+                                     "  - set: { Body.level: 5 }\n");
+        CHECK(scenario_origin_align(active, 5ms) == std::optional<SimDuration>(10ms));
+    }
+}
+
 TEST_CASE(scenario_variable_did_you_mean_handles_missing_participant_prefix_and_real_candidates)
 {
     ScenarioCatalog cat;

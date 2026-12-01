@@ -120,8 +120,10 @@ public:
 
     /// `start_paused`: run --start-paused (a step is accepted before anything has been paused).
     /// `on_command`: where apply() writes the command events (may be empty). `scenario`: the run
-    /// plays a scenario (ControlSituation::scenario).
-    explicit TimeCommands(bool start_paused = false, OnCommand on_command = {}, bool scenario = false);
+    /// plays a static scenario (ControlSituation::scenario). `allow_scenarios`: the run allows
+    /// dynamic scenarios submitted via `run_scenario`.
+    explicit TimeCommands(bool start_paused = false, OnCommand on_command = {}, bool scenario = false,
+                          bool allow_scenarios = false);
     ~TimeCommands();
     TimeCommands(const TimeCommands&) = delete;
     TimeCommands& operator=(const TimeCommands&) = delete;

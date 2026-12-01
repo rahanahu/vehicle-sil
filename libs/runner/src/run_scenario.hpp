@@ -89,8 +89,12 @@ public:
     /// window's thread after begin(), the main thread after the controller's start (as engine_).
     [[nodiscard]] bool refused() const { return !not_observed_.empty(); }
 
-    /// The simulation runs: the scenario's thread takes the steps from here. Main thread.
+    /// The simulation runs: the static scenario's thread takes the steps from here. Main thread.
     void start(SimulationController& controller, RunOutcome& outcome);
+
+    /// Starts the persistent dynamic scenario worker and registers the RunControls handler right
+    /// before entering Phase::Running (does nothing unless `ctx_.plan.allow_scenarios`). Main thread.
+    void start_dynamic(SimulationController& controller, control_silkit::HubTransport& transport);
 
     /// The scenario's thread has found the scenario over (or has failed): stop the simulation.
     [[nodiscard]] bool over() const { return over_.load(); }
@@ -121,8 +125,15 @@ private:
         control::Event event;
     };
 
+    struct DynamicJob
+    {
+        std::uint64_t id = 0;
+        scenario::ScenarioCheck check{};
+    };
+
     void mark_over();
     void note_step(const scenario::ScenarioStepRun& step);
+    void note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step);
     /// Gives the engine the samples (and the record any ECU events strictly before `before`, or all
     /// if `before` is empty) that have arrived since the last call.
     void drain(std::optional<SimTime> before);
@@ -133,15 +144,21 @@ private:
     /// (or all pending frames if `before` is empty) into the TimelineRecord (if enabled).
     void drain_can(std::optional<SimTime> before);
     void loop(SimulationController& controller);
+    void dynamic_loop(SimulationController& controller);
+    void run_dynamic_job(SimulationController& controller);
+    void finish_dynamic_job(SimulationController& controller, DynamicScenarioResult res);
+    void finish_dynamic(SimulationController& controller, const WatchResult& watched, RunOutcome& outcome);
 
     const RunContext& ctx_;
     RunOutput& out_;
     RunControl& control_;
     RunSamples& samples_;
     RunCanRecorder& can_recorder_;
+    control_silkit::HubTransport* transport_ = nullptr;
     std::chrono::milliseconds step_{}; ///< the controller's step (prepare())
     /// Per participant of the configuration: its place among the scenario's participants (none:
-    /// the scenario does not use it). Never written after the constructor.
+    /// the scenario does not use it). Never written after the constructor (static) or rebuilt per
+    /// dynamic scenario on the worker thread.
     std::vector<std::optional<std::size_t>> places_;
     /// Per participant of the configuration: its place among ScenarioEngine::extra_participants()
     /// (set in begin() before the scenario thread starts).
@@ -167,6 +184,12 @@ private:
     std::uint64_t completion_generation_ = 0; ///< guarded by completion_mutex_
     std::mutex error_mutex_;
     std::string thread_error_; ///< guarded by error_mutex_
+    /// Dynamic scenario worker queue & results (used only when `ctx_.plan.allow_scenarios`).
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::optional<DynamicJob> queued_job_{};            ///< guarded by queue_mutex_
+    std::optional<DynamicJob> active_job_{};            ///< worker thread while running, main thread in finish()
+    std::vector<DynamicScenarioResult> dynamic_results_{}; ///< worker thread while running, main thread in finish()
 };
 
 } // namespace vehicle_sil::runner::detail

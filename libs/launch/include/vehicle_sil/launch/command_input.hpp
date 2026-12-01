@@ -6,6 +6,7 @@
 #pragma once
 
 #include "vehicle_sil/runner/command.hpp"
+#include "vehicle_sil/runner/run_controls.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -50,6 +51,8 @@ struct ServeCommand
     std::vector<std::string> disable{};
     std::vector<std::string> enable{};
     std::vector<std::string> manual{};
+    /// run_scenario: dynamic scenario request (present when command.name == "run_scenario" and accepted).
+    std::optional<runner::DynamicScenarioRequest> dynamic_scenario{};
 };
 
 /// Reads `line` as serve does: as parse_command(), plus {"command":"run"} (with optional
@@ -70,9 +73,18 @@ public:
     struct Serve
     {
     };
+    /// Single-run commands (run --stdin-commands) delivered as full ServeCommand (including run_scenario).
+    struct SingleRun
+    {
+    };
 
     explicit CommandInput(std::function<void(const runner::Command&)> on_command) :
       on_command_([cb = std::move(on_command)](const ServeCommand& s) { cb(s.command); }), single_run_(true)
+    {
+    }
+    /// run --stdin-commands: each line as a single-run ServeCommand (carries dynamic_scenario payload).
+    CommandInput(SingleRun, std::function<void(const ServeCommand&)> on_command) :
+      on_command_(std::move(on_command)), single_run_(true)
     {
     }
     /// serve: each line as parse_serve_command() reads it (a line that is too long has no "run").

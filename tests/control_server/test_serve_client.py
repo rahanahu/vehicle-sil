@@ -22,6 +22,11 @@ from unittest import mock
 import grpc
 
 from vehicle_sil_control import Control, ControlError, Launch, LaunchError, Serve, ServeError, Timeline, ms
+from vehicle_sil_control.protocol import (
+    REASON_SCENARIO_BUSY,
+    REASON_SCENARIO_CHECK_FAILED,
+    REASON_SCENARIOS_NOT_ALLOWED,
+)
 
 _COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
 if _COMMON_DIR not in sys.path:
@@ -346,6 +351,219 @@ class ServeClientTest(unittest.TestCase):
             self.assertEqual(by_name["code"]["from"], "command_line")
             self.assertEqual(by_name["tag"]["value"], "50")
             self.assertEqual(by_name["tag"]["from"], "command_line")
+
+    def test_dynamic_scenarios_freerun_roundtrip_locks_and_recovery(self) -> None:
+        cfg = _config("serve_dynamic_scenarios")
+        scn_file = SCRATCH / "dyn_case_scenario.yaml"
+        scn_file.write_text(
+            "vehicle_sil_scenario: 1\n"
+            "name: dynamic case scenario\n"
+            "cases:\n"
+            "  mid:\n"
+            "    params: { throttle: 40, min_speed: 1400 }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: \"${throttle}\" }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: \"${min_speed}\" } }\n"
+            "    timeout_ms: 600\n",
+            encoding="utf-8",
+        )
+        ramp_yaml = (
+            "vehicle_sil_scenario: 1\n"
+            "name: inline ramp from manual write\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    ramp: { Engine.engine.throttle: { to: 40, over_ms: 200 } }\n"
+            "    expect: { Engine.engine.throttle: { ge: 9, le: 41 } }\n"
+            "  - expect: { Engine.engine.throttle: { near: 40, tolerance: 1 } }\n"
+            "    within_ms: 20\n"
+        )
+        failing_yaml = (
+            "vehicle_sil_scenario: 1\n"
+            "name: expected failure\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    expect: { Engine.engine.speed: { ge: 99999 } }\n"
+        )
+        passing_yaml = (
+            "vehicle_sil_scenario: 1\n"
+            "name: recovery pass\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 60 }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: 1900 } }\n"
+            "    timeout_ms: 600\n"
+        )
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            prep = runner.prepare(timeout=scaled(30.0))
+            self.assertEqual(prep["status"]["launcher_state"], "ready")
+
+            with runner.start(
+                allow_scenarios=True,
+                start_paused=True,
+                speed="max",
+                timeout=scaled(60.0),
+            ) as run:
+                with run.control(timeout=scaled(10.0)) as c:
+                    c.sim.wait_paused(timeout=scaled(30.0))
+
+                    # Refused during pre-start hold (before step 0).
+                    with self.assertRaises(ServeError) as hold_ctx:
+                        run.run_scenario(yaml=passing_yaml, timeout=scaled(30.0))
+                    self.assertEqual(hold_ctx.exception.reason, "not-set-up")
+
+                    # Enter Free-run (Phase::Running) and verify manual write works.
+                    c.sim.resume()
+                    run.wait_for_event("phase", phase="running", timeout=scaled(30.0))
+                    seq = c.write({"Engine": {"engine.throttle": 30.0}})
+                    c.wait(seq, timeout=scaled(30.0))
+
+                    # Invalid scenario YAML is rejected cleanly without locking Free-run.
+                    with self.assertRaises(ServeError) as bad_ctx:
+                        run.run_scenario(yaml="not: [valid", timeout=scaled(30.0))
+                    self.assertEqual(bad_ctx.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+
+                    # Scenario #1: file + case + params override.
+                    res1 = run.run_scenario(
+                        scenario=scn_file.as_posix(),
+                        case="mid",
+                        params={"throttle": 50, "min_speed": 1700},
+                        wait=True,
+                        timeout=scaled(60.0),
+                    )
+                    self.assertEqual(res1["event"], "scenario_result")
+                    self.assertEqual(res1["scenario_id"], 1)
+                    self.assertEqual(res1["scenario"]["status"], "passed", res1)
+                    self.assertEqual(res1["scenario"]["case"], "mid")
+                    self.assertGreater(res1["scenario"]["start_ms"], 0)
+                    params1 = {p["name"]: p["value"] for p in res1["scenario"]["params"]}
+                    self.assertEqual(params1["throttle"], 50)
+                    self.assertEqual(params1["min_speed"], 1700)
+
+                    # Back in Free-run: state unlocks writes and Control.write() succeeds.
+                    state1 = run.wait_for_event("state", after=res1, scenario=False, timeout=scaled(30.0))
+                    self.assertTrue(state1["allowed"]["write"]["ok"], state1)
+                    seq = c.write({"Engine": {"engine.throttle": 10.0}})
+                    c.wait(seq, timeout=scaled(30.0))
+                    c.sim.pause()
+                    c.sim.wait_paused(timeout=scaled(30.0))
+                    c.sim.step(ms(20))
+                    c.sim.wait_paused(timeout=scaled(30.0))
+                    vals = c.values("Engine")
+                    self.assertIsNotNone(vals)
+                    assert vals is not None
+                    self.assertAlmostEqual(vals.values["engine.throttle"], 10.0, places=3)
+
+                    # Scenario #2: start inline ramp (without from:) while paused so we can deterministically
+                    # test Control.write() lock (scenario-running) and duplicate run_scenario (scenario-busy).
+                    start2 = run.run_scenario(yaml=ramp_yaml, wait=False, timeout=scaled(30.0))
+                    self.assertEqual(start2["event"], "scenario_start")
+                    self.assertEqual(start2["scenario_id"], 2)
+
+                    with self.assertRaises(ControlError) as write_lock_ctx:
+                        c.write({"Engine": {"engine.throttle": 90.0}})
+                    self.assertEqual(write_lock_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(write_lock_ctx.exception.reason, "scenario-running")
+
+                    with self.assertRaises(ServeError) as busy_ctx:
+                        run.run_scenario(yaml=passing_yaml, timeout=scaled(30.0))
+                    self.assertEqual(busy_ctx.exception.reason, REASON_SCENARIO_BUSY)
+
+                    c.sim.resume()
+                    res2 = run.wait_scenario(start2["scenario_id"], timeout=scaled(60.0))
+                    self.assertEqual(res2["scenario_id"], 2)
+                    self.assertEqual(res2["scenario"]["status"], "passed", res2)
+
+                    # Scenario #3: failed scenario returns to Free-run without stopping the simulation.
+                    res3 = run.run_scenario(yaml=failing_yaml, wait=True, timeout=scaled(60.0))
+                    self.assertEqual(res3["scenario_id"], 3)
+                    self.assertEqual(res3["scenario"]["status"], "failed", res3)
+
+                    state3 = run.wait_for_event("state", after=res3, scenario=False, timeout=scaled(30.0))
+                    self.assertTrue(state3["allowed"]["write"]["ok"], state3)
+                    seq = c.write({"Engine": {"engine.throttle": 35.0}})
+                    c.wait(seq, timeout=scaled(30.0))
+
+                    # Scenario #4: subsequent scenario passes cleanly after a failure.
+                    res4 = run.run_scenario(yaml=passing_yaml, wait=True, timeout=scaled(60.0))
+                    self.assertEqual(res4["scenario_id"], 4)
+                    self.assertEqual(res4["scenario"]["status"], "passed", res4)
+
+                    c.sim.stop()
+
+                final = run.wait(timeout=scaled(120.0))
+                self.assertEqual(final["result"], "failed", final)
+                self.assertFalse(final["ok"])
+                self.assertEqual(len(final["scenarios"]), 4)
+                self.assertEqual(
+                    [entry["scenario"]["status"] for entry in final["scenarios"]],
+                    ["passed", "passed", "failed", "passed"],
+                )
+                self.assertFalse(run.launcher_ends)
+                self.assertEqual(run.status["launcher_state"], "ready")
+
+            # A subsequent run without allow_scenarios refuses run_scenario with scenarios-not-allowed.
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_disallowed:
+                with run_disallowed.control(timeout=scaled(10.0)) as c2:
+                    c2.sim.wait_paused(timeout=scaled(30.0))
+                    c2.sim.step(ms(20))
+                    c2.sim.wait_paused(timeout=scaled(30.0))
+                    with self.assertRaises(ServeError) as na_ctx:
+                        run_disallowed.run_scenario(yaml=passing_yaml, timeout=scaled(30.0))
+                    self.assertEqual(na_ctx.exception.reason, REASON_SCENARIOS_NOT_ALLOWED)
+                    c2.sim.stop()
+                res_disallowed = run_disallowed.wait(timeout=scaled(120.0))
+                self.assertEqual(res_disallowed["result"], "stopped")
+                self.assertNotIn("scenarios", res_disallowed)
+
+    def test_dynamic_scenario_oversized_inline_yaml_spillover_and_files_beside(self) -> None:
+        cfg = _config("serve_dynamic_spillover")
+        tpl_dir = SCRATCH / "dyn_spill_templates"
+        tpl_dir.mkdir(parents=True, exist_ok=True)
+        (tpl_dir / "pulse.yaml").write_text(
+            "vehicle_sil_scenario_template: 1\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 55 }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: 1700 } }\n"
+            "    timeout_ms: 600\n",
+            encoding="utf-8",
+        )
+        big_comment = "# " + ("p" * 70000) + "\n"
+        big_yaml = (
+            "vehicle_sil_scenario: 1\n"
+            "name: oversized inline spillover\n"
+            + big_comment
+            + "steps:\n"
+            "  - template: dyn_spill_templates/pulse.yaml\n"
+        )
+
+        before_tmp = set(glob.glob(os.path.join(tempfile.gettempdir(), "vehicle-sil-serve-scenario-*.yaml")))
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(allow_scenarios=True, start_paused=True, speed="max", timeout=scaled(60.0)) as run:
+                with run.control(timeout=scaled(10.0)) as c:
+                    c.sim.wait_paused(timeout=scaled(30.0))
+                    c.sim.resume()
+                    run.wait_for_event("phase", phase="running", timeout=scaled(30.0))
+                    with self.assertRaises(ValueError):
+                        run.run_scenario(yaml=big_yaml, id=-1, timeout=scaled(10.0))
+                    with self.assertRaises(ValueError):
+                        run.run_scenario(yaml=big_yaml, id=(1 << 53) + 1, timeout=scaled(10.0))
+                    with self.assertRaises(ValueError):
+                        run.run_scenario(yaml=big_yaml, timeout=float("nan"))
+                    with self.assertRaises(ValueError):
+                        run.wait_scenario(timeout=float("nan"))
+                    res = run.run_scenario(yaml=big_yaml, wait=True, timeout=scaled(60.0))
+                    self.assertEqual(res["scenario_id"], 1)
+                    self.assertEqual(res["scenario"]["status"], "passed", res)
+                    c.sim.stop()
+                final = run.wait(timeout=scaled(120.0))
+                self.assertEqual(final["result"], "stopped", final)
+                self.assertTrue(final["ok"])
+                self.assertEqual(len(final["scenarios"]), 1)
+        after_tmp = set(glob.glob(os.path.join(tempfile.gettempdir(), "vehicle-sil-serve-scenario-*.yaml")))
+        self.assertEqual(after_tmp - before_tmp, set())
 
     def test_run_handle_and_launch_timeline_and_control_symmetry(self) -> None:
         cfg = _config("serve_timeline_symmetry")

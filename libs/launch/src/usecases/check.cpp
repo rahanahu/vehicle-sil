@@ -795,7 +795,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             return usage;
         }
     }
-    else
+    else if (!intent.allow_scenarios)
     {
         std::vector<std::string> unused;
         for (const config::ParamValue& param : intent.params)

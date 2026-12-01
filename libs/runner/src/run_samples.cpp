@@ -7,8 +7,8 @@
 
 namespace vehicle_sil::runner::detail {
 
-RunSamples::RunSamples(std::vector<std::string> names, TrafficPlan plan) :
-  names_(std::move(names)), plan_(std::move(plan)), kept_(names_.size())
+RunSamples::RunSamples(std::vector<std::string> names, TrafficPlan plan, bool keep_history) :
+  names_(std::move(names)), plan_(std::move(plan)), keep_history_(keep_history), kept_(names_.size())
 {
 }
 
@@ -41,11 +41,29 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             kept.incarnation = incarnation;
             ++kept.incarnations;
             kept.latest.clear();
+            kept.prev.reset();
+            kept.curr.reset();
         }
         kept.latest.put(sample, controller, step_);
+        if (keep_history_ && sample)
+        {
+            if (kept.curr && sample->time == kept.curr->time)
+            {
+                kept.curr = sample;
+            }
+            else if (!kept.curr || sample->time > kept.curr->time)
+            {
+                kept.prev = std::move(kept.curr);
+                kept.curr = sample;
+            }
+        }
         if (!scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
         {
-            queue_.emplace_back(i, sample);
+            scenario_queue_.emplace_back(i, sample);
+        }
+        if (!recorder_.empty() && !recorder_[i].empty() && recorder_[i] == incarnation)
+        {
+            recorder_queue_.emplace_back(i, sample);
         }
     });
     if (tap_events)
@@ -86,16 +104,67 @@ void RunSamples::scenario_begins(std::vector<std::string> incarnations)
     incarnations.resize(names_.size());
     const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
-    queue_.clear();
+    scenario_queue_.clear();
+}
+
+std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenario_begins(
+    std::vector<std::string> incarnations, SimTime p)
+{
+    incarnations.resize(names_.size());
+    std::vector<std::shared_ptr<const control::Snapshot>> seeds(names_.size());
+    const std::lock_guard lock(mutex_);
+    scenario_ = std::move(incarnations);
+    scenario_queue_.clear();
+    for (std::size_t i = 0; i < names_.size(); ++i)
+    {
+        if (scenario_[i].empty())
+        {
+            continue;
+        }
+        const Kept& kept = kept_[i];
+        if (kept.incarnation != scenario_[i])
+        {
+            continue;
+        }
+        if (kept.curr)
+        {
+            if (kept.curr->time < p)
+            {
+                seeds[i] = kept.curr;
+            }
+            else
+            {
+                scenario_queue_.emplace_back(i, kept.curr);
+                if (kept.prev && kept.prev->time < p)
+                {
+                    seeds[i] = kept.prev;
+                }
+            }
+        }
+    }
+    return seeds;
 }
 
 void RunSamples::scenario_ends()
 {
     const std::lock_guard lock(mutex_);
     scenario_.clear();
-    queue_.clear();
-    events_recording_ = false;
-    event_queue_.clear();
+    scenario_queue_.clear();
+}
+
+void RunSamples::recording_begins(std::vector<std::string> incarnations)
+{
+    incarnations.resize(names_.size());
+    const std::lock_guard lock(mutex_);
+    recorder_ = std::move(incarnations);
+    recorder_queue_.clear();
+}
+
+void RunSamples::recording_ends()
+{
+    const std::lock_guard lock(mutex_);
+    recorder_.clear();
+    recorder_queue_.clear();
 }
 
 void RunSamples::events_begins()
@@ -116,16 +185,24 @@ std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> Ru
 {
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
     const std::lock_guard lock(mutex_);
-    taken.swap(queue_);
+    taken.swap(scenario_queue_);
     return taken;
 }
 
-std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take_and_end()
+std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take_recorded()
 {
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
     const std::lock_guard lock(mutex_);
-    taken.swap(queue_);
-    scenario_.clear();
+    taken.swap(recorder_queue_);
+    return taken;
+}
+
+std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take_recorded_and_end()
+{
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
+    const std::lock_guard lock(mutex_);
+    taken.swap(recorder_queue_);
+    recorder_.clear();
     return taken;
 }
 

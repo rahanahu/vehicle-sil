@@ -1450,6 +1450,11 @@ REQUEST_SAMPLES = [
     ("record_can int", "{" + R + ', "record_can": 1}', "invalid"),
     ("record_can string", "{" + R + ', "record_can": "true"}', "invalid"),
     ("record_can null", "{" + R + ', "record_can": null}', "invalid"),
+    ("allow_scenarios true", "{" + R + ', "allow_scenarios": true}', "valid"),
+    ("allow_scenarios false", "{" + R + ', "allow_scenarios": false}', "valid"),
+    ("allow_scenarios int", "{" + R + ', "allow_scenarios": 1}', "invalid"),
+    ("allow_scenarios string", "{" + R + ', "allow_scenarios": "true"}', "invalid"),
+    ("allow_scenarios null", "{" + R + ', "allow_scenarios": null}', "invalid"),
 ]
 
 

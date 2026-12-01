@@ -56,8 +56,14 @@ RunResult RunReport::result() const
     {
         return RunResult::Failed;
     }
-    if (run->end.simulation == runner::SimulationEnd::ReachedStopAt && run->scenario.result &&
-        run->scenario.result->status == scenario::ScenarioStatus::Incomplete)
+    const bool dynamic_incomplete =
+        std::any_of(run->scenario.dynamic_results.begin(), run->scenario.dynamic_results.end(),
+                    [](const runner::DynamicScenarioResult& d) {
+                        return d.result.status == scenario::ScenarioStatus::Incomplete;
+                    });
+    if (run->end.simulation == runner::SimulationEnd::ReachedStopAt &&
+        ((run->scenario.result && run->scenario.result->status == scenario::ScenarioStatus::Incomplete) ||
+         dynamic_incomplete))
     {
         return RunResult::Incomplete;
     }
@@ -65,7 +71,9 @@ RunResult RunReport::result() const
     {
         // A scenario that did not pass and did not fail has no verdict: it did not begin, or the
         // stop came before its end.
-        const bool cutShort = run->scenario.result && run->scenario.result->status != scenario::ScenarioStatus::Passed;
+        const bool cutShort =
+            (run->scenario.result && run->scenario.result->status != scenario::ScenarioStatus::Passed) ||
+            dynamic_incomplete;
         return cutShort ? RunResult::Incomplete : RunResult::Stopped;
     }
     return RunResult::Passed;

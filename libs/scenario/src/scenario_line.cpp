@@ -135,7 +135,8 @@ std::optional<double> Line::number(SimTime t) const
 control::Value Line::written(double number, SimTime t) const
 {
     // (Nothing is added without an overlay: not even a zero, which would turn -0 into 0.)
-    return value_of_type(overlay_ ? number + overlay_->value(t - SimTime{}, 0.0) : number, type_);
+    const SimDuration rel = t > origin_ ? (t - origin_) : SimDuration::zero();
+    return value_of_type(overlay_ ? number + overlay_->value(rel, 0.0) : number, type_);
 }
 
 control::Value Line::written(const control::Value& value, SimTime t) const

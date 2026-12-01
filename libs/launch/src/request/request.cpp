@@ -80,7 +80,7 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     // The params of a request file wait for a run with a scenario: one file serves runs with and without.
     const bool typed = std::any_of(intent.params.begin(), intent.params.end(),
                                    [](const config::ParamValue& p) { return p.source != config::ParamSource::RequestFile; });
-    if (command != RequestCommand::Test && typed && !intent.scenario)
+    if (command != RequestCommand::Test && typed && !intent.scenario && !intent.allow_scenarios)
     {
         out.push_back(usage("--param sets a parameter of a scenario: give --scenario <file> too, or leave --param out"));
     }
@@ -139,6 +139,30 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
         const std::string can_opt = origin.named("record_can", "--record-can", "record_can");
         out.push_back(usage("test does not accept " + can_opt +
                             ": run one simulation with vehicle_sil_launch run --record-can"));
+    }
+    if (intent.allow_scenarios)
+    {
+        const std::string allow_opt = origin.named("allow_scenarios", "--allow-scenarios", "allow_scenarios");
+        if (command == RequestCommand::Test)
+        {
+            out.push_back(usage("test does not accept " + allow_opt +
+                                ": test runs static scenarios non-interactively; run one simulation with "
+                                "vehicle_sil_launch run --stdin-commands --allow-scenarios or serve"));
+        }
+        else
+        {
+            if (intent.scenario)
+            {
+                out.push_back(usage(allow_opt + " cannot be used with " + scenario +
+                                    ": use either a static scenario or dynamic scenarios submitted during a free-run"));
+            }
+            if (command == RequestCommand::Run && !host.stdin_commands)
+            {
+                out.push_back(usage(allow_opt +
+                                    " requires --stdin-commands (or vehicle_sil_launch serve): dynamic scenarios are "
+                                    "submitted via run_scenario commands on standard input"));
+            }
+        }
     }
     if (intent.record_after_fail_ms)
     {
@@ -351,6 +375,11 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
     {
         intent.record_can = true;
         origin.fields.emplace_back("record_can");
+    }
+    if (!overrides.allow_scenarios && !given.allow_scenarios && written.allow_scenarios)
+    {
+        intent.allow_scenarios = true;
+        origin.fields.emplace_back("allow_scenarios");
     }
     bool params = false;
     for (const config::ParamValue& param : written.params)

@@ -74,7 +74,7 @@ struct LineMotion
 class Line
 {
 public:
-    explicit Line(control::ValueType type) : type_(type) {}
+    explicit Line(control::ValueType type, SimTime origin = SimTime{}) : type_(type), origin_(origin) {}
 
     /// A set at `t`: the line stands at `value` from there.
     void set(SimTime t, control::Value value);
@@ -122,6 +122,7 @@ public:
 
 private:
     control::ValueType type_;
+    SimTime origin_{};
     std::optional<control::Value> base_{};
     std::optional<SimTime> placed_{};
     std::optional<LineMotion> motion_{};

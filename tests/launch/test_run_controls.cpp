@@ -283,30 +283,40 @@ TEST_CASE(a_run_refuses_controls_made_for_another_request)
     // control server's clients write while it plays.
     vehicle_sil::runner::RunControls plain(stops);
     const std::string text = run(scenario, plain);
-    CHECK(text.find("made with start_paused false and scenario false") != std::string::npos);
-    CHECK(text.find("the request has start_paused false and scenario true") != std::string::npos);
+    CHECK(text.find("made with start_paused false, scenario false and allow_scenarios false") != std::string::npos);
+    CHECK(text.find("the request has start_paused false, scenario true and allow_scenarios false") != std::string::npos);
     CHECK(text.find("RunIntent::scenario.has_value()") != std::string::npos);
     CHECK(text.find("client must not write") != std::string::npos);
     CHECK(text.find("--start-paused") == std::string::npos);
     CHECK(text.ends_with(", or leave `controls` null."));
     const std::string held_text = run(paused, plain);
-    CHECK(held_text.find("the request has start_paused true and scenario false") != std::string::npos);
+    CHECK(held_text.find("the request has start_paused true, scenario false and allow_scenarios false") != std::string::npos);
     CHECK(held_text.find("only a run with --start-paused takes a step") != std::string::npos);
     CHECK(held_text.find("client must not write") == std::string::npos);
     // With a control server of the run's own the run needs the caller's controls: leaving them
     // null is no way out then.
     RunRequest served = scenario;
     served.host.control = vehicle_sil::launch::ControlHost{};
-    CHECK(run(served, plain).ends_with("RunIntent::scenario.has_value()."));
+    CHECK(run(served, plain).ends_with("RunIntent::allow_scenarios."));
     CHECK(run(plain_request, plain).empty());
     vehicle_sil::runner::RunControls playing(stops, false, vehicle_sil::runner::RunControls::Observers{}, true);
-    CHECK(playing.scenario() && !playing.start_paused());
+    CHECK(playing.scenario() && !playing.start_paused() && !playing.allow_scenarios());
     CHECK(run(scenario, playing).empty());
-    CHECK(run(plain_request, playing).find("made with start_paused false and scenario true") != std::string::npos);
+    CHECK(run(plain_request, playing).find("made with start_paused false, scenario true and allow_scenarios false") != std::string::npos);
     vehicle_sil::runner::RunControls held(stops, true);
     CHECK(held.start_paused() && !held.scenario());
     CHECK(run(paused, held).empty());
     CHECK(!run(plain_request, held).empty());
+    // Dynamic scenarios mismatch is also refused.
+    RunRequest dyn_req = request_of("no-such-directory/sim.yaml");
+    dyn_req.intent.allow_scenarios = true;
+    const std::string dyn_text = run(dyn_req, plain);
+    CHECK(dyn_text.find("allow_scenarios true") != std::string::npos);
+    CHECK(dyn_text.find("allow_scenarios: true") != std::string::npos);
+    vehicle_sil::runner::RunControls dyn_controls(stops, false, vehicle_sil::runner::RunControls::Observers{}, false, true);
+    CHECK(dyn_controls.allow_scenarios() && !dyn_controls.scenario());
+    CHECK(run(dyn_req, dyn_controls).empty());
+    CHECK(!run(plain_request, dyn_controls).empty());
 }
 
 TEST_CASE(a_run_refuses_controls_that_say_otherwise_of_its_control_server)

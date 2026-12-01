@@ -69,6 +69,14 @@
 - シナリオが失敗した、`incomplete` で終わった、`stop_at_ms` に達した、または同時に停止要求が来た場合は、引き継ぎは起きません（`handed_over` は `false` のまま、書き込みは拒否され、実行は通常どおり終わります）。
 - 検証ルール: `--after-scenario pause`（`"after_scenario": "pause"`）にはシナリオが必須であり、`stop_at_ms`（`--stop-at-ms`）と併用できず、`test` では拒否され、`run` では `--stdin-commands` か `--control` が必須です。また、外につながる実行では `--time-policy realtime` で `outside-real-time` により拒否され、`--time-policy free` では注記 `outside-not-real-time` を出します。`--request` ファイルの `"after_scenario": "pause"` を上書きして無効にするには `--after-scenario stop` を渡します。
 
+### 動的シナリオを許可した実行（`--allow-scenarios`）
+
+`--allow-scenarios`（または `--request` ファイル・`serve` `intent` の `"allow_scenarios": true`）を指定すると、自由実行の `phase: "running"` 中に標準入力の `{"command":"run_scenario",...}` コマンドでシナリオを動的に実行できます（feature `dynamic-scenarios`）。
+
+- **排他・必須条件**: `--scenario` / `"scenario"`（および `--case`、`--after-scenario pause`、`--record-after-fail-ms`）と併用できません。`run` では `--stdin-commands` が必須です（`serve [--once]` は常に標準入力を読みます）。`test` では拒否されます（CLI の `--allow-scenarios` および `--request` の `"allow_scenarios": true`）。`--scenario` なしで `--param` を指定でき、動的シナリオの実行単位の既定パラメーターとして使われます。
+- **実行時の効果**: `describe: true` で有効かつ ECU ステップを持ち `sample-every-step` に対応する全 participant に `--sample-every-step` を渡します（明示された `time_step_ms` は上書きしません）。動的シナリオは `--timeline` には記録されません。
+- **ライフサイクルと集約**: 動的シナリオの実行中は Control Server の `Write` / `ForgetPeer` が `scenario-running` で拒否され、`scenario_result` 出力時に自動解放されて（成功・失敗・`not-observed` を問わず）自由実行を続けます。失敗または未完了の動的シナリオの指摘は `[scenario #<id>] ` を先頭に付けて `findings[]` に入り、各結果は `result.scenarios[]` に記録されます。動的シナリオに失敗・エラーが 1 つでもあれば実行結果は `"failed"`（終了コード 1）、エラーがなく通常の停止または `stop_at_ms` 到達で実行中の動的シナリオが未完了に終わった場合は `"incomplete"`（終了コード 5）になります。
+
 ## 中断する条件とタイムアウト
 
 ### 始まる前
@@ -680,9 +688,10 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `vehicle_sil_run_request` | `1`（必須） | |
 | `$schema` | エディターのための、スキーマのパスか URL です。ランチャーは読み飛ばします。 | |
 | `variant` | 文字列 | `--variant` |
-| `params` | パラメーターの名前から値（数、`true`・`false`、文字列）への対応。シナリオを実行するときだけ使います。 | `--param` |
+| `params` | パラメーターの名前から値（数、`true`・`false`、文字列）への対応。静的または動的シナリオを実行するときに使います。 | `--param` |
 | `scenario` | シナリオのファイルのパス。相対パスは、設定ファイルのディレクトリから読みます。 | `--scenario` |
 | `case` | 照合・実行するシナリオの名前付きケース（`cases:` の名前）。`scenario` が必須です。 | `--case` |
+| `allow_scenarios` | `true` または `false`（既定 `false`）。自由実行中に標準入力の `run_scenario` コマンドを受け付けます。`scenario` とは併用できず、`run` では `--stdin-commands` が必須です。 | `--allow-scenarios[=true\|false]` |
 | `disable` | participant の名前の一覧 | `--disable` |
 | `enable` | participant の名前の一覧 | `--enable` |
 | `manual` | participant の名前の一覧 | `--manual` |
@@ -706,7 +715,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | キー | 同じものを引数でも指定したとき |
 |---|---|
 | `variant`、`scenario`、`case`、`speed`、`time_policy`、`stop_at_ms`、`after_scenario`、`record_after_fail_ms` | 引数が、ファイルの値を置き換えます（例: `--after-scenario stop` は `"after_scenario": "pause"` を上書きし、`--time-policy realtime` は `"time_policy": "free"` を上書きします）。 |
-| `start_paused`、`strict`、`record_events`、`record_can` | 双方向に上書きします。`--<flag>` または `--<flag>=true` で有効に、`--<flag>=false` で要求ファイルが `true` でも無効にできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`）。 |
+| `start_paused`、`strict`、`record_events`、`record_can`、`allow_scenarios` | 双方向に上書きします。`--<flag>` または `--<flag>=true` で有効に、`--<flag>=false` で要求ファイルが `true` でも無効にできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`、`--allow-scenarios=false`）。 |
 | `connect` | ネットワークごとです。`--connect <network>=<target>` はそのネットワークのファイルの先を置き換え、`--connect <network>=none` はこの実行だけ外します。ファイルのほかのネットワークは残ります。 |
 | `params` | 名前ごとです。`--param <name>=<value>` は、そのパラメーターのファイルの値を置き換えます。ほかは残り、照合の JSON の `from` は `request_file` です。 |
 | `disable`、`enable`、`manual` | ファイルの名前と引数の名前を合わせます。同じ名前で食い違うとき（ファイルの `disable` と `--enable`、ファイルの `enable` や `manual` と `--disable`、ファイルの `disable` と `--manual`）は、引数が勝ちます。 |
@@ -1163,8 +1172,8 @@ passed: 0 errors, 1 warning, 1 note
 
 | `end` | 終わった理由 | `result` |
 |---|---|---|
-| `"completed"` | 決めた終わりに達した。`stop_at_ms`、participant がシミュレーションを終えた、シナリオが終わった | `"passed"`。要求した停止時刻でシナリオが途中終了した場合は `"incomplete"`、エラーがあれば `"failed"` |
-| `"stopped"` | コマンド（`{"command":"stop"}`、Control API の `Stop`）でシミュレーションの終わりより前に止めた。または、終わりの後の `{"command":"stop"}` が必須の participant の終わりを打ち切った | `"stopped"`。シナリオが最後まで進まなかったときは `"incomplete"`。エラーがあれば `"failed"` |
+| `"completed"` | 決めた終わりに達した。`stop_at_ms`、participant がシミュレーションを終えた、シナリオが終わった | `"passed"`。要求した停止時刻で静的シナリオまたは実行中の動的シナリオが途中終了した場合は `"incomplete"`、エラー（失敗した動的シナリオを含む）があれば `"failed"` |
+| `"stopped"` | コマンド（`{"command":"stop"}`、Control API の `Stop`）でシミュレーションの終わりより前に止めた。または、終わりの後の `{"command":"stop"}` が必須の participant の終わりを打ち切った | `"stopped"`。静的シナリオまたは実行中の動的シナリオが最後まで進まなかったときは `"incomplete"`。エラーがあれば `"failed"` |
 | `"interrupted"` | シグナルやコンソールのイベント、標準入力の終わり、閉じた標準出力。シミュレーションの終わりより前か、participant が自分で終わるのを待つ間に来たもの | `"interrupted"` |
 | `"failed"` | 始められなかった、または続けられなかった。participant やブリッジの失敗、`--timeout-ms`、participant がそろわなかった | `"failed"` |
 | `"setup_failed"` | registry や controller を用意できない | `"setup_failed"` |
@@ -1208,6 +1217,7 @@ passed: 0 errors, 1 warning, 1 note
 | `findings[]` | 実行の指摘（照合の `findings[]` と同じ形） |
 | `check` | 照合の結果。`check --json` のオブジェクトから `participants` と `networks` を除いたもの（下を参照） |
 | `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
+| `scenarios[]` | `--allow-scenarios`（`allow_scenarios: true`）のときだけ。動的シナリオ結果の配列（`{ "scenario_id", "scenario" }`。`scenario` は `"status"` の直後に `"start_ms"` を含み、インライン `yaml` の `"file"` は `"<inline>"`。未実行なら空配列 `[]`） |
 | `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
 | `end_detail` | 任意（参加者の失敗・コントローラーの失敗理由・`--timeout-ms` 超過のいずれかを伴う異常終了時のみ出力し、正常終了時は省略）: `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }`（`timeout_ms` は `timed_out` が `true` のときのみ設定値、該当しない項目は `null`） |
 
@@ -1984,8 +1994,8 @@ vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # 1 つ�
 | `--variant <名前>` | 一致する機種だけを設定ファイル順で実行します（繰り返せます。`--request` の `variant` を上書きします）。 |
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。ケースなしシナリオをスキップし、どのシナリオにも `<名前>` がなければ引数のエラー）。 |
 | `--param <名前>=<値>` | そのパラメーターを宣言しているか使っているシナリオにだけ適用します（`--request` の `params` を名前単位で上書きします）。 |
-| `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
-| `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--after-scenario` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
+| `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`allow_scenarios: false`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、`allow_scenarios: true`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
+| `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--after-scenario`、`--allow-scenarios` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
 | `--scenario`、`--scenarios` | 引数のエラーです（シナリオは `<config>` の後ろに位置引数で渡します）。 |
 
 CLI の `--param` の名前がどのシナリオにもなければ、引数のエラーです（何も実行しません）。打ち間違いを黙って無視しないためです。`--request` 由来の未使用パラメーターは失敗させず注記 `request-params-unused` を出力します。
@@ -2134,7 +2144,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 ```
 
 - `serve` は常に標準出力に NDJSON イベントを書き、標準入力からコマンドを読みます（[simulation-events.md](simulation-events.md#常駐ランチャーserve) の「常駐ランチャー（`serve`）」）。`--events`、`--stdin-commands`、`--file-only` の指定は使い方の誤りです。
-- 実行ごとのオプション（`--scenario`、`--case`、`--variant`、`--param`、`--after-scenario`、`--speed`、`--strict`、`--start-paused`、`--stop-at-ms`、`--disable`、`--enable`、`--manual`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--connect`、`--time-policy`、`--request`、`--timeline`）はコマンドラインで受け付けません。各 `{"command":"run"}` コマンドの `"request"` ファイルまたはインライン `"intent"` オブジェクト（および `"timeline"` パス）で指定します。
+- 実行ごとのオプション（`--scenario`、`--case`、`--variant`、`--param`、`--after-scenario`、`--allow-scenarios`、`--speed`、`--strict`、`--start-paused`、`--stop-at-ms`、`--disable`、`--enable`、`--manual`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--connect`、`--time-policy`、`--request`、`--timeline`）はコマンドラインで受け付けません。各 `{"command":"run"}` コマンドの `"request"` ファイルまたはインライン `"intent"` オブジェクト（および `"timeline"` パス）で指定します。`"allow_scenarios": true` で始めた実行は、実行中に `{"command":"run_scenario",...}` も受け付けます。
 - `{"command":"prepare"}` は束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"`、`"disable"`、`"enable"`、`"manual"` 配列を指定可能）`prepare` を返し、`{"command":"status"}` は `status` を返します。
 - `--log-dir <dir>` を指定すると、実行ごとの participant ログを `<dir>/<Run ID>/` に書きます。
 - `--control-credentials <file>` は実行ごとに読み直すため、呼び出し側は実行ごとにトークンを差し替えられます。

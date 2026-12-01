@@ -139,7 +139,12 @@ constexpr std::array<Rule, 11> kRules{{
          return q.entry == Entry::ControlServer && q.situation.scenario && !q.situation.handed_over &&
                 q.is(Operation::Write);
      },
-     [](const Query&) {
+     [](const Query& q) {
+         if (q.situation.dynamic_scenario_running)
+         {
+             return std::string(
+                 "variables cannot be written while a scenario is running: wait for scenario_result before writing");
+         }
          return std::string(
              "this run plays a scenario, and until it ends only the scenario writes variables, so that the same "
              "scenario always gives the same result; a client can read values, pause, step and change the speed "

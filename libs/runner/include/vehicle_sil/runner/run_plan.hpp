@@ -86,6 +86,8 @@ struct RunChoices
     bool record_events = false;
     /// Opt-in virtual-timestamped CAN frame recording (RunIntent::record_can).
     bool record_can = false;
+    /// Opt-in dynamic scenario execution (RunIntent::allow_scenarios).
+    bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunIntent::record_can when RunLent::events is present).
     bool live_can = false;
 };
@@ -157,6 +159,8 @@ struct RunPlan
     bool record_events = false;
     /// Opt-in virtual-timestamped CAN frame recording (RunChoices::record_can).
     bool record_can = false;
+    /// Opt-in dynamic scenario execution (RunChoices::allow_scenarios).
+    bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunChoices::live_can).
     bool live_can = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.

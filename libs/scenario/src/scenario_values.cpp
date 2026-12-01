@@ -415,13 +415,22 @@ bool Reader::writable(std::size_t variable, std::size_t line, const std::optiona
                        "ECU's inputs instead");
         return false;
     }
-    if (info.causality == control::Causality::Parameter && (over_time != nullptr || !time || *time != 0))
+    if (info.causality == control::Causality::Parameter)
     {
-        error("scenario-not-writable", line,
-              v.text + " is a parameter: it can be written only before the first step, that is with set in a step at "
-                       "0 (at_ms: 0, or the first steps without a time)" +
-                  (over_time != nullptr ? std::string(", not with ") + over_time : time ? ", not at " + std::to_string(*time) + " ms" : std::string(", not after a step that waits")));
-        return false;
+        if (context_.dynamic)
+        {
+            error("scenario-not-writable", line,
+                  v.text + " is a parameter: parameter variables cannot be written in a dynamic scenario because step 0 has already passed");
+            return false;
+        }
+        if (over_time != nullptr || !time || *time != 0)
+        {
+            error("scenario-not-writable", line,
+                  v.text + " is a parameter: it can be written only before the first step, that is with set in a step at "
+                           "0 (at_ms: 0, or the first steps without a time)" +
+                      (over_time != nullptr ? std::string(", not with ") + over_time : time ? ", not at " + std::to_string(*time) + " ms" : std::string(", not after a step that waits")));
+            return false;
+        }
     }
     return true;
 }

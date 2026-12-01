@@ -41,6 +41,9 @@ REASON_BUSY: str = "busy"
 REASON_NOT_PREPARED: str = "not-prepared"
 REASON_CONTAMINATED: str = "contaminated"
 REASON_TRACE_ENABLED: str = "trace-enabled"
+REASON_SCENARIOS_NOT_ALLOWED: str = "scenarios-not-allowed"
+REASON_SCENARIO_BUSY: str = "scenario-busy"
+REASON_SCENARIO_CHECK_FAILED: str = "scenario-check-failed"
 
 
 class InvalidRequest(ValueError):
@@ -172,6 +175,101 @@ def serve_prepare_command(
     return encode_ndjson(payload) + b"\n"
 
 
+def serve_run_scenario_payload(
+    *,
+    run_id: str | None = None,
+    command_id: int | None = None,
+    scenario: str | os.PathLike | None = None,
+    yaml: str | None = None,
+    case: str | None = None,
+    params: Mapping[str, Any] | None = None,
+    cli_params: Mapping[str, str] | None = None,
+    files_beside: str | os.PathLike | None = None,
+) -> dict[str, Any]:
+    """Builds the dict payload for an Events v4 `run_scenario` command."""
+    if (scenario is None) == (yaml is None):
+        raise ValueError("pass exactly one of scenario or yaml")
+    payload: dict[str, Any] = {"command": "run_scenario"}
+    if run_id is not None:
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        payload["run"] = run_id
+    if command_id is not None:
+        if isinstance(command_id, bool) or not isinstance(command_id, int):
+            raise TypeError("id must be an int")
+        if command_id < 0 or command_id > MAX_COMMAND_ID:
+            raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
+        payload["id"] = command_id
+    if scenario is not None:
+        scenario_path = os.fspath(scenario)
+        if not isinstance(scenario_path, str):
+            raise TypeError("scenario must be a str or PathLike[str]")
+        if not scenario_path:
+            raise ValueError("scenario must be a non-empty path")
+        payload["scenario"] = scenario_path
+    else:
+        assert yaml is not None
+        if not isinstance(yaml, str):
+            raise TypeError("yaml must be a str")
+        if not yaml:
+            raise ValueError("yaml must be a non-empty string")
+        payload["yaml"] = yaml
+    if case is not None:
+        if not isinstance(case, str):
+            raise TypeError("case must be a str")
+        if not case:
+            raise ValueError("case must be a non-empty string")
+        payload["case"] = case
+    if params is not None:
+        if not isinstance(params, Mapping):
+            raise TypeError("params must be a mapping")
+        payload["params"] = dict(params)
+    if cli_params is not None:
+        if not isinstance(cli_params, Mapping):
+            raise TypeError("cli_params must be a mapping")
+        cli_map: dict[str, str] = {}
+        for k, v in cli_params.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError("cli_params keys must be non-empty strings")
+            if not isinstance(v, str):
+                raise TypeError("cli_params values must be strings")
+            cli_map[k] = v
+        payload["cli_params"] = cli_map
+    if files_beside is not None:
+        beside_path = os.fspath(files_beside)
+        if not isinstance(beside_path, str):
+            raise TypeError("files_beside must be a str or PathLike[str]")
+        if not beside_path:
+            raise ValueError("files_beside must be a non-empty path")
+        payload["files_beside"] = beside_path
+    return payload
+
+
+def serve_run_scenario_command(
+    *,
+    run_id: str | None = None,
+    command_id: int | None = None,
+    scenario: str | os.PathLike | None = None,
+    yaml: str | None = None,
+    case: str | None = None,
+    params: Mapping[str, Any] | None = None,
+    cli_params: Mapping[str, str] | None = None,
+    files_beside: str | os.PathLike | None = None,
+) -> bytes:
+    """Builds the NDJSON `run_scenario` command written to `vehicle_sil_launch` stdin."""
+    payload = serve_run_scenario_payload(
+        run_id=run_id,
+        command_id=command_id,
+        scenario=scenario,
+        yaml=yaml,
+        case=case,
+        params=params,
+        cli_params=cli_params,
+        files_beside=files_beside,
+    )
+    return encode_ndjson(payload) + b"\n"
+
+
 def request_text(intent: Mapping[str, Any]) -> str:
     """The text of the request file for a validated run intent."""
     return json.dumps({REQUEST_VERSION_KEY: REQUEST_VERSION, **intent}, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
@@ -188,6 +286,28 @@ def write_request_file(intent: Mapping[str, Any], *, prefix: str = "vehicle-sil-
             "send the text as UTF-8",
         ) from None
     fd, name = tempfile.mkstemp(prefix=prefix, suffix=".json")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
+def write_scenario_file(yaml_text: str, *, prefix: str = "vehicle-sil-serve-scenario-") -> Path:
+    """A new temporary YAML scenario file readable by this user only."""
+    if not isinstance(yaml_text, str):
+        raise TypeError("yaml must be a str")
+    try:
+        data = yaml_text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidRequest(
+            "invalid-field",
+            "scenario YAML text is not valid Unicode (it has a lone surrogate such as \\ud800): "
+            "send the text as UTF-8",
+        ) from None
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix=".yaml")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)

@@ -142,6 +142,7 @@ RequestArgument read_request_argument(const cli::Args& args, const RequestEnv& e
     out.overrides.after_scenario = args.has("after-scenario");
     out.overrides.record_events = args.has_flag("record-events");
     out.overrides.record_can = args.has_flag("record-can");
+    out.overrides.allow_scenarios = args.has_flag("allow-scenarios");
     return out;
 }
 
@@ -284,6 +285,14 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     intent.strict = args.flag("strict");
     intent.record_events = args.flag("record-events");
     intent.record_can = args.flag("record-can");
+    if (command == launch::RequestCommand::Run)
+    {
+        host.stdin_commands = args.flag("stdin-commands");
+    }
+    if (!isTest)
+    {
+        intent.allow_scenarios = args.flag("allow-scenarios");
+    }
     intent.disable = args.all("disable");
     intent.enable = args.all("enable");
     intent.manual = args.all("manual");

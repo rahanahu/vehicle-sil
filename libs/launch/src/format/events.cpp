@@ -852,6 +852,56 @@ void EventStream::scenario_step(const scenario::ScenarioStepRun& step)
     emit("scenario_step", object([&](Writer& w) { detail::write_scenario_step_members(w, step); }));
 }
 
+void EventStream::dynamic_scenario_start(const runner::DynamicScenarioStart& start)
+{
+    emit("scenario_start", object([&](Writer& w) {
+             if (start.command_id)
+             {
+                 w.integer("id", *start.command_id);
+             }
+             else
+             {
+                 w.null("id");
+             }
+             w.integer("scenario_id", static_cast<std::int64_t>(start.scenario_id));
+             w.string("file", start.file);
+             optional_text(w, "name", start.name);
+             if (!start.case_name.empty())
+             {
+                 w.string("case", start.case_name);
+             }
+             w.integer("steps", static_cast<std::int64_t>(start.steps));
+             if (start.end_ms)
+             {
+                 w.integer("end_ms", *start.end_ms);
+             }
+             else
+             {
+                 w.null("end_ms");
+             }
+             if (!start.params.empty())
+             {
+                 detail::write_params_json(w, "params", start.params);
+             }
+         }));
+}
+
+void EventStream::dynamic_scenario_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step)
+{
+    emit("scenario_step", object([&](Writer& w) {
+             w.integer("scenario_id", static_cast<std::int64_t>(scenario_id));
+             detail::write_scenario_step_members(w, step);
+         }));
+}
+
+void EventStream::dynamic_scenario_result(std::uint64_t scenario_id, const scenario::ScenarioRun& result)
+{
+    emit("scenario_result", object([&](Writer& w) {
+             w.integer("scenario_id", static_cast<std::int64_t>(scenario_id));
+             detail::write_scenario_json(w, "scenario", result, /*include_start_ms=*/true);
+         }));
+}
+
 void EventStream::participant_not_started(const std::string& name, const std::string& message)
 {
     emit("participant", object([&](Writer& w) {

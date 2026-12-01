@@ -70,8 +70,12 @@ struct TimeCommands::State
     bool detached = false;
     /// How the simulation ended (detach()); set with `detached`, never after it.
     std::string end{};
-    /// The run plays a scenario (fixed).
+    /// The run plays a static scenario (fixed).
     bool scenario = false;
+    /// The run accepts dynamic scenarios via run_scenario (fixed).
+    bool allow_scenarios = false;
+    /// A dynamic scenario is currently executing (mutable under mutex).
+    bool dynamic_scenario_running = false;
     /// The scenario passed and handed over to manual control.
     bool handed_over = false;
     std::optional<std::int64_t> handed_over_at_ms{};
@@ -114,7 +118,15 @@ template <typename S> ControlSituation situation_of(const S& s)
     const ControlStage stage = s.detached ? ControlStage::Detached
                                : s.controller == nullptr ? ControlStage::SettingUp
                                                          : ControlStage::Attached;
-    ControlSituation out{stage, s.paused, s.scenario, s.time_locked, s.time_free, s.handed_over, std::nullopt, s.end};
+    ControlSituation out{stage,
+                         s.paused,
+                         s.scenario || s.dynamic_scenario_running,
+                         s.time_locked,
+                         s.time_free,
+                         s.handed_over,
+                         std::nullopt,
+                         s.end,
+                         s.dynamic_scenario_running};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
         const TimeState t = s.controller->time_state();
@@ -174,11 +186,13 @@ std::int64_t whole_steps(std::int64_t ms, std::int64_t step_ms)
 
 } // namespace
 
-TimeCommands::TimeCommands(bool start_paused, OnCommand on_command, bool scenario) : state_(std::make_unique<State>())
+TimeCommands::TimeCommands(bool start_paused, OnCommand on_command, bool scenario, bool allow_scenarios) :
+  state_(std::make_unique<State>())
 {
     state_->paused = start_paused;
     state_->on_command = std::move(on_command);
     state_->scenario = scenario;
+    state_->allow_scenarios = allow_scenarios;
 }
 
 TimeCommands::~TimeCommands() = default;
@@ -461,6 +475,84 @@ bool detail::TimeCommandsAccess::handover_from_scenario(
     }
     s.wait_signal->notify();
     return true;
+}
+
+detail::DynamicStateSnapshot detail::TimeCommandsAccess::inspect_for_dynamic(const TimeCommands& commands)
+{
+    const TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    DynamicStateSnapshot out;
+    out.detached = s.detached;
+    out.holding = s.holding;
+    out.end = s.end;
+    out.step_ms = s.step_ms;
+    if (!s.detached && s.controller != nullptr)
+    {
+        const TimeState t = s.controller->time_state();
+        out.current_sim_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
+    }
+    return out;
+}
+
+void detail::TimeCommandsAccess::record_refused_command(TimeCommands& commands, const Command& command,
+                                                        std::string_view source)
+{
+    TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    if (s.on_command)
+    {
+        s.on_command(command, source);
+    }
+}
+
+bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, const Command& accepted_cmd,
+                                                        std::string_view source,
+                                                        const std::function<void()>& on_accepted, Command& out_refused)
+{
+    TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    if (s.detached)
+    {
+        out_refused = accepted_cmd;
+        out_refused.accepted = false;
+        out_refused.pending = false;
+        out_refused.reason = reason::kNotRunning;
+        out_refused.message =
+            "the simulation is not running" +
+            (s.end.empty() ? std::string(" (it is over, or it did not start):") : ": " + s.end + ";") +
+            " run_scenario works while the simulation is running";
+        if (s.on_command)
+        {
+            s.on_command(out_refused, source);
+        }
+        return false;
+    }
+    if (s.on_command)
+    {
+        s.on_command(accepted_cmd, source);
+    }
+    s.dynamic_scenario_running = true;
+    tell(s);
+    if (on_accepted)
+    {
+        on_accepted();
+    }
+    return true;
+}
+
+void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result)
+{
+    TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    if (on_result)
+    {
+        on_result();
+    }
+    if (s.dynamic_scenario_running)
+    {
+        s.dynamic_scenario_running = false;
+        tell(s);
+    }
 }
 
 void TimeCommands::set_on_change(OnChange on_change)

@@ -89,6 +89,10 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
             throw std::invalid_argument("plan_run: record_after_fail requires a valid scenario");
         }
     }
+    if (choices.allow_scenarios && scenario != nullptr && scenario->scenario)
+    {
+        throw std::invalid_argument("plan_run: allow_scenarios cannot be combined with a static scenario");
+    }
     if (!choices.external_registry_uri.empty())
     {
         if (const std::string err = external_registry_uri_error(choices.external_registry_uri); !err.empty())
@@ -117,6 +121,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.record_after_fail = choices.record_after_fail;
     plan.record_events = choices.record_events;
     plan.record_can = choices.record_can;
+    plan.allow_scenarios = choices.allow_scenarios;
     plan.live_can = choices.live_can;
     for (const config::NetworkConfig& net : check.config->networks)
     {
@@ -131,6 +136,14 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
             choices.timeline.empty() ? std::span<const scenario::RecordedVariable>{}
                                      : std::span<const scenario::RecordedVariable>(plan.recorded_variables);
         const std::vector<bool> asked = scenario::sample_every_step_participants(check, *read, recordedForSampling);
+        for (std::size_t i = 0; i < asked.size(); ++i)
+        {
+            plan.members[i].sample_every_step = asked[i];
+        }
+    }
+    else if (plan.allow_scenarios)
+    {
+        const std::vector<bool> asked = scenario::sample_every_step_all_participants(check);
         for (std::size_t i = 0; i < asked.size(); ++i)
         {
             plan.members[i].sample_every_step = asked[i];
@@ -192,6 +205,7 @@ RunOutcome planned_outcome(const RunPlan& plan)
         outcome.scenario.result = scenario::scenario_not_run(*scenario);
         outcome.scenario.result->file = plan.scenario_check->file;
     }
+    outcome.scenario.allow_scenarios = plan.allow_scenarios;
     outcome.timing = plan.timing;
     if (plan.timeout)
     {

@@ -122,13 +122,13 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 
 ### シナリオの実行中
 
-シナリオの実行（`--scenario`）では、クライアントは、読む、待つ、時刻を動かす、止めることができます。シナリオの再生中（`end_ms` までを含む）は変数を書けません。`--after-scenario pause`（または `--request` ファイル・`serve` `intent` の `"after_scenario": "pause"`、ランチャーの feature `scenario-handover`）を指定した場合は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。
+シナリオの実行（`--scenario`）中、または動的シナリオ（`--allow-scenarios` の実行における `run_scenario`）が動作している間、クライアントは、読む、待つ、時刻を動かす、止めることができますが、変数を書けません。静的シナリオで `--after-scenario pause`（または `--request` ファイル・`serve` `intent` の `"after_scenario": "pause"`、ランチャーの feature `scenario-handover`）を指定した場合は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。動的シナリオでは、シナリオが終わって `scenario_result` が出るまで `scenario-running`（`"variables cannot be written while a scenario is running: wait for scenario_result before writing"`）で書き込みが拒否され、完了すると自動的に解放されて自由実行へ戻ります（`handed_over` は `false` のままです）。
 
-| 呼び出し | シナリオの再生中 | `after_scenario: "pause"` の引き継ぎ後 |
+| 呼び出し | シナリオの再生中 | `after_scenario: "pause"` の引き継ぎ後または動的 `scenario_result` 後 |
 |---|---|---|
 | 読む・待つ呼び出し、`Stop` | いつもどおりです。 | いつもどおりです。 |
-| 書く呼び出し（`Write`、`ForgetPeer`） | `FAILED_PRECONDITION`（`vehicle-sil-reason` は `scenario-running`）で拒否します。 | 同じ Run のまま解放され（`state` の `handed_over: true`）、シナリオのない実行と同じく使えます。 |
-| 時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`） | シナリオのない実行と同じように使えます（ランチャーの feature `scenario-time`）。シナリオの結果は変わりません。 | 引き継いだ一時停止位置からいつもどおり使えます（`Step`、`RunUntil`、`Resume` でその仮想時刻から進みます）。 |
+| 書く呼び出し（`Write`、`ForgetPeer`） | `FAILED_PRECONDITION`（`vehicle-sil-reason` は `scenario-running`）で拒否します。 | 同じ Run のまま解放され（引き継ぎ時は `handed_over: true`、動的完了時は `scenario: false`）、シナリオのない実行と同じく使えます。 |
+| 時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`） | シナリオのない実行と同じように使えます（ランチャーの feature `scenario-time`）。シナリオの結果は変わりません。 | 引き継いだ一時停止位置から進むか、動的シナリオ完了後の自由実行のままいつもどおり使えます。 |
 
 引き継ぎ前の書き込みの拒否は、trailing metadata の `vehicle-sil-reason`（値は `scenario-running`）で見分けます。呼び出しごとの表と保証は [scenario.md](scenario.md) の「実行中に変数を見る」にあります。
 
@@ -581,7 +581,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
     print(launch.wait()["result"])       # run --json と同じ結果
 ```
 
-`Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。ホスト設定のキーワード引数は `Serve(...)` と同じで、実行ごとのキーワード引数は `Serve.start(...)` と同じです。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せ、`timeline` は併用できます。`arguments` は `serve --once` のホスト側 CLI 引数専用で、`--speed`、`--stop-at-ms`、`--scenario`、`--param`、`--request` などの実行ごとの CLI 引数を渡すと `ValueError` になります。
+`Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, allow_scenarios=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。ホスト設定のキーワード引数は `Serve(...)` と同じで、実行ごとのキーワード引数は `Serve.start(...)` と同じです。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せ、`timeline` は併用できます。`arguments` は `serve --once` のホスト側 CLI 引数専用で、`--speed`、`--stop-at-ms`、`--scenario`、`--param`、`--request` などの実行ごとの CLI 引数を渡すと `ValueError` になります。
 
 | メンバー | 内容 |
 |---|---|
@@ -594,6 +594,8 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 | `result` | 結果です。 |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | キーの値が合う最初のイベントを待ちます。 |
 | `send(command)` | 標準入力にコマンドを 1 行送信します。 |
+| `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | `Launch(..., allow_scenarios=True, ...)` セッション上で動的シナリオを実行します（`RunHandle.run_scenario(...)` に委譲します）。 |
+| `wait_scenario(scenario_id=None, timeout=60.0)` | この実行の動的 `scenario_result` イベントを待ちます（`RunHandle.wait_scenario(...)` に委譲します）。 |
 | `stop()` | `{"command":"stop"}` を送信します（`with` を出るときも、動いていれば止めます）。 |
 | `wait(timeout=120.0)` | ランチャーが終わるのを待って、結果を返します。 |
 | `close()` | 動いていればランチャーを停止し、パイプを閉じます（`__exit__` が呼びます）。 |
@@ -633,7 +635,7 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `pid`、`returncode`、`stderr_text` | 子プロセスの PID、終了コード（実行中は `None`）、`stderr=subprocess.PIPE` 時の標準エラー出力末尾（上限 64 KiB）です。 |
 | `prepare(*, variant=None, disable=(), enable=(), manual=(), id=None, timeout=30.0)` | `prepare` を送り、`prepare` の応答（`accepted`、`status`、`metadata`、`findings`）を返します。 |
 | `status(timeout=30.0, *, id=None)` | `status` を送り、現在の `status` イベントを返します。 |
-| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
+| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
 | `wait(timeout=60.0)` | ランチャーの子プロセスが終了するのを待ち、終了コードを返します（`RunHandle.wait()` とは異なります）。 |
 | `close_input()`、`close(timeout=60.0)` | `close_input()` は待たずに標準入力を閉じて（EOF 終了）終了を求めます。`close()` は標準入力を閉じ、子プロセスと読み取りスレッドの終了を待ち、残った一時要求ファイルを削除します。 |
 
@@ -646,6 +648,8 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `control(**options)` | `Control(run.address, run=run.id, **options)` を返します。`run=...` を渡すと `TypeError` になります。 |
 | `timeline()` | この実行の `Timeline` を読み込んで返します（`timeline=<path>` 指定が必要。未指定または未生成時は `ServeError`）。 |
 | `send(command)` | この実行宛ての標準入力コマンド（`"run": run.id`）を送ります。 |
+| `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | `allow_scenarios=True` で始めた実行上で動的シナリオを走らせます。`scenario`（パス）または `yaml`（インライン YAML 文字列。64 KiB の行上限を超える場合は `files_beside` を既定で設定ファイルディレクトリにしつつ一時ファイルへ書き出し、完了後に削除します）のどちらか一方を指定します。拒否時は `ServeError`（`reason` に `"scenarios-not-allowed"`、`"scenario-busy"`、`"scenario-check-failed"`、`"not-set-up"` など）を上げ、`wait=False` なら `scenario_start` イベント、`wait=True` なら残り `timeout` 内で `scenario_result` イベントを待って返します。 |
+| `wait_scenario(scenario_id=None, timeout=60.0)` | すでに受信済みの `scenario_result` イベントを返すか、一致するもの（`scenario_id` 指定時、または未消費の先頭）が届くまで待ちます。結果の前に実行が終わるか時間切れになると `ServeError` を上げます。 |
 | `stop(force=None, *, id=None)` | この実行の `stop` を送ります（`False` で順序どおり、`True` で強制、`None` で既定の順序どおり）。 |
 | `wait(timeout=120.0)` | この実行の Events v4 `result` イベントを待ち、内側の `result` dict を返します（`result_event` がイベント全体を保持し、確定済みの `status` を内包して別個の `idle` イベントはありません）。 |
 
@@ -975,7 +979,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | `ControlError` | 呼び出しが失敗しました（`code` と `reason` に失敗の内容が入ります）。 |
 | `WriteError` | `ControlError` のサブクラスです。`Operation.raise_for_status()` や `Control.write_and_apply()` で 1 つ以上の宛先が失敗したときに上がります（`operation` と `failed` に構造化された失敗情報を持ち、メッセージにヒントが付きます）。 |
 | `LaunchError` | ランチャーが結果を出力せずに終わったか、待つイベントが来ないまま実行が終わりました。 |
-| `ServeError` | `LaunchError` のサブクラスです。常駐 `serve` のコマンド（`prepare`、`start`、`status`）が拒否・時間切れになったか、常駐ランチャーが起動失敗または予期せず終了しました（`reason` に `"trace-enabled"` や `"busy"` などの拒否・失敗コードが入ることがあります）。 |
+| `ServeError` | `LaunchError` のサブクラスです。常駐 `serve` のコマンド（`prepare`、`start`、`status`、`run_scenario`、`wait_scenario`）が拒否・時間切れになったか、常駐ランチャーが起動失敗または予期せず終了しました（`reason` に `"trace-enabled"`、`"busy"`、`"scenarios-not-allowed"`、`"scenario-busy"`、`"scenario-check-failed"` などの拒否・失敗コードが入ることがあります）。 |
 | `TimelineError` | `ValueError` のサブクラスです。タイムラインファイルが読めない、形式 2 でない、構造が不正、またはクエリ引数が不正なときに上がります。 |
 | `ControlWarning` | `peers()` を呼んだとき、Server がシミュレーションの状態を読めていません。 |
 

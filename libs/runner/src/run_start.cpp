@@ -172,8 +172,8 @@ void wait_for_pause_at_start(SimulationController& controller)
 
 RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
                    RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants, RunOutcome& outcome) :
-  ctx_(ctx), out_(out), control_(control), notes_(notes), participants_(participants), outcome_(outcome),
-  window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
+  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), participants_(participants),
+  outcome_(outcome), window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
 {
 }
 
@@ -605,6 +605,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         before_start_failed_ = true;
         return false;
     }
+    scenario_.start_dynamic(controller, transport);
     ctx_.controls.set_phase(Phase::Running);
     out_.say("simulation running");
     // Every participant starts at virtual time 0.
