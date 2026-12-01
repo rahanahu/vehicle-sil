@@ -234,9 +234,9 @@ engine.throttle  50.0  %      input real [0..100]
 engine.speed     1800  rpm    output integer
 ```
 
-範囲の外の値を書き込むと、エラーにはならず、結果が `invalid` になります。
+範囲の外の値を書き込むと、RPC エラーにはならず結果が `invalid` になり、`set` はその結果を表示して終了コード 1 で終わります。
 
-<!-- vehicle_sil_control set Engine engine.throttle=150 --wait done -->
+<!-- vehicle_sil_control set Engine engine.throttle=150 --wait done: exits 1 -->
 ```text
 seq 1794666759502164
 seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allowed: 0 to 100 %))
@@ -244,7 +244,7 @@ seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allo
 
 いくつもの変数を書くと、行の終わりに、反映された数と、断られた書き込みが出ます。ここでは 2 つめの書き込み（出力の変数）を確認が断るので、どれも反映されません。
 
-<!-- vehicle_sil_control set Engine engine.throttle=30 engine.speed=5 --wait done -->
+<!-- vehicle_sil_control set Engine engine.throttle=30 engine.speed=5 --wait done: exits 1 -->
 ```text
 seq 1794666759502165
 seq 1794666759502165 Engine: invalid (engine.speed: an output is not writable), 0 of 2 writes took effect, refused: engine.speed

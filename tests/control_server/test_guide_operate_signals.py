@@ -114,10 +114,12 @@ class TheGuide(unittest.TestCase):
             for name, expected in commands:
                 with self.subTest(command=name):
                     first_lines = name.endswith(": the first lines")
-                    arguments = name.removesuffix(": the first lines").split()[1:]
+                    exits_one = name.endswith(": exits 1")
+                    raw_cmd = name.removesuffix(": the first lines").removesuffix(": exits 1")
+                    arguments = raw_cmd.split()[1:]
                     done = subprocess.run([sys.executable, "-m", "vehicle_sil_control", "--server", launch.address, *arguments],
                                           capture_output=True, text=True, timeout=60)
-                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.returncode, 1 if exits_one else 0, done.stderr)
                     actual = normal(done.stdout)
                     if first_lines:
                         actual = "\n".join(actual.splitlines()[:len(expected.splitlines())])

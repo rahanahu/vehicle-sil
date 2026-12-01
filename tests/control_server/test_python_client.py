@@ -13,6 +13,7 @@ Environment: VEHICLE_SIL_LAUNCH_EXE, VEHICLE_SIL_EXAMPLE_DIR (examples/ecu_main 
 VEHICLE_SIL_LAUNCH_SCRATCH (a directory to write into), PYTHONPATH with the repository's python/
 directory, VEHICLE_SIL_CONTROL_STUBS (generated stubs).
 """
+import json
 import os
 import pathlib
 import subprocess
@@ -77,10 +78,10 @@ class LaunchedTest(unittest.TestCase):
         cls.c = Control(cls.address)
         cls.addClassCleanup(cls.c.close)
 
-    def cli(self, *args):
+    def cli(self, *args, expected_code=0):
         out = subprocess.run([sys.executable, "-m", "vehicle_sil_control", "--server", self.address, *args],
                              capture_output=True, text=True, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.returncode, expected_code, out.stderr)
         return out.stdout
 
     def test_a_scenario(self):
@@ -244,13 +245,18 @@ class LaunchedTest(unittest.TestCase):
         self.assertIn("speed max", self.cli("time"))
         out = self.cli("watch", "--peer", "Dashboard", "--count", "1")
         self.assertIn("peer Dashboard connected", out)
-        out = self.cli("set", "Engine", "engine.throttle=500")
+        out = self.cli("set", "Engine", "engine.throttle=500", expected_code=1)
         self.assertIn("Engine: invalid", out)
         self.assertIn("out of range", out)
         self.assertNotIn("writes took effect", out)  # one write: nothing to tell apart
-        out = self.cli("set", "Engine", "engine.throttle=30", "engine.speed=5")
+        out = self.cli("set", "Engine", "engine.throttle=30", "engine.speed=5", expected_code=1)
         self.assertIn("Engine: invalid", out)
         self.assertIn(", 0 of 2 writes took effect, refused: engine.speed", out)
+        snap = json.loads(self.cli("snapshot", "Engine", "--no-builtin", "--json"))
+        self.assertTrue(snap["consistent"])
+        self.assertIn("Engine", snap["values"])
+        shown = json.loads(self.cli("show", "Engine", "--no-builtin", "--var", "engine.throttle", "--json"))
+        self.assertEqual([v["name"] for v in shown["variables"]], ["engine.throttle"])
 
     def test_d_the_run(self):
         # run (one run, the run is not required): the server reports its run; a Control bound to it

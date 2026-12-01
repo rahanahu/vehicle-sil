@@ -20,6 +20,7 @@ Control API は、実行中のシミュレーションを外から操作・監�
 | 1 つのランチャーで順に実行する（`Serve`、`RunHandle`） | [1 つのランチャーで順に実行する（`Serve`、`RunHandle`）](#1-つのランチャーで順に実行するserverunhandle) |
 | 時刻と値を同じ瞬間のものとして読む | [時刻と値をまとめて読む（`snapshot()`）](#時刻と値をまとめて読むsnapshot) |
 | 値が条件を満たしたところで、毎回同じ仮想時刻に止める | [仮想時間で条件を待つ](#仮想時間で条件を待つ) |
+| 記録したタイムラインをオフラインで解析する（`Timeline`、`diff_timelines`） | [タイムラインをオフラインで解析する（`Timeline`）](#タイムラインをオフラインで解析するtimeline) |
 | コマンドラインから使う | [CLI](#cli) |
 | 状態コードと例外 | [エラー](#エラー) |
 | できないこと、上限 | [制限](#制限) |
@@ -517,11 +518,11 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `Ping` | サーバーのバージョン（`server_version`）、サーバーを作った vehicle-sil のリリース（`vehicle_sil`）、サーバーの実行の ID（`run`）を返します。 | `ping()`（`server_version` を返す）、`current_run()`（`run` を返す） | なし | `viewer` |
 | `ListPeers` | Peer と変数の一覧を読みます。 | `peers()`、`peer()` | `peers`、`show` | `viewer` |
 | `GetValues` | 1 つの Peer の最後の値を読みます。 | `values()` | `show` | `viewer` |
-| `GetSnapshot` | 時刻と値をまとめて読みます。 | `snapshot()` | なし | `viewer` |
+| `GetSnapshot` | 時刻と値をまとめて読みます。 | `snapshot()` | `snapshot` | `viewer` |
 | `Watch` | 値、イベント、操作などを購読します。 | `watch()` | `watch` | `viewer` |
 | `GetTime` | 時間の状態を読みます。 | `sim.time()` | `time` | `viewer` |
 | `WaitPaused` | 止まるのを待ちます。 | `sim.wait_paused()` | `pause --wait`、`step`、`run-until` | `viewer` |
-| `GetOperation` | 書き込みの結果を読みます。 | `operation()` | なし | `viewer` |
+| `GetOperation` | 書き込みの結果を読みます。 | `operation()` | `operation` | `viewer` |
 | `WaitOperation` | 書き込みの結果を待ちます。 | `wait()` | `set`（`--wait`） | `viewer` |
 | `Write` | 変数に書き込みます。 | `write()` | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
@@ -555,7 +556,7 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 |---|---|
 | Python のバージョン | 3.11 以上です。 |
 | バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。ビルド済みのツールでは、`Control` に要るパッケージの版を `<tools>/python/requirements-control.txt` が固定しています。 |
-| 標準ライブラリのみと gRPC | `Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`run.control()`、CLI には `grpcio`、`protobuf`、生成されたスタブが必要です（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
+| 標準ライブラリのみと gRPC | `Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`Timeline`、`TimelineError`、`decode_j1939_id`、`diff_timelines`、および CLI の `timeline` / `--help` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`run.control()` と gRPC を使う CLI コマンドは実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
 | `.venv` の外・`uv sync` なしの場合 | `python -m vehicle_sil_control.generate` やスクリプトを実行する前に `export PYTHONPATH=$PWD/python` を設定し、`pip install grpcio grpcio-tools protobuf` でインストールします。 |
 | uv を使わない場合（MSYS2 UCRT64） | `export PYTHONPATH=$PWD/python` を設定し、`pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools` でインストールします。 |
 
@@ -885,21 +886,66 @@ print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")  
 | ステップの長さ | Peer のステップと `sample_period`（既定は 10 ms）の倍数にし、Peer がサンプルを取る時刻から始めます。そうでないと、Peer は `now` でサンプルを取らず、内側のループが終わりません。 |
 | 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。条件にかかる時間より後の `stop_at_ms` を実行に渡すか、ループの回数に上限を付けます。 |
 
+### タイムラインをオフラインで解析する（`Timeline`）
+
+`Timeline` は、`vehicle_sil_launch run --timeline` が出力した `*.timeline.json`（形式 2）を Python 標準ライブラリだけで解析します（`python -S` 対応、gRPC 不要）。各クエリは件数上限（`limit`）・`total`・`truncated` 付きの JSON シリアライズ可能な dict を返すため、全系列を一度に展開せずに段階的にドリルダウンできます。
+
+```python
+from vehicle_sil_control import Timeline, diff_timelines
+
+tl = Timeline.load("run.timeline.json")
+s = tl.summary()
+if s["failures"]:
+    slice_data = tl.window(around_failure=True, before_ms=200.0, after_ms=100.0)
+    print(slice_data["from_ms"], slice_data["to_ms"])
+print(tl.value_at("Engine.engine.speed", 300.0))
+delta = diff_timelines("before.timeline.json", "after.timeline.json", atol=1e-6)
+print(delta["identical"], delta["variables"]["total"])
+```
+
+| シンボル / メソッド | 内容 |
+|---|---|
+| `Timeline.load(path)`、`Timeline.from_dict(data)` | 形式 2（`vehicle_sil_timeline == 2`）を検証して読み込みます。未知のキーは前方互換のため無視し、不正な入力では `TimelineError` を上げます。 |
+| `summary(*, max_variables=50, max_events=10, max_can_ids=20)` | メタデータ（`file`、`variant`、`params`、`time_step_ms`、`recorded_to_ms`、シナリオ成否・ステップ数）、失敗ステップの自己完結な条件（`watch.conditions` の添字を解決済み）と書込失敗、変数サマリ（`initial`、`final`、`min`、`max`、`changes`、`first_change_ms`、`last_change_ms`、`points`、`not_applied_count`）、ECU イベント集計と warning/error 抜粋、CAN フレーム集計（ネットワーク / ID / 29-bit PGN 別）、`limits` / 欠落警告を返します。 |
+| `window(*, from_ms=None, to_ms=None, around_failure=False, before_ms=200.0, after_ms=100.0, variables=None, participants=None, include_events=True, include_can=False, include_not_applied=False, limit=200)` | 指定区間または最初の失敗時刻周辺の系列・イベント・任意で CAN フレームを切り出します。`bisect` による O(log N) の zero-order hold で区間開始時の保持値を算出し、dither の 3 列 `[at_ms, value, base]` を保持します。`not_applied_from` 以降の未反映点は `include_not_applied=True` を渡さない限り除外されます。 |
+| `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | `"sampled"` または `"written"` 系列に対して O(log N) の zero-order hold 値を返します。 |
+| `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | 変数別統計を返します（数値型は `min`/`max` 付き、`bool`/列挙/文字列も安全に処理、`last_change_ms` で頭打ちか変化中かを判別可能）。 |
+| `events(*, participant=None, level=None, contains=None, from_ms=None, to_ms=None, limit=100)` | 構造化 ECU イベントを participant・レベル・部分文字列・時刻範囲で絞り込みます。 |
+| `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, from_ms=None, to_ms=None, limit=100)`、`decode_j1939_id(can_id)` | 記録された CAN フレームを絞り込みます。`decode_j1939_id()` は 29-bit 拡張 ID のビットフィールド（`priority`、`pgn`、`sa`、`da`、`pdu1`）を抽出します。 |
+| `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`、`diff_timelines(before, after, ...)` | 共通区間 `[0, min(end_a, end_b)]` のタイムスタンプ和集合上で zero-order hold と `atol`/`rtol` による比較を行い、`identical`、終了時刻差、ステップ差分、変数別の最初の乖離（`first_divergence_ms`、`max_abs_diff`、`final_before`、`final_after`）、追加・削除変数、イベント差分、CAN 差分を返します。 |
+
 ## CLI
 
-`--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`serve` のランチャーでは `--run` が必須です。コマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります（`set` は `--apply-late` と `--wait none|queued|done`、`pause` は `--at-ms` と `--wait`、`watch` は `--no-values`、`stop` は `--reason` も取ります）。
+`--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`serve` のランチャーでは `--run` が必須です。実行中シミュレーション向けのコマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります。
+
+- `--json` はサブコマンドの前後どちらでも指定でき、構造化 JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。
+- `show <peer>` は `--no-builtin` と繰り返し指定可能な `--var <name>` を取り、サンプル時刻も表示します。
+- `snapshot [peers...]` はシミュレーション時刻と複数 Peer の値をまとめて読み（`--no-builtin` で組み込み変数を除外）、`operation <seq>` は書き込み操作の現在の状態を返します。
+- `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`dropped`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
+- `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
+- `timeline <summary|window|stats|events|can|diff>` は標準ライブラリだけで `*.timeline.json` をオフライン解析します（`python -S` 対応、gRPC パッケージ不要）。
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEHICLE_SIL_CONTROL_ROOT_CERT=server.crt
-python -m vehicle_sil_control peers
-python -m vehicle_sil_control show Engine
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # 既定は全員が積むまで待つ（--wait done で反映まで）
+python -m vehicle_sil_control peers --json
+python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed
+python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
+python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # 既定は全員が積むまで待つ（--wait done で反映まで。書き込み失敗時は終了コード 1）
 python -m vehicle_sil_control set Body body.gear=drive                    # 列挙変数は項目名（数値・真偽値でない値）でも整数でも書ける
+python -m vehicle_sil_control operation 1 --json
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # 実時間。max でできるだけ速く
-python -m vehicle_sil_control watch --peer Body --count 10
+python -m vehicle_sil_control watch --peer Body --count 10 --json
 python -m vehicle_sil_control stop
+
+# オフラインでのタイムライン解析（標準ライブラリのみ、python -S で動作）:
+python -S -m vehicle_sil_control timeline summary run.timeline.json
+python -S -m vehicle_sil_control timeline window run.timeline.json --around-failure --json
+python -S -m vehicle_sil_control timeline stats run.timeline.json --participant Engine
+python -S -m vehicle_sil_control timeline events run.timeline.json --level error
+python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --json
+python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeline.json --json
 ```
 
 ## エラー
@@ -929,6 +975,7 @@ python -m vehicle_sil_control stop
 | `ControlError` | 呼び出しが失敗しました（`code` と `reason` に失敗の内容が入ります）。 |
 | `LaunchError` | ランチャーが結果を出力せずに終わったか、待つイベントが来ないまま実行が終わりました。 |
 | `ServeError` | `LaunchError` のサブクラスです。常駐 `serve` のコマンド（`prepare`、`start`、`status`）が拒否・時間切れになったか、常駐ランチャーが起動失敗または予期せず終了しました（`reason` に `"trace-enabled"` や `"busy"` などの拒否・失敗コードが入ることがあります）。 |
+| `TimelineError` | `ValueError` のサブクラスです。タイムラインファイルが読めない、形式 2 でない、構造が不正、またはクエリ引数が不正なときに上がります。 |
 | `ControlWarning` | `peers()` を呼んだとき、Server がシミュレーションの状態を読めていません。 |
 
 ## 制限

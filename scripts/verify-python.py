@@ -274,14 +274,18 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
         return all([
             s.run([python, "-S", "-c",
                    "import vehicle_sil_control as c; "
-                   "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address; "
+                   "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
+                   "Timeline, TimelineError, decode_j1939_id, diff_timelines; "
                    "print('stdlib-only ok')"]),
             s.run([python, "-c", "import vehicle_sil_control as c; c.Control; print('imported', c.__name__)"]),
             s.run([python, "-c",
-                   "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, test_serve_client"],
+                   "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, "
+                   "test_serve_client, test_timeline_unit"],
                   cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_serve_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "vehicle_sil_control", "--help"]),
+            s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
+            s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),
+            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "--help"]),
             s.run([python, "-m", "py_compile", "examples/launch_control/write_and_read.py"]),
             s.run([python, "examples/launch_control/write_before_start.py", "--help"]),
             s.run([python, "examples/launch_control/pause_and_step.py", "--help"]),

@@ -20,6 +20,7 @@ The Control API is a gRPC API for controlling and monitoring a running simulatio
 | Running several simulations in one launcher (`Serve`, `RunHandle`) | [Run sequentially in one launcher (`Serve`, `RunHandle`)](#run-sequentially-in-one-launcher-serve-runhandle) |
 | Reading the time and values as of the same instant | [Read time and values together (`snapshot()`)](#read-time-and-values-together-snapshot) |
 | Stopping at the same virtual time in every run when a value meets a condition | [Wait for a condition in virtual time](#wait-for-a-condition-in-virtual-time) |
+| Analyzing recorded timelines offline (`Timeline`, `diff_timelines`) | [Analyze timelines offline (`Timeline`)](#analyze-timelines-offline-timeline) |
 | Using it from the command line | [CLI](#cli) |
 | Status codes and exceptions | [Errors](#errors) |
 | What it cannot do, and limits | [Limitations](#limitations) |
@@ -517,11 +518,11 @@ The gRPC calls, the matching methods of the Python client (methods of `Control`;
 | `Ping` | Returns the server version (`server_version`), the vehicle-sil release the server was built from (`vehicle_sil`) and the ID of its run (`run`). | `ping()` (returns `server_version`), `current_run()` (returns `run`) | None | `viewer` |
 | `ListPeers` | Reads the list of peers and their variables. | `peers()`, `peer()` | `peers`, `show` | `viewer` |
 | `GetValues` | Reads the latest values of one peer. | `values()` | `show` | `viewer` |
-| `GetSnapshot` | Reads the time and values together. | `snapshot()` | None | `viewer` |
+| `GetSnapshot` | Reads the time and values together. | `snapshot()` | `snapshot` | `viewer` |
 | `Watch` | Subscribes to values, events, operations and more. | `watch()` | `watch` | `viewer` |
 | `GetTime` | Reads the time state. | `sim.time()` | `time` | `viewer` |
 | `WaitPaused` | Waits until the simulation stops. | `sim.wait_paused()` | `pause --wait`, `step`, `run-until` | `viewer` |
-| `GetOperation` | Reads the result of a write. | `operation()` | None | `viewer` |
+| `GetOperation` | Reads the result of a write. | `operation()` | `operation` | `viewer` |
 | `WaitOperation` | Waits for the result of a write. | `wait()` | `set` (`--wait`) | `viewer` |
 | `Write` | Writes variables. | `write()` | `set` | `operator` |
 | `ForgetPeer` | Removes a disconnected peer. | `forget_peer()` | `forget` | `operator` |
@@ -555,7 +556,7 @@ python -m vehicle_sil_control.generate          # generates the stubs in python/
 |---|---|
 | Python version | 3.11 or later. |
 | Versions and dependencies | `python/pyproject.toml` (`dependencies = []`, `python -S` safe; shares pure Events v4 protocol constants and NDJSON command builders `protocol.py` and lazy gRPC helpers `grpc_helpers.py` with `gui/server`), `pyproject.toml` at the repository root (`uv sync`, or `uv sync --only-group control` for Control API packages only) and `uv.lock` (see "Python (uv)" in [build.md](build.md#python-uv)). In the prebuilt tools, `<tools>/python/requirements-control.txt` pins the packages that `Control` needs. |
-| Standard library only vs gRPC | `Launch`, `Serve`, `RunHandle`, `LaunchError`, `ServeError` and `control_address` use only the standard library (`python -S` safe) and import no gRPC modules. `Control`, `Control.for_current_run()`, `run.control()` and the CLI require `grpcio`, `protobuf` and generated stubs (`generate --out DIR` writes elsewhere; set `VEHICLE_SIL_CONTROL_STUBS=DIR` to load them). |
+| Standard library only vs gRPC | `Launch`, `Serve`, `RunHandle`, `LaunchError`, `ServeError`, `control_address`, `Timeline`, `TimelineError`, `decode_j1939_id`, `diff_timelines`, and the `timeline` / `--help` CLI commands use only the standard library (`python -S` safe) and import no gRPC modules. `Control`, `Control.for_current_run()`, `run.control()`, and live gRPC CLI commands import `grpcio`, `protobuf`, and generated stubs lazily on use (`generate --out DIR` writes elsewhere; set `VEHICLE_SIL_CONTROL_STUBS=DIR` to load them). |
 | Outside `.venv` or without `uv sync` | Set `export PYTHONPATH=$PWD/python` before running `python -m vehicle_sil_control.generate` or your scripts, and install `pip install grpcio grpcio-tools protobuf`. |
 | Without uv (MSYS2 UCRT64) | Set `export PYTHONPATH=$PWD/python` and install with `pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools`. |
 
@@ -885,21 +886,66 @@ print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")  
 | The step size | A multiple of the peer's step and of its `sample_period` (10 ms by default), starting from a time at which the peer samples. Otherwise the peer takes no sample at `now`, and the inner loop does not end. |
 | The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than the condition can take, or bound the loop. |
 
+### Analyze timelines offline (`Timeline`)
+
+`Timeline` reads `*.timeline.json` files (format 2, written by `vehicle_sil_launch run --timeline`) using only the Python standard library (`python -S` safe, no gRPC required). Every query returns bounded, JSON-serializable dicts with `total`, `limit`, and `truncated` fields so callers can drill down progressively without loading whole series at once.
+
+```python
+from vehicle_sil_control import Timeline, diff_timelines
+
+tl = Timeline.load("run.timeline.json")
+s = tl.summary()
+if s["failures"]:
+    slice_data = tl.window(around_failure=True, before_ms=200.0, after_ms=100.0)
+    print(slice_data["from_ms"], slice_data["to_ms"])
+print(tl.value_at("Engine.engine.speed", 300.0))
+delta = diff_timelines("before.timeline.json", "after.timeline.json", atol=1e-6)
+print(delta["identical"], delta["variables"]["total"])
+```
+
+| Symbol / method | Details |
+|---|---|
+| `Timeline.load(path)`, `Timeline.from_dict(data)` | Loads and validates format 2 (`vehicle_sil_timeline == 2`), ignoring unknown keys for forward compatibility and raising `TimelineError` on malformed inputs. |
+| `summary(*, max_variables=50, max_events=10, max_can_ids=20)` | Metadata (`file`, `variant`, `params`, `time_step_ms`, `recorded_to_ms`, scenario status and step counts), self-contained failed-step conditions (with `watch.conditions` indices resolved) and failed writes, per-variable summaries (`initial`, `final`, `min`, `max`, `changes`, `first_change_ms`, `last_change_ms`, `points`, `not_applied_count`), ECU event counts and warning/error highlights, CAN frame counts by network / ID / 29-bit PGN, and `limits` / dropped warnings. |
+| `window(*, from_ms=None, to_ms=None, around_failure=False, before_ms=200.0, after_ms=100.0, variables=None, participants=None, include_events=True, include_can=False, include_not_applied=False, limit=200)` | Slices series, events, and optional CAN frames over `[from_ms, to_ms]` or around the first failed step. Computes zero-order hold initial values in O(log N) via `bisect`, preserves 3-column dither `[at_ms, value, base]` entries, and excludes unapplied written points (`not_applied_from`) unless `include_not_applied=True`. |
+| `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | O(log N) zero-order hold lookup for `"sampled"` or `"written"` series. |
+| `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | Per-variable statistics (`min`/`max` for numeric types, safe handling of `bool`/`enum`/strings, and `last_change_ms` to tell plateaued signals from still-changing ones). |
+| `events(*, participant=None, level=None, contains=None, from_ms=None, to_ms=None, limit=100)` | Filters structured ECU events by participant, level, substring, and time range. |
+| `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, from_ms=None, to_ms=None, limit=100)`, `decode_j1939_id(can_id)` | Filters recorded CAN frames; `decode_j1939_id()` extracts 29-bit extended ID bit fields (`priority`, `pgn`, `sa`, `da`, `pdu1`). |
+| `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`, `diff_timelines(before, after, ...)` | Compares two timelines over `[0, min(end_a, end_b)]` on the union of timestamps using zero-order hold and `atol`/`rtol`, reporting `identical`, end-time and step diffs, per-variable divergence (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`), added/removed variables, and event/CAN diffs. |
+
 ## CLI
 
-Pass `address` of the launcher's `control_server` event (in the human-readable output, the `control server at` line) to `--server` (default: `VEHICLE_SIL_CONTROL_SERVER`, fallback `127.0.0.1:8510`). `--token` (default: `VEHICLE_SIL_CONTROL_TOKEN`), `--root-cert` (default: `VEHICLE_SIL_CONTROL_ROOT_CERT`), and `--run <ID>` (default: `VEHICLE_SIL_CONTROL_RUN`) configure authentication, TLS, and the target run (see [The run a call is for](#the-run-a-call-is-for)); a launcher with `serve` requires `--run`. [List of calls](#list-of-calls) maps the commands to gRPC calls (`set` also accepts `--apply-late` and `--wait none|queued|done`; `pause` accepts `--at-ms` and `--wait`; `watch` accepts `--no-values`; `stop` accepts `--reason`).
+Pass `address` of the launcher's `control_server` event (in the human-readable output, the `control server at` line) to `--server` (default: `VEHICLE_SIL_CONTROL_SERVER`, fallback `127.0.0.1:8510`). `--token` (default: `VEHICLE_SIL_CONTROL_TOKEN`), `--root-cert` (default: `VEHICLE_SIL_CONTROL_ROOT_CERT`), and `--run <ID>` (default: `VEHICLE_SIL_CONTROL_RUN`) configure authentication, TLS, and the target run (see [The run a call is for](#the-run-a-call-is-for)); a launcher with `serve` requires `--run`. [List of calls](#list-of-calls) maps the live control commands to gRPC calls:
+
+- `--json` is accepted before or after any subcommand and outputs structured JSON (NDJSON lines for `watch`).
+- `show <peer>` accepts `--no-builtin` and repeatable `--var <name>`, and displays the sample timestamp.
+- `snapshot [peers...]` reads simulation time and peer values atomically (`--no-builtin` filters built-in variables); `operation <seq>` reads the current status of a write operation.
+- `set` accepts `--apply-late` and `--wait none|queued|done`. When `--wait` is `queued` or `done` and any target ends in a failure status (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `dropped`, `disconnected`), `set` prints the result as usual and exits with code 1.
+- `pause` accepts `--at-ms` and `--wait`; `watch` accepts `--no-values` and `--count`; `stop` accepts `--reason`.
+- `timeline <summary|window|stats|events|can|diff>` analyzes `*.timeline.json` files offline using only the standard library (`python -S` safe, no gRPC packages required).
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEHICLE_SIL_CONTROL_ROOT_CERT=server.crt
-python -m vehicle_sil_control peers
-python -m vehicle_sil_control show Engine
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # by default waits until every participant has queued it (--wait done: until applied)
+python -m vehicle_sil_control peers --json
+python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed
+python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
+python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # by default waits until every participant has queued it (--wait done: until applied; exits 1 on write failure)
 python -m vehicle_sil_control set Body body.gear=drive                    # enum variables accept item names (non-numeric, non-boolean values) or integers
+python -m vehicle_sil_control operation 1 --json
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # real time; max for as fast as possible
-python -m vehicle_sil_control watch --peer Body --count 10
+python -m vehicle_sil_control watch --peer Body --count 10 --json
 python -m vehicle_sil_control stop
+
+# Offline timeline analysis (stdlib only, works with python -S):
+python -S -m vehicle_sil_control timeline summary run.timeline.json
+python -S -m vehicle_sil_control timeline window run.timeline.json --around-failure --json
+python -S -m vehicle_sil_control timeline stats run.timeline.json --participant Engine
+python -S -m vehicle_sil_control timeline events run.timeline.json --level error
+python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --json
+python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeline.json --json
 ```
 
 ## Errors
@@ -929,6 +975,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | `ControlError` | A call failed (`code` and `reason` describe the failure). |
 | `LaunchError` | The launcher ended without printing a result, or the run ended before the awaited event arrived. |
 | `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"` or `"busy"`). |
+| `TimelineError` | Subclass of `ValueError`; a timeline file could not be read, is not format 2, has malformed structure, or received an invalid query argument. |
 | `ControlWarning` | `peers()` was called while the server cannot read the simulation state. |
 
 ## Limitations

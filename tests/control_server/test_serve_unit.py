@@ -168,10 +168,16 @@ class ServeUnitTest(unittest.TestCase):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(_PYTHON_DIR)
         code = (
-            "import vehicle_sil_control as c, vehicle_sil_control.launcher, vehicle_sil_control.serve; "
-            "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address; "
-            "assert {'Serve', 'RunHandle', 'ServeError', 'Launch', 'LaunchError', 'control_address'} <= set(c.__all__); "
-            "assert issubclass(ServeError, LaunchError)"
+            "import sys, vehicle_sil_control as c, vehicle_sil_control.launcher, vehicle_sil_control.serve, "
+            "vehicle_sil_control.timeline, vehicle_sil_control.__main__; "
+            "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
+            "Timeline, TimelineError, decode_j1939_id, diff_timelines; "
+            "assert {'Serve', 'RunHandle', 'ServeError', 'Launch', 'LaunchError', 'control_address', "
+            "'Timeline', 'TimelineError', 'decode_j1939_id', 'diff_timelines'} <= set(c.__all__); "
+            "assert issubclass(ServeError, LaunchError); "
+            "assert issubclass(TimelineError, ValueError); "
+            "assert 'grpc' not in sys.modules; "
+            "assert 'vehicle_sil_control.client' not in sys.modules"
         )
         proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -179,10 +185,14 @@ class ServeUnitTest(unittest.TestCase):
     def test_ast_isolation_and_launch_compatibility(self) -> None:
         import vehicle_sil_control as pkg
 
-        self.assertTrue({"Launch", "LaunchError", "control_address", "Serve", "RunHandle", "ServeError"} <= set(pkg.__all__))
+        self.assertTrue({
+            "Launch", "LaunchError", "control_address",
+            "Serve", "RunHandle", "ServeError",
+            "Timeline", "TimelineError", "decode_j1939_id", "diff_timelines",
+        } <= set(pkg.__all__))
         self.assertTrue(issubclass(ServeError, LaunchError))
 
-        for mod_name in ("launcher.py", "serve.py"):
+        for mod_name in ("launcher.py", "serve.py", "timeline.py", "__main__.py"):
             tree = ast.parse((_PYTHON_DIR / "vehicle_sil_control" / mod_name).read_text(encoding="utf-8"))
             for node in tree.body:
                 if isinstance(node, ast.Import):

@@ -234,9 +234,9 @@ engine.throttle  50.0  %      input real [0..100]
 engine.speed     1800  rpm    output integer
 ```
 
-A value out of range does not cause an error. The result is `invalid`.
+A value out of range does not raise an RPC error: the result is `invalid`, and `set` prints it and exits with code 1.
 
-<!-- vehicle_sil_control set Engine engine.throttle=150 --wait done -->
+<!-- vehicle_sil_control set Engine engine.throttle=150 --wait done: exits 1 -->
 ```text
 seq 1794666759502164
 seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allowed: 0 to 100 %))
@@ -244,7 +244,7 @@ seq 1794666759502164 Engine: invalid (engine.throttle: 150 is out of range (allo
 
 When you write several variables, the line ends with how many of them took effect and which one was refused. Here the check refuses the second write (an output), so none takes effect:
 
-<!-- vehicle_sil_control set Engine engine.throttle=30 engine.speed=5 --wait done -->
+<!-- vehicle_sil_control set Engine engine.throttle=30 engine.speed=5 --wait done: exits 1 -->
 ```text
 seq 1794666759502165
 seq 1794666759502165 Engine: invalid (engine.speed: an output is not writable), 0 of 2 writes took effect, refused: engine.speed
