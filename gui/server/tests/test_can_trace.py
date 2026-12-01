@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,8 @@ from vehicle_sil_gui.session import Session
 from vehicle_sil_gui.variables_state import Rejected
 
 ROOT = Path(__file__).resolve().parents[3]
-CLIENT_BUNDLE = ROOT / "build" / "gui-client" / "vehicle-sil-gui-client.mjs"
+ESBUILD = ROOT / "gui" / "web" / "node_modules" / "esbuild" / "bin" / "esbuild"
+CLIENT_ENTRY = ROOT / "gui" / "client" / "src" / "index.ts"
 NODE = shutil.which("node")
 
 
@@ -512,13 +514,31 @@ def test_ws_watch_can_resets_after_seq_on_run_id_mismatch_and_silence_stream_seq
 
 
 @pytest.mark.skipif(
-    NODE is None or not CLIENT_BUNDLE.is_file(),
-    reason="requires node and built build/gui-client/vehicle-sil-gui-client.mjs",
+    NODE is None or not ESBUILD.is_file(),
+    reason="requires node and gui/web/node_modules esbuild",
 )
-def test_real_gui_client_reconnect_and_connected_run_switch_regression() -> None:
+def test_real_gui_client_reconnect_and_connected_run_switch_regression(tmp_path: Path) -> None:
     """Real GuiServer + real GuiClient (default batchMs=100) regression for B1 (reconnect) and B2 (connected burst)."""
     assert NODE is not None
-    bundle_url = CLIENT_BUNDLE.resolve().as_uri()
+    bundle_path = tmp_path / "vehicle-sil-gui-client.mjs"
+    built = subprocess.run(
+        [
+            NODE,
+            str(ESBUILD),
+            str(CLIENT_ENTRY),
+            "--bundle",
+            "--format=esm",
+            "--platform=neutral",
+            "--target=es2022",
+            f"--outfile={bundle_path}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        stdin=subprocess.DEVNULL,
+    )
+    assert built.returncode == 0, built.stderr
+    bundle_url = bundle_path.resolve().as_uri()
     node_script = f"""
 import readline from 'node:readline';
 import {{ createClient }} from {json.dumps(bundle_url)};
