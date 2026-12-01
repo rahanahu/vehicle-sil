@@ -2,9 +2,9 @@
 
 /*
  * レイアウトの寸法はここだけで決める。
- * 画面の幅の区分（compact / medium / wide）の境目は src/app/layout/layout.service.ts の BREAKPOINTS。
+ * 画面の幅の区分（compact / medium / wide）の境目は src/app/core/layout/layout.ts の BREAKPOINTS。
  * CSS の @media では var() を使えないので、画面の幅で分けるのはシェル（app.ts）だけにし、
- * シェルは LayoutService の signal を data-width 属性にして CSS から選ぶ。
+ * シェルは Layout の signal を data-width 属性にして CSS から選ぶ。
  * 画面の中の部品は、画面の幅でなく自分の幅（auto-fill、container query）で並びを変える。
  */
 :root {
@@ -12,11 +12,12 @@
   --app-space-2: 8px;
   --app-space-3: 16px;
   --app-space-4: 24px;
-  --app-gutter: clamp(12px, 2.5vw, 32px);
+  --app-gutter: clamp(12px, 2vw, 24px);
   --app-nav-width: 240px;
-  --app-rail-width: 80px;
   --app-content-max: 1600px;
   --app-card-min: 260px;
+  --app-font-mono:
+    ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
 }
 
 html,
@@ -33,6 +34,25 @@ body {
   background: var(--mat-sys-background);
   color: var(--mat-sys-on-background);
   font: var(--mat-sys-body-medium);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Precision Workbench surface refinement for cards and sidenav container */
+mat-sidenav-container.mat-drawer-container {
+  background: var(--mat-sys-background);
+  color: var(--mat-sys-on-background);
+}
+
+mat-card.mat-mdc-card-outlined {
+  background: var(--mat-sys-surface);
+  border-color: var(--mat-sys-outline-variant);
+  border-radius: var(--mat-sys-corner-medium);
+  box-shadow: var(--mat-sys-level1);
+}
+
+.pw-mono {
+  font-family: var(--app-font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 @media (prefers-reduced-motion: reduce) {

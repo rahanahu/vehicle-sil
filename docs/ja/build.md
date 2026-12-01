@@ -194,6 +194,7 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | GUI のクライアントのライブラリ | 1 つの ES モジュールと、型つきの npm のパッケージです。 |
 | 自分の画面のテンプレート（`gui_starter/`） | `vehicle-sil-gui --web gui_starter simulation.yaml` で使います。 |
 | ダッシュボードの JSON Schema | — |
+| 利用者向け公式エージェントスキル（`skills/`） | AI コーディングエージェント向けの `vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`（[ai-workflow.md](ai-workflow.md)）。 |
 | ライセンスの表示 | — |
 
 Vector XL の CAN のブリッジはアーカイブに入っていません。Vector の XL Driver Library がないとビルドできないためです（[bridges.md](bridges.md) の「ビルド」）。

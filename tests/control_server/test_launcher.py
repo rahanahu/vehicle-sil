@@ -35,7 +35,7 @@ import unittest
 
 import grpc
 
-from vehicle_sil_control import Control, ControlError, Launch, LaunchError, TimeState, control_address, ms
+from vehicle_sil_control import Control, ControlError, Launch, LaunchError, TimeState, control_address, ms, ns
 from vehicle_sil_control._stubs import pb, rpc
 
 _COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
@@ -194,9 +194,9 @@ class LauncherTest(unittest.TestCase):
         with self.launch("hold", start_paused=True) as launch:
             with Control(launch.address) as c:
                 # Before the first step: it stands still at 0 and has not started.
-                self.assertEqual(c.sim.wait_paused(30).now, 0)
+                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
                 t = c.sim.time()
-                self.assertEqual((t.now, t.paused, t.running, t.ended), (0, True, False, False))
+                self.assertEqual((t.now, t.paused, t.running, t.ended), (ms(0), True, False, False))
                 self.assertTrue(c.peer("Engine").connected)
                 seq = c.write({"Engine": {"engine.throttle": 50.0}})
                 self.assertEqual(c.wait(seq, until="queued").target("Engine").status, "queued")
@@ -208,7 +208,7 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(c.sim.wait_paused().now, ms(100))
                 self.assertTrue(c.sim.time().running)
                 done = c.wait(seq)
-                self.assertEqual((done.target("Engine").status, done.target("Engine").applied_at), ("applied", 0))
+                self.assertEqual((done.target("Engine").status, done.target("Engine").applied_at), ("applied", ms(0)))
                 # The control server's: aligned to the controller's steps (5 ms).
                 # Its answer says where it ends: the time it runs on to, or that it stands there.
                 answer = c.sim.step(ms(45))
@@ -265,7 +265,7 @@ class LauncherTest(unittest.TestCase):
         for run in range(5):
             with self.launch(f"hold_step_{run}", stop_at_ms=600_000, start_paused=True) as launch:
                 with Control(launch.address) as c:
-                    self.assertEqual(c.sim.wait_paused(60).now, 0)
+                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                     launch.send({"command": "step", "ms": 100})
                     # Taken, before the client waits: until then WaitPaused answers from the hold (0).
                     step = launch.wait_for_event("command", command="step", accepted=True)
@@ -292,7 +292,7 @@ class LauncherTest(unittest.TestCase):
         path.write_text(mapped)
         with Launch(LAUNCH, path, start_paused=True, stop_at_ms=1000, address="0") as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(30).now, 0)
+                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
                 schema = {v.name: v for v in c.peer("Engine").schema}
                 # The seen names, types, ranges and units, and the executable's name of each.
                 self.assertNotIn("engine.throttle", schema)
@@ -311,7 +311,7 @@ class LauncherTest(unittest.TestCase):
                 c.sim.run_until(ms(400))
                 self.assertEqual(c.sim.wait_paused().now, ms(400))
                 done = c.wait(seq).target("Engine")
-                self.assertEqual((done.status, done.applied_at), ("applied", 0))
+                self.assertEqual((done.status, done.applied_at), ("applied", ms(0)))
                 # Read in the seen values: the throttle as written, the speed in thousands (the
                 # engine goes towards 800 + 20 * 50 rpm).
                 values = c.values("Engine").values
@@ -326,14 +326,14 @@ class LauncherTest(unittest.TestCase):
     def test_a_snapshot_has_the_time_and_the_values_of_one_moment(self):
         step = ms(10)  # the engine's step and sample period; the controller and dashboard step and sample at 5 ms
         dashboard_step = ms(5)
-        throttle_at = {0: 20.0}  # the engine's step -> the throttle from then on (20 % as it starts)
+        throttle_at = {ms(0): 20.0}  # the engine's step -> the throttle from then on (20 % as it starts)
 
         def engine_speed(at):
             """The engine's model up to its step at `at`: the speed moves by 50 rpm a step towards
             800 rpm + 20 rpm per percent of throttle."""
             rpm, throttle = 0, 0.0
-            for t in range(0, at + step, step):
-                throttle = throttle_at.get(t, throttle)
+            for t in range(0, at.ns + step.ns, step.ns):
+                throttle = throttle_at.get(ns(t), throttle)
                 target = 800 + int(throttle * 20.0)
                 rpm += 50 if rpm < target else -50 if rpm > target else 0
             return rpm
@@ -344,18 +344,18 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue(snap.consistent)
             self.assertEqual((snap.time.now, snap.time.paused), (now, True))
             engine, dashboard = snap.values["Engine"], snap.values["Dashboard"]
-            self.assertIn(engine.time, (((now - 1) // step) * step, (now // step) * step))
-            self.assertIn(dashboard.time, (((now - 1) // dashboard_step) * dashboard_step,
+            self.assertIn(engine.time, (((now - ns(1)) // step) * step, (now // step) * step))
+            self.assertIn(dashboard.time, (((now - ns(1)) // dashboard_step) * dashboard_step,
                                            (now // dashboard_step) * dashboard_step))
             self.assertEqual(engine.values["engine.speed"], engine_speed(engine.time))
 
         with self.launch("snapshot", stop_at_ms=600_000, start_paused=True) as launch:
             with Control(launch.address) as c:
                 # In the hold: the time 0 it stands still at, and no step has run.
-                self.assertEqual(c.sim.wait_paused(30).now, 0)
+                self.assertEqual(c.sim.wait_paused(30).now, ms(0))
                 snap = c.snapshot()
                 self.assertTrue(snap.consistent)
-                self.assertEqual((snap.time.now, snap.time.paused, snap.time.running), (0, True, False))
+                self.assertEqual((snap.time.now, snap.time.paused, snap.time.running), (ms(0), True, False))
                 self.assertEqual(snap.values, {})
                 c.sim.step(ms(100))
                 now = c.sim.wait_paused().now
@@ -364,7 +364,7 @@ class LauncherTest(unittest.TestCase):
                 # Stop, write, step, snapshot (at once, without waiting): each time one pair.
                 for i in range(40):
                     throttle = float((i * 35) % 100)
-                    seq = c.write({"Engine": {"engine.throttle": throttle}}, at=now + 1)
+                    seq = c.write({"Engine": {"engine.throttle": throttle}}, at=now + ns(1))
                     self.assertEqual(c.wait(seq, until="queued").target("Engine").status, "queued")
                     throttle_at[now + step] = throttle
                     c.sim.step(ms(20 + 10 * (i % 3)))
@@ -479,7 +479,7 @@ class LauncherTest(unittest.TestCase):
         # launcher's own wait below is shorter only for a launcher that does not give up.
         with self.launch("hold_fails", start_paused=True) as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, 0)
+                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 calls = Calls()
                 calls.run("watch", lambda: watch_to_the_end(c))
                 wait_until(self, "the watch has begun", lambda: "watch" in calls.waiting())
@@ -499,7 +499,7 @@ class LauncherTest(unittest.TestCase):
     def test_a_stop_on_standard_input_in_the_hold(self):
         with self.launch("hold_stop", start_paused=True) as launch:
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, 0)
+                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 launch.stop()
                 result = launch.wait(120)
         self.assertEqual((result["result"], result["interrupted_by"]), ("stopped", "stop command"))
@@ -528,7 +528,7 @@ class LauncherTest(unittest.TestCase):
                     anonymous.sim.time()
                 self.assertEqual(refused.exception.code, grpc.StatusCode.UNAUTHENTICATED)
             with Control(launch.address, root_certificates=roots, token=viewer) as v:
-                self.assertEqual(v.sim.wait_paused(60).now, 0)
+                self.assertEqual(v.sim.wait_paused(60).now, ms(0))
                 self.assertEqual({p.participant for p in v.peers()}, {"Engine", "Dashboard"})
                 with self.assertRaises(ControlError) as refused:
                     v.sim.pause()
@@ -588,7 +588,7 @@ class LauncherTest(unittest.TestCase):
                         stop_at_ms=1000) as launch:
                 self.assertEqual(launch.address, f"unix:{path}")
                 with Control(launch.address) as c:
-                    self.assertEqual(c.sim.wait_paused(60).now, 0)
+                    self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                     c.sim.resume()
                 self.assertEqual(launch.wait()["result"], "passed")
 
@@ -638,7 +638,7 @@ class LauncherTest(unittest.TestCase):
                             while not over.is_set():
                                 snap = c.snapshot()
                                 seen["snapshots"] += 1
-                                seen["moving"] += 1 if snap.time.now > 0 and not snap.time.ended else 0
+                                seen["moving"] += 1 if snap.time.now > ms(0) and not snap.time.ended else 0
                                 if "Engine" in snap.values:
                                     seen["throttle"].add(snap.values["Engine"].values["engine.throttle"])
                                 c.peers()
@@ -716,7 +716,7 @@ class LauncherTest(unittest.TestCase):
         with self.launch("scenario_time", stop_at_ms=5000, scenario=play, speed=0.5) as launch:
             with Control(launch.address) as c:
                 c.sim.pause()
-                self.assertEqual(c.sim.wait_paused(60).now, 0)
+                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 self.assertTrue(c.snapshot().consistent)
                 c.sim.step(ms(20))
                 wait_until(self, "the step", lambda: c.sim.time().paused and c.sim.time().now >= ms(20))
@@ -992,7 +992,7 @@ class LauncherTest(unittest.TestCase):
                              f"cannot listen on 127.0.0.1:{port}")
             # The first one is still the one that answers there.
             with Control(launch.address) as c:
-                self.assertEqual(c.sim.wait_paused(60).now, 0)
+                self.assertEqual(c.sim.wait_paused(60).now, ms(0))
                 c.sim.stop("the test is done")
             launch.wait()
 
@@ -1011,7 +1011,7 @@ class LauncherTest(unittest.TestCase):
             self.addCleanup(unbound.close)
             first_run = bound.run
             self.assertEqual(unbound.current_run(), first_run)
-            self.assertEqual(bound.sim.wait_paused(60).now, 0)
+            self.assertEqual(bound.sim.wait_paused(60).now, ms(0))
             bound.sim.stop("the first run is done")
             self.assertEqual(first.wait()["interrupted_by"], "control server stop")
         with self.launch("fixed_second", stop_at_ms=600_000, start_paused=True, address=str(port)) as second:
@@ -1035,7 +1035,7 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue(second_run)
             self.assertNotEqual(second_run, first_run)
             self.assertEqual(unbound.current_run(), second_run)
-            self.assertEqual(unbound.sim.wait_paused(60).now, 0)
+            self.assertEqual(unbound.sim.wait_paused(60).now, ms(0))
             with Control(address, run=second_run) as c:
                 c.sim.stop("the test is done")
             result = second.wait()

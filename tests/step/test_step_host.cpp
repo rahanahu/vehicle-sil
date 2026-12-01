@@ -369,3 +369,38 @@ TEST_CASE(host_add_that_fails_at_the_wakeup_leaves_the_host_as_it_was)
                                                "refusing.flush"}));
     }
 }
+
+TEST_CASE(host_before_step_runs_before_members_and_fails_cleanly)
+{
+    {
+        std::vector<std::string> log;
+        Recorder a("a", log);
+        Host host;
+        host.add(a);
+        host.set_before_step([&log](SimTime now) { log.push_back("before@" + std::to_string(to_ns(now) / 1000000) + "ms"); });
+        host.set_application([&log](SimTime now) { log.push_back("app@" + std::to_string(to_ns(now) / 1000000) + "ms"); });
+        host.step(at(0ms));
+        host.step(at(5ms));
+        const std::vector<std::string> expected{
+            "a.start",
+            "before@0ms", "a.begin@0ms", "a.receive@0ms", "a.process", "app@0ms", "a.flush",
+            "before@5ms", "a.begin@5ms", "a.receive@5ms", "a.process", "app@5ms", "a.flush"};
+        CHECK(log == expected);
+        CHECK(throws_with<std::logic_error>([&] { host.set_before_step([](SimTime) {}); }, "only allowed before the first step"));
+    }
+    {
+        std::vector<std::string> log;
+        Recorder a("a", log);
+        Host host;
+        host.add(a);
+        bool applicationRan = false;
+        host.set_before_step([](SimTime) { throw std::runtime_error("before_step boom"); });
+        host.set_application([&applicationRan](SimTime) { applicationRan = true; });
+        CHECK(throws_with<std::runtime_error>([&] { host.step(at(0ms)); }, "before_step boom"));
+        CHECK(host.failed());
+        CHECK(host.error() == "before_step boom");
+        CHECK(!applicationRan);
+        CHECK((log == std::vector<std::string>{"a.start"}));
+        CHECK(throws_with<std::logic_error>([&] { host.step(at(1ms)); }, "the host has failed"));
+    }
+}

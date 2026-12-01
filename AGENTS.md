@@ -92,9 +92,19 @@ An agent that the owner gave a task may hand parts of it to other agents. The ta
 
 Skills for AI agents live in `.agents/skills/<name>/SKILL.md`, a layout that several agents read (Codex, Copilot, Gemini CLI and others). An agent that does not read that directory can open the `SKILL.md` file directly. Claude Code reads `.claude/skills/`; link it to the same directory (`ln -s ../../.agents/skills/<name> .claude/skills/<name>`) instead of keeping a copy.
 
+Repository developer skills and official user-facing skills are kept separate:
+
+**Repository developer skills** (for working on `vehicle-sil` itself; never bundled into release archives):
+
 - `agent-prompt-design`: write briefs and handoffs that tell another agent the intended outcome, the constraints, and which decisions it can make.
 - `run-challenge`: Coordinator workflow for screening changes, delegating empirical-first adversarial verification to the independent `challenger` agent (`.github/agents/challenger.agent.md`; Antigravity plugin: `.agents/plugins/challenger/agents/challenger.md`), gating on its `APPROVE` / `REJECT` / `INCOMPLETE` verdict, and closing the loop.
   - **Canonical Challenger definition & sync policy:** `.github/agents/challenger.agent.md` is the canonical source. `.agents/plugins/challenger/agents/challenger.md` mirrors its body with Antigravity-specific frontmatter (`subagent`, `mainAgent`, `tools`). Update `.github/agents/challenger.agent.md` first and mirror body changes to `.agents/plugins/challenger/agents/challenger.md` in the same pull request.
+
+**Official user-facing skills** (for users building, integrating, testing, and debugging ECUs with `vehicle-sil`; bundled as real files without symlinks into `skills/` of the prebuilt tools archive and `.agents/skills/` of the project template via `USER_SKILLS` in `scripts/_package/common.py`):
+
+- `vehicle-sil-scenarios`: discover ECU variable schemas via `check --json` / `check_config()`, author and validate `simulation.yaml` and YAML scenarios, and run `run --json` / `test --json`.
+- `vehicle-sil-debug`: triage failed runs from `failure`, `end_detail`, and `rerun_args`, record targeted `--timeline` traces, and drill down offline with `python -S -m vehicle_sil_control timeline`.
+- `vehicle-sil-probe`: drive simulations interactively from Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `Timeline`) or the `--json` Control CLI while avoiding virtual-time boundary pitfalls.
 
 ### Independent challenge
 

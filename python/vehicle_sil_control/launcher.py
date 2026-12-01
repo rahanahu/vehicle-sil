@@ -15,7 +15,11 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+if TYPE_CHECKING:
+    from .client import Control
+    from .timeline import Timeline
 
 from .serve import (
     LaunchError,
@@ -286,9 +290,22 @@ class Launch:
             return _participant_pids(self._events)
 
     @property
+    def id(self) -> str:
+        """Unique ID of this run (as reported in `run_start` and used for `Control(run=...)`)."""
+        return self._run.id
+
+    @property
     def address(self) -> str:
         """Where the control server listens (waits for the event "control_server")."""
         return self._run.address
+
+    def control(self, **options: Any) -> "Control":
+        """Connect a gRPC `Control` client bound to this run (`run=self.id`)."""
+        return self._run.control(**options)
+
+    def timeline(self) -> "Timeline":
+        """Load the recorded `Timeline` for this run (requires `timeline=<path>`)."""
+        return self._run.timeline()
 
     def send(self, command: Mapping[str, Any]) -> None:
         """One command on the launcher's standard input ({"command": "stop"}, ...)."""

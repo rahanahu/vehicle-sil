@@ -249,8 +249,8 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
            ctx_.plan.allow_scenarios),
   can_recorder_(), notes_(ctx_, participants_),
   scenario_(ctx_, out_, control_, samples_, can_recorder_), recorder_(ctx_, control_, samples_, can_recorder_),
-  start_(ctx_, out_, control_, notes_, scenario_, recorder_, participants_, outcome_),
-  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, start_, participants_, outcome_),
+  start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, participants_, outcome_),
+  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, outcome_),
   participants_(ctx_, out_, outcome_, plan_.base)
 {
 }
@@ -308,6 +308,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         {
             runner.scenario_.end();
             runner.recorder_.end();
+            runner.can_recorder_.live_ends();
         }
     } const endScenario{*this};
     if (!prepared_)
@@ -443,9 +444,12 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         const bool tap_events = !ctx_.plan.timeline.empty() && ctx_.plan.record_events;
         samples_.tap(control_.hub(), std::chrono::milliseconds(ctx_.plan.timing.time_step_ms),
                      [c = connection->controller.get()] { return c->runtime().now(); }, tap_events);
-        if (!ctx_.plan.timeline.empty() && ctx_.plan.record_can && !ctx_.plan.can_networks.empty())
+        const bool want_timeline_can = !ctx_.plan.timeline.empty() && ctx_.plan.record_can;
+        const bool want_live_can = ctx_.plan.live_can;
+        if ((want_timeline_can || want_live_can) && !ctx_.plan.can_networks.empty())
         {
-            can_recorder_.tap(connection->controller->runtime(), ctx_.plan.can_networks);
+            can_recorder_.tap(connection->controller->runtime(), ctx_.plan.can_networks,
+                              RunCanRecorder::TapOptions{.timeline = want_timeline_can, .live = want_live_can});
         }
         if (ctx_.scenario != nullptr)
         {
@@ -493,6 +497,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
     if (!ran)
     {
+        watch_.finish_live_can();
         // As RunWatch::settle() does: an interrupt from here on comes while the participants end (a stop
         // accepted before the detach counts as one of the run).
         interrupts_at_end_ = ctx_.interrupts();

@@ -59,7 +59,7 @@ EXAMPLES = {
     "error-variables-not-ready", "error-invalid-watch", "dashboard", "dashboard-errors", "dashboard-none",
     "scenarios", "check-scenario", "error-scenario-not-listed", "ws-scenario", "recording", "error-scenario-running",
     "check-manual", "ws-manual", "ws-allowed", "connections", "check-connect", "run-connect",
-    "error-target-not-listed", "error-unknown-network", "ws-availability",
+    "error-target-not-listed", "error-unknown-network", "ws-availability", "ws-can",
     "config", "check-text", "describe", "error-text-too-large", "error-config-too-large", "error-config-unreadable",
     "save-config", "error-commands-changed", "error-config-changed", "error-save-disabled",
 }
@@ -222,10 +222,10 @@ class Normalizer:
 
 _STREAM_SEQ_TYPES = frozenset({
     "hello", "synced", "session", "event", "allowed", "runtime",
-    "variables", "operation", "availability",
+    "variables", "operation", "availability", "can_status",
 })
 
-_NO_STREAM_SEQ_TYPES = frozenset({"values", "dropped", "resync"})
+_NO_STREAM_SEQ_TYPES = frozenset({"values", "dropped", "resync", "can_frames"})
 
 EXPORTED_EXAMPLES = frozenset(EXAMPLES - set(SHOWN))
 
@@ -781,6 +781,19 @@ def _assert_ws_availability(example: dict) -> None:
     assert (srv[3]["state"], srv[4]["state"], srv[4]["done"]) == ("queued", "applied", True)
 
 
+def _assert_ws_can(example: dict) -> None:
+    srv = example["server"]
+    types = [m["type"] for m in srv]
+    assert "can_status" in types and "can_frames" in types
+    assert not any(m["type"] == "event" and m["event"]["event"] in ("can_status", "can_batch", "can_dropped") for m in srv)
+    statuses = [m["can"]["state"] for m in srv if m["type"] == "can_status"]
+    assert statuses[0] == "recording" and statuses[-1] == "ended"
+    batches = [m for m in srv if m["type"] == "can_frames"]
+    assert any(len(b["frames"]) >= 3 and b["networks"] == ["J1939_CAN"] for b in batches)
+    assert any(c.get("type") == "watch_can" for c in example["client"])
+    assert any(c.get("type") == "unwatch_can" for c in example["client"])
+
+
 def _assert_ws_allowed(example: dict) -> None:
     srv = [m for m in example["server"] if m["type"] != "runtime"]
     assert [m["type"] for m in srv] == ["hello", "synced", "allowed", "allowed"]
@@ -877,7 +890,7 @@ SEMANTIC_CHECKS = {
     "error-scenario-running": _assert_http_error(409, "scenario-running", detail_is_none=True),
     "error-session-changed": _assert_http_error(409, "session-changed", detail_is_none=True),
     "error-target-not-listed": _assert_http_error(400, "target-not-listed", detail_keys={"network", "target"}),
-    # 23 WS scenarios
+    # 24 WS scenarios
     "ws-pass": _assert_ws_pass,
     "ws-scenario": _assert_ws_scenario,
     "ws-manual": _assert_ws_manual,
@@ -893,6 +906,7 @@ SEMANTIC_CHECKS = {
     "ws-variables": _assert_ws_variables,
     "ws-variables-failed": _assert_ws_variables_failed,
     "ws-availability": _assert_ws_availability,
+    "ws-can": _assert_ws_can,
     "ws-allowed": _assert_ws_allowed,
     "ws-replay": _assert_ws_replay,
     "ws-dropped": _assert_ws_dropped,
@@ -949,7 +963,7 @@ def ws(description: str, client: list[dict], server: list[dict]) -> dict:
 
 
 def test_exported_examples_inventory() -> None:
-    assert len(EXPORTED_EXAMPLES) == 60
+    assert len(EXPORTED_EXAMPLES) == 61
     assert EXPORTED_EXAMPLES.isdisjoint(SHOWN)
     assert EXPORTED_EXAMPLES | set(SHOWN) == EXAMPLES
     assert set(SEMANTIC_CHECKS) == EXPORTED_EXAMPLES
@@ -1499,6 +1513,32 @@ def test_availability_example(tmp_path: Path, control_env: dict) -> None:
         run_async(talk, gui)
 
 
+def test_can_example(tmp_path: Path) -> None:
+    with gui_server(tmp_path) as gui:
+        async def talk(c: Client) -> None:
+            sock = await c.ws()
+            await sock.until(is_synced)
+            await sock.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+            status, started = await c.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert status == 200, started
+            await sock.until(lambda m: m["type"] == "can_frames" and len(m["frames"]) >= 3)
+            await sock.send({"type": "unwatch_can"})
+            if not any(is_ended(m) for m in sock.received):
+                await c.post("api/stop-session", {
+                    "run_id": started["run_id"],
+                    "instance": started["instance"],
+                    "force": False,
+                })
+                await sock.until(is_ended)
+            await sock.close()
+            check_example("ws-can", ws(
+                "Opt-in live CAN trace: a run started with record_can: true emits can_status transitions "
+                "(recording -> ended) to all clients and throttled can_frames batches only to clients that "
+                "sent watch_can, without flooding generic event frames.",
+                sock.sent, sock.received), gui)
+        run_async(talk, gui)
+
+
 def test_scenario_examples(tmp_path: Path, control_env: dict) -> None:
     with gui_server(tmp_path) as gui:
         async def talk(c: Client) -> None:
@@ -1857,6 +1897,11 @@ def _sample_ended_session(*, with_scenario: bool = False) -> dict:
                    "scenario": None, "timeline": None},
         "log": {}, "problems": [], "problems_omitted": 0, "scenario": scenario,
         "timeline_url": "api/timeline/1" if with_scenario else None,
+        "can": {
+            "state": "off", "reason": "not-requested", "networks": [],
+            "total_frames": 0, "kept_frames": 0, "oldest_seq": None, "latest_seq": 0,
+            "dropped": {"total": 0, "queue": 0, "stream": 0, "untimed": 0, "buffer": 0, "by_network": {}},
+        },
         "last_command": None, "launcher_state": _sample_launcher_state(), "allowed": _sample_allowed(),
     }
 

@@ -686,6 +686,7 @@ void disabled(const Options& o);
 
 // launch_run_events.cpp
 void events(const Options& o);
+void events_can_live(const Options& o);
 void events_usage(const Options& o);
 void stdin_stop(const Options& o);
 void stdin_eof(const Options& o);

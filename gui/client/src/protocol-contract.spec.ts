@@ -547,7 +547,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     }
   });
 
-  it('validates client WS frames against ws-client.schema.json and covers all 13 ws-server types', async () => {
+  it('validates client WS frames against ws-client.schema.json and covers all 15 ws-server types', async () => {
     const { wsClient, wsServer } = await protocolSchemas(protocolDir());
     const runningResp = (await httpExamples()).find((e) => e.name === 'session-running')
       ?.response as {
@@ -588,6 +588,10 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       await Promise.resolve();
       watch.close();
       await Promise.resolve();
+      const stopCan = client.can.watch({ periodMs: 100 });
+      await Promise.resolve();
+      stopCan();
+      await Promise.resolve();
       sentFrames = [...sock.sent];
       client.close();
     } finally {
@@ -598,6 +602,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       'auth',
       'watch',
       'unwatch',
+      'watch_can',
+      'unwatch_can',
     ]);
     for (const [i, frame] of sentFrames.entries()) {
       expect(
@@ -612,6 +618,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect(schemaTypes).toEqual([
       'allowed',
       'availability',
+      'can_frames',
+      'can_status',
       'dropped',
       'error',
       'event',
@@ -647,7 +655,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect([...exampleTypes].sort()).toEqual(schemaTypes);
   });
 
-  it('decodes all 60 real Python-exported examples and checks launcher-event reachability', async () => {
+  it('decodes all 61 real Python-exported examples and checks launcher-event reachability', async () => {
     const dir = `${protocolDir()}/examples`;
     expect(
       await protocolDirExists(dir),
@@ -661,7 +669,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     const exportedWs = await webSocketExamples(dir);
     expect(exportedHttp.length + exportedWs.length).toBe(PROTOCOL_EXAMPLE_NAMES.length);
     expect(exportedHttp.length).toBe(37);
-    expect(exportedWs.length).toBe(23);
+    expect(exportedWs.length).toBe(24);
 
     for (const example of exportedHttp) {
       const key = `${example.request.method} ${example.request.path.split('?')[0]}`;
@@ -729,7 +737,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     expect([...reach.unknownEvents].sort()).toEqual(Object.keys(UNKNOWN_EVENTS).sort());
   });
 
-  it('validates all 60 in-memory TypeScript fixtures against Python-generated OpenAPI 3.1 and WS schemas', async () => {
+  it('validates all 61 in-memory TypeScript fixtures against Python-generated OpenAPI 3.1 and WS schemas', async () => {
     const {
       openapi,
       wsServer,
@@ -744,7 +752,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     const tsHttp = await httpExamples();
     const tsWs = await webSocketExamples();
     expect(tsHttp.length).toBe(37);
-    expect(tsWs.length).toBe(23);
+    expect(tsWs.length).toBe(24);
 
     const openApiRoute = (rawPath: string): string => {
       const clean = `/${rawPath.split('?')[0].replace(/^\/+/, '')}`;

@@ -3,25 +3,24 @@ import {
   DestroyRef,
   ElementRef,
   afterNextRender,
-  afterRenderEffect,
   computed,
   inject,
   linkedSignal,
   viewChild,
 } from '@angular/core';
-import { MatButtonModule } from '@angular/material/button';
 import { MatListModule } from '@angular/material/list';
 import { MatMenuModule } from '@angular/material/menu';
-import { MatSidenav, MatSidenavContainer, MatSidenavModule } from '@angular/material/sidenav';
-import { MatToolbarModule } from '@angular/material/toolbar';
+import { MatSidenav, MatSidenavModule } from '@angular/material/sidenav';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
-import { LanguageChoice } from './core/i18n/language-choice';
+import { ControlBar } from './control-bar';
 import { LanguageCode } from './core/i18n/language';
+import { LanguageChoice } from './core/i18n/language-choice';
 import { BREAKPOINTS, Layout } from './core/layout/layout';
+import { ThemeChoice } from './core/theme/theme-choice';
 import { NAV_ITEMS } from './navigation';
 
-/** ナビゲーションの形。compact は引き出し、medium はアイコンの帯、wide は文字つき。 */
-export type NavMode = 'drawer' | 'rail' | 'full';
+/** ナビゲーションの形。compact は引き出し、medium / wide は上段の水平タブ。 */
+export type NavMode = 'drawer' | 'tabs';
 
 @Component({
   selector: 'app-root',
@@ -29,11 +28,10 @@ export type NavMode = 'drawer' | 'rail' | 'full';
     RouterOutlet,
     RouterLink,
     RouterLinkActive,
-    MatToolbarModule,
     MatSidenavModule,
     MatListModule,
-    MatButtonModule,
     MatMenuModule,
+    ControlBar,
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -47,23 +45,17 @@ export type NavMode = 'drawer' | 'rail' | 'full';
 export class App {
   protected readonly widthClass = inject(Layout).widthClass;
   private readonly language = inject(LanguageChoice);
-  private readonly container = viewChild.required(MatSidenavContainer);
+  protected readonly theme = inject(ThemeChoice);
+
   private readonly drawer = viewChild.required(MatSidenav, { read: ElementRef });
   private readonly toggle = viewChild('navToggle', { read: ElementRef<HTMLElement> });
   private readonly languageButton = viewChild.required('languageButton', {
     read: ElementRef<HTMLElement>,
   });
 
-  protected readonly navMode = computed<NavMode>(() => {
-    switch (this.widthClass()) {
-      case 'compact':
-        return 'drawer';
-      case 'medium':
-        return 'rail';
-      case 'wide':
-        return 'full';
-    }
-  });
+  protected readonly navMode = computed<NavMode>(() =>
+    this.widthClass() === 'compact' ? 'drawer' : 'tabs',
+  );
 
   /** 引き出しが開いているか。幅の区分が変わったら閉じた状態に戻す。 */
   protected readonly drawerOpen = linkedSignal({
@@ -71,11 +63,15 @@ export class App {
     computation: () => false,
   });
 
-  protected readonly navOpened = computed(() => this.navMode() !== 'drawer' || this.drawerOpen());
-
   protected readonly navItems = NAV_ITEMS;
   protected readonly openLabel = $localize`ナビゲーションを開く`;
   protected readonly closeLabel = $localize`ナビゲーションを閉じる`;
+  private readonly darkThemeLabel = $localize`暗い配色に切り替え`;
+  private readonly lightThemeLabel = $localize`明るい配色に切り替え`;
+
+  protected readonly themeLabel = computed(() =>
+    this.theme.isDark() ? this.lightThemeLabel : this.darkThemeLabel,
+  );
 
   protected readonly languages = this.language.languages;
   protected readonly currentLanguage =
@@ -89,11 +85,10 @@ export class App {
       afterNextRender(() => this.languageButton().nativeElement.focus());
     }
     this.language.keep('shell', () => 'language', inject(DestroyRef));
-    // rail と full ではナビゲーションの幅だけが変わる。そのときだけ中身の余白を測り直す（autosize は使わない）。
-    afterRenderEffect(() => {
-      this.widthClass();
-      this.container().updateContentMargins();
-    });
+  }
+
+  protected toggleTheme(): void {
+    this.theme.toggle();
   }
 
   protected chooseLanguage(code: LanguageCode): void {

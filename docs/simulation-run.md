@@ -1061,6 +1061,8 @@ When the simulation started, the result shows after the participant table whethe
 | `unplaced: no control link` | `"no_control_link"` | No connection to its ECU variables had connected when the run ended. Either it has none (a logger, a bridge, another tool, `--no-control`), which is the same in every run, or its connection came too late in this run (`run` does not wait for the connection of a `describe: false` participant). The launcher cannot tell these apart. If the participant has a connection, a longer run places it |
 | `unplaced: no J1939 counters` | `"no_counters"` | Its connection to ECU variables has no counters for the network (in the row with `-` as the network: for any network of the configuration file). This is the same in every run of the configuration |
 
+Because the `traffic:` table counts J1939 counters only, raw CAN networks show `not counted: no J1939 counters`. To inspect raw CAN frames, run with `--timeline <file> --record-can` (see [Virtual-time CAN frames (`can_frames[]`)](#virtual-time-can-frames-can_frames)).
+
 ### Run findings (`code`)
 
 | `code` | Severity | Meaning |
@@ -1217,6 +1219,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
 | `scenarios[]` | Only with `--allow-scenarios` (`allow_scenarios: true`): array of dynamic scenario results (`{ "scenario_id", "scenario" }` where `scenario` adds `"start_ms"` right after `"status"` and uses `"file": "<inline>"` for inline `yaml`; empty `[]` if none were started) |
 | `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
+| `end_detail` | Optional (present only on abnormal termination when a participant failed, a controller failure reason was recorded, or `--timeout-ms` expired; omitted on normal completion): `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }` (`timeout_ms` is populated only when `timed_out` is `true`, and `null` for fields that do not apply) |
 
 `check` leaves out the configuration of each participant and network and what each executable reported (`participants[]` with its variables, and `networks[]`), which every run of one configuration would repeat. Get them with `check --json` and the same options (`--variant`, `--disable`, `--enable`, `--manual`, `--request`, `--connect`), or from the event `check` of `serve`, which has the whole check. The run's own `participants[]` says how each participant ran. The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
 
@@ -1477,6 +1480,13 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - `--timeline` on a `run` with none of `--scenario`, `--record`, `--record-events`, or `--record-can` is a usage error (`check` and `test` do not take `--timeline`). Manual runs never default to recording all signals; for each recorded participant whose `--describe` advertises `sample-every-step`, the launcher enables `--sample-every-step` best-effort (with no error or warning if unsupported).
 - Conversely, passing `--record`, `--record-after-fail-ms`, `--record-events` (or `--record-events=true`), or `--record-can` (or `--record-can=true`) on the `run` CLI without `--timeline` fails with a usage error (exit code 4) so recording requests are not silently discarded (`--record-events=false` and `--record-can=false` do not trigger this error). When effective recording fields come only from a `--request` file and `--timeline` is omitted, `run` proceeds and emits the note `request-record-unused` instead (never fails `--strict`, and never emitted by `vehicle_sil_launch check`).
 - The format is in `schema/timeline.schema.json` (JSON Schema). Line ends are LF on every OS.
+
+| Option(s) | What is recorded in the timeline JSON | When you need it |
+|---|---|---|
+| `--timeline <file>` (plain, with `--scenario`) | Scenario steps, input `lines[]`, scenario `findings[]`, and `series[]` (`written` + `sampled`) only for variables used in the scenario | Default scenario charts, pass/fail inspection, and traces of scenario-used variables |
+| `--record <participant>.<var>` (repeatable) | Adds `series[]` (`sampled`) for the specified variable (`recorded: true`) | Recording ECU variables the scenario does not write or watch, or recording variables in a manual run without `--scenario` |
+| `--record-events` | Adds `events[]`: virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`, including J1939 address-claim and `ecu.connected` events; excludes raw `stdout`/`stderr`) | Correlating ECU log messages with signals on virtual time |
+| `--record-can` | Adds `can_frames[]`: virtual-timestamped CAN frames across all configured `can` networks via a passive RX-only SIL Kit observer | Inspecting J1939 or raw CAN bus frames (especially when `traffic:` shows `not counted: no J1939 counters`) |
 
 ### Viewing a timeline file
 
@@ -2116,6 +2126,8 @@ Keys of `runs[]`:
 | `reason` | The right column of the table (`null` if empty) |
 | `run` | The same object as `run --json` for that run (`null` for `skipped` and `not_run`): its `check` has no `participants` or `networks`; `check --json --variant <variant>` gives them once for each variant |
 | `case` | Present after `run` only when the run is for a named case (`cases:`) |
+| `rerun_command` | Present only when `result` is `"failed"`: POSIX shell command to reproduce that single run alone (same command shown below the text table) |
+| `rerun_args` | Present only when `result` is `"failed"`: argument array excluding the executable name (for example `["run", "sim.yaml", "--speed", "max", "--scenario", "..."]`), suitable for passing directly to a process launcher; when the configuration file starts with `-`, the array ends with `["--", "<config>"]`, so insert extra options such as `--timeline <file>` right after `"run"` (or before `"--"`) |
 
 `formats` of `version --json` has the version of this JSON as `test`; `features` has no entry for `test`.
 

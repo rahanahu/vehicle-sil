@@ -364,6 +364,7 @@ export class SessionFeed implements ClientSession {
         message.type !== 'hello' &&
         message.type !== 'resync' &&
         message.type !== 'values' &&
+        message.type !== 'can_frames' &&
         message.type !== 'dropped' &&
         message.stream_seq !== undefined
       ) {
@@ -484,6 +485,14 @@ export class SessionFeed implements ClientSession {
           syncReset = true;
           replaying = true;
           resyncing = true;
+          selectedBatch.push(message);
+          selectedRaw.push(rawMessage);
+          break;
+        case 'can_status':
+          if (!session || message.run_id !== session.id) {
+            continue;
+          }
+          session = { ...session, can: message.can };
           selectedBatch.push(message);
           selectedRaw.push(rawMessage);
           break;

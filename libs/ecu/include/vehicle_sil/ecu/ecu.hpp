@@ -627,6 +627,15 @@ public:
             declared_.reset();
         }
     }
+    /// At the start of the step at `now`, before bus receive handlers run: updates the timestamp
+    /// stamped by Ecu::log() without applying writes yet.
+    void set_log_time(SimTime now) noexcept
+    {
+        if (agent_)
+        {
+            agent_->set_log_time(now);
+        }
+    }
     /// Before the application of the step at `now`: applies the writes whose time has come.
     void begin(SimTime now)
     {

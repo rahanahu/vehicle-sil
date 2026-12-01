@@ -42,7 +42,7 @@
 | --- | --- |
 | 関数 | `createClient(options)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
-| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`） |
+| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
@@ -81,7 +81,7 @@
 
 `ClientSession.allowed` は、GUI サーバーがいま受けるものです（`start`、`stop`、`force`、`save`。それぞれ `ok`、理由のコード `reason`、文 `message`。サーバーが言うまでは `null`）。`SessionView.launcherState` は、ランチャーの最後の `state` イベントです（実行の状態と、いま受けるもの。`rev` の大きい方が勝ちます。届くまでは `null`）。`launcherAnswer(launcherState, name)` は、1 つの操作（`write`、`pause` など）について、それが言うことを読みます: `reason`（受けるなら `null`）と `caution`。まだ言っていないランチャー（`state` がまだない、その操作の項目がない）は、受けないものとします（`unsupported`）。正面の口の `controls` と `variables.bind` は、これでランチャーを読みます。
 
-順序付きの通知（`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`error`、`synced`）は、`(instance, run_id, stream_seq)` で順序付けられた単一の WebSocket ストリームで届きます。制御フレーム（`synced`、`operation`、`error`、およびランチャーの `command` イベント）は `batchMs` を待たずマイクロタスクで即時フラッシュされます。HTTP の変更操作（`api/run`、`api/stop-session`、`api/prepare`、`api/time`、`api/write`）は受領応答を返し、状態の更新は WebSocket ストリームで届きます。
+順序付きの通知（`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`can_status`、`error`、`synced`）は、`(instance, run_id, stream_seq)` で順序付けられた単一の WebSocket ストリームで届きます（`can_frames` バッチは `stream_seq` の対象外で帯域外に届きます）。制御フレーム（`synced`、`operation`、`error`、およびランチャーの `command` イベント）は `batchMs` を待たずマイクロタスクで即時フラッシュされます。HTTP の変更操作（`api/run`、`api/stop-session`、`api/prepare`、`api/time`、`api/write`）は受領応答を返し、状態の更新は WebSocket ストリームで届きます。
 
 `currentTarget()` は現在の `{ run_id, instance }` を返し、不明なら `null` を返します。`currentInstance()` は実行がなくても直近に認証したサーバーのインスタンスを返し、切断中も保持します。同じインスタンスと実行への再接続では `{ instance, run_id, after_stream_seq }` を送ってそのカーソル以後のログイベントだけを再送してもらい、サーバーのインスタンスが変わったときは新しい `hello` から取り直します。
 
@@ -114,6 +114,16 @@
 | 型 | `QueuedOperation`（`session`、`seq`、`applied(options?)`）、`WriteOptions`（`instance`、`atMs`、`late`、`timeoutMs`、`keepalive`、`signal`）、`WriteWaitOptions`（`timeoutMs`、`signal`）、`OperationView`、`OperationPeer`、`WatchProblem` |
 | クラス | `WriteError` |
 | 定数 | `WATCH_PERIOD_MS`（`100`）、`WATCH_PERIODS_MS`、`WRITE_TIMEOUT_MS`（`10_000`）、`HISTORY_MAX`、`HISTORY_TOTAL_MAX`、`OPERATIONS_KEPT` |
+
+### ライブ CAN トレース（`client.can`）
+
+| 種類 | 名前 |
+| --- | --- |
+| 型 | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
+| 関数 | `decodeJ1939Id`、`formatCanDataHex`、`formatCanIdHex`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
+| 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_CLIENT_CAN_FRAMES`（`10_000`） |
+
+`client.can`（サンプルの `/can` ライブ CAN モニター画面の基盤でもあります）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとの上限付きクライアント側リングバッファを保持して、再接続や実行切り替え後も自動で再購読します。
 
 ### 変数とコンポーネントの接続（`bind`）
 
@@ -161,8 +171,8 @@
 | --- | --- |
 | `gui/protocol` の形の型 | `SessionSummary`、`ServerMessage`、`LauncherEvent`、`CheckResult`、`RunResult`、`RunCheck`（実行結果の `check`。`participants` と `networks` のない照合結果）、`AppInfo` など |
 | 定数と関数 | `PROTOCOL_VERSION`、`PHASES`、`severityRank` |
-| 読み取り関数 | `readServerMessage`、`readAppInfo`、`readConfigList`、`readConfigText`、`readSavedConfig`、`readCheckResponse`、`readConnections`、`readDashboardResponse`、`readPrepareResponse`、`readRecording`、`readRunResponse`、`readRuntimeStatus`、`readScenarioList`、`readSessionAllowed`、`readSessionResponse`、`readSessionRuntime`、`readTimeResponse`、`readVariablesSummary`、`readWriteResponse` |
-| 変数の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer` |
+| 読み取り関数 | `readServerMessage`、`readAppInfo`、`readCanDropCounts`、`readCanSummary`、`readConfigList`、`readConfigText`、`readSavedConfig`、`readCheckResponse`、`readConnections`、`readDashboardResponse`、`readPrepareResponse`、`readRecording`、`readRunResponse`、`readRuntimeStatus`、`readScenarioList`、`readSessionAllowed`、`readSessionResponse`、`readSessionRuntime`、`readTimeResponse`、`readVariablesSummary`、`readWriteResponse` |
+| 変数と CAN の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer`、`CanServerLimits`、`CanStatusMessage`、`CanFramesMessage`、`CanFrameTuple`、`WatchCanMessage` |
 | ダッシュボードのファイル（`dashboard(file)`） | `DashboardResponse`、`DashboardFile`、`DashboardFileSection`、`DashboardFileItem`、`DashboardFileError`、`DashboardPanelModule`、`DashboardVariable` |
 | シナリオ（`--scenario`、`scenarios(file)`、`recording()`） | `ScenarioStep`、`ScenarioStepStatus`、`ScenarioStatus`、`ScenarioCallFrame`、`ScenarioParamType`、`CheckScenario`、`CheckScenarioCaseDetail`、`CheckScenarioParam`、`CheckScenarioParamMeta`、`ScenarioResult`、`SummaryScenario`（任意の `handed_over`・`case`・`params` を含む）、`ScenarioList`、`ScenarioFile`、`Recording`（`end_ms: number \| null` を含む） |
 | リクエストの形 | `AfterScenario`、`CheckRequest`、`CheckTextRequest`、`DescribeRequest`、`PrepareRequest`、`SaveConfigRequest`、`RunRequest`、`SessionIntent`、`ConnectionsRequest`、`Speed`、`StopRequest`、`StopSessionRequestBody`、`TimeCommand` |
@@ -586,7 +596,7 @@ throttle.close();
 
 部品の試験には Playwright の Chromium が要ります（`gui/web` で `npx playwright install --only-shell chromium`。起動できるかは `scripts/doctor.py` が答えます）。ヘッドレスで動きます。画面で見るには、`gui/web` で `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` を実行します。
 
-単体テストは、サーバーの通知を手書きせず共通のプロトコルフィクスチャ（`testing/protocol-examples.ts` 経由の `testing/protocol-fixtures.ts`）を流し、`protocol-contract.spec.ts` がフィクスチャと 60 件の Python 実サーバー出力の両方を生成スキーマに対して突き合わせます。
+単体テストは、サーバーの通知を手書きせず共通のプロトコルフィクスチャ（`testing/protocol-examples.ts` 経由の `testing/protocol-fixtures.ts`）を流し、`protocol-contract.spec.ts` がフィクスチャと 61 件の Python 実サーバー出力の両方を生成スキーマに対して突き合わせます。
 
 ## 関連するドキュメント
 

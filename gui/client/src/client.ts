@@ -1,3 +1,4 @@
+import { CanFeed, ClientCan } from './can';
 import {
   BATCH_MS_MAX,
   BATCH_MS_MIN,
@@ -68,6 +69,15 @@ export const DEFAULT_LIMITS: AppInfo['limits'] = {
   watch_variables: 2000,
   writes_per_request: 256,
   write_at_ms_max: 1e12,
+  can: {
+    max_frames: 20_000,
+    max_frames_per_network: 10_000,
+    max_bytes: 8 * 1024 * 1024,
+    ws_batch_frames: 512,
+    ws_period_ms_min: 50,
+    ws_period_ms_default: 100,
+    ws_period_ms_max: 5000,
+  },
 };
 
 /** Default onError: prints to stderr (only what subscribers threw; never the token). */
@@ -144,6 +154,8 @@ export interface GuiClient {
   readonly time: ClientTime;
   /** ECU variables: list and state, value watches, writes and their results. */
   readonly variables: ClientVariables;
+  /** Live CAN trace stream (opt-in `watch_can` / `unwatch_can`, bounded client ring buffer). */
+  readonly can: ClientCan;
   /** Server and launcher information (`GET api/app`, after loadApp()). null until then. */
   readonly app: Readable<AppInfo | null>;
   /** Speed range and the limits of stepping and checks (the limits of app; DEFAULT_LIMITS until then). */
@@ -344,6 +356,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   // Add each feature's fields to the authentication message (for the session copy: where to resend from)
   let feed: SessionFeed | null = null;
   let variablesFeed: VariablesFeed | null = null;
+  let canFeed: CanFeed | null = null;
   const connection = new Connection({
     url: webSocketUrl(options.baseUrl, 'ws'),
     socket: options.socket ?? webSocketFactory({ origin }),
@@ -354,15 +367,25 @@ export function buildClient(options: ClientOptions): ClientParts {
         ...feed?.resumeFields(),
       },
     ],
-    afterGreeting: () => variablesFeed?.resume() ?? [],
+    afterGreeting: () => [...(variablesFeed?.resume() ?? [])],
     ...(options.batchMs !== undefined ? { batchMs: options.batchMs } : {}),
     onError,
   });
   feed = new SessionFeed(connection, onError, undefined, {
-    beforeRunSwitch: (beforeBatch, skippedBatch, current) =>
-      variablesFeed?.beforeRunSwitch(beforeBatch, skippedBatch, current),
-    stageRunSwitch: (instance, sessionId, instanceChanged) =>
-      variablesFeed?.stageRunSwitch(instance, sessionId, instanceChanged) ?? (() => undefined),
+    beforeRunSwitch: (beforeBatch, skippedBatch, current) => {
+      variablesFeed?.beforeRunSwitch(beforeBatch, skippedBatch, current);
+      if (current()) canFeed?.beforeRunSwitch(beforeBatch, skippedBatch, current);
+    },
+    stageRunSwitch: (instance, sessionId, instanceChanged) => {
+      const notifyVars =
+        variablesFeed?.stageRunSwitch(instance, sessionId, instanceChanged) ?? (() => undefined);
+      const notifyCan =
+        canFeed?.stageRunSwitch(instance, sessionId, instanceChanged) ?? (() => undefined);
+      return () => {
+        notifyVars();
+        notifyCan();
+      };
+    },
   });
   const session = feed;
   variablesFeed = new VariablesFeed(
@@ -383,6 +406,16 @@ export function buildClient(options: ClientOptions): ClientParts {
     options.watchPeriodMs ?? WATCH_PERIOD_MS,
   );
   const variables = variablesFeed;
+  canFeed = new CanFeed(
+    {
+      send: (message) => connection.send(message),
+      onBatch: (listener) => session.onRawMessages(listener),
+    },
+    onError,
+    () => limits.get().can,
+    connection.state,
+  );
+  const can = canFeed;
   const run = new RunControl(session, http, onError, () => longRequestMs(limits.get()));
   const time = new TimeControl(
     session.session,
@@ -473,6 +506,12 @@ export function buildClient(options: ClientOptions): ClientParts {
       write: (writes, writeOptions) => variables.write(writes, writeOptions),
       bind: (ref, bindOptions) => binder.bind(ref, bindOptions),
     },
+    can: {
+      state: () => can.state(),
+      subscribe: (listener) => can.subscribe(listener),
+      watch: (watchOptions) => can.watch(watchOptions),
+      clear: () => can.clear(),
+    },
     app: app.readonly(),
     limits: limits.readonly(),
     connect: () => {
@@ -482,6 +521,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       connection.close();
       time.dispose();
       variables.dispose();
+      can.dispose();
     },
     loadApp: () => call({ method: 'GET', path: 'api/app' }, readAppInfo, (info) => app.set(info)),
     configs: () => call({ method: 'GET', path: 'api/configs' }, readConfigList),

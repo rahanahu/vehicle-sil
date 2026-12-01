@@ -88,6 +88,8 @@ struct RunChoices
     bool record_can = false;
     /// Opt-in dynamic scenario execution (RunIntent::allow_scenarios).
     bool allow_scenarios = false;
+    /// Opt-in live CAN event streaming (RunIntent::record_can when RunLent::events is present).
+    bool live_can = false;
 };
 
 /// What the plan knows of one participant of the run beside its entry in the configuration: what
@@ -159,6 +161,8 @@ struct RunPlan
     bool record_can = false;
     /// Opt-in dynamic scenario execution (RunChoices::allow_scenarios).
     bool allow_scenarios = false;
+    /// Opt-in live CAN event streaming (RunChoices::live_can).
+    bool live_can = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
 

@@ -1,7 +1,7 @@
 // レイアウトの検査。画面を足したら、その経路を e2e/layout.spec.ts の ROUTES に足す。
 import { Page } from '@playwright/test';
 
-export type NavMode = 'drawer' | 'rail' | 'full';
+export type NavMode = 'drawer' | 'tabs';
 
 export interface Viewport {
   width: number;
@@ -14,11 +14,11 @@ export const VIEWPORTS: readonly Viewport[] = [
   { width: 360, height: 740, navMode: 'drawer' },
   { width: 480, height: 720, navMode: 'drawer' },
   { width: 599, height: 800, navMode: 'drawer' },
-  { width: 600, height: 800, navMode: 'rail' },
-  { width: 1024, height: 768, navMode: 'rail' },
-  { width: 1199, height: 800, navMode: 'rail' },
-  { width: 1200, height: 800, navMode: 'full' },
-  { width: 1920, height: 1080, navMode: 'full' },
+  { width: 600, height: 800, navMode: 'tabs' },
+  { width: 1024, height: 768, navMode: 'tabs' },
+  { width: 1199, height: 800, navMode: 'tabs' },
+  { width: 1200, height: 800, navMode: 'tabs' },
+  { width: 1920, height: 1080, navMode: 'tabs' },
 ];
 
 /**
@@ -104,7 +104,20 @@ function evaluateLayout(viewport?: Viewport): string[] {
 
   const nav = document.querySelector('[data-testid="nav"]');
   if (nav && shown(nav) && nav.getAttribute('data-nav-mode') !== 'drawer') {
-    if (overlap(nav.getBoundingClientRect(), mainRect)) {
+    const scroller = document.querySelector('mat-sidenav-content')?.getBoundingClientRect();
+    let visibleMain = mainRect;
+    if (scroller) {
+      const left = Math.max(mainRect.left, scroller.left);
+      const top = Math.max(mainRect.top, scroller.top);
+      const right = Math.min(mainRect.right, scroller.right);
+      const bottom = Math.min(mainRect.bottom, scroller.bottom);
+      visibleMain = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+    }
+    if (
+      visibleMain.width > 0 &&
+      visibleMain.height > 0 &&
+      overlap(nav.getBoundingClientRect(), visibleMain)
+    ) {
       problems.push('the navigation overlaps <main>');
     }
   }

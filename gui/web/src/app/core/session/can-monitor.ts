@@ -1,0 +1,118 @@
+import { DestroyRef, Injectable, computed, inject, linkedSignal, signal } from '@angular/core';
+import { CanFrame, CanSnapshot, CanWatchOptions } from '@vehicle-sil/gui-client';
+import { GUI_CLIENT } from './gui-client';
+import { ServerConnection } from './server-connection';
+
+/**
+ * ライブ CAN トレースの Angular サービス（`@vehicle-sil/gui-client` の `client.can` の包み）。
+ *
+ * - 接続とサマリー（`hello`、`session`、`can_status`）はアプリ全体で受け取り、どの画面からでも参照できる。
+ * - フレームの配信（`watch_can` / `unwatch_can`）は `watch()` を呼んだ画面が表示されている間だけ有効になる。
+ * - 「追従を一時停止」（`pausedFollow`）は UI 表示の更新・自動スクロールだけを止める。シミュレーション実行や
+ *   サーバー・クライアント側の記録は一切止めない。
+ */
+@Injectable({ providedIn: 'root' })
+export class CanMonitor {
+  private readonly client = inject(GUI_CLIENT).can;
+  // WebSocket 接続を始めさせる（CAN 状態とフレームは WebSocket で届く）
+  private readonly server = inject(ServerConnection);
+  private readonly destroyRef = inject(DestroyRef);
+
+  private readonly liveSnapshot = signal<CanSnapshot>(this.client.state());
+  private readonly pausedAtSeq = signal(0);
+
+  /** クライアントが保持している最新のライブ CAN スナップショット。 */
+  readonly snapshot = this.liveSnapshot.asReadonly();
+  /** いまの（または最後の）実行の識別子。 */
+  readonly runId = computed(() => this.liveSnapshot().runId);
+  /** 接続状態とサーバー要約から導出した表示状態。 */
+  readonly visibility = computed(() => this.liveSnapshot().visibility);
+  /** サーバーの CAN トレース要約（実行がなければ null）。 */
+  readonly summary = computed(() => this.liveSnapshot().summary);
+  /** `watch()` が有効か。 */
+  readonly watching = computed(() => this.liveSnapshot().watching);
+
+  /** 一時停止中に固定表示するフレーム列。実行が切り替わったら即座に解放（null）する。 */
+  private readonly frozenFrames = linkedSignal<string | null, readonly CanFrame[] | null>({
+    source: this.runId,
+    computation: () => null,
+  });
+
+  /** UI 表示の追従を一時停止しているか。実行が切り替わったら追従（false）に戻る。 */
+  private readonly pausedState = linkedSignal<string | null, boolean>({
+    source: this.runId,
+    computation: () => false,
+  });
+  readonly pausedFollow = this.pausedState.asReadonly();
+
+  /**
+   * 画面に並べるフレーム列: 追従中は最新のフレーム列、一時停止中は停止した時点のスナップショットを保持する。
+   */
+  readonly displayFrames = computed<readonly CanFrame[]>(() =>
+    this.pausedState()
+      ? (this.frozenFrames() ?? this.liveSnapshot().frames)
+      : this.liveSnapshot().frames,
+  );
+
+  /** 追従を一時停止している間に新しく届いたフレーム数（追従中は 0）。 */
+  readonly newWhilePaused = computed(() => {
+    if (!this.pausedState()) return 0;
+    return Math.max(0, this.liveSnapshot().latestSeq - this.pausedAtSeq());
+  });
+
+  constructor() {
+    const stop = this.client.subscribe((next) => this.liveSnapshot.set(next));
+    this.destroyRef.onDestroy(stop);
+  }
+
+  /**
+   * ライブ CAN フレームの配信を受け取り始める。注入の文脈（コンポーネントの constructor 等）で呼ぶと、
+   * コンポーネント破棄時に自動で `unwatch_can` を送る。
+   */
+  watch(options?: CanWatchOptions): () => void {
+    const destroyed = inject(DestroyRef);
+    const stop = this.client.watch(options);
+    let stopped = false;
+    const release = () => {
+      if (stopped) return;
+      stopped = true;
+      stop();
+    };
+    destroyed.onDestroy(release);
+    return release;
+  }
+
+  /** UI の追従のみを一時停止する（シミュレーションや記録は止めない）。 */
+  pauseFollow(): void {
+    if (this.pausedState()) return;
+    const snap = this.liveSnapshot();
+    this.frozenFrames.set(snap.frames);
+    this.pausedAtSeq.set(snap.latestSeq);
+    this.pausedState.set(true);
+  }
+
+  /** UI の追従を再開し、最新フレームを反映する。 */
+  resumeFollow(): void {
+    if (!this.pausedState()) return;
+    this.pausedState.set(false);
+    this.frozenFrames.set(null);
+  }
+
+  /** UI の追従一時停止を切り替える。 */
+  togglePauseFollow(): void {
+    if (this.pausedState()) {
+      this.resumeFollow();
+    } else {
+      this.pauseFollow();
+    }
+  }
+
+  /** クライアント側のフレームバッファを空にする（記録や購読は止めない）。 */
+  clear(): void {
+    this.client.clear();
+    if (this.pausedState()) {
+      this.frozenFrames.set([]);
+      this.pausedAtSeq.set(this.liveSnapshot().latestSeq);
+    }
+  }
+}

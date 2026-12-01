@@ -150,6 +150,7 @@ public:
       step_(stepSize),
       host_(std::make_unique<can::Host>())
     {
+        host_->set_before_step([this](SimTime now) { agent_.set_log_time(now); });
         host_->set_application([this](SimTime now) {
             agent_.begin(now);
             for (std::size_t i = 0; i < applications_.size(); ++i)

@@ -1,0 +1,296 @@
+import { VariableInfo, VariablePeer } from '@vehicle-sil/gui-client';
+import { DashboardSpec } from '../widgets/dashboard-spec';
+import {
+  DENSITY_STORAGE_KEY,
+  PINS_STORAGE_KEY,
+  VIEW_MODE_STORAGE_KEY,
+  buildDenseGroups,
+  collectEcuNames,
+  denseBadgeOf,
+  filterDashboardByPeer,
+  filterDenseGroups,
+  readStoredDensity,
+  readStoredPins,
+  readStoredViewMode,
+  storeDensity,
+  storePins,
+  storeViewMode,
+  valuesDiffer,
+  variableKey,
+} from './workbench-model';
+
+const makeVar = (overrides: Partial<VariableInfo> & { name: string }): VariableInfo => ({
+  type: 'real',
+  role: 'output',
+  writable: false,
+  builtin: false,
+  unit: '',
+  min: null,
+  max: null,
+  step: null,
+  description: '',
+  enum: null,
+  ...overrides,
+});
+
+describe('workbench-model', () => {
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it('classifies variables into DI / DO / AI / AO / IN / OUT badges', () => {
+    expect(denseBadgeOf(makeVar({ name: 'a', type: 'bool', writable: true }))).toBe('DI');
+    expect(denseBadgeOf(makeVar({ name: 'b', type: 'bool', writable: false }))).toBe('DO');
+    expect(denseBadgeOf(makeVar({ name: 'c', type: 'real', writable: true }))).toBe('AI');
+    expect(denseBadgeOf(makeVar({ name: 'd', type: 'integer', writable: true }))).toBe('AI');
+    expect(denseBadgeOf(makeVar({ name: 'e', type: 'real', writable: false }))).toBe('AO');
+    expect(denseBadgeOf(makeVar({ name: 'f', type: 'integer', writable: false }))).toBe('AO');
+    expect(denseBadgeOf(makeVar({ name: 'g', type: 'enum', writable: true }))).toBe('IN');
+    expect(denseBadgeOf(makeVar({ name: 'h', type: 'enum', writable: false }))).toBe('OUT');
+  });
+
+  it('reads and writes view mode, density, and pins safely even with corrupt or missing storage', () => {
+    expect(readStoredViewMode(window)).toBe('standard');
+    expect(readStoredDensity(window)).toBe('M');
+    expect([...readStoredPins(window)]).toEqual([]);
+
+    storeViewMode(window, 'workbench');
+    storeDensity(window, 'S');
+    storePins(window, new Set(['Engine/speed', 'Body/lamp']));
+
+    expect(readStoredViewMode(window)).toBe('workbench');
+    expect(readStoredDensity(window)).toBe('S');
+    expect([...readStoredPins(window)]).toEqual(['Engine/speed', 'Body/lamp']);
+
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'bogus');
+    localStorage.setItem(DENSITY_STORAGE_KEY, 'XL');
+    localStorage.setItem(PINS_STORAGE_KEY, '{not-json');
+    expect(readStoredViewMode(window)).toBe('standard');
+    expect(readStoredDensity(window)).toBe('M');
+    expect([...readStoredPins(window)]).toEqual([]);
+
+    localStorage.setItem(PINS_STORAGE_KEY, JSON.stringify([42, null, 'no-slash', 'Engine/ok']));
+    expect([...readStoredPins(window)]).toEqual(['Engine/ok']);
+
+    const throwingWin = {
+      get localStorage(): Storage {
+        throw new Error('blocked');
+      },
+    } as unknown as Window;
+    expect(readStoredViewMode(throwingWin)).toBe('standard');
+    expect(readStoredDensity(throwingWin)).toBe('M');
+    expect([...readStoredPins(throwingWin)]).toEqual([]);
+    expect(() => storeViewMode(throwingWin, 'workbench')).not.toThrow();
+    expect(() => storeDensity(throwingWin, 'L')).not.toThrow();
+    expect(() => storePins(throwingWin, new Set(['Engine/a']))).not.toThrow();
+  });
+
+  it('collects ECU names and filters DashboardSpec including custom panels and connections', () => {
+    const peers: VariablePeer[] = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [makeVar({ name: 'rpm' })],
+      },
+      {
+        name: 'Body',
+        connected: true,
+        variables: [makeVar({ name: 'door', type: 'bool' })],
+      },
+    ];
+    const spec: DashboardSpec = {
+      sections: [
+        {
+          title: 'Engine',
+          connection: { peer: 'Engine', name: 'ecu.connected' },
+          items: [
+            { peer: 'Engine', name: 'rpm', widget: 'value' },
+            { panel: 'engine-panel', variables: [{ peer: 'Engine', name: 'rpm' }] },
+          ],
+        },
+        {
+          title: 'Body',
+          items: [{ peer: 'Body', name: 'door', widget: 'lamp' }, { panel: 'body-panel' }],
+        },
+      ],
+    };
+
+    expect(collectEcuNames(peers, spec)).toEqual(['Engine', 'Body']);
+    expect(filterDashboardByPeer(spec, null)).toBe(spec);
+
+    const onlyEngine = filterDashboardByPeer(spec, 'Engine');
+    expect(onlyEngine.sections).toHaveLength(1);
+    expect(onlyEngine.sections[0].title).toBe('Engine');
+    expect(onlyEngine.sections[0].connection).toEqual({ peer: 'Engine', name: 'ecu.connected' });
+    expect(onlyEngine.sections[0].items).toHaveLength(2);
+
+    const onlyBody = filterDashboardByPeer(spec, 'Body');
+    expect(onlyBody.sections).toHaveLength(1);
+    expect(onlyBody.sections[0].title).toBe('Body');
+    expect(onlyBody.sections[0].items).toHaveLength(2);
+  });
+
+  it('builds dense groups, strips ecu.connected into header, and filters by ECU/query/chip', () => {
+    const peers: VariablePeer[] = [
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({ name: 'ecu.connected', type: 'bool', role: 'input', writable: true }),
+          makeVar({ name: 'en', type: 'bool', role: 'input', writable: true }),
+          makeVar({
+            name: 'rpm',
+            type: 'real',
+            role: 'output',
+            writable: false,
+            min: 0,
+            max: 8000,
+          }),
+        ],
+      },
+      {
+        name: 'Brake',
+        connected: true,
+        variables: [makeVar({ name: 'pressure', type: 'real', role: 'input', writable: true })],
+      },
+    ];
+
+    const groups = buildDenseGroups(peers);
+    expect(groups).toHaveLength(2);
+    expect(groups[0].connection).toEqual({ peer: 'Engine', name: 'ecu.connected' });
+    expect(groups[0].items.map((i) => i.info.name)).toEqual(['en', 'rpm']);
+    expect(groups[0].items[1].hasRange).toBe(true);
+
+    const pins = new Set([variableKey('Engine', 'rpm')]);
+    const changed = new Set([variableKey('Brake', 'pressure')]);
+
+    const allResult = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'all',
+      pins,
+      changed,
+    });
+    expect(allResult.total).toBe(3);
+    expect(allResult.shown).toBe(3);
+    expect(allResult.counts).toEqual({ all: 3, input: 2, output: 1, pinned: 1, changed: 1 });
+
+    const pinnedResult = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'pinned',
+      pins,
+      changed,
+    });
+    expect(pinnedResult.shown).toBe(1);
+    expect(pinnedResult.groups[0].items[0].key).toBe('Engine/rpm');
+
+    const changedResult = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'changed',
+      pins,
+      changed,
+    });
+    expect(changedResult.shown).toBe(1);
+    expect(changedResult.groups[0].items[0].key).toBe('Brake/pressure');
+
+    const ecuInputResult = filterDenseGroups(groups, {
+      selectedEcu: 'Engine',
+      query: '',
+      filter: 'input',
+      pins,
+      changed,
+    });
+    expect(ecuInputResult.shown).toBe(1);
+    expect(ecuInputResult.counts).toEqual({ all: 2, input: 1, output: 1, pinned: 1, changed: 0 });
+  });
+
+  it('retains connection-only ECU groups in All and Input filters when query matches peer or ecu.connected', () => {
+    const peers: VariablePeer[] = [
+      {
+        name: 'Gateway',
+        connected: true,
+        variables: [
+          makeVar({ name: 'ecu.connected', type: 'bool', role: 'input', writable: true }),
+        ],
+      },
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [makeVar({ name: 'rpm', type: 'real', role: 'output', writable: false })],
+      },
+    ];
+    const groups = buildDenseGroups(peers);
+    const empty = new Set<string>();
+
+    // Visible under All and Input with empty query
+    const allRes = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'all',
+      pins: empty,
+      changed: empty,
+    });
+    expect(allRes.groups.map((g) => g.peer)).toEqual(['Gateway', 'Engine']);
+
+    const inputRes = filterDenseGroups(groups, {
+      selectedEcu: null,
+      query: '',
+      filter: 'input',
+      pins: empty,
+      changed: empty,
+    });
+    expect(inputRes.groups.map((g) => g.peer)).toEqual(['Gateway']);
+
+    // Hidden under Output, Pinned, and Changed
+    for (const filter of ['output', 'pinned', 'changed'] as const) {
+      const res = filterDenseGroups(groups, {
+        selectedEcu: null,
+        query: '',
+        filter,
+        pins: empty,
+        changed: empty,
+      });
+      expect(res.groups.map((g) => g.peer)).not.toContain('Gateway');
+    }
+
+    // Query matching peer name or ecu.connected keeps Gateway; unrelated query hides it
+    expect(
+      filterDenseGroups(groups, {
+        selectedEcu: null,
+        query: 'gateway',
+        filter: 'all',
+        pins: empty,
+        changed: empty,
+      }).groups.map((g) => g.peer),
+    ).toEqual(['Gateway']);
+    expect(
+      filterDenseGroups(groups, {
+        selectedEcu: null,
+        query: 'ecu.connected',
+        filter: 'input',
+        pins: empty,
+        changed: empty,
+      }).groups.map((g) => g.peer),
+    ).toEqual(['Gateway']);
+    expect(
+      filterDenseGroups(groups, {
+        selectedEcu: null,
+        query: 'unrelated',
+        filter: 'all',
+        pins: empty,
+        changed: empty,
+      }).groups,
+    ).toEqual([]);
+  });
+
+  it('compares values accurately with valuesDiffer', () => {
+    expect(valuesDiffer(false, false)).toBe(false);
+    expect(valuesDiffer(false, true)).toBe(true);
+    expect(valuesDiffer(10, 10)).toBe(false);
+    expect(valuesDiffer(10, 10.5)).toBe(true);
+    expect(valuesDiffer(null, null)).toBe(false);
+    expect(valuesDiffer(null, 0)).toBe(true);
+  });
+});

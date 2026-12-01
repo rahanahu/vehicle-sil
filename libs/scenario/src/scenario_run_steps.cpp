@@ -144,7 +144,8 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                                               [variable = v](const ScenarioWrite& w) { return w.variable == variable; });
                 // Nothing was sent: the one write the step could not make.
                 failure.writes.push_back(TimelineFailedWrite{
-                    v, time, set == step.writes.end() ? std::nullopt : std::optional<control::Value>(set->value)});
+                    v, time, set == step.writes.end() ? std::nullopt : std::optional<control::Value>(set->value),
+                    std::nullopt, false, variables_[v].problem});
                 failure.write = 0;
             }
             else
@@ -392,6 +393,7 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
                           bool allow_tail)
 {
     const std::size_t failedLine = failed_line_for(scenario_.steps[index], failure);
+    StepFailure detail = detail::describe_failure(scenario_, scenario_.steps[index], failure);
     if (record_ != nullptr)
     {
         record_->failed(index, std::move(failure));
@@ -407,6 +409,7 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
     }
     step.code = std::move(code);
     step.message = std::move(message);
+    step.failure = std::move(detail);
     if (on_step_)
     {
         on_step_(step);

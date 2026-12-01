@@ -464,6 +464,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         "participants": [], "participants_omitted": 0, "findings": [], "findings_omitted": 0, "result": None, "log": {},
         "problems": [], "problems_omitted": 0, "variables": variables_summary, "scenario": None,
         "timeline_url": None, "intent": {},
+        "can": {
+            "state": "off", "reason": "not-requested", "networks": [],
+            "total_frames": 0, "kept_frames": 0, "oldest_seq": None, "latest_seq": 0,
+            "dropped": {"total": 0, "queue": 0, "stream": 0, "untimed": 0, "buffer": 0, "by_network": {}},
+        },
         "last_command": None, "launcher_state": None, "allowed": allowed,
     }
     stamp = "a" * 64
@@ -481,6 +486,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 "step_ms_max": 1000000000000, "watches": 16, "watch_variables": 2000, "watch_period_ms_min": 20,
                 "watch_period_ms_max": 60000, "writes_per_request": 256, "write_at_ms_max": 1000000000000,
                 "write_timeout_s": 5.0,
+                "can": {
+                    "max_frames": 20000, "max_frames_per_network": 10000, "max_bytes": 8388608,
+                    "ws_batch_frames": 512, "ws_period_ms_min": 50, "ws_period_ms_default": 100,
+                    "ws_period_ms_max": 5000,
+                },
             },
         },
         ("GET", "/api/configs"): {
@@ -560,7 +570,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 validated = http_req_models[route].model_validate(payload)
                 http_req_models[route].model_validate(validated.model_dump(mode="json", exclude_none=True))
 
-    # All 13 WS server frames + WsCommandEventMessage
+    # All 15 WS server frames + WsCommandEventMessage
     ws_server_frames: list[dict] = [
         {"type": "hello", "vehicle_sil_gui": 5, "version": "0.1.0", "instance": "0123456789abcdef",
          "stream_seq": 1, "session": session_summary, "allowed": allowed, "replay": None, "runtime": runtime_status},
@@ -581,8 +591,13 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         {"type": "dropped", "run_id": "1", "reason": "slow-client", "log": {"Engine": 10}, "at_least": [], "events": 0},
         {"type": "resync", "reason": "slow-client", "message": "queue full"},
         {"type": "error", "stream_seq": 9, "run_id": "1", "code": "bad-line", "message": "not json", "detail": None},
+        {"type": "can_status", "stream_seq": 10, "run_id": "1", "can": session_summary["can"]},
+        {"type": "can_frames", "run_id": "1", "networks": ["J1939_CAN"],
+         "frames": [[1, 12.5, 0, 0x0CF00400, 1, 8, "0000001027000000"], [2, None, 0, 0x123, 0, 2, "AABB"]],
+         "dropped": {"total": 0, "queue": 0, "stream": 0, "untimed": 0, "buffer": 0, "by_network": {}},
+         "client_dropped": 0, "latest_seq": 2, "has_more": False},
     ]
-    assert len({m["type"] for m in ws_server_frames}) == 13
+    assert len({m["type"] for m in ws_server_frames}) == 15
     for msg in ws_server_frames:
         validated = C.WS_SERVER_MESSAGE_ADAPTER.validate_python(msg)
         C.WS_SERVER_MESSAGE_ADAPTER.validate_python(
@@ -592,13 +607,15 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
             cmd_ev = C.WsCommandEventMessage.model_validate(msg)
             C.WsCommandEventMessage.model_validate(cmd_ev.model_dump(mode="json", exclude_unset=True))
 
-    # All 3 WS client frames
+    # All 5 WS client frames
     ws_client_frames: list[dict] = [
         {"type": "auth", "token": "secret", "instance": "0123456789abcdef", "run_id": "1", "after_stream_seq": 1},
         {"type": "watch", "id": 1, "variables": [{"peer": "Engine", "name": "engine.demand"}], "period_ms": 100},
         {"type": "unwatch", "id": 1},
+        {"type": "watch_can", "after_seq": 0, "period_ms": 100},
+        {"type": "unwatch_can"},
     ]
-    assert {m["type"] for m in ws_client_frames} == {"auth", "watch", "unwatch"}
+    assert {m["type"] for m in ws_client_frames} == {"auth", "watch", "unwatch", "watch_can", "unwatch_can"}
     for msg in ws_client_frames:
         validated = C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(msg)
         C.WS_CLIENT_MESSAGE_ADAPTER.validate_python(
@@ -630,6 +647,14 @@ def test_validate_launcher_event_passthrough_and_bad_shapes() -> None:
     assert C.validate_launcher_event({"event": "phase", "phase": "running", "future_key": 42}) is None
     assert C.validate_launcher_event({"event": "check", "check": {"participants": [{"name": "E"}], "extra": 1}}) is None
     assert C.validate_launcher_event({"event": "heartbeat", "seq": 2}) is None
+    assert C.validate_launcher_event({"event": "can_status", "seq": 3, "state": "recording", "networks": ["CAN_A"]}) is None
+    assert C.validate_launcher_event({
+        "event": "can_batch", "seq": 4, "networks": ["CAN_A"],
+        "frames": [[12.5, 0, 0x123, 0, 8, "0102030405060708"], [None, 0, 0x0CF00400, 1, 0, ""]],
+    }) is None
+    assert C.validate_launcher_event({
+        "event": "can_dropped", "seq": 5, "count": 3, "queue": {"CAN_A": 1}, "stream": {"CAN_A": 2}, "untimed": {},
+    }) is None
 
     for bad in (
         {"event": "run_start", "run": ""},
@@ -649,6 +674,10 @@ def test_validate_launcher_event_passthrough_and_bad_shapes() -> None:
         {"event": "result", "result": []},
         {"event": "control_link", "name": "E", "state": 1},
         {"event": "scenario_step", "index": 0, "status": "ok"},
+        {"event": "can_status", "state": "unknown", "networks": []},
+        {"event": "can_batch", "networks": ["CAN_A"], "frames": [[1.0, 1, 0x123, 0, 8, ""]]},
+        {"event": "can_batch", "networks": ["CAN_A"], "frames": [[-1.0, 0, 0x123, 0, 8, ""]]},
+        {"event": "can_dropped", "count": -1, "queue": {}, "stream": {}, "untimed": {}},
     ):
         reason = C.validate_launcher_event(bad)
         assert isinstance(reason, str) and reason, bad

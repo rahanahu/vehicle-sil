@@ -106,6 +106,34 @@ class LogSourceStats(ContractModel):
     dropped: NonNegInt
 
 
+class CanNetworkDrops(ContractModel):
+    total: NonNegInt
+    queue: NonNegInt
+    stream: NonNegInt
+    untimed: NonNegInt
+    buffer: NonNegInt
+
+
+class CanDropCounts(ContractModel):
+    total: NonNegInt
+    queue: NonNegInt
+    stream: NonNegInt
+    untimed: NonNegInt
+    buffer: NonNegInt
+    by_network: dict[StrictStr, CanNetworkDrops]
+
+
+class CanSummary(ContractModel):
+    state: Literal["off", "waiting", "recording", "ended"]
+    reason: StrictStr | None
+    networks: list[StrictStr]
+    total_frames: NonNegInt
+    kept_frames: NonNegInt
+    oldest_seq: PosInt | None
+    latest_seq: NonNegInt
+    dropped: CanDropCounts
+
+
 class SessionProblem(ContractModel):
     code: NonEmptyStr
     message: StrictStr
@@ -278,6 +306,7 @@ class SessionWsSummary(ContractModel):
     timeline_url: Utf8Str | None
     stop_at_ms: StepMs | None = None
     intent: SessionIntentSummary
+    can: CanSummary
 
 
 class SessionSummary(SessionWsSummary):

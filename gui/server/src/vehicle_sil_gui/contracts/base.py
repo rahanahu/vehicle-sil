@@ -234,8 +234,24 @@ CommandId = Annotated[StrictInt, Field(ge=0, le=MAX_ID)]
 StepMs = Annotated[StrictInt, Field(ge=1, le=STEP_MS_MAX)]
 AtMs = Annotated[StrictInt, Field(ge=0, le=STEP_MS_MAX)]
 RecordAfterFailMs = Annotated[StrictInt, Field(ge=RECORD_AFTER_FAIL_MS_MIN, le=RECORD_AFTER_FAIL_MS_MAX)]
+def _list_to_tuple(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
 FiniteFloat = Annotated[StrictFloat, Field(allow_inf_nan=False)]
 FiniteNumber = StrictInt | FiniteFloat
+NonNegFiniteNumber = NonNegInt | Annotated[StrictFloat, Field(ge=0.0, allow_inf_nan=False)]
+CanId = Annotated[StrictInt, Field(ge=0, le=0x1FFFFFFF)]
+CanFlags = Annotated[StrictInt, Field(ge=0, le=7)]
+CanDlc = Annotated[StrictInt, Field(ge=0, le=64)]
+CanBatchFrameTuple = Annotated[
+    tuple[NonNegFiniteNumber | None, NonNegInt, CanId, CanFlags, CanDlc, StrictStr],
+    BeforeValidator(_list_to_tuple),
+]
+CanFrameTuple = Annotated[
+    tuple[PosInt, NonNegFiniteNumber | None, NonNegInt, CanId, CanFlags, CanDlc, StrictStr],
+    BeforeValidator(_list_to_tuple),
+]
 SpeedValue = Union[
     Literal["max"],
     Annotated[StrictInt, Field(ge=1, le=int(SPEED_MAX))],

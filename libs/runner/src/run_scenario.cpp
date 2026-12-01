@@ -221,7 +221,16 @@ void RunScenario::drain_can(std::optional<SimTime> before)
     {
         return;
     }
-    RunCanRecorder::Taken taken = can_recorder_.take();
+    RunCanRecorder::Taken taken = can_recorder_.take_timeline();
+    for (std::size_t i = 0; i < taken.queue_dropped.size(); ++i)
+    {
+        if (taken.queue_dropped[i] > 0)
+        {
+            record_->note_can_dropped(
+                can_recorder_.network_name(static_cast<std::uint16_t>(i)), taken.queue_dropped[i],
+                i < taken.queue_dropped_from.size() ? taken.queue_dropped_from[i] : std::nullopt);
+        }
+    }
     for (std::size_t i = 0; i < taken.untimed_dropped.size(); ++i)
     {
         if (taken.untimed_dropped[i] > 0)
@@ -407,7 +416,7 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     }
     if (record_ && record_->can_enabled())
     {
-        can_recorder_.recording_begins();
+        can_recorder_.timeline_begins();
     }
     engine_->begin(found);
     port_->give_up = [this] { return quit_.load(); };
@@ -864,7 +873,7 @@ void RunScenario::loop(SimulationController& controller)
                 if (record_ != nullptr)
                 {
                     samples_.events_ends();
-                    can_recorder_.recording_ends();
+                    can_recorder_.timeline_ends();
                     pending_events_.clear();
                     pending_can_.clear();
                 }
@@ -966,7 +975,7 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             if (has_record)
             {
                 samples.events_ends();
-                can.recording_ends();
+                can.timeline_ends();
             }
         }
     } ends{samples_, can_recorder_, record_ != nullptr};
@@ -1031,7 +1040,7 @@ void RunScenario::end()
     if (record_ != nullptr)
     {
         samples_.events_ends();
-        can_recorder_.recording_ends();
+        can_recorder_.timeline_ends();
     }
     if (ctx_.plan.allow_scenarios)
     {

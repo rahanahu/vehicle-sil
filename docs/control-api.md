@@ -556,7 +556,7 @@ python -m vehicle_sil_control.generate          # generates the stubs in python/
 |---|---|
 | Python version | 3.11 or later. |
 | Versions and dependencies | `python/pyproject.toml` (`dependencies = []`, `python -S` safe; shares pure Events v4 protocol constants and NDJSON command builders `protocol.py` and lazy gRPC helpers `grpc_helpers.py` with `gui/server`), `pyproject.toml` at the repository root (`uv sync`, or `uv sync --only-group control` for Control API packages only) and `uv.lock` (see "Python (uv)" in [build.md](build.md#python-uv)). In the prebuilt tools, `<tools>/python/requirements-control.txt` pins the packages that `Control` needs. |
-| Standard library only vs gRPC | `Launch`, `Serve`, `RunHandle`, `LaunchError`, `ServeError`, `control_address`, `Timeline`, `TimelineError`, `decode_j1939_id`, `diff_timelines`, and the `timeline` / `--help` CLI commands use only the standard library (`python -S` safe) and import no gRPC modules. `Control`, `Control.for_current_run()`, `run.control()`, and live gRPC CLI commands import `grpcio`, `protobuf`, and generated stubs lazily on use (`generate --out DIR` writes elsewhere; set `VEHICLE_SIL_CONTROL_STUBS=DIR` to load them). |
+| Standard library only vs gRPC | `SimTime`, `ms`, `ns`, `s`, `check_config`, `CheckResult`, `Launch`, `Serve`, `RunHandle`, `LaunchError`, `ServeError`, `control_address`, `Timeline`, `TimelineError`, `decode_j1939_id`, `diff_timelines`, and the `timeline` / `--help` CLI commands use only the standard library (`python -S` safe) and import no gRPC modules. `Control`, `Control.for_current_run()`, `launch.control()`, `run.control()`, `WriteError`, `StepUntilResult`, and live gRPC CLI commands import `grpcio`, `protobuf`, and generated stubs lazily on use (`generate --out DIR` writes elsewhere; set `VEHICLE_SIL_CONTROL_STUBS=DIR` to load them). |
 | Outside `.venv` or without `uv sync` | Set `export PYTHONPATH=$PWD/python` before running `python -m vehicle_sil_control.generate` or your scripts, and install `pip install grpcio grpcio-tools protobuf`. |
 | Without uv (MSYS2 UCRT64) | Set `export PYTHONPATH=$PWD/python` and install with `pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools`. |
 
@@ -585,7 +585,10 @@ In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tl
 
 | Member | Details |
 |---|---|
+| `id` | The opaque run ID assigned by the launcher (symmetric with `RunHandle.id`). |
 | `address` | The address of the Control Server. It waits for the `control_server` event, then returns. |
+| `control(**options)` | Returns `Control(launch.address, run=launch.id, **options)`. Passing `run=...` raises `TypeError`. |
+| `timeline()` | Loads and returns `Timeline` for this run (requires `timeline=<path>`; raises `LaunchError` if not configured or not yet written). |
 | `pid`, `participant_pids` | The launcher child PID (`int`), and a `dict[str, int]` mapping each started participant name to its PID from Events v4 `participant`/`started` events seen so far. |
 | `events` | The list of the events read so far, as dicts (`bad_lines` holds malformed stdout lines; `stderr_text` holds stderr when `stderr=subprocess.PIPE`). |
 | `result` | The result. |
@@ -600,7 +603,7 @@ In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tl
 
 If the launcher ends without printing a result, or the run ends before the awaited event arrives, `LaunchError` is raised. Its message includes the result, error findings with their `detail` (such as `--describe` stderr, capped to 500 characters), and—on abnormal exit without a result—the command, exit code, and captured stderr tail.
 
-If you start the launcher yourself, `control_address(lines)` returns `address` of the first `control_server` event in the event lines (strings or dicts).
+If you start the launcher yourself, `control_address(lines)` returns `address` of the first `control_server` event in the event lines (strings or dicts). To validate a configuration or scenario and inspect described variables before starting a run, call `check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=None, strict=None, file_only=False, timeout=30.0, cwd=None)` (standard library only; delegates strictly to `vehicle_sil_launch check --json`). It returns `CheckResult(ok, result, findings, participants, networks, scenario, raw)` with `.variables(participant=None, writable=None, include_builtin=False)`.
 
 ### Run sequentially in one launcher (`Serve`, `RunHandle`)
 
@@ -643,6 +646,7 @@ In `Serve(launcher, config, *, once=False, control=False, address="0", credentia
 | `start_event`, `result_event`, `events`, `participant_pids`, `result`, `status`, `launcher_ends` | The `run_start` event, the `result` event once finished, events for this run, a `dict[str, int]` of participant name to PID from `participant`/`started` events of this run, the `result` dict and embedded settled `status` (`ExecutionStatus`), and whether the launcher ends with this run. |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | Waits for the first matching event of this run. |
 | `control(**options)` | Returns `Control(run.address, run=run.id, **options)`. Passing `run=...` raises `TypeError`. |
+| `timeline()` | Loads and returns `Timeline` for this run (requires `timeline=<path>`; raises `ServeError` if not configured or not yet written). |
 | `send(command)` | Sends a stdin command targeted at this run (`"run": run.id`). |
 | `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | Runs a dynamic scenario on a run started with `allow_scenarios=True`. Pass exactly one of `scenario` (path) or `yaml` (inline YAML string; strings that would exceed the 64 KiB stdin line limit spill automatically to a temporary file with `files_beside` defaulting to the config directory and are deleted afterward). Raises `ServeError` (with `reason` such as `"scenarios-not-allowed"`, `"scenario-busy"`, `"scenario-check-failed"`, `"not-set-up"`) if refused; returns the `scenario_start` event when `wait=False`, or awaits and returns the `scenario_result` event within the remaining `timeout` when `wait=True`. |
 | `wait_scenario(scenario_id=None, timeout=60.0)` | Returns an already buffered `scenario_result` event or waits for the next matching one (`scenario_id` if given, otherwise the next unconsumed one in order). Raises `ServeError` if the run ends first or the timeout expires. |
@@ -666,14 +670,20 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
     seq = c.write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
     c.wait(seq, until="queued")         # advance only once every participant has it (at is after the paused time, so no write is too late)
     c.sim.run_until(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)   # 100 ms (in ns)
+    print(c.wait(seq).target("Engine").applied_at)   # SimTime(100 ms)
     print(c.values("Engine").values["engine.speed"])
     for update in c.watch(peers=["Body"]):           # Peer, Values, EventInfo, Operation
         print(update)
         break
 ```
 
-Times are virtual time in nanoseconds. Make them with `ms()` and `s()`. Pass `late="apply_next"` to `c.write(..., at=..., late="apply_next")` to apply in the next step if `at` has already passed (default `"reject"`). Pass `timeout=<seconds>` to `c.watch(..., timeout=5.0)` to bound a watch stream in wall-clock seconds (`None` waits indefinitely; expiry raises `ControlError` with code `DEADLINE_EXCEEDED`).
+Virtual simulation times and durations are represented by the immutable type `SimTime` (not a subclass of `int`, storing integer nanoseconds `.ns` with `.ms` and `.s` properties). Construct them with `ms()`, `s()`, `ns()`, or `SimTime.from_ms()` / `from_s()` / `from_ns()`. Every simulation-time argument in `Control` / `Control.sim` (`step`, `step_and_wait`, `run_until`, `run_until_and_wait`, `pause`, `write`, `write_and_apply`, `step_until`) requires a `SimTime` and rejects bare `int`/`float` with `TypeError` (and arithmetic/comparisons between `SimTime` and bare numbers likewise raise `TypeError`). Returned time fields (`TimeState.now`, `TimeState.pause_target`, `Values.time`, `Target.applied_at`, `EventInfo.time`) are `SimTime` (or `None` when unset). Pass `late="apply_next"` to `c.write(..., at=..., late="apply_next")` to apply in the next step if `at` has already passed (default `"reject"`). Pass `timeout=<seconds>` to `c.watch(..., timeout=5.0)` to bound a watch stream in wall-clock seconds (`None` waits indefinitely; expiry raises `ControlError` with code `DEADLINE_EXCEEDED`).
+
+High-level stepping and write helpers eliminate common two-round-trip boilerplate and fail fast on rejected writes:
+
+- `c.sim.step_and_wait(duration, *, timeout=None)` and `c.sim.run_until_and_wait(at, *, timeout=None)` combine `step()`/`run_until()` with `wait_paused()` and return the settled `TimeState`.
+- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` sends a write and raises `WriteError` (a subclass of `ControlError` carrying `operation` and `failed` targets with actionable hints) if any target fails. When `step` is given (paused stepping mode), it waits for `until="queued"`, checks `raise_for_status(allow_queued=True)` immediately so `invalid`/`late`/`rejected` writes fail without waiting for timeout, calls `sim.step_and_wait(step)`, waits for `until="done"`, and calls `raise_for_status()`.
+- `Operation.target(peer)` raises `KeyError(peer)` if absent; `Operation.ok`, `Operation.failed_targets(allow_queued=False)`, and `Operation.raise_for_status(allow_queued=False)` inspect and enforce write outcomes.
 
 `c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` wall-clock seconds for the operation `seq` (gRPC `WaitOperation`) and returns it:
 
@@ -736,7 +746,7 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 - While the simulation is advancing, `paused` is false and `now` is the time before or during the advance. If the simulation is fast, it may already have reached the time and stopped.
 - Where a `step()` ends is in its response: `pause_target` while the simulation is advancing, and `now` once it has stopped there (`paused` is true). If stdin or another client sends a time command at the same moment, the response may already show that command's effect; the launcher's `command` event of each step has the time of that step (`at_ms`).
 - Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming, and `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
-- `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(0)` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
+- `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(ms(0))` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
 - When `TimeState.running` is false, `ended` is true if the simulation has ended, and false if it has not started yet.
 
 ### Peers and variable information (`peers()`, `watch()`)
@@ -857,38 +867,28 @@ Which peers `values` contains:
 
 ### Wait for a condition in virtual time
 
-To stop when a value meets a condition, and at the same virtual time in every run, advance in steps and read each paused time with `snapshot()`. A `watch()` at a set speed followed by `pause()` stops wherever the simulation is when the pause arrives, which depends on the computer.
+To stop when a value meets a condition, and at the same virtual time in every run, use `c.step_until(predicate, *, step, max_duration, peers=(), builtin=True, collect=False, timeout=None)` (or advance in steps and read each paused time with `snapshot()`). A `watch()` at a set speed followed by `pause()` stops wherever the simulation is when the pause arrives, which depends on the computer.
 
 ```python
-import time
+from vehicle_sil_control import ms, s
 
-from vehicle_sil_control import ms
-
-
-def step_and_read(c, peer, duration):
-    """Advances by `duration`, then returns the paused time and the values of `peer` from its step at that time."""
-    c.sim.step(duration)
-    now = c.sim.wait_paused().now
-    while True:
-        values = c.snapshot([peer]).values.get(peer)
-        if values is not None and values.time >= now:   # the peer's step at `now` has sent its values
-            return now, values
-        time.sleep(0.001)                                # wall clock only: virtual time stands still
-
-
-c.sim.wait_paused()                                      # started with start_paused=True: stands at 0
-while True:
-    now, values = step_and_read(c, "Engine", ms(10))
-    if values.values["engine.speed"] >= 1000:
-        break
-print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")   # the same in every run
+c.sim.wait_paused()  # started with start_paused=True: stands at 0 ms
+res = c.step_until(
+    lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
+    step=ms(10),
+    max_duration=s(2),
+    peers=["Engine"],
+    collect=True,
+)
+if res.matched:
+    print(f"engine.speed {res.snapshot.values['Engine'].values['engine.speed']} rpm at {res.time}")
 ```
 
 | Rule | Details |
 |---|---|
-| Why the inner loop | The values of a step that starts exactly at the paused time arrive while the simulation stands still, after `wait_paused()` may have returned (see the guarantees above). Waiting until `Values.time` reaches `now` makes every run evaluate the same sample. |
-| The step size | A multiple of the peer's step and of its `sample_period` (10 ms by default), starting from a time at which the peer samples. Otherwise the peer takes no sample at `now`, and the inner loop does not end. |
-| The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than the condition can take, or bound the loop. |
+| Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. `predicate` is evaluated on the initial snapshot (`steps == 0`) and after each `step_and_wait()` until `predicate` is truthy or `elapsed >= max_duration` (clamping the final step to `max_duration`). |
+| Sample freshness | Every step strictly before `now` is guaranteed present (`consistent` is `True`). For samples stamped exactly at `now`, `step_until()` polls with backoff up to 50 ms wall-clock (bounded by `timeout`) for `Values.time >= now` to arrive so off-grid `step` sizes never hang. For strict cross-run determinism on the step at `now`, choose `step` as a multiple of the target peers' `step_ms` and `sample_period` (10 ms by default). |
+| The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than `max_duration` can reach. |
 
 ### Analyze timelines offline (`Timeline`)
 
@@ -977,6 +977,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Python exception or warning | Raised when |
 |---|---|
 | `ControlError` | A call failed (`code` and `reason` describe the failure). |
+| `WriteError` | Subclass of `ControlError`; raised by `Operation.raise_for_status()` and `Control.write_and_apply()` when one or more target peers fail (`operation` and `failed` hold the structured targets, with actionable hints in the message). |
 | `LaunchError` | The launcher ended without printing a result, or the run ended before the awaited event arrived. |
 | `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`, `run_scenario`, `wait_scenario`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"`, `"busy"`, `"scenarios-not-allowed"`, `"scenario-busy"`, or `"scenario-check-failed"`). |
 | `TimelineError` | Subclass of `ValueError`; a timeline file could not be read, is not format 2, has malformed structure, or received an invalid query argument. |

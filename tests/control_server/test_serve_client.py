@@ -21,7 +21,7 @@ from unittest import mock
 
 import grpc
 
-from vehicle_sil_control import Control, ControlError, Launch, Serve, ServeError, ms
+from vehicle_sil_control import Control, ControlError, Launch, LaunchError, Serve, ServeError, Timeline, ms
 from vehicle_sil_control.protocol import (
     REASON_SCENARIO_BUSY,
     REASON_SCENARIO_CHECK_FAILED,
@@ -564,6 +564,75 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(len(final["scenarios"]), 1)
         after_tmp = set(glob.glob(os.path.join(tempfile.gettempdir(), "vehicle-sil-serve-scenario-*.yaml")))
         self.assertEqual(after_tmp - before_tmp, set())
+
+    def test_run_handle_and_launch_timeline_and_control_symmetry(self) -> None:
+        cfg = _config("serve_timeline_symmetry")
+        tl_serve = SCRATCH / "serve_run.timeline.json"
+        tl_launch = SCRATCH / "launch_run.timeline.json"
+        tl_serve.unlink(missing_ok=True)
+        tl_launch.unlink(missing_ok=True)
+
+        # 1. RunHandle.timeline(): error when timeline was not requested; loads Timeline when requested.
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(stop_at_ms=50, timeout=scaled(60.0)) as run_no_tl:
+                run_no_tl.wait(timeout=scaled(120.0))
+                with self.assertRaises(ServeError):
+                    run_no_tl.timeline()
+
+            with runner.start(
+                stop_at_ms=100,
+                record=["Engine.engine.speed", "Engine.engine.throttle"],
+                timeline=tl_serve,
+                timeout=scaled(60.0),
+            ) as run_tl:
+                res = run_tl.wait(timeout=scaled(120.0))
+                self.assertEqual(res["result"], "passed", res)
+                tl = run_tl.timeline()
+                self.assertIsInstance(tl, Timeline)
+                summary = tl.summary()
+                self.assertGreaterEqual(summary["variables"]["total"], 2)
+
+            # Reusing an existing timeline path must still raise ServeError before wait() (never load stale file).
+            self.assertTrue(tl_serve.is_file())
+            with runner.start(
+                start_paused=True,
+                stop_at_ms=100,
+                record=["Engine.engine.speed"],
+                timeline=tl_serve,
+                timeout=scaled(60.0),
+            ) as run_reuse:
+                with run_reuse.control(timeout=scaled(10.0)) as c_reuse:
+                    c_reuse.sim.wait_paused(timeout=scaled(30.0))
+                    with self.assertRaises(ServeError):
+                        run_reuse.timeline()
+                    c_reuse.sim.resume()
+                res_reuse = run_reuse.wait(timeout=scaled(120.0))
+                self.assertEqual(res_reuse["result"], "passed", res_reuse)
+                self.assertIsInstance(run_reuse.timeline(), Timeline)
+
+        # 2. Launch.id, Launch.control(), and Launch.timeline() (even after wait_paused when 0-byte file exists).
+        with Launch(
+            LAUNCH,
+            cfg,
+            start_paused=True,
+            stop_at_ms=100,
+            record=["Engine.engine.speed", "Engine.engine.throttle"],
+            timeline=tl_launch,
+        ) as launch:
+            self.assertTrue(launch.id)
+            with launch.control(timeout=scaled(10.0)) as c:
+                self.assertEqual(c.run, launch.id)
+                c.sim.wait_paused(timeout=scaled(30.0))
+                self.assertTrue(tl_launch.is_file())  # launcher has created the 0-byte file at run startup
+                with self.assertRaises(LaunchError):
+                    launch.timeline()  # must raise LaunchError, not TimelineError on 0-byte file
+                c.write_and_apply({"Engine": {"engine.throttle": 45.0}}, step=ms(40))
+                c.sim.resume()
+            res_l = launch.wait(timeout=scaled(120.0))
+            self.assertEqual(res_l["result"], "passed", res_l)
+            tl_l = launch.timeline()
+            self.assertIsInstance(tl_l, Timeline)
+            self.assertGreaterEqual(tl_l.summary()["variables"]["total"], 2)
 
 
 if __name__ == "__main__":

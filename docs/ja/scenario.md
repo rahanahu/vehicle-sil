@@ -294,6 +294,8 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 終わる時刻が実行の前にわかる手順は、前の手順の結果によらず、書いた時刻どおりに進みます。
 
+たとえば `hold_for_ms` を付けた `expect` は閉区間 `[T, T + hold_for_ms]` を検査して `T + hold_for_ms` で終わるため、`after_ms` のない後続の `set`（`after_ms: 0`）は `T + hold_for_ms` に実行され、その時刻のサンプル取得より前に反映されます（[値の見え方](#値の見え方)）。
+
 待つ手順が P + タイムステップで終わるのは、次の理由です。ランチャーは、時刻 t のサンプルを、その次の controller のステップ P で確実に持っています。次の手順の書き込みが間に合う最初の時刻が P + タイムステップなので、そこを終わりとします。例では、回転数が 1700 になったサンプルが 330 ms、P が 335 ms、終わりが 340 ms です。
 
 そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms` で書きます）。時刻が戻る `at_ms` もエラーです。
@@ -326,7 +328,14 @@ ECU は、ステップの終わりの全変数の値を 1 組（サンプル）�
 | `ramp`、`wave` の横の `expect` | [動かしている間ずっと確認する](#動かしている間ずっと確認する)にあります。 |
 
 - ECU の 1 つのステップの中で変わって戻った値は見えません。値はステップの終わりに読むからです。シナリオが判定できる細かさは、ECU のステップまでです。
-- `hold_for_ms` の手順は T + `hold_for_ms` で終わり、`after_ms` のない次の手順は同じ時刻に始まります。ある時刻の書き込みは、その時刻の条件を判定する前に反映される（[`set` と同じ時刻の `expect`](#set-と同じ時刻の-expect)）ので、保持の最後のサンプルには、次の手順の書き込みがもう表れます。保持の外に出すには、次の手順に 0 より大きい `after_ms` を付けます。
+- `hold_for_ms` の手順は閉区間 `[T, T + hold_for_ms]` を検査し、`T + hold_for_ms` で終わります。`after_ms` のない後続の `set`（`after_ms: 0`）は `T + hold_for_ms` に実行され、サンプル取得より前に反映されるため（[`set` と同じ時刻の `expect`](#set-と同じ時刻の-expect)）、保持の最後のサンプルにはその `set` の値がもう表れます。`hold_for_ms` の直後に監視対象の状態を変えるときは、少なくとも 1 ECU ステップ以上の `after_ms`（10 ms ステップの ECU なら `after_ms: 10` など）を付けてください。
+
+  ```yaml
+    - expect: { Engine.engine.throttle: 50 }
+      hold_for_ms: 100
+    - after_ms: 10   # at least one ECU step so T + 100 samples 50 before changing it
+      set: { Engine.engine.throttle: 0 }
+  ```
 - ECU は、`ecu_main` の実行ファイルのように、サンプルをステップの中で送信する必要があります。Control API の通信を自作した実行ファイルが別のスレッドから送信すると、ランチャーがその時刻を判定した後にサンプルが届くことがあります。そのサンプルは判定に入らず、実行に警告 `control-link-late-values` が出ます。
 - サンプルが 1 つもない変数は、どの条件も成り立ちません（指摘の文は `it had no value yet (no sample of its ECU had arrived)`）。変数間比較でも、左辺または右辺のサンプルが未着であるか非有限値（`NaN`・`Inf`）のときは、`ne` を含む全演算子が `false` になります。
 - 条件が 2 つの変数を比較するとき（`{ variable: ... }`）は、左辺と右辺の両方の ECU をシナリオが読むものとして扱います（`samples: every_step` での `--sample-every-step` 付与、および `--timeline` での `watched: true` と `sampled` 系列の記録）。同じ仮想時刻のサンプルは全 participant 分を一括反映してから条件を評価するため、`simulation.yaml` の定義順で合否は変わりません。右辺がシナリオで駆動する入力（`dither` を含む）のときも、予約した `written` 値ではなく ECU が適用して返した `sampled` 値で比較します。
@@ -1247,6 +1256,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `code`、`message` | 失敗したときと、スキップしたときにあります（ほかは null）。 |
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
+| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。 |
 
 | 手順の `status` | 意味 |
 |---|---|
@@ -1303,7 +1313,26 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
         "at_ms": 200,
         "end_ms": null,
         "code": "scenario-failed",
-        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)"
+        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)",
+        "failure": {
+          "at_ms": 200,
+          "code": "scenario-failed",
+          "conditions": [
+            {
+              "variable": "Engine.engine.speed",
+              "expected": [
+                {
+                  "op": "ge",
+                  "value": 1700,
+                  "tolerance": null
+                }
+              ],
+              "actual": 1050,
+              "sample_ms": 200
+            }
+          ],
+          "writes": []
+        }
       },
       {
         "index": 3,
@@ -1323,7 +1352,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 
 ### `serve [--once]`
 
-手順が始まったとき（`status` は `running`）と、結果が決まったときに、イベント `scenario_step`（`steps[]` と同じキー）が出力されます。結果のイベントにも `scenario` があります。
+手順が始まったとき（`status` は `running`）と、結果が決まったときに、イベント `scenario_step`（`failure` を除く `steps[]` と同じキー）が出力されます。結果のイベントにも `scenario` があります。
 
 スキップする手順の `scenario_step`（`status` は `skipped`、`at_ms` は null）は 1 回で、その手順の時刻が決まったときに出力されます。実行の前からわかっているので、仮想時間がそこへ進むより前に出力されることがあります。
 

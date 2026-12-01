@@ -17,7 +17,7 @@ DEFAULT_FEATURES = [
     "scenario-cases", "scenario-templates",
     "connections", "connect", "check-text", "compare-commands", "serve", "check-file-only",
     "serve-prepare", "control-metrics", "external-registry", "record-signals", "record-after-fail",
-    "manual-timeline", "record-events", "record-can",
+    "manual-timeline", "record-events", "record-can", "can-live",
 ]
 
 

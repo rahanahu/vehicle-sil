@@ -41,10 +41,13 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `control_link` | シミュレーションが始まった直後（`phase` の `running` の前）に、participant ごとに 1 回 | `name`、`state`、`variables`、`version` |
 | `log` | participant か `vehicle_sil_launch` が 1 行書いたとき | `source`、`line` |
 | `log_dropped` | 読む側が遅くて `log` を書けなかったとき、その場所に | `count`、`sources` |
+| `can_status` | ライブ CAN キャプチャ（`record_can`）が始まったとき、終わったとき | `state`、`networks` |
+| `can_batch` | ライブ CAN フレーム（`record_can`）を記録したとき | `networks`、`frames` |
+| `can_dropped` | CAN フレームがキャプチャリング上限、時刻なし、または読む側の遅れで落ちたとき | `count`、`queue`、`stream`、`untimed` |
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
 | `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時） |
-| `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー |
+| `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー（`failure` を除く） |
 | `scenario_result` | 動的シナリオが終わったとき（成功・失敗・未完了） | `scenario_id`、`scenario` |
 | `time` | 仮想時間が進んだとき、別の時刻で一時停止したとき、遅れているとき | `sim_ms`、`actual_speed`、`late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` |
 | `state` | 実行の状態か、受け付ける操作が変わったとき | `rev`、`phase`、`paused`、`paused_at_ms`、`holding`、`speed`、`pacing`、`stop`、`scenario`、`handed_over`、`scenario_over_at_ms`、`allowed`、`outside` |
@@ -109,6 +112,19 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `log_dropped` | `sources` | `source` ごとの数のオブジェクト（例: `{"Engine": 120, "vehicle_sil_launch": 1}`） |
 
 `log_dropped` は[読む側が遅いとき](#読む側が遅いとき読まないとき)にあります。
+
+`can_status`、`can_batch`、`can_dropped`（`record_can` が `true` のときだけ）:
+
+| イベント | キー | 値 |
+|---|---|---|
+| `can_status` | `state` | `"recording"`、`"no_can_networks"`、`"ended"` のいずれか |
+| `can_status` | `networks` | 構成順の CAN ネットワーク名の配列（`state` が `"no_can_networks"` のときは `[]`） |
+| `can_batch` | `networks` | 各フレームの `net_idx` が指す CAN ネットワーク名の配列 |
+| `can_batch` | `frames` | `[at_ms, net_idx, id, flags, dlc, data_hex]` タプルの配列（`at_ms`: 有限の仮想時刻 ms、`flags`: ビットマスク `1` 拡張 ID・`2` RTR・`4` CAN FD、`data_hex`: 大文字 16 進データ、RTR または 0 バイトでは `""`） |
+| `can_dropped` | `count` | `queue`、`stream`、`untimed` を合わせたドロップ総数 |
+| `can_dropped` | `queue` | ランチャーの固定長キャプチャリング満杯で上書きされたネットワーク別フレーム数 |
+| `can_dropped` | `stream` | 読む側が遅いために `can_batch` から省かれたネットワーク別フレーム数 |
+| `can_dropped` | `untimed` | SIL Kit の `timestamp < 0` により除外されたネットワーク別フレーム数 |
 
 `finding` のキーは、`severity`、`code`、`file`、`line`、`participant`、`network`、`message`、`detail` です。
 
@@ -369,6 +385,8 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `outside` | そのネットワークのブリッジの `started` より後、`result` より前（[つないだネットワークの数（`outside`）](#つないだネットワークの数outside)） |
 | `participant` の `joined` | SIL Kit のライフサイクルで参加する participant だけ |
 | `control_link` | 必須の participant の `joined` がそろった後、`phase` の `running` の前に、設定ファイルの順 |
+| `can_status` | `phase` の `running` の前に `"recording"` または `"no_can_networks"`、ライブ記録が終わったときに `phase` の `stopping` より前に `"ended"` |
+| `can_batch`、`can_dropped` | `can_status` の `"recording"` から `"ended"` の間（`after_scenario: "pause"` の引き継ぎ後も含む） |
 | `participant` の `failed` | 失敗と決めた時点ですぐ |
 | `command` | そのコマンドで起きること（`phase` の `stopping` など）より前 |
 | `state` | ふつうは、それを変えたもののイベントの後。古い `state` が 1 つ間に挟まることがあり、最後の `state` は正しい内容です（[`state` のイベント](#state-のイベント)） |
@@ -483,16 +501,17 @@ participant の `log` の終わりの側には、保証がありません。part
 | イベント | 扱い |
 |---|---|
 | `log` | 待っている `log` が 4096 行または 1 MiB を超える間は、書かずに数えます。 |
+| `can_batch` | 待っている `can_batch` が 64 バッチまたは 512 KiB を超える間は、書かずにネットワークごとの数を `can_dropped`（`stream`）へ数えます。 |
 | 仮想時間が進んだことだけを通知する `time` | ほかのイベントが書けずに待っている間は、作りません。 |
 | 一時停止している時刻を通知する `time` | 作ります。 |
 | そのほかのイベント | 捨てません。 |
 
-数えた `log` は、その場所に `log_dropped` を 1 行書いて通知します（読む側がまた読み始めたときに受け取ります）。`count` と `sources` は、その行を書く時点までに数えた分です。
+数えた `log` は、その場所に `log_dropped` を 1 行書いて通知します（読む側がまた読み始めたときに受け取ります）。`count` と `sources` は、その行を書く時点までに数えた分です。省かれた `can_batch` のフレームとキャプチャリング上限・時刻なしの CAN ドロップも同じように 1 行の `can_dropped`（`count`、`queue`、`stream`、`untimed`）に集約します。
 
 次のどちらかのときは、読む側がいなくなったものとして扱います（[読む側がいなくなったとき](#読む側がいなくなったとき)）。
 
 - 書き込みが 30 秒のあいだまったく進まない。
-- `log` 以外のイベントが 4096 個を超えて待っている。
+- `log` と `can_batch` 以外のイベントが 4096 個を超えて待っている。
 
 「30 秒進まない」の数え方:
 
@@ -741,7 +760,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "manual-timeline",
     "record-events",
     "record-can",
-    "dynamic-scenarios"
+    "dynamic-scenarios",
+    "can-live"
   ]
 }
 ```
@@ -822,6 +842,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `record-events` | `check` と `run` の `--record-events`、要求ファイル・`serve` インライン `intent` の `"record_events"`、および `--timeline` の上限付き仮想時刻付き構造化 ECU イベント（`events[]` と `limits.events_*`） |
 | `record-can` | `check` と `run` の `--record-can`、要求ファイル・`serve` インライン `intent` の `"record_can"`、および受動的な SIL Kit CAN オブザーバーによる `--timeline` の上限付き仮想時刻付き CAN フレーム（`can_frames[]` と `limits.can_*`） |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario` コマンド、`scenario_start` / `scenario_result` イベント、`scenario_step.scenario_id`、および `result.scenarios[]` |
+| `can-live` | `serve` と `serve --once` で `record_can` が `true` のときに `--timeline` と独立して出力するライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`） |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -861,6 +882,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `record-events` | `--record-events`、要求ファイルと `serve` `intent` の `"record_events"`、`record_events` が `true` のときの `--scenario` なし `--timeline`、および `--timeline` の省略可能な `events[]`・`limits.events_per_participant`・`limits.events_total`・`limits.events_dropped[]` |
 | `record-can` | `--record-can`、要求ファイルと `serve` `intent` の `"record_can"`、`record_can` が `true` のときの `--scenario` なし `--timeline`、および `--timeline` の省略可能な `can_frames[]`・`limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped[]` |
 | `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`、標準入力 `run_scenario`（`scenario`、`yaml`、`case`、`params`、`cli_params`、`files_beside`）、イベント `scenario_start`・`scenario_result`、`scenario_step.scenario_id`、`result.scenarios[]`、理由コード `scenarios-not-allowed`・`scenario-busy`・`scenario-check-failed` |
+| `can-live` | `serve [--once]` で `record_can` が `true` のときのイベント `can_status`・`can_batch`・`can_dropped`（`timeline` の有無によらず出力）、上限付き `can_batch` ストリームドロップ集約、および `after_scenario: "pause"` 引き継ぎ後も継続するライブ CAN ストリーミング |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 
@@ -881,7 +903,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `hello` | ランチャー（先頭 1 回） | `"vehicle_sil_events": 4`、`"vehicle_sil"`、`"pid"`、`"file"`、`"arguments"`、`"launcher": "<instance>"` |
 | `status` | ランチャー（`run` なし） | ランチャー状態遷移時（`unprepared`、`cold_only`、`preparing`、`ready`、`running`、`ending`、`contaminated`）および `{"command":"status"}` への応答: `"id"`、`"instance"`、`"status_rev"`、`"launcher_state"`、`"config"`、`"eligibility"`、`"launcher_allowed"`、`"active_run_id"`、`"last_run_id"`、`"run_state"` |
 | `run_start` | 実行（`"run": "<ID>"`） | 実行のイベント窓を開く。`"id"` に `run` コマンドの `"id"` を返す（省略時は `null`） |
-| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`outside`、`finding`、`scenario_start`、`scenario_step`、`scenario_result`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
+| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`can_status`、`can_batch`、`can_dropped`、`outside`、`finding`、`scenario_start`、`scenario_step`、`scenario_result`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
 | `result` | 実行（`"run": "<ID>"`） | 実行のイベント窓を閉じる。`"launcher_ends": <bool>`、`"status": {...}`（確定後の `ExecutionStatus`）、`"result": {...}` を持つ。この後に同じ `"run"` のイベントは出ない |
 | `command` | ランチャー（`run` なし） | ランチャー直下の拒否（`accepted: false`）。`"asked_run"`（指定がなければ `null`）を追加 |
 | `prepare` | ランチャー（`run` なし） | `{"command":"prepare"}` への応答: `"id"`、`"accepted"`、`"reason"`、`"message"`、`"status"`（`ExecutionStatus`）、`"metadata"`（`participants`、`networks`、`variants`、`file_sha256`。`!accepted` 時は `null`）、`"findings"` |
@@ -901,7 +923,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 - `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"` 文字列と `"disable"`、`"enable"`、`"manual"` 配列を指定可能）、`status`、`metadata`（`file_sha256` を含む）、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
-- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"timeline"` なしで記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`、`"record_can"`）を指定した場合は、即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
+- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"record_can": true` は `"timeline"` なしでもライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`）を出力し、タイムライン専用の記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`）を `"timeline"` なしで指定した場合は即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
 - `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
 

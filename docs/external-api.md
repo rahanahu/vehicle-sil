@@ -14,12 +14,12 @@ Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is
 |---|---|---|
 | Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v5 (`vehicle_sil_gui: 5`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
 | OpenAPI 3.1.0 (all 17 endpoints) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all 17 `/api/*` HTTP endpoints (`TimeCommandRequest` with required `run_id` and `instance`, `TimeCommandAck`, `ErrorResponse`, status codes); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
-| WebSocket server frames schema | `build/gui-protocol/schemas/ws-server.schema.json` (generated) | Draft 2020-12 JSON Schema for all 13 server-to-client WebSocket frames (`hello`, `synced`, `session`, `event`, `allowed`, `runtime`, `variables`, `values`, `operation`, `availability`, `dropped`, `resync`, `error`) |
-| WebSocket client frames schema | `build/gui-protocol/schemas/ws-client.schema.json` (generated) | Draft 2020-12 JSON Schema for all 3 client-to-server WebSocket frames (`auth`, `watch`, `unwatch`) |
+| WebSocket server frames schema | `build/gui-protocol/schemas/ws-server.schema.json` (generated) | Draft 2020-12 JSON Schema for all 15 server-to-client WebSocket frames (`hello`, `synced`, `session`, `event`, `allowed`, `runtime`, `variables`, `values`, `operation`, `availability`, `dropped`, `resync`, `error`, `can_status`, `can_frames`) |
+| WebSocket client frames schema | `build/gui-protocol/schemas/ws-client.schema.json` (generated) | Draft 2020-12 JSON Schema for all 5 client-to-server WebSocket frames (`auth`, `watch`, `unwatch`, `watch_can`, `unwatch_can`) |
 | WebSocket `command` event schema | `build/gui-protocol/schemas/ws-command-event.schema.json` (generated) | Draft 2020-12 JSON Schema for asynchronous WebSocket `command` events (`accepted`, `reason`, `message`, `id`, `asked_run`) |
 | CLI `--json` readiness schema | `build/gui-protocol/schemas/cli-json.schema.json` (generated) | Draft 2020-12 JSON Schema for the `vehicle-sil-gui --json` stdout readiness line |
 | Dashboard file schema | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | Draft 2020-12 JSON Schema for `<configuration>.dashboard.yaml` |
-| Wire examples | `build/gui-protocol/examples/` (generated) | 60 captured HTTP and WebSocket JSON exchanges covering all 17 HTTP endpoints, exported on demand via `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` and validated against the generated schemas |
+| Wire examples | `build/gui-protocol/examples/` (generated) | 61 captured HTTP and WebSocket JSON exchanges covering all 17 HTTP endpoints, exported on demand via `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` and validated against the generated schemas |
 | TypeScript client library | [gui/client/README.md](../gui/client/README.md) | `@vehicle-sil/gui-client` (`connect()` front door and low-level `createClient()`) |
 
 All GUI Server API schemas (`openapi.yaml` and `schemas/*.schema.json`) are exported deterministically offline without starting a server into `build/gui-protocol/` (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
@@ -46,6 +46,7 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 | Running simulations (`run`, `test`, `serve`) | [simulation-run.md](simulation-run.md) |
 | Events v4 (`serve [--once]`), stdin commands, and `version --json` | [simulation-events.md](simulation-events.md) |
 | Control API (gRPC) and Python SDK | [control-api.md](control-api.md) |
+| AI coding agent workflow and bundled skills | [ai-workflow.md](ai-workflow.md) |
 | C++ build, FetchContent, and public CMake targets | [build.md](build.md#use-from-another-project-fetchcontent), [architecture.md](architecture.md#targets) |
 
 ## Runnable Examples

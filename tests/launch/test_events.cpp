@@ -1841,13 +1841,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "manual-timeline",
     "record-events",
     "record-can",
-    "dynamic-scenarios"
+    "dynamic-scenarios",
+    "can-live"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2019,6 +2020,36 @@ TEST_CASE(events_v4_scenario_step_and_result_preserve_optional_step_name)
     CHECK(out[1].find(R"("name":)") == std::string::npos);
     CHECK(out[2].find(R"("event":"result")") != std::string::npos);
     CHECK(out[2].find(R"("name":"apply throttle")") != std::string::npos);
+
+    // Events v4 scenario_step contract must not emit "failure" even when StepFailure is populated.
+    Sink failSink;
+    EventStream& failStream = failSink.start();
+    scenario::ScenarioStepRun failed = named;
+    failed.status = scenario::StepStatus::Failed;
+    failed.code = "scenario-failed";
+    failed.message = "mismatch";
+    failed.failure.emplace();
+    failed.failure->conditions.push_back(scenario::StepFailedCondition{
+        "Engine.engine.speed",
+        {scenario::StepExpectedComparison{scenario::Compare::Ge, 1700.0, "", std::nullopt}},
+        1050.0,
+        SimTime{200ms},
+        {},
+    });
+    failStream.scenario_step(failed);
+    RunReport failReport;
+    failReport.run.emplace();
+    failReport.run->scenario.result.emplace();
+    failReport.run->scenario.result->file = "scenarios/s.yaml";
+    failReport.run->scenario.result->status = scenario::ScenarioStatus::Failed;
+    failReport.run->scenario.result->steps = {failed};
+    CHECK(failStream.result(format_result_event(failReport, true)));
+    const auto failOut = failSink.lines();
+    CHECK_EQ(failOut.size(), std::size_t{2});
+    CHECK(failOut[0].find(R"("event":"scenario_step")") != std::string::npos);
+    CHECK(failOut[0].find(R"("failure":)") == std::string::npos);
+    CHECK(failOut[1].find(R"("event":"result")") != std::string::npos);
+    CHECK(failOut[1].find(R"("failure":{)") != std::string::npos);
 }
 
 TEST_CASE(events_participant_manual_emits_null_for_omitted_command_or_directory)
@@ -2195,4 +2226,163 @@ TEST_CASE(dynamic_scenario_events_result_json_and_report_rollup)
     plainReport.run.emplace();
     plainReport.run->end.simulation = SimulationEnd::ReachedStopAt;
     CHECK(format_run_json(plainReport).find("\"scenarios\"") == std::string::npos);
+}
+
+TEST_CASE(event_stream_can_live_wire_format_and_slow_reader_drop_coalescing)
+{
+    using vehicle_sil::runner::CapturedCanFrame;
+
+    // 1. Exact Events v4 JSON wire format inside an open_run() window.
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        auto win = stream.open_run("run-42", 7);
+
+        win->can_status("recording", {"CAN_A", "CAN_B"});
+
+        CapturedCanFrame stdFrame{};
+        stdFrame.at = SimTime{0ms};
+        stdFrame.net_idx = 0;
+        stdFrame.id = 0x123u;
+        stdFrame.dlc = 2;
+        stdFrame.data_len = 2;
+        stdFrame.data[0] = 0x0Au;
+        stdFrame.data[1] = 0xBCu;
+
+        CapturedCanFrame extFdFrame{};
+        extFdFrame.at = SimTime{} + std::chrono::microseconds(12'500);
+        extFdFrame.net_idx = 1;
+        extFdFrame.id = 0x18FEF100u;
+        extFdFrame.flags = CapturedCanFrame::kFlagExtended | CapturedCanFrame::kFlagFd;
+        extFdFrame.dlc = 9;
+        extFdFrame.data_len = 12;
+        for (std::size_t i = 0; i < 12; ++i)
+        {
+            extFdFrame.data[i] = static_cast<std::uint8_t>(0x10u + i);
+        }
+
+        CapturedCanFrame rtrFrame{};
+        rtrFrame.at = SimTime{25ms};
+        rtrFrame.net_idx = 0;
+        rtrFrame.id = 0x321u;
+        rtrFrame.flags = CapturedCanFrame::kFlagRtr;
+        rtrFrame.dlc = 4;
+        rtrFrame.data_len = 4; // must still format as "" because rtr() is true
+
+        const std::vector<CapturedCanFrame> batch{stdFrame, extFdFrame, rtrFrame};
+        win->can_batch({"CAN_A", "CAN_B"}, batch);
+        win->can_dropped({{"CAN_A", 10}}, {{"CAN_B", 2}});
+        win->can_status("ended", {"CAN_A", "CAN_B"});
+        CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
+
+        const auto lines = sink.lines();
+        CHECK_EQ(lines.size(), std::size_t{6});
+        check_text(shape(lines).substr(0, shape(lines).rfind("result ")),
+                   R"(run_start "run":"run-42","id":7}
+can_status "run":"run-42","state":"recording","networks":["CAN_A","CAN_B"]}
+can_batch "run":"run-42","networks":["CAN_A","CAN_B"],"frames":[[0,0,291,0,2,"0ABC"],[12.5,1,419361024,5,9,"101112131415161718191A1B"],[25,0,801,2,4,""]]}
+can_dropped "run":"run-42","count":12,"queue":{"CAN_A":10},"stream":{},"untimed":{"CAN_B":2}}
+can_status "run":"run-42","state":"ended","networks":["CAN_A","CAN_B"]}
+)");
+    }
+
+    // 2. Slow-reader flood isolation: Kind::Can respects max_can_batches, coalesces stream + queue +
+    //    untimed drops per network in-place, NEVER increments waiting_events(), and NEVER triggers
+    //    max_other_events stream closure while state / command / result still pass cleanly!
+    {
+        Sink sink;
+        EventStreamOptions options = Sink::quiet();
+        options.max_can_batches = 2;
+        options.max_other_events = 4;
+        EventStream& stream = sink.start(options);
+        auto win = stream.open_run("flood-1", 1);
+        CHECK(stream.wait_written(10s));
+
+        sink.block();
+        win->phase(Phase::Running); // writer blocks inside this line
+        CHECK(sink.wait_inside());
+        CHECK_EQ(win->waiting_events(), std::size_t{0});
+
+        CapturedCanFrame fA{};
+        fA.at = SimTime{10ms};
+        fA.net_idx = 0;
+        fA.id = 0x100u;
+        fA.dlc = 1;
+        fA.data_len = 1;
+        fA.data[0] = 0xFFu;
+
+        CapturedCanFrame fB = fA;
+        fB.net_idx = 1;
+        fB.id = 0x200u;
+
+        const std::vector<std::string> nets{"CAN_A", "CAN_B"};
+        const std::vector<CapturedCanFrame> twoFrames{fA, fB};
+
+        // Flood 100 batches (200 frames): first 2 batches (4 frames) wait in queue, remaining 98
+        // batches (196 frames: 98 CAN_A, 98 CAN_B) drop and coalesce into one can_dropped line!
+        for (int i = 0; i < 100; ++i)
+        {
+            win->can_batch(nets, twoFrames);
+            if (i == 10 || i == 50)
+            {
+                win->can_dropped({{"CAN_A", 5}}, {{"CAN_B", 3}});
+            }
+        }
+        // State and command events during the CAN flood must not close the stream (waiting_events < 4).
+        CHECK_EQ(win->waiting_events(), std::size_t{0});
+        RunState st{};
+        st.rev = 1;
+        st.phase = Phase::Running;
+        win->state(st);
+        st.rev = 2;
+        win->state(st); // replaces rev 1 in place
+        win->command(stop_command(), "stdin");
+        CHECK_EQ(win->waiting_events(), std::size_t{1});
+        CHECK(!stream.closed());
+
+        sink.unblock();
+        CHECK(stream.wait_written(10s));
+
+        // After reader catches up, new batches flow again and any later flood gets its own can_dropped place.
+        win->can_batch(nets, std::span<const CapturedCanFrame>(&fA, 1));
+        win->can_status("ended", nets);
+        CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
+        CHECK(sink.closed().empty());
+
+        const auto lines = sink.lines();
+        std::size_t batchCount = 0;
+        std::size_t droppedCount = 0;
+        std::string droppedLine;
+        bool sawRev2 = false;
+        bool sawStopCmd = false;
+        for (const std::string& line : lines)
+        {
+            if (line.find(R"("event":"can_batch")") != std::string::npos)
+            {
+                ++batchCount;
+            }
+            if (line.find(R"("event":"can_dropped")") != std::string::npos)
+            {
+                ++droppedCount;
+                droppedLine = line;
+            }
+            if (line.find(R"("event":"state")") != std::string::npos && line.find(R"("rev":2)") != std::string::npos)
+            {
+                sawRev2 = true;
+            }
+            if (line.find(R"("event":"command")") != std::string::npos &&
+                line.find(R"("command":"stop")") != std::string::npos)
+            {
+                sawStopCmd = true;
+            }
+        }
+        CHECK_EQ(batchCount, std::size_t{3});   // 2 before overflow + 1 after catch-up
+        CHECK_EQ(droppedCount, std::size_t{1}); // 98 dropped batches + 2 upstream can_dropped coalesced into 1!
+        // Total dropped = 98*2 (stream: 98 CAN_A, 98 CAN_B) + 2*5 (queue: 10 CAN_A) + 2*3 (untimed: 6 CAN_B) = 212.
+        CHECK(droppedLine.find(
+                  R"("run":"flood-1","count":212,"queue":{"CAN_A":10},"stream":{"CAN_A":98,"CAN_B":98},"untimed":{"CAN_B":6}})") !=
+              std::string::npos);
+        CHECK(sawRev2);
+        CHECK(sawStopCmd);
+    }
 }

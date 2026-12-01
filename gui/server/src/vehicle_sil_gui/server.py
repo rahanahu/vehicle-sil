@@ -19,6 +19,7 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from . import client_files, timelines
+from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
 from .contracts import (AppResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
@@ -229,6 +230,7 @@ class Options:
     limits: Limits = field(default_factory=Limits)
     variables: bool = True  # start the launcher's control server and read the ECUs' variables from it
     variable_limits: VariableLimits = field(default_factory=VariableLimits)
+    can_limits: CanLimits = field(default_factory=lambda: CAN_LIMITS)
     # (address, token) -> the source of a run's variables; None: the launcher's control server over gRPC
     # (control.GrpcSource). The tests put a stand-in here.
     source: Callable[[str, str], Source] | None = None
@@ -278,6 +280,7 @@ class GuiServer:
             limits=options.limits,
             variables=options.variables,
             variable_limits=options.variable_limits,
+            can_limits=options.can_limits,
             source=options.source,
             save=options.save,
             command_changes_allowed=options.command_changes_allowed,
@@ -294,8 +297,9 @@ class GuiServer:
             auth=options.auth,
             token=options.token,
             variable_limits=options.variable_limits,
+            can_limits=options.can_limits,
         )
-        self.runs.bind_hub(self.ws.hub, self.ws.wake_watches)
+        self.runs.bind_hub(self.ws.hub, self.ws.wake_watches, self.ws.wake_can)
         self.static = StaticFiles(options.web_dir)
         self.timeline_page = timelines.find_page_dir()
         self._timeline_warned = False  # the timeline page is missing: said once on stderr, at the first request

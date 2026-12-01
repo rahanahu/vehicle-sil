@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,7 +38,7 @@ inline constexpr int kEventsFormat = 4;
 inline constexpr int kVersionFormat = 1;
 /// What this launcher can do, by name, for a reader that asks "is it there" instead of comparing
 /// versions (`version --json`'s "features"). Names are only added.
-inline constexpr std::array<std::string_view, 43> kFeatures{"events",
+inline constexpr std::array<std::string_view, 44> kFeatures{"events",
                                                             "stdin-commands",
                                                             "check-variables",
                                                             "speed",
@@ -79,7 +80,8 @@ inline constexpr std::array<std::string_view, 43> kFeatures{"events",
                                                             "manual-timeline",
                                                             "record-events",
                                                             "record-can",
-                                                            "dynamic-scenarios"};
+                                                            "dynamic-scenarios",
+                                                            "can-live"};
 
 /// `version`: "vehicle_sil_launch <version>\n".
 [[nodiscard]] std::string format_version_text();
@@ -130,6 +132,10 @@ struct EventStreamOptions
     /// "log" events wait in the queue up to these limits; more are dropped and counted.
     std::size_t max_log_lines = 4096;
     std::size_t max_log_bytes = std::size_t{1} << 20;
+    /// "can_batch" events wait in the queue up to these limits; more are dropped and counted in
+    /// "can_dropped", without counting toward max_other_events.
+    std::size_t max_can_batches = 64;
+    std::size_t max_can_bytes = std::size_t{512} * 1024;
     /// The other events are never dropped: the stream closes when more than this many wait.
     std::size_t max_other_events = 4096;
     /// The time for "t_ms" (empty: a steady clock from the stream's construction).
@@ -278,9 +284,20 @@ public:
     /// "scenario_result" (allow_scenarios): a dynamic scenario finished (passed, failed, or incomplete).
     void dynamic_scenario_result(std::uint64_t scenario_id, const scenario::ScenarioRun& result) override;
     /// One line of a participant's output (`source`: its name) or of the launcher
-    /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". The only
-    /// event that may be dropped (see above).
+    /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". Droppable on
+    /// slow readers (like "can_batch").
     void log(const std::string& source, const std::string& line) override;
+    /// "can_status": live CAN capture lifecycle ("recording", "no_can_networks", "ended") and the
+    /// tapped CAN network names indexed by CapturedCanFrame::net_idx.
+    void can_status(std::string_view state, const std::vector<std::string>& networks) override;
+    /// "can_batch": virtual-timestamped CAN frames observed on `networks` (droppable on slow
+    /// readers up to max_can_batches / max_can_bytes, coalescing excess into "can_dropped").
+    void can_batch(const std::vector<std::string>& networks,
+                   std::span<const runner::CapturedCanFrame> frames) override;
+    /// "can_dropped": per-network capture-ring (`queue_dropped`) and untimed (`untimed_dropped`)
+    /// CAN frame drop deltas, coalesced in place on slow readers alongside `stream` drops.
+    void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& queue_dropped,
+                     const std::vector<std::pair<std::string, std::uint64_t>>& untimed_dropped) override;
     /// "outside" (run --connect): what the bridge of `network` has counted so far (the result's
     /// outside[].to_outside and from_outside). Not dropped, unlike "log".
     void outside(const std::string& network, std::uint64_t to_outside, std::uint64_t from_outside) override;

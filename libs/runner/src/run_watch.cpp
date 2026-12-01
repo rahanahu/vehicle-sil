@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vehicle_sil::runner::detail {
@@ -175,6 +177,76 @@ std::string StandStill::stopping(std::int64_t now_ms, std::chrono::steady_clock:
     return line;
 }
 
+void RunWatch::emit_live_can_taken(const RunCanRecorder::Taken& taken)
+{
+    const auto& can_networks = can_recorder_.can_networks();
+    if (taken.has_drops())
+    {
+        std::vector<std::pair<std::string, std::uint64_t>> queue_dropped;
+        std::vector<std::pair<std::string, std::uint64_t>> untimed_dropped;
+        for (std::size_t i = 0; i < taken.queue_dropped.size() && i < can_networks.size(); ++i)
+        {
+            if (taken.queue_dropped[i] > 0)
+            {
+                queue_dropped.emplace_back(can_networks[i], taken.queue_dropped[i]);
+            }
+        }
+        for (std::size_t i = 0; i < taken.untimed_dropped.size() && i < can_networks.size(); ++i)
+        {
+            if (taken.untimed_dropped[i] > 0)
+            {
+                untimed_dropped.emplace_back(can_networks[i], taken.untimed_dropped[i]);
+            }
+        }
+        if (!queue_dropped.empty() || !untimed_dropped.empty())
+        {
+            out_.event([&](RunEvents& e) { e.can_dropped(queue_dropped, untimed_dropped); });
+        }
+    }
+    const std::span<const CapturedCanFrame> all(taken.frames);
+    for (std::size_t offset = 0; offset < all.size(); offset += RunCanRecorder::kDefaultLiveBatchFrames)
+    {
+        const std::size_t count = std::min(RunCanRecorder::kDefaultLiveBatchFrames, all.size() - offset);
+        const auto batch = all.subspan(offset, count);
+        out_.event([&](RunEvents& e) { e.can_batch(can_networks, batch); });
+    }
+}
+
+void RunWatch::drain_live_can()
+{
+    if (!ctx_.plan.live_can || !can_recorder_.live_recording())
+    {
+        return;
+    }
+    constexpr std::size_t kMaxBatchesPerPoll =
+        RunCanRecorder::kLiveRingCapacity / RunCanRecorder::kDefaultLiveBatchFrames;
+    for (std::size_t batch = 0; batch < kMaxBatchesPerPoll; ++batch)
+    {
+        const RunCanRecorder::Taken taken =
+            can_recorder_.take_live(RunCanRecorder::kDefaultLiveBatchFrames);
+        if (taken.empty())
+        {
+            break;
+        }
+        emit_live_can_taken(taken);
+        if (taken.frames.size() < RunCanRecorder::kDefaultLiveBatchFrames)
+        {
+            break;
+        }
+    }
+}
+
+void RunWatch::finish_live_can()
+{
+    if (!ctx_.plan.live_can || !can_recorder_.live_recording())
+    {
+        return;
+    }
+    const RunCanRecorder::Taken remaining = can_recorder_.take_live_and_end();
+    emit_live_can_taken(remaining);
+    out_.event([this](RunEvents& e) { e.can_status("ended", can_recorder_.can_networks()); });
+}
+
 void RunWatch::note_timing(SimulationController& controller)
 {
     const TimeState s = controller.time_state();
@@ -230,6 +302,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         notes_.note_time(controller, TimeNote::Poll);
         out_.outside_due(std::chrono::steady_clock::now());
         recorder_.drain();
+        drain_live_can();
         const TimeState time = controller.time_state();
         if (!running)
         {
@@ -504,6 +577,7 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
     outcome_.time_changed = ctx_.commands.first_time_change();
     scenario_.finish(controller, watched, forScenario, outcome_);
     recorder_.finish(controller, watched, outcome_);
+    finish_live_can();
     note_timing(controller);
     // The run's end is known: what the participants' steps before it said of the networks. The
     // hub's tap goes with it.

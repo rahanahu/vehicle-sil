@@ -169,13 +169,18 @@ class ServeUnitTest(unittest.TestCase):
         env["PYTHONPATH"] = str(_PYTHON_DIR)
         code = (
             "import sys, vehicle_sil_control as c, vehicle_sil_control.launcher, vehicle_sil_control.serve, "
-            "vehicle_sil_control.timeline, vehicle_sil_control.__main__; "
+            "vehicle_sil_control.timeline, vehicle_sil_control.sim_time, vehicle_sil_control.check, "
+            "vehicle_sil_control.__main__; "
             "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
-            "Timeline, TimelineError, decode_j1939_id, diff_timelines; "
+            "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
+            "SimTime, ms, ns, s, check_config, CheckResult; "
             "assert {'Serve', 'RunHandle', 'ServeError', 'Launch', 'LaunchError', 'control_address', "
-            "'Timeline', 'TimelineError', 'decode_j1939_id', 'diff_timelines'} <= set(c.__all__); "
+            "'Timeline', 'TimelineError', 'decode_j1939_id', 'diff_timelines', "
+            "'SimTime', 'ms', 'ns', 's', 'check_config', 'CheckResult'} <= set(c.__all__); "
             "assert issubclass(ServeError, LaunchError); "
             "assert issubclass(TimelineError, ValueError); "
+            "assert not issubclass(SimTime, int); "
+            "assert ms(500) == s(0.5) == ns(500_000_000); "
             "assert 'grpc' not in sys.modules; "
             "assert 'vehicle_sil_control.client' not in sys.modules"
         )
@@ -189,10 +194,13 @@ class ServeUnitTest(unittest.TestCase):
             "Launch", "LaunchError", "control_address",
             "Serve", "RunHandle", "ServeError",
             "Timeline", "TimelineError", "decode_j1939_id", "diff_timelines",
+            "SimTime", "ms", "ns", "s",
+            "check_config", "CheckResult",
+            "StepUntilResult", "WriteError",
         } <= set(pkg.__all__))
         self.assertTrue(issubclass(ServeError, LaunchError))
 
-        for mod_name in ("launcher.py", "serve.py", "timeline.py", "__main__.py"):
+        for mod_name in ("launcher.py", "serve.py", "timeline.py", "sim_time.py", "check.py", "__main__.py"):
             tree = ast.parse((_PYTHON_DIR / "vehicle_sil_control" / mod_name).read_text(encoding="utf-8"))
             for node in tree.body:
                 if isinstance(node, ast.Import):
@@ -2535,7 +2543,9 @@ class ServeUnitTest(unittest.TestCase):
                 sys.modules.pop("vehicle_sil_control.__main__", None)
 
     def test_launch_and_serve_public_methods_have_docstrings(self) -> None:
-        for cls in (Launch, Serve, RunHandle):
+        from vehicle_sil_control import CheckResult, SimTime
+
+        for cls in (Launch, Serve, RunHandle, SimTime, CheckResult):
             self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
             for name, member in vars(cls).items():
                 if name.startswith("_"):

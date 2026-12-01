@@ -98,6 +98,22 @@ export type {
   WriteValue,
 } from './variable-state';
 
+// Live CAN trace and J1939 helpers
+export { CAN_WATCH_PERIOD_MS, MAX_CLIENT_CAN_FRAMES } from './can';
+export type {
+  CanDropCounts,
+  CanFrame,
+  CanNetworkDrops,
+  CanSnapshot,
+  CanState,
+  CanSummary,
+  CanVisibilityState,
+  CanWatchOptions,
+  ClientCan,
+} from './can';
+export { decodeJ1939Id, formatCanDataHex, formatCanIdHex, parseCanHexId } from './can-j1939';
+export type { J1939DaKind, J1939Decoded } from './can-j1939';
+
 // Read-only values
 export type { Readable } from './values';
 
@@ -139,6 +155,8 @@ export {
   PROTOCOL_VERSION,
   ProtocolError,
   readAppInfo,
+  readCanDropCounts,
+  readCanSummary,
   readCheckResponse,
   readConfigList,
   readConfigText,
@@ -163,6 +181,10 @@ export type {
   AfterScenario,
   AppInfo,
   AuthMessage,
+  CanFrameTuple,
+  CanFramesMessage,
+  CanServerLimits,
+  CanStatusMessage,
   CheckNetwork,
   CheckOutcome,
   CheckParticipant,
@@ -263,6 +285,7 @@ export type {
   VariablesSummary,
   OperationReport,
   VariableAvailability,
+  WatchCanMessage,
   WatchMessage,
   WriteAnswer,
 } from './protocol';

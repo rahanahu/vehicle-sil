@@ -8,6 +8,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/control/agent.hpp"
+#include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
 
 #include <chrono>
@@ -564,4 +565,160 @@ TEST_CASE(ecu_variables_report_their_availability_from_the_steps)
                                              "vehicle-sil gives the ECU"));
     CHECK(throws_with<std::invalid_argument>([&] { ecu.set_availability("nvm.y", control::Availability::Inactive); },
                                              "\"Nvm\""));
+}
+
+namespace {
+
+std::vector<control::Event> run_receive_handler_log_scenario(std::optional<SilKitOptions> silkit)
+{
+    constexpr vehicle_sil::j1939::Pgn kPgnDiag{0xFF20};
+
+    Simulation sim(silkit);
+    Ecu& tx = sim.add_ecu("Tx", 10ms);
+    auto& txRaw = tx.can("RAW_CAN");
+    auto& txNode = tx.j1939("J1939_CAN").add_node({0x10});
+    auto& txEth = tx.ethernet("ETH");
+    tx.on_step([&](SimTime now) {
+        if (now == at(0ms) || now == at(20ms))
+        {
+            vehicle_sil::can::Frame raw{};
+            raw.id = 0x123;
+            raw.length = 1;
+            raw.data[0] = static_cast<std::uint8_t>(ms(now));
+            CHECK(txRaw.send(raw) == vehicle_sil::can::RawSendStatus::Ok);
+
+            const std::uint8_t payload[1]{static_cast<std::uint8_t>(ms(now))};
+            static_cast<void>(txNode.send(kPgnDiag, payload));
+
+            const std::uint8_t ethBytes[15]{
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // destination (broadcast)
+                0x02, 0x00, 0x00, 0x00, 0x00, 0x01, // source
+                0x88, 0xB5,                         // EtherType
+                static_cast<std::uint8_t>(ms(now)), // payload
+            };
+            const auto ethFrame = vehicle_sil::eth::Frame::from(ethBytes);
+            CHECK(ethFrame.has_value());
+            CHECK(txEth.send(*ethFrame) == vehicle_sil::eth::SendStatus::Ok);
+        }
+    });
+
+    Ecu& rx = sim.add_ecu("Rx", 10ms);
+    int mode = 0;
+    rx.input(
+        "rx.mode",
+        [&] { return mode; },
+        [&](int v) {
+            mode = v;
+            rx.log(control::EventLevel::Info, "setter:" + std::to_string(v));
+        });
+    auto& rxRaw = rx.can("RAW_CAN");
+    auto& rxNode = rx.j1939("J1939_CAN").add_node({0x20});
+    auto& rxEth = rx.ethernet("ETH");
+    rxRaw.on_frame([&](const vehicle_sil::can::TimedFrame&) {
+        rx.log(control::EventLevel::Info, "raw:" + std::to_string(mode));
+    });
+    rxNode.on_message(kPgnDiag, [&](const vehicle_sil::j1939::Message&) {
+        rx.log(control::EventLevel::Info, "j1939:" + std::to_string(mode));
+    });
+    rxEth.on_frame([&](const vehicle_sil::eth::TimedFrame&) {
+        rx.log(control::EventLevel::Info, "eth:" + std::to_string(mode));
+    });
+    rx.on_step([&](SimTime now) {
+        if (now == at(10ms) || now == at(30ms))
+        {
+            rx.log(control::EventLevel::Info, "step:" + std::to_string(mode));
+        }
+    });
+
+    auto& rxAgent = rx.agent();
+    CHECK(rxAgent.submit({1, {{"rx.mode", std::int64_t{1}}}, at(10ms)}).status == control::SubmitStatus::Queued);
+    CHECK(rxAgent.submit({2, {{"rx.mode", std::int64_t{2}}}, at(30ms)}).status == control::SubmitStatus::Queued);
+
+    sim.run_for(40ms);
+    std::vector<control::Event> events;
+    rxAgent.drain_events(events);
+    return events;
+}
+
+void check_receive_handler_log_events(const std::vector<control::Event>& events)
+{
+    // Both 10 ms and 30 ms steps receive raw CAN, J1939, and Ethernet frames before rx.mode is
+    // written (so receive handlers observe the pre-write mode: 0 at 10 ms, 1 at 30 ms), yet every
+    // ecu.log() inside those handlers stamps the current step time (10 ms / 30 ms, not 0 ms / 20 ms).
+    const std::vector<std::pair<long long, std::string>> expected{
+        {10, "raw:0"},   {10, "j1939:0"}, {10, "eth:0"},   {10, "setter:1"}, {10, "step:1"},
+        {30, "raw:1"},   {30, "j1939:1"}, {30, "eth:1"},   {30, "setter:2"}, {30, "step:2"},
+    };
+    std::vector<std::pair<long long, std::string>> actual;
+    for (const auto& e : events)
+    {
+        actual.emplace_back(ms(e.time), e.text);
+    }
+    CHECK(actual == expected);
+}
+
+} // namespace
+
+TEST_CASE(ecu_log_in_receive_handlers_stamps_current_step_time_and_preserves_order_locally)
+{
+    check_receive_handler_log_events(run_receive_handler_log_scenario(std::nullopt));
+}
+
+TEST_CASE(ecu_log_in_receive_handlers_stamps_current_step_time_and_preserves_order_on_silkit)
+{
+    check_receive_handler_log_events(run_receive_handler_log_scenario(SilKitOptions{}));
+}
+
+TEST_CASE(ecu_log_in_local_bench_receive_handler_on_step_zero_and_later)
+{
+    vehicle_sil::LocalBench bench;
+    Ecu& ecu = bench.add_ecu("Rx", 10ms);
+    int param = 0;
+    ecu.input("rx.param", &param, {.parameter = true});
+    auto& raw = ecu.can("RAW_CAN");
+    raw.on_frame([&](const vehicle_sil::can::TimedFrame& f) {
+        ecu.log(control::EventLevel::Info, "rx:" + std::to_string(f.frame.data[0]) + ":param=" + std::to_string(param));
+    });
+    ecu.on_step([&](SimTime now) {
+        if (now == at(0ms) || now == at(10ms))
+        {
+            ecu.log(control::EventLevel::Info, "step:param=" + std::to_string(param));
+        }
+    });
+
+    // Log before first step still stamps SimTime{}.
+    ecu.log(control::EventLevel::Info, "before_run");
+    CHECK(ecu.agent().submit({1, {{"rx.param", std::int64_t{5}}}, std::nullopt}).status == control::SubmitStatus::Queued);
+
+    // Frame injected before step 0 is received in step 0 (0 ms), before rx.param = 5 takes effect;
+    // frame injected at 5 ms is received in step 1 (10 ms), after rx.param = 5 took effect.
+    vehicle_sil::can::Frame f0{};
+    f0.id = 0x100;
+    f0.length = 1;
+    f0.data[0] = 0;
+    CHECK(bench.inject("RAW_CAN", SimTime{} - 1ms, f0) == vehicle_sil::can::SendResult::Accepted);
+
+    vehicle_sil::can::Frame f1{};
+    f1.id = 0x100;
+    f1.length = 1;
+    f1.data[0] = 1;
+    CHECK(bench.inject("RAW_CAN", at(5ms), f1) == vehicle_sil::can::SendResult::Accepted);
+
+    bench.run_for(20ms);
+
+    std::vector<control::Event> events;
+    ecu.agent().drain_events(events);
+    const std::vector<std::pair<long long, std::string>> expected{
+        {0, "before_run"},
+        {0, "rx:0:param=0"},
+        {0, "step:param=5"},
+        {10, "rx:1:param=5"},
+        {10, "step:param=5"},
+    };
+    std::vector<std::pair<long long, std::string>> actual;
+    for (const auto& e : events)
+    {
+        actual.emplace_back(ms(e.time), e.text);
+    }
+    CHECK(actual == expected);
 }

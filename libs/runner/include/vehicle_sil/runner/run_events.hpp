@@ -8,17 +8,21 @@
 #pragma once
 
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/process/process.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -35,6 +39,27 @@ inline constexpr std::string_view kManualStaysLine = " (started by you, manual) 
 /// Fixed control client name attached to scenario writes (excluded from Watch in-flight counts;
 /// docs/control-api.md, schema/shared-constants.json).
 inline constexpr std::string_view kScenarioClient = "scenario";
+
+/// Fixed-width POD CAN frame captured on a SIL Kit CAN network without heap allocations.
+struct CapturedCanFrame
+{
+    static constexpr std::uint8_t kFlagExtended = 1u << 0;
+    static constexpr std::uint8_t kFlagRtr = 1u << 1;
+    static constexpr std::uint8_t kFlagFd = 1u << 2;
+
+    SimTime at{};
+    std::uint16_t net_idx = 0;
+    std::uint32_t id = 0;
+    std::uint8_t dlc = 0;
+    std::uint8_t data_len = 0;
+    std::uint8_t flags = 0;
+    std::array<std::uint8_t, 64> data{};
+
+    [[nodiscard]] constexpr bool extended() const noexcept { return (flags & kFlagExtended) != 0; }
+    [[nodiscard]] constexpr bool rtr() const noexcept { return (flags & kFlagRtr) != 0; }
+    [[nodiscard]] constexpr bool fd() const noexcept { return (flags & kFlagFd) != 0; }
+};
+static_assert(std::is_trivially_copyable_v<CapturedCanFrame>);
 
 /// The event "time": the virtual time and how it keeps up. Whether the simulation stands still and
 /// the speed set are in the event "state" (RunState), not here.
@@ -141,9 +166,20 @@ public:
     /// Dynamic scenario finished (passed, failed, or incomplete).
     virtual void dynamic_scenario_result(std::uint64_t /*scenario_id*/, const scenario::ScenarioRun& /*result*/) {}
     /// One line of a participant's output (`source`: its name) or of the launcher
-    /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". The only
-    /// thing told here that an implementation may drop.
+    /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". May be
+    /// dropped on slow readers (alongside `can_batch`).
     virtual void log(const std::string& source, const std::string& line) = 0;
+    /// Live CAN capture lifecycle status ("recording", "no_can_networks", "ended") and the
+    /// tapped CAN network names indexed by CapturedCanFrame::net_idx.
+    virtual void can_status(std::string_view state, const std::vector<std::string>& networks) = 0;
+    /// A batch of virtual-timestamped CAN frames observed on `networks` (droppable on slow
+    /// readers, coalesced into `can_dropped`).
+    virtual void can_batch(const std::vector<std::string>& networks,
+                           std::span<const CapturedCanFrame> frames) = 0;
+    /// Per-network CAN frame drop deltas from the capture ring (`queue_dropped`) and untimed
+    /// SIL Kit timestamp < 0 rejections (`untimed_dropped`). Coalesced on slow readers.
+    virtual void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& queue_dropped,
+                             const std::vector<std::pair<std::string, std::uint64_t>>& untimed_dropped) = 0;
     /// run --connect: what the bridge of `network` has counted so far (the result's
     /// outside[].to_outside and from_outside).
     virtual void outside(const std::string& network, std::uint64_t to_outside, std::uint64_t from_outside) = 0;
@@ -151,9 +187,9 @@ public:
     virtual void finding(const std::string& file, const config::Finding& finding) = 0;
     /// The simulation's virtual time as the controller sees it, and how it goes.
     virtual void time(const TimeEvent& time) = 0;
-    /// How many things told but "log" have not got out yet (short, no wait). The run does not
-    /// tell that only the time has moved while some wait: a reader that falls behind is not
-    /// given up because of them.
+    /// How many things told excluding droppable events (`log`, `can_batch`) have not got out yet
+    /// (short, no wait). The run does not tell that only the time has moved while some wait: a
+    /// reader that falls behind is not given up because of them.
     [[nodiscard]] virtual std::size_t waiting_events() const = 0;
 };
 

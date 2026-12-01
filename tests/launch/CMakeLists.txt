@@ -298,6 +298,10 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     # The scenario ethernet: examples/ethernet, next to examples/ecu_main in the build tree.
     add_dependencies(vehicle_sil_launch_run_launcher vehicle_sil_eth_sensor_ecu vehicle_sil_eth_display_ecu)
   endif()
+  if(TARGET standard_silkit_participant)
+    # The scenario events_can_live: examples/standard_silkit_participant, next to examples/ecu_main.
+    add_dependencies(vehicle_sil_launch_run_launcher standard_silkit_participant)
+  endif()
   vehicle_sil_add_scenario_tests(vehicle_sil_launch_run_launcher
     PREFIX launch_run LABELS integration launch TIMEOUT 300
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/run
@@ -314,6 +318,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       ended_early
       ethernet
       events
+      events_can_live
       events_findings
       events_nonblocking
       events_output

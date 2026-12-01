@@ -212,6 +212,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     timelineUrl,
     runtime: low.session.runtime,
     outside: outside.value,
+    can: low.can,
     prepare: (prepareOptions = {}) => {
       const file = prepareOptions.file ?? initialFile();
       if (file === null) {

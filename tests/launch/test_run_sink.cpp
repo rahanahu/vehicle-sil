@@ -75,6 +75,15 @@ struct RecordingSink final : RunEventSink
     void control_link(const std::string&, std::string_view, std::optional<std::size_t>, std::optional<int>) override {}
     void scenario_step(const vehicle_sil::scenario::ScenarioStepRun&) override {}
     void log(const std::string&, const std::string&) override {}
+    void can_status(std::string_view, const std::vector<std::string>&) override {}
+    void can_batch(const std::vector<std::string>&,
+                   std::span<const vehicle_sil::runner::CapturedCanFrame>) override
+    {
+    }
+    void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>&,
+                     const std::vector<std::pair<std::string, std::uint64_t>>&) override
+    {
+    }
     void outside(const std::string&, std::uint64_t, std::uint64_t) override {}
     void finding(const std::string&, const vehicle_sil::config::Finding&) override {}
     void time(const TimeEvent&) override {}

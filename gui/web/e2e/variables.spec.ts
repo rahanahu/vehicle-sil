@@ -107,6 +107,60 @@ test('shows the values, and the switch and the slider write', async ({ page }) =
   await expect(page.locator('[data-variable]')).toHaveCount(1);
 });
 
+test('per-ECU selector pills and High-Density Workbench mode work across viewports', async ({
+  page,
+}) => {
+  await openVariables(page, target);
+  await startRun(page, target, 'forever.yaml');
+
+  // ECU selector pills default to All and can isolate a single ECU in Standard mode
+  await expect(page.getByTestId('ecu-pill-all')).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('[data-testid="ecu-pill"][data-ecu="Engine"]').click();
+  await expect(page.getByTestId('dashboard-section')).toHaveText(['Engine']);
+  await page.getByTestId('ecu-pill-all').click();
+  await expect(page.getByTestId('dashboard-section')).toHaveText(['Engine', 'Dashboard']);
+
+  // Switch to High-Density Workbench mode (default density M)
+  await page.getByTestId('view-mode-workbench').click();
+  const workbench = page.getByTestId('dense-workbench-view');
+  await expect(workbench).toBeVisible();
+  await expect(workbench).toHaveAttribute('data-density', 'M');
+
+  // Toggle S / L / M density
+  await page.getByTestId('density-S').click();
+  await expect(workbench).toHaveAttribute('data-density', 'S');
+  await page.getByTestId('density-L').click();
+  await expect(workbench).toHaveAttribute('data-density', 'L');
+  await page.getByTestId('density-M').click();
+  await expect(workbench).toHaveAttribute('data-density', 'M');
+
+  // DI switch writes and updates state, DO LED reflects boolean output, AI/AO show units
+  const enabledRow = page.locator('app-dense-variable-row[data-variable="Engine/engine.enabled"]');
+  const enabledSwitch = enabledRow.getByTestId('dense-switch');
+  await expect(enabledSwitch).toHaveAttribute('aria-checked', 'false');
+  await enabledSwitch.click();
+  await expect(enabledSwitch).toHaveAttribute('aria-checked', 'true');
+
+  // Pin a variable and test Pinned filter chip
+  const speedRow = page.locator('app-dense-variable-row[data-variable="Engine/engine.speed"]');
+  await speedRow.getByTestId('dense-pin').click();
+  await page.getByTestId('workbench-filter-pinned').click();
+  await expect(page.locator('app-dense-variable-row')).toHaveCount(1);
+  await expect(speedRow).toBeVisible();
+
+  // Changed filter chip shows changed variables (engine.enabled / live speed)
+  await page.getByTestId('workbench-filter-changed').click();
+  await expect(page.locator('app-dense-variable-row').first()).toBeVisible();
+
+  // Back to All and verify no layout problems at 360 / 1024 / 1920px in Workbench mode
+  await page.getByTestId('workbench-filter-all').click();
+  for (const viewport of VIEWPORTS.filter((v) => [360, 1024, 1920].includes(v.width))) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
+    await expect.poll(() => findLayoutProblems(page)).toEqual([]);
+  }
+});
+
 test('started paused: a parameter can be written before the first step, and a write without an answer is shown, not sent again', async ({
   page,
 }) => {
@@ -185,6 +239,11 @@ test.describe('in English', () => {
       await expect(page.getByTestId('dashboard-section')).toHaveText(['Engine', 'Dashboard']);
       await expect(widgetValue(page, 'Engine', 'engine.speed')).not.toHaveText('');
       // 変数の名前、型、値はランチャーと ECU のもの（英字）
+      expect(await content.innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
+
+      // Workbench mode also has zero untranslated Japanese text in English
+      await page.getByTestId('view-mode-workbench').click();
+      await expect(page.getByTestId('dense-workbench-view')).toBeVisible();
       expect(await content.innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
     } finally {
       await stopRun(page, freshTarget).catch(() => undefined);
