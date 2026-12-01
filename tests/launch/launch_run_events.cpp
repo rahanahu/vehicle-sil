@@ -1229,3 +1229,235 @@ void no_console_stdin(const Options& o)
     throw Skip("a launcher without a console is a Windows case");
 #endif
 }
+
+void events_can_live(const Options& o)
+{
+    // 1. No CAN networks + record_can: emits can_status("no_can_networks", []) and no "ended".
+    {
+        const fs::path noCanDir = two_ecus(o);
+        const Captured noCan = launch(o, {"serve", "--once", "sim.yaml", "--stop-at-ms", "20", "--record-can"}, noCanDir);
+        expect_code(noCan, 0, "serve --once with record_can and no CAN networks");
+        const std::vector<std::string> lines = check_events(noCan.standard_output);
+        require(!events_with(lines, {R"("event":"can_status")", R"("state":"no_can_networks")", R"("networks":[])"}).empty(),
+                "expected can_status no_can_networks:\n" + noCan.standard_output);
+        require(events_with(lines, {R"("event":"can_status")", R"("state":"ended")"}).empty(),
+                "no_can_networks must not emit can_status ended:\n" + noCan.standard_output);
+        require(events_with(lines, {R"("event":"can_batch")"}).empty(),
+                "no_can_networks must not emit can_batch:\n" + noCan.standard_output);
+        require(!contains(noCan.standard_output, "request-record-unused"),
+                "serve record_can without timeline must not emit request-record-unused:\n" + noCan.standard_output);
+    }
+
+    // 2. Unmodified standard_silkit_participant (describe: false) + Engine under serve --once
+    //    without --timeline: captures both 11-bit STD (0x200) and 29-bit J1939 EXT frames live!
+    const fs::path exDir = example_copy(o);
+    {
+        const fs::path stdDir = o.example_dir / ".." / "standard_silkit_participant";
+#ifdef _WIN32
+        const fs::path stdExe = stdDir / "standard_silkit_participant.exe";
+#else
+        const fs::path stdExe = stdDir / "standard_silkit_participant";
+#endif
+        require(fs::exists(stdExe), "missing standard_silkit_participant executable at " + shown_path(stdExe));
+
+        const fs::path engineExe = o.example_dir / "engine" /
+#ifdef _WIN32
+                                   "vehicle_sil_engine_ecu.exe";
+#else
+                                   "vehicle_sil_engine_ecu";
+#endif
+        std::ostringstream yaml;
+        yaml << "vehicle_sil_simulation: 2\n"
+             << "time_step_ms: 5\n"
+             << "networks:\n"
+             << "  - name: J1939_CAN\n"
+             << "    kind: can\n"
+             << "participants:\n"
+             << "  - name: Engine\n"
+             << "    step_ms: 10\n"
+             << "    command:\n"
+             << "      - " << yaml_quote(shown_path(engineExe)) << "\n"
+             << "  - name: StandardPeer\n"
+             << "    describe: false\n"
+             << "    command:\n"
+             << "      - " << yaml_quote(shown_path(stdExe)) << "\n"
+             << "      - --name\n"
+             << "      - '{name}'\n"
+             << "      - --registry-uri\n"
+             << "      - '{registry_uri}'\n"
+             << "      - --network\n"
+             << "      - J1939_CAN\n"
+             << "      - --step-ms\n"
+             << "      - '25'\n"
+             << "      - --tx-id\n"
+             << "      - '0x200'\n"
+             << "      - --tx-period-ms\n"
+             << "      - '25'\n"
+             << "      - --run-tag\n"
+             << "      - '0x42'\n"
+             << "      - --log\n"
+             << "      - std.tsv\n"
+             << "      - --summary\n"
+             << "      - std.json\n";
+        write_file(exDir / "sim_std.yaml", yaml.str());
+
+        const Captured stdRun = launch(
+            o, {"serve", "--once", "sim_std.yaml", "--speed", "max", "--stop-at-ms", "255", "--record-can"}, exDir);
+        expect_code(stdRun, 0, "serve --once with standard_silkit_participant and record_can");
+        const std::vector<std::string> lines = check_events(stdRun.standard_output);
+        require(!contains(stdRun.standard_output, "request-record-unused"),
+                "serve --once record_can without timeline must not emit request-record-unused:\n" + stdRun.standard_output);
+
+        std::size_t recIdx = lines.size();
+        std::size_t runIdx = lines.size();
+        std::size_t endIdx = lines.size();
+        std::size_t stopIdx = lines.size();
+        bool sawStd200 = false;
+        bool sawExtJ1939 = false;
+        for (std::size_t i = 0; i < lines.size(); ++i)
+        {
+            const std::string& l = lines[i];
+            if (contains(l, R"("event":"can_status")") && contains(l, R"("state":"recording","networks":["J1939_CAN"])"))
+            {
+                recIdx = i;
+            }
+            if (contains(l, R"("event":"phase")") && contains(l, R"("phase":"running")") && runIdx == lines.size())
+            {
+                runIdx = i;
+            }
+            if (contains(l, R"("event":"can_status")") && contains(l, R"("state":"ended","networks":["J1939_CAN"])"))
+            {
+                endIdx = i;
+            }
+            if (contains(l, R"("event":"phase")") && contains(l, R"("phase":"stopping")") && stopIdx == lines.size())
+            {
+                stopIdx = i;
+            }
+            if (contains(l, R"("event":"can_batch")"))
+            {
+                if (contains(l, ",0,512,0,8,"))
+                {
+                    sawStd200 = true;
+                }
+                if (contains(l, ",0,419368960,1,2,"))
+                {
+                    sawExtJ1939 = true;
+                }
+            }
+        }
+        require(recIdx < runIdx && runIdx < endIdx && endIdx < stopIdx,
+                "can_status recording/ended bracket the running simulation:\n" + stdRun.standard_output);
+        require(sawStd200 && sawExtJ1939,
+                "can_batch captured both 11-bit StandardPeer (0x200) and 29-bit Engine J1939 frames:\n" +
+                    stdRun.standard_output);
+        const std::string stdSum = read_text(exDir / "std.json");
+        require(contains(stdSum, "\"rx_causality_violations\": 0") && contains(stdSum, "\"final_state\": \"Shutdown\""),
+                "StandardPeer remained deterministic and shut down cleanly:\n" + stdSum);
+    }
+
+    // 3. after_scenario: "pause" handover under serve --once with both record_can and timeline:
+    //    timeline stops at 50 ms while live can_batch continues uninterrupted across manual steps!
+    {
+        const fs::path& hoDir = exDir;
+        write_file(hoDir / "ho_50.yaml",
+                   "vehicle_sil_scenario: 1\n"
+                   "end_ms: 50\n"
+                   "steps:\n"
+                   "  - at_ms: 0\n"
+                   "    set:\n"
+                   "      Engine.engine.throttle: 30\n");
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::string> outLines;
+        std::string errText;
+        vehicle_sil::process::ProcessOptions opts;
+        opts.working_directory = hoDir;
+        opts.input = true;
+        opts.max_line = std::size_t{1} << 20;
+        opts.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+            const std::lock_guard lock(mu);
+            if (stream == vehicle_sil::process::Stream::Output)
+            {
+                outLines.emplace_back(line);
+            }
+            else
+            {
+                errText += std::string(line) + "\n";
+            }
+            cv.notify_all();
+        };
+        vehicle_sil::process::Process proc(o.launch, {"serve", "--once", "simulation.yaml"}, std::move(opts));
+        const auto wait_line = [&](auto pred, const std::string& what) {
+            std::unique_lock lock(mu);
+            const bool ok = cv.wait_for(lock, scaled_timeout(60s), [&] {
+                return std::any_of(outLines.begin(), outLines.end(), pred) || proc.poll().has_value();
+            });
+            require(ok && std::any_of(outLines.begin(), outLines.end(), pred), what + "\nstderr:\n" + errText);
+        };
+
+        require(proc.write_input(
+                    "{\"command\":\"run\",\"id\":1,\"timeline\":\"ho.timeline.json\","
+                    "\"intent\":{\"scenario\":\"ho_50.yaml\",\"after_scenario\":\"pause\","
+                    "\"speed\":\"max\",\"record_can\":true}}\n"),
+                "write run command");
+
+        wait_line([](const std::string& l) {
+            return contains(l, R"("event":"state")") && contains(l, R"("handed_over":true)") &&
+                   contains(l, R"("paused":true)") && contains(l, R"("paused_at_ms":50)");
+        }, "wait for handover at 50 ms");
+
+        require(proc.write_input("{\"command\":\"step\",\"ms\":200,\"id\":2}\n"), "write step 200ms");
+        wait_line([](const std::string& l) {
+            return contains(l, R"("event":"state")") && contains(l, R"("paused":true)") &&
+                   contains(l, R"("paused_at_ms":250)");
+        }, "wait for step completion at 250 ms");
+
+        require(proc.write_input("{\"command\":\"stop\",\"id\":3}\n"), "write stop");
+        const auto status = proc.wait_for(scaled_timeout(60s));
+        if (!status)
+        {
+            proc.kill_tree();
+        }
+        proc.finish_output(10s);
+        require(status.has_value() && status->code == 0, "handover serve --once exited 0:\n" + errText);
+
+        std::vector<std::string> lines;
+        {
+            const std::lock_guard lock(mu);
+            lines = outLines;
+        }
+        check_events(lines);
+
+        // Timeline file recorded ONLY pre-handover CAN frames (< 50 ms).
+        const std::string tlJson = read_text(hoDir / "ho.timeline.json");
+        require(contains(tlJson, "\"recorded_to_ms\": 50,") && contains(tlJson, "\"at_ms\": 0,") &&
+                    !contains(tlJson, "\"at_ms\": 100,") && !contains(tlJson, "\"at_ms\": 200,"),
+                "timeline stopped CAN capture at 50 ms handover:\n" + tlJson);
+
+        // Live can_batch events continued uninterrupted across handover (capturing 100 ms and 200 ms J1939 frames)!
+        bool sawPost100 = false;
+        bool sawPost200 = false;
+        bool sawEnded = false;
+        for (const std::string& l : lines)
+        {
+            if (contains(l, R"("event":"can_batch")"))
+            {
+                if (contains(l, "[100,0,419368960,1,2,"))
+                {
+                    sawPost100 = true;
+                }
+                if (contains(l, "[200,0,419368960,1,2,"))
+                {
+                    sawPost200 = true;
+                }
+            }
+            if (contains(l, R"("event":"can_status")") && contains(l, R"("state":"ended")"))
+            {
+                sawEnded = true;
+            }
+        }
+        require(sawPost100 && sawPost200 && sawEnded,
+                "live can_batch continued past after_scenario: pause handover (100ms & 200ms) and ended cleanly");
+    }
+}

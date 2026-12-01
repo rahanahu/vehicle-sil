@@ -147,6 +147,15 @@ struct Dropped
     std::map<std::string, std::int64_t> sources;
 };
 
+/// The CAN frames dropped at one place of the stream ("can_dropped").
+struct CanDropped
+{
+    std::uint64_t count = 0;
+    std::map<std::string, std::uint64_t> queue;
+    std::map<std::string, std::uint64_t> stream;
+    std::map<std::string, std::uint64_t> untimed;
+};
+
 /// One line that waits to be written.
 struct Line
 {
@@ -154,13 +163,16 @@ struct Line
     std::string members; ///< a compact JSON object
     std::int64_t t_ms = 0;
     bool log = false;
+    bool can = false;
     bool state = false; ///< a "state": at most one waits, and it is counted nowhere
     bool last = false;
     /// Set: the place of dropped "log" events ("log_dropped"; `members` is made when it is written).
     std::unique_ptr<Dropped> dropped{};
+    /// Set: the place of dropped CAN frames ("can_dropped"; `members` is made when it is written).
+    std::unique_ptr<CanDropped> can_dropped{};
     /// The window that made it (serve: EventStream::open_run()); 0: the stream itself.
     std::uint64_t window = 0;
-    /// "log_dropped" of a window: its run, put first when `members` is made.
+    /// "log_dropped" / "can_dropped" of a window: its run, put first when `members` is made.
     std::string run{};
     /// Its place in the queue (1, 2, ...), which result() waits for; 0: a heartbeat.
     std::uint64_t order = 0;
@@ -184,10 +196,14 @@ struct EventStream::State
     std::deque<Line> queue;
     std::size_t log_lines = 0;
     std::size_t log_bytes = 0;
+    std::size_t can_batches = 0;
+    std::size_t can_bytes = 0;
     std::size_t other_events = 0;
     Dropped* dropping = nullptr; ///< the last line of the queue's "log_dropped", while no "log" follows it
+    CanDropped* can_dropping = nullptr; ///< the last "can_dropped", while no "can_batch" follows it
 
     std::uint64_t dropping_window = 0; ///< the window of `dropping`
+    std::uint64_t can_dropping_window = 0; ///< the window of `can_dropping`
 
     std::uint64_t queued = 0;      ///< the order of the last line queued
     std::uint64_t done_order = 0;  ///< the order of the last line written
@@ -221,10 +237,30 @@ struct EventStream::State
         on_closed_done = told;
         queue.clear();
         dropping = nullptr;
-        log_lines = log_bytes = other_events = 0;
+        can_dropping = nullptr;
+        log_lines = log_bytes = can_batches = can_bytes = other_events = 0;
         work.notify_all();
         changed.notify_all();
         alarm.notify_all();
+    }
+
+    CanDropped& ensure_can_dropping(std::uint64_t window, const std::string& run)
+    {
+        if (can_dropping == nullptr || can_dropping_window != window)
+        {
+            Line place;
+            place.event = "can_dropped";
+            place.t_ms = options.now_ms();
+            place.can_dropped = std::make_unique<CanDropped>();
+            place.window = window;
+            place.run = run;
+            place.order = ++queued;
+            can_dropping = place.can_dropped.get();
+            can_dropping_window = window;
+            queue.push_back(std::move(place));
+            work.notify_one();
+        }
+        return *can_dropping;
     }
 };
 
@@ -365,10 +401,44 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
                     line.members = with_run(line.run, line.members);
                 }
             }
+            else if (line.can_dropped)
+            {
+                if (s.can_dropping == line.can_dropped.get())
+                {
+                    s.can_dropping = nullptr;
+                }
+                line.members = object([&line](Writer& w) {
+                    w.unsigned_integer("count", line.can_dropped->count);
+                    const auto write_counts = [&w](std::string_view key,
+                                                   const std::map<std::string, std::uint64_t>& counts) {
+                        w.begin_object(key);
+                        for (const auto& [net, count] : counts)
+                        {
+                            if (count > 0)
+                            {
+                                w.unsigned_integer(net, count);
+                            }
+                        }
+                        w.end_object();
+                    };
+                    write_counts("queue", line.can_dropped->queue);
+                    write_counts("stream", line.can_dropped->stream);
+                    write_counts("untimed", line.can_dropped->untimed);
+                });
+                if (!line.run.empty())
+                {
+                    line.members = with_run(line.run, line.members);
+                }
+            }
             else if (line.log)
             {
                 --s.log_lines;
                 s.log_bytes -= line.members.size();
+            }
+            else if (line.can)
+            {
+                --s.can_batches;
+                s.can_bytes -= line.members.size();
             }
             else if (!line.state)
             {
@@ -539,6 +609,10 @@ bool EventStream::emit(std::string_view event, std::string members, Kind kind, c
             return false;
         }
         ++s.other_events;
+        if (event == "can_status" && s.can_dropping_window == window)
+        {
+            s.can_dropping = nullptr;
+        }
         if (kind == Kind::Open && window_)
         {
             s.open_window = window;
@@ -550,6 +624,10 @@ bool EventStream::emit(std::string_view event, std::string members, Kind kind, c
         // A run's result: the window's last line; with Kind::ResultFinal (launcher_ends: true),
         // the stream ends here too so nothing follows it.
         ++s.other_events;
+        if (s.can_dropping_window == window)
+        {
+            s.can_dropping = nullptr;
+        }
         window_->closed = true;
         if (s.open_window == window)
         {
@@ -866,6 +944,140 @@ void EventStream::log(const std::string& source, const std::string& line)
              w.string("line", line);
          }),
          Kind::Log, source);
+}
+
+void EventStream::can_status(std::string_view state, const std::vector<std::string>& networks)
+{
+    emit("can_status", object([&](Writer& w) {
+             w.string("state", state);
+             w.begin_array("networks");
+             for (const std::string& net : networks)
+             {
+                 w.string({}, net);
+             }
+             w.end_array();
+         }));
+}
+
+void EventStream::can_batch(const std::vector<std::string>& networks,
+                            std::span<const runner::CapturedCanFrame> frames)
+{
+    if (frames.empty())
+    {
+        return;
+    }
+    std::string members = object([&](Writer& w) {
+        w.begin_array("networks");
+        for (const std::string& net : networks)
+        {
+            w.string({}, net);
+        }
+        w.end_array();
+        w.begin_array("frames");
+        std::array<char, 128> hex{};
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        for (const runner::CapturedCanFrame& f : frames)
+        {
+            w.begin_array({});
+            w.real({}, static_cast<double>(to_ns(f.at)) / 1'000'000.0);
+            w.unsigned_integer({}, f.net_idx);
+            const std::uint32_t id = f.id & (f.extended() ? 0x1FFFFFFFu : 0x7FFu);
+            w.unsigned_integer({}, id);
+            const std::uint8_t flags = static_cast<std::uint8_t>(
+                (f.extended() ? 1u : 0u) | (f.rtr() ? 2u : 0u) | (f.fd() ? 4u : 0u));
+            w.unsigned_integer({}, flags);
+            w.unsigned_integer({}, std::min<std::uint8_t>(f.dlc, 15u));
+            const std::size_t max_len = f.fd() ? std::size_t{64} : std::size_t{8};
+            const std::size_t n = f.rtr() ? std::size_t{0} : std::min<std::size_t>(f.data_len, max_len);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                hex[i * 2] = kHex[(f.data[i] >> 4) & 0x0Fu];
+                hex[i * 2 + 1] = kHex[f.data[i] & 0x0Fu];
+            }
+            w.string({}, std::string_view(hex.data(), n * 2));
+            w.end_array();
+        }
+        w.end_array();
+    });
+    State& s = *state_;
+    if (window_)
+    {
+        members = with_run(window_->run, members);
+    }
+    const std::lock_guard lock(s.mutex);
+    if (s.closed || s.sealed || s.ending || (window_ && window_->closed))
+    {
+        return;
+    }
+    const std::uint64_t window = window_ ? window_->number : 0;
+    const bool full = s.options.max_can_batches == 0 ||
+                      (s.can_batches > 0 && (s.can_batches >= s.options.max_can_batches ||
+                                             s.can_bytes + members.size() > s.options.max_can_bytes));
+    if (full)
+    {
+        CanDropped& dropped = s.ensure_can_dropping(window, window_ ? window_->run : std::string{});
+        dropped.count += frames.size();
+        for (const runner::CapturedCanFrame& f : frames)
+        {
+            const std::string net =
+                f.net_idx < networks.size() ? networks[f.net_idx] : ("#" + std::to_string(f.net_idx));
+            ++dropped.stream[net];
+        }
+        return;
+    }
+    Line line;
+    line.event = "can_batch";
+    line.members = std::move(members);
+    line.t_ms = s.options.now_ms();
+    line.can = true;
+    line.window = window;
+    line.order = ++s.queued;
+    ++s.can_batches;
+    s.can_bytes += line.members.size();
+    s.can_dropping = nullptr;
+    s.queue.push_back(std::move(line));
+    s.work.notify_one();
+}
+
+void EventStream::can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& queue_dropped,
+                              const std::vector<std::pair<std::string, std::uint64_t>>& untimed_dropped)
+{
+    std::uint64_t add_total = 0;
+    for (const auto& [_, n] : queue_dropped)
+    {
+        add_total += n;
+    }
+    for (const auto& [_, n] : untimed_dropped)
+    {
+        add_total += n;
+    }
+    if (add_total == 0)
+    {
+        return;
+    }
+    State& s = *state_;
+    const std::lock_guard lock(s.mutex);
+    if (s.closed || s.sealed || s.ending || (window_ && window_->closed))
+    {
+        return;
+    }
+    const std::uint64_t window = window_ ? window_->number : 0;
+    CanDropped& dropped = s.ensure_can_dropping(window, window_ ? window_->run : std::string{});
+    dropped.count += add_total;
+    for (const auto& [net, n] : queue_dropped)
+    {
+        if (n > 0)
+        {
+            dropped.queue[net] += n;
+        }
+    }
+    for (const auto& [net, n] : untimed_dropped)
+    {
+        if (n > 0)
+        {
+            dropped.untimed[net] += n;
+        }
+    }
 }
 
 void EventStream::outside(const std::string& network, std::uint64_t to_outside, std::uint64_t from_outside)

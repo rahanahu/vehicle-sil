@@ -100,6 +100,9 @@ struct CheckOptions
     /// settings (record, record_after_fail_ms, record_events, record_can) came from request.origin.
     /// Set by run_file() when running without a timeline; never set for standalone `check`.
     bool note_unused_record = false;
+    /// True when RunLent::events is present (serve / serve --once) so record_can streams live CAN
+    /// events even without a timeline file and is not reported as request-record-unused.
+    bool live_can = false;
 };
 
 /// Checks the file of `request` (RunHost::config, shown as given): reads it, checks the

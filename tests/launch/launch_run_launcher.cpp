@@ -70,6 +70,7 @@ int main(int argc, char** argv)
             {"ended_early", ended_early},
             {"ethernet", ethernet},
             {"events", events},
+            {"events_can_live", events_can_live},
             {"events_findings", events_findings},
             {"events_nonblocking", events_nonblocking},
             {"events_output", events_output},

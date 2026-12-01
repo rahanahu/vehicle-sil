@@ -835,7 +835,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             unused_record.emplace_back("record_events");
         }
-        if (intent.record_can && request.origin.has("record_can"))
+        if (intent.record_can && !options.live_can && request.origin.has("record_can"))
         {
             unused_record.emplace_back("record_can");
         }

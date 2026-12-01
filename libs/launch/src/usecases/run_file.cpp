@@ -320,6 +320,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     CheckOptions check = check_options;
     check.file_only = false;
     check.refuse_fixed_registry = lent.refuse_fixed_registry;
+    check.live_can = lent.events != nullptr;
     if (request.host.timeline.empty())
     {
         check.note_unused_record = true;
@@ -365,6 +366,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     // The run tells through the interface it knows (RunEvents), which RunEventSink extends; the
     // sink's own members (check(), phase(), state()) are called here only.
     runner::RunChoices choices = run_choices(request);
+    choices.live_can = request.intent.record_can && lent.events != nullptr;
     choices.recorded_variables = report.check.recorded_variables;
     runner::detail::Runner runner(runner::plan_run(report.check, detail::scenario_of(report.check), base, choices, limits,
                            server_of_run != nullptr),

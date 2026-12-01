@@ -99,7 +99,7 @@ void RunRecorder::begin(control_silkit::HubTransport& transport)
     }
     if (ctx_.plan.record_can)
     {
-        can_recorder_.recording_begins();
+        can_recorder_.timeline_begins();
     }
 }
 
@@ -108,6 +108,15 @@ void RunRecorder::consume_can(RunCanRecorder::Taken taken)
     if (!record_ || !record_->can_enabled())
     {
         return;
+    }
+    for (std::size_t i = 0; i < taken.queue_dropped.size(); ++i)
+    {
+        if (taken.queue_dropped[i] > 0)
+        {
+            record_->note_can_dropped(
+                can_recorder_.network_name(static_cast<std::uint16_t>(i)), taken.queue_dropped[i],
+                i < taken.queue_dropped_from.size() ? taken.queue_dropped_from[i] : std::nullopt);
+        }
     }
     for (std::size_t i = 0; i < taken.untimed_dropped.size(); ++i)
     {
@@ -193,7 +202,7 @@ void RunRecorder::drain()
     }
     if (record_->can_enabled())
     {
-        consume_can(can_recorder_.take());
+        consume_can(can_recorder_.take_timeline());
     }
 }
 
@@ -206,7 +215,7 @@ void RunRecorder::finish(SimulationController& controller, const WatchResult& wa
     auto remaining = samples_.take_and_end();
     auto remaining_events =
         ctx_.plan.record_events ? samples_.take_events_and_end() : std::vector<RunSamples::EventBatch>{};
-    auto remaining_can = ctx_.plan.record_can ? can_recorder_.take_and_end() : RunCanRecorder::Taken{};
+    auto remaining_can = ctx_.plan.record_can ? can_recorder_.take_timeline_and_end() : RunCanRecorder::Taken{};
     if (!record_)
     {
         return;
@@ -230,7 +239,7 @@ void RunRecorder::end()
     {
         samples_.recording_ends();
         samples_.events_ends();
-        can_recorder_.recording_ends();
+        can_recorder_.timeline_ends();
     }
 }
 
