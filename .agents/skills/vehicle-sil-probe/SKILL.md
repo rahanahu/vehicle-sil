@@ -16,8 +16,8 @@ Use the Python SDK (`vehicle_sil_control`) for deterministic, scriptable experim
 
 | Capability | Dependencies | Command |
 |---|---|---|
-| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `Timeline`, `diff_timelines`, `decode_j1939_id`, `timeline` CLI | Python 3.11+ standard library only (`python -S` safe) | `PYTHONPATH=<tools>/python python3 -S script.py` |
-| Live gRPC control (`Control`, `launch.control()`, `run.control()`, live CLI subcommands) | `grpcio` + `protobuf` + generated stubs (`<tools>/python/requirements-control.txt`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
+| `SimTime` (`ms`/`s`/`ns`), `check_config`, `Launch`, `Serve`, `RunHandle`, `Timeline`, `diff_timelines`, `decode_j1939_id`, `timeline` CLI | Python 3.11+ standard library only (`python3 -S` safe) | `PYTHONPATH=<tools>/python python3 -S script.py` |
+| Live gRPC control (`Control`, `launch.control()`, `run.control()`, live CLI subcommands) | `grpcio` + `protobuf` + generated stubs (`<tools>/python/requirements-control.txt`) | `PYTHONPATH=<tools>/python uv run --no-project --no-build --python '>=3.11,<3.15' --with-requirements <tools>/python/requirements-control.txt python -P script.py` |
 
 On Windows with prebuilt tools, add `--managed-python` after `--no-build`. In a repository checkout, run `uv run python script.py` after `uv sync` and `python -m vehicle_sil_control.generate`.
 
@@ -68,7 +68,7 @@ with Launch(
         eng_res = op.target("Engine")  # raises KeyError if peer not in operation
         # For manual c.write() + c.wait(), inspect op.ok / op.failed_targets() or call op.raise_for_status()
 
-        # Step deterministically until a predicate holds
+        # Step deterministically until a predicate holds (collect=True stores each snapshot in res.samples)
         res = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
             step=ms(10),
@@ -76,7 +76,7 @@ with Launch(
             peers=("Engine", "Dashboard"),
             collect=True,
         )
-        assert res.matched, f"not reached after {res.steps} steps (t={res.time.ms} ms)"
+        assert res.matched, f"not reached after {res.steps} steps (t={res.time.ms} ms, {len(res.samples)} samples)"
 
         # Advance to an absolute virtual time (1000 ms) and inspect an atomic snapshot
         t = c.sim.run_until_and_wait(s(1))
@@ -131,10 +131,15 @@ export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait done --json
-python -m vehicle_sil_control operation 1 --json
-python -m vehicle_sil_control step 10 --json
+
+# Paused flow: queue the write first, advance time, then inspect the operation seq returned by `set --json`
+python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
 python -m vehicle_sil_control run-until 500 --json
+python -m vehicle_sil_control operation <seq> --json
+python -m vehicle_sil_control step 10 --json
+
+# Running flow (simulation is advancing): --wait done waits until applied
+# python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
 python -m vehicle_sil_control pause --wait --json
 python -m vehicle_sil_control stop --json
 ```

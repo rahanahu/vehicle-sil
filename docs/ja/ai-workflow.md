@@ -123,7 +123,7 @@ with Launch(
             peers=("Engine", "Dashboard"),
             collect=True,
         )
-        assert res.matched
+        assert res.matched and res.samples
         t = c.sim.run_until_and_wait(s(1))
         c.write_and_apply({"Engine": {"engine.throttle": 0.0}}, at=t.now + ns(1), step=ms(10))
         c.sim.step_and_wait(ms(200))
@@ -132,7 +132,7 @@ with Launch(
     print(launch.timeline().summary()["variables"])
 ```
 
-1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`run.timeline()` を使います。`write_and_apply()` はいずれかの対象が失敗すると `WriteError` を送出します。手動の `c.write()` / `c.wait()` では、`Operation` の `.ok`、`.failed_targets()`、`.raise_for_status(allow_queued=False)`、`.target(peer)`（未存在時は `KeyError`）を利用できます。
+1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`run.timeline()` を使います。`step_until(..., collect=True)` は評価した各 `Snapshot` を `res.samples` に記録します。`write_and_apply()` はいずれかの対象が失敗すると `WriteError` を送出します。手動の `c.write()` / `c.wait()` では、`Operation` の `.ok`、`.failed_targets()`、`.raise_for_status(allow_queued=False)`、`.target(peer)`（未存在時は `KeyError`）を利用できます。
 
 ### ライブ Control CLI
 
@@ -143,8 +143,12 @@ export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait done --json
-python -m vehicle_sil_control operation 1 --json
+# While paused: queue first, advance time, then check the seq returned by `set --json`
+python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
+python -m vehicle_sil_control run-until 500 --json
+python -m vehicle_sil_control operation <seq> --json
+# While running (not paused): --wait done waits until applied
+# python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
 ```
 
 `set` は `--wait` が `queued` または `done` でいずれかの対象が失敗したときに終了コード 1 で終了します。

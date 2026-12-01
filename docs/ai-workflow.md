@@ -123,7 +123,7 @@ with Launch(
             peers=("Engine", "Dashboard"),
             collect=True,
         )
-        assert res.matched
+        assert res.matched and res.samples
         t = c.sim.run_until_and_wait(s(1))
         c.write_and_apply({"Engine": {"engine.throttle": 0.0}}, at=t.now + ns(1), step=ms(10))
         c.sim.step_and_wait(ms(200))
@@ -132,7 +132,7 @@ with Launch(
     print(launch.timeline().summary()["variables"])
 ```
 
-For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `run.timeline()`. `write_and_apply()` raises `WriteError` if any target fails; for manual `c.write()` / `c.wait()` flows, `Operation` exposes `.ok`, `.failed_targets()`, `.raise_for_status(allow_queued=False)`, and `.target(peer)` (raising `KeyError` when absent).
+For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `run.timeline()`. `step_until(..., collect=True)` records every evaluated `Snapshot` in `res.samples`. `write_and_apply()` raises `WriteError` if any target fails; for manual `c.write()` / `c.wait()` flows, `Operation` exposes `.ok`, `.failed_targets()`, `.raise_for_status(allow_queued=False)`, and `.target(peer)` (raising `KeyError` when absent).
 
 ### Live Control CLI
 
@@ -143,8 +143,12 @@ export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
-python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait done --json
-python -m vehicle_sil_control operation 1 --json
+# While paused: queue first, advance time, then check the seq returned by `set --json`
+python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
+python -m vehicle_sil_control run-until 500 --json
+python -m vehicle_sil_control operation <seq> --json
+# While running (not paused): --wait done waits until applied
+# python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 600 --wait done --json
 ```
 
 `set` exits with code 1 when `--wait` is `queued` or `done` and any target fails.
