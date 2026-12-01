@@ -75,17 +75,21 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 |---|---|
 | `ControlServer` | `control_grpc/server.hpp` |
 | Python SDK package (`dependencies = []`, `python -S` safe) | `python/pyproject.toml` |
-| Python client | `python/vehicle_sil_control/client.py` |
+| Type-safe simulation time (`SimTime`, `ms`, `s`, `ns`, stdlib-only) | `python/vehicle_sil_control/sim_time.py` |
+| Config/scenario check wrapper over `vehicle_sil_launch check --json` (`check_config`, `CheckResult`, stdlib-only) | `python/vehicle_sil_control/check.py` |
+| Python client (`Control`, `WriteError`, `StepUntilResult`, high-level stepping/write helpers) | `python/vehicle_sil_control/client.py` |
 | Pure Events v4 protocol constants, request-file serialization, and NDJSON command builders (shared with `gui/server`) | `python/vehicle_sil_control/protocol.py` |
 | Lazy gRPC stub discovery, metadata, redaction, error and proto conversion helpers (shared with `gui/server`) | `python/vehicle_sil_control/grpc_helpers.py` |
 | 1-run helper over `vehicle_sil_launch serve --once` (`Launch`) | `python/vehicle_sil_control/launcher.py` |
 | Helper for the resident or single-run launcher (`Serve`, `RunHandle`) | `python/vehicle_sil_control/serve.py` |
+| Offline timeline analyzer (`Timeline`, `diff_timelines`, stdlib-only) | `python/vehicle_sil_control/timeline.py` |
 
 - Tests: `tests/control_server` (only when `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON`)
 - `ctest -R`: `^control_server\.`
 
 | Test file or test | Covers |
 |---|---|
+| `test_sim_time_unit.py` | `SimTime`, `ms`/`s`/`ns`, `check_config`, `CheckResult` unit tests (stdlib-only, also run by `scripts/verify-python.py`) |
 | `test_launcher.py` | The launcher's Control Server (also authentication, TLS, roles and auditing) |
 | `test_python_client.py` | The Python client and CLI |
 | `test_serve_unit.py` | `Serve` and `RunHandle` unit tests with mocked child streams (also run by `scripts/verify-python.py`) |

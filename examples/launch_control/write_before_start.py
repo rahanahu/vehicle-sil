@@ -42,7 +42,7 @@ def main() -> int:
         print(f"control server at {launch.address}")
         with Control(launch.address) as c:
             stands = c.sim.wait_paused()
-            expect(stands.now == 0 and not stands.running, "it stands still at 0 before the first step")
+            expect(stands.now == ms(0) and not stands.running, "it stands still at 0 before the first step")
 
             # Before the first step: the write takes effect in the engine's step at 0. Wait until the
             # engine has queued it before letting the simulation go on.
@@ -52,10 +52,10 @@ def main() -> int:
 
             c.sim.step(ms(500))
             stands = c.sim.wait_paused()
-            expect(stands.now == ms(500), f"it stands still at 500 ms ({stands.now / 1e6:g} ms)")
+            expect(stands.now == ms(500), f"it stands still at 500 ms ({stands.now.ms:g} ms)")
 
             done = c.wait(seq)
-            expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == 0,
+            expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == ms(0),
                    f"the throttle took effect in the step at 0 ({done.target('Engine').status} at "
                    f"{done.target('Engine').applied_at})")
             values = c.values("Engine").values

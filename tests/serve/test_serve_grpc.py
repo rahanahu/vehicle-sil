@@ -23,7 +23,7 @@ from serve_support import (
     env_path,
     free_port,
 )
-from vehicle_sil_control import Control, ControlError
+from vehicle_sil_control import Control, ControlError, ms
 
 
 class ServeGrpcAcceptanceTest(unittest.TestCase):
@@ -78,7 +78,7 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
                     lambda: unbound.write({"T1": {"level": 9}}),
                     lambda: unbound.sim.stop(),
                     lambda: unbound.sim.pause(),
-                    lambda: unbound.sim.step(10),
+                    lambda: unbound.sim.step(ms(10)),
                     lambda: next(unbound.watch(time=True)),
                 ):
                     with self.assertRaises(ControlError) as ctx:
@@ -93,7 +93,7 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
                         lambda s=stale: s.write({"T1": {"level": 9}}),
                         lambda s=stale: s.sim.stop(),
                         lambda s=stale: s.sim.pause(),
-                        lambda s=stale: s.sim.step(10),
+                        lambda s=stale: s.sim.step(ms(10)),
                         lambda s=stale: s.operation(op1),
                         lambda s=stale: next(s.watch(time=True)),
                     ):

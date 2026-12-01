@@ -120,7 +120,7 @@ with Launch(launcher, config, start_paused=True) as launch:
         c.sim.step(ms(500))                                   # run 500 ms, then pause again
         now = c.sim.wait_paused().now
         values = c.values("Engine").values                    # the values the ECU sent last
-        print(f"at {now / 1e6:g} ms: engine.throttle = {values['engine.throttle']}, "
+        print(f"at {now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
               f"engine.speed = {values['engine.speed']}")
 ```
 
@@ -314,7 +314,7 @@ control server at 127.0.0.1:45287
 ok   it stands still at 0 before the first step
 ok   Engine queued the throttle (queued)
 ok   it stands still at 500 ms (500 ms)
-ok   the throttle took effect in the step at 0 (applied at 0)
+ok   the throttle took effect in the step at 0 (applied at 0 ms)
 ok   engine.throttle reads 50.0
 ok   engine.speed reads 1800 rpm (expected 1800)
 ok   the launcher wrote the step and the resume as command events from the control server
@@ -329,7 +329,7 @@ all as expected
 engine.speed 1000 rpm at 190 ms
 ok   it stands still at 190 ms
 ok   it stands still at 290 ms after the step
-ok   the throttle took effect in the engine's step at 200 ms (applied at 200000000)
+ok   the throttle took effect in the engine's step at 200 ms (applied at 200 ms)
 ok   the snapshot is of 290 ms (consistent: True)
 ok   engine.throttle reads 50.0 in the sample of 290 ms; engine.speed 1500 rpm
 ok   the speed is max, and it still stands still
@@ -338,7 +338,7 @@ ok   the run passed (passed, reached_stop_at)
 all as expected
 ```
 
-抜き出したコードに出てくる `expect(条件, 文)` は、例の中で定義した関数です。条件が真なら `ok` と文を、偽なら `FAIL` と文を表示します。`c` は `Control`、`launch` は `Launch` のオブジェクトです。時刻は、どの呼び出しでも仮想時間のナノ秒で、`ms(500)` や `s(1)` で作ります。
+抜き出したコードに出てくる `expect(条件, 文)` は、例の中で定義した関数です。条件が真なら `ok` と文を、偽なら `FAIL` と文を表示します。`c` は `Control`、`launch` は `Launch` のオブジェクトです。時刻は、どの呼び出しでも仮想時間の `SimTime`（`ms(500)`、`s(1)`、`ns(...)` で作る）を渡し、裸の数値を渡すと `TypeError` になります。
 
 ## 値を読む
 
@@ -356,7 +356,7 @@ all as expected
 snap = c.snapshot(["Engine"])
 engine = snap.values["Engine"]
 expect(snap.consistent and snap.time.now == stands.now,
-       f"the snapshot is of {snap.time.now / 1e6:g} ms (consistent: {snap.consistent})")
+       f"the snapshot is of {snap.time.now.ms:g} ms (consistent: {snap.consistent})")
 ```
 
 出力の `ok   the snapshot is of 290 ms (consistent: True)` が、この確認の結果です。
@@ -420,12 +420,12 @@ ECU をバスから切断するのも、変数への書き込みです。どの 
 <!-- examples/launch_control/write_before_start.py: an excerpt -->
 ```python
 done = c.wait(seq)
-expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == 0,
+expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == ms(0),
        f"the throttle took effect in the step at 0 ({done.target('Engine').status} at "
        f"{done.target('Engine').applied_at})")
 ```
 
-出力の `ok   the throttle took effect in the step at 0 (applied at 0)` が、この確認の結果です。
+出力の `ok   the throttle took effect in the step at 0 (applied at 0 ms)` が、この確認の結果です。
 
 `status` の主な値は、次の 6 つです。
 
@@ -454,7 +454,7 @@ expect(done.target("Engine").status == "applied" and done.target("Engine").appli
 ```python
 for update in c.watch(peers=["Engine"], events=False, operations=False):
     if isinstance(update, Values) and update.values.get("engine.speed", 0) >= 1000:
-        print(f"engine.speed {update.values['engine.speed']} rpm at {update.time / 1e6:g} ms")
+        print(f"engine.speed {update.values['engine.speed']} rpm at {update.time.ms:g} ms")
         break
 else:
     print("FAIL the simulation ended before the engine passed 1000 rpm")

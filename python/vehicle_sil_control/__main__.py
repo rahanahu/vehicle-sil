@@ -17,9 +17,10 @@ import os
 import sys
 from typing import Any, Sequence
 
+from .sim_time import SimTime
+
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
-_NS_PER_MS = 1_000_000
 
 
 def _parse_value(text: str) -> Any:
@@ -43,12 +44,12 @@ def _parse_value(text: str) -> Any:
     return value
 
 
-def _parse_ms(value: float, label: str) -> int:
+def _parse_ms(value: float, label: str) -> SimTime:
     if not math.isfinite(value):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
     try:
-        return int(round(value * _NS_PER_MS))
-    except OverflowError:
+        return SimTime.from_ms(value)
+    except (OverflowError, ValueError):
         raise ValueError(f"{label} is out of range, got {value!r}") from None
 
 
@@ -59,8 +60,21 @@ def _parse_int_auto(text: str, label: str) -> int:
         raise ValueError(f"{label} must be an integer (decimal or 0x hex), got {text!r}") from None
 
 
-def _fmt_ms(ns_value: int | None) -> str:
-    return "-" if ns_value is None else f"{ns_value / 1e6:g} ms"
+def _time_ns(value: SimTime | int | None) -> int | None:
+    if value is None:
+        return None
+    return value.ns if isinstance(value, SimTime) else value
+
+
+def _time_ms(value: SimTime | int | None) -> float | None:
+    if value is None:
+        return None
+    return value.ms if isinstance(value, SimTime) else value / 1e6
+
+
+def _fmt_ms(value: SimTime | int | None) -> str:
+    ms_val = _time_ms(value)
+    return "-" if ms_val is None else f"{ms_val:g} ms"
 
 
 def _fmt_num_ms(ms_value: float | int | None) -> str:
@@ -101,11 +115,11 @@ def _time_to_dict(t: Any) -> dict[str, Any]:
         }
     return {
         "available": True,
-        "now_ns": t.now,
-        "now_ms": t.now / 1e6,
+        "now_ns": _time_ns(t.now),
+        "now_ms": _time_ms(t.now),
         "paused": bool(t.paused),
-        "pause_target_ns": t.pause_target,
-        "pause_target_ms": (t.pause_target / 1e6) if t.pause_target is not None else None,
+        "pause_target_ns": _time_ns(t.pause_target),
+        "pause_target_ms": _time_ms(t.pause_target),
         "speed": t.speed,
         "running": bool(t.running),
         "ended": bool(getattr(t, "ended", False)),
@@ -119,8 +133,8 @@ def _target_to_dict(t: Any, names: Sequence[str] = ()) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "peer": t.peer,
         "status": t.status,
-        "applied_at_ns": t.applied_at,
-        "applied_at_ms": (t.applied_at / 1e6) if t.applied_at is not None else None,
+        "applied_at_ns": _time_ns(t.applied_at),
+        "applied_at_ms": _time_ms(t.applied_at),
         "late": bool(getattr(t, "late", False)),
         "reason": t.reason or "",
         "applied_writes": t.applied_writes,
@@ -715,9 +729,9 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
 def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_json: bool) -> int:
     # Validate pure CLI arguments before importing gRPC or making RPC calls.
     parsed_vars: dict[str, Any] = {}
-    parsed_at_ns: int | None = None
-    parsed_step_ns: int | None = None
-    parsed_run_until_ns: int | None = None
+    parsed_at: SimTime | None = None
+    parsed_step: SimTime | None = None
+    parsed_run_until: SimTime | None = None
     parsed_speed: float | None = None
 
     try:
@@ -732,14 +746,14 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     print(f"error: invalid value {text!r} for {name}: {exc}", file=sys.stderr)
                     return 2
             if args.at_ms is not None:
-                parsed_at_ns = _parse_ms(args.at_ms, "--at-ms")
+                parsed_at = _parse_ms(args.at_ms, "--at-ms")
         elif args.command == "pause":
             if args.at_ms is not None:
-                parsed_at_ns = _parse_ms(args.at_ms, "--at-ms")
+                parsed_at = _parse_ms(args.at_ms, "--at-ms")
         elif args.command == "step":
-            parsed_step_ns = _parse_ms(args.ms, "ms")
+            parsed_step = _parse_ms(args.ms, "ms")
         elif args.command == "run-until":
-            parsed_run_until_ns = _parse_ms(args.ms, "ms")
+            parsed_run_until = _parse_ms(args.ms, "ms")
         elif args.command == "speed":
             if args.factor == "max":
                 parsed_speed = None
@@ -810,8 +824,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                         "peer": peer.participant,
                         "incarnation": peer.incarnation,
                         "connected": bool(peer.connected),
-                        "time_ns": values.time if values is not None else None,
-                        "time_ms": (values.time / 1e6) if values is not None else None,
+                        "time_ns": _time_ns(values.time) if values is not None else None,
+                        "time_ms": _time_ms(values.time) if values is not None else None,
                         "sequence": values.sequence if values is not None else None,
                         "variables": [
                             {
@@ -843,7 +857,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
             elif args.command == "set":
                 seq = c.write(
                     {args.peer: parsed_vars},
-                    at=parsed_at_ns,
+                    at=parsed_at,
                     late="apply_next" if args.apply_late else "reject",
                 )
                 names = list(parsed_vars)
@@ -869,8 +883,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                             peer_name: {
                                 "peer": vals.peer,
                                 "incarnation": vals.incarnation,
-                                "time_ns": vals.time,
-                                "time_ms": vals.time / 1e6,
+                                "time_ns": _time_ns(vals.time),
+                                "time_ms": _time_ms(vals.time),
                                 "sequence": vals.sequence,
                                 "values": dict(vals.values),
                                 "text": {
@@ -909,7 +923,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 else:
                     _print_time(t)
             elif args.command == "pause":
-                c.sim.pause(parsed_at_ns)
+                c.sim.pause(parsed_at)
                 t = c.sim.wait_paused() if args.wait else c.sim.time()
                 if use_json:
                     _dump_json(_time_to_dict(t))
@@ -922,17 +936,15 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 else:
                     _print_time(t)
             elif args.command == "step":
-                assert parsed_step_ns is not None
-                c.sim.step(parsed_step_ns)
-                t = c.sim.wait_paused()
+                assert parsed_step is not None
+                t = c.sim.step_and_wait(parsed_step)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:
                     _print_time(t)
             elif args.command == "run-until":
-                assert parsed_run_until_ns is not None
-                c.sim.run_until(parsed_run_until_ns)
-                t = c.sim.wait_paused()
+                assert parsed_run_until is not None
+                t = c.sim.run_until_and_wait(parsed_run_until)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:
@@ -980,8 +992,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                                 {
                                     "kind": "values",
                                     "peer": u.peer,
-                                    "time_ns": u.time,
-                                    "time_ms": u.time / 1e6,
+                                    "time_ns": _time_ns(u.time),
+                                    "time_ms": _time_ms(u.time),
                                     "sequence": u.sequence,
                                     "values": dict(u.values),
                                 },
@@ -995,8 +1007,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                                 {
                                     "kind": "event",
                                     "peer": u.peer,
-                                    "time_ns": u.time,
-                                    "time_ms": u.time / 1e6,
+                                    "time_ns": _time_ns(u.time),
+                                    "time_ms": _time_ms(u.time),
                                     "level": u.level,
                                     "text": u.text,
                                 },
