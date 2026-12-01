@@ -888,7 +888,7 @@ print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")  
 
 ### タイムラインをオフラインで解析する（`Timeline`）
 
-`Timeline` は、`vehicle_sil_launch run --timeline` が出力した `*.timeline.json`（形式 2）を Python 標準ライブラリだけで解析します（`python -S` 対応、gRPC 不要）。各クエリは件数上限（`limit`）・`total`・`truncated` 付きの JSON シリアライズ可能な dict を返すため、全系列を一度に展開せずに段階的にドリルダウンできます。
+`Timeline` は、`vehicle_sil_launch run --timeline` が出力した `*.timeline.json`（形式 2）を Python 標準ライブラリだけで解析します（`python -S` 対応、gRPC 不要）。ドリルダウンクエリ（`summary`、`window`、`stats`、`events`、`can_frames`、`diff`）は件数上限・総数・切り詰めフラグ付きの JSON シリアライズ可能な dict を返すため、全系列を一度に展開せずに段階的に調べられます（`value_at` は単一のスカラー値または `None` を返します）。
 
 ```python
 from vehicle_sil_control import Timeline, diff_timelines
@@ -905,23 +905,23 @@ print(delta["identical"], delta["variables"]["total"])
 
 | シンボル / メソッド | 内容 |
 |---|---|
-| `Timeline.load(path)`、`Timeline.from_dict(data)` | 形式 2（`vehicle_sil_timeline == 2`）を検証して読み込みます。未知のキーは前方互換のため無視し、不正な入力では `TimelineError` を上げます。 |
-| `summary(*, max_variables=50, max_events=10, max_can_ids=20)` | メタデータ（`file`、`variant`、`params`、`time_step_ms`、`recorded_to_ms`、シナリオ成否・ステップ数）、失敗ステップの自己完結な条件（`watch.conditions` の添字を解決済み）と書込失敗、変数サマリ（`initial`、`final`、`min`、`max`、`changes`、`first_change_ms`、`last_change_ms`、`points`、`not_applied_count`）、ECU イベント集計と warning/error 抜粋、CAN フレーム集計（ネットワーク / ID / 29-bit PGN 別）、`limits` / 欠落警告を返します。 |
-| `window(*, from_ms=None, to_ms=None, around_failure=False, before_ms=200.0, after_ms=100.0, variables=None, participants=None, include_events=True, include_can=False, include_not_applied=False, limit=200)` | 指定区間または最初の失敗時刻周辺の系列・イベント・任意で CAN フレームを切り出します。`bisect` による O(log N) の zero-order hold で区間開始時の保持値を算出し、dither の 3 列 `[at_ms, value, base]` を保持します。`not_applied_from` 以降の未反映点は `include_not_applied=True` を渡さない限り除外されます。 |
-| `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | `"sampled"` または `"written"` 系列に対して O(log N) の zero-order hold 値を返します。 |
-| `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | 変数別統計を返します（数値型は `min`/`max` 付き、`bool`/列挙/文字列も安全に処理、`last_change_ms` で頭打ちか変化中かを判別可能）。 |
+| `Timeline.load(path)`、`Timeline.from_dict(data)` | 形式 2（`vehicle_sil_timeline == 2`）を検証して読み込みます。未知のキーは前方互換のため無視し、不正な入力や非標準 JSON 定数（`NaN`/`Infinity`）では `TimelineError` を上げます。 |
+| `summary(*, max_variables=50, max_events=10, max_can_ids=20)` | メタデータ（`file`、`variant`、`params`、`time_step_ms`、`recorded_to_ms`、シナリオ成否・ステップ数）、失敗ステップの自己完結な条件（`watch.conditions` の添字を解決済み）と書込失敗、変数サマリ（`initial`、`final`、`min`、`max`、`changes`、`first_change_ms`、`last_change_ms`、`points`、`not_applied_count`）、ECU イベント集計と warning/error 抜粋、CAN フレーム集計（ネットワーク / ID / 標準 11-bit ID / 29-bit PGN 別）、`limits` / 欠落警告を返します。 |
+| `window(*, from_ms=None, to_ms=None, around_failure=False, before_ms=200.0, after_ms=100.0, variables=None, participants=None, include_events=True, include_can=False, include_not_applied=False, limit=200)` | 指定区間または最初の失敗時刻周辺の系列・イベント・任意で CAN フレームを切り出します。`bisect` による O(log N) の zero-order hold で `limits.dropped` 欠損区間をまたがずに区間開始時の保持値を算出し、重なる欠損区間を系列ごとの `dropped_gaps` に添え、dither の 3 列 `[at_ms, value, base]` を保持します。`not_applied_from` 以降の未反映点は `include_not_applied=True` を渡さない限り除外されます。`limit` は系列ごとの最大点数（およびイベント/CAN の最大件数）で、トップレベルには `limit_per_series`・`total_points`・`truncated` を返します。 |
+| `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | `"sampled"` または `"written"` 系列に対して O(log N) の zero-order hold スカラー値を返します。`at_ms` 以前に点がない場合や、`limits.dropped` 欠損区間内でその時刻ちょうどに記録点がない場合は `None` を返します。 |
+| `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | 変数別統計を返します（数値型は `min`/`max` 付き、`bool`/列挙/文字列も安全に処理、`dropped_gaps`、および頭打ちか変化中かを判別できる `last_change_ms` 付き）。 |
 | `events(*, participant=None, level=None, contains=None, from_ms=None, to_ms=None, limit=100)` | 構造化 ECU イベントを participant・レベル・部分文字列・時刻範囲で絞り込みます。 |
 | `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, from_ms=None, to_ms=None, limit=100)`、`decode_j1939_id(can_id)` | 記録された CAN フレームを絞り込みます。`decode_j1939_id()` は 29-bit 拡張 ID のビットフィールド（`priority`、`pgn`、`sa`、`da`、`pdu1`）を抽出します。 |
-| `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`、`diff_timelines(before, after, ...)` | 共通区間 `[0, min(end_a, end_b)]` のタイムスタンプ和集合上で zero-order hold と `atol`/`rtol` による比較を行い、`identical`、終了時刻差、ステップ差分、変数別の最初の乖離（`first_divergence_ms`、`max_abs_diff`、`final_before`、`final_after`）、追加・削除変数、イベント差分、CAN 差分を返します。 |
+| `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`、`diff_timelines(before, after, ...)` | 共通区間 `[0, min(end_a, end_b)]` で `(variable, source)` 単位（`sampled` と `written` を独立比較し異種ソース同士は突き合わせない）にタイムスタンプおよび欠損区間境界の和集合上で欠損区間を考慮した zero-order hold と `atol`/`rtol` による比較を行い、`identical`、終了時刻差、ステップ差分、系列別の最初の乖離（`first_divergence_ms`、`max_abs_diff`、`final_before`、`final_after`）、追加・削除変数、イベント差分、CAN 差分を返します。 |
 
 ## CLI
 
 `--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`serve` のランチャーでは `--run` が必須です。実行中シミュレーション向けのコマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります。
 
-- `--json` はサブコマンドの前後どちらでも指定でき、構造化 JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。
+- `--json` はサブコマンドの前後どちらでも指定でき、厳密な JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。
 - `show <peer>` は `--no-builtin` と繰り返し指定可能な `--var <name>` を取り、サンプル時刻も表示します。
 - `snapshot [peers...]` はシミュレーション時刻と複数 Peer の値をまとめて読み（`--no-builtin` で組み込み変数を除外）、`operation <seq>` は書き込み操作の現在の状態を返します。
-- `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`dropped`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
+- `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
 - `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
 - `timeline <summary|window|stats|events|can|diff>` は標準ライブラリだけで `*.timeline.json` をオフライン解析します（`python -S` 対応、gRPC パッケージ不要）。
 

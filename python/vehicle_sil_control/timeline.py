@@ -32,7 +32,21 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if _is_strict_int(value):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _to_finite_float(value: Any, name: str) -> float:
+    if not _is_finite_number(value):
+        raise TimelineError(f"{name} must be a finite number, got {value!r}")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise TimelineError(f"{name} is out of float range, got {value!r}") from exc
+    if not math.isfinite(out):
+        raise TimelineError(f"{name} must be a finite number, got {value!r}")
+    return out
 
 
 def _validate_non_negative_int(value: Any, name: str) -> int:
@@ -42,16 +56,24 @@ def _validate_non_negative_int(value: Any, name: str) -> int:
 
 
 def _validate_finite_float(value: Any, name: str) -> float:
-    if not _is_finite_number(value):
-        raise TimelineError(f"{name} must be a finite number, got {value!r}")
-    return float(value)
+    return _to_finite_float(value, name)
 
 
 def _validate_non_negative_float(value: Any, name: str) -> float:
-    val = _validate_finite_float(value, name)
+    val = _to_finite_float(value, name)
     if val < 0.0:
         raise TimelineError(f"{name} must be non-negative, got {value!r}")
     return val
+
+
+def _validate_point_scalar(value: Any, label: str) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise TimelineError(f"{label} must not be a non-finite float, got {value!r}")
+    return value
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise TimelineError(f"non-standard JSON constant {token!r} is not allowed in timeline files")
 
 
 def _values_equal(a: Any, b: Any) -> bool:
@@ -60,20 +82,70 @@ def _values_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _values_close(a: Any, b: Any, *, atol: float, rtol: float) -> tuple[bool, float | None]:
+def _values_close(a: Any, b: Any, *, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+    """Compare two values with ``atol``/``rtol`` without IEEE-754 overflow.
+
+    Returns ``(is_close, abs_diff_or_none, overflowed)`` where ``abs_diff_or_none`` is
+    always a finite ``float`` or ``None`` (never ``inf`` or ``nan``).
+    """
     if a is None and b is None:
-        return True, None
+        return True, None, False
     if a is None or b is None:
-        return False, None
+        return False, None, False
     if type(a) is bool or type(b) is bool:
-        return (type(a) is type(b) and a == b), None
+        return (type(a) is type(b) and a == b), None, False
     if _is_finite_number(a) and _is_finite_number(b):
-        fa = float(a)
-        fb = float(b)
+        # Exact arbitrary-precision path when both operands are strict ints.
+        if _is_strict_int(a) and _is_strict_int(b):
+            diff_int = abs(b - a)
+            if diff_int == 0:
+                return True, 0.0, False
+            max_mag_int = max(abs(a), abs(b))
+            try:
+                diff_f = float(diff_int)
+            except OverflowError:
+                diff_f = math.inf
+            if math.isfinite(diff_f):
+                try:
+                    max_f = float(max_mag_int)
+                except OverflowError:
+                    max_f = math.inf
+                if math.isfinite(max_f):
+                    tol = atol + rtol * max_f
+                    return (True if math.isinf(tol) else diff_f <= tol), diff_f, False
+                # max_f overflowed while diff_f is finite -> rtol > 0 gives infinite tolerance.
+                if rtol > 0.0:
+                    return True, diff_f, False
+                return diff_f <= atol, diff_f, False
+            # diff_int overflowed float: compare via bit-scaled ratio if rtol > 0.
+            if rtol > 0.0:
+                shift = max(diff_int.bit_length(), max_mag_int.bit_length()) - 512
+                if shift > 0:
+                    scaled_diff = float(diff_int >> shift)
+                    scaled_max = float(max_mag_int >> shift)
+                    return scaled_diff <= rtol * scaled_max, None, True
+            return False, None, True
+
+        try:
+            fa = float(a)
+            fb = float(b)
+        except OverflowError:
+            return False, None, True
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return False, None, True
         diff = abs(fb - fa)
-        tol = atol + rtol * max(abs(fa), abs(fb))
-        return diff <= tol, diff
-    return bool(a == b), None
+        if math.isfinite(diff):
+            max_mag = max(abs(fa), abs(fb))
+            tol = atol + rtol * max_mag
+            is_close = True if math.isinf(tol) else diff <= tol
+            return is_close, diff, False
+        # Subtraction overflowed (e.g. 1e308 vs -1e308): halve both sides to stay finite.
+        half_diff = abs((fb * 0.5) - (fa * 0.5))
+        half_max = max(abs(fa * 0.5), abs(fb * 0.5))
+        half_tol = (atol * 0.5) + rtol * half_max
+        is_close = True if math.isinf(half_tol) else half_diff <= half_tol
+        return is_close, None, True
+    return bool(a == b), None, False
 
 
 def _normalize_filter(values: Union[str, Sequence[str], None], name: str) -> set[str] | None:
@@ -132,6 +204,32 @@ def decode_j1939_id(can_id: int) -> dict[str, Any]:
 
 
 @dataclasses.dataclass(frozen=True)
+class _DroppedGap:
+    """Half-open missing interval ``[from_ms, before_ms)`` from ``limits.dropped``."""
+
+    from_ms: float
+    before_ms: float | None
+    count: int
+
+    def blocks_hold(self, prev_ms: float, at_ms: float) -> bool:
+        """Return True if this gap invalidates holding a point at ``prev_ms`` across to ``at_ms``."""
+        return self.from_ms <= at_ms and (self.before_ms is None or self.before_ms > prev_ms)
+
+    def overlaps(self, start_ms: float, end_ms: float) -> bool:
+        """Return True if ``[from_ms, before_ms)`` intersects closed ``[start_ms, end_ms]``."""
+        if self.from_ms > end_ms:
+            return False
+        return self.before_ms is None or self.before_ms > start_ms
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from_ms": self.from_ms,
+            "before_ms": self.before_ms,
+            "count": self.count,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
 class _VariableInfo:
     """Parsed variable metadata."""
 
@@ -168,7 +266,7 @@ class _VariableInfo:
 
 @dataclasses.dataclass(frozen=True)
 class _ParsedSeries:
-    """Indexed time series for fast bisect queries."""
+    """Indexed time series for fast bisect queries with dropped-gap awareness."""
 
     variable: str
     source: str
@@ -180,6 +278,7 @@ class _ParsedSeries:
     first_ms: float | None
     last_ms: float | None
     samples: int | None
+    dropped_gaps: tuple[_DroppedGap, ...] = ()
 
     @property
     def applied_len(self) -> int:
@@ -195,8 +294,21 @@ class _ParsedSeries:
         return len(self.times) if include_not_applied else self.applied_len
 
     def hold_index(self, at_ms: float, *, include_not_applied: bool = False) -> int:
+        """Return index of zero-order hold point at ``at_ms``, or -1 if absent or blocked by a dropped gap."""
         n = self.effective_len(include_not_applied=include_not_applied)
-        return bisect.bisect_right(self.times, at_ms, 0, n) - 1
+        idx = bisect.bisect_right(self.times, at_ms, 0, n) - 1
+        if idx < 0:
+            return -1
+        t_prev = self.times[idx]
+        if t_prev == at_ms:
+            return idx
+        for gap in self.dropped_gaps:
+            if gap.blocks_hold(t_prev, at_ms):
+                return -1
+        return idx
+
+    def overlapping_gaps(self, start_ms: float, end_ms: float) -> list[dict[str, Any]]:
+        return [g.to_dict() for g in self.dropped_gaps if g.overlaps(start_ms, end_ms)]
 
     def point_dict(self, index: int, *, include_applied_flag: bool = False) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -255,6 +367,7 @@ def _compute_series_stats(
             "points": 0,
             "samples": None,
             "not_applied_count": not_applied_count,
+            "dropped_gaps": [],
         }
 
     n = series.applied_len
@@ -262,17 +375,21 @@ def _compute_series_stats(
     if not has_range:
         lo = 0
         hi = n
-        hold_idx = -1
+        seed_idx = -1
+        gaps = [g.to_dict() for g in series.dropped_gaps]
     else:
         lo_t = -math.inf if from_ms is None else from_ms
         hi_t = math.inf if to_ms is None else to_ms
         lo = bisect.bisect_left(series.times, lo_t, 0, n)
         hi = bisect.bisect_right(series.times, hi_t, 0, n)
-        hold_idx = (
-            bisect.bisect_right(series.times, from_ms, 0, n) - 1
-            if from_ms is not None
-            else -1
-        )
+        # Seed zero-order hold from strictly prior point only when no point sits at from_ms
+        # and no dropped gap separates that prior point from from_ms.
+        seed_idx = -1
+        if from_ms is not None and (lo >= hi or series.times[lo] > from_ms):
+            seed_idx = series.hold_index(from_ms)
+            if seed_idx >= lo:
+                seed_idx = -1
+        gaps = series.overlapping_gaps(lo_t, hi_t)
 
     points_count = hi - lo
     has_initial = False
@@ -293,31 +410,15 @@ def _compute_series_stats(
             if vmax is None or val > vmax:
                 vmax = val
 
-    # If from_ms falls after a point strictly before the window, seed zero-order hold from it.
-    if hold_idx >= 0 and hold_idx < lo:
-        val0 = series.values[hold_idx]
+    if seed_idx >= 0:
+        val0 = series.values[seed_idx]
         has_initial = True
         initial = val0
         final = val0
         prev = val0
         _update_minmax(val0)
 
-    # Walk points inside [lo, hi). If multiple points share t == from_ms, the last one at
-    # from_ms establishes the initial held value only when we had no prior point.
-    i = lo
-    if has_range and from_ms is not None and not has_initial and lo < hi and series.times[lo] == from_ms:
-        # Advance across all points at exact from_ms: the last one is the held value at from_ms.
-        while i + 1 < hi and series.times[i + 1] == from_ms:
-            i += 1
-        val0 = series.values[i]
-        has_initial = True
-        initial = val0
-        final = val0
-        prev = val0
-        _update_minmax(val0)
-        i += 1
-
-    while i < hi:
+    for i in range(lo, hi):
         t_val = series.times[i]
         v_val = series.values[i]
         if not has_initial:
@@ -335,7 +436,6 @@ def _compute_series_stats(
                 prev = v_val
             final = v_val
             _update_minmax(v_val)
-        i += 1
 
     return {
         "name": var.name,
@@ -356,6 +456,7 @@ def _compute_series_stats(
         "points": points_count,
         "samples": series.samples,
         "not_applied_count": not_applied_count,
+        "dropped_gaps": gaps,
     }
 
 
@@ -390,9 +491,9 @@ class Timeline:
         self._variant: str | None = raw.get("variant") if isinstance(raw.get("variant"), str) else None
         self._vehicle_sil: str | None = raw.get("vehicle_sil") if isinstance(raw.get("vehicle_sil"), str) else None
         ts = raw.get("time_step_ms")
-        self._time_step_ms: float | None = float(ts) if _is_finite_number(ts) and ts > 0 else None
+        self._time_step_ms: float | None = _to_finite_float(ts, "time_step_ms") if ts is not None and _is_finite_number(ts) and ts > 0 else None
         rec = raw.get("recorded_to_ms")
-        self._recorded_to_ms: float | None = float(rec) if _is_finite_number(rec) else None
+        self._recorded_to_ms: float | None = _to_finite_float(rec, "recorded_to_ms") if rec is not None else None
         sc = raw.get("scenario")
         self._scenario: dict[str, Any] | None = copy.deepcopy(sc) if isinstance(sc, Mapping) else None
         raw_params = raw.get("params")
@@ -404,7 +505,7 @@ class Timeline:
 
     @classmethod
     def load(cls, path: _PathLike) -> Timeline:
-        """Load and validate a timeline JSON file from ``path``."""
+        """Load and validate a strict RFC 8259 timeline JSON file from ``path``."""
         file_path = pathlib.Path(path)
         try:
             text = file_path.read_text(encoding="utf-8")
@@ -413,7 +514,9 @@ class Timeline:
         except UnicodeDecodeError as exc:
             raise TimelineError(f"timeline file {file_path} is not valid UTF-8: {exc}") from exc
         try:
-            data = json.loads(text)
+            data = json.loads(text, parse_constant=_reject_json_constant)
+        except TimelineError:
+            raise
         except json.JSONDecodeError as exc:
             raise TimelineError(f"timeline file {file_path} is not valid JSON: {exc}") from exc
         return cls.from_dict(data)
@@ -442,8 +545,15 @@ class Timeline:
         if "recorded_to_ms" not in data:
             raise TimelineError("timeline missing required key 'recorded_to_ms'")
         rec_to = data["recorded_to_ms"]
-        if rec_to is not None and (not _is_finite_number(rec_to) or rec_to < 0):
-            raise TimelineError(f"timeline 'recorded_to_ms' must be a non-negative number or null, got {rec_to!r}")
+        if rec_to is not None:
+            rec_float = _to_finite_float(rec_to, "timeline 'recorded_to_ms'")
+            if rec_float < 0.0:
+                raise TimelineError(f"timeline 'recorded_to_ms' must be non-negative, got {rec_to!r}")
+
+        if "time_step_ms" in data and data["time_step_ms"] is not None:
+            ts_float = _to_finite_float(data["time_step_ms"], "timeline 'time_step_ms'")
+            if ts_float <= 0.0:
+                raise TimelineError(f"timeline 'time_step_ms' must be positive, got {data['time_step_ms']!r}")
 
         for key in ("variables", "steps", "series"):
             arr = data.get(key)
@@ -454,13 +564,66 @@ class Timeline:
                     raise TimelineError(f"timeline '{key}[{idx}]' must be an object")
 
         for opt_list in ("params", "lines", "findings", "events", "can_frames"):
-            if opt_list in data and data[opt_list] is not None and not isinstance(data[opt_list], list):
-                raise TimelineError(f"timeline '{opt_list}' must be a list")
+            if opt_list in data and data[opt_list] is not None:
+                arr = data[opt_list]
+                if not isinstance(arr, list):
+                    raise TimelineError(f"timeline '{opt_list}' must be a list")
+                for idx, item in enumerate(arr):
+                    if not isinstance(item, Mapping):
+                        raise TimelineError(f"timeline '{opt_list}[{idx}]' must be an object")
 
         raw_limits = data.get("limits")
         if raw_limits is not None and not isinstance(raw_limits, Mapping):
             raise TimelineError("timeline 'limits' must be an object")
         limits = copy.deepcopy(dict(raw_limits)) if isinstance(raw_limits, Mapping) else {}
+
+        for lim_key in ("dropped", "events_dropped", "can_dropped"):
+            if lim_key in limits and limits[lim_key] is not None:
+                lim_arr = limits[lim_key]
+                if not isinstance(lim_arr, list):
+                    raise TimelineError(f"timeline 'limits.{lim_key}' must be a list")
+                for idx, item in enumerate(lim_arr):
+                    if not isinstance(item, Mapping):
+                        raise TimelineError(f"timeline 'limits.{lim_key}[{idx}]' must be an object")
+
+        # Index per-series dropped intervals from limits.dropped.
+        gaps_by_series: dict[tuple[str, str], list[_DroppedGap]] = {}
+        for idx, d in enumerate(limits.get("dropped") or []):
+            d_var = d.get("variable")
+            d_src = d.get("source")
+            d_cnt = d.get("dropped")
+            if d_cnt is not None and (not _is_strict_int(d_cnt) or d_cnt < 0):
+                raise TimelineError(f"timeline 'limits.dropped[{idx}].dropped' must be a non-negative integer")
+            df_raw = d.get("dropped_from_ms")
+            db_raw = d.get("dropped_before_ms")
+            df_val = _to_finite_float(df_raw, f"limits.dropped[{idx}].dropped_from_ms") if df_raw is not None else None
+            db_val = _to_finite_float(db_raw, f"limits.dropped[{idx}].dropped_before_ms") if db_raw is not None else None
+            if df_val is not None and df_val < 0.0:
+                raise TimelineError(f"timeline 'limits.dropped[{idx}].dropped_from_ms' must be non-negative")
+            if db_val is not None and db_val < 0.0:
+                raise TimelineError(f"timeline 'limits.dropped[{idx}].dropped_before_ms' must be non-negative")
+            if df_val is not None and db_val is not None and db_val < df_val:
+                raise TimelineError(
+                    f"timeline 'limits.dropped[{idx}].dropped_before_ms' ({db_val}) < dropped_from_ms ({df_val})"
+                )
+            if isinstance(d_var, str) and isinstance(d_src, str) and isinstance(d_cnt, int) and d_cnt > 0 and df_val is not None:
+                gaps_by_series.setdefault((d_var, d_src), []).append(
+                    _DroppedGap(from_ms=df_val, before_ms=db_val, count=d_cnt)
+                )
+
+        # Validate steps[].index (strict int when present) and non-finite step times.
+        steps: list[dict[str, Any]] = []
+        for idx, rs in enumerate(data["steps"]):
+            step_copy = copy.deepcopy(dict(rs))
+            if "index" in step_copy and step_copy["index"] is not None:
+                if not _is_strict_int(step_copy["index"]):
+                    raise TimelineError(
+                        f"timeline 'steps[{idx}].index' must be an integer, got {step_copy['index']!r}"
+                    )
+            for tfield in ("start_ms", "at_ms", "end_ms"):
+                if tfield in step_copy and step_copy[tfield] is not None:
+                    _to_finite_float(step_copy[tfield], f"steps[{idx}].{tfield}")
+            steps.append(step_copy)
 
         # Parse variables.
         variables: list[_VariableInfo] = []
@@ -475,9 +638,13 @@ class Timeline:
             vtype = rv.get("type") if isinstance(rv.get("type"), str) else "unknown"
             causality = rv.get("causality") if isinstance(rv.get("causality"), str) else None
             unit = rv.get("unit") if isinstance(rv.get("unit"), str) else ""
-            vmin = float(rv["min"]) if _is_finite_number(rv.get("min")) else None
-            vmax = float(rv["max"]) if _is_finite_number(rv.get("max")) else None
-            ecu_step = float(rv["ecu_step_ms"]) if _is_finite_number(rv.get("ecu_step_ms")) else None
+            vmin = _to_finite_float(rv["min"], f"variables[{idx}].min") if rv.get("min") is not None else None
+            vmax = _to_finite_float(rv["max"], f"variables[{idx}].max") if rv.get("max") is not None else None
+            ecu_step = (
+                _to_finite_float(rv["ecu_step_ms"], f"variables[{idx}].ecu_step_ms")
+                if rv.get("ecu_step_ms") is not None
+                else None
+            )
             enum_items: dict[int, str] = {}
             raw_items = rv.get("items")
             if isinstance(raw_items, list):
@@ -540,8 +707,10 @@ class Timeline:
             ti = 0
             vi = 1
             bi = -1
-            raw_cols = rs.get("columns")
-            if isinstance(raw_cols, list):
+            if "columns" in rs and rs["columns"] is not None:
+                raw_cols = rs["columns"]
+                if not isinstance(raw_cols, list) or not all(isinstance(c, str) for c in raw_cols):
+                    raise TimelineError(f"timeline 'series[{idx}].columns' must be a list of strings")
                 try:
                     ti = raw_cols.index("at_ms")
                     vi = raw_cols.index("value")
@@ -558,18 +727,20 @@ class Timeline:
             for pidx, pt in enumerate(raw_points):
                 if not isinstance(pt, list) or len(pt) <= max(ti, vi):
                     raise TimelineError(f"timeline 'series[{idx}].points[{pidx}]' is malformed")
-                t_raw = pt[ti]
-                if not _is_finite_number(t_raw):
-                    raise TimelineError(f"timeline 'series[{idx}].points[{pidx}]' has non-numeric timestamp {t_raw!r}")
-                t_float = float(t_raw)
+                t_float = _to_finite_float(pt[ti], f"timeline 'series[{idx}].points[{pidx}]' timestamp")
+                if t_float < 0.0:
+                    raise TimelineError(
+                        f"timeline 'series[{idx}].points[{pidx}]' timestamp must be non-negative, got {t_float}"
+                    )
                 if times and t_float < times[-1]:
                     raise TimelineError(
                         f"timeline 'series[{idx}].points[{pidx}]' timestamp {t_float} is earlier than previous {times[-1]}"
                     )
                 times.append(t_float)
-                values.append(pt[vi])
+                values.append(_validate_point_scalar(pt[vi], f"series[{idx}].points[{pidx}].value"))
                 if bases is not None:
-                    bases.append(pt[bi] if bi < len(pt) else None)
+                    b_val = pt[bi] if bi < len(pt) else None
+                    bases.append(_validate_point_scalar(b_val, f"series[{idx}].points[{pidx}].base"))
 
             naf_raw = rs.get("not_applied_from")
             naf: int | None = None
@@ -580,14 +751,29 @@ class Timeline:
                     )
                 naf = naf_raw
 
-            first_ms = float(rs["first_ms"]) if _is_finite_number(rs.get("first_ms")) else None
-            last_ms = float(rs["last_ms"]) if _is_finite_number(rs.get("last_ms")) else None
+            first_ms = (
+                _to_finite_float(rs["first_ms"], f"series[{idx}].first_ms")
+                if rs.get("first_ms") is not None
+                else None
+            )
+            last_ms = (
+                _to_finite_float(rs["last_ms"], f"series[{idx}].last_ms")
+                if rs.get("last_ms") is not None
+                else None
+            )
             samples_raw = rs.get("samples")
-            samples = samples_raw if _is_strict_int(samples_raw) and samples_raw >= 0 else None
+            samples: int | None = None
+            if samples_raw is not None:
+                if not _is_strict_int(samples_raw) or samples_raw < 0:
+                    raise TimelineError(
+                        f"timeline 'series[{idx}].samples' must be a non-negative integer or null"
+                    )
+                samples = samples_raw
             encoding = rs.get("encoding") if isinstance(rs.get("encoding"), str) else ""
 
             key = (var_name, source)
             if key not in series_map:
+                series_gaps = tuple(sorted(gaps_by_series.get(key, ()), key=lambda g: g.from_ms))
                 series_map[key] = _ParsedSeries(
                     variable=var_name,
                     source=source,
@@ -599,59 +785,82 @@ class Timeline:
                     first_ms=first_ms,
                     last_ms=last_ms,
                     samples=samples,
+                    dropped_gaps=series_gaps,
                 )
 
-        steps = [copy.deepcopy(dict(s)) for s in data["steps"]]
-        findings = [
-            copy.deepcopy(dict(f))
-            for f in (data.get("findings") or [])
-            if isinstance(f, Mapping)
-        ]
+        findings = [copy.deepcopy(dict(f)) for f in (data.get("findings") or [])]
 
-        # Parse ECU events.
+        # Parse ECU events strictly.
         events: list[dict[str, Any]] = []
-        for raw_ev in data.get("events") or []:
-            if not isinstance(raw_ev, Mapping):
-                continue
-            at_raw = raw_ev.get("at_ms")
-            if not _is_finite_number(at_raw):
-                continue
-            level_raw = raw_ev.get("level")
-            level = level_raw if isinstance(level_raw, str) and level_raw else "info"
+        for idx, raw_ev in enumerate(data.get("events") or []):
+            if "at_ms" not in raw_ev:
+                raise TimelineError(f"timeline 'events[{idx}]' missing required key 'at_ms'")
+            at_float = _to_finite_float(raw_ev["at_ms"], f"events[{idx}].at_ms")
+            if at_float < 0.0:
+                raise TimelineError(f"timeline 'events[{idx}].at_ms' must be non-negative, got {at_float}")
+            part_raw = raw_ev.get("participant", "")
+            if part_raw is not None and not isinstance(part_raw, str):
+                raise TimelineError(f"timeline 'events[{idx}].participant' must be a string")
+            level_raw = raw_ev.get("level", "info")
+            if level_raw is not None and not isinstance(level_raw, str):
+                raise TimelineError(f"timeline 'events[{idx}].level' must be a string")
+            text_raw = raw_ev.get("text", "")
+            if text_raw is not None and not isinstance(text_raw, str):
+                raise TimelineError(f"timeline 'events[{idx}].text' must be a string")
             events.append({
-                "at_ms": float(at_raw),
-                "participant": raw_ev.get("participant") if isinstance(raw_ev.get("participant"), str) else "",
-                "level": level,
-                "text": raw_ev.get("text") if isinstance(raw_ev.get("text"), str) else "",
+                "at_ms": at_float,
+                "participant": part_raw or "",
+                "level": level_raw if level_raw else "info",
+                "text": text_raw or "",
             })
 
-        # Parse CAN frames.
+        # Parse CAN frames strictly.
         can_frames: list[dict[str, Any]] = []
-        for raw_fr in data.get("can_frames") or []:
-            if not isinstance(raw_fr, Mapping):
-                continue
-            at_raw = raw_fr.get("at_ms")
+        for idx, raw_fr in enumerate(data.get("can_frames") or []):
+            if "at_ms" not in raw_fr:
+                raise TimelineError(f"timeline 'can_frames[{idx}]' missing required key 'at_ms'")
+            at_float = _to_finite_float(raw_fr["at_ms"], f"can_frames[{idx}].at_ms")
+            if at_float < 0.0:
+                raise TimelineError(f"timeline 'can_frames[{idx}].at_ms' must be non-negative, got {at_float}")
+            if "extended" not in raw_fr or not isinstance(raw_fr["extended"], bool):
+                raise TimelineError(
+                    f"timeline 'can_frames[{idx}].extended' must be a boolean, got {raw_fr.get('extended')!r}"
+                )
+            extended = raw_fr["extended"]
             id_raw = raw_fr.get("id")
-            if not _is_finite_number(at_raw) or not _is_strict_int(id_raw) or id_raw < 0 or id_raw > 0x1FFFFFFF:
-                continue
-            extended = bool(raw_fr.get("extended", False))
-            dlc_raw = raw_fr.get("dlc")
-            dlc = dlc_raw if _is_strict_int(dlc_raw) and dlc_raw >= 0 else 0
-            data_raw = raw_fr.get("data")
-            payload = data_raw.upper() if isinstance(data_raw, str) else ""
-            rtr = raw_fr.get("rtr") is True
-            fd = raw_fr.get("fd") is True
+            max_id = 0x1FFFFFFF if extended else 0x7FF
+            if not _is_strict_int(id_raw) or id_raw < 0 or id_raw > max_id:
+                raise TimelineError(
+                    f"timeline 'can_frames[{idx}].id' must be an integer in 0..{max_id:#x}, got {id_raw!r}"
+                )
+            dlc_raw = raw_fr.get("dlc", 0)
+            if not _is_strict_int(dlc_raw) or dlc_raw < 0 or dlc_raw > 15:
+                raise TimelineError(f"timeline 'can_frames[{idx}].dlc' must be an integer in 0..15, got {dlc_raw!r}")
+            net_raw = raw_fr.get("network", "")
+            if net_raw is not None and not isinstance(net_raw, str):
+                raise TimelineError(f"timeline 'can_frames[{idx}].network' must be a string")
+            data_raw = raw_fr.get("data", "")
+            if data_raw is not None and not isinstance(data_raw, str):
+                raise TimelineError(f"timeline 'can_frames[{idx}].data' must be a string")
+            rtr_raw = raw_fr.get("rtr", False)
+            if not isinstance(rtr_raw, bool):
+                raise TimelineError(f"timeline 'can_frames[{idx}].rtr' must be a boolean")
+            fd_raw = raw_fr.get("fd", False)
+            if not isinstance(fd_raw, bool):
+                raise TimelineError(f"timeline 'can_frames[{idx}].fd' must be a boolean")
+
+            payload = (data_raw or "").upper()
             j1939 = decode_j1939_id(id_raw) if extended else None
             can_frames.append({
-                "at_ms": float(at_raw),
-                "network": raw_fr.get("network") if isinstance(raw_fr.get("network"), str) else "",
+                "at_ms": at_float,
+                "network": net_raw or "",
                 "id": id_raw,
                 "id_hex": _format_can_id_hex(id_raw, extended),
                 "extended": extended,
-                "dlc": dlc,
+                "dlc": dlc_raw,
                 "data": payload,
-                "rtr": rtr,
-                "fd": fd,
+                "rtr": rtr_raw,
+                "fd": fd_raw,
                 "j1939": j1939,
             })
 
@@ -714,7 +923,7 @@ class Timeline:
 
     @property
     def first_failure_ms(self) -> float | None:
-        """Virtual timestamp (ms) of the first failed step, or None if no step failed."""
+        """Virtual timestamp (ms) of the first failure (failed step, or failed post-steps scenario), or None."""
         for step in self._steps:
             if step.get("status") != "failed":
                 continue
@@ -725,6 +934,8 @@ class Timeline:
                 return float(step["at_ms"])
             if _is_finite_number(step.get("start_ms")):
                 return float(step["start_ms"])
+            return self._recorded_to_ms
+        if self._scenario is not None and self._scenario.get("status") == "failed":
             return self._recorded_to_ms
         return None
 
@@ -1032,7 +1243,7 @@ class Timeline:
             if lvl in ("error", "warning"):
                 highlights_all.append(dict(ev))
 
-        # CAN frames aggregation by network, by ID, and by 29-bit PGN.
+        # CAN frames aggregation by network, by ID, by standard 11-bit ID, and by 29-bit PGN.
         can_by_network: dict[str, int] = {}
         can_id_groups: dict[tuple[str, int, bool], dict[str, Any]] = {}
         can_pgn_groups: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1082,6 +1293,7 @@ class Timeline:
             can_id_groups.values(),
             key=lambda g: (-g["count"], g["network"], g["id"]),
         )
+        sorted_std_id_groups = [g for g in sorted_id_groups if not g["extended"]]
         sorted_pgn_groups: list[dict[str, Any]] = []
         for g in sorted(can_pgn_groups.values(), key=lambda g: (-g["count"], g["network"], g["pgn"])):
             sorted_pgn_groups.append({
@@ -1135,6 +1347,12 @@ class Timeline:
                     "limit": max_can_ids,
                     "truncated": len(sorted_id_groups) > max_can_ids,
                 },
+                "by_standard_id": {
+                    "items": sorted_std_id_groups[:max_can_ids],
+                    "total": len(sorted_std_id_groups),
+                    "limit": max_can_ids,
+                    "truncated": len(sorted_std_id_groups) > max_can_ids,
+                },
                 "by_pgn": {
                     "items": sorted_pgn_groups[:max_can_ids],
                     "total": len(sorted_pgn_groups),
@@ -1154,10 +1372,12 @@ class Timeline:
         kind: str = "sampled",
         include_not_applied: bool = False,
     ) -> Any:
-        """Return the zero-order hold value of ``variable`` at ``at_ms`` in O(log N) time.
+        """Return the zero-order hold scalar value of ``variable`` at ``at_ms`` in O(log N) time.
 
         ``kind`` must be ``"sampled"`` (default) or ``"written"``. Returns ``None`` if the
-        variable has no series of that kind or has no point at or before ``at_ms``.
+        variable has no series of that kind, has no point at or before ``at_ms``, or if
+        ``at_ms`` falls inside or after a ``limits.dropped`` missing interval without an
+        exact recorded point at ``at_ms``.
         """
         if kind not in ("sampled", "written"):
             raise TimelineError(f"kind must be 'sampled' or 'written', got {kind!r}")
@@ -1187,14 +1407,23 @@ class Timeline:
     ) -> dict[str, Any]:
         """Slice series, optional ECU events, and optional CAN frames over a time window.
 
-        Computes zero-order hold initial values at ``from_ms`` using O(log N) binary search,
-        preserves 3-column dither ``base`` values, and respects ``not_applied_from`` unless
-        ``include_not_applied=True``.
+        Computes zero-order hold initial values at ``from_ms`` in O(log N) without crossing
+        ``limits.dropped`` gaps, preserves 3-column dither ``base`` values, attaches any
+        overlapping ``dropped_gaps`` per series, and respects ``not_applied_from`` unless
+        ``include_not_applied=True``. ``limit`` caps points per series (and items for events
+        and CAN frames), reported top-level as ``limit_per_series``, ``total_points``, and
+        ``truncated``.
         """
         limit = _validate_non_negative_int(limit, "limit")
+        fail_ms: float | None = None
         if around_failure:
             fail_ms = self.first_failure_ms
             if fail_ms is None:
+                has_failed_step = any(s.get("status") == "failed" for s in self._steps)
+                if has_failed_step:
+                    raise TimelineError("failed step has no timestamp for around_failure=True")
+                if self._scenario is not None and self._scenario.get("status") == "failed":
+                    raise TimelineError("failed scenario has no timestamp for around_failure=True")
                 raise TimelineError("timeline has no failed step for around_failure=True")
             before = _validate_non_negative_float(before_ms, "before_ms")
             after = _validate_non_negative_float(after_ms, "after_ms")
@@ -1222,7 +1451,7 @@ class Timeline:
                 n = s.effective_len(include_not_applied=include_not_applied)
                 lo = bisect.bisect_left(s.times, start, 0, n)
                 hi = bisect.bisect_right(s.times, end, 0, n)
-                hold_idx = bisect.bisect_right(s.times, start, 0, n) - 1
+                hold_idx = s.hold_index(start, include_not_applied=include_not_applied)
 
                 initial_entry = (
                     s.point_dict(hold_idx, include_applied_flag=include_not_applied)
@@ -1262,6 +1491,7 @@ class Timeline:
                     "truncated": s_truncated,
                     "not_applied_from": s.not_applied_from,
                     "not_applied_omitted": not_applied_omitted,
+                    "dropped_gaps": s.overlapping_gaps(start, end),
                 })
 
         events_block: dict[str, Any] | None = None
@@ -1303,12 +1533,12 @@ class Timeline:
             "from_ms": start,
             "to_ms": end,
             "around_failure": around_failure,
-            "failure_ms": self.first_failure_ms if around_failure else None,
+            "failure_ms": fail_ms if around_failure else None,
             "series": series_entries,
             "events": events_block,
             "can_frames": can_block,
-            "total": total_points,
-            "limit": limit,
+            "total_points": total_points,
+            "limit_per_series": limit,
             "truncated": any_truncated,
         }
 
@@ -1472,8 +1702,10 @@ class Timeline:
     ) -> dict[str, Any]:
         """Compare this timeline (before) with ``other`` (after) over their common virtual-time range.
 
-        Performs zero-order hold comparison on the union of timestamps in ``[0, min(end_a, end_b)]``
-        using ``atol`` and ``rtol`` to absorb floating-point differences.
+        Compares each ``(variable, source)`` series independently (``sampled`` and ``written``
+        are never merged or cross-compared) on the union of timestamps and dropped-gap
+        boundaries in ``[0, min(end_a, end_b)]`` using gap-aware zero-order hold and
+        ``atol``/``rtol``.
         """
         if not isinstance(other, Timeline):
             raise TimelineError(f"other must be a Timeline instance, got {type(other).__name__}")
@@ -1492,10 +1724,16 @@ class Timeline:
         before_status = self._scenario.get("status") if self._scenario is not None else None
         after_status = other._scenario.get("status") if other._scenario is not None else None
 
-        steps_a = {s.get("index", i + 1): s for i, s in enumerate(self._steps)}
-        steps_b = {s.get("index", i + 1): s for i, s in enumerate(other._steps)}
+        steps_a = {
+            (s["index"] if _is_strict_int(s.get("index")) else i + 1): s
+            for i, s in enumerate(self._steps)
+        }
+        steps_b = {
+            (s["index"] if _is_strict_int(s.get("index")) else i + 1): s
+            for i, s in enumerate(other._steps)
+        }
         step_diffs: list[dict[str, Any]] = []
-        for idx in sorted(set(steps_a) | set(steps_b), key=lambda x: (0, x) if isinstance(x, int) else (1, str(x))):
+        for idx in sorted(set(steps_a) | set(steps_b)):
             sa = steps_a.get(idx)
             sb = steps_b.get(idx)
             if sa is None:
@@ -1527,7 +1765,7 @@ class Timeline:
             else:
                 at_a = sa.get("at_ms")
                 at_b = sb.get("at_ms")
-                at_same, _ = _values_close(at_a, at_b, atol=atol, rtol=rtol)
+                at_same, _, _ = _values_close(at_a, at_b, atol=atol, rtol=rtol)
                 if (
                     sa.get("status") != sb.get("status")
                     or sa.get("code") != sb.get("code")
@@ -1547,7 +1785,7 @@ class Timeline:
                         "after_code": sb.get("code"),
                     })
 
-        # Variable comparison over [0, common_end_ms].
+        # Variable comparison over [0, common_end_ms], per (variable, source).
         vars_a = self._select_variables(variables=variables, participants=participants)
         vars_b = other._select_variables(variables=variables, participants=participants)
         names_a = [v.name for v in vars_a]
@@ -1558,79 +1796,98 @@ class Timeline:
         removed_variables = sorted(set_a - set_b)
         common_variables = [name for name in names_a if name in set_b]
 
+        sources_by_var: dict[str, list[str]] = {}
+        for var_name in common_variables:
+            present_sources: list[str] = []
+            for src in ("sampled", "written"):
+                if (var_name, src) in self._series_map or (var_name, src) in other._series_map:
+                    present_sources.append(src)
+            extra = sorted(
+                {
+                    src
+                    for (vn, src) in (set(self._series_map) | set(other._series_map))
+                    if vn == var_name and src not in ("sampled", "written")
+                }
+            )
+            present_sources.extend(extra)
+            sources_by_var[var_name] = present_sources
+
         diverged: list[dict[str, Any]] = []
         for var_name in common_variables:
-            # Prefer matching source: sampled if both have it, else written if both have it, else primary.
-            sa_sampled = self._series_map.get((var_name, "sampled"))
-            sb_sampled = other._series_map.get((var_name, "sampled"))
-            sa_written = self._series_map.get((var_name, "written"))
-            sb_written = other._series_map.get((var_name, "written"))
-            if sa_sampled is not None and sb_sampled is not None:
-                series_a, series_b, source_label = sa_sampled, sb_sampled, "sampled"
-            elif sa_written is not None and sb_written is not None:
-                series_a, series_b, source_label = sa_written, sb_written, "written"
-            else:
-                series_a = sa_sampled or sa_written
-                series_b = sb_sampled or sb_written
-                source_label = (
-                    series_a.source if series_a is not None
-                    else (series_b.source if series_b is not None else "none")
-                )
+            for source_label in sources_by_var[var_name]:
+                series_a = self._series_map.get((var_name, source_label))
+                series_b = other._series_map.get((var_name, source_label))
 
-            na = series_a.applied_len if series_a is not None else 0
-            nb = series_b.applied_len if series_b is not None else 0
-            hi_a = bisect.bisect_right(series_a.times, common_end_ms, 0, na) if series_a is not None else 0
-            hi_b = bisect.bisect_right(series_b.times, common_end_ms, 0, nb) if series_b is not None else 0
+                na = series_a.applied_len if series_a is not None else 0
+                nb = series_b.applied_len if series_b is not None else 0
+                hi_a = bisect.bisect_right(series_a.times, common_end_ms, 0, na) if series_a is not None else 0
+                hi_b = bisect.bisect_right(series_b.times, common_end_ms, 0, nb) if series_b is not None else 0
 
-            # Merge timestamps in [0, common_end_ms] from both series.
-            times_union = sorted(
-                ({series_a.times[i] for i in range(hi_a) if series_a.times[i] >= 0.0} if series_a is not None else set())
-                | ({series_b.times[i] for i in range(hi_b) if series_b.times[i] >= 0.0} if series_b is not None else set())
-            )
-
-            ia = 0
-            ib = 0
-            val_a: Any = None
-            val_b: Any = None
-            first_div_ms: float | None = None
-            before_at_first: Any = None
-            after_at_first: Any = None
-            max_abs_diff: float | None = None
-            max_diff_ms: float | None = None
-
-            for t_val in times_union:
+                ts_set: set[float] = set()
                 if series_a is not None:
-                    while ia < hi_a and series_a.times[ia] <= t_val:
-                        val_a = series_a.values[ia]
-                        ia += 1
+                    for i in range(hi_a):
+                        ts_set.add(series_a.times[i])
+                    for g in series_a.dropped_gaps:
+                        if 0.0 <= g.from_ms <= common_end_ms:
+                            ts_set.add(g.from_ms)
+                        if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
+                            ts_set.add(g.before_ms)
                 if series_b is not None:
-                    while ib < hi_b and series_b.times[ib] <= t_val:
-                        val_b = series_b.values[ib]
-                        ib += 1
-                is_close, abs_diff = _values_close(val_a, val_b, atol=atol, rtol=rtol)
-                if not is_close:
-                    if first_div_ms is None:
-                        first_div_ms = t_val
-                        before_at_first = val_a
-                        after_at_first = val_b
-                    if abs_diff is not None and (max_abs_diff is None or abs_diff > max_abs_diff):
-                        max_abs_diff = abs_diff
-                        max_diff_ms = t_val
+                    for i in range(hi_b):
+                        ts_set.add(series_b.times[i])
+                    for g in series_b.dropped_gaps:
+                        if 0.0 <= g.from_ms <= common_end_ms:
+                            ts_set.add(g.from_ms)
+                        if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
+                            ts_set.add(g.before_ms)
 
-            if first_div_ms is not None:
-                diverged.append({
-                    "variable": var_name,
-                    "source": source_label,
-                    "first_divergence_ms": first_div_ms,
-                    "before_at_first": before_at_first,
-                    "after_at_first": after_at_first,
-                    "max_abs_diff": max_abs_diff,
-                    "max_diff_ms": max_diff_ms,
-                    "final_before": val_a,
-                    "final_after": val_b,
-                })
+                times_union = sorted(ts_set)
+                first_div_ms: float | None = None
+                before_at_first: Any = None
+                after_at_first: Any = None
+                max_abs_diff: float | None = None
+                max_diff_ms: float | None = None
+                max_diff_overflowed = False
 
-        diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"]))
+                for t_val in times_union:
+                    idx_a = series_a.hold_index(t_val) if series_a is not None else -1
+                    idx_b = series_b.hold_index(t_val) if series_b is not None else -1
+                    val_a = series_a.values[idx_a] if idx_a >= 0 and series_a is not None else None
+                    val_b = series_b.values[idx_b] if idx_b >= 0 and series_b is not None else None
+                    is_close, abs_diff, overflowed = _values_close(val_a, val_b, atol=atol, rtol=rtol)
+                    if not is_close:
+                        if first_div_ms is None:
+                            first_div_ms = t_val
+                            before_at_first = val_a
+                            after_at_first = val_b
+                        if overflowed:
+                            if not max_diff_overflowed:
+                                max_diff_overflowed = True
+                                max_abs_diff = None
+                                max_diff_ms = t_val
+                        elif not max_diff_overflowed and abs_diff is not None:
+                            if max_abs_diff is None or abs_diff > max_abs_diff:
+                                max_abs_diff = abs_diff
+                                max_diff_ms = t_val
+
+                if first_div_ms is not None:
+                    end_idx_a = series_a.hold_index(common_end_ms) if series_a is not None else -1
+                    end_idx_b = series_b.hold_index(common_end_ms) if series_b is not None else -1
+                    final_before = series_a.values[end_idx_a] if end_idx_a >= 0 and series_a is not None else None
+                    final_after = series_b.values[end_idx_b] if end_idx_b >= 0 and series_b is not None else None
+                    diverged.append({
+                        "variable": var_name,
+                        "source": source_label,
+                        "first_divergence_ms": first_div_ms,
+                        "before_at_first": before_at_first,
+                        "after_at_first": after_at_first,
+                        "max_abs_diff": max_abs_diff,
+                        "max_diff_ms": max_diff_ms,
+                        "final_before": final_before,
+                        "final_after": final_after,
+                    })
+
+        diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"], d["source"]))
 
         # Event differences within [0, common_end_ms].
         part_filter = _normalize_filter(participants, "participants")
@@ -1715,7 +1972,8 @@ class Timeline:
         can_only_after.sort(key=lambda f: (f["at_ms"], f["network"], f["id"], f["data"]))
         can_diff_total = len(can_only_before) + len(can_only_after)
 
-        end_equal = abs(end_time_diff_ms) <= atol and (
+        end_close, _, _ = _values_close(end_a, end_b, atol=atol, rtol=rtol)
+        end_equal = end_close and (
             (self._recorded_to_ms is None) == (other._recorded_to_ms is None)
         )
         identical = (

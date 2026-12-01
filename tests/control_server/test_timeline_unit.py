@@ -549,6 +549,257 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
         self.assertEqual(divs[1]["final_before"], 200.0)
         self.assertEqual(divs[1]["final_after"], 225.0)
 
+    def test_stats_duplicate_timestamps_at_from_ms(self) -> None:
+        raw = _minimal_timeline(
+            recorded_to_ms=20,
+            variables=[{"name": "E.x", "participant": "E", "type": "real"}],
+            series=[
+                {
+                    "variable": "E.x",
+                    "source": "written",
+                    "encoding": "all",
+                    "columns": ["at_ms", "value"],
+                    "points": [[0, 100], [0, 5], [10, 5], [20, 6]],
+                }
+            ],
+        )
+        tl = Timeline.from_dict(raw)
+        unbounded = tl.stats()["items"][0]
+        bounded = tl.stats(from_ms=0.0, to_ms=20.0)["items"][0]
+        self.assertEqual(bounded, unbounded)
+        self.assertEqual((bounded["initial"], bounded["min"], bounded["max"]), (100, 5, 100))
+        self.assertEqual((bounded["changes"], bounded["first_change_ms"], bounded["points"]), (2, 0.0, 4))
+
+        raw2 = _minimal_timeline(
+            recorded_to_ms=20,
+            variables=[{"name": "E.x", "participant": "E", "type": "real"}],
+            series=[
+                {
+                    "variable": "E.x",
+                    "source": "written",
+                    "encoding": "all",
+                    "columns": ["at_ms", "value"],
+                    "points": [[0, 1], [10, 100], [10, 10], [20, 15]],
+                }
+            ],
+        )
+        st2 = Timeline.from_dict(raw2).stats(from_ms=10.0, to_ms=20.0)["items"][0]
+        self.assertEqual((st2["initial"], st2["final"], st2["min"], st2["max"]), (100, 15, 10, 100))
+        self.assertEqual((st2["changes"], st2["first_change_ms"], st2["last_change_ms"], st2["points"]), (2, 10.0, 20.0, 3))
+
+    def test_strict_malformed_validation_and_huge_ints(self) -> None:
+        # Strict TimelineError on malformed limits, steps[].index, columns, negative times, events, can_frames.
+        for bad in (
+            _minimal_timeline(limits={"dropped": 123}),
+            _minimal_timeline(limits={"dropped": [], "events_dropped": 99}),
+            _minimal_timeline(limits={"dropped": [], "can_dropped": "bad"}),
+            _minimal_timeline(steps=[{"index": [1], "kind": "set", "status": "passed"}]),
+            _minimal_timeline(steps=[{"index": True, "kind": "set", "status": "passed"}]),
+            _minimal_timeline(series=[{"variable": "E.x", "source": "sampled", "columns": "at_ms", "points": [[0, 1]]}]),
+            _minimal_timeline(series=[{"variable": "E.x", "source": "sampled", "points": [[-5, 1]]}]),
+            _minimal_timeline(series=[{"variable": "E.x", "source": "sampled", "points": [[0, float("nan")]]}]),
+            _minimal_timeline(series=[{"variable": "E.x", "source": "sampled", "points": [[0, float("inf")]]}]),
+            _minimal_timeline(events=[{"at_ms": "bad", "participant": "E", "level": "info", "text": "x"}]),
+            _minimal_timeline(events=[{"at_ms": -1, "participant": "E", "level": "info", "text": "x"}]),
+            _minimal_timeline(
+                can_frames=[{"at_ms": 0, "network": "CAN1", "id": 0x123, "extended": "false", "dlc": 0, "data": ""}]
+            ),
+            _minimal_timeline(
+                can_frames=[{"at_ms": 0, "network": "CAN1", "id": 0x18FEF100, "extended": False, "dlc": 0, "data": ""}]
+            ),
+            _minimal_timeline(
+                can_frames=[{"at_ms": 0, "network": "CAN1", "id": 0x20000000, "extended": True, "dlc": 0, "data": ""}]
+            ),
+            _minimal_timeline(
+                can_frames=[{"at_ms": -1, "network": "CAN1", "id": 0x123, "extended": False, "dlc": 0, "data": ""}]
+            ),
+        ):
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(bad)
+
+        # Strict JSON rejects NaN/Infinity constants in Timeline.load().
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_token in ("NaN", "Infinity", "-Infinity"):
+                p = pathlib.Path(tmp) / f"{bad_token}.timeline.json"
+                raw_txt = json.dumps(_minimal_timeline(
+                    variables=[{"name": "E.x", "participant": "E", "type": "real"}],
+                    series=[{"variable": "E.x", "source": "sampled", "points": [[0, 1]]}],
+                )).replace("[0, 1]", f"[0, {bad_token}]")
+                p.write_text(raw_txt, encoding="utf-8")
+                with self.assertRaises(TimelineError):
+                    Timeline.load(p)
+
+        # Huge strict integers do not raise OverflowError in _is_finite_number / stats / diff.
+        huge = 10**400
+        raw_huge = _minimal_timeline(
+            variables=[{"name": "E.big", "participant": "E", "type": "integer"}],
+            series=[{"variable": "E.big", "source": "sampled", "points": [[0, huge]]}],
+        )
+        tl_huge = Timeline.from_dict(raw_huge)
+        self.assertEqual(tl_huge.stats()["items"][0]["max"], huge)
+        self.assertTrue(tl_huge.diff(tl_huge)["identical"])
+
+    def test_diff_overflow_stays_strict_rfc8259_json(self) -> None:
+        a = _minimal_timeline(
+            recorded_to_ms=10,
+            variables=[{"name": "E.x", "participant": "E", "type": "real"}],
+            series=[{"variable": "E.x", "source": "sampled", "points": [[0, 1e308]]}],
+        )
+        b = _minimal_timeline(
+            recorded_to_ms=10,
+            variables=[{"name": "E.x", "participant": "E", "type": "real"}],
+            series=[{"variable": "E.x", "source": "sampled", "points": [[0, -1e308]]}],
+        )
+        d = diff_timelines(a, b)
+        self.assertFalse(d["identical"])
+        entry = d["variables"]["items"][0]
+        self.assertIsNone(entry["max_abs_diff"])
+        self.assertEqual(entry["max_diff_ms"], 0.0)
+        encoded = json.dumps(d, allow_nan=False)
+        self.assertNotIn("Infinity", encoded)
+
+        # Also verify rtol >= 2.0 absorbs 1e308 vs -1e308 without overflow.
+        self.assertTrue(diff_timelines(a, b, rtol=2.0)["identical"])
+
+        # CLI timeline diff --json must emit strict RFC 8259 JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = pathlib.Path(tmp) / "a.timeline.json"
+            pb = pathlib.Path(tmp) / "b.timeline.json"
+            pa.write_text(json.dumps(a), encoding="utf-8")
+            pb.write_text(json.dumps(b), encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(_PYTHON_DIR)
+            res = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pa), str(pb), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = json.loads(res.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+            self.assertIsNone(parsed["variables"]["items"][0]["max_abs_diff"])
+
+    def test_diff_compares_sampled_and_written_independently(self) -> None:
+        # 1. Both have sampled (identical) and written (divergent) -> must report written divergence.
+        base = _minimal_timeline(
+            recorded_to_ms=100,
+            variables=[{"name": "E.u", "participant": "E", "type": "real"}],
+            series=[
+                {"variable": "E.u", "source": "written", "encoding": "all", "points": [[0, 10], [50, 20]]},
+                {"variable": "E.u", "source": "sampled", "encoding": "changes", "points": [[0, 10], [50, 20]]},
+            ],
+        )
+        mod = copy.deepcopy(base)
+        mod["series"][0]["points"] = [[0, 10], [50, 999]]
+        d1 = diff_timelines(base, mod)
+        self.assertFalse(d1["identical"])
+        self.assertEqual(d1["variables"]["total"], 1)
+        self.assertEqual(d1["variables"]["items"][0]["source"], "written")
+        self.assertEqual(d1["variables"]["items"][0]["first_divergence_ms"], 50.0)
+
+        # 2. Before has only sampled, after has only written (same value!) -> must NOT cross-compare.
+        only_sampled = _minimal_timeline(
+            recorded_to_ms=100,
+            variables=[{"name": "E.u", "participant": "E", "type": "real"}],
+            series=[{"variable": "E.u", "source": "sampled", "encoding": "changes", "points": [[0, 10]]}],
+        )
+        only_written = _minimal_timeline(
+            recorded_to_ms=100,
+            variables=[{"name": "E.u", "participant": "E", "type": "real"}],
+            series=[{"variable": "E.u", "source": "written", "encoding": "all", "points": [[0, 10]]}],
+        )
+        d2 = diff_timelines(only_sampled, only_written)
+        self.assertFalse(d2["identical"])
+        sources = {item["source"] for item in d2["variables"]["items"]}
+        self.assertEqual(sources, {"sampled", "written"})
+
+        # 3. end_equal respects rtol.
+        e1 = _minimal_timeline(recorded_to_ms=1000.0)
+        e2 = _minimal_timeline(recorded_to_ms=1005.0)
+        self.assertFalse(diff_timelines(e1, e2, atol=1e-9, rtol=0.0)["identical"])
+        self.assertTrue(diff_timelines(e1, e2, atol=0.0, rtol=0.01)["identical"])
+
+    def test_dropped_gaps_prevent_zoh_across_missing_intervals(self) -> None:
+        tl = Timeline.load(_GUI_FIXTURES_DIR / "dropped_ramp.timeline.json")
+        # points: [0, 5], [7990, 80.81], [8000, 80.905], [8010, 81]; dropped [10, 7990)
+        self.assertEqual(tl.value_at("Body.level", 0.0, kind="written"), 5)
+        self.assertEqual(tl.value_at("Body.level", 5.0, kind="written"), 5)
+        self.assertIsNone(tl.value_at("Body.level", 10.0, kind="written"))
+        self.assertIsNone(tl.value_at("Body.level", 4000.0, kind="written"))
+        self.assertIsNone(tl.value_at("Body.level", 7989.9, kind="written"))
+        self.assertEqual(tl.value_at("Body.level", 7990.0, kind="written"), 80.81)
+        self.assertEqual(tl.value_at("Body.level", 7995.0, kind="written"), 80.81)
+
+        w = tl.window(from_ms=4000.0, to_ms=5000.0)
+        self.assertEqual(w["limit_per_series"], 200)
+        self.assertEqual(w["total_points"], 0)
+        self.assertNotIn("limit", w)
+        self.assertNotIn("total", w)
+        s0 = w["series"][0]
+        self.assertIsNone(s0["initial"])
+        self.assertEqual(s0["dropped_gaps"], [{"from_ms": 10.0, "before_ms": 7990.0, "count": 798}])
+
+        st = tl.stats(from_ms=4000.0, to_ms=5000.0)["items"][0]
+        self.assertIsNone(st["initial"])
+        self.assertEqual(st["dropped_gaps"], [{"from_ms": 10.0, "before_ms": 7990.0, "count": 798}])
+
+        # Self-diff stays identical, while diff vs a timeline without the dropped gap diverges at 10 ms.
+        self.assertTrue(tl.diff(tl)["identical"])
+        no_drop_raw = tl.to_dict()
+        no_drop_raw["limits"]["dropped"] = []
+        d = tl.diff(Timeline.from_dict(no_drop_raw))
+        self.assertFalse(d["identical"])
+        self.assertEqual(d["variables"]["items"][0]["first_divergence_ms"], 10.0)
+        self.assertIsNone(d["variables"]["items"][0]["before_at_first"])
+        self.assertEqual(d["variables"]["items"][0]["after_at_first"], 5)
+
+    def test_around_failure_null_timestamp_and_post_step_dither_failure(self) -> None:
+        # Failed step with all timestamps null and recorded_to_ms null -> specific message.
+        null_fail = _minimal_timeline(
+            recorded_to_ms=None,
+            scenario={"file": "s.yaml", "name": "nf", "status": "failed", "over_at_ms": None, "end_ms": None},
+            steps=[{"index": 1, "kind": "set", "status": "failed", "start_ms": None, "at_ms": None, "failed": {"at_ms": None}}],
+        )
+        with self.assertRaisesRegex(TimelineError, "failed step has no timestamp"):
+            Timeline.from_dict(null_fail).window(around_failure=True)
+
+        # Scenario failed after all steps passed (e.g. post-steps dither write failure).
+        dither_fail = _minimal_timeline(
+            recorded_to_ms=200.0,
+            scenario={"file": "s.yaml", "name": "df", "status": "failed", "over_at_ms": 210.0, "end_ms": None},
+            steps=[{"index": 1, "kind": "set", "status": "passed", "start_ms": 0, "at_ms": 0}],
+        )
+        tl_df = Timeline.from_dict(dither_fail)
+        self.assertEqual(tl_df.first_failure_ms, 200.0)
+        wf = tl_df.window(around_failure=True, before_ms=50.0, after_ms=10.0)
+        self.assertEqual((wf["failure_ms"], wf["from_ms"], wf["to_ms"]), (200.0, 150.0, 210.0))
+
+    def test_summary_can_text_shows_standard_ids_and_truncation(self) -> None:
+        frames = [
+            {"at_ms": float(i), "network": "J1939", "id": 0x18F00000 + (i << 8), "extended": True, "dlc": 8, "data": "00" * 8}
+            for i in range(5)
+        ]
+        # Duplicate extended frames so they outrank the single standard frame.
+        frames.extend(frames)
+        frames.append({"at_ms": 10.0, "network": "AUX", "id": 0x123, "extended": False, "dlc": 2, "data": "ABCD"})
+        raw = _minimal_timeline(can_frames=frames)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "can_trunc.timeline.json"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(_PYTHON_DIR)
+            res = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(p), "--max-can-ids", "2"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("... (3 more PGNs)", res.stdout)
+            self.assertIn("ID 0x123 (AUX)", res.stdout)
+
 
 class TimelineCliSubprocessTest(unittest.TestCase):
     """Subprocess tests verifying stdlib-only ``python -S`` execution of CLI timeline subcommands."""
@@ -889,8 +1140,8 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         rc, out, _ = self._run_with_mock(["set", "Engine", "engine.throttle=50", "--wait", "none"], set_status="invalid")
         self.assertEqual(rc, 0)
 
-        # Failure statuses: print normal output and exit 1.
-        for bad_status in ("invalid", "late", "rejected", "cancelled", "busy", "unknown", "dropped", "disconnected"):
+        # Failure statuses (real control.proto TargetStatus values): print normal output and exit 1.
+        for bad_status in ("invalid", "late", "rejected", "cancelled", "busy", "unknown", "disconnected"):
             with self.subTest(status=bad_status):
                 rc, out, _ = self._run_with_mock(
                     ["set", "Engine", "engine.throttle=500"],

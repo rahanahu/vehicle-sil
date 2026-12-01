@@ -81,9 +81,9 @@ def _fmt_scalar(value: Any, text: str | None = None) -> str:
 
 def _dump_json(payload: Any, *, compact: bool = False) -> None:
     if compact:
-        print(json.dumps(payload, separators=(",", ":")))
+        print(json.dumps(payload, separators=(",", ":"), allow_nan=False))
     else:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
 
 
 def _time_to_dict(t: Any) -> dict[str, Any]:
@@ -150,7 +150,7 @@ def _print_operation(op: Any, names: Sequence[str] = ()) -> None:
         writes = ""
         if len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
             writes = f", {t.applied_writes} of {len(names)} writes took effect"
-            if t.failed_write is not None and t.failed_write < len(names):
+            if t.failed_write is not None and 0 <= t.failed_write < len(names):
                 writes += f", refused: {names[t.failed_write]}"
         print(f"seq {op.seq} {t.peer}: {t.status}{extra}{reason}{writes}")
 
@@ -263,14 +263,33 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
                 f"{grp['count']} frames, SA=[{srcs}], "
                 f"{_fmt_num_ms(grp.get('first_ms'))}..{_fmt_num_ms(grp.get('last_ms'))}"
             )
-        for grp in can_block.get("by_id", {}).get("items", []):
-            if grp.get("extended") and by_pgn.get("items"):
-                continue
-            print(
-                f"  ID {grp['id_hex']} ({grp['network']}): "
-                f"{grp['count']} frames, "
-                f"{_fmt_num_ms(grp.get('first_ms'))}..{_fmt_num_ms(grp.get('last_ms'))}"
-            )
+        if by_pgn.get("truncated"):
+            rem = by_pgn.get("total", 0) - len(by_pgn.get("items", []))
+            print(f"  ... ({rem} more PGNs)")
+        by_std = can_block.get("by_standard_id")
+        if by_std is not None:
+            for grp in by_std.get("items", []):
+                print(
+                    f"  ID {grp['id_hex']} ({grp['network']}): "
+                    f"{grp['count']} frames, "
+                    f"{_fmt_num_ms(grp.get('first_ms'))}..{_fmt_num_ms(grp.get('last_ms'))}"
+                )
+            if by_std.get("truncated"):
+                rem = by_std.get("total", 0) - len(by_std.get("items", []))
+                print(f"  ... ({rem} more standard CAN IDs)")
+        else:
+            by_id = can_block.get("by_id", {})
+            for grp in by_id.get("items", []):
+                if grp.get("extended") and by_pgn.get("items"):
+                    continue
+                print(
+                    f"  ID {grp['id_hex']} ({grp['network']}): "
+                    f"{grp['count']} frames, "
+                    f"{_fmt_num_ms(grp.get('first_ms'))}..{_fmt_num_ms(grp.get('last_ms'))}"
+                )
+            if by_id.get("truncated"):
+                rem = by_id.get("total", 0) - len(by_id.get("items", []))
+                print(f"  ... ({rem} more CAN IDs)")
 
     for warn in data.get("warnings", []):
         print(f"WARNING [{warn.get('kind')}]: {warn.get('message')}")
@@ -293,7 +312,18 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
             init_s = "-"
         trunc = f" (showing {len(s['points'])}/{s['total']})" if s.get("truncated") else f" ({s['total']} pts)"
         na = f" [not_applied_omitted={s['not_applied_omitted']}]" if s.get("not_applied_omitted") else ""
-        print(f"  {s['variable']} [{s['source']}] initial={init_s}{trunc}{na}")
+        gaps = s.get("dropped_gaps") or []
+        gap_s = (
+            " [dropped_gaps="
+            + ", ".join(
+                f"{_fmt_num_ms(g['from_ms'])}..{_fmt_num_ms(g['before_ms'])}({g['count']})"
+                for g in gaps
+            )
+            + "]"
+            if gaps
+            else ""
+        )
+        print(f"  {s['variable']} [{s['source']}] initial={init_s}{trunc}{na}{gap_s}")
         for pt in s.get("points", []):
             base_s = f" base={_fmt_scalar(pt['base'])}" if "base" in pt else ""
             app_s = f" applied={pt['applied']}" if "applied" in pt else ""
@@ -379,7 +409,7 @@ def _print_timeline_diff(data: dict[str, Any]) -> None:
                 else ""
             )
             print(
-                f"  {dv['variable']}\tfirst={_fmt_num_ms(dv['first_divergence_ms'])} "
+                f"  {dv['variable']} [{dv['source']}]\tfirst={_fmt_num_ms(dv['first_divergence_ms'])} "
                 f"({_fmt_scalar(dv['before_at_first'])} -> {_fmt_scalar(dv['after_at_first'])}){md} "
                 f"final=({_fmt_scalar(dv['final_before'])} -> {_fmt_scalar(dv['final_after'])})"
             )
