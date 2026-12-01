@@ -2,7 +2,7 @@
 
 [English](../gui-client-low-level.md)
 
-`@vehicle-sil/gui-client` の低水準リファレンスです。`createClient()`、`GuiClient`、公開 API の全一覧、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 12 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
+`@vehicle-sil/gui-client` の低水準リファレンスです。`createClient()`、`GuiClient`、公開 API の全一覧、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 16 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
 
 正面の口（`connect()` / `createFront()`）は `createClient()` の上に作られており、同じインスタンスを `front.low` として公開しています。生のイベント、ログ、指摘、participant の状態、複数変数の同時 `enqueue()` / `write()`、あるいは `variables.bind()` が必要なときに、この低水準 API を使います。
 
@@ -21,8 +21,8 @@
 | エントリーポイント | 名前 | 中身 |
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | 公開 API（下の「[公開 API](#公開-api)」）。互換を保証するのはここと `./elements` |
-| `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 12 個の `vsil-*` カスタム要素、`pageIntent`、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
-| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素と型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
+| `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 16 個の `vsil-*` カスタム要素、`pageIntent`（`reset()` を含む）、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
+| `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui.md](gui.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
 | `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
@@ -49,19 +49,19 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 関数 | `connect(options?)`、`createFront(options)`、`watch(source, fn)`、`until(source, test, options?)` |
+| 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（`ClientOptions` の別名）、`UntilOptions`（`timeoutMs`、`signal`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`、`FrontTime`、`FrontVariable`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
 
 | 種類 | 名前 |
 | --- | --- |
-| 関数 | `takeToken(place)` |
+| 関数 | `parseServerUrl(url)`、`takeToken(place)` |
 | 型 | `TokenPlace` |
 | 定数 | `TOKEN_STORAGE_KEY` |
 
-ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
+`parseServerUrl(url)` は GUI サーバーの URL 文字列または `URL`（`http://127.0.0.1:<port>/#token=<...>`）を `{ baseUrl, token }` に分解します（`#token=` が無い・空なら `token: null`）。形式が不正な場合はフラグメントやトークンをエラー文に含めず `ActionError('invalid-argument', ..., 'refused')` を投げます。ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
 
 ### 接続（読むだけ）
 
@@ -172,22 +172,26 @@
 | ランチャーのキーと通信量 | `FromLauncher`、`LauncherFields`、`RunTraffic`、`TrafficNetwork`、`TrafficParticipant`、`TrafficUnplaced`、`ParticipantRole`、`OutsideState` |
 | セッションのコピーの `SessionView.scenario` | `ScenarioView` |
 
-### 自作画面の波形と変数編集
+### 自作画面の波形・変数編集・シナリオ補助・カスタムパネル
 
-`createWaveforms` は選択順に各信号の履歴を返します。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。
+| 種類 | 名前 |
+| --- | --- |
+| 関数 | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)` |
+| 関数（シナリオ補助） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
+| 型 | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`、`SelectionGuidance`、`DashboardPanelProps` |
 
-`createVariableEditor` は変数の定義、表示値、書き込みの結果を `state` に公開します。数値・真偽値・列挙値を定義に照らして検査します。真偽値は適用の通知を受けてから、読み戻しが届くまで最長 500 ms、次の操作を待ちます。`setVisible` で値の購読を切り替え、使い終えたら両方とも `close()` を呼びます。
+`createWaveforms` は `Front` と `GuiClient` のどちらでも受け取り、選択順に各信号の履歴を返します。`setSignals()` には `"ECU.variable"` 文字列または `VariableRef` を渡せます。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。
+
+`createVariableEditor(front, ref, options?)` は `"ECU.variable"` または `VariableRef` と任意の `VariableEditorOptions`（`{ periodMs?, visible? }`、`visible` の既定は `false`）を受け取り、変数の定義、表示値、書き込みの結果を `state` に公開します。数値・真偽値・列挙値を定義に照らして検査します。真偽値は適用の通知を受けてから、読み戻しが届くまで最長 500 ms、次の操作を待ちます。`visible: true` または `setVisible(true)` で値の購読を切り替え、使い終えたら両方とも `close()` を呼びます。
 
 ```ts
 import { connect, createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client';
 
 const front = await connect();
-const ref = { peer: 'Engine', name: 'engine.throttle' };
-const waves = createWaveforms(front.low, { periodMs: 20 });
-waves.setSignals([ref]);
-const editor = createVariableEditor(front, ref);
-editor.setVisible(true);
-// Render waves.series and editor.state. Call editor.write(value) on commit.
+const waves = createWaveforms(front, { periodMs: 20 });
+waves.setSignals(['Engine.engine.throttle']);
+const editor = createVariableEditor(front, 'Engine.engine.throttle', { periodMs: 20, visible: true });
+// Render waves.series and editor.state. Call editor.write(value) on commit, and close() when done.
 ```
 
 ## 基本の使い方
@@ -592,7 +596,7 @@ throttle.close();
 
 | 知りたいこと | ドキュメント |
 | --- | --- |
-| 入門、正面の口 `connect()`、レシピ、12 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
+| 入門、正面の口 `connect()`、レシピ、16 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
 | GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui.md](gui.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |
