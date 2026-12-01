@@ -536,21 +536,24 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         const std::optional<SimDuration> align = scenario::scenario_origin_align(sc, step_);
         const std::int64_t first_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>((p + step_).time_since_epoch()).count();
+        const std::int64_t align_ns = align ? align->count() : 0;
         const std::int64_t align_ms = align ? std::chrono::duration_cast<std::chrono::milliseconds>(*align).count() : 0;
-        const std::optional<std::int64_t> target_origin_ms =
-            (align && align_ms > 0) ? scenario::align_origin_ms(first_ms, align_ms) : std::nullopt;
+        const std::optional<std::int64_t> aligned_opt =
+            (align_ns > 0 && align_ms > 0) ? scenario::align_origin_ms(first_ms, align_ms) : std::nullopt;
+        const bool has_target_origin = aligned_opt.has_value();
+        const std::int64_t target_origin_ms = aligned_opt.value_or(0);
         const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
-        if (!align || !target_origin_ms || *target_origin_ms > config::kMaxMillis ||
-            max_nominal_ms > config::kMaxMillis - *target_origin_ms)
+        if (align_ns <= 0 || !has_target_origin || target_origin_ms > config::kMaxMillis ||
+            max_nominal_ms > config::kMaxMillis - target_origin_ms)
         {
             const std::int64_t shown_ms =
-                (target_origin_ms && *target_origin_ms <= config::kMaxMillis) ? *target_origin_ms : first_ms;
+                (has_target_origin && target_origin_ms <= config::kMaxMillis) ? target_origin_ms : first_ms;
             scenario::ScenarioRun run = scenario::scenario_not_run(sc);
             run.file = file;
             run.status = scenario::ScenarioStatus::Failed;
-            if (target_origin_ms && *target_origin_ms <= config::kMaxMillis)
+            if (has_target_origin && target_origin_ms <= config::kMaxMillis)
             {
-                run.start_at = SimTime{} + std::chrono::milliseconds(*target_origin_ms);
+                run.start_at = SimTime{} + std::chrono::milliseconds(target_origin_ms);
             }
             run.over_at = std::nullopt;
             run.code = "scenario-time-overflow";
@@ -641,7 +644,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                 run.file = file;
                 run.status = scenario::ScenarioStatus::Failed;
-                run.start_at = SimTime{} + std::chrono::milliseconds(*target_origin_ms);
+                run.start_at = SimTime{} + std::chrono::milliseconds(target_origin_ms);
                 run.over_at = std::nullopt;
                 finish_dynamic_job(controller,
                                    DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
@@ -650,7 +653,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         }
 
         bool advanced = false;
-        while (((p + step_).time_since_epoch().count() % align->count()) != 0)
+        while (((p + step_).time_since_epoch().count() % align_ns) != 0)
         {
             advanced = true;
             controller.guard_from(p + SimDuration(1));
