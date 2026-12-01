@@ -32,16 +32,18 @@ export class VsilScenarioSelectElement extends Part {
     );
     this.own(pageIntent.subscribe((intent) => (select.value = intent.scenario ?? '')));
     let file: string | null | undefined;
+    let requestSeq = 0;
     this.own(
       watch(client.status, (status) => {
         const nextFile = (this.getAttribute('file') || null) ?? status.file;
         if (nextFile === file) return;
         file = nextFile;
         const asked = file;
+        const seq = ++requestSeq;
         const options = asked === null ? Promise.resolve([]) : client.scenarios({ file: asked });
         options.then(
           (scenarios) => {
-            if (!alive() || file !== asked) return;
+            if (!alive() || file !== asked || seq !== requestSeq) return;
             select.replaceChildren(new Option('(no scenario)', ''));
             for (const scenario of scenarios) select.add(new Option(scenario.name, scenario.path));
             select.value = pageIntent.get().scenario ?? '';
@@ -78,12 +80,14 @@ export class VsilVariantSelectElement extends Part {
     select.addEventListener('change', () => pageIntent.update({ variant: select.value }));
 
     let lastFile: string | null | undefined;
+    let loaded = false;
     let controller: AbortController | null = null;
     const abort = () => {
       controller?.abort();
       controller = null;
     };
     const resetDom = () => {
+      loaded = false;
       select.replaceChildren(new Option('(no variants)', ''));
       select.disabled = true;
       setData(this, 'variants', 'none');
@@ -96,8 +100,12 @@ export class VsilVariantSelectElement extends Part {
       const file = (this.getAttribute('file') || null) ?? client.status.get().file;
       if (file === lastFile) {
         const wanted = pageIntent.get().variant ?? '';
-        if ([...select.options].some((o) => o.value === wanted && !o.disabled)) {
+        const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
+        if (valid) {
           select.value = wanted;
+        } else if (loaded) {
+          select.value = '';
+          if (wanted !== '') pageIntent.update({ variant: '' });
         }
         return;
       }
@@ -121,6 +129,7 @@ export class VsilVariantSelectElement extends Part {
           select.replaceChildren(new Option('(choose a variant)', ''));
           for (const variant of variants) select.add(new Option(variant, variant));
           select.disabled = false;
+          loaded = true;
           setData(this, 'variants', 'available');
           const wanted = pageIntent.get().variant ?? '';
           const valid = wanted === '' || variants.includes(wanted);
@@ -167,12 +176,14 @@ export class VsilCaseSelectElement extends Part {
     select.addEventListener('change', () => pageIntent.update({ case: select.value }));
 
     let key: string | null = null;
+    let loaded = false;
     let controller: AbortController | null = null;
     const abort = () => {
       controller?.abort();
       controller = null;
     };
     const resetDom = () => {
+      loaded = false;
       select.replaceChildren(new Option('(no cases)', ''));
       select.disabled = true;
       setData(this, 'cases', 'none');
@@ -189,8 +200,12 @@ export class VsilCaseSelectElement extends Part {
       const nextKey = `${file ?? ''}\u0000${scenario}\u0000${variant}`;
       if (nextKey === key) {
         const wanted = intent.case ?? '';
-        if ([...select.options].some((o) => o.value === wanted && !o.disabled)) {
+        const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
+        if (valid) {
           select.value = wanted;
+        } else if (loaded) {
+          select.value = '';
+          if (wanted !== '') pageIntent.update({ case: '' });
         }
         return;
       }
@@ -223,6 +238,7 @@ export class VsilCaseSelectElement extends Part {
             select.add(option);
           }
           select.disabled = false;
+          loaded = true;
           setData(this, 'cases', 'available');
           const wanted = pageIntent.get().case ?? '';
           const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
@@ -388,6 +404,8 @@ export class VsilTimelineElement extends Part {
       if (loadedUrl === url) return;
       abort();
       loadedUrl = url;
+      shown.removeAttribute('src');
+      shown.data = null;
       setData(this, 'error', null);
       if (typeof client.timeline === 'function') {
         const nextController = new AbortController();
@@ -402,6 +420,8 @@ export class VsilTimelineElement extends Part {
           },
           (error: unknown) => {
             if (!alive() || currentUrl !== url || signal.aborted) return;
+            shown.removeAttribute('src');
+            shown.data = null;
             const code: unknown = Reflect.get(Object(error), 'code');
             setData(this, 'error', typeof code === 'string' && code !== '' ? code : 'error');
             loadedUrl = null;
@@ -409,7 +429,8 @@ export class VsilTimelineElement extends Part {
         );
       } else {
         // Fallback for custom/older Front implementations without `timeline()`.
-        if (shown.getAttribute('src') !== `/${url}`) shown.setAttribute('src', `/${url}`);
+        const srcAttr = url.startsWith('/') ? url : `/${url}`;
+        if (shown.getAttribute('src') !== srcAttr) shown.setAttribute('src', srcAttr);
       }
     };
 

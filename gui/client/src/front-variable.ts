@@ -251,6 +251,24 @@ interface ScopedProblem {
   binderStatusAtFailure: WriteStatus;
 }
 
+export interface VariableEditorBridge {
+  subscribeWriteMeta(listener: () => void): () => void;
+  viewFor(bound: BoundVariable): VariableView;
+}
+
+const editorBridges = new WeakMap<FrontVariable, VariableEditorBridge>();
+
+export function variableEditorBridge(variable: FrontVariable): VariableEditorBridge | undefined {
+  return editorBridges.get(variable);
+}
+
+export function registerVariableEditorBridge(
+  variable: FrontVariable,
+  bridge: VariableEditorBridge,
+): void {
+  editorBridges.set(variable, bridge);
+}
+
 export function makeVariable(
   low: GuiClient,
   ref: VariableRef,
@@ -471,7 +489,7 @@ export function makeVariable(
       );
   };
 
-  return {
+  const frontVar: FrontVariable = {
     get,
     subscribe,
     enqueue,
@@ -483,4 +501,16 @@ export function makeVariable(
         }),
       ),
   };
+  registerVariableEditorBridge(frontVar, {
+    subscribeWriteMeta: (listener) => {
+      const stopTrack = track.subscribe(listener);
+      const stopLauncher = launcher.subscribe(listener);
+      return () => {
+        stopTrack();
+        stopLauncher();
+      };
+    },
+    viewFor: (bound) => viewOf(bound, computeTrack(bound.writeStatus), launcher.get()),
+  });
+  return frontVar;
 }

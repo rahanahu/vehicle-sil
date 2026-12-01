@@ -93,6 +93,7 @@ interface VariableDrawContext {
   readonly alive: () => boolean;
   readonly fallbackRef: VariableRef;
   readonly trackLifecycle: WriteLifecycleTracker;
+  readonly onRunBoundary: (listener: () => void) => void;
 }
 
 /** A part that shows or sets the variable of its `variable` attribute (`"ECU.variable"`). */
@@ -178,6 +179,10 @@ abstract class VariablePart extends Part {
       queuedCount = 0;
       syncWriteStatus();
     };
+    const boundaryListeners: (() => void)[] = [];
+    const notifyBoundary = (): void => {
+      for (const listener of boundaryListeners) listener();
+    };
 
     const show = this.build({
       variable,
@@ -185,6 +190,7 @@ abstract class VariablePart extends Part {
       note,
       alive,
       fallbackRef: parseFallbackRef(name),
+      onRunBoundary: (listener) => boundaryListeners.push(listener),
       trackLifecycle: {
         enqueueStarted: () => {
           const token = ++nextToken;
@@ -238,7 +244,11 @@ abstract class VariablePart extends Part {
               s.run !== prevRun &&
               (RUN_BOUNDARY_STATES.has(s.run) || RUN_BOUNDARY_STATES.has(prevRun));
             const fileChanged = s.file !== prevFile;
-            if (runChanged || fileChanged) resetLocalStatus();
+            if (runChanged || fileChanged) {
+              resetLocalStatus();
+              notifyBoundary();
+              if (lastView) show(lastView);
+            }
           }
           prevRun = s.run;
           prevFile = s.file;
@@ -269,7 +279,10 @@ abstract class VariablePart extends Part {
         if (enteredBoundary || leftBoundary || reopenedFromEnded || problemClearedExternally) {
           shownToken = 0;
           shownStatus = 'idle';
-          if (enteredBoundary || leftBoundary || reopenedFromEnded) queuedCount = 0;
+          if (enteredBoundary || leftBoundary || reopenedFromEnded) {
+            queuedCount = 0;
+            notifyBoundary();
+          }
         }
       }
       lastView = v;
@@ -772,6 +785,10 @@ export class VsilNumberElement extends WritingVariablePart {
     let sending = false;
     let composing = false;
     let validationError: string | null = null;
+    ctx.onRunBoundary(() => {
+      editing = false;
+      validationError = null;
+    });
 
     const syncNote = (v: VariableView): void => {
       if (validationError !== null && v.can_write && !v.problem) {
@@ -1064,7 +1081,10 @@ export class VsilSwitchElement extends WritingVariablePart {
             ? this.text('off', 'off')
             : '-';
       button.setAttribute('aria-checked', String(v.value === true));
-      button.setAttribute('aria-disabled', String(!v.can_write || !isBool || v.writing || sending));
+      button.setAttribute(
+        'aria-disabled',
+        String(!v.can_write || !isBool || v.writing || sending || trackLifecycle.hasQueued()),
+      );
     };
 
     button.addEventListener('click', () => {

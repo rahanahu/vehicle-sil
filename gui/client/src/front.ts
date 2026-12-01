@@ -31,7 +31,13 @@ import {
 } from './front-compose';
 import { FrontActions, actionError, noFileError } from './front-actions';
 import { entriesOf, outsideRows } from './front-outside';
-import { makeVariable, refOf, validateFrontWriteOptions } from './front-variable';
+import {
+  makeVariable,
+  refOf,
+  registerVariableEditorBridge,
+  validateFrontWriteOptions,
+  variableEditorBridge,
+} from './front-variable';
 import { isAbortSignalLike } from './variables';
 import { Readable, derived } from './values';
 
@@ -47,7 +53,57 @@ const UNTIL_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf']);
 const TIMELINE_OPTION_FIELDS = new Set(['runId', 'url', 'signal']);
 const DASHBOARD_OPTION_FIELDS = new Set(['file']);
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
+const TIMELINE_SENTINEL_ORIGIN = 'http://vehicle-sil.invalid';
 const TIMER_MAX_MS = 2_147_483_647;
+
+function normalizeSameOriginTimelinePath(rawUrl: string): string {
+  if (CONTROL_OR_BACKSLASH_RE.test(rawUrl)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without control characters, backslashes, a URL scheme, or leading //',
+      'refused',
+    );
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || URL_SCHEME_RE.test(trimmed) || trimmed.startsWith('//')) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  const path = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
+  if (path.length === 0 || URL_SCHEME_RE.test(path) || path.startsWith('/')) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  const sentinel = new URL(`${TIMELINE_SENTINEL_ORIGIN}/`);
+  let resolvedTrimmed: URL;
+  let resolvedPath: URL;
+  try {
+    resolvedTrimmed = new URL(trimmed, sentinel);
+    resolvedPath = new URL(path, sentinel);
+  } catch {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  if (resolvedTrimmed.origin !== sentinel.origin || resolvedPath.origin !== sentinel.origin) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  return path;
+}
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
   const { client: low, http, onError, runControl } = buildClient(options);
@@ -318,59 +374,40 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       }
 
       let path: string;
-      if (timelineOptions?.url !== undefined) {
-        const rawUrl = timelineOptions.url;
-        const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
-        if (
-          typeof rawUrl !== 'string' ||
-          trimmed.length === 0 ||
-          URL_SCHEME_RE.test(trimmed) ||
-          trimmed.startsWith('//') ||
-          trimmed.startsWith('\\') ||
-          trimmed.startsWith('/\\')
-        ) {
-          return Promise.reject(
-            new ActionError(
+      try {
+        if (timelineOptions?.url !== undefined) {
+          const rawUrl = timelineOptions.url;
+          if (typeof rawUrl !== 'string') {
+            throw new ActionError(
               'invalid-argument',
               'options.url must be a non-empty relative path without a URL scheme or leading //',
               'refused',
-            ),
-          );
-        }
-        path = trimmed.replace(/^\//, '');
-        if (path.length === 0 || path.startsWith('/') || path.startsWith('\\')) {
-          return Promise.reject(
-            new ActionError(
-              'invalid-argument',
-              'options.url must be a non-empty relative path without a URL scheme or leading //',
-              'refused',
-            ),
-          );
-        }
-      } else if (timelineOptions?.runId !== undefined) {
-        const runId = timelineOptions.runId;
-        if (typeof runId !== 'string' || runId.length === 0) {
-          return Promise.reject(
-            new ActionError(
+            );
+          }
+          path = normalizeSameOriginTimelinePath(rawUrl);
+        } else if (timelineOptions?.runId !== undefined) {
+          const runId = timelineOptions.runId;
+          if (typeof runId !== 'string' || runId.length === 0) {
+            throw new ActionError(
               'invalid-argument',
               'options.runId must be a non-empty string',
               'refused',
-            ),
-          );
-        }
-        path = `api/timeline/${encodeURIComponent(runId)}`;
-      } else {
-        const currentUrl = timelineUrl.get();
-        if (currentUrl === null) {
-          return Promise.reject(
-            new ActionError(
+            );
+          }
+          path = `api/timeline/${encodeURIComponent(runId)}`;
+        } else {
+          const currentUrl = timelineUrl.get();
+          if (currentUrl === null) {
+            throw new ActionError(
               'no-timeline',
               'no timeline is available yet for the current run',
               'refused',
-            ),
-          );
+            );
+          }
+          path = normalizeSameOriginTimelinePath(currentUrl);
         }
-        path = currentUrl.replace(/^\/+/, '');
+      } catch (error) {
+        return Promise.reject(actionError(error));
       }
 
       const signal = timelineOptions?.signal;
@@ -488,10 +525,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       ready: (waitOptions) =>
         waitUntil(
           status,
-          (s) =>
-            linkFailureOf(s) === null &&
-            offlineFailureOf(s) === null &&
-            (s.run === 'running' || s.run === 'paused'),
+          (s) => s.link === 'online' && (s.run === 'running' || s.run === 'paused'),
           waitOptions,
           'run.ready',
           makeCloseHook('the client was closed while waiting for the run to be ready', 'refused'),
@@ -513,7 +547,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 'refused',
               );
             }
-            if (s.run === 'none') {
+            if (s.run === 'none' && s.link !== 'connecting') {
               return new ActionError('not-running', 'no run is starting or running', 'refused');
             }
             if (s.run === 'stopping') {
@@ -526,7 +560,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       done: (waitOptions) =>
         waitUntil(
           status,
-          (s) => (s.run === 'ended' || s.run === 'crashed') && s.result !== null,
+          (s) =>
+            s.link === 'online' && (s.run === 'ended' || s.run === 'crashed') && s.result !== null,
           waitOptions,
           'run.done',
           makeCloseHook('the client was closed while waiting for the run to finish', 'unknown'),
@@ -534,7 +569,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           (s) => {
             const linkErr = linkFailureOf(s);
             if (linkErr) return linkErr;
-            if (s.run === 'none') {
+            if (s.run === 'none' && s.link !== 'connecting') {
               return new ActionError('not-running', 'no run is going', 'refused');
             }
             return null;
@@ -627,6 +662,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               }),
             ),
         };
+        const bridge = variableEditorBridge(base);
+        if (bridge) registerVariableEditorBridge(variable, bridge);
         variables.set(key, variable);
       }
       return variable;

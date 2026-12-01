@@ -721,4 +721,61 @@ describe('<vsil-timeline>', () => {
     expect(timeline.getAttribute('src')).toBe('/u.json');
     expect(set).toHaveBeenCalledTimes(2);
   });
+
+  it('clears stale timeline data when fetching a new timelineUrl fails', async () => {
+    mockTimelineDefined();
+    const front = fakeFront();
+    const doc1 = { v: 1 };
+    front.spies.timeline
+      .mockResolvedValueOnce(doc1)
+      .mockRejectedValueOnce(Object.assign(new Error('boom'), { code: 'http-500' }));
+    front.cells.timelineUrl.set('api/timeline/1');
+    const part = await mountTimeline(front);
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+    expect(timeline.data).toBe(doc1);
+
+    front.cells.timelineUrl.set('api/timeline/2');
+    await settle();
+    expect(timeline.data).toBeNull();
+    expect(part.dataset['error']).toBe('http-500');
+  });
+
+  it('reconciles variant-select and case-select DOM and pageIntent when pageIntent.reset() sets invalid or disabled options', async () => {
+    const front = fakeFront();
+    front.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
+      intent.scenario
+        ? ({
+            variant: 'summer',
+            scenario: {
+              cases: [
+                { name: 'cold_start', only: ['winter'] },
+                { name: 'hot_soak', only: ['summer'] },
+              ],
+            },
+          } as never)
+        : ({ variants: ['summer', 'winter'] } as never),
+    );
+    const variantEl = document.createElement('vsil-variant-select');
+    variantEl.client = front;
+    const caseEl = document.createElement('vsil-case-select');
+    caseEl.client = front;
+    document.body.append(variantEl, caseEl);
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'hot_soak' });
+    await settle();
+
+    const varSelect = variantEl.querySelector('select')!;
+    const caseSelect = caseEl.querySelector('select')!;
+    expect(varSelect.value).toBe('summer');
+    expect(caseSelect.value).toBe('hot_soak');
+
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'cold_start' });
+    await settle();
+    expect(caseSelect.value).toBe('');
+    expect(pageIntent.get().case).toBeUndefined();
+
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'arctic' });
+    await settle();
+    expect(varSelect.value).toBe('');
+    expect(pageIntent.get().variant).toBeUndefined();
+  });
 });

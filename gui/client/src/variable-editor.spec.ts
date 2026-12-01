@@ -364,4 +364,39 @@ describe('createVariableEditor', () => {
 
     editor.close();
   });
+
+  it('notifies editor.state subscribers immediately on concurrent front.variable(ref).write() without opening a duplicate watch', async () => {
+    await deliver(hello(1), synced(1));
+    const editor = createVariableEditor(front, 'Engine.engine.demand', { visible: true });
+    await Promise.resolve();
+    expect(watchMessages()).toHaveLength(1);
+
+    const seen: { writing: boolean; waiting: boolean; problemCode: string | null }[] = [];
+    const stop = editor.state.subscribe((s) =>
+      seen.push({
+        writing: s.view.writing,
+        waiting: s.waiting,
+        problemCode: s.view.problem?.code ?? null,
+      }),
+    );
+
+    const writeP = front
+      .variable('Engine.engine.demand')
+      .write(40)
+      .catch((e: unknown) => e as { code: string });
+    expect(seen.at(-1)).toEqual({ writing: true, waiting: true, problemCode: null });
+
+    http
+      .expectOne('api/write')
+      .flush(
+        { error: { code: 'write-busy', message: 'ECU busy', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    expect(await writeP).toMatchObject({ code: 'write-busy' });
+    expect(seen.at(-1)).toEqual({ writing: false, waiting: false, problemCode: 'write-busy' });
+    expect(watchMessages()).toHaveLength(1);
+
+    stop();
+    editor.close();
+  });
 });

@@ -708,15 +708,25 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
     it('rejects cross-origin/invalid timeline urls, conflicting options, and handles AbortSignal', async () => {
       const rig = await open();
 
-      // Cross-origin, scheme, protocol-relative, backslash, and empty urls refused with 0 HTTP requests
+      // Cross-origin, scheme, protocol-relative, backslash, control-char, and empty urls refused with 0 HTTP requests
       for (const badUrl of [
         'http://evil.test/api/timeline/1',
         'https://evil.test/api/timeline/1',
+        '/https://evil.test/api/timeline/1',
+        '/http://evil.test/api/timeline/1',
+        '/http:evil.test/api/timeline/1',
         ' http://evil.test/api/timeline/1',
         '//evil.test/api/timeline/1',
         '///evil.test/api/timeline/1',
         '/\\evil.test/api/timeline/1',
         '\\evil.test/api/timeline/1',
+        'ht\ttp://evil.test/api/timeline/1',
+        'ht\ntps://evil.test/api/timeline/1',
+        'ht\rtps://evil.test/api/timeline/1',
+        '/\t//evil.test/api/timeline/1',
+        '/\n//evil.test/api/timeline/1',
+        '\u0001//evil.test/api/timeline/1',
+        '\u0000https://evil.test/api/timeline/1',
         'javascript:alert(1)',
         'data:text/plain,1',
         '',
@@ -1190,6 +1200,43 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         code: 'invalid-argument',
         outcome: 'refused',
       });
+    });
+
+    it('run.ready() and run.done() wait for initial sync while link is connecting before evaluating run === none', async () => {
+      const rigWaitReady = await open();
+      expect(rigWaitReady.front.status.get()).toMatchObject({ link: 'connecting', run: 'none' });
+      const readyP = rigWaitReady.front.run.ready();
+      await rigWaitReady.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'running' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      await expect(readyP).resolves.toMatchObject({ link: 'online', run: 'running' });
+
+      const rigIdleDone = await open();
+      const doneP = rigIdleDone.front.run.done().catch((e: unknown) => e as ActionError);
+      await rigIdleDone.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      expect(await doneP).toMatchObject({ code: 'not-running', outcome: 'refused' });
     });
   });
 });

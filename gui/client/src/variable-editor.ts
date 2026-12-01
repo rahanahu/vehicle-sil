@@ -1,7 +1,7 @@
 import { clientErrorSink } from './client';
 import { sameData } from './front-compose';
 import { ActionError, type Front, type VariableView } from './front-types';
-import { refOf, viewOf } from './front-variable';
+import { refOf, variableEditorBridge, viewOf } from './front-variable';
 import { Writable, type Readable } from './values';
 import {
   WATCH_PERIOD_MS_MAX,
@@ -99,6 +99,7 @@ export function createVariableEditor(
   const named = refOf(ref);
   const opts = validateEditorOptions(options);
   const variable = front.variable(named);
+  const bridge = variableEditorBridge(variable);
   const binding = client.variables.bind(named, {
     visible: opts.visible ?? false,
     ...(opts.periodMs !== undefined ? { periodMs: opts.periodMs } : {}),
@@ -112,19 +113,24 @@ export function createVariableEditor(
   let infoSource: VariableInfo | undefined;
   let info: VariableEditorState['info'];
   const read = (bound = binding.state.get()): VariableEditorState => {
-    const frontView = variable.get();
-    const boundView = viewOf(
-      bound,
-      { writing: false, problem: null },
-      { ok: true, reason: null, caution: null },
-    );
-    const view: VariableView = {
-      ...boundView,
-      can_write: frontView.can_write,
-      why: frontView.why,
-      writing: frontView.writing,
-      problem: frontView.problem,
-    };
+    let view: VariableView;
+    if (bridge) {
+      view = bridge.viewFor(bound);
+    } else {
+      const frontView = variable.get();
+      const boundView = viewOf(
+        bound,
+        { writing: false, problem: null },
+        { ok: true, reason: null, caution: null },
+      );
+      view = {
+        ...boundView,
+        can_write: frontView.can_write,
+        why: frontView.why,
+        writing: frontView.writing,
+        problem: frontView.problem,
+      };
+    }
     if (bound.info !== infoSource) {
       infoSource = bound.info;
       info = infoSource && {
@@ -191,6 +197,7 @@ export function createVariableEditor(
   const unsubscribeSession = client.session.session.subscribe(refresh);
   const unsubscribeReady = client.session.ready.subscribe(refresh);
   const unsubscribeControls = front.controls.subscribe(refresh);
+  const unsubscribeWriteMeta = bridge?.subscribeWriteMeta(refresh);
 
   return {
     state: {
@@ -235,6 +242,7 @@ export function createVariableEditor(
       unsubscribeSession();
       unsubscribeReady();
       unsubscribeControls();
+      unsubscribeWriteMeta?.();
       reset();
       if (isVisible) {
         isVisible = false;

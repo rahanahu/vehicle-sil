@@ -1705,4 +1705,57 @@ describe('<vsil-write>', () => {
     expect(leaked).toEqual([]);
     expect(part.dataset['writeStatus']).toBe('idle');
   });
+
+  it('resets unsubmitted <vsil-number> draft across run boundaries', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-number', front, { variable: 'E.e.offset' });
+    const cell = front.variables.get('E.e.offset')!.cell;
+    cell.set(viewOf({ value: 25, text: '25', info: { ...viewOf().info!, type: 'real' } as never }));
+    const input = part.querySelector('input')!;
+    input.value = '49';
+    input.dispatchEvent(new Event('input'));
+    expect(input.value).toBe('49');
+
+    front.cells.status.patch({ run: 'ended' });
+    cell.set(viewOf({ value: null, can_write: false, condition: { kind: 'ended' } as never }));
+    front.cells.status.patch({ run: 'running' });
+    cell.set(viewOf({ value: 12, text: '12', can_write: true }));
+    expect(input.value).toBe('12');
+  });
+
+  it('keeps <vsil-switch> aria-disabled while queued even if v.writing is false', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-switch', front, { variable: 'E.e.flag' });
+    const v = front.variables.get('E.e.flag')!;
+    v.cell.set(viewOf({ value: false, text: 'false' }));
+    const app = deferred<WriteResult>();
+    v.enqueue.mockResolvedValueOnce({
+      session: 's1',
+      seq: 1,
+      peer: 'E',
+      name: 'e.flag',
+      value: true,
+      applied: () => app.promise,
+    });
+    const btn = part.querySelector('button')!;
+    btn.click();
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('queued');
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    btn.click();
+    await settle();
+    expect(v.enqueue).toHaveBeenCalledTimes(1);
+
+    app.resolve({
+      session: 's1',
+      seq: 1,
+      peer: 'E',
+      name: 'e.flag',
+      value: true,
+      appliedAtMs: 10,
+      late: false,
+    });
+    await settle();
+    expect(btn.getAttribute('aria-disabled')).toBe('false');
+  });
 });
