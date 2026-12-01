@@ -1,10 +1,13 @@
+import { connect } from './front';
 import { ActionError } from './front-types';
-import { HttpError } from './http';
+import { HttpError, fetchTransport } from './http';
+import { FakeWebSockets } from './testing/fake-web-socket';
 import {
   commandEvent,
   defaultRuntime,
   notRunning,
   ok,
+  pausedState,
   refusal,
   serverAllowed,
   startOk,
@@ -637,6 +640,556 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         over_at_ms: 500,
       });
       expect(variable.get()).toMatchObject({ can_write: true, why: null, block: null });
+    });
+  });
+
+  describe('front.timeline() and front.dashboard()', () => {
+    it('fetches timeline by default timelineUrl, runId, or relative url, and does not write status.problem', async () => {
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+
+      // No timeline yet -> no-timeline
+      await expect(rig.front.timeline()).rejects.toMatchObject({
+        code: 'no-timeline',
+        outcome: 'refused',
+      });
+      expect(rig.front.status.get().problem).toBeNull();
+
+      // Deliver ended session with timeline_url (with leading /)
+      await rig.deliver({
+        type: 'session',
+        session: summary({ timeline_url: '/api/timeline/42' }, '42'),
+      });
+      const defaultTl = rig.front.timeline();
+      const defaultReq = rig.http.expectOne('api/timeline/42');
+      expect(defaultReq.request.method).toBe('GET');
+      defaultReq.flush({ version: 1, run_id: '42' });
+      await expect(defaultTl).resolves.toEqual({ version: 1, run_id: '42' });
+
+      // Explicit runId encodes special characters
+      const byId = rig.front.timeline({ runId: 'run/7?x=1' });
+      const byIdReq = rig.http.expectOne('api/timeline/run%2F7%3Fx%3D1');
+      byIdReq.flush({ version: 1, run_id: 'run/7?x=1' });
+      await expect(byId).resolves.toEqual({ version: 1, run_id: 'run/7?x=1' });
+
+      // Explicit relative url (with and without leading /)
+      const byUrl1 = rig.front.timeline({ url: '/api/timeline/custom' });
+      rig.http.expectOne('api/timeline/custom').flush({ ok: 1 });
+      await expect(byUrl1).resolves.toEqual({ ok: 1 });
+
+      const byUrl2 = rig.front.timeline({ url: 'api/timeline/custom2' });
+      rig.http.expectOne('api/timeline/custom2').flush({ ok: 2 });
+      await expect(byUrl2).resolves.toEqual({ ok: 2 });
+
+      // HTTP failure maps via actionError and does NOT touch status.problem
+      const missing = rig.front.timeline({ runId: '999' }).catch((e: unknown) => e as ActionError);
+      rig.http
+        .expectOne('api/timeline/999')
+        .flush(
+          { error: { code: 'not-found', message: 'timeline missing', detail: null } },
+          { status: 404, statusText: 'Not Found' },
+        );
+      expect(await missing).toMatchObject({ code: 'not-found', outcome: 'refused' });
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+
+    it('rejects cross-origin/invalid timeline urls, conflicting options, and handles AbortSignal', async () => {
+      const rig = await open();
+
+      // Cross-origin, scheme, protocol-relative, backslash, and empty urls refused with 0 HTTP requests
+      for (const badUrl of [
+        'http://evil.test/api/timeline/1',
+        'https://evil.test/api/timeline/1',
+        ' http://evil.test/api/timeline/1',
+        '//evil.test/api/timeline/1',
+        '///evil.test/api/timeline/1',
+        '/\\evil.test/api/timeline/1',
+        '\\evil.test/api/timeline/1',
+        'javascript:alert(1)',
+        'data:text/plain,1',
+        '',
+        '   ',
+        '/',
+      ]) {
+        await expect(rig.front.timeline({ url: badUrl })).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+      }
+
+      await expect(rig.front.timeline({ runId: '1', url: 'api/timeline/1' })).rejects.toMatchObject(
+        { code: 'invalid-argument', outcome: 'refused' },
+      );
+      await expect(rig.front.timeline({ run_id: '1' } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+      await expect(rig.front.timeline(null as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.timeline({ runId: '' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.timeline({ signal: {} as never })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      rig.http.verify();
+
+      // Pre-aborted signal
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(
+        rig.front.timeline({ runId: '1', signal: preAborted.signal }),
+      ).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      rig.http.verify();
+
+      // In-flight abort with FakeHttp
+      const ac = new AbortController();
+      const inFlight = rig.front.timeline({ runId: '1', signal: ac.signal });
+      rig.http.expectOne('api/timeline/1');
+      ac.abort();
+      await expect(inFlight).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+
+      // In-flight abort through real fetchTransport (status 0, !timedOut, signal.aborted)
+      const fakeWs = new FakeWebSockets();
+      const transport = fetchTransport({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        fetch: ((url: string, init?: RequestInit) => {
+          if (url.endsWith('/api/app')) {
+            return Promise.resolve(
+              new Response(JSON.stringify(harness.app()), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+            );
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }) as typeof globalThis.fetch,
+      });
+      const frontWithFetch = await connect({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        http: transport,
+        socket: fakeWs.factory,
+      });
+      try {
+        const acFetch = new AbortController();
+        const fetchTl = frontWithFetch.timeline({ runId: '5', signal: acFetch.signal });
+        acFetch.abort();
+        await expect(fetchTl).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      } finally {
+        frontWithFetch.close();
+      }
+    });
+
+    it('reads dashboard for explicit file or initial_file, validates options, and does not write status.problem', async () => {
+      const answer = {
+        file: 'start.yaml',
+        path: 'start.dashboard.yaml',
+        found: true,
+        dashboard: { title: 'Bench', sections: [], panels: [] },
+        errors: [],
+      };
+      const rig = await open({ ...(harness.app() as object), initial_file: 'start.yaml' });
+      const dashDefault = rig.front.dashboard();
+      const reqDefault = rig.http.expectOne('api/dashboard?file=start.yaml');
+      expect(reqDefault.request.method).toBe('GET');
+      reqDefault.flush(answer);
+      await expect(dashDefault).resolves.toMatchObject({ file: 'start.yaml', found: true });
+
+      const dashExplicit = rig.front.dashboard({ file: 'other.yaml' });
+      rig.http
+        .expectOne('api/dashboard?file=other.yaml')
+        .flush({ ...answer, file: 'other.yaml', found: false, dashboard: null });
+      await expect(dashExplicit).resolves.toMatchObject({ file: 'other.yaml', found: false });
+
+      // Without initial_file -> no-file
+      const bare = await open();
+      await expect(bare.front.dashboard()).rejects.toMatchObject({
+        code: 'no-file',
+        outcome: 'refused',
+      });
+
+      // Invalid options
+      await expect(bare.front.dashboard({ path: 'a.yaml' } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+      await expect(bare.front.dashboard(null as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(bare.front.dashboard({ file: '' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+
+      // Server error maps via actionError and does not write status.problem
+      const errDash = rig.front
+        .dashboard({ file: 'bad.yaml' })
+        .catch((e: unknown) => e as ActionError);
+      rig.http
+        .expectOne('api/dashboard?file=bad.yaml')
+        .flush(
+          { error: { code: 'unknown-file', message: 'not found', detail: null } },
+          { status: 404, statusText: 'Not Found' },
+        );
+      expect(await errDash).toMatchObject({ code: 'unknown-file', outcome: 'refused' });
+      expect(rig.front.status.get().problem).toBeNull();
+    });
+  });
+
+  describe('front.run.ready() and front.run.done()', () => {
+    const endedSummary = (
+      okResult: boolean,
+      message: string,
+      end: 'stopped' | 'error' = 'stopped',
+    ) =>
+      summary({
+        state: 'ended',
+        phase: 'ended',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: okResult ? 0 : 1,
+          signal: null,
+          silent_s: null,
+        },
+        result: {
+          end,
+          result: okResult ? 'ok' : 'error',
+          ok: okResult,
+          message,
+          scenario: null,
+        },
+        allowed: serverAllowed(5, startOk, notRunning),
+      });
+
+    const crashedSummary = () =>
+      summary({
+        state: 'ended',
+        phase: 'running',
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 139,
+          signal: null,
+          silent_s: null,
+        },
+        result: null,
+        allowed: serverAllowed(5, startOk, notRunning),
+      });
+
+    it('run.ready() resolves on running or paused (after starting/waiting) and rejects on crash, end, none, stopping, link failure, or close', async () => {
+      // 1. starting -> waiting -> running
+      const rig = await open();
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      expect(rig.front.status.get().run).toBe('starting');
+      const readyP = rig.front.run.ready();
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'waiting' }),
+      });
+      expect(rig.front.status.get().run).toBe('waiting');
+      await rig.deliver(event(stateEvent(1)));
+      await expect(readyP).resolves.toMatchObject({ run: 'running', link: 'online' });
+
+      // 2. Already paused resolves immediately
+      await rig.deliver(event(pausedState(2, 100)));
+      await expect(rig.front.run.ready()).resolves.toMatchObject({ run: 'paused' });
+
+      // 3. Crashed during startup rejects immediately with launcher-crashed
+      const rigCrash = await open();
+      await rigCrash.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      const crashP = rigCrash.front.run.ready().catch((e: unknown) => e as ActionError);
+      await rigCrash.deliver({ type: 'session', session: crashedSummary() });
+      const crashErr = await crashP;
+      expect(crashErr).toBeInstanceOf(ActionError);
+      expect(crashErr).toMatchObject({ code: 'launcher-crashed', outcome: 'refused' });
+      expect((crashErr as ActionError).message).toContain('exit code 139');
+
+      // 4. Ended with ok:false -> run-failed; ended with ok:true -> ended
+      const rigFail = await open();
+      await rigFail.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      const failP = rigFail.front.run.ready().catch((e: unknown) => e as ActionError);
+      await rigFail.deliver({
+        type: 'session',
+        session: endedSummary(false, 'participant exited early', 'error'),
+      });
+      expect(await failP).toMatchObject({
+        code: 'run-failed',
+        message: 'participant exited early',
+        outcome: 'refused',
+      });
+
+      const rigOkEnd = await open();
+      await rigOkEnd.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: endedSummary(true, 'finished cleanly', 'stopped'),
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      await expect(rigOkEnd.front.run.ready()).rejects.toMatchObject({
+        code: 'ended',
+        message: 'finished cleanly',
+        outcome: 'refused',
+      });
+
+      // 5. none -> not-running; stopping -> stopping
+      const rigNone = await open();
+      await rigNone.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      await expect(rigNone.front.run.ready()).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+
+      const rigStop = await running();
+      await rigStop.deliver({ type: 'session', session: summary({ stop: 'requested' }) });
+      await expect(rigStop.front.run.ready()).rejects.toMatchObject({
+        code: 'stopping',
+        outcome: 'refused',
+      });
+
+      // 6. Link offline rejects immediately with 'offline'
+      const rigOff = await open();
+      await rigOff.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      const offP = rigOff.front.run.ready().catch((e: unknown) => e as ActionError);
+      rigOff.socket.fail();
+      expect(await offP).toMatchObject({ code: 'offline', outcome: 'refused' });
+
+      // 7. close() while waiting and after close rejects with 'closed' (refused), NEVER 'offline'
+      const rigClose = await open();
+      await rigClose.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      const closeP = rigClose.front.run.ready().catch((e: unknown) => e as ActionError);
+      rigClose.front.close();
+      expect(await closeP).toMatchObject({ code: 'closed', outcome: 'refused' });
+      await expect(rigClose.front.run.ready()).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+
+      // 8. Composes caller failIf and validates options
+      const rigCallerFail = await open();
+      await rigCallerFail.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: summary({ phase: 'starting' }),
+          allowed: serverAllowed(1, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+      const callerFailP = rigCallerFail.front.run
+        .ready({ failIf: (s) => (s.run === 'waiting' ? 'stopped on waiting' : null) })
+        .catch((e: unknown) => e as ActionError);
+      await rigCallerFail.deliver({ type: 'session', session: summary({ phase: 'waiting' }) });
+      expect(await callerFailP).toMatchObject({
+        code: 'failed',
+        message: 'stopped on waiting',
+        outcome: 'refused',
+      });
+      await expect(rigCallerFail.front.run.ready({ bogus: 1 } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+    });
+
+    it('run.done() resolves with FrontResult on ended/crashed and rejects on none, link failure, close (unknown), abort, or timeout', async () => {
+      // 1. Resolves on ended (ok: true)
+      const rig = await running();
+      const doneP = rig.front.run.done();
+      await rig.deliver({
+        type: 'session',
+        session: endedSummary(true, 'scenario passed', 'stopped'),
+      });
+      await expect(doneP).resolves.toEqual({
+        end: 'stopped',
+        scenario: null,
+        ok: true,
+        message: 'scenario passed',
+      });
+
+      // 2. Resolves on crashed with FrontResult (ok: false, end: 'crashed')
+      const rigCrash = await running();
+      const crashDoneP = rigCrash.front.run.done();
+      await rigCrash.deliver({ type: 'session', session: crashedSummary() });
+      const crashResult = await crashDoneP;
+      expect(crashResult).toMatchObject({ end: 'crashed', ok: false, scenario: null });
+      expect(crashResult.message).toContain('exit code 139');
+
+      // 3. Rejects immediately on run === 'none'
+      const rigNone = await open();
+      await rigNone.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          runtime: defaultRuntime,
+          session: null,
+          allowed: serverAllowed(1, startOk, notRunning),
+          replay: null,
+        },
+        { type: 'synced', run_id: null, last_seq: null },
+      );
+      await expect(rigNone.front.run.done()).rejects.toMatchObject({
+        code: 'not-running',
+        outcome: 'refused',
+      });
+
+      // 4. Rejects immediately on offline
+      const rigOff = await running();
+      const offDoneP = rigOff.front.run.done().catch((e: unknown) => e as ActionError);
+      rigOff.socket.fail();
+      expect(await offDoneP).toMatchObject({ code: 'offline', outcome: 'refused' });
+
+      // 5. Rejects on close() before or during wait with code 'closed' and outcome 'unknown' (NEVER 'offline')
+      const rigClose = await running();
+      const closeDoneP = rigClose.front.run.done().catch((e: unknown) => e as ActionError);
+      rigClose.front.close();
+      expect(await closeDoneP).toMatchObject({ code: 'closed', outcome: 'unknown' });
+      await expect(rigClose.front.run.done()).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'unknown',
+      });
+
+      // 6. Composes caller failIf, supports timeoutMs & signal, validates options
+      const rigOpts = await running();
+      const ac = new AbortController();
+      const abortP = rigOpts.front.run
+        .done({ signal: ac.signal })
+        .catch((e: unknown) => e as ActionError);
+      ac.abort();
+      expect(await abortP).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+
+      const timeoutP = rigOpts.front.run
+        .done({ timeoutMs: 250 })
+        .catch((e: unknown) => e as ActionError);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await timeoutP).toMatchObject({ code: 'timeout', outcome: 'unknown' });
+
+      const failIfP = rigOpts.front.run
+        .done({
+          failIf: (s) =>
+            s.run === 'paused' ? { code: 'unexpected-pause', message: 'paused' } : null,
+        })
+        .catch((e: unknown) => e as ActionError);
+      await rigOpts.deliver(event(pausedState(2, 500)));
+      expect(await failIfP).toMatchObject({
+        code: 'unexpected-pause',
+        message: 'paused',
+        outcome: 'refused',
+      });
+
+      await expect(rigOpts.front.run.done({ failIf: 123 as never })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
     });
   });
 });

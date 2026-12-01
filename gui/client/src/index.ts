@@ -51,7 +51,7 @@ export type {
 } from './front-types';
 
 // Token (the #token= of the URL the server printed)
-export { TOKEN_STORAGE_KEY, takeToken } from './token';
+export { TOKEN_STORAGE_KEY, parseServerUrl, takeToken } from './token';
 export type { TokenPlace } from './token';
 
 // ECU variables
