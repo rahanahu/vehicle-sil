@@ -18,6 +18,78 @@
 
 namespace vehicle_sil::scenario {
 
+namespace detail {
+
+const char* target_status_text(control::TargetStatus status)
+{
+    switch (status)
+    {
+    case control::TargetStatus::Sent: return "it was not queued";
+    case control::TargetStatus::Queued: return "it was queued, but no result came";
+    case control::TargetStatus::Disconnected: return "the ECU's agent disconnected before a result came";
+    case control::TargetStatus::Applied: return "applied";
+    case control::TargetStatus::Late: return "it came too late for its step";
+    case control::TargetStatus::Rejected: return "the ECU rejected it";
+    case control::TargetStatus::Cancelled: return "the ECU ended before its time";
+    case control::TargetStatus::Invalid: return "the ECU's agent refused it";
+    case control::TargetStatus::Busy: return "the ECU's agent had too many commands waiting";
+    case control::TargetStatus::Unknown: return "no result will come";
+    }
+    return "unknown";
+}
+
+StepFailure describe_failure(const Scenario& scenario, const ScenarioStep& step, const TimelineFailure& failure)
+{
+    StepFailure out;
+    out.conditions.reserve(failure.conditions.size());
+    for (const TimelineFailedCondition& fc : failure.conditions)
+    {
+        if (fc.condition >= step.conditions.size())
+        {
+            continue;
+        }
+        const ScenarioCondition& cond = step.conditions[fc.condition];
+        StepFailedCondition item;
+        item.variable = scenario.variables[cond.variable].text;
+        item.expected.reserve(cond.all.size());
+        for (const ScenarioComparison& comp : cond.all)
+        {
+            StepExpectedComparison exp;
+            exp.op = comp.op;
+            if (comp.rhs_variable)
+            {
+                exp.variable = scenario.variables[*comp.rhs_variable].text;
+            }
+            else
+            {
+                exp.value = comp.value;
+            }
+            if (comp.op == Compare::Near)
+            {
+                exp.tolerance = comp.tolerance;
+            }
+            item.expected.push_back(std::move(exp));
+        }
+        item.actual = fc.value;
+        item.sample = fc.sample;
+        item.compared.reserve(fc.compared.size());
+        for (const TimelineComparedValue& rhs : fc.compared)
+        {
+            item.compared.push_back(StepComparedValue{scenario.variables[rhs.variable].text, rhs.value, rhs.sample});
+        }
+        out.conditions.push_back(std::move(item));
+    }
+    out.writes.reserve(failure.writes.size());
+    for (const TimelineFailedWrite& fw : failure.writes)
+    {
+        out.writes.push_back(
+            StepFailedWrite{scenario.variables[fw.variable].text, fw.at, fw.value, fw.applied, fw.reason});
+    }
+    return out;
+}
+
+} // namespace detail
+
 using detail::ms_text;
 
 // --- the conditions that were not met ---
@@ -242,8 +314,10 @@ TimelineFailure ScenarioEngine::failed_write(const Write& write, const control::
     for (std::size_t i = 0; i < write.writes.size(); ++i)
     {
         // Not known, unless the result of its participant says (below).
-        out.writes.push_back(TimelineFailedWrite{write.writes[i].variable, write.at, write.writes[i].value,
-                                                 i < write.sent.size() ? write.sent[i] : std::nullopt, std::nullopt});
+        out.writes.push_back(TimelineFailedWrite{
+            write.writes[i].variable, write.at, write.writes[i].value,
+            i < write.sent.size() ? write.sent[i] : std::nullopt, std::nullopt,
+            result == nullptr ? std::string("the result is not known any more") : std::string{}});
     }
     if (result == nullptr)
     {
@@ -298,6 +372,29 @@ TimelineFailure ScenarioEngine::failed_write(const Write& write, const control::
         case control::TargetStatus::Disconnected:
         case control::TargetStatus::Unknown:
             break; // no result: it may or may not have taken effect
+        }
+        if (target.status != control::TargetStatus::Applied && !command.empty())
+        {
+            const std::string why =
+                !target.reason.empty() ? target.reason : std::string(detail::target_status_text(target.status));
+            if (target.failed_write && *target.failed_write < command.size())
+            {
+                out.writes[command[*target.failed_write]].reason = why;
+            }
+            else if (command.size() == 1)
+            {
+                out.writes[command.front()].reason = why;
+            }
+            else
+            {
+                for (const std::size_t i : command)
+                {
+                    if (out.writes[i].applied != std::optional<bool>(true))
+                    {
+                        out.writes[i].reason = why;
+                    }
+                }
+            }
         }
         if (target.peer == failed.peer)
         {

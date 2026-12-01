@@ -1209,6 +1209,7 @@ passed: 0 errors, 1 warning, 1 note
 | `check` | 照合の結果。`check --json` のオブジェクトから `participants` と `networks` を除いたもの（下を参照） |
 | `scenario` | `--scenario` を付けたときだけ。シナリオの結果（[scenario.md](scenario.md) の「出力」） |
 | `timeline` | `--timeline` で書いたタイムラインファイルの名前（引数のとおり）。`--timeline` がないとき、または何も起動しなかったときは `null` |
+| `end_detail` | 任意（参加者の失敗・コントローラーの失敗理由・`--timeout-ms` 超過のいずれかを伴う異常終了時のみ出力し、正常終了時は省略）: `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }`（`timeout_ms` は `timed_out` が `true` のときのみ設定値、該当しない項目は `null`） |
 
 `check` には、参加者と通信路ごとの設定と、各実行ファイルが報告した内容（変数を含む `participants[]` と `networks[]`）が入りません。同じ設定ファイルの実行では毎回同じ内容になるためです。これらは、同じオプション（`--variant`、`--disable`、`--enable`、`--manual`、`--request`、`--connect`）を付けた `check --json` で得るか、`serve` のイベント `check`（照合の結果をすべて持つ）から読みます。各参加者がどう動いたかは、実行の結果の `participants[]` にあります。選んだ機種（`variant`）と、パラメーター（`params`、`scenario.params`）は、`check` の中にあります。`check` の中にも `scenario`（`file`、`name`、`steps`、`inputs` に宣言した揺れの `inputs[]`、文面が入力に置くものの一覧の `lines[]`、`dither` のないシナリオでは空、シナリオを読めなかったときは `null`）があります。最上位の `scenario` は実行時の結果のみを持ち、`inputs[]` と `lines[]` は重複させません。
 
@@ -2115,6 +2116,8 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 | `reason` | 表の右の列（なければ `null`） |
 | `run` | その組の `run --json` と同じオブジェクト（`skipped` と `not_run` では `null`）。その `check` には `participants` と `networks` がありません。機種ごとに 1 回、`check --json --variant <機種>` で得られます |
 | `case` | 名前付きケースを実行したときだけ `run` の後ろに入る |
+| `rerun_command` | `result` が `"failed"` のときだけ入る。その組だけを単独で再実行する POSIX シェルコマンド（表の下に出るコマンドと同じ） |
+| `rerun_args` | `result` が `"failed"` のときだけ入る。実行ファイル名を除く引数配列（例: `["run", "sim.yaml", "--speed", "max", "--scenario", "..."]`）。プロセス起動 API にそのまま渡せる（設定ファイル名が `-` で始まるときは末尾が `["--", "<config>"]` になるため、`--timeline <file>` などの追加オプションは `"run"` の直後または `"--"` の前に挿入する） |
 
 `version --json` の `formats` の `test` が、この JSON のバージョンです。`features` には `test` の項目はありません。
 

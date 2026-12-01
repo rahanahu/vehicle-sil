@@ -1618,3 +1618,100 @@ TEST_CASE(test_file_exits_4_without_scenario_table_when_config_check_fails)
         check_text(rep.findings[0].code, "missing-key");
     }
 }
+
+TEST_CASE(test_json_emits_rerun_command_and_rerun_args_only_for_failed_runs)
+{
+    RunReport failedRun;
+    failedRun.check.scenario.emplace();
+    failedRun.check.scenario->params = {ParamValue{"fill", "1", false, ParamSource::Scenario},
+                                        ParamValue{"depth", "x", false, ParamSource::CommandLine}};
+
+    TestReport report;
+    report.file = "my sims/sim.yaml";
+    report.strict = true;
+    report.variants = {"it's"};
+    report.scenarios = {"scn/pass.yaml", "scn/a b.yaml", "scn/skip.yaml", "scn/int.yaml", "scn/notrun.yaml"};
+    report.given.params = {ParamValue{"rpm", "650", false, ParamSource::CommandLine},
+                           ParamValue{"depth", "a b", false, ParamSource::CommandLine},
+                           ParamValue{"fill", "", false, ParamSource::CommandLine}};
+    report.given.disable = {"Dashboard"};
+    report.given.timeout = std::chrono::milliseconds(60000);
+
+    TestRun passed{"it's", "scn/pass.yaml", TestRunResult::Passed, "", RunReport{}};
+    TestRun failed{"it's", "scn/a b.yaml", TestRunResult::Failed, "step failed", failedRun, "hot case"};
+    TestRun skipped{"it's", "scn/skip.yaml", TestRunResult::Skipped, "only for other", {}};
+    TestRun interrupted{"it's", "scn/int.yaml", TestRunResult::Interrupted, "by SIGINT", RunReport{}};
+    TestRun notRun{"it's", "scn/notrun.yaml", TestRunResult::NotRun, "stopped", {}};
+    report.runs = {passed, failed, skipped, interrupted, notRun};
+
+    const std::string json = format_test_json(report);
+    const auto p0 = json.find("\"scenario\": \"scn/pass.yaml\"");
+    const auto p1 = json.find("\"scenario\": \"scn/a b.yaml\"");
+    const auto p2 = json.find("\"scenario\": \"scn/skip.yaml\"");
+    const auto p3 = json.find("\"scenario\": \"scn/int.yaml\"");
+    const auto p4 = json.find("\"scenario\": \"scn/notrun.yaml\"");
+    CHECK(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos &&
+          p4 != std::string::npos);
+
+    // Non-failed runs never emit rerun_command or rerun_args.
+    CHECK(json.substr(p0, p1 - p0).find("rerun_command") == std::string::npos);
+    CHECK(json.substr(p0, p1 - p0).find("rerun_args") == std::string::npos);
+    CHECK(json.substr(p2, p3 - p2).find("rerun_command") == std::string::npos);
+    CHECK(json.substr(p3, p4 - p3).find("rerun_command") == std::string::npos);
+    CHECK(json.substr(p4).find("rerun_command") == std::string::npos);
+
+    // Failed run emits both rerun_command and rerun_args (matching format_test_text's run_alone).
+    const std::string failedSlice = json.substr(p1, p2 - p1);
+    const std::string expectedCmd =
+        "vehicle_sil_launch run 'my sims/sim.yaml' --speed max --variant 'it'\\''s' --scenario 'scn/a b.yaml' "
+        "--case 'hot case' --param 'depth=a b' --param fill= --disable Dashboard --strict --timeout-ms 60000";
+    CHECK(format_test_text(report).find("to see a failed run in full, run it alone: " + expectedCmd + "\n") !=
+          std::string::npos);
+    CHECK(failedSlice.find(
+              "\"rerun_command\": \"vehicle_sil_launch run 'my sims/sim.yaml' --speed max --variant 'it'\\\\''s' "
+              "--scenario 'scn/a b.yaml' --case 'hot case' --param 'depth=a b' --param fill= --disable Dashboard "
+              "--strict --timeout-ms 60000\",") != std::string::npos);
+    CHECK(failedSlice.find(
+              "\"rerun_args\": [\n"
+              "        \"run\",\n"
+              "        \"my sims/sim.yaml\",\n"
+              "        \"--speed\",\n"
+              "        \"max\",\n"
+              "        \"--variant\",\n"
+              "        \"it's\",\n"
+              "        \"--scenario\",\n"
+              "        \"scn/a b.yaml\",\n"
+              "        \"--case\",\n"
+              "        \"hot case\",\n"
+              "        \"--param\",\n"
+              "        \"depth=a b\",\n"
+              "        \"--param\",\n"
+              "        \"fill=\",\n"
+              "        \"--disable\",\n"
+              "        \"Dashboard\",\n"
+              "        \"--strict\",\n"
+              "        \"--timeout-ms\",\n"
+              "        \"60000\"\n"
+              "      ]") != std::string::npos);
+
+    // Leading-dash config and '--'-prefixed option values serialize cleanly in rerun_args and rerun_command.
+    TestReport dash;
+    dash.file = "--dash 'cfg'=1.yaml";
+    dash.variants = {"--var"};
+    TestRun dashFail{"--var", "--scn.yaml", TestRunResult::Failed, "err", {}};
+    dash.runs = {dashFail};
+    const std::string dashJson = format_test_json(dash);
+    CHECK(dashJson.find(
+              "\"rerun_command\": \"vehicle_sil_launch run --speed max --variant=--var --scenario=--scn.yaml -- "
+              "'--dash '\\\\''cfg'\\\\''=1.yaml'\",") != std::string::npos);
+    CHECK(dashJson.find(
+              "\"rerun_args\": [\n"
+              "        \"run\",\n"
+              "        \"--speed\",\n"
+              "        \"max\",\n"
+              "        \"--variant=--var\",\n"
+              "        \"--scenario=--scn.yaml\",\n"
+              "        \"--\",\n"
+              "        \"--dash 'cfg'=1.yaml\"\n"
+              "      ]") != std::string::npos);
+}

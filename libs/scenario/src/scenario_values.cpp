@@ -2,6 +2,7 @@
 //
 // The scenario's reader (scenario_reader.hpp): variables and their values, hexadecimal included.
 #include "scenario_reader.hpp"
+#include "scenario_variable_hint.hpp"
 
 namespace vehicle_sil::scenario::reader {
 
@@ -128,8 +129,11 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     const auto dot = text.find('.');
     if (dot == std::string::npos || dot == 0 || dot + 1 == text.size())
     {
+        const std::string hint =
+            check_catalog_ && dot == std::string::npos ? detail::missing_dot_variable_hint(catalog_, text) : std::string{};
         error("scenario-variable", line,
-              "'" + text + "' is not a variable: write <participant>.<variable>, e.g. " + example_variable());
+              "'" + text + "' is not a variable: write <participant>.<variable>" +
+                  (hint.empty() ? ", e.g. " + example_variable() : ": " + hint));
         return std::nullopt;
     }
     if (!check_catalog_)
@@ -142,16 +146,9 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
                                 [&participant](const CatalogParticipant& c) { return c.name == participant; });
     if (p == catalog_.end())
     {
-        std::vector<std::string> names;
-        for (const auto& c : catalog_)
-        {
-            names.push_back(c.name);
-        }
-        const std::string guess = config::detail::closest(participant, names);
         error("scenario-variable", line,
               "'" + text + "': the configuration has no participant '" + participant + "' (the name ends at the first '.'): " +
-                  (guess.empty() ? "its participants are " + (names.empty() ? std::string("none") : config::detail::join(names))
-                                 : "did you mean '" + guess + "." + name + "'?"));
+                  detail::unknown_participant_hint(catalog_, text, participant, name));
         return std::nullopt;
     }
     if (p->not_in_variant)

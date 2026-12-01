@@ -17,26 +17,9 @@ namespace vehicle_sil::scenario {
 
 using detail::applies_before_stop;
 using detail::ms_text;
+using detail::target_status_text;
 
 namespace {
-
-const char* target_status_text(control::TargetStatus status)
-{
-    switch (status)
-    {
-    case control::TargetStatus::Sent: return "it was not queued";
-    case control::TargetStatus::Queued: return "it was queued, but no result came";
-    case control::TargetStatus::Disconnected: return "the ECU's agent disconnected before a result came";
-    case control::TargetStatus::Applied: return "applied";
-    case control::TargetStatus::Late: return "it came too late for its step";
-    case control::TargetStatus::Rejected: return "the ECU rejected it";
-    case control::TargetStatus::Cancelled: return "the ECU ended before its time";
-    case control::TargetStatus::Invalid: return "the ECU's agent refused it";
-    case control::TargetStatus::Busy: return "the ECU's agent had too many commands waiting";
-    case control::TargetStatus::Unknown: return "no result will come";
-    }
-    return "unknown";
-}
 
 /// "0 to 100", "100 at most", "0 at least".
 std::string range_text(const ScenarioVariable& v)
@@ -153,7 +136,8 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
             const std::string kind = step_kind_name(scenario_.steps[write.step].kind);
             TimelineFailure failure;
             // Nothing was sent: the one write the step could not make.
-            failure.writes.push_back(TimelineFailedWrite{motion.motion.variable, write.at, std::nullopt});
+            failure.writes.push_back(TimelineFailedWrite{
+                motion.motion.variable, write.at, std::nullopt, std::nullopt, false, "no value to start from"});
             failure.write = 0;
             fail(write.step, write.at, "scenario-write",
                  "the " + kind + " of " + v.text + " has no value to start from: no sample of its ECU has arrived before " +

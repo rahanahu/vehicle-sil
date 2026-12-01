@@ -451,6 +451,51 @@ TEST_CASE(check_recorded_variables_validates_every_case_and_deduplicates)
         CHECK(r.findings[0].message.find("did you mean 'Body.level'") != std::string::npos);
     }
 
+    // Omitted participant prefix for dotted variable suggests the real '<Participant>.<variable>' name,
+    // and unknown variable under a close participant name never fabricates a nonexistent candidate.
+    {
+        ScenarioCatalog dotted = cat;
+        dotted[0].variables.push_back(
+            control::VariableInfo{"body.throttle", control::ValueType::Real, control::Causality::Input, "%", 0.0, 100.0, {}, "", {}});
+        const RecordedVariablesCheck missingPrefix = check_recorded_variables(std::vector<std::string>{"body.throttle"}, dotted);
+        CHECK(missingPrefix.variables.empty() && missingPrefix.findings.size() == 1 &&
+              missingPrefix.findings[0].code == "record-unknown-participant");
+        CHECK(missingPrefix.findings[0].message.find("did you mean 'Body.body.throttle'?") != std::string::npos);
+
+        const RecordedVariablesCheck bogus = check_recorded_variables(std::vector<std::string>{"Boby.totally_unknown"}, dotted);
+        CHECK(bogus.variables.empty() && bogus.findings.size() == 1 &&
+              bogus.findings[0].code == "record-unknown-participant");
+        CHECK(bogus.findings[0].message.find("Body.totally_unknown") == std::string::npos);
+        CHECK(bogus.findings[0].message.find("its participants are ") != std::string::npos);
+
+        // not_in_variant participants must never fabricate nonexistent suggestions in --record.
+        const RecordedVariablesCheck notInVarBogus =
+            check_recorded_variables(std::vector<std::string>{"OtherVarian.totally_bogus"}, dotted);
+        CHECK(notInVarBogus.variables.empty() && notInVarBogus.findings.size() == 1 &&
+              notInVarBogus.findings[0].code == "record-unknown-participant");
+        CHECK(notInVarBogus.findings[0].message.find("OtherVariant.totally_bogus") == std::string::npos);
+        CHECK(notInVarBogus.findings[0].message.find("its participants are ") != std::string::npos);
+
+        const RecordedVariablesCheck notInVarPrefix =
+            check_recorded_variables(std::vector<std::string>{"othervariant.engine_speed"}, dotted);
+        CHECK(notInVarPrefix.variables.empty() && notInVarPrefix.findings.size() == 1 &&
+              notInVarPrefix.findings[0].code == "record-unknown-participant");
+        CHECK(notInVarPrefix.findings[0].message.find("OtherVariant.") == std::string::npos);
+
+        // --record rejects absent variables, so it must never suggest absent variables in did-you-mean.
+        const RecordedVariablesCheck absentTypo =
+            check_recorded_variables(std::vector<std::string>{"Boby.legacy.absent"}, dotted);
+        CHECK(absentTypo.variables.empty() && absentTypo.findings.size() == 1 &&
+              absentTypo.findings[0].code == "record-unknown-participant");
+        CHECK(absentTypo.findings[0].message.find("Body.legacy.absent") == std::string::npos);
+
+        const RecordedVariablesCheck absentPrefix =
+            check_recorded_variables(std::vector<std::string>{"legacy.absent"}, dotted);
+        CHECK(absentPrefix.variables.empty() && absentPrefix.findings.size() == 1 &&
+              absentPrefix.findings[0].code == "record-unknown-participant");
+        CHECK(absentPrefix.findings[0].message.find("Body.legacy.absent") == std::string::npos);
+    }
+
     // Every unusable participant case.
     for (const std::string& pName : std::vector<std::string>{
              "Disabled", "OtherVariant", "NoDescribe", "FailedDescribe", "NoControl", "OldWire", "OtherTransport", "Realtime"})

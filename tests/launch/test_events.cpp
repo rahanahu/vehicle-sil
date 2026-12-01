@@ -2018,6 +2018,36 @@ TEST_CASE(events_v4_scenario_step_and_result_preserve_optional_step_name)
     CHECK(out[1].find(R"("name":)") == std::string::npos);
     CHECK(out[2].find(R"("event":"result")") != std::string::npos);
     CHECK(out[2].find(R"("name":"apply throttle")") != std::string::npos);
+
+    // Events v4 scenario_step contract must not emit "failure" even when StepFailure is populated.
+    Sink failSink;
+    EventStream& failStream = failSink.start();
+    scenario::ScenarioStepRun failed = named;
+    failed.status = scenario::StepStatus::Failed;
+    failed.code = "scenario-failed";
+    failed.message = "mismatch";
+    failed.failure.emplace();
+    failed.failure->conditions.push_back(scenario::StepFailedCondition{
+        "Engine.engine.speed",
+        {scenario::StepExpectedComparison{scenario::Compare::Ge, 1700.0, "", std::nullopt}},
+        1050.0,
+        SimTime{200ms},
+        {},
+    });
+    failStream.scenario_step(failed);
+    RunReport failReport;
+    failReport.run.emplace();
+    failReport.run->scenario.result.emplace();
+    failReport.run->scenario.result->file = "scenarios/s.yaml";
+    failReport.run->scenario.result->status = scenario::ScenarioStatus::Failed;
+    failReport.run->scenario.result->steps = {failed};
+    CHECK(failStream.result(format_result_event(failReport, true)));
+    const auto failOut = failSink.lines();
+    CHECK_EQ(failOut.size(), std::size_t{2});
+    CHECK(failOut[0].find(R"("event":"scenario_step")") != std::string::npos);
+    CHECK(failOut[0].find(R"("failure":)") == std::string::npos);
+    CHECK(failOut[1].find(R"("event":"result")") != std::string::npos);
+    CHECK(failOut[1].find(R"("failure":{)") != std::string::npos);
 }
 
 TEST_CASE(events_participant_manual_emits_null_for_omitted_command_or_directory)
