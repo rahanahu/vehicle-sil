@@ -105,23 +105,10 @@ async function checkNavigation(page: Page, viewport: Viewport) {
   await expect(toggle).toHaveCount(0);
   await expect(nav).toBeVisible();
   const label = nav.getByText((await firstLink.getAttribute('aria-label')) ?? '');
-  if (viewport.navMode === 'rail') {
-    await expect(label).toHaveCount(0);
-    expect((await nav.boundingBox())?.width).toBeLessThan(120);
-  } else {
-    await expect(label).toBeVisible();
-  }
-  // Esc を押してもナビゲーションは消えない
+  await expect(label).toBeVisible();
+  // Esc を押しても上段のナビゲーションは消えない
   await firstLink.focus();
   await page.keyboard.press('Escape');
-  await nav.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-  await expect(nav).toHaveClass(/mat-drawer-opened/);
-  await expect(nav).not.toHaveClass(/mat-drawer-animating/);
   await expect(firstLink).toBeFocused();
   await expect(nav).toBeVisible();
   await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
@@ -143,13 +130,13 @@ test('the content does not get narrower when the window gets wider', async ({ pa
   }
 });
 
-test('resizing between rail and full keeps the content beside the navigation', async ({ page }) => {
-  await page.setViewportSize({ width: 1024, height: 768 });
+test('resizing between drawer and top tabs keeps the layout clean', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 768 });
   await open(page, ROUTES[0].path, ROUTES[0].heading);
   for (const [width, mode] of [
-    [1920, 'full'],
-    [1024, 'rail'],
-    [1300, 'full'],
+    [1920, 'tabs'],
+    [480, 'drawer'],
+    [1024, 'tabs'],
   ] as const) {
     await page.setViewportSize({ width, height: 800 });
     await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', mode);
@@ -200,4 +187,32 @@ test('follows the dark color scheme', async ({ page }, testInfo) => {
   expect(luminance(background)).toBeLessThan(80);
   expect(luminance(text)).toBeGreaterThan(170);
   await page.screenshot({ path: testInfo.outputPath('layout-dark.png') });
+});
+
+test('toggles light/dark theme and persists the choice in localStorage', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await open(page, ROUTES[0].path, ROUTES[0].heading);
+  await expect(page.getByTestId('control-bar')).toBeVisible();
+
+  const bodyLuminance = () =>
+    page.evaluate(() => {
+      const rgb = getComputedStyle(document.body).backgroundColor;
+      const [r, g, b] = (rgb.match(/\d+(\.\d+)?/g) ?? []).map(Number);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    });
+
+  expect(await bodyLuminance()).toBeGreaterThan(180);
+
+  const toggle = page.getByTestId('theme-toggle');
+  await toggle.click();
+  await expect.poll(bodyLuminance).toBeLessThan(80);
+  expect(await page.evaluate(() => localStorage.getItem('vehicle-sil-gui-theme'))).toBe('dark');
+
+  await page.reload();
+  await expect(page.getByRole('heading', { level: 1, name: ROUTES[0].heading })).toBeVisible();
+  expect(await bodyLuminance()).toBeLessThan(80);
+
+  await page.getByTestId('theme-toggle').click();
+  await expect.poll(bodyLuminance).toBeGreaterThan(180);
+  expect(await page.evaluate(() => localStorage.getItem('vehicle-sil-gui-theme'))).toBeNull();
 });

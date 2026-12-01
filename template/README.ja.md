@@ -182,11 +182,14 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 | `simulation.dashboard.yaml` | GUI の「変数」の画面の配置です。 |
 | `simulation.live.yaml`、`simulation.live.dashboard.yaml` | ECU を見ながら操作するための設定ファイルと、その画面の配置です。 |
 | `schema/` | 上の 3 種類の YAML の JSON Schema です。 |
+| `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`）です。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）を、バージョンと SHA-256 を確認して `tools/` にダウンロードします。 |
 
 `schema/` があるので、YAML の言語サーバーを使うエディターで、キーの補完と説明、形式の検査が使えます。各 YAML の 1 行目の `# yaml-language-server: $schema=...` がスキーマを指しています。自分で追加する YAML にも、同じ 1 行を書きます。
 
 `schema/` のファイルは手で編集しません。`get_tools.py` が、ツールに入っているスキーマで上書きするためです。上書きするのは同じ名前のファイルだけで、自分で追加したファイルはそのまま残ります。
+
+`.agents/skills/` に対応する AI コーディングエージェントは、同梱の `vehicle-sil-*` スキルを自動で読み込みます（Claude Code では `.claude/skills/<name>` からリンクします: `ln -s ../../.agents/skills/<name> .claude/skills/<name>`）。詳しくは「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.8.0/docs/ja/ai-workflow.md)」を参照してください。
 
 ## 自分の ECU にする
 
@@ -235,4 +238,4 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 
 ## ライセンス
 
-このテンプレートのファイルは MIT-0（MIT No Attribution、`LICENSE`）です。コピーして作ったプロジェクトに、このテンプレートの著作権やライセンスの表示を残す必要はありません。テンプレートが取り込む vehicle-sil 本体とその依存ライブラリは、それぞれのライセンスのままです（vehicle-sil は MIT。依存ライブラリは vehicle-sil の `THIRD_PARTY_NOTICES.md`）。
+このテンプレートのファイルは MIT-0（MIT No Attribution、`LICENSE`）です。コピーして作ったプロジェクトに、このテンプレートの著作権やライセンスの表示を残す必要はありません。同梱の `schema/` と `.agents/skills/` は vehicle-sil 本体からのコピーであり、MIT ライセンスのままです。テンプレートが取り込む vehicle-sil 本体とその依存ライブラリは、それぞれのライセンスのままです（vehicle-sil は MIT。依存ライブラリは vehicle-sil の `THIRD_PARTY_NOTICES.md`）。

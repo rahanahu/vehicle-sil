@@ -46,7 +46,7 @@ def main() -> int:
             # Watch the engine's values while the simulation runs; pause once it passes 1000 rpm.
             for update in c.watch(peers=["Engine"], events=False, operations=False):
                 if isinstance(update, Values) and update.values.get("engine.speed", 0) >= 1000:
-                    print(f"engine.speed {update.values['engine.speed']} rpm at {update.time / 1e6:g} ms")
+                    print(f"engine.speed {update.values['engine.speed']} rpm at {update.time.ms:g} ms")
                     break
             else:
                 print("FAIL the simulation ended before the engine passed 1000 rpm")
@@ -54,7 +54,7 @@ def main() -> int:
             c.sim.pause()
             stands = c.sim.wait_paused()
             paused_at = stands.now
-            expect(stands.paused and update.time <= paused_at <= ms(800), f"it stands still at {paused_at / 1e6:g} ms")
+            expect(stands.paused and update.time <= paused_at <= ms(800), f"it stands still at {paused_at.ms:g} ms")
 
             # Write for a time after the one it stands still at (here 1 ms after); it takes effect in
             # the engine's first step from then on. Wait until the engine has queued it before stepping on.
@@ -63,12 +63,12 @@ def main() -> int:
             c.wait(seq, until="queued")
             c.sim.step(ms(100))
             stands = c.sim.wait_paused()
-            expect(stands.now == paused_at + ms(100), f"it stands still at {stands.now / 1e6:g} ms after the step")
+            expect(stands.now == paused_at + ms(100), f"it stands still at {stands.now.ms:g} ms after the step")
 
             done = c.wait(seq).target("Engine")
             first_step = -(-at // ENGINE_STEP) * ENGINE_STEP
             expect(done.status == "applied" and done.applied_at == first_step,
-                   f"the throttle took effect in the engine's step at {first_step / 1e6:g} ms "
+                   f"the throttle took effect in the engine's step at {first_step.ms:g} ms "
                    f"({done.status} at {done.applied_at})")
 
             # The time and the values, read in one go: consistent says the values are those of
@@ -76,10 +76,10 @@ def main() -> int:
             snap = c.snapshot(["Engine"])
             engine = snap.values["Engine"]
             expect(snap.consistent and snap.time.now == stands.now,
-                   f"the snapshot is of {snap.time.now / 1e6:g} ms (consistent: {snap.consistent})")
+                   f"the snapshot is of {snap.time.now.ms:g} ms (consistent: {snap.consistent})")
             expect(engine.values["engine.throttle"] == THROTTLE and engine.time <= snap.time.now,
                    f"engine.throttle reads {engine.values['engine.throttle']} in the sample of "
-                   f"{engine.time / 1e6:g} ms; engine.speed {engine.values['engine.speed']} rpm")
+                   f"{engine.time.ms:g} ms; engine.speed {engine.values['engine.speed']} rpm")
 
             # The rest as fast as possible; runs on to the requested stop time.
             speed = c.sim.set_speed(None)

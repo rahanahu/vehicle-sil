@@ -52,7 +52,7 @@ def main() -> int:
                 c1.wait(seq, until="queued")
                 c1.sim.step(ms(500))
                 stands1 = c1.sim.wait_paused()
-                expect(stands1.now == ms(500), f"run 1 stepped to 500 ms ({stands1.now / 1e6:g} ms)")
+                expect(stands1.now == ms(500), f"run 1 stepped to 500 ms ({stands1.now.ms:g} ms)")
                 values1 = c1.values("Engine").values
                 expect(
                     values1["engine.throttle"] == THROTTLE_RUN1
@@ -81,7 +81,7 @@ def main() -> int:
                 c2.sim.wait_paused()
                 c2.sim.step(ms(500))
                 stands2 = c2.sim.wait_paused()
-                expect(stands2.now == ms(500), f"run 2 stepped to 500 ms ({stands2.now / 1e6:g} ms)")
+                expect(stands2.now == ms(500), f"run 2 stepped to 500 ms ({stands2.now.ms:g} ms)")
                 values2 = c2.values("Engine").values
                 expect(
                     values2["engine.throttle"] == DEFAULT_THROTTLE

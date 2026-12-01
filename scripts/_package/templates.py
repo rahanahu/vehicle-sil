@@ -110,6 +110,7 @@ vehicle-sil version (the ECU project template: GIT_TAG v{version}).
 | `gui_starter/` | a screen of your own to start from (parts in HTML and a short script; it loads the library and the parts from the GUI server's `vsil/`, so it has no copy of them): `vehicle-sil-gui --web gui_starter simulation.yaml` |
 | `schema/` | the JSON Schemas of the configuration (`simulation.schema.json`), of a scenario (`scenario.schema.json`), of a scenario template (`scenario-template.schema.json`), of a request file of `vehicle_sil_launch run --request` (`run-request.schema.json`) and of `<configuration>.dashboard.yaml` (`dashboard.schema.json`), and of the files that `vehicle_sil_launch run --scenario --timeline` (`timeline.schema.json`) and `vehicle_sil_launch run --control-metrics` (`control-metrics.schema.json`) write (for tools that read them): an editor with a YAML language server completes and checks a file whose first line is `# yaml-language-server: $schema=<path of the schema>`. `get_tools.py` of the project template copies them to the project's `schema/` |
 | `protocol/` | offline machine-readable contracts for the GUI server API (`openapi.yaml` covering all 17 `/api/*` HTTP endpoints, and Draft 2020-12 JSON Schemas under `schemas/` for WebSocket frames and `vehicle-sil-gui --json`) |
+| `skills/` | official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) for AI coding agents; copy `skills/vehicle-sil-*` into your project's `.agents/skills/` (for Claude Code, also link them under `.claude/skills/`, e.g. `ln -s ../../.agents/skills/<name> .claude/skills/<name>`) |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` | the license of vehicle-sil and the notices and license texts of what these tools contain |
 
 Put `bin` on PATH, then, next to your simulation.yaml:
@@ -121,8 +122,12 @@ Put `bin` on PATH, then, next to your simulation.yaml:
 
 {python_usage}
 
+To use the bundled agent skills in an existing project, copy `skills/vehicle-sil-*` into `<project>/.agents/skills/`
+(projects created from the template already include them there). For Claude Code, link each skill under
+`.claude/skills/<name>` (`ln -s ../../.agents/skills/<name> .claude/skills/<name>`).
+
 Documentation: https://github.com/rahanahu/vehicle-sil/tree/v{version} (README.md, docs/howto/first-ecu.md,
-docs/gui.md, docs/control-api.md, docs/ethernet-bridge.md).
+docs/gui.md, docs/control-api.md, docs/ai-workflow.md, docs/ethernet-bridge.md).
 """
 
 __all__ = [

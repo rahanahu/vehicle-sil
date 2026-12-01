@@ -2,22 +2,47 @@
 """Python client of the vehicle-sil Control API (gRPC). See docs/control-api.md.
 
 The names are loaded on first use, so `python -m vehicle_sil_control.generate` works before the
-gRPC stubs exist, and Launch, LaunchError, control_address, Serve, RunHandle, ServeError,
-Timeline, TimelineError, decode_j1939_id and diff_timelines (standard library only) work without gRPC.
+gRPC stubs exist, and SimTime, ms, ns, s, check_config, CheckResult, Launch, LaunchError,
+control_address, Serve, RunHandle, ServeError, Timeline, TimelineError, decode_j1939_id and
+diff_timelines (standard library only) work without gRPC.
 """
 # The vehicle-sil release of this client. A literal, not the package metadata (the tools archive puts the
 # client in place without installing it); scripts/package.py version keeps it equal to CMakeLists.txt.
 __version__ = "0.8.0"
 
+_SIM_TIME = ["SimTime", "ms", "ns", "s"]
+_CHECK = ["CheckResult", "check_config"]
 _LAUNCHER = ["Launch", "LaunchError", "control_address"]
 _SERVE = ["RunHandle", "Serve", "ServeError"]
 _TIMELINE = ["Timeline", "TimelineError", "decode_j1939_id", "diff_timelines"]
-__all__ = ["Control", "ControlError", "ControlWarning", "EventInfo", "Operation", "Peer", "SimulationState", "Snapshot", "Target",
-           "TimeState", "Values", "Variable",
-           "ms", "s"] + _LAUNCHER + _SERVE + _TIMELINE
+_CLIENT = [
+    "Control",
+    "ControlError",
+    "ControlWarning",
+    "EventInfo",
+    "Operation",
+    "Peer",
+    "SimulationState",
+    "Snapshot",
+    "StepUntilResult",
+    "Target",
+    "TimeState",
+    "Values",
+    "Variable",
+    "WriteError",
+]
+__all__ = _CLIENT + _SIM_TIME + _CHECK + _LAUNCHER + _SERVE + _TIMELINE
 
 
-def __getattr__(name):
+def __getattr__(name: str):
+    if name in _SIM_TIME:
+        from . import sim_time
+
+        return getattr(sim_time, name)
+    if name in _CHECK:
+        from . import check
+
+        return getattr(check, name)
     if name in _LAUNCHER:
         from . import launcher
 
@@ -30,12 +55,12 @@ def __getattr__(name):
         from . import timeline
 
         return getattr(timeline, name)
-    if name in __all__:
+    if name in _CLIENT:
         from . import client
 
         return getattr(client, name)
     raise AttributeError(name)
 
 
-def __dir__():
+def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))

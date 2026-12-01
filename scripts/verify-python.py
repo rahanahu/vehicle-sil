@@ -273,15 +273,18 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             return False
         return all([
             s.run([python, "-S", "-c",
-                   "import vehicle_sil_control as c; "
+                   "import sys, vehicle_sil_control as c; "
                    "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
-                   "Timeline, TimelineError, decode_j1939_id, diff_timelines; "
+                   "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
+                   "SimTime, ms, ns, s, check_config, CheckResult; "
+                   "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules; "
                    "print('stdlib-only ok')"]),
             s.run([python, "-c", "import vehicle_sil_control as c; c.Control; print('imported', c.__name__)"]),
             s.run([python, "-c",
                    "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, "
-                   "test_serve_client, test_timeline_unit"],
+                   "test_serve_client, test_timeline_unit, test_sim_time_unit"],
                   cwd=ROOT / "tests" / "control_server"),
+            s.run([python, "-m", "unittest", "-v", "test_sim_time_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_serve_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),

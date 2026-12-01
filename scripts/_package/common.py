@@ -72,6 +72,14 @@ TEMPLATE_SCHEMAS: dict[str, Path] = {
     "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
     "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
 }
+# Official user-facing agent skills (canonical source: .agents/skills/<name>/).
+# Copied as real files (no symlinks) into tools archives under skills/ and template archives under .agents/skills/.
+# Repository developer skills (such as agent-prompt-design and run-challenge) are intentionally excluded.
+USER_SKILLS: tuple[str, ...] = (
+    "vehicle-sil-scenarios",
+    "vehicle-sil-debug",
+    "vehicle-sil-probe",
+)
 
 
 class Usage(Exception):
@@ -251,6 +259,7 @@ __all__ = [
     "TEMPLATE_SCHEMAS",
     "TIMELINE_ELEMENT",
     "TIMELINE_PAGE",
+    "USER_SKILLS",
     "UV_MANAGED",
     "Usage",
     "WINDOWS",

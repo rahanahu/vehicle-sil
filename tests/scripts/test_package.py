@@ -1065,8 +1065,85 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn('"schema/control-metrics.schema.json"', source)
         self.assertIn('tools / "python" / "requirements-control.txt"', source)
         self.assertIn('sys.executable, "-S", "-P", "-c"', source)
+        self.assertIn('sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"', source)
         self.assertIn("from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address", source)
+        self.assertIn("from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id", source)
+        self.assertIn("SimTime, ms, ns, s, check_config, CheckResult", source)
         self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
+
+    def test_user_skills_frontmatter_and_staging_exclude_developer_skills(self) -> None:
+        import re
+        import tarfile
+        import zipfile
+
+        self.assertEqual(
+            pkg_common.USER_SKILLS,
+            ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
+        )
+        for skill in pkg_common.USER_SKILLS:
+            src_dir = ROOT / ".agents" / "skills" / skill
+            src_md = src_dir / "SKILL.md"
+            self.assertTrue(src_dir.is_dir())
+            self.assertFalse(src_dir.is_symlink())
+            self.assertTrue(src_md.is_file())
+            self.assertFalse(src_md.is_symlink())
+            self.assertEqual([p for p in src_dir.rglob("*") if p.is_symlink()], [])
+            text = src_md.read_text(encoding="utf-8")
+            fm = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+            self.assertIsNotNone(fm, f"{skill}/SKILL.md missing YAML frontmatter")
+            assert fm is not None
+            self.assertRegex(fm.group(1), rf"(?m)^name:\s*{re.escape(skill)}\s*$")
+            self.assertRegex(fm.group(1), r"(?m)^description:\s*\S+")
+
+        version = pkg_version.project_version()
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                stage, _ = self._run_prebuilt_tools(windows=windows)
+                skills_dir = stage / "skills"
+                self.assertTrue(skills_dir.is_dir())
+                self.assertEqual(sorted(p.name for p in skills_dir.iterdir()), sorted(pkg_common.USER_SKILLS))
+                for forbidden in ("agent-prompt-design", "run-challenge"):
+                    self.assertFalse((skills_dir / forbidden).exists())
+                for skill in pkg_common.USER_SKILLS:
+                    dst_dir = skills_dir / skill
+                    dst_md = dst_dir / "SKILL.md"
+                    self.assertFalse(dst_dir.is_symlink())
+                    self.assertTrue(dst_md.is_file())
+                    self.assertFalse(dst_md.is_symlink())
+                    self.assertEqual([p for p in dst_dir.rglob("*") if p.is_symlink()], [])
+                    self.assertEqual(
+                        dst_md.read_bytes(),
+                        (ROOT / ".agents" / "skills" / skill / "SKILL.md").read_bytes(),
+                    )
+                if windows:
+                    top = f"vehicle-sil-tools-{version}-windows-x86_64"
+                    with zipfile.ZipFile(self.dir / "dist-win" / f"{top}.zip") as zf:
+                        names = set(zf.namelist())
+                        symlinks = [
+                            i.filename for i in zf.infolist()
+                            if (i.external_attr >> 16) & 0o170000 == 0o120000
+                        ]
+                    self.assertEqual(symlinks, [])
+                else:
+                    top = f"vehicle-sil-tools-{version}-linux-x86_64"
+                    with tarfile.open(self.dir / "dist-linux" / f"{top}.tar.gz", "r:gz") as tf:
+                        members = tf.getmembers()
+                        names = {m.name for m in members}
+                        self.assertEqual([m.name for m in members if m.issym() or m.islnk()], [])
+                for skill in pkg_common.USER_SKILLS:
+                    self.assertIn(f"{top}/skills/{skill}/SKILL.md", names)
+                for forbidden in ("agent-prompt-design", "run-challenge"):
+                    self.assertFalse(any(f"/skills/{forbidden}" in n for n in names))
+                readme = (stage / "README.md").read_text(encoding="utf-8")
+                self.assertIn("| `skills/` |", readme)
+                self.assertIn(".agents/skills/", readme)
+                self.assertIn(".claude/skills/", readme)
+                self.assertIn("docs/ai-workflow.md", readme)
+
+        source = read_package_sources()
+        self.assertIn("common.USER_SKILLS", source)
+        self.assertIn("agent-prompt-design", source)
+        self.assertIn("run-challenge", source)
 
     def test_gui_wrappers_enable_utf8_mode_and_clear_cmd_errorlevel(self) -> None:
         self.assertTrue(pkg_templates.SH_WRAPPER.isascii())

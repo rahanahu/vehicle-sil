@@ -1023,10 +1023,16 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             def resume(self) -> _MockTimeState:
                 return _MockTimeState(paused=False)
 
-            def step(self, ms_ns: int) -> _MockTimeState:
+            def step(self, duration: Any) -> _MockTimeState:
                 return time_state
 
-            def run_until(self, ms_ns: int) -> _MockTimeState:
+            def step_and_wait(self, duration: Any, *, timeout: float | None = None) -> _MockTimeState:
+                return time_state
+
+            def run_until(self, at: Any) -> _MockTimeState:
+                return time_state
+
+            def run_until_and_wait(self, at: Any, *, timeout: float | None = None) -> _MockTimeState:
                 return time_state
 
             def set_speed(self, factor: float | None) -> _MockTimeState:
