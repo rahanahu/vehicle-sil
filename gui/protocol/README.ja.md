@@ -713,7 +713,7 @@ participant ごとの `state` は次のとおりです。
 
 WebSocket 接続は認証後にオプトインできます:
 
-- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>}`: CAN フレームの配信を開始または更新します（`after_seq` の既定は `0`、`period_ms` の既定は `limits.can.ws_period_ms_default` の `100` で、`limits.can.ws_period_ms_min`〜`limits.can.ws_period_ms_max` の `50`〜`5000` に丸められます）。形や型が不正なら `error`（`code: invalid-watch`、`detail: null`）を返し、接続は維持します。
+- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>, "run_id": <string | null>}`: CAN フレームの配信を開始または更新します（`after_seq` の既定は `0`、`period_ms` の既定は `limits.can.ws_period_ms_default` の `100` で、`limits.can.ws_period_ms_min`〜`limits.can.ws_period_ms_max` の `50`〜`5000` に丸められます。任意の `run_id` が現在のセッション id と一致しない場合は `after_seq` を `0` にリセットします）。形や型が不正なら `error`（`code: invalid-watch`、`detail: null`）を返し、接続は維持します。
 - `{"type": "unwatch_can"}`: この接続への CAN フレーム配信を止めます（購読していなければ何もしません）。
 - 変数の watch と同様、`watch_can` は同じ WebSocket 接続上で実行をまたいで継続し（実行が切り替わるとカーソルを `0` に戻す）、接続が閉じると消えます。
 

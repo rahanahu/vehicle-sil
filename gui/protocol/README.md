@@ -713,7 +713,7 @@ When a run is started with `record_can: true` and the launcher supports `can-liv
 
 A WebSocket connection opts in after authentication:
 
-- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>}`: starts or updates CAN frame streaming (`after_seq` defaults to `0`; `period_ms` defaults to `limits.can.ws_period_ms_default`, `100`, and is clamped to `limits.can.ws_period_ms_min`–`limits.can.ws_period_ms_max`, `50`–`5000`). Invalid shapes or types return `error` (`code: invalid-watch`, `detail: null`) and keep the connection open.
+- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>, "run_id": <string | null>}`: starts or updates CAN frame streaming (`after_seq` defaults to `0`; `period_ms` defaults to `limits.can.ws_period_ms_default`, `100`, and is clamped to `limits.can.ws_period_ms_min`–`limits.can.ws_period_ms_max`, `50`–`5000`; when optional `run_id` does not match the current session id, `after_seq` resets to `0`). Invalid shapes or types return `error` (`code: invalid-watch`, `detail: null`) and keep the connection open.
 - `{"type": "unwatch_can"}`: stops CAN frame streaming on this connection (no-op if not watching).
 - Like variable watches, `watch_can` persists across runs on the same WebSocket connection (resetting its cursor to `0` when the run changes) and is cleared when the connection closes.
 
