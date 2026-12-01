@@ -19,10 +19,12 @@ function expectString(value: string) {
 <template>
   <div>
     <vsil-value :noUnit="123" />
+    <vsil-number :periodMs="true" />
     <vsil-slider @vsil-write-queued="(e) => expectString(e.detail.seq)" />
+    <vsil-switch @vsil-write-queued="(e) => expectString(e.detail.seq)" />
     <vsil-write
       @vsil-write-result="(e) => (!e.detail.ok ? expectBoolean(e.detail.error.code) : undefined)"
     />
-    <vehicle-sil-timeline theme="neon" @load="(e) => expectNumber(e.detail.status)" />
+    <vehicle-sil-timeline :lang="123" theme="neon" @load="(e) => expectNumber(e.detail.status)" />
   </div>
 </template>

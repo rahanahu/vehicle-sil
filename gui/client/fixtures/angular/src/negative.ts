@@ -12,6 +12,8 @@ import type { VehicleSilTimelineElement } from '@vehicle-sil/gui-client/timeline
       (vsil-write-queued)="onEvent('bad')"
       (vsil-write-result)="onEvent(123)"
     ></vsil-write>
+    <vsil-switch (vsil-write-queued)="onEvent('bad')"></vsil-switch>
+    <vsil-number (vsil-write-result)="onEvent(123)"></vsil-number>
     <vehicle-sil-timeline #tlRef (cursorchange)="onEvent(123)"></vehicle-sil-timeline>
   `,
 })

@@ -206,6 +206,7 @@ function makeCell<T>(initial: T) {
 
 function makeView(fields: Partial<VariableView>): VariableView {
   return {
+    info: null,
     value: 1,
     text: '1',
     unit: '',
@@ -259,6 +260,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
   });
   const scenario = makeCell(null);
   const timelineUrl = makeCell<string | null>(null);
+  const runtime = makeCell(null);
   const outside = makeCell([]);
 
   const initialViews: Record<string, Partial<VariableView>> = {
@@ -266,6 +268,65 @@ export function createSmokeFront(smoke: SmokeState): Front {
     'E.e.throttle': { value: 50, text: '50', unit: '%', min: 0, max: 100, step: 1 },
     'E.e.speed': { value: 42, text: '42', unit: 'km/h' },
     'E.e.fault': { value: false, text: 'false' },
+    'E.e.enabled': {
+      value: false,
+      text: 'false',
+      info: {
+        name: 'e.enabled',
+        type: 'bool',
+        role: 'input',
+        writable: true,
+        builtin: false,
+        unit: '',
+        min: null,
+        max: null,
+        step: null,
+        description: '',
+        enum: null,
+      },
+    },
+    'E.e.mode': {
+      value: 0,
+      text: 'OFF',
+      info: {
+        name: 'e.mode',
+        type: 'enum',
+        role: 'input',
+        writable: true,
+        builtin: false,
+        unit: '',
+        min: null,
+        max: null,
+        step: null,
+        description: '',
+        enum: [
+          { name: 'OFF', value: 0 },
+          { name: 'ECO', value: 1 },
+          { name: 'SPORT', value: 2 },
+        ],
+      },
+    },
+    'E.e.rpm': {
+      value: 1000,
+      text: '1000',
+      unit: 'rpm',
+      min: 0,
+      max: 8000,
+      step: 50,
+      info: {
+        name: 'e.rpm',
+        type: 'integer',
+        role: 'input',
+        writable: true,
+        builtin: false,
+        unit: 'rpm',
+        min: 0,
+        max: 8000,
+        step: 50,
+        description: '',
+        enum: null,
+      },
+    },
   };
   const variables = new Map<string, ReturnType<typeof makeCell<VariableView>>>();
   let nextSeq = 0;
@@ -291,12 +352,18 @@ export function createSmokeFront(smoke: SmokeState): Front {
     controls,
     scenario,
     timelineUrl,
+    runtime,
     outside,
+    synced: async () => status.get(),
+    timeline: async () => SAMPLE_TIMELINE,
+    dashboard: async () => ({ file: null, sections: [], panels: [], errors: [] }),
     scenarios: async () => [],
     connections: async () => [],
     check: async () => ({ findings: [] }),
     run: {
       start: async () => undefined,
+      ready: async () => status.get(),
+      done: async () => ({ end: 'stopped', scenario: null, ok: true, message: 'done' }),
       stop: async () => undefined,
       forceStop: async () => undefined,
     },

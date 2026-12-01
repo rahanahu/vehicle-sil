@@ -1,9 +1,24 @@
 import type { Front } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/react';
-import '@vehicle-sil/gui-client/timeline';
+import { buildModel, readTimeline, valueAt } from '@vehicle-sil/gui-client/timeline';
+import type { TimelineDocument } from '@vehicle-sil/gui-client/timeline';
+
+const DOC: TimelineDocument = {
+  vehicle_sil_timeline: 2,
+  recorded_to_ms: 100,
+  scenario: null,
+  variables: [],
+  steps: [],
+  series: [],
+};
 
 export function PositiveReact19({ front }: { front: Front }) {
+  const read = readTimeline(DOC);
+  if (read.timeline) {
+    const model = buildModel(read.timeline);
+    void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+  }
   return (
     <div>
       <vsil-status client={front} />
@@ -13,6 +28,7 @@ export function PositiveReact19({ front }: { front: Front }) {
         label-start="Run"
         labelStop="Halt"
         labelForceStop="Kill"
+        file="bench.yaml"
       />
       <vsil-time-controls
         client={front}
@@ -24,10 +40,83 @@ export function PositiveReact19({ front }: { front: Front }) {
         labelStep="S"
         labelRunUntil="U"
       />
-      <vsil-value client={front} variable="Dash.d.speed" on="HI" off="lo" no-unit noUnit={true} />
+      <vsil-value
+        client={front}
+        variable="Dash.d.speed"
+        period-ms={20}
+        periodMs={50}
+        on="HI"
+        off="lo"
+        no-unit
+        noUnit={true}
+      />
       <vsil-slider
         client={front}
         variable="Engine.e.throttle"
+        period-ms={20}
+        step={5}
+        min={0}
+        max={100}
+        onvsil-write-queued={(e) => {
+          const seq: number = e.detail.seq;
+          void seq;
+        }}
+        onvsil-write-result={(e) => {
+          if (e.detail.ok) {
+            const at: number | null = e.detail.appliedAtMs;
+            void at;
+          } else {
+            const code: string = e.detail.error.code;
+            void code;
+          }
+        }}
+      />
+      <vsil-number
+        client={front}
+        variable="Engine.e.rpm"
+        period-ms={20}
+        step={50}
+        min={0}
+        max={8000}
+        label="Apply"
+        onvsil-write-queued={(e) => {
+          const seq: number = e.detail.seq;
+          void seq;
+        }}
+        onvsil-write-result={(e) => {
+          if (e.detail.ok) {
+            const at: number | null = e.detail.appliedAtMs;
+            void at;
+          } else {
+            const code: string = e.detail.error.code;
+            void code;
+          }
+        }}
+      />
+      <vsil-select
+        client={front}
+        variable="Engine.e.mode"
+        period-ms={50}
+        onvsil-write-queued={(e) => {
+          const seq: number = e.detail.seq;
+          void seq;
+        }}
+        onvsil-write-result={(e) => {
+          if (e.detail.ok) {
+            const late: boolean = e.detail.late;
+            void late;
+          } else {
+            const code: string = e.detail.error.code;
+            void code;
+          }
+        }}
+      />
+      <vsil-switch
+        client={front}
+        variable="Engine.e.enabled"
+        period-ms={20}
+        on="ON"
+        off="OFF"
         onvsil-write-queued={(e) => {
           const seq: number = e.detail.seq;
           void seq;
@@ -45,6 +134,7 @@ export function PositiveReact19({ front }: { front: Front }) {
       <vsil-write
         client={front}
         variable="Engine.e.flag"
+        periodMs={50}
         value={false}
         label="Cut"
         onvsil-write-queued={(e) => {
@@ -63,17 +153,19 @@ export function PositiveReact19({ front }: { front: Front }) {
       />
       <vsil-write client={front} variable="Engine.e.throttle" value={0} />
       <vsil-write client={front} variable="Engine.e.mode" value="eco" />
-      <vsil-scenario-select client={front} />
-      <vsil-case-select client={front} />
+      <vsil-scenario-select client={front} file="bench.yaml" />
+      <vsil-variant-select client={front} file="bench.yaml" />
+      <vsil-case-select client={front} file="bench.yaml" />
       <vsil-scenario-result client={front} />
       <vsil-timeline client={front} />
       <vsil-connect client={front} network="CAN1" file="bench.yaml" />
       <vsil-outside client={front} />
       <vehicle-sil-timeline
         compact={true}
+        lang="ja"
         variables={['Body.*']}
         theme="dark"
-        data={{ vehicle_sil_timeline: 2 }}
+        data={DOC}
         onload={(e) => {
           const status: string = e.detail.status;
           void status;
