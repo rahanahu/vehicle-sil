@@ -25,6 +25,40 @@ import {
   readServerProblem,
 } from './server-common';
 
+/** Bounded server CAN trace buffer and WebSocket streaming limits (`limits.can` of `GET api/app`). */
+export interface CanServerLimits {
+  max_frames: number;
+  max_frames_per_network: number;
+  max_bytes: number;
+  ws_batch_frames: number;
+  ws_period_ms_min: number;
+  ws_period_ms_default: number;
+  ws_period_ms_max: number;
+}
+
+const DEFAULT_CAN_SERVER_LIMITS: CanServerLimits = {
+  max_frames: 20_000,
+  max_frames_per_network: 10_000,
+  max_bytes: 8 * 1024 * 1024,
+  ws_batch_frames: 512,
+  ws_period_ms_min: 50,
+  ws_period_ms_default: 100,
+  ws_period_ms_max: 5000,
+};
+
+const readCanServerLimits = (value: unknown, path: string): CanServerLimits => {
+  const f = object(value, path);
+  return {
+    max_frames: field(f, path, 'max_frames', nonNegativeInteger),
+    max_frames_per_network: field(f, path, 'max_frames_per_network', nonNegativeInteger),
+    max_bytes: field(f, path, 'max_bytes', nonNegativeInteger),
+    ws_batch_frames: field(f, path, 'ws_batch_frames', nonNegativeInteger),
+    ws_period_ms_min: field(f, path, 'ws_period_ms_min', nonNegativeInteger),
+    ws_period_ms_default: field(f, path, 'ws_period_ms_default', nonNegativeInteger),
+    ws_period_ms_max: field(f, path, 'ws_period_ms_max', nonNegativeInteger),
+  };
+};
+
 /** GET api/app: versions of the server and the launcher, whether they are usable, and limits. */
 export interface AppInfo {
   version: string;
@@ -61,6 +95,8 @@ export interface AppInfo {
     /** Limit on the variables in one write, and limit on the virtual time (ms) a write can name. */
     writes_per_request: number;
     write_at_ms_max: number;
+    /** Live CAN trace buffer and WebSocket streaming limits. */
+    can: CanServerLimits;
   };
   /**
    * Whether variables could be read and written if a run started now (the launcher has a Control Server and the GUI
@@ -104,6 +140,12 @@ export const readAppInfo = (value: unknown): AppInfo => {
       watches: field(limits, lim, 'watches', number),
       watch_variables: field(limits, lim, 'watch_variables', number),
       writes_per_request: field(limits, lim, 'writes_per_request', number),
+      can: field(
+        limits,
+        lim,
+        'can',
+        optional(readCanServerLimits, { ...DEFAULT_CAN_SERVER_LIMITS }),
+      ),
     },
     variables: {
       available: field(variables, `${path}.variables`, 'available', boolean),

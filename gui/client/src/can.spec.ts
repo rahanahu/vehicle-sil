@@ -1,0 +1,487 @@
+import { CAN_WATCH_PERIOD_MS, CanFeed, MAX_CLIENT_CAN_FRAMES } from './can';
+import { createClient } from './client';
+import { createFront } from './front';
+import type { CanSummary } from './protocol';
+import { FakeWebSockets } from './testing/fake-web-socket';
+
+function makeCanSummary(overrides: Partial<CanSummary> = {}): CanSummary {
+  return {
+    state: 'recording',
+    reason: null,
+    networks: ['J1939_CAN'],
+    total_frames: 0,
+    kept_frames: 0,
+    oldest_seq: null,
+    latest_seq: 0,
+    dropped: {
+      total: 0,
+      queue: 0,
+      stream: 0,
+      untimed: 0,
+      buffer: 0,
+      by_network: {},
+    },
+    ...overrides,
+  };
+}
+
+function makeAllowed() {
+  const ok = { ok: true, reason: null, message: null };
+  return {
+    start: ok,
+    stop: ok,
+    force: ok,
+    save: { ...ok, caution: null },
+  };
+}
+
+function makeRuntime() {
+  return {
+    mode: 'cold',
+    state: 'cold',
+    config: null,
+    reason: 'launcher-unsupported',
+    message: 'cold mode',
+  };
+}
+
+function makeSessionPayload(id: string, can: CanSummary, state: 'running' | 'ended' = 'running') {
+  return {
+    id,
+    file: 'simulation.yaml',
+    speed: null,
+    state,
+    launcher: {
+      running: state === 'running',
+      mode: 'cold',
+      process_alive: state === 'running',
+      exit_code: state === 'ended' ? 0 : null,
+      signal: null,
+      silent_s: null,
+    },
+    stop: 'none',
+    phase: state === 'running' ? 'running' : 'ended',
+    last_seq: 1,
+    last_t_ms: 10,
+    time: null,
+    last_command: null,
+    launcher_state: null,
+    allowed: makeAllowed(),
+    check: null,
+    participants: [],
+    findings: [],
+    result: null,
+    log: {},
+    problems: [],
+    problems_omitted: 0,
+    scenario: null,
+    timeline_url: null,
+    intent: { record_can: true },
+    can,
+  };
+}
+
+function makeHelloPayload(instance: string, session: ReturnType<typeof makeSessionPayload> | null) {
+  return {
+    type: 'hello',
+    vehicle_sil_gui: 5,
+    version: '0.10.0',
+    instance,
+    stream_seq: 1,
+    session,
+    allowed: makeAllowed(),
+    replay: null,
+    runtime: makeRuntime(),
+  };
+}
+
+describe('ClientCan / CanFeed', () => {
+  it('ingests frames, decodes flags & J1939, computes sequential deltaMs, and handles null at_ms', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        socket: sockets.factory,
+      });
+      client.connect();
+      const sock = sockets.last();
+      sock.open();
+
+      expect(client.can.state().visibility).toBe('unattached');
+      const stopWatch = client.can.watch({ periodMs: 75 });
+      expect(client.can.state().watching).toBe(true);
+
+      sock.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
+      sock.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['J1939_CAN', 'BODY_CAN'],
+        frames: [
+          [1, 10.0, 0, 0x123, 0, 4, '01020304'],
+          [2, 25.5, 0, 0x0cf00400, 1, 8, '0011223344556677'],
+          [3, null, 1, 0x18eaff17, 7, 3, '00ee00'],
+          [4, 40.0, 0, 0x18ea1700, 1, 3, '04f000'],
+        ],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 4,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+
+      const snap = client.can.state();
+      expect(snap.runId).toBe('run-1');
+      expect(snap.visibility).toBe('recording');
+      expect(snap.latestSeq).toBe(4);
+      expect(snap.frames).toHaveLength(4);
+
+      expect(snap.frames[0]).toMatchObject({
+        seq: 1,
+        atMs: 10.0,
+        deltaMs: null,
+        network: 'J1939_CAN',
+        id: 0x123,
+        idHex: '0x123',
+        extended: false,
+        rtr: false,
+        fd: false,
+        dlc: 4,
+        dataHex: '01020304',
+        dataSpaced: '01 02 03 04',
+        j1939: null,
+      });
+      expect(snap.frames[1]).toMatchObject({
+        seq: 2,
+        atMs: 25.5,
+        deltaMs: 15.5,
+        network: 'J1939_CAN',
+        idHex: '0x0CF00400',
+        extended: true,
+        rtr: false,
+        fd: false,
+        j1939: {
+          priority: 3,
+          pgn: 0xf004,
+          pgnHex: '0xF004',
+          sa: 0x00,
+          da: null,
+          daHex: null,
+          daKind: 'none',
+          pdu1: false,
+        },
+      });
+      // Untimed frame has null atMs and null deltaMs; does not break next timed deltaMs
+      expect(snap.frames[2]).toMatchObject({
+        seq: 3,
+        atMs: null,
+        deltaMs: null,
+        network: 'BODY_CAN',
+        extended: true,
+        rtr: true,
+        fd: true,
+        j1939: {
+          pgn: 0xea00,
+          da: 0xff,
+          daHex: '0xFF',
+          daKind: 'global',
+          pdu1: true,
+        },
+      });
+      expect(snap.frames[3]).toMatchObject({
+        seq: 4,
+        atMs: 40.0,
+        deltaMs: 14.5,
+        j1939: {
+          pgn: 0xea00,
+          da: 0x17,
+          daHex: '0x17',
+          daKind: 'specific',
+          pdu1: true,
+        },
+      });
+
+      stopWatch();
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('delivers multi-batch has_more streams without prematurely advancing latestSeq', () => {
+    const sent: unknown[] = [];
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed({
+      send: (m) => {
+        sent.push(m);
+        return true;
+      },
+      onBatch: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+    });
+    const stop = feed.watch();
+    emit([
+      makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())),
+      {
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['CAN0'],
+        frames: [
+          [1, 1.0, 0, 0x100, 0, 1, '01'],
+          [2, 2.0, 0, 0x100, 0, 1, '02'],
+        ],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 4,
+        has_more: true,
+      },
+    ]);
+    expect(feed.state().frames.map((f) => f.seq)).toEqual([1, 2]);
+    expect(feed.state().latestSeq).toBe(2);
+
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['CAN0'],
+        frames: [
+          [3, 3.0, 0, 0x100, 0, 1, '03'],
+          [4, 4.0, 0, 0x100, 0, 1, '04'],
+        ],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 4,
+        has_more: false,
+      },
+    ]);
+    expect(feed.state().frames.map((f) => f.seq)).toEqual([1, 2, 3, 4]);
+    expect(feed.state().latestSeq).toBe(4);
+    stop();
+  });
+
+  it('bounds the client ring buffer to MAX_CLIENT_CAN_FRAMES (10_000) and evicts oldest frames', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed({
+      send: () => true,
+      onBatch: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+    });
+    expect(MAX_CLIENT_CAN_FRAMES).toBe(10_000);
+    emit([makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary()))]);
+
+    const total = MAX_CLIENT_CAN_FRAMES + 250;
+    for (let start = 1; start <= total; start += 500) {
+      const end = Math.min(total, start + 499);
+      const frames = [];
+      for (let seq = start; seq <= end; seq++) {
+        frames.push([seq, seq * 0.1, 0, 0x100, 0, 1, 'aa']);
+      }
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-1',
+          networks: ['CAN0'],
+          frames,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+          client_dropped: 0,
+          latest_seq: total,
+          has_more: end < total,
+        },
+      ]);
+    }
+
+    const snap = feed.state();
+    expect(snap.frames).toHaveLength(MAX_CLIENT_CAN_FRAMES);
+    expect(snap.frames[0].seq).toBe(251);
+    expect(snap.frames[snap.frames.length - 1].seq).toBe(total);
+    expect(snap.clientEvicted).toBe(250);
+    expect(snap.latestSeq).toBe(total);
+  });
+
+  it('ref-counts watch(), picks shortest clamped periodMs, sends unwatch_can on last stop, and auto-re-watches on reconnect & run switch', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        socket: sockets.factory,
+      });
+      client.connect();
+      const sock1 = sockets.last();
+      sock1.open();
+      sock1.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
+      vi.advanceTimersByTime(100);
+
+      // First watcher uses default 100 ms
+      const stop1 = client.can.watch();
+      expect(sock1.sent.at(-1)).toEqual({
+        type: 'watch_can',
+        after_seq: 0,
+        period_ms: CAN_WATCH_PERIOD_MS,
+      });
+
+      // Second watcher asks for 10 ms -> clamped to 50 ms
+      const stop2 = client.can.watch({ periodMs: 10 });
+      expect(sock1.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 0, period_ms: 50 });
+
+      // Receive 2 frames and slow-client drop count
+      sock1.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['J1939_CAN'],
+        frames: [
+          [5, 50, 0, 0x100, 0, 1, '01'],
+          [6, 60, 0, 0x100, 0, 1, '02'],
+        ],
+        dropped: { total: 1, queue: 1, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 4,
+        latest_seq: 6,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().latestSeq).toBe(6);
+      expect(client.can.state().clientDropped).toBe(4);
+
+      // Stopping faster watcher restores 100 ms with after_seq=6
+      stop2();
+      stop2(); // idempotent
+      expect(sock1.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 6, period_ms: 100 });
+
+      // Disconnect -> visibility becomes unattached; reconnect -> auto-re-watches from latestSeq=6
+      sock1.close(1006, 'dropped');
+      expect(client.can.state().visibility).toBe('unattached');
+      vi.advanceTimersByTime(2000);
+      const sock2 = sockets.last();
+      expect(sock2).not.toBe(sock1);
+      sock2.open();
+      expect(sock2.sent).toEqual(
+        expect.arrayContaining([{ type: 'watch_can', after_seq: 6, period_ms: 100 }]),
+      );
+
+      // Same run hello keeps frames; switching to run-2 resets buffer and re-watches from 0
+      sock2.send(makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary())));
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().frames).toHaveLength(2);
+
+      sock2.send({
+        type: 'session',
+        stream_seq: 2,
+        session: makeSessionPayload('run-2', makeCanSummary({ state: 'waiting' })),
+      });
+      vi.advanceTimersByTime(100);
+      expect(client.can.state().runId).toBe('run-2');
+      expect(client.can.state().frames).toHaveLength(0);
+      expect(client.can.state().clientDropped).toBe(0);
+      expect(client.can.state().latestSeq).toBe(0);
+      expect(client.can.state().visibility).toBe('waiting');
+      expect(sock2.sent.at(-1)).toEqual({ type: 'watch_can', after_seq: 0, period_ms: 100 });
+
+      // Stopping last watcher sends unwatch_can
+      stop1();
+      expect(client.can.state().watching).toBe(false);
+      expect(sock2.sent.at(-1)).toEqual({ type: 'unwatch_can' });
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks all visibility states, clear(), and exposes front.can', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const front = createFront({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'tok',
+        socket: sockets.factory,
+      });
+      front.low.connect();
+      const sock = sockets.last();
+      sock.open();
+
+      const seen: string[] = [];
+      const unsub = front.can.subscribe((snap) => seen.push(snap.visibility));
+
+      sock.send(
+        makeHelloPayload(
+          'inst-1',
+          makeSessionPayload('run-1', makeCanSummary({ state: 'off', reason: 'not-requested' })),
+        ),
+      );
+      vi.advanceTimersByTime(100);
+      expect(front.can.state().visibility).toBe('not-recording');
+      expect(front.can.state().summary?.reason).toBe('not-requested');
+
+      sock.send({
+        type: 'can_status',
+        stream_seq: 2,
+        run_id: 'run-1',
+        can: makeCanSummary({ state: 'waiting' }),
+      });
+      vi.advanceTimersByTime(100);
+      expect(front.can.state().visibility).toBe('waiting');
+
+      sock.send({
+        type: 'can_status',
+        stream_seq: 3,
+        run_id: 'run-1',
+        can: makeCanSummary({ state: 'recording' }),
+      });
+      sock.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['J1939_CAN'],
+        frames: [[1, 10, 0, 0x123, 0, 1, 'aa']],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 1,
+        has_more: false,
+      });
+      vi.advanceTimersByTime(100);
+      expect(front.can.state().visibility).toBe('recording');
+      expect(front.can.state().frames).toHaveLength(1);
+
+      // clear() empties frames and resets deltaMs continuity while keeping latestSeq=1
+      front.can.clear();
+      expect(front.can.state().frames).toHaveLength(0);
+      expect(front.can.state().latestSeq).toBe(1);
+
+      sock.send({
+        type: 'can_frames',
+        run_id: 'run-1',
+        networks: ['J1939_CAN'],
+        frames: [[2, 30, 0, 0x123, 0, 1, 'bb']],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 2,
+        has_more: false,
+      });
+      sock.send({
+        type: 'can_status',
+        stream_seq: 4,
+        run_id: 'run-1',
+        can: makeCanSummary({ state: 'ended', total_frames: 2, kept_frames: 2, latest_seq: 2 }),
+      });
+      vi.advanceTimersByTime(100);
+      expect(front.can.state().frames[0].deltaMs).toBeNull();
+      expect(front.can.state().visibility).toBe('ended');
+      expect(seen).toContain('not-recording');
+      expect(seen).toContain('waiting');
+      expect(seen).toContain('recording');
+      expect(seen).toContain('ended');
+
+      unsub();
+      front.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

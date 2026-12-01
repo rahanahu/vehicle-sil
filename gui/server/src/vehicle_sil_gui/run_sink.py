@@ -10,6 +10,7 @@ from typing import Protocol
 
 from . import control
 from .allowed import Facts
+from .can_trace import CanTraceStore
 from .hub import Hub
 from .launcher import hide_request
 from .recording import Recording
@@ -39,6 +40,10 @@ class Run:
     timeline: Path | None = None  # the file the launcher writes the scenario's timeline to (--timeline)
     preflight_timing: dict = field(default_factory=dict)
 
+    @property
+    def can(self) -> CanTraceStore:
+        return self.session.can_trace
+
 
 class _RunSinkHost(Protocol):
     """Narrow RunManager surface consumed by `_RunSink`."""
@@ -60,6 +65,8 @@ class _RunSinkHost(Protocol):
     async def _keep_timeline(self, run: Run) -> None: ...
 
     def _remove_credentials(self, run: Run, last: bool = False) -> None: ...
+
+    def _wake_can(self) -> None: ...
 
 
 class _RunSink:
@@ -152,6 +159,7 @@ class _RunSink:
             output_cut=output_cut, launcher_alive=launcher_alive,
             facts=self._runs.facts(), execution_status=self._runs.runtime.execution_status(),
         ))
+        self._runs._wake_can()
 
     async def on_run_cleanup(self) -> None:
         session = self._run.session

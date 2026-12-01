@@ -53,6 +53,7 @@ import {
   ServerAllowed,
   ServerProblem,
   nonEmptyString,
+  nonNegativeInteger,
   partlyRecord,
   readRuntimeStatus,
   readServerAllowed,
@@ -168,6 +169,86 @@ export interface LogCounts {
 const readLogCounts: Reader<LogCounts> = (value, path) => {
   const f = object(value, path);
   return { kept: field(f, path, 'kept', integer), dropped: field(f, path, 'dropped', integer) };
+};
+
+/** Live CAN capture state reported in the session summary and `can_status` notifications. */
+export type CanState = Open<'off' | 'waiting' | 'recording' | 'ended'>;
+
+/** Dropped CAN frame counts for one network. */
+export interface CanNetworkDrops {
+  total: number;
+  queue: number;
+  stream: number;
+  untimed: number;
+  buffer: number;
+}
+
+/** Aggregated dropped CAN frame counts across all networks. */
+export interface CanDropCounts {
+  total: number;
+  queue: number;
+  stream: number;
+  untimed: number;
+  buffer: number;
+  by_network: Record<string, CanNetworkDrops>;
+}
+
+/** Summary of live CAN trace capture for a session (`session.can` and `can_status`). */
+export interface CanSummary {
+  state: CanState;
+  reason: string | null;
+  networks: string[];
+  total_frames: number;
+  kept_frames: number;
+  oldest_seq: number | null;
+  latest_seq: number;
+  dropped: CanDropCounts;
+}
+
+const readCanNetworkDrops = (value: unknown, path: string, u?: Unreadable): CanNetworkDrops => {
+  const f = object(value, path);
+  return {
+    total: field(f, path, 'total', soft(nonNegativeInteger, 0, u)),
+    queue: field(f, path, 'queue', soft(nonNegativeInteger, 0, u)),
+    stream: field(f, path, 'stream', soft(nonNegativeInteger, 0, u)),
+    untimed: field(f, path, 'untimed', soft(nonNegativeInteger, 0, u)),
+    buffer: field(f, path, 'buffer', soft(nonNegativeInteger, 0, u)),
+  };
+};
+
+export const readCanDropCounts = (value: unknown, path: string, u?: Unreadable): CanDropCounts => {
+  const f = object(value, path);
+  return {
+    total: field(f, path, 'total', soft(nonNegativeInteger, 0, u)),
+    queue: field(f, path, 'queue', soft(nonNegativeInteger, 0, u)),
+    stream: field(f, path, 'stream', soft(nonNegativeInteger, 0, u)),
+    untimed: field(f, path, 'untimed', soft(nonNegativeInteger, 0, u)),
+    buffer: field(f, path, 'buffer', soft(nonNegativeInteger, 0, u)),
+    by_network: field(
+      f,
+      path,
+      'by_network',
+      soft(
+        partlyRecord((v, p) => readCanNetworkDrops(v, p, u), u),
+        {},
+        u,
+      ),
+    ),
+  };
+};
+
+export const readCanSummary = (value: unknown, path: string, u?: Unreadable): CanSummary => {
+  const f = object(value, path);
+  return {
+    state: field(f, path, 'state', lenient(string, 'off', u)),
+    reason: field(f, path, 'reason', soft(nullable(string), null, u)),
+    networks: field(f, path, 'networks', soft(items(string, u), [], u)),
+    total_frames: field(f, path, 'total_frames', soft(nonNegativeInteger, 0, u)),
+    kept_frames: field(f, path, 'kept_frames', soft(nonNegativeInteger, 0, u)),
+    oldest_seq: field(f, path, 'oldest_seq', soft(nullable(nonNegativeInteger), null, u)),
+    latest_seq: field(f, path, 'latest_seq', soft(nonNegativeInteger, 0, u)),
+    dropped: field(f, path, 'dropped', (v, p) => readCanDropCounts(v, p, u)),
+  };
 };
 
 /**
@@ -333,6 +414,8 @@ export interface SessionSummary {
   timeline_url: string | null;
   /** Root-relative run intent suitable for re-running this session. */
   intent: SessionIntent;
+  /** Live CAN trace capture summary (`can` of the summary). Absent only in hand-built test summaries. */
+  can?: CanSummary;
   /**
    * Names of the parts that could not be read (`result.participants`, `findings.code` and so on; set by the screen,
    * not a server field). The missing fields of a result shrunk to fit the limits go here too.
@@ -520,6 +603,36 @@ export const readSessionSummary: Reader<SessionSummary> = (value, path) => {
     ),
     timeline_url: field(f, path, 'timeline_url', nullable(string)),
     intent: field(f, path, 'intent', (v, p) => readSessionIntent(v, p, u)),
+    ...(f['can'] === undefined
+      ? {}
+      : {
+          can: field(
+            f,
+            path,
+            'can',
+            lenient(
+              (v, p) => readCanSummary(v, p, u),
+              {
+                state: 'off',
+                reason: null,
+                networks: [],
+                total_frames: 0,
+                kept_frames: 0,
+                oldest_seq: null,
+                latest_seq: 0,
+                dropped: {
+                  total: 0,
+                  queue: 0,
+                  stream: 0,
+                  untimed: 0,
+                  buffer: 0,
+                  by_network: {},
+                },
+              },
+              u,
+            ),
+          ),
+        }),
   };
   return { ...summary, unreadable: u.parts };
 };

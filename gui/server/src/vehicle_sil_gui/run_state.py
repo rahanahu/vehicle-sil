@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__, control
 from .allowed import RunFacts
+from .can_trace import CAN_LIMITS, CanLimits
 from .contracts import PROTOCOL, StopSessionRequest, parse_time_command_request
 from .launcher import (
     NO_CONNECTION,
@@ -131,6 +132,7 @@ def build_app_payload(
     limits: Limits,
     check_timeout_s: float,
     variable_limits: VariableLimits,
+    can_limits: CanLimits = CAN_LIMITS,
 ) -> dict:
     v = variable_limits
     return {
@@ -145,7 +147,8 @@ def build_app_payload(
                    "watches": v.watches, "watch_variables": v.watch_variables,
                    "watch_period_ms_min": v.period_ms_min, "watch_period_ms_max": v.period_ms_max,
                    "writes_per_request": v.writes_per_request, "write_at_ms_max": AT_MS_MAX,
-                   "write_timeout_s": v.write_timeout_s},
+                   "write_timeout_s": v.write_timeout_s,
+                   "can": can_limits.to_dict()},
     }
 
 

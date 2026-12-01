@@ -32,6 +32,15 @@ describe('shared repository constants', () => {
         watch_variables: 64,
         writes_per_request: 64,
         write_at_ms_max: maxMillis,
+        can: {
+          max_frames: 20_000,
+          max_frames_per_network: 10_000,
+          max_bytes: 8 * 1024 * 1024,
+          ws_batch_frames: 512,
+          ws_period_ms_min: 50,
+          ws_period_ms_default: 100,
+          ws_period_ms_max: 5000,
+        },
       },
       variables: {
         available: true,
@@ -40,6 +49,7 @@ describe('shared repository constants', () => {
     });
     expect(app.limits.step_ms_max).toBe(maxMillis);
     expect(app.limits.write_at_ms_max).toBe(maxMillis);
+    expect(app.limits.can).toEqual(DEFAULT_LIMITS.can);
 
     expect(() =>
       readAppInfo({

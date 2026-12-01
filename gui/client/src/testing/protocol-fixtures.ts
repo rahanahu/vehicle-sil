@@ -1,4 +1,4 @@
-// Compact, composable TypeScript fixtures for all 60 canonical HTTP (37) and WebSocket (23) protocol scenarios.
+// Compact, composable TypeScript fixtures for all 61 canonical HTTP (37) and WebSocket (24) protocol scenarios.
 // Used by Node and ChromiumHeadless unit tests without disk I/O or Python, and cross-checked against Python-generated
 // OpenAPI 3.1 and Draft 2020-12 JSON Schemas in `protocol-contract.spec.ts`. Do not import from production code.
 
@@ -63,6 +63,7 @@ const LAUNCHER_FEATURES = [
   'control-metrics',
   'scenario-control',
   'scenario-time',
+  'can-live',
 ] as const;
 
 const CONTROL_SILKIT = { transport: 'silkit', wire_version: 2, wire_revision: 1 };
@@ -110,6 +111,36 @@ function makeRuntime(state: 'cold' | 'idle' | 'ready' | 'running' = 'cold'): Jso
     };
   }
   return { mode: 'hot', state, config: 'simulation.yaml', reason: null, message: null };
+}
+
+function makeCanSummary(
+  state: 'off' | 'waiting' | 'recording' | 'ended' = 'off',
+  opts?: {
+    reason?: string | null;
+    networks?: string[];
+    totalFrames?: number;
+    keptFrames?: number;
+    oldestSeq?: number | null;
+    latestSeq?: number;
+  },
+): JsonObject {
+  return {
+    state,
+    reason: opts?.reason !== undefined ? opts.reason : state === 'off' ? 'not-requested' : null,
+    networks: opts?.networks ?? [],
+    total_frames: opts?.totalFrames ?? 0,
+    kept_frames: opts?.keptFrames ?? 0,
+    oldest_seq: opts?.oldestSeq ?? null,
+    latest_seq: opts?.latestSeq ?? 0,
+    dropped: {
+      total: 0,
+      queue: 0,
+      stream: 0,
+      untimed: 0,
+      buffer: 0,
+      by_network: {},
+    },
+  };
 }
 
 function makeVariablesOff(state: 'off' | 'ended' = 'off'): JsonObject {
@@ -675,6 +706,7 @@ function makeSessionSummary(opts?: {
   launcherState?: JsonObject | null;
   includeVariables?: boolean;
   variables?: JsonObject;
+  can?: JsonObject;
   exitCode?: number | null;
   allowedMode?: 'idle' | 'starting' | 'running';
 }): JsonObject {
@@ -757,6 +789,7 @@ function makeSessionSummary(opts?: {
         ? opts.launcherState
         : makeLauncherState({ phase: running ? 'running' : 'ended', seq: lastSeq - 1 }),
     allowed: makeAllowed(opts?.allowedMode ?? (running ? 'running' : 'idle')),
+    can: opts?.can ?? makeCanSummary('off'),
   };
   if (opts?.includeVariables) {
     summary['variables'] = opts.variables ?? makeVariablesOff(running ? 'off' : 'ended');
@@ -1379,6 +1412,15 @@ export function buildProtocolExamples(): Map<string, unknown> {
           writes_per_request: 256,
           write_at_ms_max: 1_000_000_000_000,
           write_timeout_s: 5.0,
+          can: {
+            max_frames: 20_000,
+            max_frames_per_network: 10_000,
+            max_bytes: 8 * 1024 * 1024,
+            ws_batch_frames: 512,
+            ws_period_ms_min: 50,
+            ws_period_ms_default: 100,
+            ws_period_ms_max: 5000,
+          },
         },
       }),
     ],
@@ -3101,6 +3143,80 @@ export function buildProtocolExamples(): Map<string, unknown> {
       ),
     ],
     [
+      'ws-can',
+      wsEx(
+        'Opt-in live CAN trace: watch_can streams throttled can_frames batches alongside can_status transitions.',
+        [
+          { type: 'auth', token: '<token>' },
+          { type: 'watch_can', after_seq: 0, period_ms: 50 },
+          { type: 'unwatch_can' },
+        ],
+        [
+          makeHello({ streamSeq: 0, session: null }),
+          { type: 'synced', stream_seq: 0, run_id: null, last_seq: null },
+          {
+            type: 'can_status',
+            stream_seq: 1,
+            run_id: '1',
+            can: makeCanSummary('recording', {
+              reason: null,
+              networks: ['J1939_CAN'],
+            }),
+          },
+          {
+            type: 'can_frames',
+            run_id: '1',
+            networks: ['J1939_CAN'],
+            frames: [
+              [1, 5.0, 0, 0x123, 0, 4, '01020304'],
+              [2, 10.0, 0, 0x0cf00400, 1, 8, '0011223344556677'],
+              [3, 15.0, 0, 0x18eaff17, 1, 3, '00ee00'],
+            ],
+            dropped: {
+              total: 0,
+              queue: 0,
+              stream: 0,
+              untimed: 0,
+              buffer: 0,
+              by_network: {},
+            },
+            client_dropped: 0,
+            latest_seq: 3,
+            has_more: false,
+          },
+          {
+            type: 'can_status',
+            stream_seq: 2,
+            run_id: '1',
+            can: makeCanSummary('ended', {
+              reason: null,
+              networks: ['J1939_CAN'],
+              totalFrames: 3,
+              keptFrames: 3,
+              oldestSeq: 1,
+              latestSeq: 3,
+            }),
+          },
+          {
+            type: 'session',
+            stream_seq: 3,
+            session: makeSessionSummary({
+              state: 'ended',
+              intent: { record_can: true },
+              can: makeCanSummary('ended', {
+                reason: null,
+                networks: ['J1939_CAN'],
+                totalFrames: 3,
+                keptFrames: 3,
+                oldestSeq: 1,
+                latestSeq: 3,
+              }),
+            }),
+          },
+        ],
+      ),
+    ],
+    [
       'error-invalid-watch',
       wsEx(
         'A watch with period_ms out of bounds.',
@@ -3122,7 +3238,7 @@ export function buildProtocolExamples(): Map<string, unknown> {
   return new Map(entries);
 }
 
-/** Sorted canonical names of all 60 HTTP (37) and WebSocket (23) protocol examples. */
+/** Sorted canonical names of all 61 HTTP (37) and WebSocket (24) protocol examples. */
 export const PROTOCOL_EXAMPLE_NAMES: readonly string[] = [...buildProtocolExamples().keys()];
 
 /** Returns a fresh copy of one named protocol example from the in-memory fixture builders. */

@@ -35,6 +35,7 @@ export {
 } from './server-http';
 export type {
   AppInfo,
+  CanServerLimits,
   CheckRequest,
   CheckTextRequest,
   ConfigFile,
@@ -70,6 +71,8 @@ export type {
 } from './server-dashboard';
 
 export {
+  readCanDropCounts,
+  readCanSummary,
   readRunResponse,
   readSessionAllowed,
   readSessionInstance,
@@ -78,6 +81,10 @@ export {
   readSessionSummary,
 } from './server-session';
 export type {
+  CanDropCounts,
+  CanNetworkDrops,
+  CanState,
+  CanSummary,
   LauncherMode,
   LogCounts,
   RunAck,
@@ -99,6 +106,9 @@ export {
 } from './server-ws';
 export type {
   AuthMessage,
+  CanFrameTuple,
+  CanFramesMessage,
+  CanStatusMessage,
   Dropped,
   OperationReport,
   Replay,
@@ -107,5 +117,6 @@ export type {
   VariableAvailability,
   VariableSummary,
   VariablesSummary,
+  WatchCanMessage,
   WatchMessage,
 } from './server-ws';

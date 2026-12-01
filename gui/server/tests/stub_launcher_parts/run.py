@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .common import allowed_map, emit, result_participants, run_check, version
+from .common import allowed_map, emit, features, result_participants, run_check, version
 from .timeline import write_manual_timeline, write_scenario_timeline
 
 
@@ -98,6 +98,47 @@ class _RunContext:
     paused_ms_total: int = 0
     handed_over: bool = False
     scenario_over_at_ms: int | None = None
+    can_networks: list[str] | None = None
+    can_recording: bool = False
+
+    def emit_can_start(self) -> None:
+        if not self.req_dict.get("record_can") or "can-live" not in features():
+            return
+        nets = [
+            n["name"]
+            for n in self.chk_doc.get("networks", [])
+            if isinstance(n, dict) and n.get("kind") == "can" and isinstance(n.get("name"), str)
+        ]
+        self.can_networks = nets
+        if not nets:
+            emit(self.next_ev("can_status", run=self.run_id, state="no_can_networks", networks=[]))
+            return
+        self.can_recording = True
+        emit(self.next_ev("can_status", run=self.run_id, state="recording", networks=nets))
+        emit(self.next_ev(
+            "can_batch",
+            run=self.run_id,
+            networks=nets,
+            frames=[
+                [0.0, 0, 0x123, 0, 4, "11223344"],
+                [5.0, 0, 0x0CF00400, 1, 8, "0000001027000000"],
+                [10.0, 0, 0x18EAFF17, 1, 3, "04F000"],
+            ],
+        ))
+        if self.fault == "can-dropped":
+            emit(self.next_ev(
+                "can_dropped",
+                run=self.run_id,
+                count=7,
+                queue={nets[0]: 3},
+                stream={nets[0]: 2},
+                untimed={nets[0]: 2},
+            ))
+
+    def emit_can_end(self) -> None:
+        if self.can_recording:
+            self.can_recording = False
+            emit(self.next_ev("can_status", run=self.run_id, state="ended", networks=self.can_networks or []))
 
     def emit_accepted_command(self, command: str, cmd_id: object, **extra) -> None:
         emit(self.next_ev(
@@ -674,6 +715,7 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
 def _finish_stopped_run(ctx: _RunContext) -> int | None:
     emit(ctx.next_ev("phase", run=ctx.run_id, phase="stopping"))
     ctx.emit_state("stopping")
+    ctx.emit_can_end()
     for sp in ctx.started_parts:
         if sp["state"] == "started":
             if ctx.fault == "ignore-stop" and sp["name"] == "Logger":
@@ -762,6 +804,7 @@ def _finish_completed_run(ctx: _RunContext) -> int | None:
         end_findings.extend([w1, w2])
     emit(ctx.next_ev("phase", run=ctx.run_id, phase="stopping"))
     ctx.emit_state("stopping")
+    ctx.emit_can_end()
     for sp in ctx.started_parts:
         if sp["state"] in ("started", "joined") and not sp.get("manual"):
             emit(ctx.next_ev("participant", run=ctx.run_id, name=sp["name"], state="ended", exit_code=0, signal=None))
@@ -946,6 +989,7 @@ def execute_run(
         ctx.emit_state("running")
 
     # Fault injections during running phase
+    ctx.emit_can_start()
     done, rc = _apply_running_fault(ctx)
     if done:
         return rc

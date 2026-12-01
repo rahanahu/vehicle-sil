@@ -270,11 +270,16 @@ describe('the readers accept every example of gui/protocol', () => {
         }
       }
       for (const message of example.client) {
-        // Fields of the messages the screen sends: the first message (AuthMessage) and variable watches (WatchMessage)
+        // Fields of the messages the screen sends: AuthMessage, WatchMessage, and WatchCanMessage
+        const msgType = (message as { type?: string }).type;
         const keys =
-          (message as { type?: string }).type === 'auth'
+          msgType === 'auth'
             ? ['type', 'token', 'instance', 'run_id', 'after_stream_seq']
-            : ['type', 'id', 'variables', 'period_ms'];
+            : msgType === 'watch_can'
+              ? ['type', 'after_seq', 'period_ms']
+              : msgType === 'unwatch_can'
+                ? ['type']
+                : ['type', 'id', 'variables', 'period_ms'];
         expect(
           Object.keys(message as object).every((key) => keys.includes(key)),
           `${example.name}: ${JSON.stringify(message)}`,

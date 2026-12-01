@@ -50,6 +50,16 @@ class VariablesAvailability(ContractModel):
     reason: StrictStr | None
 
 
+class CanServerLimits(ContractModel):
+    max_frames: PosInt
+    max_frames_per_network: PosInt
+    max_bytes: PosInt
+    ws_batch_frames: PosInt
+    ws_period_ms_min: PosInt
+    ws_period_ms_default: PosInt
+    ws_period_ms_max: PosInt
+
+
 class ServerLimits(ContractModel):
     log_lines_per_source: NonNegInt
     check_timeout_s: StrictInt | FiniteFloat
@@ -64,6 +74,7 @@ class ServerLimits(ContractModel):
     writes_per_request: PosInt
     write_at_ms_max: PosInt
     write_timeout_s: StrictInt | FiniteFloat
+    can: CanServerLimits
 
 
 class AppResponse(ContractModel):

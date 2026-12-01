@@ -36,7 +36,14 @@ import {
   readServerProblem,
   safeInteger,
 } from './server-common';
-import { SessionSummary, readSessionSummary } from './server-session';
+import {
+  CanDropCounts,
+  CanSummary,
+  SessionSummary,
+  readCanDropCounts,
+  readCanSummary,
+  readSessionSummary,
+} from './server-session';
 
 /**
  * Whether the ECU uses a variable now (information only; it never changes how the variable is read or written).
@@ -271,6 +278,61 @@ export type WatchMessage =
     }
   | { type: 'unwatch'; id: number };
 
+/** Compact wire tuple for one live CAN frame in `can_frames`: `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]`. */
+export type CanFrameTuple = readonly [
+  frame_seq: number,
+  at_ms: number | null,
+  net_idx: number,
+  id: number,
+  flags: number,
+  dlc: number,
+  data_hex: string,
+];
+
+/** Notifications the screen sends to opt in or out of throttled live CAN frame batches. */
+export type WatchCanMessage =
+  | {
+      type: 'watch_can';
+      after_seq?: number;
+      period_ms?: number;
+    }
+  | { type: 'unwatch_can' };
+
+/** The `can_status` notification: live CAN trace state transition (`off`/`waiting`/`recording`/`ended`). */
+export interface CanStatusMessage {
+  type: 'can_status';
+  stream_seq: number;
+  run_id: string;
+  can: CanSummary;
+}
+
+/** The `can_frames` notification (outside `stream_seq`): throttled live CAN frames for a watching client. */
+export interface CanFramesMessage {
+  type: 'can_frames';
+  run_id: string;
+  networks: string[];
+  frames: CanFrameTuple[];
+  dropped: CanDropCounts;
+  client_dropped: number;
+  latest_seq: number;
+  has_more: boolean;
+}
+
+const readCanFrameTuple: Reader<CanFrameTuple> = (value, path) => {
+  if (!Array.isArray(value) || value.length !== 7) {
+    throw new ProtocolError(path, 'a 7-element CAN frame tuple');
+  }
+  const seq = nonNegativeInteger(value[0], `${path}[0]`);
+  if (seq < 1) throw new ProtocolError(`${path}[0]`, 'a positive integer');
+  const atMs = nullable(number)(value[1], `${path}[1]`);
+  const netIdx = nonNegativeInteger(value[2], `${path}[2]`);
+  const id = nonNegativeInteger(value[3], `${path}[3]`);
+  const flags = nonNegativeInteger(value[4], `${path}[4]`);
+  const dlc = nonNegativeInteger(value[5], `${path}[5]`);
+  const dataHex = string(value[6], `${path}[6]`);
+  return [seq, atMs, netIdx, id, flags, dlc, dataHex];
+};
+
 /**
  * The first message sent right after connecting. With instance, run_id and after_stream_seq, the server resends from
  * where that left off.
@@ -361,7 +423,11 @@ export type ServerMessage =
       stream_seq: number;
       run_id: string;
       peers: Record<string, Record<string, VariableAvailability>>;
-    };
+    }
+  /** Live CAN capture status transition. */
+  | CanStatusMessage
+  /** Throttled live CAN frame batch (sent only to clients that opted in with `watch_can`). */
+  | CanFramesMessage;
 
 /**
  * Reads one WebSocket notification. Unknown notifications, and notifications wrapping an unknown event, are null
@@ -492,6 +558,24 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
           'peers',
           record((v, p) => record(readAvailability)(v, p)),
         ),
+      };
+    case 'can_status':
+      return {
+        type,
+        stream_seq: readStreamSeq(),
+        run_id: field(f, path, 'run_id', nonEmptyString),
+        can: field(f, path, 'can', (v, p) => readCanSummary(v, p)),
+      };
+    case 'can_frames':
+      return {
+        type,
+        run_id: field(f, path, 'run_id', nonEmptyString),
+        networks: field(f, path, 'networks', array(string)),
+        frames: field(f, path, 'frames', array(readCanFrameTuple)),
+        dropped: field(f, path, 'dropped', (v, p) => readCanDropCounts(v, p)),
+        client_dropped: field(f, path, 'client_dropped', nonNegativeInteger),
+        latest_seq: field(f, path, 'latest_seq', nonNegativeInteger),
+        has_more: field(f, path, 'has_more', boolean),
       };
     default:
       return null;

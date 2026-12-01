@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from . import __version__, process
+from .can_trace import CAN_LIMITS, CanLimits, CanWatch, check_can_watch
 from .contracts import PROTOCOL, error_payload
 from .hub import Client, Hub, Outgoing, encode
 from .run_manager import SOCKETS_CLOSE_S, RunManager
@@ -50,10 +51,11 @@ class Connection:
     """An authenticated screen: its queue and its watches (by the id the screen gave them)."""
     client: Client
     watches: dict[int, Watch] = field(default_factory=dict)
+    can_watch: CanWatch | None = None
 
 
 class WsGateway:
-    """Owns the WebSocket upgrade lifecycle, Hub fan-out, replay snapshots, and variable watch scheduler."""
+    """Owns the WebSocket upgrade lifecycle, Hub fan-out, replay snapshots, and variable/CAN watch schedulers."""
 
     def __init__(
         self,
@@ -62,11 +64,13 @@ class WsGateway:
         auth: bool = True,
         token: str = "",
         variable_limits: VariableLimits | None = None,
+        can_limits: CanLimits | None = None,
     ):
         self._runs = runs
         self._auth = auth
         self._token = token
         self._variable_limits = variable_limits or VariableLimits()
+        self._can_limits = can_limits or CAN_LIMITS
         self.hub = Hub(self.snapshot, next_stream_seq=runs.next_stream_seq)
         self._sockets: dict[web.WebSocketResponse, web.BaseRequest] = {}
         self._unauthenticated: dict[web.WebSocketResponse, None] = {}  # oldest first
@@ -75,6 +79,9 @@ class WsGateway:
         self._watching: dict[Watch, Client] = {}  # every watch of every connection, with its connection's queue
         self._ticker: asyncio.Task | None = None
         self._tick_now = asyncio.Event()
+        self._can_watching: dict[CanWatch, Client] = {}
+        self._can_ticker: asyncio.Task | None = None
+        self._can_tick_now = asyncio.Event()
 
     def wake_watches(self) -> None:
         """Marks every active watch due immediately (called when variable state or schema changes)."""
@@ -83,6 +90,11 @@ class WsGateway:
             for watch in self._watching:
                 watch.due = now
             self._tick_now.set()
+
+    def wake_can(self) -> None:
+        """Wakes the opt-in CAN watch scheduler when new frames, drops, or status arrive."""
+        if self._can_watching:
+            self._can_tick_now.set()
 
     def snapshot(self, run_id: str | None, after_stream_seq: int | None) -> list[dict]:
         s = self._runs.session
@@ -141,6 +153,10 @@ class WsGateway:
             ticker, self._ticker = self._ticker, None
             ticker.cancel()
             bg_tasks.append(ticker)
+        if self._can_ticker is not None:
+            can_ticker, self._can_ticker = self._can_ticker, None
+            can_ticker.cancel()
+            bg_tasks.append(can_ticker)
         for task in list(self._evicting):
             task.cancel()
             bg_tasks.append(task)
@@ -236,6 +252,9 @@ class WsGateway:
             for watch in connection.watches.values():
                 self._unwatch(watch)
             connection.watches.clear()
+            if connection.can_watch is not None:
+                self._unwatch_can(connection.can_watch)
+                connection.can_watch = None
         await ws.close(code=WSCloseCode.GOING_AWAY if self._runs.closing else WSCloseCode.OK)
 
     async def _listen(self, ws: web.WebSocketResponse, connection: Connection) -> None:
@@ -257,8 +276,8 @@ class WsGateway:
         except (ValueError, RecursionError):
             message = None
         if not isinstance(message, dict) or not isinstance(message.get("type"), str):
-            raise Rejected(400, "invalid-message", 'a message must be a JSON object with "type" (watch, unwatch): '
-                                                   "it is ignored")
+            raise Rejected(400, "invalid-message", 'a message must be a JSON object with "type" '
+                                                   "(watch, unwatch, watch_can, unwatch_can): it is ignored")
         limits = self._variable_limits
         if message["type"] == "watch":
             id, wanted, period_s = check_watch(message, limits)
@@ -282,12 +301,105 @@ class WsGateway:
                 else None
             if watch is not None:
                 self._unwatch(watch)
+        elif message["type"] == "watch_can":
+            after_seq, period_s = check_can_watch(message, self._can_limits)
+            if connection.can_watch is not None:
+                self._unwatch_can(connection.can_watch)
+            client = connection.client
+            run_id = self._runs.session.id if self._runs.session is not None else None
+            can_watch = CanWatch(
+                run_id=run_id,
+                sent_seq=after_seq,
+                period_s=period_s,
+                now=time.monotonic(),
+                render=lambda w: self._can_frames_text(w, client),
+            )
+            connection.can_watch = can_watch
+            self._can_watching[can_watch] = client
+            if not self._runs.closing and (self._can_ticker is None or self._can_ticker.done()):
+                self._can_ticker = asyncio.create_task(self._can_tick())
+            self._can_tick_now.set()
+        elif message["type"] == "unwatch_can":
+            if connection.can_watch is not None:
+                self._unwatch_can(connection.can_watch)
+                connection.can_watch = None
 
     def _unwatch(self, watch: Watch) -> None:
         watch.cancelled = True
         client = self._watching.pop(watch, None)
         if client is not None:
             client.drop_deferred(watch)  # it does not wait in the queue of a screen that does not read
+
+    def _unwatch_can(self, watch: CanWatch) -> None:
+        watch.cancelled = True
+        client = self._can_watching.pop(watch, None)
+        if client is not None:
+            client.drop_deferred(watch)
+
+    def _can_frames_text(self, watch: CanWatch, client: Client) -> str | None:
+        """Builds one `can_frames` WS frame when the connection's queue is ready to send it."""
+        session = self._runs.session
+        if session is None:
+            return None
+        if client.session_of != session.id:
+            watch.due = time.monotonic()
+            self._can_tick_now.set()
+            return None
+        if watch.run_id != session.id:
+            watch.run_id = session.id
+            watch.sent_seq = 0
+            watch.last_dropped_total = 0
+        res = session.can_trace.read_after(watch.sent_seq)
+        if not res.frames and res.client_dropped == 0 and res.dropped["total"] == watch.last_dropped_total:
+            return None
+        watch.sent_seq = res.cursor
+        watch.last_dropped_total = res.dropped["total"]
+        if res.has_more:
+            self._can_tick_now.set()
+        return encode({
+            "type": "can_frames",
+            "run_id": session.id,
+            "networks": res.networks,
+            "frames": res.frames,
+            "dropped": res.dropped,
+            "client_dropped": res.client_dropped,
+            "latest_seq": res.latest_seq,
+            "has_more": res.has_more,
+        })
+
+    async def _can_tick(self) -> None:
+        """Schedules deferred `can_frames` renders for opt-in CAN watchers without blocking on I/O."""
+        while self._can_watching and not self._runs.closing:
+            self._can_tick_now.clear()
+            now = time.monotonic()
+            next_wake = now + 1.0
+            try:
+                session = self._runs.session
+                for watch, client in list(self._can_watching.items()):
+                    if watch.cancelled or session is None:
+                        continue
+                    if watch.run_id != session.id:
+                        watch.run_id = session.id
+                        watch.sent_seq = 0
+                        watch.last_dropped_total = 0
+                    store = session.can_trace
+                    has_new = store.latest_seq > watch.sent_seq or store.dropped_total != watch.last_dropped_total
+                    if not has_new:
+                        continue
+                    if watch.due <= now:
+                        watch.due = now + watch.period_s
+                        client.put_deferred(watch)
+                    if watch.due < next_wake:
+                        next_wake = watch.due
+            except Exception:
+                log.exception("sending CAN frames to watches")
+            if not self._can_watching or self._runs.closing:
+                break
+            try:
+                async with asyncio.timeout(max(next_wake - time.monotonic(), 0.001)):
+                    await self._can_tick_now.wait()
+            except TimeoutError:
+                pass
 
     def _values_text(self, watch: Watch, client: Client) -> str | None:
         """The `values` message of a watch, made when its connection sends it."""

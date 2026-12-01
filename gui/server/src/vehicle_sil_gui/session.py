@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .allowed import Facts, RunFacts, allowed as allowed_of, project_run_facts
+from .can_trace import CAN_LIMITS, CanLimits, CanTraceStore
 from .contracts import validate_launcher_event
 from .launcher import CONTROL_EVENT, CONTROL_SUMMARY_FIELD, SCENARIO_STEP_EVENT, STEP_MS_MAX
 from .session_logs import SHARED_LOG, _DroppedSeqs, _Log, _LogStore, _Staging
@@ -104,6 +105,8 @@ class Session:
     manual: list[str] = field(default_factory=list)  # the names given to --manual (the user starts them)
     staged: bool = False  # pre-start buffering until the initial check settles on pass or fail
     intent: dict[str, Any] = field(default_factory=dict)  # root-relative GUI API intent for re-running this session
+    can_limits: CanLimits = field(default_factory=lambda: CAN_LIMITS)
+    can_live_supported: bool = True
 
     def __post_init__(self) -> None:
         self.id = str(self.id)
@@ -166,6 +169,11 @@ class Session:
         self.ended_sim_ms: int | None = None
         # Where the server serves the run's timeline file (api/timeline/<id>), once the run has ended with one.
         self.timeline_url: str | None = None
+        self.can_trace = CanTraceStore(
+            limits=self.can_limits,
+            record_can=bool(self.intent.get("record_can")),
+            supported=self.can_live_supported,
+        )
         self._staging: _Staging | None = _Staging() if self.staged else None
 
     @property
@@ -324,6 +332,18 @@ class Session:
                 st.heartbeat = (st.next_order(), event, size)
             else:
                 st.items.append((st.next_order(), ("event", event, size)))
+            return []
+        if kind == "can_status":
+            self.can_trace.on_status(event["state"], event["networks"])
+            return [{"type": "can_status", "stream_seq": self.next_stream_seq(),
+                     "run_id": self.id, "can": self.can_trace.summary()}]
+        if kind == "can_batch":
+            if self.can_trace.add_batch(event["networks"], event["frames"]):
+                return [{"type": "can_status", "stream_seq": self.next_stream_seq(),
+                         "run_id": self.id, "can": self.can_trace.summary()}]
+            return []
+        if kind == "can_dropped":
+            self.can_trace.add_dropped(event.get("queue", {}), event.get("stream", {}), event.get("untimed", {}))
             return []
         out = self._apply(event, size)
         sseq = self.next_stream_seq()
@@ -652,6 +672,7 @@ class Session:
         self.launcher_running = False
         self.launcher_process_alive = bool(launcher_alive)
         self.ended_at = now_iso()
+        self.can_trace.end()
         return out + [self.message(allowed=self.allowed(facts, execution_status))]
 
     @staticmethod
@@ -693,6 +714,7 @@ class Session:
             "scenario": self.scenario_summary(),
             "timeline_url": self.timeline_url,
             "intent": _copy_intent(self.intent),
+            "can": self.can_trace.summary(),
             **self.check_timing,
         }
         if variables:

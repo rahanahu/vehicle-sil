@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
+from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
 from .contracts import PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
@@ -119,12 +120,14 @@ class RunManager:
         limits: Limits | None = None,
         variables: bool = True,
         variable_limits: VariableLimits | None = None,
+        can_limits: CanLimits | None = None,
         source: Callable[[str, str], Source] | None = None,
         save: bool = True,
         command_changes_allowed: bool = False,
         auth: bool = True,
         hub: Hub | None = None,
         on_variables_changed: Callable[[], None] = _noop,
+        on_can_activity: Callable[[], None] = _noop,
     ):
         self.instance = instance
         self.launcher = launcher
@@ -136,6 +139,7 @@ class RunManager:
         self._limits = limits or Limits()
         self._variables_enabled = variables
         self._variable_limits = variable_limits or VariableLimits()
+        self._can_limits = can_limits or CAN_LIMITS
         self._source = source
         self._save = save
         self._command_changes_allowed = command_changes_allowed
@@ -159,6 +163,7 @@ class RunManager:
         self._library_lock = asyncio.Lock()
         self._hub: Hub = hub if hub is not None else Hub(lambda *_: [], next_stream_seq=self.next_stream_seq)
         self._on_variables_changed = on_variables_changed
+        self._on_can_activity = on_can_activity
         self.runtime: LauncherRuntime = runtime or ServeRuntime(
             self.launcher, cwd=configs.root.root,
             participant_start_timeout_ms=participant_start_timeout_ms,
@@ -172,10 +177,19 @@ class RunManager:
         )
         self.runtime.sync_launcher()
 
-    def bind_hub(self, hub: Hub, on_variables_changed: Callable[[], None]) -> None:
-        """Connects the WebSocket gateway's Hub and watch wakeup callback."""
+    def bind_hub(
+        self,
+        hub: Hub,
+        on_variables_changed: Callable[[], None],
+        on_can_activity: Callable[[], None] = _noop,
+    ) -> None:
+        """Connects the WebSocket gateway's Hub and watch wakeup callbacks."""
         self._hub = hub
         self._on_variables_changed = on_variables_changed
+        self._on_can_activity = on_can_activity
+
+    def _wake_can(self) -> None:
+        self._on_can_activity()
 
     @property
     def session(self) -> Session | None:
@@ -258,6 +272,7 @@ class RunManager:
             limits=self._limits,
             check_timeout_s=self._check_timeout_s,
             variable_limits=self._variable_limits,
+            can_limits=self._can_limits,
         )
 
     def get_session_payload(self) -> str:
@@ -471,7 +486,8 @@ class RunManager:
             f"{self.instance}-{self._next_session_id}", r.config.relative, r.disable, r.intent.get("speed"),
             r.intent.get("start_paused", False), limits=self._limits, launcher_pid=handle.pid,
             launcher_mode=handle.mode, scenario=r.scenario, manual=r.manual, staged=handle.waits_for_check,
-            intent=session_intent,
+            intent=session_intent, can_limits=self._can_limits,
+            can_live_supported=CAN_LIVE_FEATURE in self.launcher.features,
         )
         session.next_stream_seq = self.next_stream_seq
         variables = Variables(
@@ -554,6 +570,7 @@ class RunManager:
         # Step 1: initial session (clean pre-event summary + allowed) followed by variables.
         self._hub.broadcast([self.session_message(session)])
         self._tell_variables([run.variables.message()])
+        self._on_can_activity()
         if staged is not None:
             if staged.omitted_problems:
                 session.problems_omitted += staged.omitted_problems
@@ -801,10 +818,13 @@ class RunManager:
                 )
             else:
                 cleaned = event
+            ev_kind = cleaned.get("event") if isinstance(cleaned, dict) else None
             if session.silent_s is not None:
                 messages = session.feed_event(cleaned, size, allowed=self.allowed(session))
             else:
                 messages = session.feed_event(cleaned, size)
+            if ev_kind in ("can_batch", "can_dropped", "can_status") and not session.staged:
+                self._on_can_activity()
             if not messages or self._dispatch_messages(session, messages, run):
                 return
             error_msg = "a message for the screens could not be made of it"

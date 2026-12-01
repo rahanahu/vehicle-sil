@@ -1,6 +1,7 @@
 // Pure functions that build the state of a session (one run of the launcher) from the server's summary and the
 // launcher's events. The session copy (SessionFeed in session.ts) uses them; users read the result as readable values.
 import {
+  CanSummary,
   CheckResult,
   CheckScenarioParam,
   CONTROL_EVENT,
@@ -364,6 +365,8 @@ export interface SessionView {
   timelineUrl: string | null;
   /** Root-relative run intent suitable for re-running this session. */
   intent: SessionIntent;
+  /** Live CAN trace summary for this session (null if absent from the summary). */
+  can: CanSummary | null;
 }
 
 /** Where the run stands now (used by the status bar and the result display). */
@@ -474,6 +477,7 @@ export function sessionFromSummary(summary: SessionSummary): SessionView {
     scenario: null,
     timelineUrl: null,
     intent: summary.intent,
+    can: summary.can ?? null,
   };
   return applySummary(blank, summary);
 }
@@ -629,6 +633,7 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
     check,
     scenario,
     timelineUrl,
+    can: summary.can ?? session.can,
     // Whether a participant is required or left out is in the check result (as is the order, that of the configuration
     // file). If there is a result, how it ended (stopped or not) comes from the result too
     participants: withResult(

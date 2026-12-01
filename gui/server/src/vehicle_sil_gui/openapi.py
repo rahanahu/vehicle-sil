@@ -4,8 +4,8 @@ Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from 
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
 
   - `build/gui-protocol/openapi.yaml`                        (all 17 `/api/*` HTTP endpoints)
-  - `build/gui-protocol/schemas/ws-server.schema.json`       (all 13 server -> client WebSocket frames)
-  - `build/gui-protocol/schemas/ws-client.schema.json`       (all 3 client -> server WebSocket frames)
+  - `build/gui-protocol/schemas/ws-server.schema.json`       (all 15 server -> client WebSocket frames)
+  - `build/gui-protocol/schemas/ws-client.schema.json`       (all 5 client -> server WebSocket frames)
   - `build/gui-protocol/schemas/ws-command-event.schema.json` (asynchronous WebSocket `command` event)
   - `build/gui-protocol/schemas/cli-json.schema.json`        (`vehicle-sil-gui --json` readiness message)
 
@@ -59,7 +59,7 @@ API_DESCRIPTION = (
     "OpenAPI 3.1.0 schema covering all 17 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
-    "`stream_seq <= hello.stream_seq`, `values`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
+    "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
     "asynchronous WebSocket execution, and required `{instance, run_id}` targeting on `POST /api/stop-session`, "
     "`POST /api/time`, and `POST /api/write`). "
     "Companion Draft 2020-12 schemas live under `schemas/` beside this document "
@@ -344,31 +344,31 @@ def build_openapi_document() -> dict[str, Any]:
 
 
 def build_ws_server_schema() -> dict[str, Any]:
-    """Draft 2020-12 JSON Schema covering all 13 server -> client WebSocket frames."""
+    """Draft 2020-12 JSON Schema covering all 15 server -> client WebSocket frames."""
     raw = WS_SERVER_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
         "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v5)",
         "description": (
-            "Draft 2020-12 JSON Schema for all 13 server-to-client WebSocket frames on `/ws` (Protocol v5). "
+            "Draft 2020-12 JSON Schema for all 15 server-to-client WebSocket frames on `/ws` (Protocol v5). "
             "Behavioral invariants documented in `gui/protocol/README.md`: `hello.stream_seq` is the stream head; "
             "replayed log events carry `stream_seq <= hello.stream_seq`; live frames after `synced` have strictly "
-            "increasing `stream_seq`; `values`, `dropped`, and `resync` never carry `stream_seq`; `hello.session` "
-            "includes `variables` while `session` frames omit `variables`."
+            "increasing `stream_seq`; `values`, `can_frames`, `dropped`, and `resync` never carry `stream_seq`; "
+            "`hello.session` includes `variables` while `session` frames omit `variables`."
         ),
         **raw,
     })
 
 
 def build_ws_client_schema() -> dict[str, Any]:
-    """Draft 2020-12 JSON Schema covering all 3 client -> server WebSocket frames."""
+    """Draft 2020-12 JSON Schema covering all 5 client -> server WebSocket frames."""
     raw = WS_CLIENT_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
         "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v5)",
         "description": (
-            "Draft 2020-12 JSON Schema for all 3 client-to-server WebSocket frames on `/ws` (`auth`, `watch`, "
-            "`unwatch`) in GUI protocol 5 (`vehicle_sil_gui: 5`)."
+            "Draft 2020-12 JSON Schema for all 5 client-to-server WebSocket frames on `/ws` (`auth`, `watch`, "
+            "`unwatch`, `watch_can`, `unwatch_can`) in GUI protocol 5 (`vehicle_sil_gui: 5`)."
         ),
         **raw,
     })
