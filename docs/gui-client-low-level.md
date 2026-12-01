@@ -2,7 +2,7 @@
 
 [日本語](ja/gui-client-low-level.md)
 
-Low-level reference for `@vehicle-sil/gui-client`: `createClient()`, `GuiClient`, the full public API surface, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the 12 custom elements (`@vehicle-sil/gui-client/elements`) across all 5 frameworks, start with [gui/client/README.md](../gui/client/README.md).
+Low-level reference for `@vehicle-sil/gui-client`: `createClient()`, `GuiClient`, the full public API surface, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the 16 custom elements (`@vehicle-sil/gui-client/elements`) across all 5 frameworks, start with [gui/client/README.md](../gui/client/README.md).
 
 The front door (`connect()` / `createFront()`) is built directly on `createClient()` and exposes the same instance as `front.low`. Use this low-level API when you need direct access to raw events, logs, findings, participant state, multi-variable atomic `enqueue()` / `write()`, or `variables.bind()`.
 
@@ -21,8 +21,8 @@ The front door (`connect()` / `createFront()`) is built directly on `createClien
 | Entry point | Name | Contents |
 | --- | --- | --- |
 | `src/index.ts` | `@vehicle-sil/gui-client` | The public API ([Public API](#public-api) below). This entry point and `./elements` are kept compatible |
-| `src/elements/index.ts` (`dist/elements.js`, which imports `dist/index.js`) | `@vehicle-sil/gui-client/elements` | The 12 `vsil-*` custom elements, `pageIntent`, `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM; the main entry does not import it |
-| `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element and its types ("Putting a timeline on your own screen" in [docs/gui.md](gui.md#putting-a-timeline-on-your-own-screen)) |
+| `src/elements/index.ts` (`dist/elements.js`, which imports `dist/index.js`) | `@vehicle-sil/gui-client/elements` | The 16 `vsil-*` custom elements, `pageIntent` (including `reset()`), `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM; the main entry does not import it |
+| `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui.md](gui.md#putting-a-timeline-on-your-own-screen)) |
 | `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
 | `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
 | `types/frameworks/svelte.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
@@ -49,19 +49,19 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 | Kind | Name |
 | --- | --- |
-| Function | `connect(options?)`, `createFront(options)`, `watch(source, fn)`, `until(source, test, options?)` |
+| Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (alias of `ClientOptions`), `UntilOptions` (`timeoutMs`, `signal`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus`, `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun`, `FrontTime`, `FrontVariable`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView`, `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus`, `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
 
 | Kind | Name |
 | --- | --- |
-| Function | `takeToken(place)` |
+| Function | `parseServerUrl(url)`, `takeToken(place)` |
 | Type | `TokenPlace` |
 | Constant | `TOKEN_STORAGE_KEY` |
 
-In the browser, call `takeToken(window)`. It reads `#token=` from the URL, removes it from the URL via `history.replaceState`, and stores it in `sessionStorage`. If the URL has no token, it returns the one in `sessionStorage`; if neither has one, it returns `null`. When connecting to a server started with `--no-auth`, `token` may be omitted or `null` (against a server with token authentication enabled, HTTP requests reject with 401 and WebSocket sets `rejected`).
+`parseServerUrl(url)` splits a GUI server URL string or `URL` (`http://127.0.0.1:<port>/#token=<...>`) into `{ baseUrl, token }` (`token` is `null` when `#token=` is absent or empty) and throws `ActionError('invalid-argument', ..., 'refused')` without echoing the fragment or token if malformed. In the browser, call `takeToken(window)`. It reads `#token=` from the URL, removes it from the URL via `history.replaceState`, and stores it in `sessionStorage`. If the URL has no token, it returns the one in `sessionStorage`; if neither has one, it returns `null`. When connecting to a server started with `--no-auth`, `token` may be omitted or `null` (against a server with token authentication enabled, HTTP requests reject with 401 and WebSocket sets `rejected`).
 
 ### Connection (read-only)
 
@@ -172,22 +172,26 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 | The launcher's keys and traffic | `FromLauncher`, `LauncherFields`, `RunTraffic`, `TrafficNetwork`, `TrafficParticipant`, `TrafficUnplaced`, `ParticipantRole`, `OutsideState` |
 | `SessionView.scenario` of the session copy | `ScenarioView` |
 
-### Live waveforms and variable editing
+### Live waveforms, variable editing, scenario helpers, and panels
 
-`createWaveforms` returns live histories in selection order. Signals shared by two selections keep their history, and a new run clears the histories. It keeps up to 600 points per signal by default. The screen draws the points and handles cross-tab synchronization.
+| Kind | Name |
+| --- | --- |
+| Function | `createWaveforms(clientOrFront, options?)`, `createVariableEditor(front, ref, options?)` |
+| Function (scenario helpers) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord` |
+| Type | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `CaseOption`, `ParamControlKind`, `ParamProvenance`, `ParamRow`, `SelectionGuidance`, `DashboardPanelProps` |
 
-`createVariableEditor` exposes the variable definition, display value, and write outcome in `state`. It validates numeric, Boolean, and enum edits against the definition. After a Boolean edit is applied, it waits for readback for up to 500 ms before accepting another edit. Set visibility to subscribe to values, and call `close()` on both parts when done.
+`createWaveforms` accepts either a `Front` or a `GuiClient` and returns live histories in selection order; `setSignals()` accepts `"ECU.variable"` strings or `VariableRef` objects. Signals shared by two selections keep their history, and a new run clears the histories. It keeps up to 600 points per signal by default. The screen draws the points and handles cross-tab synchronization.
+
+`createVariableEditor(front, ref, options?)` accepts `"ECU.variable"` or `VariableRef` and optional `VariableEditorOptions` (`{ periodMs?, visible? }`, defaulting `visible` to `false`), exposing the variable definition, display value, and write outcome in `state`. It validates numeric, Boolean, and enum edits against the definition. After a Boolean edit is applied, it waits for readback for up to 500 ms before accepting another edit. Set visibility (`visible: true` or `setVisible(true)`) to subscribe to values, and call `close()` on both parts when done.
 
 ```ts
 import { connect, createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client';
 
 const front = await connect();
-const ref = { peer: 'Engine', name: 'engine.throttle' };
-const waves = createWaveforms(front.low, { periodMs: 20 });
-waves.setSignals([ref]);
-const editor = createVariableEditor(front, ref);
-editor.setVisible(true);
-// Render waves.series and editor.state. Call editor.write(value) on commit.
+const waves = createWaveforms(front, { periodMs: 20 });
+waves.setSignals(['Engine.engine.throttle']);
+const editor = createVariableEditor(front, 'Engine.engine.throttle', { periodMs: 20, visible: true });
+// Render waves.series and editor.state. Call editor.write(value) on commit, and close() when done.
 ```
 
 ## Basic usage
@@ -592,7 +596,7 @@ The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.
 
 | To find | Document |
 | --- | --- |
-| Onboarding, `connect()` front door, recipes, 12 custom elements, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
+| Onboarding, `connect()` front door, recipes, 16 custom elements, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
 | Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui.md](gui.md#build-your-own-screen) |
 | How to build your own screen and have the GUI server serve it | [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | The server API (HTTP and WebSocket shapes, versioning and compatibility rules, authentication) | [gui/protocol/README.md](../gui/protocol/README.md) |

@@ -194,7 +194,7 @@ There are 3 ways to add your own code to the GUI. They differ in what stays of t
 
 | Way | When to use it | What you write | What your code gets | The sample screens | Where to start |
 |---|---|---|---|---|---|
-| Custom panel | You add a part for your ECU to the sample screens, for example when several teams each bring parts for their own ECUs. | An ES module that defines a custom element, in `panels/` next to the configuration file and listed in the dashboard file. | The properties `client` (a connected `GuiClient`), `options` and `variables` of its dashboard item. | They stay, and the panel appears on the Variables screen. | "[Custom panels](#custom-panels)" |
+| Custom panel | You add a part for your ECU to the sample screens, for example when several teams each bring parts for their own ECUs. | An ES module that defines a custom element, in `panels/` next to the configuration file and listed in the dashboard file. | The properties `front` (a connected `Front`), `client` (the underlying `GuiClient`), `options` and `variables` of its dashboard item (`DashboardPanelProps`). | They stay, and the panel appears on the Variables screen. | "[Custom panels](#custom-panels)" |
 | Your own screen (`--web`) | You replace the whole screen with one of your own. | Static files: HTML with the parts of the client library, a script if you need one, in any framework. | The whole page, opened from the GUI server's origin with the token in its URL. | They are replaced: the Run screen, time control and the Variables screen are gone unless your screen has them. | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | A tool without a screen | You drive tests or record from a program. | A program that uses the client library or the server API. | The URL that the server printed, with the token (pass it in an environment variable). | They stay, and the tool uses the same GUI server alongside them. | "[Use from tools without a screen](#use-from-tools-without-a-screen)" |
 
@@ -1061,11 +1061,13 @@ The screen loads all the modules in `panels:`, then creates an element with the 
 
 | Property | Contents |
 |---|---|
-| `client` | The client library's `GuiClient` ([gui/client/README.md](../gui/client/README.md)) |
+| `front` | The client library's high-level `Front` (`status`, `clock`, `controls`, `variable()`, `timeline()`, etc.; [gui/client/README.md](../gui/client/README.md)) |
+| `client` | The client library's low-level `GuiClient` ([docs/gui-client-low-level.md](gui-client-low-level.md)) |
 | `options` | The item's `options` (a plain object) |
 | `variables` | The item's `variables` (`[{peer, name}]`) |
 
-- The panel can use `client` without importing anything itself. Read values with `client.variables.watch(...)` and write with `client.variables.write(...)`.
+- TypeScript custom panels can import `type { DashboardPanelProps } from '@vehicle-sil/gui-client'` to type `{ client, front, options, variables }`.
+- The panel can use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) without importing anything itself.
 - When the element leaves the page (the screen changed, the section was collapsed, the filter hid it), `close()` the watch in `disconnectedCallback`.
 - If a module cannot be loaded, no element named in `panel:` is defined, or the element cannot be created, the reason appears in that place (the other widgets are drawn).
 - If a panel of the same name from another configuration file was loaded earlier, this file's module fails to define it, and the earlier definition is used. A notice appears in that place in that case too (reload the page to draw it with this file's modules).
@@ -1281,11 +1283,11 @@ The meanings of `condition.kind` are below. For the meanings of the values of `b
 - A write that got no answer is never resent automatically.
 - For a chart of a variable over time, create it with `{ history: 600 }`: `history()` returns the points (`sampleMs`, `value`), oldest first, and you draw them with the chart code of your choice. The library keeps the points; the limits are in "History" in [docs/gui-client-low-level.md](gui-client-low-level.md#history). No part draws a chart of live values; `<vsil-timeline>` shows the values of a run's scenario after the run.
 - On a screen with many widgets, create them with `{ visible: false }` and call `setVisible()`, so that only the visible widgets receive values.
-- The parts `<vsil-slider>`, `<vsil-value>` and `<vsil-write>` cover the common widgets, and are built on this API (`gui/client/src/elements/variable-parts.ts` is the working model). Use `bind` for one the parts do not have (a switch, a number field, a choice). The widgets of the sample screens (Angular) also use it, turned into signals (see "[Add a widget](#add-a-widget)").
+- The parts `<vsil-value>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>` cover the common widgets, and are built on this API (`gui/client/src/elements/variable-parts.ts` is the working model). Use `bind` for a custom widget the parts do not have (such as a live chart or a multi-variable widget). The widgets of the sample screens (Angular) also use it, turned into signals (see "[Add a widget](#add-a-widget)").
 
 ### Styling parts and subscribing to write events
 
-`<vsil-slider>` and `<vsil-write>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
+`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
 
 ```js
 // Subscribe directly on a part or on a parent container (both events bubble and are composed).
@@ -1344,10 +1346,10 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 |---|---|
 | A screen that the GUI server serves (`--web`, custom panels) | `timeline/vehicle-sil-timeline.js` of the server (served without the token, as the screen's files) |
 | Prebuilt tools | `client/vehicle-sil-timeline.js`, with its types `client/vehicle-sil-timeline.d.ts` |
-| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; it defines the element and exports nothing) |
+| The npm package of the client library | `import '@vehicle-sil/gui-client/timeline'` (an ES module with its types; defines `<vehicle-sil-timeline>` when a DOM is present and exports headless analysis helpers `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` plus element, event, and model types) |
 | Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
-- The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library). Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it sets `src` and `hidden` of the element from `client.timelineUrl` and leaves the other attributes to you.
+- The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timelineUrl` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
 - Token: the element sends its `token` property, else the token that the GUI's screens keep in the tab (`takeToken` of the library keeps it there), with `Authorization: Bearer`. Without a token the server answers 401, and the element says so.
 - `src` must be on the page's own server (the same origin). The element does not follow a redirect, so that the token and the headers do not go to another address: it says that the address redirected. For a file from elsewhere, fetch it yourself and give it to `data`.
 - The element works even under a CSP that allows no inline style (`style-src 'self'`; the GUI server's is less strict): its CSS is a constructable style sheet, not a `<style>` element.
@@ -1368,7 +1370,7 @@ Every option below can be changed after the element is on the page. The element 
 | | `data` | object or string | `null` | The file itself (its parsed JSON or its text). While it is not `null`, it is shown instead of `src` |
 | | `token` | string | The GUI's token of the tab | The token sent with `src`. A property only, so that it stays out of the page's markup |
 | | `headers` | object | `null` | More request headers sent with `src` (string values), for a file behind your own server |
-| `lang` | `lang` | `en`, `ja` or a language of `messages` | The browser's language, else `en` | The language of the texts |
+| `lang` | `lang` | `'en'`, `'ja'`, or a language in `messages` | The browser's language, else `'en'` | The language of the texts (attribute and JS property) |
 | | `messages` | object | `null` | Texts to add or change: `{ <language>: { <key>: <text or function> } }`, with the keys of `VehicleSilTimeline.MESSAGES.en` (on `globalThis` once the script is loaded; the source is `gui/timeline/src/messages.ts`). A language here can be named in `lang`. A key it lacks comes in English |
 | `cursor` | `cursor` | number (ms) | none | The cursor time |
 | `step` | `step` | number | none | The chosen step (its `index`): marked on the chart and in the table, and shown |
@@ -1376,7 +1378,7 @@ Every option below can be changed after the element is on the page. The element 
 | `variables` | `variables` | Names separated by commas or spaces; an array of strings | All | The lanes to draw, in this order: a variable name, or a prefix ending in `*`. Without it, the inputs of the scenario come first, then the others |
 | | `labels` | object | `null` | A label for a variable, by its name, shown in its lane above the name |
 | `hide` | `hide` | Words separated by spaces (or commas) | none | The parts to leave out: `header`, `summary`, `toolbar`, `help`, `steps` (the lane of the steps), `events` (the ECU events strip and drawer), `can` (the CAN frames drawer), `readout`, `legend`, `tables` |
-| `compact` | `compact` | boolean (the attribute is present) | off | Narrower lane heads, lower number lanes and smaller text, for a small box |
+| `compact` | `compact` | boolean (presence enables; `compact="false"` disables and removes the attribute) | off | Narrower lane heads, lower number lanes and smaller text, for a small box |
 | `theme` | `theme` | `light`, `dark`, `auto` | `auto` | The colours. `auto` takes the `color-scheme` of the page around the element: with `light dark` (as the sample screens and the timeline page declare), the browser's light or dark setting; where the page declares none, light |
 
 The getters of `cursor`, `step`, `from` and `to` return what the element shows now, also after the user has changed it. The methods are `reload()` (loads `src` again), `jumpToFailure(options?)` (jumps to the failure timestamp, pins the cursor, selects the failed step, preserves current zoom span by default when zoomed in, or frames an explicit `leadMs` / `trailMs` window around failure without writing sticky `from`/`to`), `focusStep(index, options?)` (focuses a 1-based step index, pins the cursor to its virtual timestamp, and preserves the viewport when `{ preserveZoom: true }`), `resetView()` (shows the whole run), `pan(fraction)` (shifts the view horizontally by a fraction of its span), `zoomOut()` (widens the view around its midpoint), `pinCursor(atMs)` (clamps and pins the cursor at `atMs`, panning into view if needed, and emits `cursorchange`), and `unpinCursor()` (clears a pinned cursor and any `Δt` reference). When `variables` is set, the element hides its built-in participant checkboxes so host-managed filters never conflict.
@@ -1633,7 +1635,7 @@ If the launcher has a Control Server, the screen end-to-end tests also check tha
 |---|---|
 | [external-api.md](external-api.md) | Tag-pinned index of external API specs, OpenAPI/JSON Schemas, manuals, and runnable examples |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 12 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 16 parts, 5 frameworks) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [gui/web/README.md](../gui/web/README.md) | Developing the sample screens |
