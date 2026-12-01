@@ -521,6 +521,18 @@ export class RunPage {
   protected readonly canSummary = computed(
     () => this.canMonitor.summary() ?? this.session()?.can ?? null,
   );
+  protected readonly canOffReason = computed<'no-can-networks' | 'unsupported' | null>(() => {
+    const can = this.canSummary();
+    if (!can || can.state !== 'off') return null;
+    if (can.reason === 'unsupported') return 'unsupported';
+    if (
+      (can.reason === 'no-can-networks' || can.reason === 'no_can_networks') &&
+      (this.running() || this.selected() === this.session()?.file)
+    ) {
+      return 'no-can-networks';
+    }
+    return null;
+  });
   protected readonly showCanChip = computed(() => {
     const can = this.canSummary();
     if (can && can.state !== 'off') return true;

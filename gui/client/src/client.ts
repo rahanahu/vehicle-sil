@@ -367,7 +367,7 @@ export function buildClient(options: ClientOptions): ClientParts {
         ...feed?.resumeFields(),
       },
     ],
-    afterGreeting: () => [...(variablesFeed?.resume() ?? []), ...(canFeed?.resume() ?? [])],
+    afterGreeting: () => [...(variablesFeed?.resume() ?? [])],
     ...(options.batchMs !== undefined ? { batchMs: options.batchMs } : {}),
     onError,
   });

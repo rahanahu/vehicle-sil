@@ -90,6 +90,7 @@ class WsUnwatchMessage(BaseModel):
 
 class WatchCanPayload(_OmitOnlyMixin):
     model_config = ConfigDict(extra="ignore", strict=True)
+    run_id: NonEmptyStr | None = None
     after_seq: OmitNonNegInt = None
     period_ms: OmitPosInt = None
 

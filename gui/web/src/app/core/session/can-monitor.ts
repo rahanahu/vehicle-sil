@@ -19,7 +19,6 @@ export class CanMonitor {
   private readonly destroyRef = inject(DestroyRef);
 
   private readonly liveSnapshot = signal<CanSnapshot>(this.client.state());
-  private readonly frozenFrames = signal<readonly CanFrame[] | null>(null);
   private readonly pausedAtSeq = signal(0);
 
   /** クライアントが保持している最新のライブ CAN スナップショット。 */
@@ -32,6 +31,12 @@ export class CanMonitor {
   readonly summary = computed(() => this.liveSnapshot().summary);
   /** `watch()` が有効か。 */
   readonly watching = computed(() => this.liveSnapshot().watching);
+
+  /** 一時停止中に固定表示するフレーム列。実行が切り替わったら即座に解放（null）する。 */
+  private readonly frozenFrames = linkedSignal<string | null, readonly CanFrame[] | null>({
+    source: this.runId,
+    computation: () => null,
+  });
 
   /** UI 表示の追従を一時停止しているか。実行が切り替わったら追従（false）に戻る。 */
   private readonly pausedState = linkedSignal<string | null, boolean>({

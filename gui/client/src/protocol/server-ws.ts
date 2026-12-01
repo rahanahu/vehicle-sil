@@ -293,6 +293,7 @@ export type CanFrameTuple = readonly [
 export type WatchCanMessage =
   | {
       type: 'watch_can';
+      run_id?: string | null;
       after_seq?: number;
       period_ms?: number;
     }

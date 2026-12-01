@@ -335,12 +335,10 @@ class Session:
             return []
         if kind == "can_status":
             self.can_trace.on_status(event["state"], event["networks"])
-            return [{"type": "can_status", "stream_seq": self.next_stream_seq(),
-                     "run_id": self.id, "can": self.can_trace.summary()}]
+            return [{"type": "can_status", "run_id": self.id, "can": self.can_trace.summary()}]
         if kind == "can_batch":
             if self.can_trace.add_batch(event["networks"], event["frames"]):
-                return [{"type": "can_status", "stream_seq": self.next_stream_seq(),
-                         "run_id": self.id, "can": self.can_trace.summary()}]
+                return [{"type": "can_status", "run_id": self.id, "can": self.can_trace.summary()}]
             return []
         if kind == "can_dropped":
             self.can_trace.add_dropped(event.get("queue", {}), event.get("stream", {}), event.get("untimed", {}))

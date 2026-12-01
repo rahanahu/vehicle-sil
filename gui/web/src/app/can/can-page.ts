@@ -111,7 +111,8 @@ export function formatTimeMs(value: number | null): string {
 
 export function formatDeltaMs(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—';
-  return `+${value.toFixed(3)}`;
+  const sign = value < 0 ? '-' : '+';
+  return `${sign}${Math.abs(value).toFixed(3)}`;
 }
 
 /** 欠落カウントの内訳 1 項目。 */
@@ -356,6 +357,7 @@ export class CanPage {
     return frame ? formatAsciiPreview(frame.dataHex) : '';
   });
 
+  protected readonly defaultRenderWindow = DEFAULT_RENDER_WINDOW;
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
 

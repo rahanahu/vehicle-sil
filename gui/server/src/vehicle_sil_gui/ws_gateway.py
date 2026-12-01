@@ -302,11 +302,13 @@ class WsGateway:
             if watch is not None:
                 self._unwatch(watch)
         elif message["type"] == "watch_can":
-            after_seq, period_s = check_can_watch(message, self._can_limits)
+            after_seq, period_s, req_run_id = check_can_watch(message, self._can_limits)
             if connection.can_watch is not None:
                 self._unwatch_can(connection.can_watch)
             client = connection.client
             run_id = self._runs.session.id if self._runs.session is not None else None
+            if req_run_id is not None and req_run_id != run_id:
+                after_seq = 0
             can_watch = CanWatch(
                 run_id=run_id,
                 sent_seq=after_seq,

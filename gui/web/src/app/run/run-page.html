@@ -103,6 +103,10 @@
             <ng-container i18n>CAN 記録中</ng-container>
           } @else if (can.state === 'waiting') {
             <ng-container i18n>CAN 待機中</ng-container>
+          } @else if (canOffReason() === 'no-can-networks') {
+            <ng-container i18n>CAN ネットワークなし</ng-container>
+          } @else if (canOffReason() === 'unsupported') {
+            <ng-container i18n>ライブ CAN 非対応</ng-container>
           } @else {
             <ng-container i18n>CAN 記録が有効</ng-container>
           }

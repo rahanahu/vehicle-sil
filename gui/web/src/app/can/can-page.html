@@ -84,6 +84,10 @@
     <p class="banner warn" role="status" data-testid="can-banner-disconnected" i18n>
       サーバーとの接続が切れています。表示中のフレームは古い可能性があります。
     </p>
+  } @else if (server.connectionState() === 'connecting') {
+    <p class="banner info" role="status" data-testid="can-banner-connecting" i18n>
+      サーバーへ接続しています…
+    </p>
   } @else {
     @switch (visibility()) {
       @case ('unattached') {
@@ -358,7 +362,9 @@
             さらに表示
           </button>
         </span>
-      } @else if (renderWindow() > 300 && filteredFrames().length > 300) {
+      } @else if (
+        renderWindow() > defaultRenderWindow && filteredFrames().length > defaultRenderWindow
+      ) {
         <button
           matButton
           type="button"
@@ -366,7 +372,7 @@
           (click)="resetRenderWindow()"
           i18n
         >
-          最新 300 件に戻す
+          最新 {{ defaultRenderWindow }} 件に戻す
         </button>
       }
     </div>
