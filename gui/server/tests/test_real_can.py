@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from conftest import Client, gui_server, is_ended, run_async, scaled
-from real_configs import examples_dir, executables, usable
+from real_configs import dual_bus_peer_executable, examples_dir, executables, usable, write
 
 LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
 EXAMPLES = examples_dir(LAUNCHER)
@@ -126,6 +126,95 @@ def test_real_live_can_stream_observes_unmodified_standard_silkit_participant(tm
         assert can_summary["state"] == "ended"
         assert can_summary["total_frames"] == len(seen_frames)
         assert can_summary["dropped"]["total"] == 0
+
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        run_async(talk, gui)
+
+
+def test_real_dual_bus_standard_silkit_peer_same_id(tmp_path: Path) -> None:
+    """Acceptance 1: unmodified standard SIL Kit peer with same CAN ID differs cleanly across two virtual buses."""
+    assert LAUNCHER is not None and EXAMPLES is not None
+    if dual_bus_peer_executable(EXAMPLES) is None:
+        pytest.skip("no standard_silkit_dual_bus_peer executable built next to launcher")
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.send({"type": "watch_can", "after_seq": 0, "period_ms": 50})
+        st, body = await c.post(
+            "api/run",
+            {"file": "dual_bus_can.yaml", "stop_at_ms": 800, "speed": "max", "record_can": True},
+        )
+        assert st == 200, body
+        run_id = body["run_id"]
+
+        seen_frames: list[list] = []
+        seen_networks: list[str] = []
+        seen_ended = False
+        expected_total: int | None = None
+        session_ended = False
+
+        def handle_msg(msg: dict) -> bool:
+            nonlocal seen_networks, seen_ended, expected_total, session_ended
+            mtype = msg.get("type")
+            if mtype == "can_status" and msg.get("run_id") == run_id:
+                if msg["can"]["state"] == "ended":
+                    seen_ended = True
+                    expected_total = msg["can"]["total_frames"]
+            elif mtype == "can_frames" and msg.get("run_id") == run_id:
+                seen_networks = msg["networks"]
+                seen_frames.extend(msg["frames"])
+                assert msg["client_dropped"] == 0
+                assert msg["dropped"]["total"] == 0
+            elif is_ended(msg):
+                session_ended = True
+                if expected_total is None and isinstance(msg.get("session"), dict):
+                    can_info = msg["session"].get("can")
+                    if isinstance(can_info, dict) and isinstance(can_info.get("total_frames"), int):
+                        expected_total = can_info["total_frames"]
+            return (
+                session_ended
+                and seen_ended
+                and expected_total is not None
+                and len(seen_frames) >= expected_total
+            )
+
+        await ws.until(handle_msg, timeout=RUN_TIMEOUT_S)
+        await ws.send({"type": "unwatch_can"})
+        await ws.close()
+
+        assert seen_networks == ["CAN_A", "CAN_B"]
+        net_a = seen_networks.index("CAN_A")
+        net_b = seen_networks.index("CAN_B")
+
+        can_a_200 = [f for f in seen_frames if f[2] == net_a and f[3] == 0x200 and (f[4] & 1) == 0]
+        can_b_200 = [f for f in seen_frames if f[2] == net_b and f[3] == 0x200 and (f[4] & 1) == 0]
+        can_b_201 = [f for f in seen_frames if f[2] == net_b and f[3] == 0x201 and (f[4] & 1) == 0]
+
+        # CAN_A 0x200: steady 50 ms period and constant 10 20 30 40 payload through 800 ms.
+        assert len(can_a_200) >= 15
+        assert all(f[6].upper() == "10203040" for f in can_a_200)
+        assert all(b[1] - a[1] == pytest.approx(50.0) for a, b in zip(can_a_200, can_a_200[1:]))
+
+        # CAN_B 0x200: 50 ms constant before 150 ms, then 20 ms with byte 2 incrementing and bytes 0,1,3 fixed.
+        pre_change = [f for f in can_b_200 if f[1] < 150.0]
+        post_change = [f for f in can_b_200 if f[1] >= 150.0]
+        assert len(pre_change) == 3
+        assert all(f[6].upper() == "10203040" for f in pre_change)
+        assert len(post_change) >= 30
+        assert all(b[1] - a[1] == pytest.approx(20.0) for a, b in zip(post_change, post_change[1:]))
+        for prev, curr in zip(post_change, post_change[1:]):
+            p_bytes = [prev[6][i : i + 2].upper() for i in range(0, 8, 2)]
+            c_bytes = [curr[6][i : i + 2].upper() for i in range(0, 8, 2)]
+            assert c_bytes[0] == p_bytes[0] == "10"
+            assert c_bytes[1] == p_bytes[1] == "20"
+            assert c_bytes[3] == p_bytes[3] == "40"
+            assert c_bytes[2] != p_bytes[2]
+
+        # CAN_B 0x201: stops after 100 ms (3 frames at 0, 50, 100 ms).
+        assert len(can_b_201) == 3
+        assert all(f[1] <= 100.0 for f in can_b_201)
 
     with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
         run_async(talk, gui)

@@ -30,6 +30,15 @@ from pathlib import Path
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "ecu_main"  # in the repository
 ENGINE = "engine/vehicle_sil_engine_ecu"
 DASHBOARD = "dashboard/vehicle_sil_dashboard_ecu"
+DUAL_BUS_PEER = "tests/launch/standard_silkit_dual_bus_peer" + (".exe" if os.name == "nt" else "")
+
+
+def dual_bus_peer_executable(examples: Path | None) -> Path | None:
+    """Path to the standalone standard SIL Kit dual-bus peer test binary next to the launcher build."""
+    if not examples:
+        return None
+    candidate = examples.resolve().parent.parent / DUAL_BUS_PEER
+    return candidate if candidate.is_file() else None
 
 
 def examples_dir(launcher: str | None = None) -> Path | None:
@@ -89,6 +98,20 @@ def write(directory: Path, examples: Path) -> list[Path]:
                                 "    expect: { Engine.engine.speed: { ge: 5000 } }\n"
                                 "  - expect: { Engine.engine.speed: 0 }\n",
     }
+    dual_bus_peer = dual_bus_peer_executable(examples)
+    if dual_bus_peer is not None:
+        files["dual_bus_can.yaml"] = (
+            head
+            + "time_step_ms: 10\n"
+            + "networks:\n  - name: CAN_A\n    kind: can\n  - name: CAN_B\n    kind: can\n"
+            + "participants:\n"
+            + "  - name: DualBusPeer\n"
+            + "    describe: false\n"
+            + f"    command: ['{dual_bus_peer.as_posix()}', '--name', '{{name}}', '--registry-uri', '{{registry_uri}}',"
+            + " '--step-ms', '10', '--bus-a', 'CAN_A', '--bus-b', 'CAN_B', '--can-id', '0x200',"
+            + " '--period-a-ms', '50', '--period-b-init-ms', '50', '--period-b-changed-ms', '20',"
+            + " '--change-at-ms', '150', '--stop-id', '0x201', '--stop-after-ms', '100']\n"
+        )
     directory.mkdir(parents=True, exist_ok=True)
     written = []
     for name, text in files.items():

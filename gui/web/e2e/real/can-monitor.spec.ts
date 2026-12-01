@@ -1,4 +1,6 @@
-// 実ランチャー（vehicle_sil_launch）+ 実 ECU（Engine / Dashboard）によるライブ CAN トレース E2E 試験。
+// 実ランチャー（vehicle_sil_launch）+ 実 ECU / 標準 SIL Kit Participant によるライブ CAN トレース E2E 試験。
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { guiToken } from '../support/gui-server';
 import {
@@ -80,4 +82,70 @@ test('streams real J1939 CAN frames live on /can, supports pause-follow and J193
 
   await page.goto(`/can#token=${guiToken()}`);
   await expect(page.getByTestId('can-visibility-badge')).toContainText('終了');
+});
+
+test('Acceptance 1: dual-bus standard SIL Kit peer shows bus-specific byte changes, period shift, and stale ID on Latest Values without scenario', async ({
+  page,
+}) => {
+  await choose(page, 'dual_bus_can.yaml');
+  await page.getByTestId('stop-at-ms').fill('800');
+  await page.getByTestId('record-can').getByRole('checkbox').check();
+  await expect(page.getByTestId('run-can-chip')).toBeVisible();
+
+  await start(page);
+  await page.getByTestId('open-can-monitor').click();
+  await expect(page).toHaveURL(/\/can$/);
+
+  await page.getByTestId('view-latest').click();
+  await expect(page.getByTestId('can-latest-table')).toBeVisible();
+  await expect(page.getByTestId('can-visibility-badge')).toContainText('終了', {
+    timeout: RUN_TIMEOUT,
+  });
+
+  const rows = page.getByTestId('can-latest-row');
+  await expect(rows).toHaveCount(3);
+
+  const rowA200 = rows.filter({ hasText: 'CAN_A' }).filter({ hasText: /0x0*200\b/i });
+  const rowB200 = rows.filter({ hasText: 'CAN_B' }).filter({ hasText: /0x0*200\b/i });
+  const rowB201 = rows.filter({ hasText: 'CAN_B' }).filter({ hasText: /0x0*201\b/i });
+
+  await expect(rowA200).toHaveCount(1);
+  await expect(rowB200).toHaveCount(1);
+  await expect(rowB201).toHaveCount(1);
+
+  // CAN_A 0x200: 変化なし・50 ms 周期・稼働中
+  await expect(rowA200.getByTestId('latest-data').locator('.byte-changed')).toHaveCount(0);
+  await expect(rowA200.getByTestId('latest-data').locator('.byte')).toHaveText([
+    '10',
+    '20',
+    '30',
+    '40',
+  ]);
+  await expect(rowA200.getByTestId('latest-interval')).toHaveText('50.000');
+  await expect(rowA200.getByTestId('latest-status')).toHaveAttribute('data-status', 'active');
+
+  // CAN_B 0x200: byte 2 のみ変化・20 ms 周期・値変化あり
+  const bytesB = rowB200.getByTestId('latest-data').locator('.byte');
+  await expect(bytesB).toHaveCount(4);
+  await expect(bytesB.nth(0)).toHaveText('10');
+  await expect(bytesB.nth(1)).toHaveText('20');
+  await expect(bytesB.nth(3)).toHaveText('40');
+  const changedBytesB = rowB200.getByTestId('latest-data').locator('.byte-changed');
+  await expect(changedBytesB).toHaveCount(1);
+  await expect(bytesB.nth(2)).toHaveAttribute('data-changed', 'true');
+  await expect(rowB200.getByTestId('latest-interval')).toHaveText('20.000');
+  await expect(rowB200.getByTestId('latest-status')).toHaveAttribute('data-status', 'changed');
+
+  // CAN_B 0x201: 100 ms 以降停止 -> 更新途絶（stale）
+  await expect(rowB201.getByTestId('latest-count')).toHaveText('3');
+  await expect(rowB201.getByTestId('latest-status')).toHaveAttribute('data-status', 'stale');
+
+  const shotsDir = process.env['VEHICLE_SIL_GUI_SHOTS'];
+  if (shotsDir) {
+    mkdirSync(shotsDir, { recursive: true });
+    await page.screenshot({
+      path: join(shotsDir, 'acceptance1-dualbus-real.png'),
+      fullPage: true,
+    });
+  }
 });
