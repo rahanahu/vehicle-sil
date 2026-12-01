@@ -674,6 +674,19 @@ In CI, these options are also useful:
 | `--log-dir <dir>` | With `run`, keeps the output of each ECU in files. |
 | `serve [--once]` | Writes the progress as one NDJSON event per line (`vehicle_sil_events: 4`). The `scenario_step` event is emitted when a step starts and when its result is decided. |
 
+### Recording timelines (`--timeline`)
+
+Pass `--timeline <file>` to record a virtual-time JSON trace for the timeline viewer (`timeline.html`), and add `--record*` flags when you need data beyond the variables referenced in the scenario:
+
+| Option(s) | What is recorded | When you need it |
+|---|---|---|
+| `--timeline <file>` (plain, with `--scenario`) | Scenario steps, input `lines[]`, scenario `findings[]`, and `series[]` (`written` + `sampled`) only for variables the scenario writes or watches | Default scenario charts and failure inspection |
+| `--record <participant>.<var>` (repeatable) | Adds `series[]` (`sampled`) for the named variable | Inspecting ECU variables the scenario does not reference (or manual runs without `--scenario`) |
+| `--record-events` | Adds `events[]`: virtual-timestamped `Ecu::log()` / `control::Agent::log()` events (including J1939 address-claim and `ecu.connected` events) | Correlating ECU log messages on virtual time |
+| `--record-can` | Adds `can_frames[]`: virtual-timestamped CAN frames across all `can` networks | Inspecting J1939 or raw CAN bus frames |
+
+For the full schema, limits, and manual-run usage, see "[Recording a scenario run on a timeline (`--timeline`)](../simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)" in `simulation-run.md`.
+
 | To find | See |
 |---|---|
 | The keys of `scenario` in `run --json` | "Output" in [scenario.md](../scenario.md#output) |
@@ -778,6 +791,7 @@ The values that a scenario sees are the samples of the ECUs. In a run with a sce
 | Symptom | Cause | Fix |
 |---|---|---|
 | An `expect` right after a `set` (at the same virtual time) fails on a downstream ECU's output | `expect` without `within_ms` checks only the sample taken at `T`, before the next CAN/LIN frame propagation or downstream ECU step. | Use `expect` with `within_ms` or `wait_until` when checking a downstream ECU reaction. |
+| An `expect` with `hold_for_ms` fails at `T + hold_for_ms` with the value written by the next `set` step | `hold_for_ms` checks the closed interval `[T, T + hold_for_ms]`, while a following `set` without `after_ms` (`after_ms: 0`) runs at `T + hold_for_ms` and applies before sampling. | Add `after_ms` of at least one ECU step (e.g. `after_ms: 10`) on the `set` step after `hold_for_ms` (see the example below). |
 | With `samples: as_sent`, an `expect` at the same time as a `set` sees the value from before the `set`, and fails | The ECU step that starts at that time may not take a sample. | Remove `samples: as_sent`, or use an `expect` with `within_ms` to check that the value was applied. |
 | With `samples: as_sent`, a short pulse is not seen, with either `within_ms` or `hold_for_ms` | A value that changes and changes back between 2 samples does not appear in the condition. | Remove `samples: as_sent`, so that the ECU sends a sample after every ECU step. |
 | The run fails before the first step with `scenario-not-observed` | An ECU whose values the scenario reads sends them less often than its step: its executable does not accept `--sample-every-step`, or says that it does and does not follow it (an executable that makes its own control agent). The finding message says which. | Build the executable again with this vehicle-sil, or make it send its values after every step (`sample_period` 0). If you cannot, write `samples: as_sent` at the top of the scenario. |
@@ -787,6 +801,15 @@ The values that a scenario sees are the samples of the ECUs. In a run with a sce
 | The variables of a participant cannot be used in a scenario | The variables of a disabled participant, a participant with `describe: false` and a participant that runs in real time cannot be used. | See "Incompatible options and limitations" in [scenario.md](../scenario.md#incompatible-options-and-limitations). |
 
 For the rules of samples, see "Values that conditions see" in [scenario.md](../scenario.md#values-that-conditions-see).
+
+When changing a watched state right after `hold_for_ms`, place at least one ECU step between the end of the hold and the `set`:
+
+```yaml
+  - expect: { Engine.engine.throttle: 50 }
+    hold_for_ms: 100
+  - after_ms: 10   # at least one ECU step so T + 100 samples 50 before changing it
+    set: { Engine.engine.throttle: 0 }
+```
 
 ## Notes
 

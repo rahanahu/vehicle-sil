@@ -209,7 +209,7 @@ ECU は、`vehicle_sil::Ecu&` を受け取る普通のクラスです。コン�
 - `ecu_main()` は、上のように `main()` の最後で呼び、その戻り値を返します。`--describe` のときは、`ecu_main()` が戻った後も、プロセスが終わるまで、プログラムが標準出力に書いたものはすべて標準エラーに出ます。標準出力に出るのは JSON だけです。
 - この ECU のように、ネットワークを宣言せず、変数だけを持つ ECU も作れます。
 
-変数に使える C++ の型（`std::uint64_t` は `output()` だけで使え、`input()` では使えません）、`AgentOptions`、宣言の種類は、[control-api.md](../control-api.md) の「ECU の変数」にあります。`vehicle_sil::SimTime` と、それをナノ秒に変換する `vehicle_sil::to_ns()` については、[j1939-guide.md](../j1939-guide.md) の「仮想時間（`SimTime`）」を参照してください。書いたコードは、次の手順のビルドで確認します。
+変数に使える C++ の型（`std::uint64_t` は `output()` だけで使え、`input()` では使えません）、`AgentOptions`、宣言の種類は、[control-api.md](../control-api.md) の「ECU の変数」にあります。`vehicle_sil::SimTime` と、それをナノ秒に変換する `vehicle_sil::to_ns()` については、[j1939-guide.md](../j1939-guide.md) の「仮想時間（`SimTime`）」を参照してください。1 ステップ内の正確な処理順序（ネットワーク受信、変数の書き込み反映、`on_step`・`every`・`at`、LIN、変数の記録、ネットワーク送信）は、[internals/execution.md](../../internals/execution.md#order-within-one-step) の「Order within one step」にあります。書いたコードは、次の手順のビルドで確認します。
 
 ## 手順 3: CMake に追加してビルドする
 

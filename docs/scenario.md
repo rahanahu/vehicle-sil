@@ -294,6 +294,8 @@ The duration of a waveform is `for_ms`. For `pulse` it is `width_ms`, for `point
 
 A step whose end is known before the run runs at the time written, whatever the result of the previous step.
 
+For example, `expect` with `hold_for_ms` checks the closed interval `[T, T + hold_for_ms]` and ends at `T + hold_for_ms`, so a following `set` without `after_ms` (`after_ms: 0`) runs at `T + hold_for_ms` and applies before that step's sample (see [Values that conditions see](#values-that-conditions-see)).
+
 A wait step ends at P + time step because the launcher is sure to have the sample of time t at the next controller step, P. The earliest time at which a write of the next step can still be applied is P + time step, so the wait step ends there. In the example, the sample in which the engine speed reached 1700 is at 330 ms, P is 335 ms and the step ends at 340 ms.
 
 For this reason, a step after a wait step cannot have `at_ms` (write `after_ms`). An `at_ms` that goes back in time is also an error.
@@ -326,7 +328,14 @@ In a run with a scenario, every ECU whose values the scenario reads sends a samp
 | `expect` beside `ramp` and `wave` | See [Checking values during a ramp or wave](#checking-values-during-a-ramp-or-wave). |
 
 - A value that changes and changes back within one ECU step is invisible: the values are read at the end of the step. The step size of the ECU is the finest that a scenario can judge.
-- A `hold_for_ms` step ends at T + `hold_for_ms`, and a next step without `after_ms` starts at that same time. Writes at a time are applied before the conditions at that time are judged (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)), so the last sample of the hold already shows such a step's writes. To keep them out of the hold, give the next step an `after_ms` greater than 0.
+- A `hold_for_ms` step checks the closed interval `[T, T + hold_for_ms]` and ends at `T + hold_for_ms`. A following `set` without `after_ms` (`after_ms: 0`) runs at `T + hold_for_ms` and applies before sampling (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)), so the last sample of the hold already shows that `set`'s value. When changing a watched state right after `hold_for_ms`, add `after_ms` of at least one ECU step (for example `after_ms: 10` for a 10 ms ECU):
+
+  ```yaml
+    - expect: { Engine.engine.throttle: 50 }
+      hold_for_ms: 100
+    - after_ms: 10   # at least one ECU step so T + 100 samples 50 before changing it
+      set: { Engine.engine.throttle: 0 }
+  ```
 - An ECU must send its samples within its steps, as an `ecu_main` executable does. If an executable with its own Control API transport sends from another thread, a sample can arrive after the launcher has judged its time; that sample is not judged, and the run gets the warning `control-link-late-values`.
 - No condition holds for a variable that has no sample yet (the finding says `it had no value yet (no sample of its ECU had arrived)`). In a variable-to-variable comparison, if either side has no sample yet or has a non-finite floating-point value (`NaN` or `Inf`), every operator—including `ne`—evaluates to `false`.
 - When a condition compares two variables (`{ variable: ... }`), both the left-hand and right-hand ECUs are read by the scenario (`--sample-every-step` under `samples: every_step`, and `watched: true` with a `sampled` series in `--timeline`). At each virtual timestamp, all samples arriving for that timestamp across all participants are latched together before conditions are evaluated, so the result does not depend on participant order in `simulation.yaml`. When the right-hand variable is an input driven by the scenario (including with `dither`), the comparison uses the `sampled` value reported by the ECU rather than the scheduled `written` value.

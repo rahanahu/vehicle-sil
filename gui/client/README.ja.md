@@ -294,6 +294,57 @@ const stop = client.variable('Engine.engine.speed').subscribe(
 // stop() を呼ぶと自動的に元の遅い周期へ戻る
 ```
 
+### 6. モーメンタリ UI ボタン（`true -> false`）と `paused` / `running` 状態の扱い
+
+モーメンタリ UI ボタンは、押下時（`pointerdown`）に `true` を書き込み、離したとき（`pointerup` / `pointercancel` / `blur` / `visibilitychange`、および `pagehide` では `{ keepalive: true }`）に `false` を書き込みます。`running` 中は ECU ステップが進むため `write(true)` / `write(false)` がそのまま完了しますが、`paused` 中に `await write(...)` を呼ぶと仮想時間が進むまで `applied()` が解決せず待ち続けます。次のどちらかの安全なパターンを選んでください。
+
+- **一時停止中は無効化する**（`status.run !== 'running'`）: `watch([client.status, buttonVar], ...)` でボタンを無効化し、押下中に `'running'` を離れたら `enqueue(false)` で解除します。
+- **一時停止中に明示的にステップ送りする**: `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()` の後に `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` を実行します（またはレシピ 3 のように `atMs` + `runUntil()` で両エッジを予約します）。
+
+```ts
+import { connect, watch } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const horn = client.variable('Cab.cab.horn');
+let pressed = false;
+
+// Option A: disable momentary press-and-hold while paused (avoids hanging write())
+watch([client.status, horn], (status, view) => {
+  button.disabled = !view.can_write || status.run !== 'running';
+  if (pressed && status.run !== 'running') {
+    pressed = false;
+    void horn.enqueue(false).catch(() => undefined);
+  }
+});
+
+button.addEventListener('pointerdown', () => {
+  if (button.disabled) return;
+  pressed = true;
+  void horn.write(true).catch(() => undefined);
+});
+
+const release = (keepalive = false) => {
+  if (!pressed) return;
+  pressed = false;
+  void horn.write(false, keepalive ? { keepalive: true } : undefined).catch(() => undefined);
+};
+button.addEventListener('pointerup', () => release());
+button.addEventListener('pointercancel', () => release());
+window.addEventListener('blur', () => release());
+window.addEventListener('pagehide', () => release(true));
+
+// Option B: drive a momentary pulse explicitly while paused
+async function pulseWhilePaused(stepMs: number): Promise<void> {
+  const on = await horn.enqueue(true);
+  await client.time.step(stepMs);
+  await on.applied();
+
+  const off = await horn.enqueue(false);
+  await client.time.step(stepMs);
+  await off.applied();
+}
+```
+
 ## 部品（custom element）
 
 `@vehicle-sil/gui-client/elements` は、`connect()` の上に作られたスタイルなしのライト DOM カスタム要素を 12 個定義します。すべての HTML 属性に対応する camelCase JS プロパティ（真偽値 `noUnit`、falsy 値 `value={false}` / `value={0}`、数値 `stepMs` を含む）を備えているため、素の HTML でも Angular・React・Vue・Svelte のテンプレートでもそのままバインドできます。
