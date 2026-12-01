@@ -1,29 +1,33 @@
+import { DOCUMENT } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
   inject,
   linkedSignal,
   resource,
   signal,
+  untracked,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { RouterLink } from '@angular/router';
-import { AuthToken } from '../core/auth/auth-token';
-import { EcuVariables } from '../core/session/ecu-variables';
-import { ServerConnection } from '../core/session/server-connection';
-import { ServerInfo } from '../core/session/server-info';
-import { SimulationTime } from '../core/session/simulation-time';
 import {
   DashboardResponse,
+  VariableValue,
   errorMessage,
   isRunActive,
   isScenarioHandedOver,
   launcherAnswer,
 } from '@vehicle-sil/gui-client';
+import { AuthToken } from '../core/auth/auth-token';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { ServerConnection } from '../core/session/server-connection';
+import { ServerInfo } from '../core/session/server-info';
+import { SimulationTime } from '../core/session/simulation-time';
 import {
   autoDashboard,
   countItems,
@@ -32,6 +36,25 @@ import {
 } from '../widgets/dashboard-spec';
 import { DashboardView } from '../widgets/dashboard-view';
 import { launcherWriteText, monitoringTitle } from '../widgets/labels';
+import { DenseObservation } from './dense-variable-row';
+import { DenseWorkbenchView } from './dense-workbench-view';
+import {
+  WORKBENCH_DENSITIES,
+  VariablesViewMode,
+  WorkbenchDensity,
+  WorkbenchFilter,
+  buildDenseGroups,
+  collectEcuNames,
+  filterDashboardByPeer,
+  filterDenseGroups,
+  readStoredDensity,
+  readStoredPins,
+  readStoredViewMode,
+  storeDensity,
+  storePins,
+  storeViewMode,
+  valuesDiffer,
+} from './workbench-model';
 
 /** 画面の上に出す、変数の機能の様子。english: 添える英語の文（サーバーの理由）。 */
 interface Notice {
@@ -43,14 +66,14 @@ interface Notice {
 /**
  * 変数の画面: 構成ファイルの隣にダッシュボードのファイル（`<名前>.dashboard.yaml`）があれば、そのとおりに並べる。
  * なければ（読めなければ）、いまの実行の ECU の変数を、ECU ごとに既定の部品で並べる（自動のダッシュボード）。
- * ECU が自分で足す監視の変数は、ECU ごとの畳んだまとまりにする（絞り込みで当たれば開く）。名前で絞り込める。
- * 部品は見えている間だけ値を受け取るので、変数が多くても重くならない。
+ * ECU ごとの切り替えピルと、大量 I/O を俯瞰・操作する高密度ワークベンチ表示を備える。
  */
 @Component({
   selector: 'app-variables-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     DashboardView,
+    DenseWorkbenchView,
     MatButtonModule,
     MatCardModule,
     MatFormFieldModule,
@@ -161,7 +184,95 @@ interface Notice {
         }
       }
 
-      @if (total() > 0) {
+      @if (hasVariables()) {
+        <div class="workbench-bar">
+          @if (ecuNames().length > 0) {
+            <div
+              class="ecu-selector"
+              role="group"
+              data-testid="ecu-selector"
+              aria-label="ECU を選択"
+              i18n-aria-label="@@variablesEcuSelectorLabel"
+            >
+              <button
+                type="button"
+                class="ecu-pill"
+                data-testid="ecu-pill-all"
+                [attr.aria-pressed]="selectedEcu() === null"
+                (click)="selectedEcu.set(null)"
+                i18n="@@variablesEcuAll"
+              >
+                すべて
+              </button>
+              @for (ecu of ecuNames(); track ecu) {
+                <button
+                  type="button"
+                  class="ecu-pill"
+                  data-testid="ecu-pill"
+                  [attr.data-ecu]="ecu"
+                  [attr.aria-pressed]="selectedEcu() === ecu"
+                  (click)="selectedEcu.set(ecu)"
+                >
+                  {{ ecu }}
+                </button>
+              }
+            </div>
+          }
+
+          <div class="mode-controls">
+            <div
+              class="segmented"
+              role="group"
+              data-testid="view-mode-toggle"
+              aria-label="表示モード"
+              i18n-aria-label="@@variablesViewModeLabel"
+            >
+              <button
+                type="button"
+                class="seg-btn"
+                data-testid="view-mode-standard"
+                [attr.aria-pressed]="viewMode() === 'standard'"
+                (click)="setViewMode('standard')"
+                i18n="@@variablesModeStandard"
+              >
+                標準
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                data-testid="view-mode-workbench"
+                [attr.aria-pressed]="viewMode() === 'workbench'"
+                (click)="setViewMode('workbench')"
+                i18n="@@variablesModeWorkbench"
+              >
+                ワークベンチ
+              </button>
+            </div>
+
+            @if (viewMode() === 'workbench') {
+              <div
+                class="segmented density-seg"
+                role="group"
+                data-testid="density-selector"
+                aria-label="表示密度"
+                i18n-aria-label="@@variablesDensityLabel"
+              >
+                @for (d of densities; track d) {
+                  <button
+                    type="button"
+                    class="seg-btn pw-mono"
+                    [attr.data-testid]="'density-' + d"
+                    [attr.aria-pressed]="density() === d"
+                    (click)="setDensity(d)"
+                  >
+                    {{ d }}
+                  </button>
+                }
+              </div>
+            }
+          </div>
+        </div>
+
         <div class="tools">
           <mat-form-field class="filter" subscriptSizing="dynamic">
             <mat-label i18n>名前で絞り込む</mat-label>
@@ -176,10 +287,10 @@ interface Notice {
             />
           </mat-form-field>
           <p class="count" data-testid="variables-count">
-            @if (query().trim()) {
-              <ng-container i18n>{{ total() }} 個中 {{ shown() }} 個</ng-container>
+            @if (isFiltered()) {
+              <ng-container i18n>{{ displayTotal() }} 個中 {{ displayShown() }} 個</ng-container>
             } @else {
-              <ng-container i18n>{{ total() }} 個の変数</ng-container>
+              <ng-container i18n>{{ displayTotal() }} 個の変数</ng-container>
             }
           </p>
         </div>
@@ -188,10 +299,24 @@ interface Notice {
             サーバーの上限を超えた {{ omitted() }} 個の変数は出していません。
           </p>
         }
-        @if (shown() === 0) {
-          <p class="hint" data-testid="variables-none-match" i18n>名前に合う変数はありません。</p>
+
+        @if (viewMode() === 'workbench') {
+          <app-dense-workbench-view
+            [groups]="workbenchData().groups"
+            [density]="density()"
+            [(filter)]="workbenchFilter"
+            [counts]="workbenchData().counts"
+            [pins]="pins()"
+            [changed]="changedKeys()"
+            (togglePin)="togglePin($event)"
+            (observed)="recordObservation($event)"
+          />
+        } @else {
+          @if (shown() === 0) {
+            <p class="hint" data-testid="variables-none-match" i18n>名前に合う変数はありません。</p>
+          }
+          <app-dashboard-view [spec]="filtered()" [expandAll]="query().trim() !== ''" />
         }
-        <app-dashboard-view [spec]="filtered()" [expandAll]="query().trim() !== ''" />
       } @else if (variables.status() === 'ready' || variables.status() === 'ended') {
         <p class="hint" data-testid="variables-empty" i18n>
           この実行の ECU は、変数を宣言していません。
@@ -206,6 +331,7 @@ interface Notice {
   styles: `
     :host {
       display: block;
+      min-inline-size: 0;
     }
 
     h1 {
@@ -287,6 +413,102 @@ interface Notice {
       overflow-wrap: anywhere;
     }
 
+    .workbench-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--app-space-2) var(--app-space-3);
+      margin-block-end: var(--app-space-3);
+      min-inline-size: 0;
+    }
+
+    .ecu-selector {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      min-inline-size: 0;
+    }
+
+    .ecu-pill {
+      appearance: none;
+      border: 1px solid var(--pw-border);
+      border-radius: 999px;
+      background: var(--pw-surface);
+      color: var(--pw-text-muted);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.25;
+      padding: 4px 12px;
+      cursor: pointer;
+      max-inline-size: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .ecu-pill:hover {
+      background: var(--pw-surface-muted);
+      color: var(--pw-text);
+    }
+
+    .ecu-pill[aria-pressed='true'] {
+      border-color: var(--pw-accent);
+      background: var(--pw-accent);
+      color: var(--pw-on-accent);
+    }
+
+    .mode-controls {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-inline-size: 0;
+    }
+
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--pw-border);
+      border-radius: 6px;
+      background: var(--pw-surface-subtle);
+      overflow: hidden;
+      max-inline-size: 100%;
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: 0;
+      border-inline-end: 1px solid var(--pw-border-subtle);
+      background: transparent;
+      color: var(--pw-text-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      line-height: 1.2;
+      padding: 5px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .seg-btn:last-child {
+      border-inline-end: 0;
+    }
+
+    .seg-btn:hover {
+      background: var(--pw-surface-muted);
+      color: var(--pw-text);
+    }
+
+    .seg-btn[aria-pressed='true'] {
+      background: var(--pw-accent);
+      color: var(--pw-on-accent);
+    }
+
+    .ecu-pill:focus-visible,
+    .seg-btn:focus-visible {
+      outline: 2px solid var(--pw-accent);
+      outline-offset: -2px;
+    }
+
     .tools {
       display: flex;
       flex-wrap: wrap;
@@ -310,17 +532,53 @@ interface Notice {
     .hint {
       margin-block-end: var(--app-space-3);
     }
+
+    @media (forced-colors: active) {
+      .ecu-pill[aria-pressed='true'],
+      .seg-btn[aria-pressed='true'] {
+        background: Highlight;
+        color: HighlightText;
+      }
+    }
   `,
 })
 export class VariablesPage {
+  private readonly window = inject(DOCUMENT).defaultView;
   protected readonly auth = inject(AuthToken);
   protected readonly variables = inject(EcuVariables);
   private readonly server = inject(ServerConnection);
   private readonly info = inject(ServerInfo);
   private readonly time = inject(SimulationTime);
 
+  protected readonly densities = WORKBENCH_DENSITIES;
+
   /** 絞り込みの語。 */
   protected readonly query = signal('');
+  /** 表示モード: 標準（既定）または高密度ワークベンチ（localStorage に保存）。 */
+  protected readonly viewMode = signal<VariablesViewMode>(readStoredViewMode(this.window));
+  /** ワークベンチの表示密度: S / M（既定） / L（localStorage に保存）。 */
+  protected readonly density = signal<WorkbenchDensity>(readStoredDensity(this.window));
+  /** ワークベンチの種別フィルターチップ。 */
+  protected readonly workbenchFilter = signal<WorkbenchFilter>('all');
+  /** ピン留めされた変数（`peer/name`、localStorage に保存）。 */
+  protected readonly pins = signal<ReadonlySet<string>>(readStoredPins(this.window));
+  /** 現在の実行で初期観測値から変化した変数（`peer/name`）。 */
+  private readonly initialValues = new Map<string, VariableValue>();
+  /** 初期観測値が届く前に書き込まれた変数（到着した初回の読み値で基準値を上書きしない）。 */
+  private readonly preBaselineDirty = new Set<string>();
+  private lastSessionKey: string | null = null;
+  protected readonly changedKeys = signal<ReadonlySet<string>>(new Set());
+
+  /** サーバー再起動（新 instance + 同じ run_id）を識別する実行キー。同一 instance の再接続では変わらない。 */
+  private readonly sessionKey = computed(() => {
+    const sessionId = this.variables.session();
+    // server.session() を購読し、同じ run_id でも instance が替わったときに再評価させる
+    this.server.session();
+    if (sessionId === null) return null;
+    const instance = this.server.currentTarget()?.instance ?? '';
+    return `${instance}:${sessionId}`;
+  });
+
   /** ダッシュボードのファイルを探す構成ファイル: いまの（最後の）実行のもの、なければ起動のときに渡したもの。 */
   protected readonly configFile = computed(
     () => this.server.session()?.file ?? this.info.initialFile() ?? null,
@@ -380,13 +638,129 @@ export class VariablesPage {
       ? fileDashboard(file, this.variables.peers(), monitoringTitle)
       : autoDashboard(this.variables.peers(), monitoringTitle);
   });
-  protected readonly filtered = computed(() => filterDashboard(this.dashboard(), this.query()));
+  /** ピルに並べる ECU の名前一覧。 */
+  protected readonly ecuNames = computed(() =>
+    collectEcuNames(this.variables.peers(), this.dashboard()),
+  );
+  /** 選択中の ECU（null は「すべて」）。一覧から消えたら「すべて」へ戻す。 */
+  protected readonly selectedEcu = linkedSignal<readonly string[], string | null>({
+    source: this.ecuNames,
+    computation: (names, previous) => {
+      const current = previous?.value ?? null;
+      return current !== null && names.includes(current) ? current : null;
+    },
+  });
+
+  private readonly ecuFilteredDashboard = computed(() =>
+    filterDashboardByPeer(this.dashboard(), this.selectedEcu()),
+  );
+  protected readonly filtered = computed(() =>
+    filterDashboard(this.ecuFilteredDashboard(), this.query()),
+  );
   protected readonly total = computed(() => countItems(this.dashboard()));
   protected readonly shown = computed(() => countItems(this.filtered()));
   protected readonly omitted = computed(() => this.variables.omitted());
 
+  private readonly denseGroups = computed(() => buildDenseGroups(this.variables.peers()));
+  protected readonly workbenchData = computed(() =>
+    filterDenseGroups(this.denseGroups(), {
+      selectedEcu: this.selectedEcu(),
+      query: this.query(),
+      filter: this.workbenchFilter(),
+      pins: this.pins(),
+      changed: this.changedKeys(),
+    }),
+  );
+
+  protected readonly hasVariables = computed(
+    () => this.total() > 0 || this.denseGroups().length > 0,
+  );
+  protected readonly displayTotal = computed(() =>
+    this.viewMode() === 'workbench' ? this.workbenchData().total : this.total(),
+  );
+  protected readonly displayShown = computed(() =>
+    this.viewMode() === 'workbench' ? this.workbenchData().shown : this.shown(),
+  );
+  protected readonly isFiltered = computed(() => {
+    if (this.query().trim() !== '' || this.selectedEcu() !== null) return true;
+    return this.viewMode() === 'workbench' && this.workbenchFilter() !== 'all';
+  });
+
+  constructor() {
+    this.lastSessionKey = this.sessionKey();
+    effect(() => {
+      this.syncSession(this.sessionKey());
+    });
+  }
+
+  private syncSession(current: string | null): void {
+    if (current === this.lastSessionKey) return;
+    this.lastSessionKey = current;
+    this.initialValues.clear();
+    this.preBaselineDirty.clear();
+    this.changedKeys.set(new Set());
+  }
+
   protected reload(): void {
     this.reloads.update((n) => n + 1);
+  }
+
+  protected setViewMode(mode: VariablesViewMode): void {
+    if (this.viewMode() === mode) return;
+    this.viewMode.set(mode);
+    storeViewMode(this.window, mode);
+  }
+
+  protected setDensity(density: WorkbenchDensity): void {
+    if (this.density() === density) return;
+    this.density.set(density);
+    storeDensity(this.window, density);
+  }
+
+  protected togglePin(key: string): void {
+    this.pins.update((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      storePins(this.window, next);
+      return next;
+    });
+  }
+
+  protected recordObservation(event: DenseObservation): void {
+    this.syncSession(untracked(this.sessionKey));
+    const effective = event.pending ?? event.reading;
+    if (event.reading === undefined && event.pending === null && event.writeRejected) {
+      this.preBaselineDirty.delete(event.key);
+    } else if (
+      event.reading === undefined &&
+      event.pending !== null &&
+      !this.initialValues.has(event.key)
+    ) {
+      this.preBaselineDirty.add(event.key);
+    } else if (
+      event.reading !== undefined &&
+      !this.initialValues.has(event.key) &&
+      !this.preBaselineDirty.has(event.key)
+    ) {
+      this.initialValues.set(event.key, event.reading);
+    }
+
+    const isChanged =
+      this.preBaselineDirty.has(event.key) ||
+      (effective !== undefined &&
+        (this.initialValues.has(event.key)
+          ? valuesDiffer(this.initialValues.get(event.key)!, effective)
+          : event.pending !== null));
+
+    const currentlyChanged = this.changedKeys().has(event.key);
+    if (isChanged === currentlyChanged) return;
+    this.changedKeys.update((current) => {
+      const next = new Set(current);
+      if (isChanged) next.add(event.key);
+      else next.delete(event.key);
+      return next;
+    });
   }
 
   protected readonly notice = computed<Notice | null>(() => {

@@ -1,45 +1,146 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
+import {
+  ConnectionState,
+  FrontStatus,
+  RunTarget,
+  SessionView,
+  Speed,
+} from '@vehicle-sil/gui-client';
 import { App } from './app';
 import { Layout, WidthClass } from './core/layout/layout';
+import { RunCommands } from './core/session/run-commands';
+import { ServerConnection } from './core/session/server-connection';
+import { SimulationTime } from './core/session/simulation-time';
+import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
 
 describe('App', () => {
   const widthClass = signal<WidthClass>('wide');
+  const simMs = signal<number | null>(null);
+  const speed = signal<Speed>(null);
+  const actualSpeed = signal<number | null>(null);
+  const paused = signal<boolean | null>(null);
+  const paced = signal(false);
+  const behind = signal(false);
+  const lateness = signal<{
+    lateSteps: number;
+    maxLateMs: number;
+    slippedMs: number;
+    lateMs: number;
+  } | null>(null);
+  const speedControl = signal({
+    ok: false,
+    reason: { code: 'not-running', message: 'not running' } as {
+      code: string;
+      message: string;
+    } | null,
+    caution: null,
+    min: 0.01,
+    max: 1000,
+    fastest: true,
+  });
+  const target = signal<RunTarget | null>(null);
+  const connectionState = signal<ConnectionState>('open');
+  const session = signal<SessionView | null>(null);
+  const status = signal<FrontStatus>({
+    link: 'online',
+    run: 'none',
+    file: null,
+    result: null,
+    problem: null,
+  });
+  const starting = signal(false);
+  let setSpeedCalls: { value: number | 'max'; target: RunTarget | null | undefined }[];
 
   beforeEach(async () => {
+    localStorage.removeItem(THEME_STORAGE_KEY);
+    document.querySelector('meta[name="color-scheme"]')?.remove();
     widthClass.set('wide');
+    simMs.set(null);
+    speed.set(null);
+    actualSpeed.set(null);
+    paused.set(null);
+    paced.set(false);
+    behind.set(false);
+    lateness.set(null);
+    speedControl.set({
+      ok: false,
+      reason: { code: 'not-running', message: 'not running' },
+      caution: null,
+      min: 0.01,
+      max: 1000,
+      fastest: true,
+    });
+    target.set(null);
+    connectionState.set('open');
+    session.set(null);
+    status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
+    starting.set(false);
+    setSpeedCalls = [];
+
+    const mockTime = {
+      target,
+      simMs,
+      speed,
+      actualSpeed,
+      paused,
+      paced,
+      behind,
+      lateness,
+      controls: () => ({ speed: speedControl() }),
+      setSpeed: (value: number | 'max', runTarget?: RunTarget | null) => {
+        setSpeedCalls.push({ value, target: runTarget });
+        return Promise.resolve();
+      },
+    };
+    const mockRunCommands = { status, starting };
+    const mockServer = { connectionState, session };
+
     await TestBed.configureTestingModule({
       imports: [App],
-      providers: [provideRouter([]), { provide: Layout, useValue: { widthClass } }],
+      providers: [
+        provideRouter([]),
+        { provide: Layout, useValue: { widthClass } },
+        { provide: SimulationTime, useValue: mockTime },
+        { provide: RunCommands, useValue: mockRunCommands },
+        { provide: ServerConnection, useValue: mockServer },
+      ],
     }).compileComponents();
+  });
+
+  afterEach(() => {
+    localStorage.removeItem(THEME_STORAGE_KEY);
+    document.querySelector('meta[name="color-scheme"]')?.remove();
   });
 
   function query(element: HTMLElement, testId: string): HTMLElement | null {
     return element.querySelector(`[data-testid="${testId}"]`);
   }
 
-  it('shows the title and a router outlet', async () => {
+  it('shows the title, 2-tier header, and a router outlet', async () => {
     const fixture = TestBed.createComponent(App);
     await fixture.whenStable();
     const element = fixture.nativeElement as HTMLElement;
     expect(query(element, 'app-title')?.textContent).toContain('vehicle-sil');
+    expect(query(element, 'control-bar')).not.toBeNull();
     expect(element.querySelector('router-outlet')).not.toBeNull();
   });
 
-  it('switches the navigation with the width class', async () => {
+  it('switches between horizontal top tabs and the compact drawer with the width class', async () => {
     const fixture = TestBed.createComponent(App);
     const element = fixture.nativeElement as HTMLElement;
     const navMode = () => query(element, 'nav')?.getAttribute('data-nav-mode');
 
     await fixture.whenStable();
-    expect(navMode()).toBe('full');
+    expect(navMode()).toBe('tabs');
     expect(query(element, 'nav-toggle')).toBeNull();
 
     widthClass.set('medium');
     await fixture.whenStable();
-    expect(navMode()).toBe('rail');
+    expect(navMode()).toBe('tabs');
     expect(element.getAttribute('data-width')).toBe('medium');
+    expect(query(element, 'nav-toggle')).toBeNull();
 
     widthClass.set('compact');
     await fixture.whenStable();
@@ -70,5 +171,115 @@ describe('App', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(toggle);
     element.remove();
+  });
+
+  it('toggles Light/Dark theme and updates the button label and color-scheme meta', async () => {
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const button = query(element, 'theme-toggle') as HTMLButtonElement;
+    const initialLabel = button.getAttribute('aria-label');
+    button.click();
+    await fixture.whenStable();
+
+    expect(button.getAttribute('aria-label')).not.toBe(initialLabel);
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    expect(meta?.content === 'dark' || meta?.content === 'light').toBe(true);
+  });
+
+  it('displays live telemetry in Tier 2 and sends target speed changes via SimulationTime', async () => {
+    const runTarget = { run_id: 'r1', instance: 'i1' };
+    target.set(runTarget);
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    paused.set(false);
+    simMs.set(12345);
+    speed.set(1);
+    actualSpeed.set(0.98);
+    lateness.set({ lateSteps: 2, maxLateMs: 14, slippedMs: 22, lateMs: 7 });
+    behind.set(true);
+    speedControl.set({
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    expect(query(element, 'header-sim-time')?.textContent).toContain('12.345 s');
+    expect(query(element, 'header-actual-speed')?.textContent).toContain('0.98x');
+    expect(query(element, 'header-lag')?.textContent).toContain('7 ms');
+    expect(query(element, 'header-lag')?.getAttribute('data-behind')).toBe('true');
+    expect(query(element, 'header-run-status')?.textContent).toContain('実行中');
+    expect(query(element, 'header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
+
+    const speed2Btn = query(element, 'header-speed-2') as HTMLButtonElement;
+    expect(speed2Btn.disabled).toBe(false);
+    speed2Btn.click();
+    expect(setSpeedCalls).toEqual([{ value: 2, target: runTarget }]);
+
+    const maxBtn = query(element, 'header-speed-max') as HTMLButtonElement;
+    maxBtn.click();
+    expect(setSpeedCalls[1]).toEqual({ value: 'max', target: runTarget });
+  });
+
+  it('gates header-run-status on FrontStatus.link even after WebSocket opens', async () => {
+    connectionState.set('open');
+    status.set({ link: 'connecting', run: 'none', file: null, result: null, problem: null });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const pill = () => query(element, 'header-run-status');
+    expect(pill()?.textContent).toContain('接続中');
+    expect(pill()?.getAttribute('data-tone')).toBe('muted');
+
+    for (const link of ['offline', 'rejected', 'incompatible'] as const) {
+      status.set({ link, run: 'running', file: 'sim.yaml', result: null, problem: null });
+      await fixture.whenStable();
+      expect(pill()?.textContent).toContain('未接続');
+      expect(pill()?.getAttribute('data-tone')).toBe('warn');
+    }
+
+    status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
+    await fixture.whenStable();
+    expect(pill()?.textContent).toContain('待機中');
+  });
+
+  it('gates header-lag display on paced or behind so unpaced Max speed does not show 0 ms', async () => {
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    speed.set('max');
+    paced.set(false);
+    behind.set(false);
+    lateness.set({ lateSteps: 0, maxLateMs: 0, slippedMs: 0, lateMs: 0 });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const lag = () => query(element, 'header-lag');
+    expect(lag()?.textContent).toContain('—');
+    expect(lag()?.textContent).not.toContain('0 ms');
+
+    // Paced run shows lag even when 0 ms
+    speed.set(1);
+    paced.set(true);
+    await fixture.whenStable();
+    expect(lag()?.textContent).toContain('0 ms');
+
+    // Switched back to unpaced Max after falling behind: keeps showing lag while behind is true
+    speed.set('max');
+    paced.set(false);
+    behind.set(true);
+    lateness.set({ lateSteps: 3, maxLateMs: 12, slippedMs: 25, lateMs: 9 });
+    await fixture.whenStable();
+    expect(lag()?.textContent).toContain('9 ms');
+    expect(lag()?.getAttribute('data-behind')).toBe('true');
   });
 });

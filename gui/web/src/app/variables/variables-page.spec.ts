@@ -7,13 +7,14 @@ import {
   TestBed,
 } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS, VariableInfo } from '@vehicle-sil/gui-client';
 import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
 import { VariablesPage } from './variables-page';
+import { DENSITY_STORAGE_KEY, PINS_STORAGE_KEY, VIEW_MODE_STORAGE_KEY } from './workbench-model';
 
 describe('VariablesPage', () => {
   let fake: FakeWebSockets;
@@ -54,6 +55,7 @@ describe('VariablesPage', () => {
     TestBed.resetTestingModule();
     vi.useRealTimers();
     sessionStorage.clear();
+    localStorage.clear();
   });
 
   const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
@@ -295,5 +297,1002 @@ describe('VariablesPage', () => {
     expect(text('variables-notice')).toContain('実行は終わりました');
     expect(text('variables-notice')).not.toContain('手動操作のため一時停止');
     expect(toggle.getAttribute('aria-disabled')).toBe('true');
+  });
+});
+
+describe('VariablesPage ECU selector and High-Density Workbench', () => {
+  let fake: FakeWebSockets;
+  let http: HttpTestingController;
+  let fixture: ComponentFixture<VariablesPage>;
+  let app: object;
+  let streamSeq = 1;
+
+  const ok = { ok: true, reason: null, message: null, caution: null };
+  const refusal = (reason: string, message: string) => ({
+    ok: false,
+    reason,
+    message,
+    caution: null,
+  });
+
+  const makeVar = (overrides: Partial<VariableInfo> & { name: string }): VariableInfo => ({
+    type: 'real',
+    role: 'output',
+    writable: false,
+    builtin: false,
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+    ...overrides,
+  });
+
+  beforeAll(async () => {
+    const base = (await httpExamples()).find((e) => e.name === 'app')?.response as Record<
+      string,
+      unknown
+    >;
+    app = { ...base, variables: { available: true, reason: null } };
+  });
+
+  async function mount(
+    peers: { name: string; connected: boolean; variables: VariableInfo[] }[],
+    options: { writable?: boolean } = {},
+  ) {
+    vi.useFakeTimers();
+    streamSeq = 1;
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    await TestBed.configureTestingModule({
+      imports: [VariablesPage],
+      deferBlockBehavior: DeferBlockBehavior.Manual,
+      providers: [
+        provideRouter([]),
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+        provideVisibleNow(),
+        {
+          provide: Visibility,
+          useValue: {
+            observe: (_el: Element, listener: (visible: boolean) => void) => {
+              listener(true);
+              return () => undefined;
+            },
+          },
+        },
+      ],
+    }).compileComponents();
+    http = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(VariablesPage);
+    TestBed.tick();
+
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: streamSeq++,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: '1',
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 100,
+        time: null,
+        last_command: null,
+        launcher_state: {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: false,
+          paused_at_ms: null,
+          holding: false,
+          speed: 'max',
+          pacing: 'on-time',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: {
+            write: options.writable === false ? refusal('scenario-running', 'blocked') : ok,
+          },
+          outside: [],
+        },
+        allowed: {
+          start: refusal('already-running', 'running'),
+          stop: ok,
+          force: ok,
+          save: { ...ok, caution: null },
+        },
+        timeline_url: null,
+        intent: { start_paused: false },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        variables: {
+          state: 'ready',
+          reason: null,
+          peers,
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+      },
+      allowed: {
+        start: refusal('already-running', 'running'),
+        stop: ok,
+        force: ok,
+        save: { ...ok, caution: null },
+      },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: streamSeq++, run_id: '1', last_seq: 1 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    TestBed.tick();
+    for (const block of await fixture.getDeferBlocks()) {
+      await block.render(DeferBlockState.Complete);
+    }
+    TestBed.tick();
+  }
+
+  function sendValuesToAllWatches(
+    sampleMs: number,
+    peers: Record<string, Record<string, number | boolean | null>>,
+  ) {
+    const sent = fake.last().sent as Record<string, unknown>[];
+    const watchIds = new Set<number>();
+    for (const msg of sent) {
+      if (msg['type'] === 'watch' && typeof msg['id'] === 'number') watchIds.add(msg['id']);
+      if (msg['type'] === 'unwatch' && typeof msg['id'] === 'number') watchIds.delete(msg['id']);
+    }
+    const payloadPeers: Record<string, { sample_ms: number; values: Record<string, unknown> }> = {};
+    for (const [peer, vals] of Object.entries(peers)) {
+      payloadPeers[peer] = { sample_ms: sampleMs, values: vals };
+    }
+    for (const watchId of watchIds) {
+      fake.last().send({
+        type: 'values',
+        stream_seq: streamSeq++,
+        watch_id: watchId,
+        run_id: '1',
+        sim_ms: sampleMs,
+        paused: false,
+        peers: payloadPeers,
+      });
+    }
+  }
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+    localStorage.clear();
+  });
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const q = <T extends Element>(selector: string) => el().querySelector<T>(selector);
+  const qAll = <T extends Element>(selector: string) => [...el().querySelectorAll<T>(selector)];
+
+  const samplePeers = () => [
+    {
+      name: 'Engine',
+      connected: true,
+      variables: [
+        makeVar({ name: 'ecu.connected', type: 'bool', role: 'input', writable: true }),
+        makeVar({ name: 'engine.enabled', type: 'bool', role: 'input', writable: true }),
+        makeVar({ name: 'engine.warning', type: 'bool', role: 'output', writable: false }),
+        makeVar({
+          name: 'engine.demand',
+          type: 'real',
+          role: 'input',
+          writable: true,
+          min: 0,
+          max: 100,
+          step: 0.5,
+          unit: '%',
+        }),
+        makeVar({
+          name: 'engine.offset',
+          type: 'integer',
+          role: 'input',
+          writable: true,
+          unit: 'ms',
+        }),
+        makeVar({
+          name: 'engine.speed',
+          type: 'real',
+          role: 'output',
+          writable: false,
+          min: 0,
+          max: 6000,
+          step: 1,
+          unit: 'rpm',
+        }),
+      ],
+    },
+    {
+      name: 'Body',
+      connected: true,
+      variables: [
+        makeVar({ name: 'body.headlamp', type: 'bool', role: 'output', writable: false }),
+        makeVar({
+          name: 'body.voltage',
+          type: 'real',
+          role: 'output',
+          writable: false,
+          unit: 'V',
+        }),
+      ],
+    },
+  ];
+
+  it('defaults to "すべて" and standard mode, and filters ECUs via per-ECU selector pills', async () => {
+    await mount(samplePeers());
+
+    const allPill = q<HTMLButtonElement>('[data-testid="ecu-pill-all"]')!;
+    const ecuPills = qAll<HTMLButtonElement>('[data-testid="ecu-pill"]');
+    expect(allPill.getAttribute('aria-pressed')).toBe('true');
+    expect(ecuPills.map((b) => b.textContent?.trim())).toEqual(['Engine', 'Body']);
+    expect(q('[data-testid="view-mode-standard"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(q('[data-testid="density-selector"]')).toBeNull();
+    expect(qAll('[data-testid="dashboard-section"]').map((h) => h.textContent?.trim())).toEqual([
+      'Engine',
+      'Body',
+    ]);
+
+    // Select Engine only
+    ecuPills[0].click();
+    TestBed.tick();
+    expect(ecuPills[0].getAttribute('aria-pressed')).toBe('true');
+    expect(allPill.getAttribute('aria-pressed')).toBe('false');
+    expect(qAll('[data-testid="dashboard-section"]').map((h) => h.textContent?.trim())).toEqual([
+      'Engine',
+    ]);
+
+    // Select All again
+    allPill.click();
+    TestBed.tick();
+    expect(qAll('[data-testid="dashboard-section"]').map((h) => h.textContent?.trim())).toEqual([
+      'Engine',
+      'Body',
+    ]);
+  });
+
+  it('toggles between Standard and Workbench modes and persists mode and S/M/L density in localStorage', async () => {
+    await mount(samplePeers());
+
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+
+    expect(localStorage.getItem(VIEW_MODE_STORAGE_KEY)).toBe('workbench');
+    const wb = q<HTMLElement>('[data-testid="dense-workbench-view"]')!;
+    expect(wb).not.toBeNull();
+    expect(wb.getAttribute('data-density')).toBe('M');
+    expect(q('[data-testid="density-M"]')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Switch density to S and L
+    q<HTMLButtonElement>('[data-testid="density-S"]')!.click();
+    TestBed.tick();
+    expect(wb.getAttribute('data-density')).toBe('S');
+    expect(localStorage.getItem(DENSITY_STORAGE_KEY)).toBe('S');
+
+    q<HTMLButtonElement>('[data-testid="density-L"]')!.click();
+    TestBed.tick();
+    expect(wb.getAttribute('data-density')).toBe('L');
+    expect(localStorage.getItem(DENSITY_STORAGE_KEY)).toBe('L');
+
+    // Remount picks up persisted workbench mode and L density
+    TestBed.resetTestingModule();
+    await mount(samplePeers());
+    expect(q('[data-testid="view-mode-workbench"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(q('[data-testid="dense-workbench-view"]')?.getAttribute('data-density')).toBe('L');
+  });
+
+  it('renders DI toggle switch, DO LED lamp, AI slider+input+unit, and AO level bar+value+unit and writes changes', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount(samplePeers());
+
+    sendValuesToAllWatches(100, {
+      Engine: {
+        'engine.enabled': false,
+        'engine.warning': true,
+        'engine.demand': 25.5,
+        'engine.offset': 12,
+        'engine.speed': 3000,
+      },
+      Body: {
+        'body.headlamp': false,
+        'body.voltage': 12.4,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    // DI toggle switch
+    const diRow = q<HTMLElement>('[data-variable="Engine/engine.enabled"]')!;
+    expect(diRow.querySelector('[data-testid="dense-badge"]')?.textContent?.trim()).toBe('DI');
+    const diSwitch = diRow.querySelector<HTMLButtonElement>('[data-testid="dense-switch"]')!;
+    expect(diSwitch.getAttribute('role')).toBe('switch');
+    expect(diSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(diRow.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe('OFF');
+    diSwitch.click();
+    TestBed.tick();
+    const diWrite = http.expectOne('api/write');
+    expect(diWrite.request.body).toEqual({
+      run_id: '1',
+      instance: 'inst-1',
+      writes: { Engine: { 'engine.enabled': true } },
+    });
+    diWrite.flush({ run_id: '1', operation: 1 });
+    TestBed.tick();
+    expect(diSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(diRow.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe('ON');
+
+    // DO LED lamp
+    const doRow = q<HTMLElement>('[data-variable="Engine/engine.warning"]')!;
+    expect(doRow.querySelector('[data-testid="dense-badge"]')?.textContent?.trim()).toBe('DO');
+    const led = doRow.querySelector<HTMLElement>('[data-testid="dense-led"]')!;
+    expect(led.getAttribute('data-on')).toBe('true');
+    expect(doRow.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe('ON');
+
+    const offLedRow = q<HTMLElement>('[data-variable="Body/body.headlamp"]')!;
+    expect(offLedRow.querySelector('[data-testid="dense-led"]')?.getAttribute('data-on')).toBe(
+      'false',
+    );
+    expect(offLedRow.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe('OFF');
+
+    // AI ranged numeric input: mini slider + spin-button-free input + unit
+    const aiRanged = q<HTMLElement>('[data-variable="Engine/engine.demand"]')!;
+    expect(aiRanged.querySelector('[data-testid="dense-badge"]')?.textContent?.trim()).toBe('AI');
+    expect(aiRanged.querySelector('[data-testid="dense-slider"]')).not.toBeNull();
+    const aiInput = aiRanged.querySelector<HTMLInputElement>('[data-testid="dense-number-input"]')!;
+    expect(aiInput.type).toBe('text');
+    expect(aiInput.getAttribute('inputmode')).toBe('decimal');
+    expect(aiInput.value).toBe('25.5');
+    expect(aiRanged.querySelector('[data-testid="dense-unit"]')?.textContent?.trim()).toBe('%');
+
+    // Out-of-range numeric entry shows validation error and does not send HTTP write
+    aiInput.value = '999';
+    aiInput.dispatchEvent(new Event('input'));
+    aiInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    TestBed.tick();
+    expect(aiRanged.querySelector('[data-testid="dense-error"]')?.textContent).toContain('100');
+    http.expectNone('api/write');
+
+    // Valid numeric entry sends write
+    aiInput.value = '62.5';
+    aiInput.dispatchEvent(new Event('input'));
+    aiInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    TestBed.tick();
+    const aiWrite = http.expectOne('api/write');
+    expect(aiWrite.request.body).toEqual({
+      run_id: '1',
+      instance: 'inst-1',
+      writes: { Engine: { 'engine.demand': 62.5 } },
+    });
+    aiWrite.flush({ run_id: '1', operation: 2 });
+
+    // AI unbounded numeric input: no slider, has input + unit
+    const aiUnbounded = q<HTMLElement>('[data-variable="Engine/engine.offset"]')!;
+    expect(aiUnbounded.querySelector('[data-testid="dense-slider"]')).toBeNull();
+    expect(aiUnbounded.querySelector('[data-testid="dense-number-input"]')).not.toBeNull();
+    expect(aiUnbounded.querySelector('[data-testid="dense-unit"]')?.textContent?.trim()).toBe('ms');
+
+    // AO ranged numeric output: level bar + value + unit
+    const aoRanged = q<HTMLElement>('[data-variable="Engine/engine.speed"]')!;
+    expect(aoRanged.querySelector('[data-testid="dense-badge"]')?.textContent?.trim()).toBe('AO');
+    const levelFill = aoRanged.querySelector<HTMLElement>('.level-fill')!;
+    expect(levelFill.style.inlineSize).toBe('50%');
+    expect(aoRanged.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe('3000');
+    expect(aoRanged.querySelector('[data-testid="dense-unit"]')?.textContent?.trim()).toBe('rpm');
+
+    // AO unbounded numeric output: no level bar, has value + unit
+    const aoUnbounded = q<HTMLElement>('[data-variable="Body/body.voltage"]')!;
+    expect(aoUnbounded.querySelector('[data-testid="dense-level-bar"]')).toBeNull();
+    expect(aoUnbounded.querySelector('[data-testid="dense-value"]')?.textContent?.trim()).toBe(
+      '12.40',
+    );
+    expect(aoUnbounded.querySelector('[data-testid="dense-unit"]')?.textContent?.trim()).toBe('V');
+  });
+
+  it('supports All / Input / Output / Pinned / Changed filter chips alongside ECU pills and search', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount(samplePeers());
+
+    // Initial observations
+    sendValuesToAllWatches(100, {
+      Engine: {
+        'engine.enabled': false,
+        'engine.warning': false,
+        'engine.demand': 10,
+        'engine.offset': 0,
+        'engine.speed': 1000,
+      },
+      Body: {
+        'body.headlamp': false,
+        'body.voltage': 12.0,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    // Total non-connection variables = 7 (3 inputs, 4 outputs)
+    expect(qAll('app-dense-variable-row')).toHaveLength(7);
+
+    // Filter: Inputs
+    q<HTMLButtonElement>('[data-testid="workbench-filter-input"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row')).toHaveLength(3);
+
+    // Filter: Outputs
+    q<HTMLButtonElement>('[data-testid="workbench-filter-output"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row')).toHaveLength(4);
+
+    // Pin Body/body.voltage and switch to Pinned filter
+    q<HTMLButtonElement>('[data-variable="Body/body.voltage"] [data-testid="dense-pin"]')!.click();
+    TestBed.tick();
+    expect(JSON.parse(localStorage.getItem(PINS_STORAGE_KEY) ?? '[]')).toEqual([
+      'Body/body.voltage',
+    ]);
+
+    q<HTMLButtonElement>('[data-testid="workbench-filter-pinned"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row').map((r) => r.getAttribute('data-variable'))).toEqual([
+      'Body/body.voltage',
+    ]);
+
+    // Switch back to All so all rows are mounted, then mutate Engine/engine.speed from 1000 -> 2500
+    q<HTMLButtonElement>('[data-testid="workbench-filter-all"]')!.click();
+    TestBed.tick();
+
+    sendValuesToAllWatches(200, {
+      Engine: {
+        'engine.enabled': false,
+        'engine.warning': false,
+        'engine.demand': 10,
+        'engine.offset': 0,
+        'engine.speed': 2500,
+      },
+      Body: {
+        'body.headlamp': false,
+        'body.voltage': 12.0,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    q<HTMLButtonElement>('[data-testid="workbench-filter-changed"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row').map((r) => r.getAttribute('data-variable'))).toEqual([
+      'Engine/engine.speed',
+    ]);
+
+    // Combine with ECU pill: selecting Body yields empty state under Changed filter
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Body"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row')).toHaveLength(0);
+    expect(q('[data-testid="workbench-empty"]')).not.toBeNull();
+  });
+
+  it('renders 400 variables smoothly without inner scrollbars or ellipsis truncation', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    const make400Vars = (prefix: string, count: number): VariableInfo[] =>
+      Array.from({ length: count }, (_, i) => {
+        const idx = String(i + 1).padStart(3, '0');
+        const kind = i % 4;
+        if (kind === 0) {
+          return makeVar({
+            name: `${prefix}.very_long_digital_input_channel_identifier_${idx}`,
+            type: 'bool',
+            role: 'input',
+            writable: true,
+          });
+        }
+        if (kind === 1) {
+          return makeVar({
+            name: `${prefix}.digital_output_lamp_status_${idx}`,
+            type: 'bool',
+            role: 'output',
+            writable: false,
+          });
+        }
+        if (kind === 2) {
+          return makeVar({
+            name: `${prefix}.analog_input_setpoint_${idx}`,
+            type: 'real',
+            role: 'input',
+            writable: true,
+            min: 0,
+            max: 100,
+            unit: '%',
+          });
+        }
+        return makeVar({
+          name: `${prefix}.analog_output_sensor_${idx}`,
+          type: 'real',
+          role: 'output',
+          writable: false,
+          min: 0,
+          max: 5000,
+          unit: 'mV',
+        });
+      });
+
+    const started = performance.now();
+    await mount([
+      { name: 'Powertrain', connected: true, variables: make400Vars('pt', 200) },
+      { name: 'Chassis', connected: true, variables: make400Vars('ch', 200) },
+    ]);
+    const elapsedMs = performance.now() - started;
+
+    const rows = qAll<HTMLElement>('app-dense-variable-row');
+    expect(rows).toHaveLength(400);
+    expect(elapsedMs).toBeLessThan(10_000);
+
+    // No inner scrollbar on workbench view or grids
+    const wb = q<HTMLElement>('[data-testid="dense-workbench-view"]')!;
+    const wbStyle = getComputedStyle(wb);
+    expect(wbStyle.overflowY).not.toBe('auto');
+    expect(wbStyle.overflowY).not.toBe('scroll');
+    for (const grid of qAll<HTMLElement>('[data-testid="workbench-grid"]')) {
+      const style = getComputedStyle(grid);
+      expect(style.overflowY).not.toBe('auto');
+      expect(style.overflowY).not.toBe('scroll');
+    }
+
+    // Signal name wraps naturally without ellipsis truncation
+    const firstName = rows[0].querySelector<HTMLElement>('[data-testid="dense-name"]')!;
+    const nameStyle = getComputedStyle(firstName);
+    expect(nameStyle.overflowWrap).toBe('anywhere');
+    expect(nameStyle.textOverflow).not.toBe('ellipsis');
+
+    // ECU pill isolates 200 variables cleanly
+    q<HTMLButtonElement>('[data-testid="ecu-pill"][data-ecu="Chassis"]')!.click();
+    TestBed.tick();
+    expect(qAll('app-dense-variable-row')).toHaveLength(200);
+  });
+
+  it('clears changed-from-initial state on server restart with same run_id but preserves it across same-instance reconnect (B1)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    const peers = samplePeers();
+    await mount(peers);
+
+    sendValuesToAllWatches(100, {
+      Engine: {
+        'engine.enabled': false,
+        'engine.warning': false,
+        'engine.demand': 10,
+        'engine.offset': 0,
+        'engine.speed': 1000,
+      },
+      Body: { 'body.headlamp': false, 'body.voltage': 12.0 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    // Mutate engine.speed from 1000 -> 2500
+    sendValuesToAllWatches(200, {
+      Engine: { 'engine.speed': 2500 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    expect(q('[data-variable="Engine/engine.speed"]')?.getAttribute('data-changed')).toBe('true');
+
+    // Same-instance WebSocket reconnect with run_id '1': changed state must survive
+    fake.last().close(1006);
+    await vi.advanceTimersByTimeAsync(1_000);
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: streamSeq++,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: '1',
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 200,
+        time: null,
+        last_command: null,
+        launcher_state: {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: false,
+          paused_at_ms: null,
+          holding: false,
+          speed: 'max',
+          pacing: 'on-time',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: { write: ok },
+          outside: [],
+        },
+        allowed: {
+          start: refusal('already-running', 'running'),
+          stop: ok,
+          force: ok,
+          save: { ...ok, caution: null },
+        },
+        timeline_url: null,
+        intent: { start_paused: false },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        variables: {
+          state: 'ready',
+          reason: null,
+          peers,
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+      },
+      allowed: {
+        start: refusal('already-running', 'running'),
+        stop: ok,
+        force: ok,
+        save: { ...ok, caution: null },
+      },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: streamSeq++, run_id: '1', last_seq: 1 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    expect(q('[data-variable="Engine/engine.speed"]')?.getAttribute('data-changed')).toBe('true');
+
+    // New server instance ('inst-2') restarting with the same run_id '1': must reset baseline & changed state
+    fake.last().close(1006);
+    await vi.advanceTimersByTimeAsync(1_000);
+    fake.last().open();
+    streamSeq = 1;
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-2',
+      stream_seq: streamSeq++,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: '1',
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 100,
+        time: null,
+        last_command: null,
+        launcher_state: {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: false,
+          paused_at_ms: null,
+          holding: false,
+          speed: 'max',
+          pacing: 'on-time',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: { write: ok },
+          outside: [],
+        },
+        allowed: {
+          start: refusal('already-running', 'running'),
+          stop: ok,
+          force: ok,
+          save: { ...ok, caution: null },
+        },
+        timeline_url: null,
+        intent: { start_paused: false },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 2,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        variables: {
+          state: 'ready',
+          reason: null,
+          peers,
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+      },
+      allowed: {
+        start: refusal('already-running', 'running'),
+        stop: ok,
+        force: ok,
+        save: { ...ok, caution: null },
+      },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: streamSeq++, run_id: '1', last_seq: 1 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    expect(q('[data-variable="Engine/engine.speed"]')?.getAttribute('data-changed')).toBeNull();
+
+    // First reading on inst-2 becomes the fresh baseline (not flagged changed)
+    sendValuesToAllWatches(100, {
+      Engine: { 'engine.speed': 2500 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+    expect(q('[data-variable="Engine/engine.speed"]')?.getAttribute('data-changed')).toBeNull();
+  });
+
+  it('keeps pre-baseline written variables marked changed when first reading arrives with written value (B2)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount(samplePeers());
+
+    // No initial reading has arrived yet; user writes engine.enabled = true
+    const diRow = q<HTMLElement>('[data-variable="Engine/engine.enabled"]')!;
+    const diSwitch = diRow.querySelector<HTMLButtonElement>('[data-testid="dense-switch"]')!;
+    diSwitch.click();
+    TestBed.tick();
+    const writeReq = http.expectOne('api/write');
+    writeReq.flush({ run_id: '1', operation: 1 });
+    TestBed.tick();
+    expect(diRow.getAttribute('data-changed')).toBe('true');
+
+    // Operation settles as applied, and first watch reading arrives with the written value `true`
+    fake.last().send({
+      type: 'operation',
+      stream_seq: streamSeq++,
+      run_id: '1',
+      operation: {
+        seq: 1,
+        kind: 'write',
+        status: 'applied',
+        applied_at_ms: 0,
+        message: null,
+        peers: [{ name: 'Engine', status: 'applied', code: null, message: null }],
+      },
+    });
+    sendValuesToAllWatches(0, {
+      Engine: { 'engine.enabled': true, 'engine.speed': 0 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    // Must remain marked changed rather than storing the written value as baseline
+    expect(diRow.getAttribute('data-changed')).toBe('true');
+    expect(q('[data-variable="Engine/engine.speed"]')?.getAttribute('data-changed')).toBeNull();
+  });
+
+  it('resets stale numeric draft when blocked or run ends, ignores IME Enter, and clears local error on Escape (B3, B4, B5)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount(samplePeers());
+
+    sendValuesToAllWatches(100, {
+      Engine: { 'engine.demand': 25.5 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    const aiRow = q<HTMLElement>('[data-variable="Engine/engine.demand"]')!;
+    const aiInput = aiRow.querySelector<HTMLInputElement>('[data-testid="dense-number-input"]')!;
+    expect(aiInput.value).toBe('25.5');
+
+    // B4: IME composing Enter must NOT submit a write
+    aiInput.value = '50';
+    aiInput.dispatchEvent(new Event('input'));
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      cancelable: true,
+    });
+    aiInput.dispatchEvent(composingEnter);
+    TestBed.tick();
+    expect(composingEnter.defaultPrevented).toBe(false);
+    http.expectNone('api/write');
+
+    // B5: Out-of-range entry sets local error; Escape reverts draft AND clears error + data-error
+    aiInput.value = '999';
+    aiInput.dispatchEvent(new Event('input'));
+    aiInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+    expect(aiRow.getAttribute('data-error')).toBe('true');
+    expect(aiRow.querySelector('[data-testid="dense-error"]')?.textContent).toContain('100');
+    http.expectNone('api/write');
+
+    aiInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    TestBed.tick();
+    expect(aiInput.value).toBe('25.5');
+    expect(aiRow.getAttribute('data-error')).toBeNull();
+    expect(aiRow.querySelector('[data-testid="dense-error"]')).toBeNull();
+
+    // B3 + B5: Uncommitted draft and validation error both clear when row becomes blocked
+    aiInput.value = '999';
+    aiInput.dispatchEvent(new Event('input'));
+    aiInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+    expect(aiRow.getAttribute('data-error')).toBe('true');
+    expect(aiInput.value).toBe('999');
+
+    fake.last().send({
+      type: 'event',
+      stream_seq: streamSeq++,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq: 2,
+        t_ms: 200,
+        rev: 2,
+        phase: 'running',
+        paused: false,
+        paused_at_ms: null,
+        holding: false,
+        speed: 'max',
+        pacing: 'not-paced',
+        stop: { requests: 0, by: null },
+        scenario: true,
+        handed_over: false,
+        scenario_over_at_ms: null,
+        allowed: { write: refusal('scenario-running', 'scenario plays') },
+        outside: [],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    expect(aiInput.disabled).toBe(true);
+    expect(aiInput.value).toBe('25.5');
+    expect(aiRow.getAttribute('data-error')).toBeNull();
+    expect(aiRow.querySelector('[data-testid="dense-error"]')).toBeNull();
+  });
+
+  it('keeps connection-only participant ECUs visible in Workbench mode with their bus toggle (B6)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount([
+      {
+        name: 'Gateway',
+        connected: true,
+        variables: [
+          makeVar({ name: 'ecu.connected', type: 'bool', role: 'input', writable: true }),
+        ],
+      },
+      {
+        name: 'Body',
+        connected: true,
+        variables: [
+          makeVar({ name: 'body.headlamp', type: 'bool', role: 'output', writable: false }),
+        ],
+      },
+    ]);
+
+    expect(
+      qAll('[data-testid="workbench-ecu-section"]').map((s) => s.getAttribute('data-ecu')),
+    ).toEqual(['Gateway', 'Body']);
+    expect(
+      q('[data-testid="bus-connection"][data-variable="Gateway/ecu.connected"]'),
+    ).not.toBeNull();
+
+    // Selecting Input keeps Gateway visible with its bus toggle
+    q<HTMLButtonElement>('[data-testid="workbench-filter-input"]')!.click();
+    TestBed.tick();
+    expect(
+      qAll('[data-testid="workbench-ecu-section"]').map((s) => s.getAttribute('data-ecu')),
+    ).toEqual(['Gateway']);
+
+    // Selecting Output hides Gateway and shows Body
+    q<HTMLButtonElement>('[data-testid="workbench-filter-output"]')!.click();
+    TestBed.tick();
+    expect(
+      qAll('[data-testid="workbench-ecu-section"]').map((s) => s.getAttribute('data-ecu')),
+    ).toEqual(['Body']);
+  });
+
+  it('does not mark a variable changed when a pre-baseline write is refused (B8)', async () => {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
+    await mount([
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVar({ name: 'engine.demand', type: 'real', role: 'input', writable: true }),
+        ],
+      },
+    ]);
+
+    const demandRow = q('[data-variable="Engine/engine.demand"]')!;
+    const input = demandRow.querySelector<HTMLInputElement>('[data-testid="dense-number-input"]')!;
+    input.value = '50';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    TestBed.tick();
+
+    const writeReq = http.expectOne('api/write');
+    writeReq.flush(
+      { error: { code: 'not-writable', message: 'refused' } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    TestBed.tick();
+
+    sendValuesToAllWatches(0, { Engine: { 'engine.demand': 0 } });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    expect(demandRow.getAttribute('data-changed')).toBeNull();
+    expect(q('[data-testid="workbench-filter-changed"]')!.textContent).toContain('0');
   });
 });

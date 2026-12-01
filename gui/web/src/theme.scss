@@ -1,5 +1,6 @@
-// Material のテーマ。明るい配色と暗い配色の両方を持ち、OS の設定（prefers-color-scheme）に従う。
-// 色は --mat-sys-* のシステムトークンとして出る。画面の CSS はこのトークンを使い、色を直接書かない。
+// Precision Workbench theme built on Angular Material system tokens (--mat-sys-*).
+// Supports light and dark schemes via CSS color-scheme and light-dark(), defaulting to OS
+// preference and honoring manual overrides reflected in <meta name="color-scheme">.
 @use '@angular/material' as mat;
 
 html {
@@ -7,7 +8,7 @@ html {
   @include mat.theme(
     (
       color: mat.$azure-palette,
-      // フォントは外部から読まない（オフラインでも同じ見た目にするため）
+      // Offline system font stack so rendering stays identical without network access.
       typography: (
         plain-family: (
           system-ui,
@@ -25,4 +26,214 @@ html {
       density: 0,
     )
   );
+}
+
+// Map <meta name="color-scheme"> back to CSS color-scheme so manual Light/Dark overrides
+// cascade into light-dark() and native UI while keeping "light dark" as the no-JS default.
+html:has(> head > meta[name='color-scheme'][content='dark']) {
+  color-scheme: dark;
+}
+
+html:has(> head > meta[name='color-scheme'][content='light']) {
+  color-scheme: light;
+}
+
+:root {
+  // Raw light/dark Precision Workbench palette tokens
+  --pw-bg-light: #f1f5f9;
+  --pw-bg-dark: #0b1120;
+  --pw-surface-light: #ffffff;
+  --pw-surface-dark: #0f172a;
+  --pw-surface-subtle-light: #f8fafc;
+  --pw-surface-subtle-dark: #131c31;
+  --pw-surface-muted-light: #e2e8f0;
+  --pw-surface-muted-dark: #1e293b;
+  --pw-text-light: #0f172a;
+  --pw-text-dark: #f1f5f9;
+  --pw-text-muted-light: #475569;
+  --pw-text-muted-dark: #94a3b8;
+  --pw-border-light: #cbd5e1;
+  --pw-border-dark: #334155;
+  --pw-border-subtle-light: #e2e8f0;
+  --pw-border-subtle-dark: #1e293b;
+
+  --pw-accent-light: #0284c7;
+  --pw-accent-dark: #38bdf8;
+  --pw-on-accent-light: #ffffff;
+  --pw-on-accent-dark: #082f49;
+  --pw-accent-soft-light: #e0f2fe;
+  --pw-accent-soft-dark: #0c4a6e;
+  --pw-accent-ink-light: #0c4a6e;
+  --pw-accent-ink-dark: #e0f2fe;
+
+  --pw-teal-light: #0d9488;
+  --pw-teal-dark: #2dd4bf;
+  --pw-teal-soft-light: #ccfbf1;
+  --pw-teal-soft-dark: #134e4a;
+  --pw-teal-ink-light: #134e4a;
+  --pw-teal-ink-dark: #ccfbf1;
+
+  --pw-warn-light: #b45309;
+  --pw-warn-dark: #fbbf24;
+  --pw-warn-soft-light: #fef3c7;
+  --pw-warn-soft-dark: #451a03;
+  --pw-warn-ink-light: #78350f;
+  --pw-warn-ink-dark: #fef3c7;
+
+  --pw-error-light: #dc2626;
+  --pw-error-dark: #f87171;
+  --pw-on-error-light: #ffffff;
+  --pw-on-error-dark: #450a0a;
+  --pw-error-soft-light: #fee2e2;
+  --pw-error-soft-dark: #450a0a;
+  --pw-error-ink-light: #7f1d1d;
+  --pw-error-ink-dark: #fecaca;
+
+  --pw-nav-bg-light: #0f172a;
+  --pw-nav-bg-dark: #020617;
+  --pw-nav-border-light: #1e293b;
+  --pw-nav-border-dark: #1e293b;
+  --pw-control-bg-light: #ffffff;
+  --pw-control-bg-dark: #0f172a;
+
+  --pw-scrollbar-track-light: #e2e8f0;
+  --pw-scrollbar-track-dark: #0f172a;
+  --pw-scrollbar-thumb-light: #94a3b8;
+  --pw-scrollbar-thumb-dark: #475569;
+  --pw-shadow-color-light: rgb(15 23 42 / 0.06);
+  --pw-shadow-color-dark: rgb(0 0 0 / 0.45);
+
+  // Fallback defaults for browsers without light-dark()
+  --pw-bg: var(--pw-bg-light);
+  --pw-surface: var(--pw-surface-light);
+  --pw-surface-subtle: var(--pw-surface-subtle-light);
+  --pw-surface-muted: var(--pw-surface-muted-light);
+  --pw-text: var(--pw-text-light);
+  --pw-text-muted: var(--pw-text-muted-light);
+  --pw-border: var(--pw-border-light);
+  --pw-border-subtle: var(--pw-border-subtle-light);
+  --pw-accent: var(--pw-accent-light);
+  --pw-on-accent: var(--pw-on-accent-light);
+  --pw-accent-soft: var(--pw-accent-soft-light);
+  --pw-accent-ink: var(--pw-accent-ink-light);
+  --pw-teal: var(--pw-teal-light);
+  --pw-teal-soft: var(--pw-teal-soft-light);
+  --pw-teal-ink: var(--pw-teal-ink-light);
+  --pw-warn: var(--pw-warn-light);
+  --pw-warn-soft: var(--pw-warn-soft-light);
+  --pw-warn-ink: var(--pw-warn-ink-light);
+  --pw-error: var(--pw-error-light);
+  --pw-on-error: var(--pw-on-error-light);
+  --pw-error-soft: var(--pw-error-soft-light);
+  --pw-error-ink: var(--pw-error-ink-light);
+  --pw-nav-bg: var(--pw-nav-bg-light);
+  --pw-nav-border: var(--pw-nav-border-light);
+  --pw-control-bg: var(--pw-control-bg-light);
+  --pw-scrollbar-track: var(--pw-scrollbar-track-light);
+  --pw-scrollbar-thumb: var(--pw-scrollbar-thumb-light);
+  --pw-shadow-color: var(--pw-shadow-color-light);
+  --pw-shadow-sm: 0 1px 2px var(--pw-shadow-color), 0 1px 3px var(--pw-shadow-color);
+
+  @media (prefers-color-scheme: dark) {
+    --pw-bg: var(--pw-bg-dark);
+    --pw-surface: var(--pw-surface-dark);
+    --pw-surface-subtle: var(--pw-surface-subtle-dark);
+    --pw-surface-muted: var(--pw-surface-muted-dark);
+    --pw-text: var(--pw-text-dark);
+    --pw-text-muted: var(--pw-text-muted-dark);
+    --pw-border: var(--pw-border-dark);
+    --pw-border-subtle: var(--pw-border-subtle-dark);
+    --pw-accent: var(--pw-accent-dark);
+    --pw-on-accent: var(--pw-on-accent-dark);
+    --pw-accent-soft: var(--pw-accent-soft-dark);
+    --pw-accent-ink: var(--pw-accent-ink-dark);
+    --pw-teal: var(--pw-teal-dark);
+    --pw-teal-soft: var(--pw-teal-soft-dark);
+    --pw-teal-ink: var(--pw-teal-ink-dark);
+    --pw-warn: var(--pw-warn-dark);
+    --pw-warn-soft: var(--pw-warn-soft-dark);
+    --pw-warn-ink: var(--pw-warn-ink-dark);
+    --pw-error: var(--pw-error-dark);
+    --pw-on-error: var(--pw-on-error-dark);
+    --pw-error-soft: var(--pw-error-soft-dark);
+    --pw-error-ink: var(--pw-error-ink-dark);
+    --pw-nav-bg: var(--pw-nav-bg-dark);
+    --pw-nav-border: var(--pw-nav-border-dark);
+    --pw-control-bg: var(--pw-control-bg-dark);
+    --pw-scrollbar-track: var(--pw-scrollbar-track-dark);
+    --pw-scrollbar-thumb: var(--pw-scrollbar-thumb-dark);
+    --pw-shadow-color: var(--pw-shadow-color-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --pw-bg: light-dark(var(--pw-bg-light), var(--pw-bg-dark));
+    --pw-surface: light-dark(var(--pw-surface-light), var(--pw-surface-dark));
+    --pw-surface-subtle: light-dark(var(--pw-surface-subtle-light), var(--pw-surface-subtle-dark));
+    --pw-surface-muted: light-dark(var(--pw-surface-muted-light), var(--pw-surface-muted-dark));
+    --pw-text: light-dark(var(--pw-text-light), var(--pw-text-dark));
+    --pw-text-muted: light-dark(var(--pw-text-muted-light), var(--pw-text-muted-dark));
+    --pw-border: light-dark(var(--pw-border-light), var(--pw-border-dark));
+    --pw-border-subtle: light-dark(var(--pw-border-subtle-light), var(--pw-border-subtle-dark));
+    --pw-accent: light-dark(var(--pw-accent-light), var(--pw-accent-dark));
+    --pw-on-accent: light-dark(var(--pw-on-accent-light), var(--pw-on-accent-dark));
+    --pw-accent-soft: light-dark(var(--pw-accent-soft-light), var(--pw-accent-soft-dark));
+    --pw-accent-ink: light-dark(var(--pw-accent-ink-light), var(--pw-accent-ink-dark));
+    --pw-teal: light-dark(var(--pw-teal-light), var(--pw-teal-dark));
+    --pw-teal-soft: light-dark(var(--pw-teal-soft-light), var(--pw-teal-soft-dark));
+    --pw-teal-ink: light-dark(var(--pw-teal-ink-light), var(--pw-teal-ink-dark));
+    --pw-warn: light-dark(var(--pw-warn-light), var(--pw-warn-dark));
+    --pw-warn-soft: light-dark(var(--pw-warn-soft-light), var(--pw-warn-soft-dark));
+    --pw-warn-ink: light-dark(var(--pw-warn-ink-light), var(--pw-warn-ink-dark));
+    --pw-error: light-dark(var(--pw-error-light), var(--pw-error-dark));
+    --pw-on-error: light-dark(var(--pw-on-error-light), var(--pw-on-error-dark));
+    --pw-error-soft: light-dark(var(--pw-error-soft-light), var(--pw-error-soft-dark));
+    --pw-error-ink: light-dark(var(--pw-error-ink-light), var(--pw-error-ink-dark));
+    --pw-nav-bg: light-dark(var(--pw-nav-bg-light), var(--pw-nav-bg-dark));
+    --pw-nav-border: light-dark(var(--pw-nav-border-light), var(--pw-nav-border-dark));
+    --pw-control-bg: light-dark(var(--pw-control-bg-light), var(--pw-control-bg-dark));
+    --pw-scrollbar-track: light-dark(
+      var(--pw-scrollbar-track-light),
+      var(--pw-scrollbar-track-dark)
+    );
+    --pw-scrollbar-thumb: light-dark(
+      var(--pw-scrollbar-thumb-light),
+      var(--pw-scrollbar-thumb-dark)
+    );
+    --pw-shadow-color: light-dark(var(--pw-shadow-color-light), var(--pw-shadow-color-dark));
+  }
+
+  // Override Material system tokens with Precision Workbench tokens so every screen inherits
+  // the crisp slate/sky/teal workbench aesthetic consistently.
+  --mat-sys-background: var(--pw-bg);
+  --mat-sys-on-background: var(--pw-text);
+  --mat-sys-surface: var(--pw-surface);
+  --mat-sys-surface-container-lowest: var(--pw-surface);
+  --mat-sys-surface-container-low: var(--pw-surface-subtle);
+  --mat-sys-surface-container: var(--pw-surface);
+  --mat-sys-surface-container-high: var(--pw-surface-muted);
+  --mat-sys-surface-container-highest: var(--pw-surface-muted);
+  --mat-sys-on-surface: var(--pw-text);
+  --mat-sys-on-surface-variant: var(--pw-text-muted);
+  --mat-sys-primary: var(--pw-accent);
+  --mat-sys-on-primary: var(--pw-on-accent);
+  --mat-sys-primary-container: var(--pw-accent-soft);
+  --mat-sys-on-primary-container: var(--pw-accent-ink);
+  --mat-sys-secondary-container: var(--pw-surface-muted);
+  --mat-sys-on-secondary-container: var(--pw-text);
+  --mat-sys-tertiary: var(--pw-teal);
+  --mat-sys-tertiary-container: var(--pw-teal-soft);
+  --mat-sys-on-tertiary-container: var(--pw-teal-ink);
+  --mat-sys-error: var(--pw-error);
+  --mat-sys-on-error: var(--pw-on-error);
+  --mat-sys-error-container: var(--pw-error-soft);
+  --mat-sys-on-error-container: var(--pw-error-ink);
+  --mat-sys-outline: var(--pw-border);
+  --mat-sys-outline-variant: var(--pw-border-subtle);
+  --mat-sys-corner-extra-small: 4px;
+  --mat-sys-corner-small: 6px;
+  --mat-sys-corner-medium: 8px;
+  --mat-sys-level1: var(--pw-shadow-sm);
+
+  accent-color: var(--pw-accent);
+  scrollbar-color: var(--pw-scrollbar-thumb) var(--pw-scrollbar-track);
 }
