@@ -182,11 +182,14 @@ On Windows, add `--managed-python` to `uv venv` as well. For scripts that start 
 | `simulation.dashboard.yaml` | The layout of the **Variables** screen of the GUI. |
 | `simulation.live.yaml`, `simulation.live.dashboard.yaml` | A configuration file for watching and operating the ECUs, and its screen layout. |
 | `schema/` | JSON Schemas for the 3 kinds of YAML above. |
+| `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) for AI coding agents. |
 | `get_tools.py` | Downloads the tools (`vehicle_sil_launch` and the GUI) to `tools/`, checking the version and the SHA-256. |
 
 Because `schema/` is there, editors that use a YAML language server offer completion and descriptions of keys, and check the format. The first line of each YAML file, `# yaml-language-server: $schema=...`, points to its schema. Write the same line in YAML files that you add.
 
 Do not edit the files in `schema/` by hand: `get_tools.py` overwrites them with the schemas in the tools. It overwrites only files with the same names; files you added stay as they are.
+
+AI coding agents that read `.agents/skills/` discover the bundled `vehicle-sil-*` skills automatically (for Claude Code, link each skill under `.claude/skills/<name>` with `ln -s ../../.agents/skills/<name> .claude/skills/<name>`). See [AI agent workflow](https://github.com/rahanahu/vehicle-sil/blob/v0.8.0/docs/ai-workflow.md).
 
 ## Make it your own ECU
 

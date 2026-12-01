@@ -18,16 +18,31 @@ from . import common, deps, templates, verify, version as pkg_version
 from .common import Step, StepFailed, Usage
 
 
+def _copy_user_skills(dst_root: Path) -> None:
+    """Copy canonical user-facing skills as real files (never symlinks) under dst_root/<name>/."""
+    skills_src = common.ROOT / ".agents" / "skills"
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for skill in common.USER_SKILLS:
+        src = skills_src / skill
+        if src.is_symlink() or not (src / "SKILL.md").is_file():
+            raise StepFailed(f"canonical user skill missing or invalid: {src}")
+        for item in src.rglob("*"):
+            if item.is_symlink():
+                raise StepFailed(f"canonical user skill contains a symbolic link: {item}")
+        shutil.copytree(src, dst_root / skill, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
 def copy_template(into: Path) -> None:
     def ignore(directory: str, entries: list[str]) -> list[str]:
         top = Path(directory).resolve() == (common.ROOT / "template").resolve()
-        return [e for e in entries if e == "__pycache__" or (top and e in ("build", "bin", "tools", "schema"))]
+        return [e for e in entries if e == "__pycache__" or (top and e in ("build", "bin", "tools", "schema", ".agents"))]
 
     shutil.copytree(common.ROOT / "template", into, ignore=ignore)
     schema_dir = into / "schema"
     schema_dir.mkdir(parents=True, exist_ok=True)
     for name, source in common.TEMPLATE_SCHEMAS.items():
         shutil.copy2(source, schema_dir / name)
+    _copy_user_skills(into / ".agents" / "skills")
 
 
 def tools_command(args: argparse.Namespace) -> int:
@@ -232,6 +247,7 @@ def tools_command(args: argparse.Namespace) -> int:
             dst = stage / "protocol" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(protocol_dir / rel, dst)
+        _copy_user_skills(stage / "skills")
         shutil.copy2(common.ROOT / "LICENSE", stage)
         shutil.copy2(common.ROOT / "THIRD_PARTY_NOTICES.md", stage)
         deps.stage_licenses(s, build, stage / "licenses", web_licenses, bundled, args.allow_missing_licenses,
