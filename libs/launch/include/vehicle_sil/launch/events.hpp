@@ -37,7 +37,7 @@ inline constexpr int kEventsFormat = 4;
 inline constexpr int kVersionFormat = 1;
 /// What this launcher can do, by name, for a reader that asks "is it there" instead of comparing
 /// versions (`version --json`'s "features"). Names are only added.
-inline constexpr std::array<std::string_view, 42> kFeatures{"events",
+inline constexpr std::array<std::string_view, 43> kFeatures{"events",
                                                             "stdin-commands",
                                                             "check-variables",
                                                             "speed",
@@ -78,7 +78,8 @@ inline constexpr std::array<std::string_view, 42> kFeatures{"events",
                                                             "record-after-fail",
                                                             "manual-timeline",
                                                             "record-events",
-                                                            "record-can"};
+                                                            "record-can",
+                                                            "dynamic-scenarios"};
 
 /// `version`: "vehicle_sil_launch <version>\n".
 [[nodiscard]] std::string format_version_text();
@@ -270,6 +271,12 @@ public:
     /// "scenario_step" (run --scenario): a step of the scenario began ("status": "running") or was
     /// decided ("passed", "failed"), with the members of the result's "scenario"."steps".
     void scenario_step(const scenario::ScenarioStepRun& step) override;
+    /// "scenario_start" (allow_scenarios): a dynamic scenario was accepted and started.
+    void dynamic_scenario_start(const runner::DynamicScenarioStart& start) override;
+    /// "scenario_step" (allow_scenarios): includes `"scenario_id"` alongside the step members.
+    void dynamic_scenario_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step) override;
+    /// "scenario_result" (allow_scenarios): a dynamic scenario finished (passed, failed, or incomplete).
+    void dynamic_scenario_result(std::uint64_t scenario_id, const scenario::ScenarioRun& result) override;
     /// One line of a participant's output (`source`: its name) or of the launcher
     /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". The only
     /// event that may be dropped (see above).

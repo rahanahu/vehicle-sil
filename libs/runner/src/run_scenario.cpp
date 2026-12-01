@@ -165,6 +165,15 @@ void RunScenario::note_step(const scenario::ScenarioStepRun& step)
     out_.event([&step](RunEvents& e) { e.scenario_step(step); });
 }
 
+void RunScenario::note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step)
+{
+    if (step.status != scenario::StepStatus::Running)
+    {
+        out_.say("scenario #" + std::to_string(scenario_id) + ": " + scenario_step_text(step));
+    }
+    out_.event([scenario_id, &step](RunEvents& e) { e.dynamic_scenario_step(scenario_id, step); });
+}
+
 void RunScenario::drain_events(std::optional<SimTime> before)
 {
     if (!record_ || !record_->events_enabled())
@@ -425,6 +434,342 @@ void RunScenario::start(SimulationController& controller, RunOutcome& outcome)
     thread_ = std::thread([this, &controller] { loop(controller); });
 }
 
+void RunScenario::start_dynamic(SimulationController& controller, control_silkit::HubTransport& transport)
+{
+    if (!ctx_.plan.allow_scenarios)
+    {
+        return;
+    }
+    transport_ = &transport;
+    thread_ = std::thread([this, &controller] { dynamic_loop(controller); });
+
+    RunControls::DynamicScenarioHandler handler;
+    handler.prepare = ctx_.observers.prepare_dynamic_scenario;
+    handler.on_start = [this](std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
+                              const scenario::ScenarioCheck& check) {
+        DynamicScenarioStart start;
+        start.command_id = command_id;
+        start.scenario_id = scenario_id;
+        start.file = check.file;
+        start.name = check.name;
+        start.case_name = check.case_name;
+        start.steps = check.steps;
+        start.params = check.params;
+        start.end_ms = check.end_ms;
+        out_.event([&start](RunEvents& e) { e.dynamic_scenario_start(start); });
+    };
+    handler.enqueue = [this](std::uint64_t scenario_id, scenario::ScenarioCheck check) {
+        {
+            const std::lock_guard lock(queue_mutex_);
+            queued_job_ = DynamicJob{scenario_id, std::move(check)};
+        }
+        queue_cv_.notify_one();
+    };
+    ctx_.controls.set_dynamic_scenario_handler(std::move(handler));
+}
+
+void RunScenario::dynamic_loop(SimulationController& controller)
+{
+    trace::set_thread_name("scenario");
+    while (true)
+    {
+        DynamicJob job;
+        {
+            std::unique_lock lock(queue_mutex_);
+            queue_cv_.wait(lock, [this] { return quit_.load() || queued_job_.has_value(); });
+            if (quit_.load())
+            {
+                return;
+            }
+            job = std::move(*queued_job_);
+            queued_job_.reset();
+        }
+        active_job_ = std::move(job);
+        run_dynamic_job(controller);
+        if (quit_.load())
+        {
+            return;
+        }
+    }
+}
+
+void RunScenario::run_dynamic_job(SimulationController& controller)
+{
+    const std::uint64_t scenario_id = active_job_->id;
+    const std::string file = active_job_->check.file;
+    const scenario::Scenario& sc = *active_job_->check.scenario;
+    try
+    {
+        controller.guard_from(SimTime{});
+        SimTime p{};
+        while (true)
+        {
+            if (quit_.load())
+            {
+                return; // active_job_ stays set for finish_dynamic() to finalize as Incomplete
+            }
+            const SimulationController::GuardWaitResult waited =
+                controller.wait_guarded_result(std::chrono::milliseconds(50));
+            if (waited.status == SimulationController::GuardWaitResult::Status::Ended)
+            {
+                return; // active_job_ stays set for finish_dynamic() to finalize as Incomplete
+            }
+            if (waited.status == SimulationController::GuardWaitResult::Status::Guarded)
+            {
+                p = *waited.time;
+                break;
+            }
+        }
+
+        const SimTime origin = p + step_;
+        const std::int64_t origin_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(origin.time_since_epoch()).count();
+        const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
+        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms)
+        {
+            scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+            run.file = file;
+            run.status = scenario::ScenarioStatus::Failed;
+            run.start_at = origin;
+            run.over_at = p;
+            run.code = "scenario-time-overflow";
+            run.message = "the scenario anchored at " + std::to_string(origin_ms) +
+                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                          " ms)";
+            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+            return;
+        }
+
+        places_.clear();
+        places_.reserve(ctx_.config.participants.size());
+        for (const config::ParticipantConfig& part : ctx_.config.participants)
+        {
+            const auto used = std::find_if(sc.participants.begin(), sc.participants.end(),
+                                           [&part](const scenario::ScenarioParticipant& s) { return s.name == part.name; });
+            places_.push_back(used != sc.participants.end()
+                                  ? std::optional<std::size_t>(static_cast<std::size_t>(used - sc.participants.begin()))
+                                  : std::nullopt);
+        }
+
+        const std::vector<control::PeerInfo> peers = control_.hub().peers();
+        const std::vector<control_silkit::LinkInfo> links = transport_->links();
+        std::vector<scenario::EnginePeer> found(sc.participants.size());
+        std::vector<std::string> incarnations(places_.size());
+        std::vector<const control_silkit::LinkInfo*> ready_links(found.size(), nullptr);
+        for (std::size_t i = 0; i < found.size(); ++i)
+        {
+            const std::string& name = sc.participants[i].name;
+            const auto peer = std::find_if(peers.begin(), peers.end(), [&name](const control::PeerInfo& info) {
+                return info.participant == name && info.connected;
+            });
+            const auto link = std::find_if(links.begin(), links.end(), [&name](const control_silkit::LinkInfo& info) {
+                return info.participant == name && info.state == control_silkit::LinkState::Connected && info.ready;
+            });
+            if (peer != peers.end() && link != links.end())
+            {
+                ready_links[i] = &*link;
+                found[i].connected = true;
+                found[i].schema = peer->schema;
+                for (std::size_t place = 0; place < places_.size(); ++place)
+                {
+                    if (places_[place] == std::optional<std::size_t>(i))
+                    {
+                        incarnations[place] = peer->incarnation;
+                    }
+                }
+            }
+        }
+
+        if (sc.samples == scenario::ScenarioSamples::EveryStep)
+        {
+            std::vector<ScenarioNotObserved> not_observed;
+            const std::vector<bool> read = scenario::participants_read(sc);
+            for (std::size_t i = 0; i < found.size(); ++i)
+            {
+                const scenario::ScenarioParticipant& participant = sc.participants[i];
+                const control_silkit::LinkInfo* link = ready_links[i];
+                if (read[i] && link != nullptr && link->sample_period > participant.step)
+                {
+                    bool asked = false;
+                    for (std::size_t place = 0; place < places_.size(); ++place)
+                    {
+                        asked = asked || (places_[place] == std::optional<std::size_t>(i) &&
+                                          ctx_.plan.members[place].sample_every_step);
+                    }
+                    not_observed.push_back(
+                        ScenarioNotObserved{participant.name, link->sample_period, participant.step, asked});
+                }
+            }
+            if (!not_observed.empty())
+            {
+                std::string names;
+                for (const ScenarioNotObserved& coarse : not_observed)
+                {
+                    names += (names.empty() ? "" : ", ") + coarse.participant;
+                }
+                out_.say("scenario #" + std::to_string(scenario_id) + ": not begun: the scenario reads values of " +
+                         names + ", which sends them less often than every step of its own (scenario-not-observed)");
+                scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                run.file = file;
+                run.status = scenario::ScenarioStatus::Failed;
+                run.start_at = origin;
+                run.over_at = p;
+                finish_dynamic_job(controller,
+                                   DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
+                return;
+            }
+        }
+
+        std::vector<std::shared_ptr<const control::Snapshot>> raw_seeds =
+            samples_.dynamic_scenario_begins(std::move(incarnations), p);
+        std::vector<std::shared_ptr<const control::Snapshot>> seed_samples(sc.participants.size());
+        for (std::size_t place = 0; place < places_.size(); ++place)
+        {
+            if (places_[place] && place < raw_seeds.size())
+            {
+                seed_samples[*places_[place]] = std::move(raw_seeds[place]);
+            }
+        }
+
+        port_ = std::make_unique<HubPort>(control_.hub());
+        port_->give_up = [this] { return quit_.load(); };
+        engine_ = std::make_unique<scenario::ScenarioEngine>(
+            sc, step_, *port_,
+            [this, scenario_id](const scenario::ScenarioStepRun& step) { note_dynamic_step(scenario_id, step); },
+            /*record=*/nullptr,
+            ctx_.plan.stop_at_ms
+                ? std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(*ctx_.plan.stop_at_ms))
+                : std::nullopt,
+            /*record_after_fail=*/std::chrono::milliseconds(0),
+            /*origin=*/origin);
+        engine_->begin_at(p, found, seed_samples);
+        if (engine_->over())
+        {
+            scenario::ScenarioRun run = engine_->run();
+            run.file = file;
+            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+            return;
+        }
+        controller.guard_from(p + SimDuration(1));
+
+        while (!quit_.load())
+        {
+            const SimulationController::GuardWaitResult waited =
+                controller.wait_guarded_result(std::chrono::milliseconds(50));
+            if (waited.status == SimulationController::GuardWaitResult::Status::Ended)
+            {
+                return; // active_job_ and engine_ stay intact for finish_dynamic()
+            }
+            if (waited.status != SimulationController::GuardWaitResult::Status::Guarded)
+            {
+                continue;
+            }
+            const SimTime cur_p = *waited.time;
+            trace::instant("scenario.woken", to_ns(cur_p));
+            const trace::Span traceTick("scenario.tick", to_ns(cur_p));
+            drain(cur_p);
+            if (engine_->tick(cur_p))
+            {
+                scenario::ScenarioRun run = engine_->run();
+                run.file = file;
+                finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                return;
+            }
+            controller.guard_from(cur_p + SimDuration(1));
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::string err = *e.what() != '\0' ? e.what() : "exception without message";
+        scenario::ScenarioRun run = engine_ ? engine_->run() : scenario::scenario_not_run(sc);
+        run.file = file;
+        if (run.status == scenario::ScenarioStatus::NotRun || run.status == scenario::ScenarioStatus::Passed)
+        {
+            run.status = scenario::ScenarioStatus::Incomplete;
+        }
+        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, std::move(err)});
+    }
+}
+
+void RunScenario::finish_dynamic_job(SimulationController& controller, DynamicScenarioResult res)
+{
+    samples_.scenario_ends();
+    controller.guard_from(std::nullopt);
+    engine_.reset();
+    port_.reset();
+    places_.clear();
+    active_job_.reset();
+
+    const std::uint64_t scenario_id = res.scenario_id;
+    dynamic_results_.push_back(std::move(res));
+    const scenario::ScenarioRun& finalized = dynamic_results_.back().result;
+    ctx_.controls.complete_dynamic_scenario([this, scenario_id, &finalized] {
+        out_.event([scenario_id, &finalized](RunEvents& e) { e.dynamic_scenario_result(scenario_id, finalized); });
+    });
+}
+
+void RunScenario::finish_dynamic(SimulationController& controller, const WatchResult& watched, RunOutcome& outcome)
+{
+    ctx_.controls.clear_dynamic_scenario_handler();
+    {
+        const std::lock_guard lock(queue_mutex_);
+        quit_.store(true);
+    }
+    queue_cv_.notify_all();
+    if (thread_.joinable())
+    {
+        thread_.join();
+    }
+    if (active_job_)
+    {
+        const std::uint64_t scenario_id = active_job_->id;
+        const std::string file = active_job_->check.file;
+        scenario::ScenarioRun run;
+        if (engine_)
+        {
+            if (!engine_->over())
+            {
+                const bool stoppedAt = watched.end == WatchEnd::Ended &&
+                                       watched.state == orch::ParticipantState::Shutdown && ctx_.plan.stop_at_ms &&
+                                       controller.wall_time_to_stop_at().has_value();
+                if (stoppedAt)
+                {
+                    const SimTime now = controller.time_state().now;
+                    drain(now);
+                    engine_->stopped_at(now);
+                }
+                else
+                {
+                    engine_->cut_short();
+                }
+            }
+            if (watched.end == WatchEnd::Failed && !engine_->had_failing_tail())
+            {
+                engine_->superseded();
+            }
+            run = engine_->run();
+            run.file = file;
+        }
+        else
+        {
+            run = scenario::scenario_not_run(*active_job_->check.scenario);
+            run.file = file;
+            run.status = scenario::ScenarioStatus::Incomplete;
+        }
+        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+    }
+    if (queued_job_)
+    {
+        const std::uint64_t scenario_id = queued_job_->id;
+        scenario::ScenarioRun run = scenario::scenario_not_run(*queued_job_->check.scenario);
+        run.file = queued_job_->check.file;
+        run.status = scenario::ScenarioStatus::Incomplete;
+        queued_job_.reset();
+        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+    }
+    outcome.scenario.dynamic_results = std::move(dynamic_results_);
+}
+
 void RunScenario::loop(SimulationController& controller)
 {
     trace::set_thread_name("scenario");
@@ -447,8 +792,13 @@ void RunScenario::loop(SimulationController& controller)
             drain(p);
             if (engine_->tick(p))
             {
-                can_recorder_.recording_ends();
-                pending_can_.clear();
+                if (record_ != nullptr)
+                {
+                    samples_.events_ends();
+                    can_recorder_.recording_ends();
+                    pending_events_.clear();
+                    pending_can_.clear();
+                }
                 if (ctx_.plan.after_scenario == config::AfterScenario::Pause &&
                     engine_->run().status == scenario::ScenarioStatus::Passed &&
                     TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p, quit_,
@@ -507,6 +857,11 @@ void RunScenario::wake_waiters()
 
 void RunScenario::finish(SimulationController& controller, const WatchResult& watched, bool for_scenario, RunOutcome& outcome)
 {
+    if (ctx_.plan.allow_scenarios)
+    {
+        finish_dynamic(controller, watched, outcome);
+        return;
+    }
     if (ctx_.scenario == nullptr)
     {
         return;
@@ -535,12 +890,17 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
     {
         RunSamples& samples;
         RunCanRecorder& can;
+        bool has_record;
         ~Ends()
         {
             samples.scenario_ends();
-            can.recording_ends();
+            if (has_record)
+            {
+                samples.events_ends();
+                can.recording_ends();
+            }
         }
-    } ends{samples_, can_recorder_};
+    } ends{samples_, can_recorder_, record_ != nullptr};
     const bool was_in_failing_tail = engine_->in_failing_tail();
     const bool had_failing_tail = engine_->had_failing_tail();
     if (!engine_->over())
@@ -585,13 +945,29 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
 
 void RunScenario::end()
 {
-    quit_.store(true);
+    if (ctx_.plan.allow_scenarios)
+    {
+        ctx_.controls.clear_dynamic_scenario_handler();
+    }
+    {
+        const std::lock_guard lock(queue_mutex_);
+        quit_.store(true);
+    }
+    queue_cv_.notify_all();
     if (thread_.joinable())
     {
         thread_.join();
     }
     samples_.scenario_ends();
-    can_recorder_.recording_ends();
+    if (record_ != nullptr)
+    {
+        samples_.events_ends();
+        can_recorder_.recording_ends();
+    }
+    if (ctx_.plan.allow_scenarios)
+    {
+        ctx_.controls.complete_dynamic_scenario({});
+    }
 }
 
 } // namespace vehicle_sil::runner::detail

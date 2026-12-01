@@ -118,7 +118,8 @@ _RUN_ALLOWED_RANGE_KEYS: dict[str, tuple[tuple[str, str], bool]] = {
 }
 _EVENTS_V4_OTHER_KINDS = frozenset({
     "phase", "check", "registry", "control_server", "control_link",
-    "scenario_step", "log", "log_dropped", "outside", "finding", "time", "heartbeat",
+    "scenario_start", "scenario_step", "scenario_result",
+    "log", "log_dropped", "outside", "finding", "time", "heartbeat",
 })
 
 

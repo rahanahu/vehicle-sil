@@ -220,7 +220,7 @@ The kind of declaration decides which variables a scenario can write.
 | Kind of variable | Write | Read (conditions) |
 |---|---|---|
 | Input | Can be written with `set`, `ramp` and `wave`. | Yes. |
-| Parameter | Can be written only with a `set` at time 0 (applied before the first simulation step). | Yes. |
+| Parameter | Can be written only with a `set` at time 0 (applied before the first simulation step); rejected at check time in dynamic scenarios (`run_scenario`, since step 0 has already passed). | Yes. |
 | Output | Cannot be written. | Yes. |
 
 Values of `set`, `ramp` and `wave` must be within the variable's range (`min`, `max`). `ramp` works only on integer and real variables (integer values are rounded). Each waveform of `wave` works on certain types only.
@@ -280,7 +280,7 @@ The JSON Schema is [schema/scenario.schema.json](../schema/scenario.schema.json)
 
 ## Timing
 
-The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`. Before the first step, the "end of the previous step" is 0.
+The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`. Before the first step, the "end of the previous step" is 0. For a dynamic scenario launched via `run_scenario` on an `--allow-scenarios` run, scenario times (`at_ms`, `end_ms`, `dither` phase, `over_at_ms`, and `steps[].start_ms` / `steps[].at_ms`) are anchored relative to the scenario's dynamic start virtual time `start_ms` (`P + time_step_ms` after the guarded controller step `P`).
 
 | Step | Ends at | Known before the run |
 |---|---|---|
@@ -1216,7 +1216,7 @@ Keys about the `dither`s:
 
 ### The `scenario` of `run --json`
 
-`scenario` is at the top level (only with `--scenario`).
+`scenario` is at the top level (only with `--scenario`). With `--allow-scenarios`, dynamic scenario results appear instead in top-level `scenarios[]` (array of `{ "scenario_id", "scenario" }`, where each `scenario` matches this shape with `"start_ms"` right after `"status"` and `"file": "<inline>"` for inline `yaml`).
 
 | Key | Meaning |
 |---|---|
@@ -1394,6 +1394,7 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 | `scenario-templates` | Reusable scenario templates (`- template:`), `call_stack` provenance, and `param_meta` / `missing_params` | `template` is an unknown-key error. |
 | `scenario-variable-compare` | Runtime variable-to-variable comparisons (`{ variable: <participant>.<variable> }`) in `expect` and `wait_until` | `variable` in a condition is an unknown-key or type error. |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` post-failure passive tail recording into `--timeline` | `--record-after-fail-ms` is a usage error and `"record_after_fail_ms"` is an unknown-key error. |
+| `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` during free-run, `scenario_start` / `scenario_result` events, and `result.scenarios[]` | `--allow-scenarios` is a usage error, `"allow_scenarios"` is an unknown-key error, and `run_scenario` is an unknown command. |
 
 [simulation-events.md](simulation-events.md) lists every `features` name.
 

@@ -15,6 +15,8 @@
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/run_sink.hpp"
 #include "vehicle_sil/launch/timeline_format.hpp"
+#include "vehicle_sil/scenario/scenario.hpp"
+#include "vehicle_sil/scenario/scenario_run.hpp"
 
 #include "vehicle_sil/process/paths.hpp"
 
@@ -49,7 +51,8 @@ struct OwnControls
 
     OwnControls(runner::StopRequests* stops, const RunIntent& intent, const runner::RunObservers& given, RunEventSink* events,
                 bool control_server) :
-      controls(stops != nullptr ? *stops : none, intent.start_paused, observers(events), intent.scenario.has_value())
+      controls(stops != nullptr ? *stops : none, intent.start_paused, observers(events), intent.scenario.has_value(),
+               intent.allow_scenarios)
     {
         if (given.interrupt_name)
         {
@@ -86,6 +89,7 @@ runner::RunChoices run_choices(const RunRequest& request)
     }
     choices.record_events = request.intent.record_events;
     choices.record_can = request.intent.record_can;
+    choices.allow_scenarios = request.intent.allow_scenarios;
     return choices;
 }
 
@@ -190,7 +194,8 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
               "RunEventSink::state(), or leave `events` null.");
         }
         const bool scenario = request.intent.scenario.has_value();
-        if (lent.controls->start_paused() != request.intent.start_paused || lent.controls->scenario() != scenario)
+        if (lent.controls->start_paused() != request.intent.start_paused || lent.controls->scenario() != scenario ||
+            lent.controls->allow_scenarios() != request.intent.allow_scenarios)
         {
             const auto yes_no = [](bool b) { return std::string(b ? "true" : "false"); };
             // What goes wrong, for each that differs.
@@ -198,6 +203,11 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             if (lent.controls->scenario() != scenario)
             {
                 why = "while a scenario plays, a control server's client must not write variables";
+            }
+            if (lent.controls->allow_scenarios() != request.intent.allow_scenarios)
+            {
+                why += std::string(why.empty() ? "" : "; ") +
+                       "only a run with allow_scenarios: true accepts dynamic run_scenario commands";
             }
             if (lent.controls->start_paused() != request.intent.start_paused)
             {
@@ -207,11 +217,13 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             // Without controls the run makes its own, unless a control server of its own needs the caller's.
             const bool may_leave_null = !request.host.control || lent.control_endpoint != nullptr;
             throw std::invalid_argument(
-              "RunLent::controls were made with start_paused " + yes_no(lent.controls->start_paused()) + " and scenario " +
-              yes_no(lent.controls->scenario()) + ", but the request has start_paused " +
-              yes_no(request.intent.start_paused) + " and scenario " + yes_no(scenario) +
+              "RunLent::controls were made with start_paused " + yes_no(lent.controls->start_paused()) + ", scenario " +
+              yes_no(lent.controls->scenario()) + " and allow_scenarios " + yes_no(lent.controls->allow_scenarios()) +
+              ", but the request has start_paused " + yes_no(request.intent.start_paused) + ", scenario " +
+              yes_no(scenario) + " and allow_scenarios " + yes_no(request.intent.allow_scenarios) +
               " (RunIntent): the controls' rules would answer for another run (" + why +
-              "); make the RunControls with RunIntent::start_paused and RunIntent::scenario.has_value()" +
+              "); make the RunControls with RunIntent::start_paused, RunIntent::scenario.has_value() and "
+              "RunIntent::allow_scenarios" +
               (may_leave_null ? ", or leave `controls` null." : "."));
         }
         if (lent.controls->control_server() != control_server)
@@ -366,9 +378,130 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     // sink's own members (check(), phase(), state()) are called here only.
     runner::RunChoices choices = run_choices(request);
     choices.recorded_variables = report.check.recorded_variables;
+    runner::RunObservers run_observers = observers;
+    if (request.intent.allow_scenarios && !run_observers.prepare_dynamic_scenario)
+    {
+        const scenario::ScenarioCatalog catalog = scenario::scenario_catalog(report.check);
+        std::vector<config::ParamValue> fallback_params = report.check.config->params;
+        for (config::ParamValue param : request.intent.params)
+        {
+            param.source = config::ParamSource::RequestFile;
+            fallback_params.push_back(std::move(param));
+        }
+        const config::CheckReport* const checked_ptr = &report.check;
+        const std::string variant = report.check.config->variant;
+        const std::vector<std::string> variants = report.check.variants;
+        run_observers.prepare_dynamic_scenario =
+            [base, catalog, fallback_params = std::move(fallback_params), checked_ptr, variant, variants](
+                const runner::DynamicScenarioRequest& req, std::int64_t step_ms,
+                std::optional<std::int64_t> current_sim_ms) -> runner::PreparedDynamicScenario {
+            runner::PreparedDynamicScenario out;
+            std::string text;
+            std::string file_label;
+            std::filesystem::path files_dir = base;
+            if (!req.scenario.empty())
+            {
+                std::filesystem::path sc_path = process::path_from_utf8(req.scenario);
+                if (sc_path.is_relative())
+                {
+                    sc_path = base / sc_path;
+                }
+                if (const std::string err = read_scenario_file(sc_path, text); !err.empty())
+                {
+                    out.error = err;
+                    return out;
+                }
+                file_label = req.scenario;
+                files_dir = sc_path.parent_path();
+            }
+            else
+            {
+                text = req.yaml;
+                file_label = "<inline>";
+            }
+            if (!req.files_beside.empty())
+            {
+                std::filesystem::path fb = process::path_from_utf8(req.files_beside);
+                files_dir = fb.is_relative() ? (base / fb) : fb;
+            }
+
+            scenario::ScenarioContext context;
+            context.variant = variant;
+            context.variants = variants;
+            context.params = fallback_params;
+            context.params.insert(context.params.end(), req.params.begin(), req.params.end());
+            context.scenario_file = file_label;
+            context.read_file = files_in_directory(files_dir);
+            context.read_template = files_in_directory(files_dir, "the template file");
+            if (!req.scenario_case.empty())
+            {
+                context.case_name = req.scenario_case;
+            }
+            context.dynamic = true;
+
+            scenario::ScenarioRead read = scenario::read_scenario(text, catalog, context);
+            if (!read.usage_errors.empty())
+            {
+                out.error = read.usage_errors.front().message;
+                return out;
+            }
+            for (const config::Finding& f : read.findings)
+            {
+                if (f.severity == config::Severity::Error)
+                {
+                    out.error = f.message;
+                    return out;
+                }
+            }
+            if (!read.scenario)
+            {
+                out.error = "the dynamic scenario could not be read";
+                return out;
+            }
+            for (const config::Finding& f : scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version()))
+            {
+                if (f.severity == config::Severity::Error)
+                {
+                    out.error = f.message;
+                    return out;
+                }
+            }
+            if (current_sim_ms)
+            {
+                const std::int64_t approx_origin = *current_sim_ms + step_ms;
+                const std::int64_t max_nominal = scenario::scenario_max_nominal_ms(*read.scenario);
+                if (approx_origin > config::kMaxMillis || max_nominal > config::kMaxMillis - approx_origin)
+                {
+                    out.error = "the scenario anchored at " + std::to_string(approx_origin) +
+                                " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                                " ms)";
+                    return out;
+                }
+            }
+
+            scenario::ScenarioCheck sc_check;
+            sc_check.file = std::move(file_label);
+            sc_check.name = std::move(read.name);
+            sc_check.case_name = std::move(read.case_name);
+            sc_check.cases = std::move(read.cases);
+            sc_check.case_details = std::move(read.case_details);
+            sc_check.steps = read.steps;
+            sc_check.end_ms = read.end_ms;
+            sc_check.scenario = std::move(read.scenario);
+            sc_check.params = std::move(read.params);
+            sc_check.param_meta = std::move(read.param_meta);
+            sc_check.missing_params = std::move(read.missing_params);
+            sc_check.only = std::move(read.only);
+            sc_check.skipped = read.skipped;
+            sc_check.unchecked_expects = read.unchecked_expects;
+            sc_check.not_for_variant = read.not_for_variant;
+            out.check = std::move(sc_check);
+            return out;
+        };
+    }
     runner::detail::Runner runner(runner::plan_run(report.check, detail::scenario_of(report.check), base, choices, limits,
                            server_of_run != nullptr),
-                  observers, lent.events, controls);
+                  run_observers, lent.events, controls);
     // The control server between the Runner's two stages: after the run's files are open, before
     // the registry listens. The Runner does not know the server; it is told what became of it.
     runner::detail::ControlServerStart server;

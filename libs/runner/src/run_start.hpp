@@ -183,6 +183,7 @@ private:
     RunOutput& out_;
     RunControl& control_;
     RunNotes& notes_;
+    RunScenario& scenario_;
     RunParticipants& participants_;
     RunOutcome& outcome_; ///< the main thread's
     StartShared shared_;

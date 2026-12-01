@@ -285,6 +285,26 @@ std::vector<bool> sample_every_step_participants(const config::CheckReport& chec
     return out;
 }
 
+std::vector<bool> sample_every_step_all_participants(const config::CheckReport& check)
+{
+    std::vector<bool> out(check.config ? check.config->participants.size() : 0, false);
+    if (!check.config)
+    {
+        return out;
+    }
+    for (std::size_t i = 0; i < out.size(); ++i)
+    {
+        const config::ParticipantConfig& p = check.config->participants[i];
+        if (p.enabled && p.describe && i < check.participants.size() &&
+            check.participants[i].status == config::ParticipantStatus::Described && check.participants[i].ecu)
+        {
+            const config::SeenEcu seen(p, *check.participants[i].ecu);
+            out[i] = seen.step().has_value() && seen.takes(ecu_executable::kFeatureSampleEveryStep);
+        }
+    }
+    return out;
+}
+
 std::vector<config::Finding> scenario_samples_findings(const config::CheckReport& check, const Scenario& scenario, std::string_view launcher_version)
 {
     std::vector<config::Finding> out;

@@ -122,13 +122,13 @@ The run ID is not a credential: anyone who may call `Ping` can read it. It only 
 
 ### While a scenario runs
 
-In a scenario run (`--scenario`), a client can read, wait, move time and stop. While the scenario is replaying (including up to `end_ms`), it cannot write variables. With `--after-scenario pause` (or `"after_scenario": "pause"` in a `--request` file / `serve` `intent`; launcher feature `scenario-handover`), a scenario that passes hands over to manual control on the same Run while paused, unlocking writes.
+In a scenario run (`--scenario`) or while a dynamic scenario (`run_scenario` on an `--allow-scenarios` run) is active, a client can read, wait, move time and stop, but it cannot write variables. For a static scenario with `--after-scenario pause` (or `"after_scenario": "pause"` in a `--request` file / `serve` `intent`; launcher feature `scenario-handover`), a scenario that passes hands over to manual control on the same Run while paused, unlocking writes. For a dynamic scenario, writes are refused with `scenario-running` (`"variables cannot be written while a scenario is running: wait for scenario_result before writing"`) until the scenario finishes and emits `scenario_result`, at which point writes unlock automatically and free-run continues (with `handed_over` remaining `false`).
 
-| Call | During scenario replay | After `after_scenario: "pause"` handover |
+| Call | During scenario replay | After `after_scenario: "pause"` handover or dynamic `scenario_result` |
 |---|---|---|
 | Read and wait calls, `Stop` | Work as usual. | Work as usual. |
-| Write calls (`Write`, `ForgetPeer`) | Rejected with `FAILED_PRECONDITION` (`vehicle-sil-reason`: `scenario-running`). | Unlocked on the same Run (`handed_over: true` in `state`), and work as in a run without a scenario. |
-| Calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) | Work as in a run without a scenario (launcher feature `scenario-time`). They do not change the result of the scenario. | Work as usual from the paused handover step (`Step`, `RunUntil`, `Resume` advance from that virtual time). |
+| Write calls (`Write`, `ForgetPeer`) | Rejected with `FAILED_PRECONDITION` (`vehicle-sil-reason`: `scenario-running`). | Unlocked on the same Run (`handed_over: true` after handover; `scenario: false` after `scenario_result`), and work as in a run without a scenario. |
+| Calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) | Work as in a run without a scenario (launcher feature `scenario-time`). They do not change the result of the scenario. | Work as usual (`Step`, `RunUntil`, `Resume` advance from the paused handover step, or free-run continues after `scenario_result`). |
 
 `vehicle-sil-reason` in the trailing metadata (value `scenario-running`) identifies the rejection of a write before handover. For the table of calls and the guarantees, see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control).
 
@@ -581,7 +581,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
     print(launch.wait()["result"])       # the same result as run --json
 ```
 
-In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)`, all options after `config` are keyword-only. The host-configuration keyword arguments match `Serve(...)`, and the per-run keyword arguments match `Serve.start(...)`: pass at most one of `request`, `intent`, or inline per-run keyword arguments (`variant`, `params`, `scenario`, `case`, `disable`, `enable`, `manual`, `connect`, `time_policy`, `speed`, `start_paused`, `strict`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`), with optional `timeline`. `arguments` is restricted to host CLI flags of `serve --once`; passing per-run CLI flags such as `--speed`, `--stop-at-ms`, `--scenario`, `--param`, or `--request` in `arguments` raises `ValueError`.
+In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, allow_scenarios=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)`, all options after `config` are keyword-only. The host-configuration keyword arguments match `Serve(...)`, and the per-run keyword arguments match `Serve.start(...)`: pass at most one of `request`, `intent`, or inline per-run keyword arguments (`variant`, `params`, `scenario`, `case`, `disable`, `enable`, `manual`, `connect`, `time_policy`, `speed`, `start_paused`, `strict`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario`, `allow_scenarios`, `record`, `record_after_fail_ms`, `record_events`, `record_can`), with optional `timeline`. `arguments` is restricted to host CLI flags of `serve --once`; passing per-run CLI flags such as `--speed`, `--stop-at-ms`, `--scenario`, `--param`, or `--request` in `arguments` raises `ValueError`.
 
 | Member | Details |
 |---|---|
@@ -591,6 +591,8 @@ In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tl
 | `result` | The result. |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | Waits for the first event whose keys have the given values. |
 | `send(command)` | Sends one command line to stdin. |
+| `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | Runs a dynamic scenario on a `Launch(..., allow_scenarios=True, ...)` session (delegating to `RunHandle.run_scenario(...)`). |
+| `wait_scenario(scenario_id=None, timeout=60.0)` | Waits for a dynamic `scenario_result` event on this run (delegating to `RunHandle.wait_scenario(...)`). |
 | `stop()` | Sends `{"command":"stop"}`. Leaving `with` also stops the launcher if it is running. |
 | `wait(timeout=120.0)` | Waits for the launcher to end and returns the result. |
 | `close()` | Stops the launcher if running and closes pipes (`__exit__` calls this). |
@@ -630,7 +632,7 @@ In `Serve(launcher, config, *, once=False, control=False, address="0", credentia
 | `pid`, `returncode`, `stderr_text` | The child PID, exit code (`None` while running), and captured stderr tail (capped at 64 KiB) when `stderr=subprocess.PIPE`. |
 | `prepare(*, variant=None, disable=(), enable=(), manual=(), id=None, timeout=30.0)` | Sends `prepare` and returns the `prepare` reply (`accepted`, `status`, `metadata`, `findings`). |
 | `status(timeout=30.0, *, id=None)` | Sends `status` and returns the current `status` event. |
-| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | Starts one run and returns a `RunHandle`. Pass at most one of `request`, `intent`, or per-run keyword arguments (`variant`, `params`, `scenario`, `case`, `disable`, `enable`, `manual`, `connect`, `time_policy`, `speed`, `start_paused`, `strict`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`). An oversized inline intent automatically falls back to a temporary request file and cleans it up. |
+| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | Starts one run and returns a `RunHandle`. Pass at most one of `request`, `intent`, or per-run keyword arguments (`variant`, `params`, `scenario`, `case`, `disable`, `enable`, `manual`, `connect`, `time_policy`, `speed`, `start_paused`, `strict`, `stop_at_ms`, `late_tolerance_ms`, `after_scenario`, `allow_scenarios`, `record`, `record_after_fail_ms`, `record_events`, `record_can`). An oversized inline intent automatically falls back to a temporary request file and cleans it up. |
 | `wait(timeout=60.0)` | Waits for the launcher child process to exit and returns its exit code (unlike `RunHandle.wait()`). |
 | `close_input()`, `close(timeout=60.0)` | `close_input()` closes stdin (EOF shutdown) without waiting; `close()` closes stdin, waits for the child process, joins reader threads, and removes any remaining temporary request files. |
 
@@ -642,6 +644,8 @@ In `Serve(launcher, config, *, once=False, control=False, address="0", credentia
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | Waits for the first matching event of this run. |
 | `control(**options)` | Returns `Control(run.address, run=run.id, **options)`. Passing `run=...` raises `TypeError`. |
 | `send(command)` | Sends a stdin command targeted at this run (`"run": run.id`). |
+| `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | Runs a dynamic scenario on a run started with `allow_scenarios=True`. Pass exactly one of `scenario` (path) or `yaml` (inline YAML string; strings that would exceed the 64 KiB stdin line limit spill automatically to a temporary file with `files_beside` defaulting to the config directory and are deleted afterward). Raises `ServeError` (with `reason` such as `"scenarios-not-allowed"`, `"scenario-busy"`, `"scenario-check-failed"`, `"not-set-up"`) if refused; returns the `scenario_start` event when `wait=False`, or awaits and returns the `scenario_result` event within the remaining `timeout` when `wait=True`. |
+| `wait_scenario(scenario_id=None, timeout=60.0)` | Returns an already buffered `scenario_result` event or waits for the next matching one (`scenario_id` if given, otherwise the next unconsumed one in order). Raises `ServeError` if the run ends first or the timeout expires. |
 | `stop(force=None, *, id=None)` | Sends `stop` for this run (`False` graceful, `True` forced, `None` default graceful). |
 | `wait(timeout=120.0)` | Waits for this run's Events v4 `result` event and returns its inner `result` dict (while `result_event` holds the full event, which embeds the settled `status` with no separate `idle` event). |
 
@@ -974,7 +978,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 |---|---|
 | `ControlError` | A call failed (`code` and `reason` describe the failure). |
 | `LaunchError` | The launcher ended without printing a result, or the run ended before the awaited event arrived. |
-| `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"` or `"busy"`). |
+| `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`, `run_scenario`, `wait_scenario`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"`, `"busy"`, `"scenarios-not-allowed"`, `"scenario-busy"`, or `"scenario-check-failed"`). |
 | `TimelineError` | Subclass of `ValueError`; a timeline file could not be read, is not format 2, has malformed structure, or received an invalid query argument. |
 | `ControlWarning` | `peers()` was called while the server cannot read the simulation state. |
 

@@ -60,8 +60,9 @@ public:
     };
 
     /// `names`: the participants in the order of the configuration (the places the samples are
-    /// given under). `plan`: who is counted where.
-    RunSamples(std::vector<std::string> names, TrafficPlan plan);
+    /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
+    /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
+    RunSamples(std::vector<std::string> names, TrafficPlan plan, bool keep_history = false);
     ~RunSamples();
     RunSamples(const RunSamples&) = delete;
     RunSamples& operator=(const RunSamples&) = delete;
@@ -77,26 +78,35 @@ public:
     /// A tap is set (between tap() and untap()). Main thread.
     [[nodiscard]] bool tapped() const { return tapped_ || events_tapped_; }
 
-    /// From here on the scenario or manual timeline recorder gets samples: those the tap takes
-    /// after this call, of the control agents `incarnations` names (per participant of the
-    /// configuration; "": none of it).
+    /// From here on the scenario gets samples: those the tap takes after this call, of the
+    /// control agents `incarnations` names (per participant of the configuration; "": none of it).
     void scenario_begins(std::vector<std::string> incarnations);
-    /// The scenario or manual timeline recorder gets no sample any more; what it has not taken is dropped.
+    /// Starts sample collection for a dynamic scenario anchored at guard step `p`:
+    /// - Sets `scenario_` to `incarnations` and resets `scenario_queue_`.
+    /// - For each active participant whose cached `incarnation` matches `incarnations[i]`:
+    ///   - If `curr->time < p`, returns `curr` as the seed snapshot for `begin_at(p)`.
+    ///   - If `curr->time >= p`, queues `curr` into `scenario_queue_` so `drain(p)` sees it, and
+    ///     returns `prev` (if `prev && prev->time < p`) as the seed snapshot.
+    [[nodiscard]] std::vector<std::shared_ptr<const control::Snapshot>> dynamic_scenario_begins(
+        std::vector<std::string> incarnations, SimTime p);
+    /// The scenario gets no sample any more; what it has not taken is dropped. Does not affect
+    /// timeline recording (`recorder_`, `events_recording_`).
     void scenario_ends();
-    /// Alias of scenario_begins() for manual-run timeline recording.
-    void recording_begins(std::vector<std::string> incarnations) { scenario_begins(std::move(incarnations)); }
-    /// Alias of scenario_ends() for manual-run timeline recording.
-    void recording_ends() { scenario_ends(); }
+    /// From here on the manual timeline recorder gets samples of `incarnations`.
+    void recording_begins(std::vector<std::string> incarnations);
+    /// The manual timeline recorder gets no sample any more; what it has not taken is dropped.
+    void recording_ends();
     /// From here on structured ECU events from all connected agents are queued for timeline recording.
     void events_begins();
     /// Stops queueing structured ECU events and clears any unread batches.
     void events_ends();
-    /// The scenario's or manual recorder's samples since the last call, in the order taken: the
-    /// participant's place in the configuration, the sample.
+    /// The scenario's samples since the last call, in the order taken: the participant's place in
+    /// the configuration, the sample.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take();
-    /// Atomically returns all remaining queued samples and stops queueing new ones (as take() +
-    /// recording_ends() under one lock).
-    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_and_end();
+    /// The manual timeline recorder's samples since the last call.
+    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
+    /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
+    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded_and_end();
     /// Structured ECU event batches received since the last call, in arrival order.
     [[nodiscard]] std::vector<EventBatch> take_events();
     /// Atomically returns all remaining queued event batches and stops queueing new ones.
@@ -112,10 +122,14 @@ private:
         TrafficLatest latest;
         std::string incarnation;        ///< of the samples in `latest`; "": none came
         std::uint64_t incarnations = 0; ///< how many control agents' samples came
+        /// 2-slot recent history when `keep_history_` is true (allow_scenarios). Cleared on incarnation change.
+        std::shared_ptr<const control::Snapshot> prev;
+        std::shared_ptr<const control::Snapshot> curr;
     };
 
     const std::vector<std::string> names_;
     const TrafficPlan plan_;
+    const bool keep_history_ = false;
     control::Hub* hub_ = nullptr;
     SimDuration step_{1};
     Now now_;
@@ -123,7 +137,9 @@ private:
     // Guarded by mutex_:
     std::vector<Kept> kept_;
     std::vector<std::string> scenario_; ///< per participant: the agent whose samples the scenario gets; empty: no scenario runs
-    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> queue_;
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> scenario_queue_;
+    std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
+    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;
     bool events_recording_ = false;
     std::vector<EventBatch> event_queue_;
     // The main thread's:

@@ -147,7 +147,7 @@ TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
 {
     check_text(errors_of("{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}"),
                "bench.json, line 3: unknown key 'conect': did you mean 'connect'? (the keys here: vehicle_sil_run_request, "
-               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can)\n");
+               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, allow_scenarios)\n");
     // What the caller decides is not in the file.
     CHECK(errors_of(with("\"timeline\": \"t.json\"")).find("unknown key 'timeline'") != std::string::npos);
     CHECK(errors_of(with("\"file\": \"sim.yaml\"")).find("unknown key 'file'") != std::string::npos);
@@ -1147,6 +1147,7 @@ TEST_CASE(validate_test_request_file_enforces_batch_compatibility_matrix)
         {"\"record_after_fail_ms\": 300", "test does not accept record_after_fail_ms in bench.json:"},
         {"\"record_events\": true", "test does not accept record_events in bench.json:"},
         {"\"record_can\": true", "test does not accept record_can in bench.json:"},
+        {"\"allow_scenarios\": true", "test does not accept allow_scenarios in bench.json:"},
     };
     for (const auto& [fragment, expectedPrefix] : rejected)
     {
@@ -1158,5 +1159,79 @@ TEST_CASE(validate_test_request_file_enforces_batch_compatibility_matrix)
             CHECK(errors.front().code == "usage");
             CHECK(errors.front().message.rfind(expectedPrefix, 0) == 0);
         }
+    }
+}
+
+TEST_CASE(allow_scenarios_request_file_validation_and_run_wide_params)
+{
+    // Read and merge allow_scenarios from request file and inline intent.
+    const RequestFile fileTrue = file_of(with("\"allow_scenarios\": true"));
+    CHECK(fileTrue.intent.allow_scenarios);
+    const RequestFile fileFalse = file_of(with("\"allow_scenarios\": false"));
+    CHECK(!fileFalse.intent.allow_scenarios);
+    const RequestFileRead inlineRead = read_request_intent(R"({"allow_scenarios": true})", "intent");
+    CHECK(inlineRead.file && inlineRead.file->intent.allow_scenarios);
+    CHECK(errors_of(with("\"allow_scenarios\": \"yes\"")).find("allow_scenarios must be true or false") != std::string::npos);
+
+    RunRequest base;
+    base.host.config = "sim.yaml";
+    base.host.stdin_commands = true;
+    const RunRequest merged = with_request_file(base, fileTrue);
+    CHECK(merged.intent.allow_scenarios);
+    CHECK(validate_request(merged, RequestCommand::Run).empty());
+    CHECK(validate_request(merged, RequestCommand::Check).empty());
+
+    // Run without --stdin-commands refuses allow_scenarios (watch-item #1).
+    {
+        RunRequest noStdin = merged;
+        noStdin.host.stdin_commands = false;
+        const std::vector<std::string> errs = messages(noStdin, RequestCommand::Run);
+        CHECK(!errs.empty());
+        CHECK(errs.front().find("--stdin-commands") != std::string::npos);
+        // Check does not require host.stdin_commands.
+        CHECK(validate_request(noStdin, RequestCommand::Check).empty());
+    }
+
+    // Reject in RequestCommand::Test.
+    {
+        const std::vector<std::string> errs = messages(merged, RequestCommand::Test);
+        CHECK(!errs.empty());
+        CHECK(errs.front().find("allow_scenarios") != std::string::npos);
+    }
+
+    // Reject combined with static scenario / case / after_scenario: pause / record_after_fail_ms.
+    {
+        RunRequest both = merged;
+        both.intent.scenario = "s.yaml";
+        CHECK(!messages(both, RequestCommand::Run).empty());
+        CHECK(!messages(both, RequestCommand::Check).empty());
+    }
+    {
+        RunRequest withCase = merged;
+        withCase.intent.scenario_case = "nominal";
+        CHECK(!messages(withCase, RequestCommand::Run).empty());
+    }
+    {
+        RunRequest withPause = merged;
+        withPause.intent.after_scenario = AfterScenario::Pause;
+        CHECK(!messages(withPause, RequestCommand::Run).empty());
+    }
+    {
+        RunRequest withTail = merged;
+        withTail.intent.record_after_fail_ms = 200;
+        CHECK(!messages(withTail, RequestCommand::Run).empty());
+    }
+
+    // Run-wide params with allow_scenarios: true do NOT trigger request-params-unused in check_file().
+    {
+        const std::filesystem::path dir = project("allow_scenarios_params");
+        std::ofstream(dir / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 2\nparticipants:\n  - name: A\n    command: [a]\n    describe: false\n";
+        const RequestFile withParams = file_of(with("\"allow_scenarios\": true, \"params\": { \"target\": 50 }"));
+        RunRequest r;
+        r.host.config = (dir / "sim.yaml").string();
+        r = with_request_file(r, withParams);
+        const Checked checked = check_file(r);
+        CHECK(codes(checked, "request-params-unused").empty());
     }
 }

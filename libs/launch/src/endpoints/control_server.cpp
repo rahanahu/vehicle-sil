@@ -512,18 +512,15 @@ control_grpc::ServerOptions read_control_options(const ControlHost& asked)
 /// their time commands, and a client's Stop is a stop request of theirs. Not started.
 std::unique_ptr<ControlEndpoint> make_server(control_grpc::ServerOptions options, runner::RunControls& controls)
 {
-    // A run that plays a scenario: what a client writes is not in the scenario's file, so writes
-    // are refused until the scenario hands over to manual control. Reading changes nothing (the
-    // hub's subscriptions are bounded and never make the simulation wait), the time operations
-    // change where the time stands still and how fast it goes (they go to the time commands, as in
-    // any run), and a stop is the run's to take as always. The rule is the controls'; the refusal
-    // is evaluated dynamically per write RPC before it reaches the hub.
+    // While a scenario plays (static --scenario before handover, or a dynamic run_scenario while
+    // running), what a client writes is not in the scenario's file, so writes are refused until the
+    // scenario ends or hands over. Reading changes nothing (the hub's subscriptions are bounded and
+    // never make the simulation wait), the time operations go to the time commands as in any run,
+    // and a stop is the run's to take as always. The rule is the controls'; the refusal is
+    // evaluated dynamically per write RPC before it reaches the hub.
     auto time = std::make_unique<LaunchTimeControl>(
       controls.time(), [&controls] { controls.stops().request(runner::stop_source::kControlStop); });
-    if (controls.scenario())
-    {
-        options.write_refusal = [t = time.get()] { return t->write_refusal(); };
-    }
+    options.write_refusal = [t = time.get()] { return t->write_refusal(); };
     return std::make_unique<Server>(std::move(options), std::move(time));
 }
 

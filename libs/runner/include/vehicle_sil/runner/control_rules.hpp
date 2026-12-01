@@ -85,6 +85,9 @@ struct ControlSituation
     /// TimeCommands::detach()). Empty: not known (the message says that the simulation is over or
     /// did not start).
     std::string end{};
+    /// A dynamic scenario (run_scenario) is currently executing. When true, `scenario` is also true
+    /// and the write refusal message reflects dynamic scenario execution.
+    bool dynamic_scenario_running = false;
 };
 
 /// The codes of the refusals (lower case with hyphens), for a program to tell them apart without
@@ -92,6 +95,9 @@ struct ControlSituation
 /// `allowed` (docs/simulation-events.md lists them). Codes are added; the meaning of one stays.
 namespace reason {
 inline constexpr const char* kScenarioRunning = "scenario-running";
+inline constexpr const char* kScenariosNotAllowed = "scenarios-not-allowed";
+inline constexpr const char* kScenarioBusy = "scenario-busy";
+inline constexpr const char* kScenarioCheckFailed = "scenario-check-failed";
 inline constexpr const char* kNotRunning = "not-running";
 inline constexpr const char* kNotATimeCommand = "not-a-time-command";
 inline constexpr const char* kOutsideRealTime = "outside-real-time";

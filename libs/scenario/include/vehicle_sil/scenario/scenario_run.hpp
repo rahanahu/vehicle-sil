@@ -94,6 +94,8 @@ struct ScenarioRun
     ScenarioStatus status = ScenarioStatus::NotRun;
     std::vector<ScenarioStepRun> steps{};
     std::optional<std::int64_t> end_ms{};
+    /// Dynamic scenarios: absolute virtual time origin T_base (= P + step); empty for static `--scenario`.
+    std::optional<SimTime> start_at{};
     /// Passed and Failed: the step of the launcher's controller at which the scenario was over
     /// (the simulation stands there until it is stopped).
     std::optional<SimTime> over_at{};
@@ -123,6 +125,10 @@ struct ScenarioRun
 /// The run of `scenario` before anything happened: every step NotRun, or Skipped with its reason
 /// (`file` is the caller's to set).
 [[nodiscard]] ScenarioRun scenario_not_run(const Scenario& scenario);
+
+/// Maximum nominal relative millisecond timestamp referenced by `scenario` (`end_ms`, step starts,
+/// motion lengths, hold/within windows), saturated at `config::kMaxMillis + 1` on overflow.
+[[nodiscard]] std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept;
 
 /// What the engine writes through (the run: the hub; a test: a model).
 class ScenarioPort
@@ -311,11 +317,17 @@ public:
     /// `record` after a normal assertion or wait-timeout failure (no writes or steps execute).
     ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step = {},
                    TimelineRecord* record = nullptr, std::optional<SimTime> stop_at = {},
-                   std::optional<std::chrono::milliseconds> record_after_fail = {});
+                   std::optional<std::chrono::milliseconds> record_after_fail = {},
+                   SimTime origin = SimTime{});
     ~ScenarioEngine();
 
-    /// `peers` in the order of Scenario::participants.
+    /// `peers` in the order of Scenario::participants (static scenario starting at virtual time 0).
     void begin(const std::vector<EnginePeer>& peers);
+    /// Dynamic scenario starting at guarded controller step `p` with `origin == p + tick`:
+    /// sets `now_ = p`, seeds variables from `seed_samples` (strictly `< p`), issues steps
+    /// relative to `origin_`, and submits writes for `(p, p + tick]`.
+    void begin_at(SimTime p, const std::vector<EnginePeer>& peers,
+                  const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples = {});
     /// Extra-only participants referenced by TimelineRecord::extra_variables() that are not in
     /// Scenario::participants, in first-seen order.
     [[nodiscard]] const std::vector<std::string>& extra_participants() const noexcept { return extra_participants_; }
@@ -406,6 +418,7 @@ private:
         bool done = false;
     };
 
+    void bind_peers(const std::vector<EnginePeer>& peers);
     void issue();
     void issue_step(std::size_t index, SimTime time);
     void submit(SimTime from_exclusive, SimTime to_inclusive, bool at_start);
@@ -492,6 +505,7 @@ private:
 
     const Scenario& scenario_;
     SimDuration tick_;
+    SimTime origin_{};
     std::optional<SimTime> stop_at_;
     std::optional<SimTime> end_ms_;
     ScenarioPort& port_;

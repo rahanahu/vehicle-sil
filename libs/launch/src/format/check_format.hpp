@@ -73,7 +73,9 @@ void write_finding_members(vehicle_sil::json::JsonWriter& w, const std::string& 
 /// result, the virtual time that decided it).
 [[nodiscard]] std::string scenario_text(const scenario::ScenarioRun& scenario);
 /// The result's "scenario" object, as the member `key` of the object `w` is in.
-void write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario);
+/// `include_start_ms`: emit `"start_ms"` (dynamic scenarios only).
+void write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario,
+                         bool include_start_ms = false);
 /// The members "inputs" (the dithers the scenario's "inputs" declare: variable, line, dither with
 /// its shape and text) and "lines" (what the text puts on the inputs that have a dither: variable,
 /// kind, line, step, from_ms, to_ms, time_source, after_line, shape, text), into the object `w` is in.

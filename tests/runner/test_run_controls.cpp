@@ -650,3 +650,130 @@ TEST_CASE(handover_from_scenario_atomically_pauses_unlocks_writes_and_fails_on_s
         peer->stop("done");
     }
 }
+
+TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusals)
+{
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::scenario;
+
+    // 1. allow_scenarios == false refuses with scenarios-not-allowed.
+    {
+        StopRequests stops;
+        std::vector<std::string> cmd_events;
+        RunControls::Observers obs;
+        obs.on_command = [&](const Command& c, std::string_view source) {
+            cmd_events.push_back(c.name.value_or("") + ":" + std::string(source) + ":" +
+                                 (c.accepted ? "ok" : c.reason));
+        };
+        RunControls controls(stops, false, std::move(obs), false, /*allow_scenarios=*/false);
+        DynamicScenarioRequest req;
+        req.command_id = 1;
+        req.yaml = "vehicle_sil_scenario: 1\nsteps: []\n";
+        const Command r = controls.submit_dynamic_scenario(req, "stdin");
+        CHECK(!r.accepted);
+        CHECK(r.reason == reason::kScenariosNotAllowed);
+        CHECK_EQ(cmd_events.size(), std::size_t{1});
+        CHECK(cmd_events[0] == "run_scenario:stdin:scenarios-not-allowed");
+    }
+
+    // 2. Full lifecycle on allow_scenarios == true: not-set-up -> accept -> lock writes ->
+    //    scenario-busy -> complete -> unlock writes -> accept second -> detach -> not-running.
+    {
+        StopRequests stops;
+        std::vector<std::string> log;
+        RunControls::Observers obs;
+        obs.on_command = [&](const Command& c, std::string_view) {
+            log.push_back("cmd:" + c.name.value_or("") + ":" + (c.accepted ? "ok" : c.reason));
+        };
+        obs.on_state = [&](const RunState& s) {
+            log.push_back(std::string("state:scenario=") + (s.scenario ? "1" : "0") +
+                          ":write=" + (s.allowed.write.ok ? "1" : "0"));
+        };
+        RunControls controls(stops, false, std::move(obs), false, /*allow_scenarios=*/true);
+        controls.set_control_server(true);
+        controls.set_time_lock({});
+
+        DynamicScenarioRequest req;
+        req.command_id = 10;
+        req.yaml = "vehicle_sil_scenario: 1\nsteps: []\n";
+
+        // Before handler is registered: not-set-up.
+        const Command early = controls.submit_dynamic_scenario(req, "api");
+        CHECK(!early.accepted);
+        CHECK(early.reason == reason::kNotSetUp);
+        CHECK(!controls.write_refusal().has_value());
+
+        // Register handler.
+        bool fail_prepare = false;
+        std::vector<std::uint64_t> enqueued_ids;
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [&](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            PreparedDynamicScenario p;
+            if (fail_prepare)
+            {
+                p.error = "bad yaml";
+                return p;
+            }
+            ScenarioCheck check;
+            check.file = "<inline>";
+            check.scenario = Scenario{};
+            p.check = std::move(check);
+            return p;
+        };
+        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&) {
+            log.push_back("start:#" + std::to_string(id));
+        };
+        handler.enqueue = [&](std::uint64_t id, ScenarioCheck) { enqueued_ids.push_back(id); };
+        controls.set_dynamic_scenario_handler(std::move(handler));
+
+        // Check failure returns scenario-check-failed and leaves writes unlocked.
+        fail_prepare = true;
+        const Command bad = controls.submit_dynamic_scenario(req, "api");
+        CHECK(!bad.accepted);
+        CHECK(bad.reason == reason::kScenarioCheckFailed);
+        CHECK(!controls.write_refusal().has_value());
+
+        // Valid submission locks writes and emits command -> state -> scenario_start.
+        fail_prepare = false;
+        log.clear();
+        const Command ok1 = controls.submit_dynamic_scenario(req, "api");
+        CHECK(ok1.accepted);
+        CHECK(enqueued_ids == std::vector<std::uint64_t>{1});
+        CHECK(controls.write_refusal().has_value());
+        CHECK(controls.write_refusal()->reason == reason::kScenarioRunning);
+        CHECK(controls.state().scenario);
+        CHECK(!controls.state().handed_over);
+        CHECK(!controls.state().allowed.write.ok);
+        CHECK(log.size() == 3);
+        CHECK(log[0] == "cmd:run_scenario:ok");
+        CHECK(log[1] == "state:scenario=1:write=0");
+        CHECK(log[2] == "start:#1");
+
+        // Concurrent submission rejected with scenario-busy.
+        const Command busy = controls.submit_dynamic_scenario(req, "api");
+        CHECK(!busy.accepted);
+        CHECK(busy.reason == reason::kScenarioBusy);
+
+        // Complete emits scenario_result -> state(scenario=0, write=1) and unlocks writes.
+        log.clear();
+        controls.complete_dynamic_scenario([&] { log.push_back("result:#1"); });
+        CHECK(!controls.write_refusal().has_value());
+        CHECK(!controls.state().scenario);
+        CHECK(controls.state().allowed.write.ok);
+        CHECK(log.size() == 2);
+        CHECK(log[0] == "result:#1");
+        CHECK(log[1] == "state:scenario=0:write=1");
+
+        // Second submission gets scenario_id = 2.
+        const Command ok2 = controls.submit_dynamic_scenario(req, "api");
+        CHECK(ok2.accepted);
+        CHECK(enqueued_ids == (std::vector<std::uint64_t>{1, 2}));
+        controls.complete_dynamic_scenario({});
+
+        // After detach: not-running.
+        controls.time().detach("it ended");
+        const Command late = controls.submit_dynamic_scenario(req, "api");
+        CHECK(!late.accepted);
+        CHECK(late.reason == reason::kNotRunning);
+    }
+}

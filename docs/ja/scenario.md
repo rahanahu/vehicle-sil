@@ -220,7 +220,7 @@ steps:
 | 変数の種類 | 書き込み | 読み出し（条件） |
 |---|---|---|
 | 入力 | `set`、`ramp`、`wave` で書き込めます。 | できます。 |
-| Parameter | 時刻 0 の `set` でだけ書き込めます（最初のステップの前に反映されます）。 | できます。 |
+| Parameter | 時刻 0 の `set` でだけ書き込めます（最初のステップの前に反映されます）。動的シナリオ（`run_scenario`）ではステップ 0 がすでに過ぎているため照合時に拒否されます。 | できます。 |
 | 出力 | 書き込めません。 | できます。 |
 
 `set`、`ramp`、`wave` の値は、変数の範囲（`min`、`max`）の中にします。`ramp` を使えるのは integer と real だけです（integer は四捨五入します）。`wave` は、波形ごとに使える型が決まっています。
@@ -280,7 +280,7 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 ## 時刻
 
-手順の時刻 T は、`at_ms` か、前の手順が終わった時刻 + `after_ms` です。最初の手順の前の「終わった時刻」は 0 です。
+手順の時刻 T は、`at_ms` か、前の手順が終わった時刻 + `after_ms` です。最初の手順の前の「終わった時刻」は 0 です。`--allow-scenarios` の実行中に `run_scenario` で開始する動的シナリオでは、シナリオ内の時刻（`at_ms`、`end_ms`、`dither` の位相、`over_at_ms`、`steps[].start_ms` / `steps[].at_ms`）は、ガードされた controller ステップ `P` の次の仮想時刻である動的開始時刻 `start_ms`（`P + time_step_ms`）を基準とする相対時刻になります。
 
 | 手順 | 終わる時刻 | 実行の前にわかるか |
 |---|---|---|
@@ -1216,7 +1216,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 
 ### `run --json` の `scenario`
 
-最上位に `scenario` があります（`--scenario` を付けたときだけ）。
+最上位に `scenario` があります（`--scenario` を付けたときだけ）。`--allow-scenarios` の実行では、代わりに最上位の `scenarios[]`（`{ "scenario_id", "scenario" }` の配列。各 `scenario` は下と同じ形で `"status"` の直後に `"start_ms"` が入り、インライン `yaml` では `"file"` が `"<inline>"`）に入ります。
 
 | キー | 意味 |
 |---|---|
@@ -1394,6 +1394,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `scenario-templates` | 再利用可能なシナリオテンプレート（`- template:`）、`call_stack` 出典情報、`param_meta`・`missing_params` | `template` は知らないキーのエラーです。 |
 | `scenario-variable-compare` | `expect` と `wait_until` での実行時の変数間比較（`{ variable: <participant>.<変数> }`） | 条件の中の `variable` は知らないキーまたは型のエラーです。 |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` による `--timeline` への失敗後受動テール記録 | `--record-after-fail-ms` は引数のエラー、`"record_after_fail_ms"` は知らないキーのエラーです。 |
+| `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario`、`scenario_start` / `scenario_result` イベント、および `result.scenarios[]` | `--allow-scenarios` は引数のエラー、`"allow_scenarios"` は知らないキーのエラー、`run_scenario` は知らないコマンドになります。 |
 
 `features` の名前の全部は、[simulation-events.md](simulation-events.md) にあります。
 

@@ -26,7 +26,7 @@ This is the reference for `vehicle_sil_launch check <file>`: the order in which 
 | Warning | `warning:` | Fails the check only with `--strict`. |
 | Note | `note:` | Never fails the check. It tells you what the check could not confirm. |
 
-`check` validates the same run-intent options as `run` (including `--after-scenario stop|pause` and `--request <file>`). Options accept `--key=value` and `--flag=true|false` forms, allowing bidirectional overrides over a `--request` file (for example, `--strict=false`, `--record-events=false`, `--record-can=false`, `--after-scenario stop`, and `--time-policy realtime`). `late_tolerance_ms` is validated when present in a `--request` JSON file; there is no `--late-tolerance-ms` CLI flag.
+`check` validates the same run-intent options as `run` (including `--after-scenario stop|pause`, `--allow-scenarios[=true|false]`, and `--request <file>`). Options accept `--key=value` and `--flag=true|false` forms, allowing bidirectional overrides over a `--request` file (for example, `--strict=false`, `--allow-scenarios=false`, `--record-events=false`, `--record-can=false`, `--after-scenario stop`, and `--time-policy realtime`). `late_tolerance_ms` is validated when present in a `--request` JSON file; there is no `--late-tolerance-ms` CLI flag.
 
 ### Check order
 

@@ -69,6 +69,14 @@ With `--after-scenario pause` / `"after_scenario": "pause"` (feature `scenario-h
 - If the scenario fails, ends `incomplete`, hits `stop_at_ms`, or receives a concurrent stop, handover does not occur (`handed_over` stays `false`, writes stay refused, and the run ends normally).
 - Validation rules: `--after-scenario pause` (`"after_scenario": "pause"`) requires a scenario, cannot be combined with `stop_at_ms` (`--stop-at-ms`), is rejected by `test`, requires `--stdin-commands` or `--control` in `run`, is refused under `--time-policy realtime` when connected outside (`outside-real-time`), and emits the note `outside-not-real-time` under `--time-policy free`. To override `"after_scenario": "pause"` from a `--request` file, pass `--after-scenario stop`.
 
+### Runs with dynamic scenarios (`--allow-scenarios`)
+
+With `--allow-scenarios` (or `"allow_scenarios": true` in a `--request` file or `serve` `intent`), a free-run can execute scenarios on demand during `phase: "running"` via stdin `{"command":"run_scenario",...}` commands (feature `dynamic-scenarios`).
+
+- **Mutual exclusions and requirements**: Cannot be combined with `--scenario` / `"scenario"` (nor with `--case`, `--after-scenario pause`, or `--record-after-fail-ms`). In `run`, requires `--stdin-commands` (`serve [--once]` always reads stdin commands). Rejected by `test` (`--allow-scenarios` CLI and `"allow_scenarios": true` in `--request`). Allows `--param` without `--scenario` as run-level default parameters for dynamic scenarios.
+- **Runtime effect**: Enables `--sample-every-step` on all enabled `describe: true` participants that declare an ECU step and support `sample-every-step`, without overriding an explicit `time_step_ms`. Dynamic scenarios do not record into `--timeline`.
+- **Lifecycle and roll-up**: While a dynamic scenario runs, Control Server `Write` and `ForgetPeer` calls are refused with `scenario-running`, then unlocked automatically when `scenario_result` is emitted and the simulation continues in free-run (whether the scenario passed, failed, or ended `not-observed`). Findings from failed or incomplete dynamic scenarios appear in `findings[]` prefixed with `[scenario #<id>] `, each scenario entry is recorded in `result.scenarios[]`, any dynamic failure fails the run (`"failed"`, exit code 1), and an incomplete dynamic scenario on an otherwise clean stop or `stop_at_ms` completion makes the run `"incomplete"` (exit code 5).
+
 ## Abort conditions and timeouts
 
 ### Before the start
@@ -680,9 +688,10 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `vehicle_sil_run_request` | `1` (required) | |
 | `$schema` | The path or URL of the schema, for an editor. The launcher skips it. | |
 | `variant` | A text | `--variant` |
-| `params` | A mapping of parameter names to values (a number, `true` or `false`, or a text). Used only when a scenario runs. | `--param` |
+| `params` | A mapping of parameter names to values (a number, `true` or `false`, or a text). Used when a static or dynamic scenario runs. | `--param` |
 | `scenario` | The path of the scenario file. A relative path is from the directory of the configuration file. | `--scenario` |
 | `case` | The named case of the scenario (its `cases:`) to check or run. Requires `scenario`. | `--case` |
+| `allow_scenarios` | `true` or `false` (default `false`). Allows dynamic `run_scenario` stdin commands during free-run. Cannot be combined with `scenario`; `run` needs `--stdin-commands`. | `--allow-scenarios[=true\|false]` |
 | `disable` | A list of participant names | `--disable` |
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
@@ -706,7 +715,7 @@ An argument wins over the file, field by field (including bidirectional override
 | Key | With an argument for the same thing |
 |---|---|
 | `variant`, `scenario`, `case`, `speed`, `time_policy`, `stop_at_ms`, `after_scenario`, `record_after_fail_ms` | The argument replaces the file's value (for example, `--after-scenario stop` overrides `"after_scenario": "pause"` and `--time-policy realtime` overrides `"time_policy": "free"`). |
-| `start_paused`, `strict`, `record_events`, `record_can` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`). |
+| `start_paused`, `strict`, `record_events`, `record_can`, `allow_scenarios` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`, `--allow-scenarios=false`). |
 | `connect` | By network: `--connect <network>=<target>` replaces the file's target of that network, and `--connect <network>=none` takes it away for this run. The other networks of the file stay. |
 | `params` | By name: `--param <name>=<value>` replaces the file's value of that parameter. The others stay; their `from` in the check JSON is `request_file`. |
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
@@ -1161,8 +1170,8 @@ The result says three things about the end, in the JSON of `run --json` and in t
 
 | `end` | Why the run ended | `result` |
 |---|---|---|
-| `"completed"` | It reached an end that was set: `stop_at_ms`, a participant ended the simulation, or the scenario was over | `"passed"`; `"incomplete"` if the requested stop time cut the scenario short; `"failed"` if errors were found |
-| `"stopped"` | A command stopped it (`{"command":"stop"}`, `Stop` of the Control API) before the simulation ended, or a `{"command":"stop"}` after the end cut short the end of a required participant | `"stopped"`; `"incomplete"` if its scenario did not get to its end; `"failed"` if errors were found |
+| `"completed"` | It reached an end that was set: `stop_at_ms`, a participant ended the simulation, or the scenario was over | `"passed"`; `"incomplete"` if the requested stop time cut the static or an active dynamic scenario short; `"failed"` if errors were found (including failed dynamic scenarios) |
+| `"stopped"` | A command stopped it (`{"command":"stop"}`, `Stop` of the Control API) before the simulation ended, or a `{"command":"stop"}` after the end cut short the end of a required participant | `"stopped"`; `"incomplete"` if its static or active dynamic scenario did not get to its end; `"failed"` if errors were found |
 | `"interrupted"` | A signal or a console event, the end of stdin, or a closed stdout, before the simulation ended or while `run` waited for the participants to end on their own | `"interrupted"` |
 | `"failed"` | It could not start or go on: a participant or a bridge failed, `--timeout-ms` passed, the participants did not all join | `"failed"` |
 | `"setup_failed"` | The registry or the controller could not be set up | `"setup_failed"` |
@@ -1206,6 +1215,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
 | `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
+| `scenarios[]` | Only with `--allow-scenarios` (`allow_scenarios: true`): array of dynamic scenario results (`{ "scenario_id", "scenario" }` where `scenario` adds `"start_ms"` right after `"status"` and uses `"file": "<inline>"` for inline `yaml`; empty `[]` if none were started) |
 | `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
 
 `check` leaves out the configuration of each participant and network and what each executable reported (`participants[]` with its variables, and `networks[]`), which every run of one configuration would repeat. Get them with `check --json` and the same options (`--variant`, `--disable`, `--enable`, `--manual`, `--request`, `--connect`), or from the event `check` of `serve`, which has the whole check. The run's own `participants[]` says how each participant ran. The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
@@ -1974,8 +1984,8 @@ Every run is `skipped`, for example, when the variants selected with `--variant`
 | `--variant <name>` | Runs only matching variants in configuration file order (repeatable; overrides `variant` in `--request`). |
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips caseless scenarios; usage error if no scenario defines `<name>`). |
 | `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter (overrides `params` in `--request` by name). |
-| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
-| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--after-scenario` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
+| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `allow_scenarios: false`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, `allow_scenarios: true`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
+| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--after-scenario`, `--allow-scenarios` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
 | `--scenario`, `--scenarios` | Usage error (pass scenarios positionally after `<config>`). |
 
 If no scenario has the name given to CLI `--param`, it is a usage error (nothing runs). This keeps a typo from being silently ignored. Unused parameters originating from `--request` emit a `request-params-unused` note instead of failing.
@@ -2122,7 +2132,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 ```
 
 - `serve` always writes NDJSON events to stdout and reads commands from stdin (see "Resident launcher (`serve`)" in [simulation-events.md](simulation-events.md#resident-launcher-serve)). Passing `--events`, `--stdin-commands`, or `--file-only` is a usage error.
-- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--connect`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command.
+- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--allow-scenarios`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--connect`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command. Runs started with `"allow_scenarios": true` also accept `{"command":"run_scenario",...}` while running.
 - `{"command":"prepare"}` re-validates the bound `<file>` (`--file-only` semantics, optional `"variant"`, `"disable"`, `"enable"`, `"manual"` arrays) and replies with `prepare`; `{"command":"status"}` replies with `status`.
 - With `--log-dir <dir>`, each run writes its participant logs under `<dir>/<run ID>/`.
 - With `--control-credentials <file>`, the credentials file is read again before each run so callers can rotate tokens per run.

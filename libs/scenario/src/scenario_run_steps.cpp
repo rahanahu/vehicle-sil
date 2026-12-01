@@ -69,7 +69,8 @@ void ScenarioEngine::issue()
     {
         const std::size_t index = next_;
         const ScenarioStep& step = scenario_.steps[index];
-        const SimTime time = step.at_ms ? at_ms(*step.at_ms) : *base_ + std::chrono::milliseconds(step.after_ms);
+        const SimTime time =
+            step.at_ms ? (origin_ + std::chrono::milliseconds(*step.at_ms)) : *base_ + std::chrono::milliseconds(step.after_ms);
         if (stop_at_ && time >= *stop_at_)
         {
             // Later relative steps depend on this step; they must not use the previous base.
@@ -84,7 +85,8 @@ void ScenarioEngine::issue()
                 {
                     const std::size_t skipped = next_++;
                     const ScenarioStep& item = scenario_.steps[skipped];
-                    const SimTime nominal = item.at_ms ? at_ms(*item.at_ms) : *base_ + std::chrono::milliseconds(item.after_ms);
+                    const SimTime nominal = item.at_ms ? (origin_ + std::chrono::milliseconds(*item.at_ms))
+                                                       : *base_ + std::chrono::milliseconds(item.after_ms);
                     issue_step(skipped, nominal);
                 }
             }

@@ -1022,7 +1022,7 @@ TEST_CASE(a_command_is_a_json_object_with_the_command_stop)
     check_text(read(R"({"command":{"name":"stop"}})"), "refused -: \"command\" is not a string: write one JSON object "
                                                        "per line, such as {\"command\":\"stop\"}");
     check_text(read(R"({"command":"jump"})"),
-               "refused 'jump': unknown command 'jump': the commands are stop, pause, resume, step, run_until and speed");
+               "refused 'jump': unknown command 'jump': the commands are stop, pause, resume, step, run_until, speed and run_scenario");
     CHECK(!parse_command(R"({"command":"jump"})")->is_stop());
     // Each refusal has its code; an accepted line has none.
     const auto reason = [](std::string_view line) { return parse_command(line)->reason; };
@@ -1085,7 +1085,7 @@ TEST_CASE(a_command_may_carry_the_senders_number_which_comes_back_in_its_event)
     CHECK(e.wait_written(10s));
     check_text(shape(sink.lines()), R"(command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":41}
 command "command":"step","source":"stdin","accepted":false,"message":"the simulation has not been set up yet: step works once the simulation stands still","reason":"not-set-up","id":42}
-command "command":"jump","source":"stdin","accepted":false,"message":"unknown command 'jump': the commands are stop, pause, resume, step, run_until and speed","reason":"unknown-command","id":43}
+command "command":"jump","source":"stdin","accepted":false,"message":"unknown command 'jump': the commands are stop, pause, resume, step, run_until, speed and run_scenario","reason":"unknown-command","id":43}
 command "command":null,"source":"stdin","accepted":false,"message":"the line is not a JSON object: write one JSON object per line, such as {\"command\":\"stop\"}","reason":"invalid-command","id":null}
 )");
 }
@@ -1840,13 +1840,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "record-after-fail",
     "manual-timeline",
     "record-events",
-    "record-can"
+    "record-can",
+    "dynamic-scenarios"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2039,4 +2040,159 @@ TEST_CASE(events_participant_manual_emits_null_for_omitted_command_or_directory)
           std::string::npos);
     CHECK(out[2].find(R"("name":"Local","state":"manual","command":["/dir/ecu","--name","Local"],"working_directory":"/dir","command_line":"/dir/ecu --name Local","environment":{"VEHICLE_SIL_LISTEN_ON_NETWORK":"1"})") !=
           std::string::npos);
+}
+
+TEST_CASE(command_input_parses_run_scenario_and_rejects_invalid_forms)
+{
+    // Single-run: file path, params + cli_params precedence, case, files_beside.
+    {
+        std::vector<ServeCommand> received;
+        CommandInput input(CommandInput::SingleRun{}, [&](const ServeCommand& c) { received.push_back(c); });
+        input.append(
+            "{\"command\":\"run_scenario\",\"id\":7,\"scenario\":\"scenarios/a.yaml\",\"case\":\"fast\","
+            "\"params\":{\"rpm\":1500,\"mode\":\"auto\"},\"cli_params\":{\"rpm\":\"2000\"},"
+            "\"files_beside\":\"data\"}\n");
+        input.finish();
+        CHECK_EQ(received.size(), std::size_t{1});
+        CHECK(received[0].command.accepted);
+        CHECK(!received[0].command.is_time());
+        CHECK(received[0].command.name == "run_scenario");
+        CHECK(received[0].command.id == std::optional<std::int64_t>(7));
+        CHECK(received[0].dynamic_scenario.has_value());
+        const auto& req = *received[0].dynamic_scenario;
+        CHECK(req.scenario == "scenarios/a.yaml");
+        CHECK(req.yaml.empty());
+        CHECK(req.scenario_case == "fast");
+        CHECK(req.files_beside == "data");
+        CHECK_EQ(req.params.size(), std::size_t{2});
+        // cli_params ("rpm": "2000") wins over params ("rpm": 1500).
+        CHECK(req.params[0].name == "rpm" && req.params[0].text == "2000" && req.params[0].from_cli);
+        CHECK(req.params[1].name == "mode" && req.params[1].text == "auto" && !req.params[1].from_cli);
+    }
+
+    // Serve mode: inline yaml + run id.
+    {
+        const auto parsed = parse_serve_command(
+            R"({"command":"run_scenario","id":9,"run":"abc-1","yaml":"vehicle_sil_scenario: 1\nsteps: []\n"})");
+        CHECK(parsed.has_value() && parsed->command.accepted);
+        CHECK(parsed->run == std::optional<std::string>("abc-1"));
+        CHECK(parsed->dynamic_scenario && parsed->dynamic_scenario->yaml.find("vehicle_sil_scenario: 1") != std::string::npos);
+    }
+
+    // Refusals: neither scenario nor yaml, both scenario and yaml, unknown key, single-run "run" key, non-string cli_params.
+    for (const char* bad : {
+             R"({"command":"run_scenario"})",
+             R"({"command":"run_scenario","scenario":"a.yaml","yaml":"vehicle_sil_scenario: 1\nsteps: []\n"})",
+             R"({"command":"run_scenario","scenario":""})",
+             R"({"command":"run_scenario","yaml":"x","extra":1})",
+             R"({"command":"run_scenario","scenario":"a.yaml","run":"abc-1"})",
+             R"({"command":"run_scenario","scenario":"a.yaml","cli_params":{"x":123}})",
+         })
+    {
+        const auto c = parse_command(bad);
+        CHECK(c.has_value() && !c->accepted);
+        check_text(c->reason, "invalid-argument", bad);
+    }
+}
+
+TEST_CASE(dynamic_scenario_events_result_json_and_report_rollup)
+{
+    using namespace vehicle_sil::scenario;
+    using namespace vehicle_sil::runner;
+
+    Sink sink;
+    EventStream& stream = sink.start();
+
+    DynamicScenarioStart start;
+    start.command_id = 42;
+    start.scenario_id = 1;
+    start.file = "<inline>";
+    start.name = "probe";
+    start.case_name = "fast";
+    start.steps = 1;
+    start.end_ms = 50;
+    stream.dynamic_scenario_start(start);
+
+    ScenarioStepRun step;
+    step.index = 0;
+    step.line = 4;
+    step.kind = StepKind::Set;
+    step.text = "set Body.level = 10";
+    step.status = StepStatus::Passed;
+    step.start = SimTime{100ms};
+    step.at = SimTime{100ms};
+    step.end = SimTime{100ms};
+    stream.dynamic_scenario_step(1, step);
+
+    ScenarioRun passed_run;
+    passed_run.file = "<inline>";
+    passed_run.name = "probe";
+    passed_run.case_name = "fast";
+    passed_run.status = ScenarioStatus::Passed;
+    passed_run.start_at = SimTime{100ms};
+    passed_run.over_at = SimTime{150ms};
+    passed_run.end_ms = 50;
+    passed_run.steps = {step};
+    stream.dynamic_scenario_result(1, passed_run);
+
+    // Build a report with allow_scenarios == true: 1 passed + 1 failed -> RunResult::Failed.
+    ScenarioStepRun failed_step = step;
+    failed_step.status = StepStatus::Failed;
+    failed_step.code = "scenario-failed";
+    failed_step.message = "expected 99";
+    ScenarioRun failed_run = passed_run;
+    failed_run.file = "fail.yaml";
+    failed_run.status = ScenarioStatus::Failed;
+    failed_run.steps = {failed_step};
+
+    RunReport report;
+    report.check.config.emplace();
+    report.run.emplace();
+    report.run->end.simulation = SimulationEnd::Interrupted;
+    report.run->end.interrupted_by = "stop command";
+    report.run->end.interrupted_kind = StopKind::Operator;
+    report.run->scenario.allow_scenarios = true;
+    report.run->scenario.dynamic_results.push_back(DynamicScenarioResult{1, passed_run, {}, {}});
+    report.run->scenario.dynamic_results.push_back(DynamicScenarioResult{2, failed_run, {}, {}});
+    report.findings = assess_run(*report.run);
+    CHECK(report.result() == RunResult::Failed);
+    CHECK(!report.ok());
+    CHECK(std::any_of(report.findings.begin(), report.findings.end(), [](const config::Finding& f) {
+        return f.code == "scenario-failed" && f.message.rfind("[scenario #2] ", 0) == 0;
+    }));
+
+    CHECK(stream.result(format_result_event(report, true)));
+    const auto out = sink.lines();
+    CHECK_EQ(out.size(), std::size_t{4});
+    CHECK(out[0].find(R"("event":"scenario_start")") != std::string::npos);
+    CHECK(out[0].find(R"("id":42,"scenario_id":1,"file":"<inline>","name":"probe","case":"fast","steps":1,"end_ms":50)") !=
+          std::string::npos);
+    CHECK(out[1].find(R"("event":"scenario_step")") != std::string::npos);
+    CHECK(out[1].find(R"("scenario_id":1,"index":0)") != std::string::npos);
+    CHECK(out[2].find(R"("event":"scenario_result")") != std::string::npos);
+    CHECK(out[2].find(R"("scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
+          std::string::npos);
+    CHECK(out[3].find(R"("scenarios":[{"scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
+          std::string::npos);
+
+    // Incomplete dynamic scenario on Stopped rolls up to RunResult::Incomplete.
+    RunReport incReport;
+    incReport.check.config.emplace();
+    incReport.run.emplace();
+    incReport.run->end.simulation = SimulationEnd::Interrupted;
+    incReport.run->end.interrupted_by = "stop command";
+    incReport.run->end.interrupted_kind = StopKind::Operator;
+    incReport.run->scenario.allow_scenarios = true;
+    ScenarioRun incRun = passed_run;
+    incRun.status = ScenarioStatus::Incomplete;
+    incReport.run->scenario.dynamic_results.push_back(DynamicScenarioResult{1, incRun, {}, {}});
+    incReport.findings = assess_run(*incReport.run);
+    CHECK(incReport.result() == RunResult::Incomplete);
+
+    // Free-run without allow_scenarios omits "scenarios" key in JSON.
+    RunReport plainReport;
+    plainReport.check.config.emplace();
+    plainReport.run.emplace();
+    plainReport.run->end.simulation = SimulationEnd::ReachedStopAt;
+    CHECK(format_run_json(plainReport).find("\"scenarios\"") == std::string::npos);
 }

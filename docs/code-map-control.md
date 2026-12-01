@@ -76,10 +76,10 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 | `ControlServer` | `control_grpc/server.hpp` |
 | Python SDK package (`dependencies = []`, `python -S` safe) | `python/pyproject.toml` |
 | Python client | `python/vehicle_sil_control/client.py` |
-| Pure Events v4 protocol constants, request-file serialization, and NDJSON command builders (shared with `gui/server`) | `python/vehicle_sil_control/protocol.py` |
+| Pure Events v4 protocol constants (`REASON_SCENARIOS_NOT_ALLOWED`, `REASON_SCENARIO_BUSY`, `REASON_SCENARIO_CHECK_FAILED`), request-file serialization, and NDJSON command builders (`serve_run_scenario_payload`, `serve_run_scenario_command`) (shared with `gui/server`) | `python/vehicle_sil_control/protocol.py` |
 | Lazy gRPC stub discovery, metadata, redaction, error and proto conversion helpers (shared with `gui/server`) | `python/vehicle_sil_control/grpc_helpers.py` |
-| 1-run helper over `vehicle_sil_launch serve --once` (`Launch`) | `python/vehicle_sil_control/launcher.py` |
-| Helper for the resident or single-run launcher (`Serve`, `RunHandle`) | `python/vehicle_sil_control/serve.py` |
+| 1-run helper over `vehicle_sil_launch serve --once` (`Launch`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`) | `python/vehicle_sil_control/launcher.py` |
+| Helper for the resident or single-run launcher (`Serve`, `RunHandle`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`) | `python/vehicle_sil_control/serve.py` |
 
 - Tests: `tests/control_server` (only when `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON`)
 - `ctest -R`: `^control_server\.`
@@ -248,10 +248,10 @@ While a scenario runs, the Control Server refuses writes. Its clients read, move
 Where to change:
 
 - `ServerOptions::observe_only` and its scope (`ObserveOnly::Refuses`: every change, or the writes alone)
-- The rule that the launcher asks: the row `scenario-running` and `always_refused()` in `libs/runner/src/control_rules.cpp`
+- The rule that the launcher asks: the row `scenario-running`, `dynamic_scenario_running()`, and `always_refused()` in `libs/runner/src/control_rules.cpp`
 - `Effect` in `libs/control_grpc/src/auth.hpp`, and `rpc_rules()` in `auth.cpp`
 - The code that rejects calls: `guarded()` in `control_service.cpp`
-- The code that sets it up: `libs/launch/src/endpoints/control_server.cpp`
+- The code that sets it up: `libs/launch/src/endpoints/control_server.cpp` (`make_server()` wires `options.write_refusal` dynamically for all runs so `run_scenario` locks and unlocks writes on the fly)
 
 Documentation to update:
 

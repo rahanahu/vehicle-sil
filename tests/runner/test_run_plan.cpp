@@ -451,3 +451,39 @@ TEST_CASE(plan_run_enables_best_effort_sample_every_step_for_manual_timeline_rec
     CHECK(!manual.members[1].sample_every_step);
     CHECK(!manual.members[2].sample_every_step);
 }
+
+TEST_CASE(plan_run_allow_scenarios_enables_sample_every_step_without_altering_time_step)
+{
+    Given check = checked({10000, 10000, 10000});
+    check.report.participants[0].ecu->description.features = {"sample-every-step"};
+    // Ecu1 lacks sample-every-step; Ecu2 has it.
+    check.report.participants[2].ecu->description.features = {"sample-every-step"};
+
+    const RunPlan baseline = plan_run(check.report, nullptr, "dir", RunChoices{});
+    CHECK(!baseline.allow_scenarios);
+    CHECK(!baseline.members[0].sample_every_step && !baseline.members[2].sample_every_step);
+
+    RunChoices dyn;
+    dyn.allow_scenarios = true;
+    const RunPlan plan = plan_run(check.report, nullptr, "dir", dyn);
+    CHECK(plan.allow_scenarios);
+    CHECK(plan.members[0].sample_every_step);
+    CHECK(!plan.members[1].sample_every_step);
+    CHECK(plan.members[2].sample_every_step);
+    // B2: time_step_ms must remain identical to baseline.
+    CHECK_EQ(plan.timing.time_step_ms, baseline.timing.time_step_ms);
+    CHECK(planned_outcome(plan).scenario.allow_scenarios);
+
+    // Combining allow_scenarios with a static scenario is rejected.
+    Given with = with_scenario(checked({10000}));
+    bool thrown = false;
+    try
+    {
+        static_cast<void>(plan_run(with.report, with.scenario_check(), "dir", dyn));
+    }
+    catch (const std::invalid_argument&)
+    {
+        thrown = true;
+    }
+    CHECK(thrown);
+}

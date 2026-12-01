@@ -1049,3 +1049,186 @@ void scenario_failures(const Options& o)
         log("CHECK runtime variable-to-variable comparison in real SIL Kit run -> ok");
     }
 }
+
+void dynamic_scenarios(const Options& o)
+{
+    const fs::path dir = scenario_ecus(o, "", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+    write_file(dir / "file_case.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "name: file with case\n"
+               "params:\n"
+               "  target: 10\n"
+               "cases:\n"
+               "  low:\n"
+               "    params: { target: 20 }\n"
+               "  high:\n"
+               "    params: { target: 40 }\n"
+               "steps:\n"
+               "  - set: { Body.level: \"${target}\" }\n"
+               "  - expect: { Body.level: \"${target}\" }\n");
+
+    // 1. Multi-run `serve`: free-run <-> scenarios, inline ramp without from:, refusals, failure recovery,
+    //    scenario-busy, mid-scenario stop, and allow_scenarios: false isolation.
+    {
+        Live serve(Live::Raw{}, o, dir, {"serve", "sim.yaml"});
+        serve.wait_for({"\"event\":\"hello\""});
+        serve.write("{\"command\":\"prepare\",\"id\":1}\n");
+        const std::string prep = serve.wait_for({"\"event\":\"prepare\"", "\"id\":1"});
+        require(contains(prep, "\"accepted\":true"), "prepare accepted:\n" + prep);
+
+        // --- Run 1: allow_scenarios: true, two passing scenarios (file+case+params, then inline ramp) ---
+        serve.write("{\"command\":\"run\",\"id\":2,\"intent\":{\"allow_scenarios\":true,\"speed\":\"max\"}}\n");
+        const std::string run1_start = serve.wait_for({"\"event\":\"run_start\"", "\"id\":2"});
+        const std::string run1 = value_of(run1_start, "run");
+        require(!run1.empty(), "run1 id:\n" + run1_start);
+        serve.wait_for({"\"run\":\"" + run1 + "\"", "\"event\":\"phase\"", "\"phase\":\"running\""});
+
+        // Submit scenario #1 from file with case + params override.
+        serve.write("{\"command\":\"run_scenario\",\"id\":10,\"run\":\"" + run1 +
+                    "\",\"scenario\":\"file_case.yaml\",\"case\":\"high\",\"params\":{\"target\":42}}\n");
+        const std::string c10 = serve.wait_for({"\"event\":\"command\"", "\"id\":10"});
+        require(contains(c10, "\"accepted\":true"), "scenario #1 accepted:\n" + c10);
+        const std::string s1_start = serve.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+        require(contains(s1_start, "\"id\":10") && contains(s1_start, "\"case\":\"high\""),
+                "scenario #1 start:\n" + s1_start);
+        const std::string s1_res = serve.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(s1_res, "\"status\":\"passed\"") && contains(s1_res, "\"start_ms\":"),
+                "scenario #1 passed:\n" + s1_res);
+
+        // Invalid YAML & Causality::Parameter write refused with scenario-check-failed.
+        serve.write("{\"command\":\"run_scenario\",\"id\":11,\"run\":\"" + run1 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.no_such: 1 }\\n\"}\n");
+        const std::string c11 = serve.wait_for({"\"event\":\"command\"", "\"id\":11"});
+        require(contains(c11, "\"accepted\":false") && contains(c11, "\"reason\":\"scenario-check-failed\""),
+                "unknown var refused:\n" + c11);
+
+        serve.write("{\"command\":\"run_scenario\",\"id\":12,\"run\":\"" + run1 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.gain: 5 }\\n\"}\n");
+        const std::string c12 = serve.wait_for({"\"event\":\"command\"", "\"id\":12"});
+        require(contains(c12, "\"accepted\":false") && contains(c12, "\"reason\":\"scenario-check-failed\""),
+                "parameter write refused:\n" + c12);
+
+        // Submit scenario #2 inline YAML: ramp without `from:` seeded from scenario #1's Body.level (42) -> 62.
+        serve.write("{\"command\":\"run_scenario\",\"id\":13,\"run\":\"" + run1 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nname: inline ramp\\nsteps:\\n"
+                    "  - ramp: { Body.level: { to: 62, over_ms: 20 } }\\n"
+                    "  - expect: { Body.level: 62 }\\n\"}\n");
+        const std::string c13 = serve.wait_for({"\"event\":\"command\"", "\"id\":13"});
+        require(contains(c13, "\"accepted\":true"), "scenario #2 accepted:\n" + c13);
+        const std::string s2_res = serve.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+        require(contains(s2_res, "\"status\":\"passed\"") && contains(s2_res, "\"file\":\"<inline>\""),
+                "scenario #2 passed:\n" + s2_res);
+
+        serve.write("{\"command\":\"stop\",\"id\":14,\"run\":\"" + run1 + "\"}\n");
+        const std::string r1 = serve.wait_for({"\"run\":\"" + run1 + "\"", "\"event\":\"result\""});
+        require(contains(r1, "\"result\":\"stopped\"") && contains(r1, "\"ok\":true") &&
+                    contains(r1, "\"scenarios\":[{\"scenario_id\":1,") && contains(r1, "{\"scenario_id\":2,") &&
+                    contains(r1, "\"launcher_state\":\"ready\""),
+                "run1 result:\n" + r1);
+        log("CHECK serve run1 (free-run <-> 2 scenarios + refusals) -> ok");
+
+        // --- Run 2: failed scenario recovers to free-run -> passing scenario -> busy refusal -> stop mid-scenario ---
+        serve.write("{\"command\":\"run\",\"id\":20,\"intent\":{\"allow_scenarios\":true,\"speed\":0.5}}\n");
+        const std::string run2_start = serve.wait_for({"\"event\":\"run_start\"", "\"id\":20"});
+        const std::string run2 = value_of(run2_start, "run");
+        serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"phase\"", "\"phase\":\"running\""});
+
+        // Failing scenario #1 must NOT stop the simulation.
+        serve.write("{\"command\":\"run_scenario\",\"id\":21,\"run\":\"" + run2 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - expect: { Body.level: 99 }\\n\"}\n");
+        const std::string r2_s1 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(r2_s1, "\"status\":\"failed\""), "run2 scenario #1 failed:\n" + r2_s1);
+
+        // Passing scenario #2 runs right after failed scenario #1.
+        serve.write("{\"command\":\"run_scenario\",\"id\":22,\"run\":\"" + run2 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 15 }\\n  - expect: { Body.level: 15 }\\n\"}\n");
+        const std::string r2_s2 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+        require(contains(r2_s2, "\"status\":\"passed\""), "run2 scenario #2 passed after failure:\n" + r2_s2);
+
+        // Long scenario #3 -> concurrent duplicate rejected with scenario-busy -> stop cuts #3 short.
+        serve.write("{\"command\":\"run_scenario\",\"id\":23,\"run\":\"" + run2 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - expect: { Body.level: 15 }\\n    hold_for_ms: 5000\\n\"}\n");
+        serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_start\"", "\"scenario_id\":3"});
+        serve.write("{\"command\":\"run_scenario\",\"id\":24,\"run\":\"" + run2 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
+        const std::string c24 = serve.wait_for({"\"event\":\"command\"", "\"id\":24"});
+        require(contains(c24, "\"accepted\":false") && contains(c24, "\"reason\":\"scenario-busy\""),
+                "concurrent run_scenario rejected with scenario-busy:\n" + c24);
+
+        serve.write("{\"command\":\"stop\",\"id\":25,\"run\":\"" + run2 + "\"}\n");
+        const std::string r2_s3 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"scenario_result\"", "\"scenario_id\":3"});
+        require(contains(r2_s3, "\"status\":\"incomplete\""), "run2 scenario #3 finalized incomplete:\n" + r2_s3);
+        const std::string r2 = serve.wait_for({"\"run\":\"" + run2 + "\"", "\"event\":\"result\""});
+        require(contains(r2, "\"result\":\"failed\"") && contains(r2, "\"ok\":false") &&
+                    contains(r2, "[scenario #1] ") && contains(r2, "\"launcher_state\":\"ready\""),
+                "run2 rolled up failed and returned to ready:\n" + r2);
+        log("CHECK serve run2 (failure recovery, scenario-busy, mid-scenario stop, failed rollup) -> ok");
+
+        // --- Run 3: allow_scenarios: false rejects run_scenario and omits "scenarios" ---
+        serve.write("{\"command\":\"run\",\"id\":30,\"intent\":{\"speed\":\"max\"}}\n");
+        const std::string run3_start = serve.wait_for({"\"event\":\"run_start\"", "\"id\":30"});
+        const std::string run3 = value_of(run3_start, "run");
+        serve.wait_for({"\"run\":\"" + run3 + "\"", "\"event\":\"phase\"", "\"phase\":\"running\""});
+        serve.write("{\"command\":\"run_scenario\",\"id\":31,\"run\":\"" + run3 +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n  - set: { Body.level: 1 }\\n\"}\n");
+        const std::string c31 = serve.wait_for({"\"event\":\"command\"", "\"id\":31"});
+        require(contains(c31, "\"accepted\":false") && contains(c31, "\"reason\":\"scenarios-not-allowed\""),
+                "allow_scenarios:false rejected:\n" + c31);
+        serve.write("{\"command\":\"stop\",\"id\":32,\"run\":\"" + run3 + "\"}\n");
+        const std::string r3 = serve.wait_for({"\"run\":\"" + run3 + "\"", "\"event\":\"result\""});
+        require(contains(r3, "\"result\":\"stopped\"") && !contains(r3, "\"scenarios\""),
+                "run3 omits scenarios key:\n" + r3);
+        log("CHECK serve run3 (allow_scenarios: false) -> ok");
+
+        serve.process().close_input();
+        const auto [status, lines] = serve.finish_unchecked();
+        require(status && status->code == 0, "serve exits 0, not " + code_text(status));
+    }
+
+    // 2. Mid-scenario stop without prior failures rolls up to result: "incomplete" and emits scenario_result before result.
+    {
+        Live once(o, dir, {"serve", "--once", "--allow-scenarios", "--speed", "0.5", "sim.yaml"});
+        once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+                   "  - expect: { Body.level: 0 }\\n    hold_for_ms: 5000\\n\"}\n");
+        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+        once.write("{\"command\":\"stop\",\"id\":2}\n");
+        const auto [status, lines] = once.finish();
+        require(status && status->code != 0, "incomplete exits non-zero");
+        const auto pos_res = std::find_if(lines.begin(), lines.end(),
+                                          [](const std::string& l) { return contains(l, "\"event\":\"scenario_result\""); });
+        const auto pos_end = std::find_if(lines.begin(), lines.end(),
+                                          [](const std::string& l) { return contains(l, "\"event\":\"result\""); });
+        require(pos_res != lines.end() && pos_end != lines.end() && pos_res < pos_end,
+                "scenario_result precedes result");
+        require(contains(*pos_res, "\"status\":\"incomplete\"") && contains(*pos_end, "\"result\":\"incomplete\""),
+                "incomplete rollup:\n" + *pos_res + "\n" + *pos_end);
+        log("CHECK serve --once mid-scenario stop -> incomplete -> ok");
+    }
+
+    // 3. `run --stdin-commands --allow-scenarios --json` works end-to-end.
+    {
+        Live run(o, dir, {"run", "--stdin-commands", "--allow-scenarios", "--json", "--speed", "max", "sim.yaml"});
+        require(run.wait_for_error([](const std::string& e) { return contains(e, "simulation running"); })
+                    .find("simulation running") != std::string::npos,
+                "run reached running");
+        run.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"file_case.yaml\",\"case\":\"low\"}\n");
+        require(run.wait_for_error([](const std::string& e) {
+                       return contains(e, "scenario #1:") && contains(e, "expect Body.level");
+                   })
+                    .find("expect Body.level") != std::string::npos,
+                "dynamic scenario ran under `run`");
+        run.write("{\"command\":\"stop\",\"id\":2}\n");
+        const auto [status, lines] = run.finish_unchecked();
+        require(status && status->code == 0, "run --allow-scenarios exits 0, not " + code_text(status));
+        std::string all;
+        for (const std::string& l : lines)
+        {
+            all += l + "\n";
+        }
+        require(contains(all, "\"scenarios\": [") && contains(all, "\"scenario_id\": 1") &&
+                    contains(all, "\"status\": \"passed\""),
+                "run --json includes scenarios:\n" + all);
+        log("CHECK run --stdin-commands --allow-scenarios --json -> ok");
+    }
+}

@@ -168,6 +168,8 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
         out.request.host.control->run_id = run_id;
         out.request.host.control->run_id_required = !single_run;
     }
+    // serve / ExecutionRuntime always accepts runtime commands (stdin / API), including run_scenario.
+    out.request.host.stdin_commands = true;
     out.usage = validate_request(out.request, RequestCommand::Run);
     return out;
 }
@@ -505,7 +507,8 @@ CommandReply ExecutionRuntime::start_run(RunSubmission submission)
     };
     observers.on_state = [window](const runner::RunState& state) { window->state(state); };
     run->controls = std::make_unique<runner::RunControls>(run->stops, request.intent.start_paused,
-                                                          std::move(observers), request.intent.scenario.has_value());
+                                                          std::move(observers), request.intent.scenario.has_value(),
+                                                          request.intent.allow_scenarios);
     runner::StopRequests* const stops = &run->stops;
     run->controls->set_stop_name([this, stops] { return options_.source_name(stops->first()); });
     run->controls->set_control_server(request.host.control.has_value());
@@ -608,6 +611,40 @@ CommandReply ExecutionRuntime::send_time_command(const std::string& run_id, cons
         return CommandReply{false, false, serve_reason::kRunChanged, msg, run_id, 0};
     }
     const runner::Command applied = current_->controls->time().apply(command, source);
+    return CommandReply{
+        applied.accepted, applied.pending, applied.reason, applied.message, current_->id, current_->stops.count()};
+}
+
+CommandReply ExecutionRuntime::send_dynamic_scenario(const std::string& run_id,
+                                                     const runner::DynamicScenarioRequest& request,
+                                                     std::string_view source)
+{
+    const runner::Command cmd = runner::Command::make("run_scenario", request.command_id);
+    const std::lock_guard lock(mutex_);
+    if (run_id.empty() && !options_.single_run)
+    {
+        const std::string msg =
+            "run_scenario needs \"run\", the ID of the run it is for, as the event run_start gave it (serve runs one "
+            "run after the other, and a command must not reach the next one)";
+        refuse_locked(cmd, source, serve_reason::kRunRequired, msg, std::nullopt);
+        return CommandReply{false, false, serve_reason::kRunRequired, msg, std::nullopt, 0};
+    }
+    if (current_ == nullptr || (!run_id.empty() && current_->id != run_id))
+    {
+        if (options_.single_run && run_id.empty() && current_ == nullptr)
+        {
+            const std::string msg = "the simulation is not running";
+            refuse_locked(cmd, source, runner::reason::kNotRunning, msg, std::nullopt);
+            return CommandReply{false, false, runner::reason::kNotRunning, msg, std::nullopt, 0};
+        }
+        const std::string msg =
+            "the run " + run_id + " is not the current run" +
+            (current_ == nullptr ? std::string(" (no run is under way)") : " (that is " + current_->id + ")") +
+            ": it has ended, or is not of this launcher; the command is for no run";
+        refuse_locked(cmd, source, serve_reason::kRunChanged, msg, run_id);
+        return CommandReply{false, false, serve_reason::kRunChanged, msg, run_id, 0};
+    }
+    const runner::Command applied = current_->controls->submit_dynamic_scenario(request, source);
     return CommandReply{
         applied.accepted, applied.pending, applied.reason, applied.message, current_->id, current_->stops.count()};
 }

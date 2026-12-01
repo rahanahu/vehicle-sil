@@ -880,7 +880,7 @@ variants:
 ```text
 vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|false]] [--variant <name>]
                          [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                         [--allow-scenarios[=true|false]] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                          [--record-events[=true|false]] [--record-can[=true|false]]
                          [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
                          [--time-policy realtime|free] [--request <file>] [--speed <speed>] [--stop-at-ms <ms>]
@@ -892,7 +892,7 @@ vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
                        [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                       [--allow-scenarios[=true|false]] [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                        [--record-events[=true|false]] [--record-can[=true|false]]
                        [--speed <speed>] [--strict[=true|false]] [--log-dir <dir>] [--control-metrics <file>]
                        [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]
@@ -940,8 +940,9 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--scenario <file>` | | シナリオのファイルです（[scenario.md](scenario.md)）。 |
 | `--case <name>` | `check`、`run`（`--scenario` と一緒に）、`test` | シナリオの `cases` から名前付きケースを選びます（[scenario.md](scenario.md#名前付きケースcases--case) の「名前付きケース」）。`test` では繰り返せます。 |
 | `--variant <name>` | | 設定ファイルの機種を選びます（[機種](#機種variants--variant)）。 |
-| `--param <name>=<value>` | `--scenario` と一緒にだけ | シナリオのパラメーター `${name}` の値です（[シナリオのパラメーター](#シナリオのパラメーターparams--param)）。 |
+| `--param <name>=<value>` | `--scenario` または `--allow-scenarios` と一緒に | シナリオのパラメーター `${name}` の値です（[シナリオのパラメーター](#シナリオのパラメーターparams--param)）。 |
 | `--after-scenario stop\|pause` | `check` と `run`（`pause` には `--scenario` が必須で、`run` では `--stdin-commands` か `--control` も必要） | シナリオ成功後の動作を選びます。`stop`（既定。`--request` の `"after_scenario": "pause"` も上書きして無効にします）か `pause`（手動制御へ引き継ぐためアトミックに一時停止。`--stop-at-ms` とは併用できません）。 |
+| `--allow-scenarios[=true\|false]` | `check` と `run`（`run` では `--stdin-commands` 必須、`--scenario` とは併用不可） | 自由実行中に標準入力の `run_scenario` コマンドを許可します（`--allow-scenarios=false` は `--request` の `"allow_scenarios": true` を上書きして無効にします）。 |
 | `--timeline <file>` | `run` だけ、`--scenario`、`--record`、`--record-events` または `--record-can` と一緒に | 実行が書いた値・見た値およびオプトインの仮想時刻付き ECU イベント・CAN フレーム（シナリオ実行、または `--record`・`--record-events`・`--record-can` を付けた手動実行）を、仮想時刻の順に JSON のファイルに書きます（[simulation-run.md](simulation-run.md) の「シナリオの実行を時間の軸で記録する（`--timeline`）」）。 |
 | `--record <participant>.<variable>` | `check` と `run`（`run` CLI では `--timeline` 必須） | シナリオの判定に影響せず追加の ECU 変数を `--timeline` にサンプリング記録します（繰り返せます。participant の起動前に検証されます。`run` CLI で `--timeline` なしに指定すると終了コード 4 です）。 |
 | `--record-after-fail-ms <ms>` | `check` と `run`、`--scenario` と一緒にだけ（`run` CLI では `--timeline` 必須） | 通常のシナリオの判定失敗または待ち時間切れの後に、仮想時刻を最大 `<ms>` ms（1 から 600000）受動的に進め、後続の手順・書き込み・揺れを一切行わずに失敗後のサンプルを `--timeline` へ記録します（`run` CLI で `--timeline` なしに指定すると終了コード 4、`--request` 由来のみで `--timeline` がないときは注記 `request-record-unused` を出します）。 |
@@ -986,6 +987,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--scenario` | `--start-paused` と一緒には使えません。 |
 | `--scenario` | `--control` と一緒なら、クライアントは読むことと時刻を動かすことができ、書けません（`--after-scenario pause` で引き継ぐまで。[scenario.md](scenario.md) の「実行中に変数を見る」）。 |
 | `--after-scenario` | `stop`（既定）はシナリオ終了で停止、`pause` はシナリオ成功後に一時停止して手動制御へ引き継ぎます（`--scenario` が必須で、`--stop-at-ms` とは併用できず、`run` では `--control` か `--stdin-commands` が必要）。`--after-scenario stop` は `--request` の `"after_scenario": "pause"` を上書きします。 |
+| `--allow-scenarios` | `--scenario` とは併用できず、`run` では `--stdin-commands` が必須です。対応する有効な `describe: true` participant に `--sample-every-step` を有効化します（明示された `time_step_ms` は変えません）。`test` と `serve` の CLI では拒否されます（`serve` では `run.request` か `run.intent` に `"allow_scenarios"` を指定します）。 |
 | `--variant` | 機種を書いた設定ファイルには、必ず必要です。 |
 | `--variant` | 機種のない設定ファイルには付けられません。 |
 | `--variant` | `test` では、実行する機種を絞ります（繰り返せる。なければ全部の機種）。 |

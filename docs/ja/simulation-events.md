@@ -43,7 +43,9 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `log_dropped` | 読む側が遅くて `log` を書けなかったとき、その場所に | `count`、`sources` |
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
-| `scenario_step` | `--scenario` の手順が始まったとき、決まったとき | 結果の `scenario.steps[]` の 1 つと同じキー |
+| `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時） |
+| `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー |
+| `scenario_result` | 動的シナリオが終わったとき（成功・失敗・未完了） | `scenario_id`、`scenario` |
 | `time` | 仮想時間が進んだとき、別の時刻で一時停止したとき、遅れているとき | `sim_ms`、`actual_speed`、`late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` |
 | `state` | 実行の状態か、受け付ける操作が変わったとき | `rev`、`phase`、`paused`、`paused_at_ms`、`holding`、`speed`、`pacing`、`stop`、`scenario`、`handed_over`、`scenario_over_at_ms`、`allowed`、`outside` |
 | `command` | コマンドを受けたとき | `command`、`source`、`accepted`、`message`、`reason`、`ms`、`at_ms`、`id` |
@@ -110,7 +112,27 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `finding` のキーは、`severity`、`code`、`file`、`line`、`participant`、`network`、`message`、`detail` です。
 
-`scenario_step` のキーは [scenario.md](scenario.md) の「出力」にあります。始まったときの `status` は `running` です。飛ばす手順（`status` は `skipped`、`at_ms` は null）は 1 回だけ書きます。
+`scenario_step` のキーは [scenario.md](scenario.md) の「出力」にあります。始まったときの `status` は `running` です。飛ばす手順（`status` は `skipped`、`at_ms` は null）は 1 回だけ書きます。動的シナリオ（`run_scenario`）では、これらのキーに加えて `"scenario_id"`（1 始まりの整数）が付きます。
+
+`scenario_start` は、動的 `run_scenario` コマンドが受理されて開始するときに書きます。
+
+| キー | 値 |
+|---|---|
+| `id` | `run_scenario` コマンドの整数 `id`（省略時は `null`） |
+| `scenario_id` | 実行内でこの動的シナリオを識別する 1 始まりの連番整数 |
+| `file` | 指定されたシナリオパス文字列、またはインライン `yaml` の `"<inline>"` |
+| `name` | シナリオ名（無名なら `null`） |
+| `case` | ケースが選択された場合のみ存在: ケース名 |
+| `steps` | トップレベル手順の数 |
+| `end_ms` | シナリオ開始からの実効終了仮想時刻（ミリ秒）、または `null` |
+| `params` | パラメーターが設定されている場合のみ存在: `{ "name", "value", "from" }` の配列 |
+
+`scenario_result` は、動的シナリオが終わったとき（成功・失敗・未完了）に書きます。
+
+| キー | 値 |
+|---|---|
+| `scenario_id` | `scenario_start` および `scenario_step` と一致する 1 始まりの整数 |
+| `scenario` | `result.scenario` と同じシナリオ結果オブジェクト（[scenario.md](scenario.md) の「出力」）。ただし `"status"` の直後に `"start_ms"`（シナリオ開始時の仮想時刻、ミリ秒）が入り、インライン `yaml` では `"file"` が `"<inline>"` になります |
 
 `time`:
 
@@ -162,7 +184,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `speed` | 指定の速度: 数か `"max"`。まだ分からない間は `null`（ランチャーがシミュレーションを準備する前。`speed` のコマンドが来ていれば、その値） |
 | `pacing` | 指定の速度を保てているか: `"not-paced"`、`"on-time"`、`"late"`（下の表） |
 | `stop` | 停止の要求: `requests` は 0、1（順に止めている）、2（参加者を待たない）。`by` は最初に求めたもの（結果の `interrupted_by` の値。なければ `null`） |
-| `scenario` | シナリオを再生する実行か（`--scenario`） |
+| `scenario` | 静的シナリオ（`--scenario`）または動的シナリオ（`run_scenario`）が現在実行中か |
 | `handed_over` | シナリオが成功して手動制御へ引き継いだか（`after_scenario: "pause"`） |
 | `scenario_over_at_ms` | シナリオが引き継いだ仮想時刻（ミリ秒。引き継ぎ前や引き継ぎなしでは `null`） |
 | `allowed` | 操作ごとに、いま受け付けるか（下の表） |
@@ -215,7 +237,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `ok` は「受け付けるか」の答えで、「何かが変わるか」ではありません。一時停止中も `pause` は `ok` です（受け付けて、何もしません）。`paused` が `false` でも `step` が `ok` のことがあります: `pause` を受け付けた直後でシミュレーションが止まるまでの間と、ステップを進めている間です。
 
-`pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` はシナリオの実行中は拒否され（`scenario-running`）、`after_scenario: "pause"` でシナリオが成功して引き継いだとき（`handed_over: true`）だけ許可（`ok: true`）になります。
+`pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` は静的・動的シナリオの実行中は拒否され（`scenario-running`）、静的シナリオが `after_scenario: "pause"` で成功して引き継いだとき（`handed_over: true`）、または動的シナリオが完了して `scenario_result` を出し自由実行へ戻ったとき（`handed_over` は `false` のまま）に許可（`ok: true`）になります。
 
 シミュレーションの外につながっていて実時間を保つ実行（`--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`--time-policy free` では、`ok` は `true` で、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
 
@@ -268,10 +290,13 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 | コード | 意味 |
 |---|---|
-| `not-set-up` | ランチャーがまだシミュレーションを準備していません（`step`、`run_until`、時刻つきの `pause`）。ランチャーが構成ファイルを読む前に、256 個を超えるコマンドが届いたときも、これです（[時間のコマンドを受け付ける条件](#時間のコマンドを受け付ける条件)） |
+| `not-set-up` | ランチャーがまだシミュレーションを準備していません（`step`、`run_until`、時刻つきの `pause`、または `phase` が `running` に達する前（`--start-paused` でステップ 0 の前に保留されている間を含む）の `run_scenario`）。ランチャーが構成ファイルを読む前に、256 個を超えるコマンドが届いたときも、これです（[時間のコマンドを受け付ける条件](#時間のコマンドを受け付ける条件)） |
 | `not-paused` | 一時停止していないときの `step` |
 | `not-running` | シミュレーションが終わった、または始まりませんでした。走ったシミュレーションが終わった後は、メッセージがその終わり方を言います（どの participant がなぜ失敗させたか、`--timeout-ms`、停止、`stop_at_ms`） |
-| `scenario-running` | シナリオを再生する実行です。`after_scenario: "pause"` で引き継ぎに成功する（`handed_over: true`）まで、クライアントは変数を書けません（時間は、標準入力と同じく動かせます） |
+| `scenario-running` | 静的または動的シナリオが実行中です。静的シナリオが `after_scenario: "pause"` で引き継ぐ（`handed_over: true`）か、動的シナリオが完了して `scenario_result` を出すまで、クライアントは変数を書けません（時間は、標準入力と同じく動かせます） |
+| `scenarios-not-allowed` | `allow_scenarios: true`（`--allow-scenarios`）で開始していない実行に `run_scenario` を送りました |
+| `scenario-busy` | 別の動的シナリオがすでに実行中のときに `run_scenario` を送りました（キューには入りません） |
+| `scenario-check-failed` | `run_scenario` がシナリオの読み込み・検証（パラメーター書き込みや未対応の `samples` を含む）、または `current_sim_ms + time_step_ms + scenario_end_ms` のオーバーフロー検査に失敗しました |
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
 | `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
@@ -572,7 +597,8 @@ participant の `log` の終わりの側には、保証がありません。part
 | `{"command":"step","ms":<ms>}` | 一時停止している間だけ: 仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。 |
 | `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。 |
 | `{"command":"speed","value":<速度>}` | 速度を変えます（`<速度>` は数か `"max"`。`run --speed` と同じ範囲）。 |
-| 上のどれかに `"id":<id>` を付けたもの | 同じです。`<id>`（0 以上 2^53 以下の整数）が、その行の `command` のイベントの `id` に返ります。 |
+| `{"command":"run_scenario",...}` | `--allow-scenarios`（`allow_scenarios: true`）で開始した実行の自由実行中に動的シナリオを実行します。`"scenario"`（設定ファイルのディレクトリ基準の相対パスまたは絶対パス）か `"yaml"`（インライン YAML 文字列）のどちらか一方と、任意の `"case"`・`"params"`・`"cli_params"`・`"files_beside"` を指定します。 |
+| 上のどれかに `"id":<id>` を付けたもの | 同じです。`<id>`（0 以上 2^53 以下の整数）が、その行の `command` のイベントの `id`（`run_scenario` では `scenario_start` の `id` にも）に返ります。 |
 | 標準入力の終わり（EOF） | `stop` を 1 回受けたのと同じです（起動した側がいなくなった、パイプを閉じた）。 |
 | 空白だけの行 | 読み飛ばします。 |
 | それ以外 | 何もしません。 |
@@ -590,6 +616,9 @@ participant の `log` の終わりの側には、保証がありません。part
 | `step` | クライアントの時刻つきの `pause`（[Control API](control-api.md)、`at_ms`）の後、まだその時刻に着いていないときに送ると、その時刻（その `pause` の `command` のイベントの `at_ms`）から数えます。 |
 | `run_until` | 動いている間も、一時停止している間も使えます。止まっている時刻がすでに指定の時刻以上なら、そのまま止まっていて、何も起きません。動いている間に過ぎた時刻なら、次のタイムステップで止まります。`command` のイベントの `at_ms` は、頼んだ時刻をタイムステップの倍数に切り上げたものです。過ぎた時刻では止まる時刻と一致しないので、`at_ms` を待たず、最新の `state` の `paused` が `true` で `paused_at_ms` が入るのを待って、それを読んでください。 |
 | `speed` | 一時停止はそのままです。 |
+| `run_scenario` | `allow_scenarios: true` かつ `phase` が `running` である必要があります（`--start-paused` でステップ 0 の前に保留中の間は `not-set-up` で拒否）。別の動的シナリオが実行中なら `scenario-busy`（キューには入りません）、検証失敗や時刻オーバーフロー時は `scenario-check-failed` を返します。 |
+| `run_scenario` | `"scenario"` と `"yaml"` は排他（どちらか非空文字列が必須）です。`"files_beside"` は `template:` / `points:` の相対パス基準ディレクトリを上書きします（相対パスなら設定ファイルのディレクトリ基準）。`"cli_params"`（`{ "<name>": "<string>" }`）は `--param` の規則で解釈され、`"params"` を上書きし、さらに実行単位の `intent.params` / `--param` と設定既定値を上書きします。 |
+| `run_scenario` | 完了時（成功・失敗・タイムアウト）に `scenario_result`（`scenario.start_ms` を含む）を出し、`state.scenario` を `false` に戻して `allowed.write` を解放し、シミュレーションは自由実行を続けます。実行中の動的シナリオをキャンセルするコマンドはありません（`stop` は実行全体を止めます）。 |
 | EOF | すでに止める要求（`stop`、シグナル、閉じた標準出力）を受けていれば、何もしません（2 回目に数えません。`command` のイベントも書きません）。 |
 | それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、そのコマンドにないキー、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |
@@ -711,7 +740,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "record-after-fail",
     "manual-timeline",
     "record-events",
-    "record-can"
+    "record-can",
+    "dynamic-scenarios"
   ]
 }
 ```
@@ -791,6 +821,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `manual-timeline` | `--scenario` なしの `run --record ... --timeline <file>`（および `record` + `timeline` の `serve` 実行）による手動実行のタイムライン記録（`scenario: null`、最上位 `recorded_to_ms`、`run --json` の最上位 `timeline`） |
 | `record-events` | `check` と `run` の `--record-events`、要求ファイル・`serve` インライン `intent` の `"record_events"`、および `--timeline` の上限付き仮想時刻付き構造化 ECU イベント（`events[]` と `limits.events_*`） |
 | `record-can` | `check` と `run` の `--record-can`、要求ファイル・`serve` インライン `intent` の `"record_can"`、および受動的な SIL Kit CAN オブザーバーによる `--timeline` の上限付き仮想時刻付き CAN フレーム（`can_frames[]` と `limits.can_*`） |
+| `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario` コマンド、`scenario_start` / `scenario_result` イベント、`scenario_step.scenario_id`、および `result.scenarios[]` |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -829,6 +860,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `manual-timeline` | `--record` / `"record"` があるときの `--scenario` なし `--timeline`、`--timeline` の `scenario: null` と最上位 `recorded_to_ms`、手動実行での `run --json` 最上位 `timeline` |
 | `record-events` | `--record-events`、要求ファイルと `serve` `intent` の `"record_events"`、`record_events` が `true` のときの `--scenario` なし `--timeline`、および `--timeline` の省略可能な `events[]`・`limits.events_per_participant`・`limits.events_total`・`limits.events_dropped[]` |
 | `record-can` | `--record-can`、要求ファイルと `serve` `intent` の `"record_can"`、`record_can` が `true` のときの `--scenario` なし `--timeline`、および `--timeline` の省略可能な `can_frames[]`・`limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped[]` |
+| `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`、標準入力 `run_scenario`（`scenario`、`yaml`、`case`、`params`、`cli_params`、`files_beside`）、イベント `scenario_start`・`scenario_result`、`scenario_step.scenario_id`、`result.scenarios[]`、理由コード `scenarios-not-allowed`・`scenario-busy`・`scenario-check-failed` |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 
@@ -849,7 +881,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `hello` | ランチャー（先頭 1 回） | `"vehicle_sil_events": 4`、`"vehicle_sil"`、`"pid"`、`"file"`、`"arguments"`、`"launcher": "<instance>"` |
 | `status` | ランチャー（`run` なし） | ランチャー状態遷移時（`unprepared`、`cold_only`、`preparing`、`ready`、`running`、`ending`、`contaminated`）および `{"command":"status"}` への応答: `"id"`、`"instance"`、`"status_rev"`、`"launcher_state"`、`"config"`、`"eligibility"`、`"launcher_allowed"`、`"active_run_id"`、`"last_run_id"`、`"run_state"` |
 | `run_start` | 実行（`"run": "<ID>"`） | 実行のイベント窓を開く。`"id"` に `run` コマンドの `"id"` を返す（省略時は `null`） |
-| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`outside`、`finding`、`scenario_step`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
+| 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`outside`、`finding`、`scenario_start`、`scenario_step`、`scenario_result`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
 | `result` | 実行（`"run": "<ID>"`） | 実行のイベント窓を閉じる。`"launcher_ends": <bool>`、`"status": {...}`（確定後の `ExecutionStatus`）、`"result": {...}` を持つ。この後に同じ `"run"` のイベントは出ない |
 | `command` | ランチャー（`run` なし） | ランチャー直下の拒否（`accepted: false`）。`"asked_run"`（指定がなければ `null`）を追加 |
 | `prepare` | ランチャー（`run` なし） | `{"command":"prepare"}` への応答: `"id"`、`"accepted"`、`"reason"`、`"message"`、`"status"`（`ExecutionStatus`）、`"metadata"`（`participants`、`networks`、`variants`、`file_sha256`。`!accepted` 時は `null`）、`"findings"` |
@@ -869,8 +901,8 @@ participant の `log` の終わりの側には、保証がありません。part
 
 - `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"` 文字列と `"disable"`、`"enable"`、`"manual"` 配列を指定可能）、`status`、`metadata`（`file_sha256` を含む）、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
-- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"timeline"` なしで記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`、`"record_can"`）を指定した場合は、即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
-- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
+- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"timeline"` なしで記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`、`"record_can"`）を指定した場合は、即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
+- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
 
 ## 関連するドキュメント

@@ -399,7 +399,7 @@ void stdin_stop(const Options& o)
                                   "not a JSON object: "),
             "a line that is no JSON object:\n" + commands[0]);
     require(contains(commands[1], "\"message\":\"unknown command 'jump': the commands are run, prepare, status, stop, pause, resume, step, "
-                                  "run_until and speed\""),
+                                  "run_until, speed and run_scenario\""),
             "an unknown command:\n" + commands[1]);
     require(contains(commands[2], "\"command\":\"stop\",\"source\":\"stdin\",\"accepted\":true,\"message\":null,\"reason\":null,\"id\":null}"),
             "the stop:\n" + commands[2]);

@@ -349,6 +349,93 @@ public:
         return e.run();
     }
 
+    /// Runs a dynamic scenario anchored at `origin = guard_p + tick` via ScenarioEngine::begin_at().
+    /// Runs ECUs freely for steps < guard_p first (recording their latest < guard_p snapshots as
+    /// seeds unless `explicit_seeds` is non-empty).
+    ScenarioRun run_at(const Scenario& s, SimTime guard_p,
+                       std::vector<std::shared_ptr<const control::Snapshot>> explicit_seeds = {},
+                       SimDuration limit = 5s)
+    {
+        scenario = &s;
+        // Free-run ECUs up to < guard_p and capture latest < guard_p snapshot per ECU.
+        run_steps([guard_p](const ModelEcu& m) { return m.next_step < guard_p; });
+        std::vector<std::shared_ptr<const control::Snapshot>> last_before(ecus.size());
+        for (const Produced& prod : produced_)
+        {
+            if (prod.time < guard_p && prod.sample)
+            {
+                last_before[prod.ecu] = prod.sample;
+            }
+        }
+        produced_.clear();
+
+        const SimTime origin = guard_p + tick;
+        ScenarioEngine e(s, tick, *this, on_step, record, stop_at, record_after_fail, origin);
+        engine = &e;
+        std::vector<EnginePeer> peers;
+        std::vector<std::shared_ptr<const control::Snapshot>> seeds;
+        for (const auto& p : s.participants)
+        {
+            EnginePeer peer;
+            auto it = std::find_if(ecus.begin(), ecus.end(), [&p](const ModelEcu& m) { return m.name == p.name; });
+            peer.connected = it != ecus.end();
+            peer.schema = model_variables();
+            peers.push_back(std::move(peer));
+            if (explicit_seeds.empty())
+            {
+                seeds.push_back(it != ecus.end() ? last_before[static_cast<std::size_t>(it - ecus.begin())] : nullptr);
+            }
+        }
+        if (!explicit_seeds.empty())
+        {
+            seeds = std::move(explicit_seeds);
+        }
+        current_p_ = guard_p;
+        e.begin_at(guard_p, peers, seeds);
+        if (!e.over())
+        {
+            for (SimTime p = guard_p + tick; p <= at(limit); p += tick)
+            {
+                run_steps([p](const ModelEcu& m) { return m.next_step < p; });
+                deliver([p](SimTime t) { return t < p; });
+                for (std::size_t i = 0; i < ecus.size(); ++i)
+                {
+                    const std::size_t index = reverse ? ecus.size() - 1 - i : i;
+                    if (ecus[index].next_step == p && policy(index, p) != 2)
+                    {
+                        const bool now = policy(index, p) == 0;
+                        step(index);
+                        if (now)
+                        {
+                            deliver([p](SimTime t) { return t <= p; });
+                        }
+                    }
+                }
+                if (stop_at && p >= *stop_at)
+                {
+                    current_p_ = p;
+                    e.stopped_at(p);
+                    break;
+                }
+                current_p_ = p;
+                if (e.tick(p))
+                {
+                    break;
+                }
+            }
+        }
+        if (!e.over())
+        {
+            e.cut_short();
+        }
+        if (superseded)
+        {
+            e.superseded();
+        }
+        engine = nullptr;
+        return e.run();
+    }
+
 private:
     struct Produced
     {

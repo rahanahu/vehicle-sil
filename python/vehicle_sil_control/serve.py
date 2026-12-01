@@ -34,10 +34,12 @@ from .protocol import (
     encode_ndjson,
     serve_prepare_command,
     serve_run_command,
+    serve_run_scenario_payload,
     stop_command_line,
     validate_name_sequence,
     validate_record_after_fail_ms,
     write_request_file,
+    write_scenario_file,
 )
 
 if TYPE_CHECKING:
@@ -109,6 +111,7 @@ def _build_run_intent(
     stop_at_ms: Optional[int] = None,
     late_tolerance_ms: Optional[int] = None,
     after_scenario: Optional[str] = None,
+    allow_scenarios: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     """Validates execution-condition arguments and builds the inline `intent` dict (or `None`)."""
     disable_list = validate_name_sequence(disable, "disable")
@@ -134,6 +137,7 @@ def _build_run_intent(
                 stop_at_ms,
                 late_tolerance_ms,
                 after_scenario,
+                allow_scenarios,
                 record_after_fail_ms,
                 record_events,
                 record_can,
@@ -212,14 +216,19 @@ def _build_run_intent(
         if not isinstance(after_scenario, str):
             raise TypeError("after_scenario must be a str")
         intent_dict["after_scenario"] = after_scenario
+    if allow_scenarios is not None:
+        if not isinstance(allow_scenarios, bool):
+            raise TypeError("allow_scenarios must be a bool")
+        intent_dict["allow_scenarios"] = allow_scenarios
     return intent_dict
 
 
 class _PendingCommand:
-    __slots__ = ("kind", "reply", "refusal")
+    __slots__ = ("kind", "run_id", "reply", "refusal")
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, run_id: Optional[str] = None) -> None:
         self.kind = kind
+        self.run_id = run_id
         self.reply: Any = None
         self.refusal: Optional[dict] = None
 
@@ -258,6 +267,8 @@ class RunHandle:
         self.start_event: dict = run_start_event
         self._events: List[dict] = [run_start_event]
         self._result_event: Optional[dict] = None
+        self._scenario_results: Dict[int, dict] = {}
+        self._unconsumed_scenario_results: collections.deque[int] = collections.deque()
         self.result: Optional[dict] = None
         self.status: Optional[dict] = None
         self.launcher_ends: Optional[bool] = None
@@ -288,6 +299,191 @@ class RunHandle:
     def _append_event(self, event: dict, keep_logs: bool) -> None:
         if keep_logs or event.get("event") != "log":
             self._events.append(event)
+
+    def _record_scenario_result(self, event: dict) -> None:
+        sid = event.get("scenario_id")
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            if sid not in self._scenario_results:
+                self._unconsumed_scenario_results.append(sid)
+            self._scenario_results[sid] = event
+
+    def run_scenario(
+        self,
+        *,
+        scenario: Optional[Union[str, os.PathLike]] = None,
+        yaml: Optional[str] = None,
+        case: Optional[str] = None,
+        params: Optional[Mapping[str, Union[bool, int, float, str]]] = None,
+        cli_params: Optional[Mapping[str, str]] = None,
+        files_beside: Optional[Union[str, os.PathLike]] = None,
+        wait: bool = False,
+        id: Optional[int] = None,
+        timeout: float = 30.0,
+    ) -> dict:
+        """Start a dynamic scenario inside this run (`run_scenario` command).
+
+        Returns the `scenario_start` event dict if `wait=False`, or waits for and
+        returns the matching `scenario_result` event dict if `wait=True`.
+        """
+        self._serve._check_not_reader_thread("RunHandle.run_scenario()")
+        if not isinstance(wait, bool):
+            raise TypeError("wait must be a bool")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a number")
+        payload = serve_run_scenario_payload(
+            run_id=self._id,
+            command_id=id,
+            scenario=scenario,
+            yaml=yaml,
+            case=case,
+            params=params,
+            cli_params=cli_params,
+            files_beside=files_beside,
+        )
+        with self._serve._changed:
+            if self._result_event is not None:
+                raise ServeError(
+                    f"run {self._id} has already ended: {_why(self._result_event)}",
+                    reason="not-running",
+                )
+            if self._serve._ended:
+                raise ServeError(
+                    f"vehicle_sil_launch serve has ended{self._serve._exit_context_locked()}",
+                    reason="not-running",
+                )
+            cmd_id = self._serve._next_command_id() if id is None else id
+        payload["id"] = cmd_id
+
+        line_bytes = _encode_ndjson(payload)
+        temp_scenario_path: Optional[str] = None
+        if len(line_bytes) > MAX_COMMAND_LINE:
+            if yaml is None:
+                raise ServeError("run_scenario command exceeds 64 KiB line limit", reason="invalid-command")
+            try:
+                temp_scenario_path = str(write_scenario_file(yaml, prefix="vehicle-sil-serve-scenario-"))
+            except (TypeError, ValueError) as exc:
+                raise ServeError(f"invalid command payload: {exc}") from exc
+            with self._serve._changed:
+                self._serve._temp_files.add(temp_scenario_path)
+            spilled_files_beside = files_beside if files_beside is not None else self._serve._config_dir
+            try:
+                spilled_payload = serve_run_scenario_payload(
+                    run_id=self._id,
+                    command_id=cmd_id,
+                    scenario=temp_scenario_path,
+                    case=case,
+                    params=params,
+                    cli_params=cli_params,
+                    files_beside=spilled_files_beside,
+                )
+                line_bytes = _encode_ndjson(spilled_payload)
+            except BaseException:
+                self._serve._unlink_temp(temp_scenario_path)
+                raise
+            if len(line_bytes) > MAX_COMMAND_LINE:
+                self._serve._unlink_temp(temp_scenario_path)
+                raise ServeError("run_scenario command exceeds 64 KiB line limit", reason="invalid-command")
+
+        try:
+            slot = self._serve._register_pending(cmd_id, "run_scenario", run_id=self._id)
+        except BaseException:
+            self._serve._unlink_temp(temp_scenario_path)
+            raise
+
+        deadline = time.monotonic() + timeout
+        temp_to_delete: Optional[str] = None
+        start_event: Optional[dict] = None
+        try:
+            try:
+                self._serve._write_line(line_bytes)
+            except BaseException:
+                temp_to_delete = temp_scenario_path
+                temp_scenario_path = None
+                raise
+
+            with self._serve._changed:
+                while True:
+                    if slot.reply is not None:
+                        start_event = slot.reply
+                        temp_to_delete = temp_scenario_path
+                        temp_scenario_path = None
+                        break
+                    if slot.refusal is not None:
+                        ev = slot.refusal
+                        temp_to_delete = temp_scenario_path
+                        temp_scenario_path = None
+                        raise ServeError(
+                            ev.get("message") or f"run_scenario refused ({ev.get('reason')})",
+                            reason=ev.get("reason"),
+                        )
+                    if self._result_event is not None:
+                        temp_to_delete = temp_scenario_path
+                        temp_scenario_path = None
+                        raise ServeError(
+                            f"run {self._id} ended before starting scenario: {_why(self._result_event)}",
+                            reason="not-running",
+                        )
+                    if self._serve._ended:
+                        temp_to_delete = temp_scenario_path
+                        temp_scenario_path = None
+                        raise ServeError(
+                            f"vehicle_sil_launch serve ended before answering run_scenario"
+                            f"{self._serve._exit_context_locked()}"
+                        )
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise ServeError(f"run {self._id}: run_scenario did not answer within {timeout} s")
+                    self._serve._changed.wait(left)
+        finally:
+            with self._serve._changed:
+                if self._serve._pending.get(cmd_id) is slot:
+                    self._serve._pending.pop(cmd_id, None)
+            self._serve._unlink_temp(temp_to_delete)
+
+        assert start_event is not None
+        if not wait:
+            return start_event
+        scenario_id = start_event.get("scenario_id")
+        if isinstance(scenario_id, bool) or not isinstance(scenario_id, int):
+            raise ServeError(f"run {self._id}: scenario_start event missing valid scenario_id")
+        remaining = max(0.0, deadline - time.monotonic())
+        return self.wait_scenario(scenario_id, timeout=remaining)
+
+    def wait_scenario(self, scenario_id: Optional[int] = None, timeout: float = 60.0) -> dict:
+        """Wait for a dynamic scenario's `scenario_result` event (buffered per `scenario_id`)."""
+        self._serve._check_not_reader_thread("RunHandle.wait_scenario()")
+        if scenario_id is not None:
+            if isinstance(scenario_id, bool) or not isinstance(scenario_id, int):
+                raise TypeError("scenario_id must be an int or None")
+            if scenario_id < 1:
+                raise ValueError("scenario_id must be >= 1")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a number")
+        deadline = time.monotonic() + timeout
+        with self._serve._changed:
+            while True:
+                if scenario_id is not None:
+                    if scenario_id in self._scenario_results:
+                        try:
+                            self._unconsumed_scenario_results.remove(scenario_id)
+                        except ValueError:
+                            pass
+                        return self._scenario_results[scenario_id]
+                elif self._unconsumed_scenario_results:
+                    sid = self._unconsumed_scenario_results.popleft()
+                    return self._scenario_results[sid]
+                if self._result_event is not None or self._serve._ended:
+                    target = f"scenario #{scenario_id}" if scenario_id is not None else "next scenario"
+                    if self._result_event is not None:
+                        why = _why(self._result_event)
+                    else:
+                        why = f"its events ended{self._serve._exit_context_locked()}"
+                    raise ServeError(f"run {self._id} ended without a scenario_result for {target}: {why}")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    target = f"scenario #{scenario_id}" if scenario_id is not None else "next scenario"
+                    raise ServeError(f"run {self._id}: no scenario_result for {target} within {timeout} s")
+                self._serve._changed.wait(left)
 
     def wait_for_event(self, event: str, timeout: float = 60.0, after: Optional[Mapping] = None, **keys) -> dict:
         """The first event of this run named `event` whose keys have the values in `keys`."""
@@ -466,6 +662,14 @@ class Serve:
             command += ["--events-stall-ms", str(events_stall_ms)]
         command += list(arguments) + ["--", os.fspath(config)]
 
+        cfg_str = os.fspath(config)
+        if os.path.isabs(cfg_str):
+            self._config_dir = os.path.dirname(os.path.normpath(cfg_str))
+        elif cwd is not None:
+            self._config_dir = os.path.dirname(os.path.abspath(os.path.join(os.fspath(cwd), cfg_str)))
+        else:
+            self._config_dir = os.path.dirname(os.path.abspath(cfg_str))
+
         self.command: List[str] = command
         self._bad_lines: collections.deque[bytes] = collections.deque(maxlen=_MAX_BAD_LINES)
         self._keep_logs = keep_logs
@@ -603,7 +807,7 @@ class Serve:
                 if (
                     isinstance(cmd_id, int)
                     and not isinstance(cmd_id, bool)
-                    and event.get("command") in ("run", "prepare", "status", None)
+                    and event.get("command") in ("run", "prepare", "status", "run_scenario", None)
                 ):
                     slot = self._pending.get(cmd_id)
                     if slot is not None and (
@@ -621,7 +825,35 @@ class Serve:
                 handle = self._active_run
                 if etype != "run_start":
                     handle._append_event(event, self._keep_logs)
-                if etype == "result":
+                if etype == "command" and event.get("accepted") is False:
+                    cmd_id = event.get("id")
+                    if (
+                        isinstance(cmd_id, int)
+                        and not isinstance(cmd_id, bool)
+                        and event.get("command") in ("run_scenario", None)
+                    ):
+                        slot = self._pending.get(cmd_id)
+                        if (
+                            slot is not None
+                            and slot.kind == "run_scenario"
+                            and slot.run_id == run_id
+                        ):
+                            slot.refusal = event
+                        slot = None
+                elif etype == "scenario_start":
+                    cmd_id = event.get("id")
+                    if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
+                        slot = self._pending.get(cmd_id)
+                        if (
+                            slot is not None
+                            and slot.kind == "run_scenario"
+                            and slot.run_id == run_id
+                        ):
+                            slot.reply = event
+                        slot = None
+                elif etype == "scenario_result":
+                    handle._record_scenario_result(event)
+                elif etype == "result":
                     handle._result_event = event
                     handle.result = event.get("result")
                     handle.status = event.get("status")
@@ -766,13 +998,19 @@ class Serve:
                 return cmd_id
         raise ServeError("no available command id")
 
-    def _register_pending(self, cmd_id: int, kind: str) -> _PendingCommand:
+    def _register_pending(
+        self,
+        cmd_id: int,
+        kind: str,
+        *,
+        run_id: Optional[str] = None,
+    ) -> _PendingCommand:
         if isinstance(cmd_id, bool) or not isinstance(cmd_id, int):
             raise TypeError("id must be an int")
         with self._changed:
             if cmd_id in self._pending:
                 raise ServeError(f"command id {cmd_id} is already pending", reason="invalid-command")
-            slot = _PendingCommand(kind)
+            slot = _PendingCommand(kind, run_id=run_id)
             self._pending[cmd_id] = slot
             return slot
 
@@ -915,6 +1153,7 @@ class Serve:
         stop_at_ms: Optional[int] = None,
         late_tolerance_ms: Optional[int] = None,
         after_scenario: Optional[str] = None,
+        allow_scenarios: Optional[bool] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
         id: Optional[int] = None,
         timeout: float = 60.0,
@@ -944,6 +1183,7 @@ class Serve:
             stop_at_ms=stop_at_ms,
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,
+            allow_scenarios=allow_scenarios,
         )
 
         with self._changed:

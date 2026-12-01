@@ -47,6 +47,7 @@ _PER_RUN_FLAG_TO_KWARG: Dict[str, str] = {
     "--stop-at-ms": "stop_at_ms=...",
     "--late-tolerance-ms": "late_tolerance_ms=...",
     "--after-scenario": "after_scenario=...",
+    "--allow-scenarios": "allow_scenarios=True",
     "--record": "record=[...]",
     "--record-after-fail-ms": "record_after_fail_ms=...",
     "--record-events": "record_events=True",
@@ -128,6 +129,7 @@ class Launch:
         stop_at_ms: Optional[int] = None,
         late_tolerance_ms: Optional[int] = None,
         after_scenario: Optional[str] = None,
+        allow_scenarios: Optional[bool] = None,
         record: Sequence[str] = (),
         record_after_fail_ms: Optional[int] = None,
         record_events: Optional[bool] = None,
@@ -165,6 +167,7 @@ class Launch:
             stop_at_ms=stop_at_ms,
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,
+            allow_scenarios=allow_scenarios,
         )
 
         self._keep_logs = keep_logs
@@ -290,6 +293,36 @@ class Launch:
     def send(self, command: Mapping[str, Any]) -> None:
         """One command on the launcher's standard input ({"command": "stop"}, ...)."""
         self._run.send(command)
+
+    def run_scenario(
+        self,
+        *,
+        scenario: Optional[Union[str, os.PathLike]] = None,
+        yaml: Optional[str] = None,
+        case: Optional[str] = None,
+        params: Optional[Mapping[str, Union[bool, int, float, str]]] = None,
+        cli_params: Optional[Mapping[str, str]] = None,
+        files_beside: Optional[Union[str, os.PathLike]] = None,
+        wait: bool = False,
+        id: Optional[int] = None,
+        timeout: float = 30.0,
+    ) -> dict:
+        """Start a dynamic scenario inside this run (requires `allow_scenarios=True`)."""
+        return self._run.run_scenario(
+            scenario=scenario,
+            yaml=yaml,
+            case=case,
+            params=params,
+            cli_params=cli_params,
+            files_beside=files_beside,
+            wait=wait,
+            id=id,
+            timeout=timeout,
+        )
+
+    def wait_scenario(self, scenario_id: Optional[int] = None, timeout: float = 60.0) -> dict:
+        """Wait for a dynamic scenario's `scenario_result` event."""
+        return self._run.wait_scenario(scenario_id=scenario_id, timeout=timeout)
 
     def stop(self) -> None:
         """Stops the run in order (as Ctrl+C)."""

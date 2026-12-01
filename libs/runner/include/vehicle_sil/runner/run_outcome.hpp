@@ -320,11 +320,24 @@ struct ScenarioNotObserved
     bool asked = false;
 };
 
-/// run --scenario and --timeline: what became of the scenario and of its timeline file.
+/// Result of one dynamically submitted scenario (`run_scenario` during a run with `allow_scenarios: true`).
+struct DynamicScenarioResult
+{
+    std::uint64_t scenario_id = 0;
+    scenario::ScenarioRun result{};
+    std::vector<ScenarioNotObserved> not_observed{};
+    std::string error{};
+};
+
+/// run --scenario, dynamic scenarios (allow_scenarios), and --timeline: what became of them.
 struct OutcomeScenario
 {
-    /// What became of the scenario (ScenarioStatus::NotRun if the simulation did not start).
+    /// What became of the static scenario (ScenarioStatus::NotRun if the simulation did not start).
     std::optional<scenario::ScenarioRun> result{};
+    /// Whether this run allowed dynamic scenarios (`allow_scenarios: true`).
+    bool allow_scenarios = false;
+    /// Dynamic scenarios executed during the run, in submission order (`scenario_id` 1, 2, ...).
+    std::vector<DynamicScenarioResult> dynamic_results{};
     /// Why the scenario did not begin although the simulation started: these participants' values
     /// cannot be judged with every step. The scenario is then Failed with no step run.
     std::vector<ScenarioNotObserved> not_observed{};

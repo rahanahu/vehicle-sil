@@ -366,6 +366,10 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
         for (std::int64_t t = from < 0 ? 0 : (from / step + 1) * step; t <= to_ns(to_inclusive); t += step)
         {
             const SimTime at = SimTime{} + SimDuration(t);
+            if (at < origin_)
+            {
+                continue;
+            }
             if (!in_range(at) || (end_ms_ && at >= *end_ms_))
             {
                 break;

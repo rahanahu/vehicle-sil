@@ -186,7 +186,7 @@ void RunRecorder::drain()
     {
         return;
     }
-    consume(samples_.take());
+    consume(samples_.take_recorded());
     if (record_->events_enabled())
     {
         consume_events(samples_.take_events());
@@ -203,7 +203,7 @@ void RunRecorder::finish(SimulationController& controller, const WatchResult& wa
     {
         return;
     }
-    auto remaining = samples_.take_and_end();
+    auto remaining = samples_.take_recorded_and_end();
     auto remaining_events =
         ctx_.plan.record_events ? samples_.take_events_and_end() : std::vector<RunSamples::EventBatch>{};
     auto remaining_can = ctx_.plan.record_can ? can_recorder_.take_and_end() : RunCanRecorder::Taken{};

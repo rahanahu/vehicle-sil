@@ -82,7 +82,8 @@ constexpr const char* kTopLevelHelp =
     "  --time-policy realtime|free         Real-bus time lock: realtime (default, speed 1) or free\n"                 \
     "  --log-dir <dir>                     Write per-participant logs to <dir>/<name>.log\n"                          \
     "  --timeout-ms <ms>                   Abort if wall-clock runtime exceeds <ms>\n"                                \
-    "  --stdin-commands[=true|false]       Read JSON time/stop commands on stdin; stop on stdin EOF\n"                \
+    "  --stdin-commands[=true|false]       Read JSON time/stop/scenario commands on stdin; stop on stdin EOF\n"       \
+    "  --allow-scenarios[=true|false]      Prepare run for dynamic run_scenario commands (requires --stdin-commands)\n" \
     "  --external-registry <uri>           Join an external SIL Kit registry (e.g. silkit://127.0.0.1:8500)\n"        \
     "  --control-credentials <file>        Token credentials file for --control\n"                                    \
     "  --control-tls-cert <file>           TLS certificate file for non-loopback --control\n"                         \
@@ -128,6 +129,7 @@ constexpr const char* kCheckHelp =
     "  --record-after-fail-ms <ms>         Validate post-failure tail recording duration (1..600000; requires --scenario)\n"
     "  --record-events[=true|false]        Include opt-in ECU event recording in request validation\n"
     "  --record-can[=true|false]           Include opt-in CAN frame recording in request validation\n"
+    "  --allow-scenarios[=true|false]      Include opt-in dynamic scenario execution in request validation\n"
     "  --connect <network>=<target>        Check real-bus connection via its bridge (or <network>=none; repeatable)\n"
     "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
     "  --speed <speed>                     Validate run speed (number or max)\n"
@@ -359,7 +361,7 @@ CommandSpec command_spec(Subcommand subcommand)
         "speed", "scenario", "case", "after-scenario", "record-after-fail-ms", "variant", "time-policy",
         "request", "descriptions", "write-descriptions", "compare-commands"};
     static constexpr std::string_view kCheckFlags[] = {
-        "json", "strict", "text-from-stdin", "file-only", "record-events", "record-can"};
+        "json", "strict", "text-from-stdin", "file-only", "record-events", "record-can", "allow-scenarios"};
     static constexpr std::string_view kCheckRepeatable[] = {
         "disable", "enable", "manual", "record", "param", "connect"};
 
@@ -370,7 +372,7 @@ CommandSpec command_spec(Subcommand subcommand)
         "control-tls-cert", "control-tls-key", "control-audit-log", "variant", "timeline",
         "control-metrics", "external-registry", "time-policy", "request"};
     static constexpr std::string_view kRunFlags[] = {
-        "json", "strict", "stdin-commands", "start-paused", "record-events", "record-can"};
+        "json", "strict", "stdin-commands", "start-paused", "record-events", "record-can", "allow-scenarios"};
     static constexpr std::string_view kRunRepeatable[] = {
         "disable", "enable", "manual", "record", "param", "connect"};
 
@@ -664,6 +666,11 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
     {
         return "test does not accept --stdin-commands: test runs scenarios non-interactively; "
                "run one simulation with vehicle_sil_launch run --stdin-commands";
+    }
+    if (option_name == "allow-scenarios")
+    {
+        return "test does not accept --allow-scenarios: test runs static scenarios non-interactively; "
+               "run one simulation with vehicle_sil_launch run --stdin-commands --allow-scenarios or serve";
     }
     if (option_name == "log-dir")
     {

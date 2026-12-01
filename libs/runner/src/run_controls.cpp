@@ -48,16 +48,21 @@ Allowed no_control_server(const char* what)
 
 } // namespace
 
-RunControls::RunControls(StopRequests& stops, bool start_paused, Observers observers, bool scenario) :
-  stops_(stops), time_(start_paused, observers.on_command, scenario), on_phase_(std::move(observers.on_phase)),
-  on_state_(std::move(observers.on_state)), start_paused_(start_paused), scenario_(scenario),
+RunControls::RunControls(StopRequests& stops, bool start_paused, Observers observers, bool scenario,
+                         bool allow_scenarios) :
+  stops_(stops), time_(start_paused, observers.on_command, scenario, allow_scenarios),
+  on_phase_(std::move(observers.on_phase)), on_state_(std::move(observers.on_state)), start_paused_(start_paused),
+  scenario_(scenario), allow_scenarios_(allow_scenarios),
   has_command_observer_(static_cast<bool>(observers.on_command))
 {
     // Before any other thread has this object.
     time_.set_on_change([this](const TimeFacts& facts) { tell(facts); });
 }
 
-RunControls::RunControls(StopRequests& stops, bool start_paused) : RunControls(stops, start_paused, Observers{}, false) {}
+RunControls::RunControls(StopRequests& stops, bool start_paused) :
+  RunControls(stops, start_paused, Observers{}, false, false)
+{
+}
 
 void RunControls::set_phase(Phase phase)
 {
@@ -204,6 +209,128 @@ RunState RunControls::state()
         out.rev = told_.rev;
     });
     return out;
+}
+
+void RunControls::set_dynamic_scenario_handler(DynamicScenarioHandler handler)
+{
+    const std::lock_guard lock(dynamic_mutex_);
+    dynamic_handler_ = std::move(handler);
+}
+
+void RunControls::clear_dynamic_scenario_handler()
+{
+    const std::lock_guard lock(dynamic_mutex_);
+    dynamic_handler_.reset();
+}
+
+Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& request, std::string_view source)
+{
+    const auto refuse = [this, &request, source](const char* code, std::string message) {
+        Command out = Command::refused(code, std::move(message), "run_scenario", request.command_id);
+        detail::TimeCommandsAccess::record_refused_command(time_, out, source);
+        return out;
+    };
+
+    const std::lock_guard lock(dynamic_mutex_);
+    if (!entry_of(source))
+    {
+        return refuse(reason::kUnknownSource,
+                      "the command came from '" + std::string(source) +
+                          "', which is no entry of a run's commands (stdin, control_server, api): it is refused");
+    }
+    if (!allow_scenarios_)
+    {
+        return refuse(reason::kScenariosNotAllowed,
+                      "this run does not allow dynamic scenarios: start the run with allow_scenarios: true "
+                      "(or --allow-scenarios)");
+    }
+    const detail::DynamicStateSnapshot snap = detail::TimeCommandsAccess::inspect_for_dynamic(time_);
+    if (snap.detached)
+    {
+        return refuse(reason::kNotRunning,
+                      "the simulation is not running" +
+                          (snap.end.empty() ? std::string(" (it is over, or it did not start):")
+                                            : ": " + snap.end + ";") +
+                          " run_scenario works while the simulation is running");
+    }
+    if (!dynamic_handler_)
+    {
+        if (snap.holding)
+        {
+            return refuse(reason::kNotSetUp,
+                          "the simulation is held before its first step (--start-paused): resume or step it first "
+                          "before sending run_scenario");
+        }
+        return refuse(reason::kNotSetUp,
+                      "the simulation is not running yet: wait for phase 'running' before sending run_scenario");
+    }
+    if (dynamic_scenario_active_)
+    {
+        return refuse(reason::kScenarioBusy,
+                      "another dynamic scenario is already running: wait for scenario_result before sending another "
+                      "run_scenario");
+    }
+    const bool has_scenario = !request.scenario.empty();
+    const bool has_yaml = !request.yaml.empty();
+    if (has_scenario == has_yaml)
+    {
+        return refuse(reason::kInvalidArgument,
+                      has_scenario ? "run_scenario accepts either 'scenario' or 'yaml', not both"
+                                   : "run_scenario requires either 'scenario' (file path) or 'yaml' (inline YAML)");
+    }
+    PreparedDynamicScenario prepared;
+    if (!dynamic_handler_->prepare)
+    {
+        prepared.error = "dynamic scenario preparation is not configured for this run";
+    }
+    else
+    {
+        try
+        {
+            prepared = dynamic_handler_->prepare(request, snap.step_ms, snap.current_sim_ms);
+        }
+        catch (const std::exception& e)
+        {
+            prepared.error = e.what();
+        }
+    }
+    if (!prepared.error.empty() || !prepared.check || !prepared.check->scenario)
+    {
+        return refuse(reason::kScenarioCheckFailed,
+                      prepared.error.empty() ? std::string("the dynamic scenario check failed") : prepared.error);
+    }
+
+    const std::uint64_t scenario_id = next_scenario_id_ + 1;
+    Command accepted = Command::make("run_scenario", request.command_id);
+    accepted.accepted = true;
+    Command refused;
+    const bool began = detail::TimeCommandsAccess::begin_dynamic_scenario(
+        time_, accepted, source,
+        [&] {
+            if (dynamic_handler_->on_start)
+            {
+                dynamic_handler_->on_start(scenario_id, request.command_id, *prepared.check);
+            }
+        },
+        refused);
+    if (!began)
+    {
+        return refused;
+    }
+    next_scenario_id_ = scenario_id;
+    dynamic_scenario_active_ = true;
+    if (dynamic_handler_->enqueue)
+    {
+        dynamic_handler_->enqueue(scenario_id, std::move(*prepared.check));
+    }
+    return accepted;
+}
+
+void RunControls::complete_dynamic_scenario(const std::function<void()>& emit_result)
+{
+    const std::lock_guard lock(dynamic_mutex_);
+    detail::TimeCommandsAccess::end_dynamic_scenario(time_, emit_result);
+    dynamic_scenario_active_ = false;
 }
 
 } // namespace vehicle_sil::runner

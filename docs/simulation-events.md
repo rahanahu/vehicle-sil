@@ -43,7 +43,9 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `log_dropped` | In place of `log` events that could not be written because the reader is slow | `count`, `sources` |
 | `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
-| `scenario_step` | A step of the `--scenario` scenario starts or is decided | The same keys as one entry of `scenario.steps[]` in the result |
+| `scenario_start` | A dynamic `run_scenario` command starts a scenario | `id`, `scenario_id`, `file`, `name`, `case` (when set), `steps`, `end_ms`, `params` (when set) |
+| `scenario_step` | A step of the `--scenario` or active dynamic scenario starts or is decided | `scenario_id` (dynamic scenarios only), plus the same keys as one entry of `scenario.steps[]` in the result |
+| `scenario_result` | A dynamic scenario finishes (passes, fails, or ends incomplete) | `scenario_id`, `scenario` |
 | `time` | Virtual time advances, the simulation pauses at another time, or the run is late | `sim_ms`, `actual_speed`, `late_steps`, `max_late_ms`, `slipped_ms`, `late_ms` |
 | `state` | Where the run stands, or what it accepts, has changed | `rev`, `phase`, `paused`, `paused_at_ms`, `holding`, `speed`, `pacing`, `stop`, `scenario`, `handed_over`, `scenario_over_at_ms`, `allowed`, `outside` |
 | `command` | A command arrives | `command`, `source`, `accepted`, `message`, `reason`, `ms`, `at_ms`, `id` |
@@ -110,7 +112,27 @@ The phases advance in this order and never go back. A phase can be skipped: if t
 
 The keys of `finding` are `severity`, `code`, `file`, `line`, `participant`, `network`, `message` and `detail`.
 
-For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#output). When a step starts, its `status` is `running`. A skipped step (`status` is `skipped`, `at_ms` is null) is written once only.
+For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#output). When a step starts, its `status` is `running`. A skipped step (`status` is `skipped`, `at_ms` is null) is written once only. For a dynamic scenario (`run_scenario`), `scenario_step` adds `"scenario_id"` (1-based integer) alongside those keys.
+
+`scenario_start` is emitted when a dynamic `run_scenario` command is accepted and begins running:
+
+| Key | Value |
+|---|---|
+| `id` | Integer `id` from the `run_scenario` command (`null` if omitted) |
+| `scenario_id` | 1-based sequential integer identifying this dynamic scenario within the run |
+| `file` | Scenario path string as given, or `"<inline>"` for inline `yaml` |
+| `name` | Scenario name (`null` if unnamed) |
+| `case` | Present only when a case was selected: the case name |
+| `steps` | Number of top-level steps (excluding skipped steps unless applicable; matches scenario step count) |
+| `end_ms` | Effective scenario end virtual time (ms) relative to scenario start, or `null` |
+| `params` | Present only when parameters are set: array of `{ "name", "value", "from" }` |
+
+`scenario_result` is emitted when a dynamic scenario finishes (passes, fails, or ends incomplete):
+
+| Key | Value |
+|---|---|
+| `scenario_id` | 1-based integer matching `scenario_start` and `scenario_step` |
+| `scenario` | The same scenario result object as `result.scenario` (see "Output" in [scenario.md](scenario.md#output)), with `"start_ms"` right after `"status"` (virtual time in ms when the scenario started) and `"file": "<inline>"` for inline `yaml` |
 
 `time`:
 
@@ -162,7 +184,7 @@ Unlike every other event, `state` is not history. Only the latest one matters: w
 | `speed` | The speed set: a number or `"max"`. `null` while it is not known yet (before the launcher has set up the simulation, unless a `speed` command has arrived) |
 | `pacing` | Whether the run keeps the speed set: `"not-paced"`, `"on-time"` or `"late"` (see below) |
 | `stop` | The stop requests: `requests` is 0, 1 (stopping in order) or 2 (not waiting for the participants); `by` is who asked first (the values of `interrupted_by` in the result; `null` if nobody) |
-| `scenario` | Whether the run plays a scenario (`--scenario`) |
+| `scenario` | Whether a static scenario (`--scenario`) or dynamic scenario (`run_scenario`) is currently active |
 | `handed_over` | Whether a scenario run passed and handed over to manual control (`after_scenario: "pause"`) |
 | `scenario_over_at_ms` | Virtual time (ms) at which the scenario handed over (`null` before handover or without handover) |
 | `allowed` | For each operation, whether the run accepts it now (see below) |
@@ -215,7 +237,7 @@ How late the run is, and how fast it actually goes, are `late_ms`, `slipped_ms` 
 
 `ok` answers "would the run accept it", not "would it change anything": `pause` is `ok` while the simulation is paused (the command is accepted and does nothing). `step` can be `ok` while `paused` is `false`: right after a `pause` was accepted and until the simulation has paused, and while a step is being done.
 
-`pause`, `resume`, `step`, `run_until`, `speed` and `stop` are answered as for a stdin command. `write` (writing a variable) exists only for Control Server clients, so it is answered as for a client. In a run without a Control Server (no `--control`) nothing can send a write, so `write` has `ok` `false` with the reason `no-control-server` for the whole run. A client's time call gets the same answer as the stdin command, also during a scenario; `write` is refused while the scenario is running (`scenario-running`), and unlocks (`ok: true`) only if the scenario passes with `after_scenario: "pause"` (`handed_over: true`).
+`pause`, `resume`, `step`, `run_until`, `speed` and `stop` are answered as for a stdin command. `write` (writing a variable) exists only for Control Server clients, so it is answered as for a client. In a run without a Control Server (no `--control`) nothing can send a write, so `write` has `ok` `false` with the reason `no-control-server` for the whole run. A client's time call gets the same answer as the stdin command, also during a scenario; `write` is refused while a static or dynamic scenario is running (`scenario-running`), and unlocks (`ok: true`) only if a static scenario passes with `after_scenario: "pause"` (`handed_over: true`), or automatically once a dynamic scenario finishes and emits `scenario_result` while free-run continues (with `handed_over` remaining `false`).
 
 In a run that is connected outside the simulation and keeps real time (`--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `--time-policy free` they have `ok` `true` and the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
 
@@ -268,10 +290,13 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 
 | Code | Meaning |
 |---|---|
-| `not-set-up` | The launcher has not set up the simulation yet (`step`, `run_until`, `pause` with a time). Also: more than 256 commands arrived before the launcher had read the configuration file (see [When time commands are accepted](#when-time-commands-are-accepted)) |
+| `not-set-up` | The launcher has not set up the simulation yet (`step`, `run_until`, `pause` with a time, or `run_scenario` before `phase` reaches `running`, including while held before step 0 under `--start-paused`). Also: more than 256 commands arrived before the launcher had read the configuration file (see [When time commands are accepted](#when-time-commands-are-accepted)) |
 | `not-paused` | `step` while the simulation is not paused |
 | `not-running` | The simulation has ended, or did not start. Once a simulation that ran is over, the message says how it ended (who failed it and why, `--timeout-ms`, a stop, `stop_at_ms`) |
-| `scenario-running` | The run plays a scenario: a client cannot write variables until a successful `after_scenario: "pause"` handover (`handed_over: true`; it can move time, as stdin can) |
+| `scenario-running` | A static or dynamic scenario is currently running: a client cannot write variables until a static scenario passes with `after_scenario: "pause"` (`handed_over: true`) or until a dynamic scenario finishes and emits `scenario_result` (it can move time, as stdin can) |
+| `scenarios-not-allowed` | `run_scenario` sent on a run that was not started with `allow_scenarios: true` (`--allow-scenarios`) |
+| `scenario-busy` | `run_scenario` sent while another dynamic scenario is already running (nothing is queued) |
+| `scenario-check-failed` | `run_scenario` failed scenario reading, validation (including parameter writes or unsupported `samples`), or `current_sim_ms + time_step_ms + scenario_end_ms` overflow check |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
 | `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |
@@ -572,7 +597,8 @@ With `run`, the launcher reads stdin only when `--stdin-commands` is passed (wit
 | `{"command":"step","ms":<ms>}` | Only while paused: advances virtual time by `<ms>` (an integer from 1 to 10^12) and pauses again. |
 | `{"command":"run_until","at_ms":<ms>}` | Runs on and pauses at virtual time `<ms>` (an integer from 0 to 10^12; rounded up to a multiple of the time step). The same as `RunUntil` of the [Control API](control-api.md), and it does not need `--control`. |
 | `{"command":"speed","value":<speed>}` | Changes the speed (`<speed>` is a number or `"max"`, in the same range as `run --speed`). |
-| Any of the above with `"id":<id>` | The same; `<id>` (an integer from 0 to 2^53) comes back in the `id` of the line's `command` event. |
+| `{"command":"run_scenario",...}` | Runs a dynamic scenario during free-run when the run started with `--allow-scenarios` (`allow_scenarios: true`). Provide either `"scenario"` (path relative to the configuration file's directory or absolute) or `"yaml"` (inline YAML string), plus optional `"case"`, `"params"`, `"cli_params"`, and `"files_beside"`. |
+| Any of the above with `"id":<id>` | The same; `<id>` (an integer from 0 to 2^53) comes back in the `id` of the line's `command` event (and in `scenario_start` for `run_scenario`). |
 | End of stdin (EOF) | The same as one `stop` (the program that started the launcher has gone, or closed the pipe). |
 | A line of only white space | Skipped. |
 | Anything else | Does nothing. |
@@ -590,6 +616,9 @@ With `run`, the launcher reads stdin only when `--stdin-commands` is passed (wit
 | `step` | Sent after a client's `pause` with a time ([Control API](control-api.md), `at_ms`) that the simulation has not reached yet, it counts from that time (the `at_ms` of that `pause`'s `command` event). |
 | `run_until` | Works while running and while paused. If the simulation is paused at or after the time, it stays paused and nothing happens. If the time has passed while it runs, it pauses at the next time step. The `at_ms` of the `command` event is the time asked for, rounded up to a multiple of the time step; for a time that has passed, it is not the time at which the simulation pauses (wait until the latest `state` has `paused` `true` and a `paused_at_ms`, and read that, instead of waiting for `at_ms`). |
 | `speed` | A pause stays in effect. |
+| `run_scenario` | Requires `allow_scenarios: true` and `phase` `running` (not accepted before step 0 is entered under `--start-paused`, returning `not-set-up`). Rejected with `scenario-busy` if another dynamic scenario is active (commands are never queued) or `scenario-check-failed` on validation or time-overflow errors. |
+| `run_scenario` | `"scenario"` and `"yaml"` are mutually exclusive (one non-empty string required). `"files_beside"` overrides the base directory used to resolve `template:` / `points:` relative paths (resolved against the configuration file's directory if relative). `"cli_params"` (`{ "<name>": "<string>" }`) uses `--param` parsing and overrides `"params"`, which overrides run-level `intent.params` / `--param` and config defaults. |
+| `run_scenario` | On completion (pass, fail, or timeout), emits `scenario_result` (with `scenario.start_ms`), restores `state.scenario` to `false` and unlocks `allowed.write`, and continues the simulation in free-run. There is no command to cancel an active dynamic scenario (`stop` ends the entire run). |
 | EOF | If a stop request (`stop`, a signal, a closed stdout) has already arrived, does nothing (it does not count as a second one and no `command` event is written). |
 | Anything else | This covers a line that is not a JSON object, has no `command`, has an unknown command, has an unknown key for that command, has an `id` that is not an integer from 0 to 2^53, or is longer than 64 KiB. |
 | Anything else | Under `serve [--once]`, a `command` event (`accepted: false`, the `message` and the `reason`) is written; under `run --stdin-commands`, one line goes to stderr. |
@@ -711,7 +740,8 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "record-after-fail",
     "manual-timeline",
     "record-events",
-    "record-can"
+    "record-can",
+    "dynamic-scenarios"
   ]
 }
 ```
@@ -789,8 +819,9 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `record-signals` | `--record <participant>.<variable>` on `check` and `run`, `"record"` in request files and `serve` inline `intent`, and optional `"recorded": true` on `--timeline` `variables[]` to sample extra ECU signals without affecting scenario verdicts |
 | `record-after-fail` | `--record-after-fail-ms <ms>` on `check` and `run` and `"record_after_fail_ms"` in request files and `serve` inline `intent`: continues passive sample recording into `--timeline` for a short virtual-time tail after a normal assertion or wait-timeout failure |
 | `manual-timeline` | `run --record ... --timeline <file>` (and `serve` runs with `record` + `timeline`) without `--scenario`: passive manual-run timeline recording (`scenario: null`, top-level `recorded_to_ms`, and top-level `timeline` in `run --json`) |
-| `record-events` | `--record-events` on `check` and `run`, `"record_events"` in request files and `serve` inline `intent`, and bounded virtual-timestamped structured ECU events (`events[]` and `limits.events_*`) in `--timeline` |
-| `record-can` | `--record-can` on `check` and `run`, `"record_can"` in request files and `serve` inline `intent`, and bounded virtual-timestamped CAN frames (`can_frames[]` and `limits.can_*`) via passive SIL Kit CAN observers in `--timeline` |
+| `record-events` | `--record-events` on `check` and `run`, `"record_events"` in request files and `serve` `intent`, and bounded virtual-timestamped structured ECU events (`events[]` and `limits.events_*`) in `--timeline` |
+| `record-can` | `--record-can` on `check` and `run`, `"record_can"` in request files and `serve` `intent`, and bounded virtual-timestamped CAN frames (`can_frames[]` and `limits.can_*`) via passive SIL Kit CAN observers in `--timeline` |
+| `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` commands during free-run, `scenario_start` / `scenario_result` events, `scenario_step.scenario_id`, and `result.scenarios[]` |
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
 | `scenario-time` | Control Server clients can move time while a scenario runs (only in builds with the Control Server) |
@@ -829,6 +860,7 @@ Each name indicates that the following are present:
 | `manual-timeline` | `--timeline` without `--scenario` when `--record` / `"record"` is non-empty, `scenario: null` with top-level `recorded_to_ms` in `--timeline`, and top-level `timeline` in `run --json` for manual runs |
 | `record-events` | `--record-events`, `"record_events"` in request files and `serve` `intent`, `--timeline` without `--scenario` when `record_events` is true, and optional `events[]`, `limits.events_per_participant`, `limits.events_total` and `limits.events_dropped[]` in `--timeline` |
 | `record-can` | `--record-can`, `"record_can"` in request files and `serve` `intent`, `--timeline` without `--scenario` when `record_can` is true, and optional `can_frames[]`, `limits.can_frames_per_network`, `limits.can_frames_total` and `limits.can_dropped[]` in `--timeline` |
+| `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`, stdin `run_scenario` (`scenario`, `yaml`, `case`, `params`, `cli_params`, `files_beside`), events `scenario_start` and `scenario_result`, `scenario_step.scenario_id`, `result.scenarios[]`, and reason codes `scenarios-not-allowed`, `scenario-busy`, and `scenario-check-failed` |
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).
 
@@ -849,7 +881,7 @@ The example above is the output of a build without the Control Server. A build w
 | `hello` | Launcher (once, first) | `"vehicle_sil_events": 4`, `"vehicle_sil"`, `"pid"`, `"file"`, `"arguments"`, and `"launcher": "<instance>"` |
 | `status` | Launcher (no `run`) | Emitted on launcher state transitions (`unprepared`, `cold_only`, `preparing`, `ready`, `running`, `ending`, `contaminated`) and in reply to `{"command":"status"}`: `"id"`, `"instance"`, `"status_rev"`, `"launcher_state"`, `"config"`, `"eligibility"`, `"launcher_allowed"`, `"active_run_id"`, `"last_run_id"`, and `"run_state"` |
 | `run_start` | Run (`"run": "<ID>"`) | Opens a run's window; `"id"` echoes the `run` command's `"id"` (`null` if omitted) |
-| Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `outside`, `finding`, `scenario_step`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
+| Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `outside`, `finding`, `scenario_start`, `scenario_step`, `scenario_result`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |
 | `result` | Run (`"run": "<ID>"`) | Closes the run's window; carries `"launcher_ends": <bool>`, `"status": {...}` (settled `ExecutionStatus`), and `"result": {...}`. No event with that `"run"` is written after its `result` |
 | `command` | Launcher (no `run`) | Refusal by the launcher itself (`accepted: false`): adds `"asked_run"` (`null` if the command named no run) |
 | `prepare` | Launcher (no `run`) | Reply to `{"command":"prepare"}`: `"id"`, `"accepted"`, `"reason"`, `"message"`, `"status"` (`ExecutionStatus`), `"metadata"` (`participants`, `networks`, `variants`, `file_sha256`; `null` when `!accepted`), and `"findings"` |
@@ -869,8 +901,8 @@ If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without 
 
 - `prepare`: verifies the bound `<file>` with `--file-only` semantics (optional `"variant"` string and `"disable"`, `"enable"`, `"manual"` arrays) and replies with a `prepare` event containing `status`, `metadata` (including `file_sha256`), and `findings`. Refused (`accepted: false`) with `"busy"`, `"launcher-ending"`, or `"contaminated"` when a run is active or ending.
 - `status`: replies with a `status` event holding the current launcher and active run state (`run_state` is `null` when no run is active).
-- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. Recording fields (`"record"`, `"record_after_fail_ms"`, `"record_events"`, `"record_can"`) without `"timeline"` emit the note `request-record-unused` rather than failing fast. Refused with `"busy"` while a run or prepare is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, `"not-prepared"` if no configuration is set, or the eligibility reason when `cold_only`.
-- `stop`, `pause`, `resume`, `step`, `run_until`, `speed`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Unknown keys for any command (including `"run"` on `run`, `prepare`, or `status`, or `"config"` on `prepare`) are refused with `"invalid-argument"`.
+- `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, `"allow_scenarios"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. Recording fields (`"record"`, `"record_after_fail_ms"`, `"record_events"`, `"record_can"`) without `"timeline"` emit the note `request-record-unused` rather than failing fast. Refused with `"busy"` while a run or prepare is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, `"not-prepared"` if no configuration is set, or the eligibility reason when `cold_only`.
+- `stop`, `pause`, `resume`, `step`, `run_until`, `speed`, `run_scenario`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Unknown keys for any command (including `"run"` on `run`, `prepare`, or `status`, or `"config"` on `prepare`) are refused with `"invalid-argument"`.
 - Closing stdin (EOF) ends the launcher (exit code 0 when idle; stops the active run and exits with 130 when a run is in progress). An un-interrupted contaminated run ends the launcher with `"launcher_ends": true` and exit code 6 (even if EOF follows afterwards).
 
 ## See also

@@ -155,16 +155,58 @@ ScenarioRun scenario_not_run(const Scenario& scenario)
 
 ScenarioEngine::~ScenarioEngine() = default;
 
+std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept
+{
+    constexpr std::int64_t kCap = config::kMaxMillis + 1;
+    const auto sat_add = [](std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+        if (a >= kCap || b >= kCap)
+        {
+            return kCap;
+        }
+        return a > kCap - b ? kCap : a + b;
+    };
+    std::int64_t max_ms = scenario.end_ms ? std::min(*scenario.end_ms, kCap) : 0;
+    std::int64_t cur_ms = 0;
+    for (const ScenarioStep& step : scenario.steps)
+    {
+        const std::int64_t start_ms = step.at_ms ? std::min(*step.at_ms, kCap) : sat_add(cur_ms, step.after_ms);
+        std::int64_t len_ms = 0;
+        if (!step.skipped.empty())
+        {
+            len_ms = step.skipped_ms;
+        }
+        else if (step.kind == StepKind::Ramp || step.kind == StepKind::Wave)
+        {
+            for (const ScenarioMotion& m : step.motions)
+            {
+                len_ms = std::max(len_ms, m.length_ms);
+            }
+        }
+        else if (step.within_ms)
+        {
+            len_ms = *step.within_ms;
+        }
+        else if (step.hold_for_ms)
+        {
+            len_ms = *step.hold_for_ms;
+        }
+        const std::int64_t end_ms = sat_add(start_ms, len_ms);
+        max_ms = std::max({max_ms, start_ms, end_ms});
+        cur_ms = end_ms;
+    }
+    return max_ms;
+}
+
 ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step,
                                TimelineRecord* record, std::optional<SimTime> stop_at,
-                               std::optional<std::chrono::milliseconds> record_after_fail) :
-  scenario_(scenario), tick_(tick), stop_at_(stop_at),
-  end_ms_(scenario.end_ms ? std::optional<SimTime>(at_ms(*scenario.end_ms)) : std::nullopt), port_(port),
-  on_step_(std::move(on_step)),
+                               std::optional<std::chrono::milliseconds> record_after_fail, SimTime origin) :
+  scenario_(scenario), tick_(tick), origin_(origin), stop_at_(stop_at),
+  end_ms_(scenario.end_ms ? std::optional<SimTime>(origin_ + std::chrono::milliseconds(*scenario.end_ms)) : std::nullopt),
+  port_(port), on_step_(std::move(on_step)),
   record_after_fail_(record_after_fail && *record_after_fail > std::chrono::milliseconds::zero()
                          ? record_after_fail
                          : std::nullopt),
-  lines_(std::make_unique<Lines>()), record_(record)
+  base_(origin_), lines_(std::make_unique<Lines>()), record_(record)
 {
     if (tick_ <= SimDuration::zero())
     {
@@ -179,7 +221,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     step_applied_.resize(scenario.steps.size());
     for (const ScenarioVariable& v : scenario.variables)
     {
-        lines_->lines.emplace_back(v.type);
+        lines_->lines.emplace_back(v.type, origin_);
     }
     // What "inputs" declares is on the lines from the start.
     lines_->dither.resize(scenario.variables.size(), nullptr);
@@ -268,13 +310,8 @@ SimTime ScenarioEngine::next_tick_after(SimTime t) const
     return SimTime{} + (to_ns(t) / tick_.count() + 1) * tick_;
 }
 
-void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
+void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
-    if (begun_)
-    {
-        throw std::logic_error("ScenarioEngine::begin() must be called once");
-    }
-    begun_ = true;
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
     {
         const ScenarioVariable& v = scenario_.variables[i];
@@ -301,6 +338,16 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
     {
         bind_extra_variable(ev, ev.scenario_participant, peers);
     }
+}
+
+void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
+{
+    if (begun_)
+    {
+        throw std::logic_error("ScenarioEngine::begin() must be called once");
+    }
+    begun_ = true;
+    bind_peers(peers);
     run_.status = ScenarioStatus::Incomplete;
     if (scenario_.steps.empty())
     {
@@ -315,6 +362,61 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
     if (phase_ == Phase::Running)
     {
         submit(SimTime{} - SimDuration(1), SimTime{}, true);
+    }
+    close_record();
+}
+
+void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
+                              const std::vector<std::shared_ptr<const control::Snapshot>>& seed_samples)
+{
+    if (begun_)
+    {
+        throw std::logic_error("ScenarioEngine::begin_at() must be called once");
+    }
+    if (origin_ != p + tick_)
+    {
+        throw std::invalid_argument("ScenarioEngine::begin_at(): origin must equal p + tick");
+    }
+    begun_ = true;
+    now_ = p;
+    run_.start_at = origin_;
+    bind_peers(peers);
+    for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
+    {
+        const std::size_t participant = scenario_.variables[i].participant;
+        if (participant >= seed_samples.size() || !seed_samples[participant])
+        {
+            continue;
+        }
+        const control::Snapshot& snap = *seed_samples[participant];
+        if (snap.time < p && variables_[i].index && *variables_[i].index < snap.values.size())
+        {
+            variables_[i].value = snap.values[*variables_[i].index];
+            variables_[i].value_time = snap.time;
+        }
+    }
+    run_.status = ScenarioStatus::Incomplete;
+    if (scenario_.steps.empty())
+    {
+        if (!end_ms_ || *end_ms_ <= p)
+        {
+            finish(ScenarioStatus::Passed);
+            if (!run_.over_at)
+            {
+                run_.over_at = p;
+            }
+            close_record();
+        }
+        return;
+    }
+    issue();
+    if (phase_ == Phase::Running)
+    {
+        submit(p, p + tick_, false);
+    }
+    if (phase_ == Phase::Over && !run_.over_at)
+    {
+        run_.over_at = p;
     }
     close_record();
 }

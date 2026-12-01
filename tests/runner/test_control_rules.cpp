@@ -1449,3 +1449,17 @@ TEST_CASE(control_rules_handed_over_unlocks_writes_while_keeping_scenario_flag)
         }
     }
 }
+
+TEST_CASE(control_rules_dynamic_scenario_running_refuses_writes_with_tailored_message)
+{
+    ControlSituation s = situation(ControlStage::Attached, false, true, false, false);
+    s.dynamic_scenario_running = true;
+    const Decision refused = decide(s, Entry::ControlServer, Operation::Write, "write", nullptr);
+    CHECK(!refused.ok);
+    check_text(refused.reason, reason::kScenarioRunning);
+    check_text(refused.message,
+               "variables cannot be written while a scenario is running: wait for scenario_result before writing");
+    // Time operations remain allowed while a dynamic scenario is running.
+    CHECK(decide(s, Entry::ControlServer, Operation::Pause, "pause", nullptr).ok);
+    CHECK(decide(s, Entry::Stdin, Operation::Stop, "stop", nullptr).ok);
+}

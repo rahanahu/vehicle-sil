@@ -2545,6 +2545,551 @@ class ServeUnitTest(unittest.TestCase):
                 elif callable(member):
                     self.assertTrue(member.__doc__, f"{cls.__name__}.{name} missing docstring")
 
+    def test_allow_scenarios_arguments_and_validation(self) -> None:
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
+            for bad_type in (1, 0, "true", []):
+                with self.assertRaises(TypeError):
+                    Launch("/fake/launch", "sim.yaml", allow_scenarios=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", request="bench.json", allow_scenarios=True)
+            with self.assertRaises(ValueError):
+                Launch("/fake/launch", "sim.yaml", intent={"speed": 1}, allow_scenarios=True)
+            with self.assertRaises(ValueError) as flag_ctx:
+                Launch("/fake/launch", "sim.yaml", arguments=["--allow-scenarios"])
+            self.assertIn("allow_scenarios=True", str(flag_ctx.exception))
+            popen_mock.assert_not_called()
+
+        def handler(proc: _FakeProcess, c: dict) -> None:
+            if c.get("command") == "run":
+                run_id = f"r-{c['id']}"
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": run_id, "id": c["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 3,
+                    "run": run_id,
+                    "launcher_ends": False,
+                    "status": {"instance": "0123456789abcdef", "status_rev": 1, "launcher_state": "ready"},
+                    "result": {"result": "passed", "ok": True},
+                })
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler=handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Serve("/fake/launch", "sim.yaml") as srv:
+                for bad_type in (1, 0, "true"):
+                    with self.assertRaises(TypeError):
+                        srv.start(allow_scenarios=bad_type)  # type: ignore[arg-type]
+                run1 = srv.start(allow_scenarios=True)
+                self.assertEqual(run1.wait()["result"], "passed")
+                run2 = srv.start(allow_scenarios=False)
+                self.assertEqual(run2.wait()["result"], "passed")
+        run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
+        self.assertEqual(run_cmds[0]["intent"], {"allow_scenarios": True})
+        self.assertEqual(run_cmds[1]["intent"], {"allow_scenarios": False})
+
+    def test_protocol_run_scenario_payload_and_reasons_stdlib_only(self) -> None:
+        from vehicle_sil_control import protocol
+
+        self.assertEqual(protocol.REASON_SCENARIOS_NOT_ALLOWED, "scenarios-not-allowed")
+        self.assertEqual(protocol.REASON_SCENARIO_BUSY, "scenario-busy")
+        self.assertEqual(protocol.REASON_SCENARIO_CHECK_FAILED, "scenario-check-failed")
+
+        # File mode with optional fields (run omitted for single-run / once=True).
+        payload = protocol.serve_run_scenario_payload(
+            command_id=7,
+            scenario=pathlib.Path("scenarios/brake.yaml"),
+            case="nominal",
+            params={"v": 50, "flag": True},
+            cli_params={"k": "1"},
+            files_beside=pathlib.Path("scenarios"),
+        )
+        self.assertEqual(
+            payload,
+            {
+                "command": "run_scenario",
+                "id": 7,
+                "scenario": os.fspath(pathlib.Path("scenarios/brake.yaml")),
+                "case": "nominal",
+                "params": {"v": 50, "flag": True},
+                "cli_params": {"k": "1"},
+                "files_beside": "scenarios",
+            },
+        )
+        self.assertNotIn("run", payload)
+
+        # Inline YAML mode with run_id.
+        wire = protocol.serve_run_scenario_command(
+            run_id="abc-1",
+            command_id=8,
+            yaml="vehicle_sil_scenario: 1\nsteps: []\n",
+        )
+        self.assertTrue(wire.endswith(b"\n"))
+        self.assertEqual(
+            json.loads(wire.decode("ascii")),
+            {
+                "command": "run_scenario",
+                "run": "abc-1",
+                "id": 8,
+                "yaml": "vehicle_sil_scenario: 1\nsteps: []\n",
+            },
+        )
+
+        # Validation errors: mutual exclusion, empty values, wrong types.
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload()
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", yaml="steps: []")
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="")
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(yaml="")
+        with self.assertRaises(TypeError):
+            protocol.serve_run_scenario_payload(yaml=123)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", run_id="")
+        with self.assertRaises(TypeError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", case=1)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", case="")
+        with self.assertRaises(TypeError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", params=[("a", 1)])  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", cli_params={"a": 1})  # type: ignore[dict-item]
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", cli_params={"": "1"})
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", files_beside="")
+
+        # python -S stdlib-only check for new protocol helpers & constants.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        code = (
+            "import sys; "
+            "from vehicle_sil_control.protocol import ("
+            "REASON_SCENARIOS_NOT_ALLOWED, REASON_SCENARIO_BUSY, REASON_SCENARIO_CHECK_FAILED, "
+            "serve_run_scenario_payload, serve_run_scenario_command); "
+            "from vehicle_sil_control import Serve, RunHandle, Launch; "
+            "assert REASON_SCENARIOS_NOT_ALLOWED == 'scenarios-not-allowed'; "
+            "assert REASON_SCENARIO_BUSY == 'scenario-busy'; "
+            "assert REASON_SCENARIO_CHECK_FAILED == 'scenario-check-failed'; "
+            "b = serve_run_scenario_command(yaml='vehicle_sil_scenario: 1\\nsteps: []\\n'); "
+            "assert b.endswith(b'\\n'); "
+            "assert 'grpc' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_run_scenario_correlation_wait_and_fast_finish_buffering(self) -> None:
+        seq = [2]
+        next_sid = [1]
+        sent_scenarios: list[dict] = []
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-dyn", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                sent_scenarios.append(cmd)
+                sid = next_sid[0]
+                next_sid[0] += 1
+                proc.stdout.push_event({
+                    "event": "command",
+                    "seq": next_seq(),
+                    "t_ms": 10,
+                    "run": cmd["run"],
+                    "command": "run_scenario",
+                    "source": "stdin",
+                    "accepted": True,
+                    "reason": None,
+                    "message": None,
+                    "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_start",
+                    "seq": next_seq(),
+                    "t_ms": 10,
+                    "run": cmd["run"],
+                    "id": cmd["id"],
+                    "scenario_id": sid,
+                    "scenario": {
+                        "file": cmd.get("scenario", "<inline>"),
+                        "name": f"scn-{sid}",
+                        "case": cmd.get("case"),
+                        "steps": 1,
+                        "params": [],
+                        "end_ms": None,
+                    },
+                })
+                # Scenarios 1 and 2 finish immediately (fast-finish before wait_scenario() is called).
+                # Scenario 3 finishes asynchronously after a short delay.
+                result_ev = {
+                    "event": "scenario_result",
+                    "seq": next_seq(),
+                    "t_ms": 20 + sid,
+                    "run": cmd["run"],
+                    "scenario_id": sid,
+                    "scenario": {"status": "passed", "start_ms": 10 * sid, "over_at_ms": 20 * sid},
+                }
+                if sid in (1, 2):
+                    proc.stdout.push_event(result_ev)
+                else:
+                    threading.Timer(0.05, proc.stdout.push_event, args=(result_ev,)).start()
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": next_seq(),
+                    "t_ms": 100,
+                    "run": cmd["run"],
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with runner.start(allow_scenarios=True) as run:
+                    # 1. wait=False returns scenario_start, and fast-finished scenario_result is buffered.
+                    started1 = run.run_scenario(
+                        scenario="scenarios/one.yaml",
+                        case="fast",
+                        params={"x": 10},
+                        cli_params={"tag": "01"},
+                        files_beside="scenarios",
+                        wait=False,
+                    )
+                    self.assertEqual(started1["event"], "scenario_start")
+                    self.assertEqual(started1["scenario_id"], 1)
+                    res1 = run.wait_scenario(1, timeout=5.0)
+                    self.assertEqual(res1["event"], "scenario_result")
+                    self.assertEqual(res1["scenario_id"], 1)
+                    self.assertEqual(res1["scenario"]["status"], "passed")
+                    # Calling wait_scenario(1) again returns the cached result idempotently.
+                    self.assertEqual(run.wait_scenario(1, timeout=0.1)["scenario_id"], 1)
+
+                    # 2. wait=True returns scenario_result directly and consumes it from FIFO queue.
+                    res2 = run.run_scenario(
+                        yaml="vehicle_sil_scenario: 1\nsteps: []\n",
+                        wait=True,
+                        timeout=5.0,
+                    )
+                    self.assertEqual(res2["event"], "scenario_result")
+                    self.assertEqual(res2["scenario_id"], 2)
+
+                    # 3. Async finish + wait_scenario(None) waits for and returns #3 (not #1 or #2).
+                    started3 = run.run_scenario(yaml="vehicle_sil_scenario: 1\nsteps: []\n", wait=False)
+                    self.assertEqual(started3["scenario_id"], 3)
+                    res3 = run.wait_scenario(timeout=5.0)
+                    self.assertEqual(res3["scenario_id"], 3)
+
+                    # Invalid wait_scenario / run_scenario args raise TypeError/ValueError.
+                    with self.assertRaises(TypeError):
+                        run.run_scenario(yaml="steps: []", wait="yes")  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        run.wait_scenario(True)  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run.wait_scenario(0)
+
+                    run.stop()
+                    self.assertEqual(run.wait()["result"], "stopped")
+
+        self.assertEqual(sent_scenarios[0]["scenario"], "scenarios/one.yaml")
+        self.assertEqual(sent_scenarios[0]["case"], "fast")
+        self.assertEqual(sent_scenarios[0]["params"], {"x": 10})
+        self.assertEqual(sent_scenarios[0]["cli_params"], {"tag": "01"})
+        self.assertEqual(sent_scenarios[0]["files_beside"], "scenarios")
+        self.assertEqual(sent_scenarios[1]["yaml"], "vehicle_sil_scenario: 1\nsteps: []\n")
+
+    def test_run_scenario_oversized_yaml_temp_file_spillover_and_cleanup(self) -> None:
+        seq = [2]
+        captured_cmds: list[dict] = []
+        observed_contents: list[str] = []
+        mode = ["accept"]
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-spill", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                captured_cmds.append(cmd)
+                if "scenario" in cmd and pathlib.Path(cmd["scenario"]).exists():
+                    observed_contents.append(pathlib.Path(cmd["scenario"]).read_text(encoding="utf-8"))
+                if mode[0] == "accept":
+                    proc.stdout.push_event({
+                        "event": "scenario_start",
+                        "seq": next_seq(),
+                        "t_ms": 5,
+                        "run": cmd["run"],
+                        "id": cmd["id"],
+                        "scenario_id": len(captured_cmds),
+                        "scenario": {"file": cmd.get("scenario", "<inline>"), "steps": 1},
+                    })
+                elif mode[0] == "refuse":
+                    proc.stdout.push_event({
+                        "event": "command",
+                        "seq": next_seq(),
+                        "t_ms": 6,
+                        "run": cmd["run"],
+                        "command": "run_scenario",
+                        "source": "stdin",
+                        "accepted": False,
+                        "reason": "scenario-check-failed",
+                        "message": "bad yaml",
+                        "id": cmd["id"],
+                    })
+                elif mode[0] == "timeout":
+                    # Leave unanswered so run_scenario times out and Serve.close() cleans the temp file.
+                    return
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": next_seq(),
+                    "t_ms": 50,
+                    "run": cmd["run"],
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+
+        big_yaml = "vehicle_sil_scenario: 1\nname: \"" + ("a" * (MAX_COMMAND_LINE + 1024)) + "\"\nsteps: []\n"
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = pathlib.Path(td) / "proj"
+            cfg_dir.mkdir()
+            cfg_path = cfg_dir / "simulation.yaml"
+
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                            side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
+                with Serve("/fake/launch", cfg_path) as runner:
+                    with runner.start(allow_scenarios=True) as run:
+                        # 1. Spillover defaults files_beside to config parent dir and cleans temp file on scenario_start.
+                        mode[0] = "accept"
+                        started = run.run_scenario(yaml=big_yaml, timeout=5.0)
+                        self.assertEqual(started["scenario_id"], 1)
+                        spilled_path_1 = captured_cmds[0]["scenario"]
+                        self.assertNotIn("yaml", captured_cmds[0])
+                        self.assertEqual(captured_cmds[0]["files_beside"], str(cfg_dir))
+                        self.assertEqual(observed_contents[0], big_yaml)
+                        self.assertFalse(pathlib.Path(spilled_path_1).exists())
+                        self.assertEqual(runner._temp_files, set())
+
+                        # 2. Explicit files_beside is preserved and temp file is cleaned on refusal.
+                        mode[0] = "refuse"
+                        with self.assertRaises(ServeError) as ref_ctx:
+                            run.run_scenario(yaml=big_yaml, files_beside="custom_dir", timeout=5.0)
+                        self.assertEqual(ref_ctx.exception.reason, "scenario-check-failed")
+                        spilled_path_2 = captured_cmds[1]["scenario"]
+                        self.assertEqual(captured_cmds[1]["files_beside"], "custom_dir")
+                        self.assertFalse(pathlib.Path(spilled_path_2).exists())
+                        self.assertEqual(runner._temp_files, set())
+
+                        # 3. Non-yaml oversized command fails fast with invalid-command.
+                        with self.assertRaises(ServeError) as big_ctx:
+                            run.run_scenario(scenario="s.yaml", params={"pad": "x" * (MAX_COMMAND_LINE + 10)})
+                        self.assertEqual(big_ctx.exception.reason, "invalid-command")
+
+                        # 4. Timeout leaves temp file tracked until Serve.close() cleans it up.
+                        mode[0] = "timeout"
+                        with self.assertRaises(ServeError):
+                            run.run_scenario(yaml=big_yaml, timeout=0.05)
+                        spilled_path_3 = captured_cmds[2]["scenario"]
+                        self.assertIn(spilled_path_3, runner._temp_files)
+                        self.assertTrue(pathlib.Path(spilled_path_3).exists())
+
+                        run.stop()
+                        run.wait()
+                # Serve.close() unlinks the remaining temp file.
+                self.assertFalse(pathlib.Path(spilled_path_3).exists())
+
+    def test_run_scenario_refusals_run_ended_and_on_event_reentrancy(self) -> None:
+        from vehicle_sil_control.protocol import (
+            REASON_SCENARIO_BUSY,
+            REASON_SCENARIO_CHECK_FAILED,
+            REASON_SCENARIOS_NOT_ALLOWED,
+        )
+
+        seq = [2]
+        action = ["refuse_not_allowed"]
+        procs: list[_FakeProcess] = []
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-err", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                act = action[0]
+                if act == "refuse_not_allowed":
+                    # Interleave an unrelated refused step command first; must not affect pending run_scenario.
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 2, "run": cmd["run"],
+                        "command": "step", "source": "stdin", "accepted": False,
+                        "reason": "not-paused", "message": "not paused", "id": cmd["id"],
+                    })
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 3, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIOS_NOT_ALLOWED, "message": "not allowed", "id": cmd["id"],
+                    })
+                elif act == "refuse_busy":
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 4, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_BUSY, "message": "busy", "id": cmd["id"],
+                    })
+                elif act == "refuse_null_cmd":
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 5, "run": cmd["run"],
+                        "command": None, "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_CHECK_FAILED, "message": "check failed", "id": cmd["id"],
+                    })
+                elif act == "start_no_result":
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": next_seq(), "t_ms": 6, "run": cmd["run"],
+                        "id": cmd["id"], "scenario_id": 1, "scenario": {"file": "<inline>", "steps": 1},
+                    })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 50, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+
+        reentry_errors: dict[str, str] = {}
+        active_run_holder: list[RunHandle] = []
+        run_ready = threading.Event()
+        checked_reentry = threading.Event()
+
+        def on_event(ev: dict) -> None:
+            if ev.get("event") == "heartbeat":
+                run_ready.wait(timeout=5.0)
+                run = active_run_holder[0]
+                for key, fn in (
+                    ("run_scenario", lambda: run.run_scenario(yaml="steps: []", timeout=5.0)),
+                    ("wait_scenario", lambda: run.wait_scenario(timeout=5.0)),
+                ):
+                    try:
+                        fn()
+                        reentry_errors[key] = "unexpected-ok"
+                    except ServeError as exc:
+                        reentry_errors[key] = str(exc)
+                checked_reentry.set()
+
+        def make_proc(cmd, **kw):
+            p = _FakeProcess(cmd, handler)
+            procs.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Serve("/fake/launch", "sim.yaml", on_event=on_event) as runner:
+                run = runner.start(allow_scenarios=True)
+                active_run_holder.append(run)
+                run_ready.set()
+
+                # 1. Refusal reason propagation (active run, command="run_scenario" and command=None).
+                action[0] = "refuse_not_allowed"
+                with self.assertRaises(ServeError) as c1:
+                    run.run_scenario(yaml="steps: []", timeout=5.0)
+                self.assertEqual(c1.exception.reason, REASON_SCENARIOS_NOT_ALLOWED)
+
+                action[0] = "refuse_busy"
+                with self.assertRaises(ServeError) as c2:
+                    run.run_scenario(yaml="steps: []", timeout=5.0)
+                self.assertEqual(c2.exception.reason, REASON_SCENARIO_BUSY)
+
+                action[0] = "refuse_null_cmd"
+                with self.assertRaises(ServeError) as c3:
+                    run.run_scenario(yaml="steps: []", timeout=5.0)
+                self.assertEqual(c3.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+
+                # 2. on_event reentrancy guard for both run_scenario and wait_scenario.
+                procs[0].stdout.push_event({"event": "heartbeat", "seq": next_seq(), "t_ms": 7})
+                self.assertTrue(checked_reentry.wait(timeout=5.0))
+                self.assertIn("on_event", reentry_errors["run_scenario"])
+                self.assertIn("on_event", reentry_errors["wait_scenario"])
+
+                # 3. Scenario starts, then wait_scenario times out, then run ends without scenario_result.
+                action[0] = "start_no_result"
+                started = run.run_scenario(yaml="steps: []", wait=False, timeout=5.0)
+                self.assertEqual(started["scenario_id"], 1)
+                with self.assertRaises(ServeError) as to_ctx:
+                    run.wait_scenario(1, timeout=0.05)
+                self.assertIn("within", str(to_ctx.exception))
+
+                run.stop()
+                self.assertEqual(run.wait()["result"], "stopped")
+                with self.assertRaises(ServeError) as ended_ctx:
+                    run.wait_scenario(1, timeout=5.0)
+                self.assertIn("ended without a scenario_result", str(ended_ctx.exception))
+
+                # 4. Calling run_scenario after run has ended raises ServeError(reason="not-running").
+                with self.assertRaises(ServeError) as post_ctx:
+                    run.run_scenario(yaml="steps: []", timeout=5.0)
+                self.assertEqual(post_ctx.exception.reason, "not-running")
+
+    def test_launch_delegates_allow_scenarios_and_run_wait_scenario(self) -> None:
+        seq = [2]
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-launch", "id": cmd["id"],
+                })
+            elif cmd["command"] == "run_scenario":
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": next_seq(), "t_ms": 5, "run": cmd["run"],
+                    "id": cmd["id"], "scenario_id": 1, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": next_seq(), "t_ms": 10, "run": cmd["run"],
+                    "scenario_id": 1, "scenario": {"status": "passed"},
+                })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 20, "run": cmd["run"],
+                    "launcher_ends": True, "status": {"launcher_state": "ended"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+                proc.finish(0)
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Launch("/fake/launch", "sim.yaml", allow_scenarios=True) as launch:
+                started = launch.run_scenario(yaml="vehicle_sil_scenario: 1\nsteps: []\n")
+                self.assertEqual(started["scenario_id"], 1)
+                res = launch.wait_scenario(1, timeout=5.0)
+                self.assertEqual(res["scenario"]["status"], "passed")
+                launch.stop()
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "stopped")
+        run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
+        self.assertEqual(run_cmds[0]["intent"], {"allow_scenarios": True})
+
 
 if __name__ == "__main__":
     unittest.main()

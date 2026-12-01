@@ -882,7 +882,7 @@ For the syntax and the errors, see "Variants and parameters" in [scenario.md](sc
 ```text
 vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|false]] [--variant <name>]
                          [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                         [--allow-scenarios[=true|false]] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                          [--record-events[=true|false]] [--record-can[=true|false]]
                          [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
                          [--time-policy realtime|free] [--request <file>] [--speed <speed>] [--stop-at-ms <ms>]
@@ -894,7 +894,7 @@ vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
                        [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                       [--allow-scenarios[=true|false]] [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                        [--record-events[=true|false]] [--record-can[=true|false]]
                        [--speed <speed>] [--strict[=true|false]] [--log-dir <dir>] [--control-metrics <file>]
                        [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]
@@ -942,8 +942,9 @@ The usage above shows which commands accept each option. The Condition column of
 | `--scenario <file>` | | The scenario file ([scenario.md](scenario.md)). |
 | `--case <name>` | `check`, `run` (with `--scenario`), and `test` | Selects a named case from the scenario's `cases` (see "Named cases (`cases`, `--case`)" in [scenario.md](scenario.md#named-cases-cases---case)). Repeatable in `test`. |
 | `--variant <name>` | | Selects a variant of the configuration file (see [Variants](#variants-variants---variant)). |
-| `--param <name>=<value>` | Only with `--scenario` | The value of the scenario parameter `${name}` (see [Scenario parameters](#scenario-parameters-params---param)). |
+| `--param <name>=<value>` | With `--scenario` or `--allow-scenarios` | The value of the scenario parameter `${name}` (see [Scenario parameters](#scenario-parameters-params---param)). |
 | `--after-scenario stop\|pause` | `check` and `run` (`pause` requires `--scenario`, and in `run` also needs `--stdin-commands` or `--control`) | What to do when the scenario passes: `stop` (default; also overrides `"after_scenario": "pause"` in `--request`) or `pause` (pause atomically at handover for manual control; cannot be combined with `--stop-at-ms`). |
+| `--allow-scenarios[=true\|false]` | `check` and `run` (`run` requires `--stdin-commands`; incompatible with `--scenario`) | Allows dynamic `run_scenario` stdin commands during free-run (`--allow-scenarios=false` overrides `"allow_scenarios": true` in `--request`). |
 | `--timeline <file>` | `run` only, with `--scenario`, `--record`, `--record-events` or `--record-can` | Writes the values and optional virtual-timestamped ECU events / CAN frames that the run wrote and saw (scenario runs, or manual runs with `--record`, `--record-events` or `--record-can`) to a JSON file, in virtual-time order (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)). |
 | `--record <participant>.<variable>` | `check` and `run` (`run` CLI requires `--timeline`) | Samples and records an extra ECU variable into the `--timeline` file without affecting scenario verdicts (can be repeated; also validated before starting participants; on `run` CLI without `--timeline`, fails with exit code 4). |
 | `--record-after-fail-ms <ms>` | `check` and `run`, only with `--scenario` (`run` CLI requires `--timeline`) | Continues advancing virtual time passively for up to `<ms>` ms (1 to 600000) after a normal scenario assertion or wait-timeout failure to record post-failure samples into `--timeline` without executing further scenario steps, writes, or dithers (on `run` CLI without `--timeline`, fails with exit code 4; `--request` fields without `--timeline` emit note `request-record-unused`). |
@@ -988,6 +989,7 @@ Notes on individual options:
 | `--scenario` | Cannot be used with `--start-paused`. |
 | `--scenario` | With `--control`, clients can read and move time, and cannot write (until handover with `--after-scenario pause`; see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)). |
 | `--after-scenario` | `stop` (default) stops when the scenario ends; `pause` hands over to manual control when the scenario passes (requires `--scenario`, cannot be combined with `--stop-at-ms`, and in `run` needs `--control` or `--stdin-commands`). `--after-scenario stop` overrides `"after_scenario": "pause"` in `--request`. |
+| `--allow-scenarios` | Cannot be combined with `--scenario`; in `run`, requires `--stdin-commands`. Enables `--sample-every-step` on capable `describe: true` participants without changing explicit `time_step_ms`. Rejected by `test` and `serve` CLI (in `serve`, set `"allow_scenarios"` inside `run.request` or `run.intent`). |
 | `--variant` | Always required for a configuration file with variants. |
 | `--variant` | Not allowed for a configuration file without variants. |
 | `--variant` | In `test`, limits the variants to run (can be repeated; without it, all variants run). |

@@ -26,7 +26,7 @@
 | 警告 | `warning:` | `--strict` のときだけ失敗にします。 |
 | 注記 | `note:` | 失敗にしません（照合が確認できなかったことを伝えます）。 |
 
-`check` は `run` と同じ実行条件のオプション（`--after-scenario stop|pause` や `--request <file>` を含む）を検証します。オプションは `--key=value` と `--flag=true|false` の記法を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--record-events=false`、`--record-can=false`、`--after-scenario stop`、`--time-policy realtime`）。`late_tolerance_ms` は `--request` の JSON ファイルに書かれた値を検証します（`--late-tolerance-ms` の CLI 引数はありません）。
+`check` は `run` と同じ実行条件のオプション（`--after-scenario stop|pause`、`--allow-scenarios[=true|false]`、`--request <file>` を含む）を検証します。オプションは `--key=value` と `--flag=true|false` の記法を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--allow-scenarios=false`、`--record-events=false`、`--record-can=false`、`--after-scenario stop`、`--time-policy realtime`）。`late_tolerance_ms` は `--request` の JSON ファイルに書かれた値を検証します（`--late-tolerance-ms` の CLI 引数はありません）。
 
 ### 照合の順序
 

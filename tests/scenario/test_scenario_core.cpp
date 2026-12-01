@@ -1159,3 +1159,97 @@ TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint
     CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
           std::string::npos);
 }
+
+TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_and_rejects_parameters)
+{
+    // 1. ScenarioContext::dynamic rejects Causality::Parameter writes at check time.
+    {
+        ScenarioContext ctx;
+        ctx.dynamic = true;
+        const ScenarioRead r = read_scenario(kHead + "  - set: { Body.gain: 5 }\n", catalog(), ctx);
+        CHECK(!r.scenario.has_value());
+        CHECK(!r.findings.empty());
+        check_text(r.findings[0].code, "scenario-not-writable");
+        CHECK(r.findings[0].message.find("parameter") != std::string::npos);
+    }
+
+    // 2. Dynamic anchor T_base = P + tick shifts at_ms, end_ms, and start_at; ramp without from:
+    //    is seeded from < P snapshot (not 0).
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\n"
+                                "name: dynamic ramp\n"
+                                "end_ms: 60\n"
+                                "steps:\n"
+                                "  - ramp: { Body.level: { to: 80, over_ms: 30 } }\n"
+                                "  - expect: { Body.level: 80 }\n");
+        CHECK_EQ(scenario_max_nominal_ms(s), std::int64_t{60});
+
+        World world;
+        world.tick = 10ms;
+        // Pre-seed Body.level = 20 during free-run before guard_p = 90 ms (origin T_base = 100 ms).
+        world.ecus[0].level = 20;
+        const ScenarioRun run = world.run_at(s, at(90ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.start_at == std::optional<SimTime>(at(100ms)));
+        CHECK(run.over_at == std::optional<SimTime>(at(160ms)));
+        // Ramp from 20 -> 80 over 30 ms anchored at 100 ms: 20@100, 40@110, 60@120, 80@130.
+        check_text(applied(world, "Body.level"), "20@100 40@110 60@120 80@130 ");
+    }
+
+    // 3. Dither phase is shift-invariant relative to origin_ (t - origin_), including when ecu_step < tick.
+    {
+        const Scenario s = read(kDitherHead + "end_ms: 50\n"
+                                              "inputs:\n"
+                                              "  Body.level: { dither: { square: { amplitude: 2, period_ms: 20 } } }\n"
+                                              "steps:\n"
+                                              "  - at_ms: 0\n"
+                                              "    set: { Body.level: 50 }\n"
+                                              "  - at_ms: 20\n"
+                                              "    expect: { Body.level: 52 }\n");
+        World atZero;
+        atZero.tick = 10ms;
+        atZero.ecus[0].step = 5ms;
+        const ScenarioRun r0 = atZero.run(s);
+        CHECK(r0.status == ScenarioStatus::Passed);
+
+        World atHundred;
+        atHundred.tick = 10ms;
+        atHundred.ecus[0].step = 5ms;
+        // guard_p = 100 ms (valid 10 ms controller tick) -> origin = 110 ms (NOT a multiple of period_ms 20 ms!)
+        const ScenarioRun r1 = atHundred.run_at(s, at(100ms));
+        CHECK(r1.status == ScenarioStatus::Passed);
+        CHECK(r1.start_at == std::optional<SimTime>(at(110ms)));
+        CHECK(r1.over_at == std::optional<SimTime>(at(160ms)));
+        // Exact shift-invariance: every applied value at t0 in r0 equals the value at t0 + 110 in r1
+        // (and no grid write is emitted at < 110 ms even when ecu_step < tick).
+        check_text(applied(atZero, "Body.level"), "52@0 48@10 52@20 48@30 52@40 ");
+        check_text(applied(atHundred, "Body.level"), "52@110 48@120 52@130 48@140 52@150 ");
+    }
+
+    // 4. stopped_at / cut_short / superseded work cleanly at T_base > 0.
+    {
+        const Scenario s = read("vehicle_sil_scenario: 1\nend_ms: 60\nsteps:\n"
+                                "  - at_ms: 10\n    expect: { Body.level: 0 }\n");
+        World early;
+        early.tick = 10ms;
+        early.stop_at = at(140ms);
+        const ScenarioRun rEarly = early.run_at(s, at(90ms));
+        CHECK(rEarly.status == ScenarioStatus::Incomplete);
+        CHECK(rEarly.start_at == std::optional<SimTime>(at(100ms)));
+
+        World exact;
+        exact.tick = 10ms;
+        exact.stop_at = at(160ms);
+        const ScenarioRun rExact = exact.run_at(s, at(90ms));
+        CHECK(rExact.status == ScenarioStatus::Passed);
+        CHECK(rExact.over_at == std::optional<SimTime>(at(160ms)));
+
+        const Scenario failing = read("vehicle_sil_scenario: 1\nsteps:\n"
+                                      "  - at_ms: 10\n    expect: { Body.level: 99 }\n");
+        World sup;
+        sup.tick = 10ms;
+        sup.superseded = true;
+        const ScenarioRun rSup = sup.run_at(failing, at(90ms));
+        CHECK(rSup.status == ScenarioStatus::Incomplete);
+    }
+}

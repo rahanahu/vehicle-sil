@@ -245,7 +245,8 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
   plan_(std::move(plan)), observers_(std::move(observers)),
   ctx_{plan_.config(), plan_.check, plan_, observers_, events, plan_.scenario(), controls, controls.time()},
   outcome_(planned_outcome(plan_)), out_(ctx_), control_(ctx_, out_),
-  samples_(participant_names(ctx_.config), detail::traffic_plan(ctx_.config, ctx_.check, ctx_.plan.members)),
+  samples_(participant_names(ctx_.config), detail::traffic_plan(ctx_.config, ctx_.check, ctx_.plan.members),
+           ctx_.plan.allow_scenarios),
   can_recorder_(), notes_(ctx_, participants_),
   scenario_(ctx_, out_, control_, samples_, can_recorder_), recorder_(ctx_, control_, samples_, can_recorder_),
   start_(ctx_, out_, control_, notes_, scenario_, recorder_, participants_, outcome_),
@@ -450,6 +451,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         {
             // The scenario decides at every step of the controller, from the one at 0 on.
             connection->controller->guard_from(SimTime{});
+            scenario_.prepare(std::chrono::milliseconds(ctx_.plan.timing.time_step_ms));
+        }
+        else if (ctx_.plan.allow_scenarios)
+        {
             scenario_.prepare(std::chrono::milliseconds(ctx_.plan.timing.time_step_ms));
         }
     }
