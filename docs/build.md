@@ -194,6 +194,7 @@ The archive contains the items below. The `README.md` in the archive describes t
 | GUI client library | A single ES module, and an npm package with types. |
 | Template for your own screen (`gui_starter/`) | Use it with `vehicle-sil-gui --web gui_starter simulation.yaml`. |
 | JSON Schema of the dashboard | — |
+| Official user-facing agent skills (`skills/`) | `vehicle-sil-scenarios`, `vehicle-sil-debug`, and `vehicle-sil-probe` for AI coding agents ([ai-workflow.md](ai-workflow.md)). |
 | License notices | — |
 
 The Vector XL CAN Bridge is not in the archive, because it cannot be built without the Vector XL Driver Library (see "[Build](bridges.md#build)" in bridges.md).

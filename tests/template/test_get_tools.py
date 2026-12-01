@@ -213,7 +213,12 @@ def test_template_archive(tmp: Path) -> None:
     unpacked = tmp / "unpacked"
     with zipfile.ZipFile(template) as z:
         names = z.namelist()
+        symlinks_in_zip = [
+            info.filename for info in z.infolist()
+            if (info.external_attr >> 16) & 0o170000 == 0o120000
+        ]
         z.extractall(unpacked)
+    check(not symlinks_in_zip, f"the template archive contains no symbolic links: {symlinks_in_zip}")
     top = unpacked / f"vehicle-sil-template-{VERSION}"
     readmes = sorted(p.name for p in (ROOT / "template").glob("README*.md"))  # English and Japanese
     check(bool(readmes), "template/ has a README")
@@ -221,6 +226,20 @@ def test_template_archive(tmp: Path) -> None:
                  "simulation.yaml", "simulation.live.yaml", "simulation.live.dashboard.yaml",
                  "engine/main.cpp", "dashboard/main.cpp", "scenarios/throttle_step.yaml"]:
         check((top / name).is_file(), f"the template archive has {name}")
+    pkg_common, _, _ = package_modules()
+    tpl_skills_dir = top / ".agents" / "skills"
+    check(tpl_skills_dir.is_dir(), "the template archive has .agents/skills/")
+    if tpl_skills_dir.is_dir():
+        tpl_skills = sorted(p.name for p in tpl_skills_dir.iterdir())
+        check(tpl_skills == sorted(pkg_common.USER_SKILLS),
+              f"the template archive bundles exactly USER_SKILLS ({tpl_skills} != {sorted(pkg_common.USER_SKILLS)})")
+        for forbidden in ("agent-prompt-design", "run-challenge"):
+            check(not (tpl_skills_dir / forbidden).exists(),
+                  f"the template archive must not include developer skill {forbidden}")
+        for skill in pkg_common.USER_SKILLS:
+            skill_md = tpl_skills_dir / skill / "SKILL.md"
+            check(skill_md.is_file() and not skill_md.is_symlink(),
+                  f"the template archive has real file .agents/skills/{skill}/SKILL.md")
     check(not any(re.search(r"/(build|bin|tools|__pycache__)/", n) for n in names), f"no build output in it: {names}")
     check((top / "LICENSE").read_text(encoding="utf-8").startswith("MIT No Attribution"),
           "the template archive's LICENSE is MIT-0")
@@ -513,10 +532,57 @@ def test_changelog() -> None:
               f"release.yml's awk cuts the body of \"## [{version}] - <date>\" ({p.returncode}: {p.stdout!r} {p.stderr})")
 
 
+def test_user_skills(tmp: Path) -> None:
+    """USER_SKILLS have valid frontmatter, no symlinks, and copy_template() copies only USER_SKILLS as real files."""
+    pkg_common, pkg_tools, _ = package_modules()
+    check(pkg_common.USER_SKILLS == ("vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"),
+          f"USER_SKILLS defines the three official user skills ({pkg_common.USER_SKILLS})")
+    for skill in pkg_common.USER_SKILLS:
+        src_dir = ROOT / ".agents" / "skills" / skill
+        src_md = src_dir / "SKILL.md"
+        check(src_dir.is_dir() and not src_dir.is_symlink(), f"canonical skill dir exists and is not symlink: {src_dir}")
+        check(src_md.is_file() and not src_md.is_symlink(), f"canonical SKILL.md exists and is not symlink: {src_md}")
+        if src_dir.is_dir():
+            links = [p for p in src_dir.rglob("*") if p.is_symlink()]
+            check(not links, f"canonical skill {skill} contains no symlinks: {links}")
+        if src_md.is_file():
+            text = src_md.read_text(encoding="utf-8")
+            m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+            check(m is not None, f"{skill}/SKILL.md starts with YAML frontmatter")
+            if m is not None:
+                fm = m.group(1)
+                check(re.search(rf"(?m)^name:\s*{re.escape(skill)}\s*$", fm) is not None,
+                      f"{skill}/SKILL.md frontmatter name matches directory")
+                check(re.search(r"(?m)^description:\s*\S+", fm) is not None,
+                      f"{skill}/SKILL.md frontmatter has non-empty description")
+
+    staged = tmp / "staged-skills-template"
+    pkg_tools.copy_template(staged)
+    skills_dir = staged / ".agents" / "skills"
+    check(skills_dir.is_dir(), "copy_template() creates .agents/skills/")
+    if skills_dir.is_dir():
+        got = sorted(p.name for p in skills_dir.iterdir())
+        check(got == sorted(pkg_common.USER_SKILLS),
+              f"copy_template() stages exactly USER_SKILLS ({got} != {sorted(pkg_common.USER_SKILLS)})")
+        for forbidden in ("agent-prompt-design", "run-challenge"):
+            check(not (skills_dir / forbidden).exists(),
+                  f"copy_template() excludes developer skill {forbidden}")
+        for skill in pkg_common.USER_SKILLS:
+            dst_dir = skills_dir / skill
+            dst_md = dst_dir / "SKILL.md"
+            src_md = ROOT / ".agents" / "skills" / skill / "SKILL.md"
+            check(not dst_dir.is_symlink() and dst_md.is_file() and not dst_md.is_symlink(),
+                  f"copy_template() {skill}/SKILL.md is a real file")
+            check(dst_md.read_bytes() == src_md.read_bytes(),
+                  f"copy_template() {skill}/SKILL.md matches canonical source")
+            links = [p for p in dst_dir.rglob("*") if p.is_symlink()]
+            check(not links, f"copy_template() {skill} contains no symlinks: {links}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (test_fetch, test_path_lines, test_broken, test_unsafe, test_template_archive, test_schemas,
-                     test_prerelease):
+                     test_user_skills, test_prerelease):
             d = Path(tmp) / test.__name__
             d.mkdir()
             test(d)

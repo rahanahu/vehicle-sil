@@ -256,10 +256,27 @@ def verify_command(args: argparse.Namespace) -> int:
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
                      "gui_starter/index.html", "gui_starter/main.js",
                      *common.ARCHIVE_SCHEMAS,
-                     *(f"protocol/{rel}" for rel in common.PROTOCOL_SPECS)] + (
+                     *(f"protocol/{rel}" for rel in common.PROTOCOL_SPECS),
+                     *(f"skills/{skill}/SKILL.md" for skill in common.USER_SKILLS)] + (
                 ["bin/vehicle-sil-gui.cmd"] if common.WINDOWS else [f"bin/{common.SOCKETCAN_BRIDGE}"]):
             if not (tools / path).is_file():
                 raise StepFailed(f"the archive has no {top}/{path}")
+        for label, skills_dir in (("tools skills/", tools / "skills"), ("template .agents/skills/", project / ".agents" / "skills")):
+            if not skills_dir.is_dir():
+                raise StepFailed(f"{label} directory is missing: {skills_dir}")
+            entries = sorted(p.name for p in skills_dir.iterdir())
+            if entries != sorted(common.USER_SKILLS):
+                raise StepFailed(f"{label} contains {entries}, expected exactly {sorted(common.USER_SKILLS)}")
+            for forbidden in ("agent-prompt-design", "run-challenge"):
+                if (skills_dir / forbidden).exists():
+                    raise StepFailed(f"{label} must not include developer skill {forbidden!r}")
+            for skill in common.USER_SKILLS:
+                skill_dir = skills_dir / skill
+                if skill_dir.is_symlink() or not (skill_dir / "SKILL.md").is_file() or (skill_dir / "SKILL.md").is_symlink():
+                    raise StepFailed(f"{label}{skill}/SKILL.md is missing or is a symbolic link")
+                for item in skill_dir.rglob("*"):
+                    if item.is_symlink():
+                        raise StepFailed(f"{label} contains a symbolic link: {item}")
         check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
 
     def alone(s: Step) -> None:
@@ -360,12 +377,16 @@ def verify_command(args: argparse.Namespace) -> int:
         s.run([sys.executable, "-S", "-P", "-c",
                "import pathlib, sys, vehicle_sil_control as c; "
                "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address; "
+               "from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id, "
+               "SimTime, ms, ns, s, check_config, CheckResult; "
                "want = pathlib.Path(sys.argv[1]).resolve(); "
                "got = pathlib.Path(c.__file__).resolve(); "
                "assert want in got.parents, f'imported {got}, not under {want}'; "
                "assert c.__version__ == sys.argv[2], f'__version__ is {c.__version__!r}, expected {sys.argv[2]!r}'; "
                "print('stdlib-only ok', c.__version__)",
                tools / "python", version],
+              cwd=project, env=env, timeout=60)
+        s.run([sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"],
               cwd=project, env=env, timeout=60)
         # Control-only requirements must not pull GUI-only packages.
         control_reqs = (tools / "python" / "requirements-control.txt").read_text(encoding="utf-8")
