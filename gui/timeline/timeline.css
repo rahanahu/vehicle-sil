@@ -532,6 +532,9 @@ button.restore-chip {
 .key.held::before {
   border-top: 4px solid var(--_neutral);
 }
+.key.expect::before {
+  border-top: 2px dashed var(--_ok);
+}
 .readout {
   color: var(--_fg);
   font-variant-numeric: tabular-nums;
@@ -560,15 +563,50 @@ button.restore-chip {
   background: var(--_panel);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
 }
+.hover-readout strong,
+.hover-readout .hover-value,
+.hover-expect {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .hover-readout strong {
-  margin-right: 6px;
+  flex: 0 4 auto;
+}
+.hover-readout .hover-value {
+  flex: 0 1 auto;
+}
+.hover-expect {
+  flex: 0 2 auto;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+.hover-expect[hidden] {
+  display: none;
+}
+.hover-expect.ok {
+  color: var(--_ok);
+  background: var(--_ok-bg);
+  border: 1px solid color-mix(in srgb, var(--_ok) 45%, transparent);
+}
+.hover-expect.bad {
+  color: var(--_bad);
+  background: var(--_bad-bg);
+  border: 1px solid color-mix(in srgb, var(--_bad) 55%, transparent);
+}
+.hover-expect.neutral {
+  color: var(--_muted);
+  background: var(--_neutral-fill);
+  border: 1px solid var(--_border);
 }
 #chart[data-hover] .hover-readout {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 #chart[data-cursor-side='right'] .hover-readout {
   left: calc(var(--cursor-x) + 8px);
@@ -739,8 +777,75 @@ svg text {
   fill: var(--_warn-fill);
   stroke-dasharray: 4 2;
 }
+.step .marker-hit {
+  fill: transparent;
+  stroke: none;
+  pointer-events: all;
+}
 .step .marker {
   fill: currentColor;
+  transition: transform 80ms ease;
+}
+.step-point:hover .marker,
+.step-point:focus-visible .marker {
+  stroke: var(--_panel);
+  stroke-width: 1.5;
+}
+.step-tooltip {
+  position: absolute;
+  left: var(--tip-x, 6px);
+  top: var(--tip-y, 4px);
+  z-index: 10;
+  max-width: min(360px, calc(100% - 12px));
+  padding: 6px 10px;
+  border: 1px solid var(--_border);
+  border-radius: 6px;
+  background: var(--_panel);
+  color: var(--_fg);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--_fg) 18%, transparent);
+  pointer-events: none;
+  line-height: 1.35;
+}
+.step-tooltip[hidden] {
+  display: none;
+}
+.step-tooltip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 3px;
+}
+.step-tooltip-title {
+  font-weight: 700;
+}
+.step-tooltip-status {
+  font-size: 11px;
+  padding: 0 6px;
+}
+.step-tooltip-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--_muted);
+  font-weight: 600;
+}
+.step-tooltip-action {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.step-tooltip-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.step-tooltip-msg {
+  margin-top: 3px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .step .skipped {
   fill: none;
@@ -877,19 +982,33 @@ rect.state.held {
   fill: var(--_neutral-fill);
 }
 .band.ok .allowed {
-  fill: var(--_ok-fill);
+  fill: color-mix(in srgb, var(--_ok) 17%, transparent);
 }
 .band.bad .allowed {
-  fill: var(--_bad-fill);
+  fill: color-mix(in srgb, var(--_bad) 19%, transparent);
 }
 .band .threshold {
   stroke: var(--_neutral);
-  stroke-dasharray: 5 3;
+  stroke-width: 1.75;
+  stroke-dasharray: 6 3;
 }
 .band.ok .threshold {
   stroke: var(--_ok);
 }
 .band.bad .threshold {
+  stroke: var(--_bad);
+  stroke-width: 2;
+}
+.band .threshold-bound {
+  stroke: var(--_neutral);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.8;
+}
+.band.ok .threshold-bound {
+  stroke: var(--_ok);
+}
+.band.bad .threshold-bound {
   stroke: var(--_bad);
 }
 .band .threshold.limit {
@@ -900,6 +1019,7 @@ rect.state.held {
   fill: none;
   stroke: var(--_neutral);
   stroke-width: 1.5;
+  stroke-dasharray: 5 3;
 }
 .band .expect-box.dynamic {
   fill: var(--_neutral-fill);
@@ -917,8 +1037,58 @@ rect.state.held {
 .band.bad .expect-box.dynamic {
   fill: var(--_bad-fill);
 }
+.expect-tag {
+  pointer-events: none;
+}
+.expect-label-bg {
+  fill: var(--_panel);
+  fill-opacity: 0.92;
+  stroke: var(--_neutral);
+  stroke-width: 1;
+}
+.band.ok .expect-label-bg {
+  fill: var(--_ok-bg);
+  stroke: var(--_ok);
+}
+.band.bad .expect-label-bg {
+  fill: var(--_bad-bg);
+  stroke: var(--_bad);
+}
 .expect-label {
   font-size: 10px;
+  font-weight: 600;
+  fill: var(--_fg);
+  pointer-events: none;
+  paint-order: stroke;
+  stroke: var(--_panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.band.ok .expect-label {
+  fill: var(--_ok);
+}
+.band.bad .expect-label {
+  fill: var(--_bad);
+}
+.band.neutral .expect-label {
+  fill: var(--_muted);
+}
+.expect-tag .expect-label {
+  stroke: none;
+}
+.ng-diff-badge {
+  pointer-events: none;
+}
+.ng-diff-bg {
+  fill: var(--_bad-bg);
+  stroke: var(--_bad);
+  stroke-width: 1.25;
+}
+.mark.bad .ng-diff-text {
+  fill: var(--_bad);
+  font-size: 10px;
+  font-weight: 700;
+  stroke: none;
 }
 .mark circle {
   fill: var(--_bad);

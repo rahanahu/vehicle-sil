@@ -36,6 +36,7 @@ from pathlib import Path
 import yaml
 
 from .paths import ConfigFile, ConfigRoot, PathRejected
+from .project import load_project
 
 FORMAT = 1
 SUFFIX = ".dashboard.yaml"
@@ -83,8 +84,16 @@ class Result:
                 "errors": [e.to_json() for e in self.errors], "dashboard": self.dashboard}
 
 
-def dashboard_path(config: ConfigFile) -> str:
-    """The root-relative name of a configuration's dashboard file: simulation.yaml -> simulation.dashboard.yaml."""
+def dashboard_path(config: ConfigFile, root: ConfigRoot | None = None) -> str:
+    """The root-relative name of a configuration's dashboard file.
+
+    When `root` is given and `vehicle-sil.yaml` specifies `paths.dashboard`, returns that configured
+    root-relative path; otherwise falls back to `<name>.dashboard.yaml` next to `config`.
+    """
+    if root is not None:
+        project = load_project(root)
+        if project is not None and project.dashboard is not None:
+            return project.dashboard
     directory, _, name = config.relative.rpartition("/")
     stem = name.rsplit(".", 1)[0]
     return f"{directory}/{stem}{SUFFIX}" if directory else f"{stem}{SUFFIX}"
@@ -129,7 +138,7 @@ def module_path(root: ConfigRoot, relative: object) -> Path:
 def read_dashboard(root: ConfigRoot, config: ConfigFile, panel_base: str) -> Result:
     """Reads the dashboard file of a configuration. panel_base: the URL path the panel modules are served under
     (`panels/<key>/`), followed by their root-relative names."""
-    relative = dashboard_path(config)
+    relative = dashboard_path(config, root)
     result = Result(relative)
     try:
         absolute = root.resolve(relative)

@@ -1,3 +1,4 @@
+import { expectedAt } from './bands.ts';
 import type { TimelineContext } from './context.ts';
 import { h, s } from './dom.ts';
 import {
@@ -8,7 +9,14 @@ import {
   syncCanFramesCursor,
   syncEcuEventsCursor,
 } from './drawers.ts';
-import { callStackFrames, compareText, fmtMs, stepTitle } from './format.ts';
+import {
+  callStackFrames,
+  compareText,
+  fmtMs,
+  stepDisplayLine,
+  stepFile,
+  stepTitle,
+} from './format.ts';
 import {
   failureJumpView,
   makeScale,
@@ -19,7 +27,13 @@ import {
   stepViewFor,
   valueAt,
 } from './layout.ts';
-import { renderHeader, renderParticipants, renderSummary, renderTables } from './summary-tables.ts';
+import {
+  renderHeader,
+  renderParticipants,
+  renderSummary,
+  renderTables,
+  statusClass,
+} from './summary-tables.ts';
 import { isNum, isObject, nonEmptyString, parseNumber } from './types.ts';
 import type {
   RawStep,
@@ -210,7 +224,13 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
   if (!m || !st.view || at === null || at < st.view[0] || at > st.view[1]) {
     chart.removeAttribute('data-hover');
     chart.removeAttribute('data-cursor-side');
-    for (const { el } of st.readouts) el.title = el.textContent = '';
+    for (const { el, hoverValue, hoverExpect } of st.readouts) {
+      el.title = el.textContent = '';
+      hoverValue.textContent = '';
+      hoverExpect.textContent = '';
+      hoverExpect.className = 'hover-expect';
+      hoverExpect.hidden = true;
+    }
     const time = c.$('cursor-time');
     if (time) time.title = time.textContent = c.t('chart.virtualTime');
     const steps = c.$('cursor-steps');
@@ -227,8 +247,11 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
   const right = x < scale.width / 2;
   chart.setAttribute('data-cursor-side', right ? 'right' : 'left');
   chart.style.setProperty('--cursor-x', `${x}px`);
-  chart.style.setProperty('--cursor-room', `${(right ? scale.width - x : x) - 8}px`);
-  for (const { el, hoverValue, v } of st.readouts) {
+  chart.style.setProperty(
+    '--cursor-room',
+    `${Math.max(0, Math.floor((right ? scale.width - x : x) - 8))}px`,
+  );
+  for (const { el, hoverValue, hoverExpect, v } of st.readouts) {
     const parts: string[] = [];
     const end = m.recordedTo;
     const w = valueAt(v.written, at, end, v.gaps.written);
@@ -236,8 +259,19 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
     if (w) parts.push(readoutText('sent', w, v.info, c.t));
     if (sv) parts.push(readoutText('seen', sv, v.info, c.t));
     const values = parts.join(' · ');
-    el.title = el.textContent = values;
-    hoverValue.textContent = values || '—';
+    const exp = expectedAt(v, at, sv, c.t);
+    const full = exp ? (values ? `${values} · ${exp.text}` : exp.text) : values;
+    el.title = el.textContent = full;
+    hoverValue.textContent = values || (exp ? c.t('mark.noValue') : '—');
+    if (exp) {
+      hoverExpect.hidden = false;
+      hoverExpect.className = `hover-expect ${exp.status}`;
+      hoverExpect.textContent = exp.text;
+    } else {
+      hoverExpect.hidden = true;
+      hoverExpect.className = 'hover-expect';
+      hoverExpect.textContent = '';
+    }
   }
   const time = c.$('cursor-time');
   const atText = fmtMs(Number(at.toPrecision(6)));
@@ -352,6 +386,12 @@ export function renderChart(c: TimelineContext): void {
     }),
     h('div', { class: 'hover-line', 'aria-hidden': 'true' }),
     h('div', { class: 'ref-line', 'aria-hidden': 'true' }),
+    h('div', {
+      id: 'step-tooltip',
+      class: 'step-tooltip small',
+      role: 'tooltip',
+      hidden: true,
+    }),
   );
   const detailsEl = c.$('step-details');
   if (detailsEl) delete detailsEl.dataset['step'];
@@ -602,6 +642,119 @@ export function pinCursorImpl(
   return true;
 }
 
+/** Hides the zero-delay custom floating tooltip for diamond step markers. */
+export function hideStepTooltip(c: TimelineContext): void {
+  const tip = c.$('step-tooltip');
+  if (!tip) return;
+  tip.hidden = true;
+  delete tip.dataset['step'];
+  tip.style.removeProperty('--tip-x');
+  tip.style.removeProperty('--tip-y');
+}
+
+/** Shows and positions the zero-delay custom floating tooltip for a diamond step marker. */
+export function showStepTooltip(c: TimelineContext, step: RawStep, anchorEl: Element | null): void {
+  const tip = c.$('step-tooltip');
+  const chart = c.$('chart');
+  const m = c.state.model;
+  if (!tip || !chart || !m) return;
+  const sig = `${step.index}:${c.language}`;
+  if (tip.hidden || tip.dataset['step'] !== sig) {
+    const statusCls = statusClass(step.status);
+    const statusPrefix = step.status === 'passed' ? '✓ ' : step.status === 'failed' ? '✗ ' : '';
+    const statusText = `${statusPrefix}${c.statusWord(step.status)}`;
+    const timeText =
+      isNum(step.at_ms) && step.at_ms !== step.start_ms
+        ? `${fmtMs(step.start_ms)} → ${fmtMs(step.at_ms)}`
+        : fmtMs(step.start_ms);
+    const stName = nonEmptyString(step.name);
+    const headingText = stName ? `#${step.index} ${stName}` : `#${step.index} ${step.kind}`;
+    const actionText = nonEmptyString(step.text) ?? stName ?? step.kind;
+    const line = stepDisplayLine(step);
+    const file = stepFile(step, m.tl.scenario?.file ?? null);
+    const whereText =
+      line !== null ? c.t('step.tooltipLine', { line, file: file ?? '' }) : (file ?? '');
+    const frames = callStackFrames(step.call_stack, m.tl.scenario?.file ?? null, c.t);
+    const tipChildren: HTMLElement[] = [
+      h(
+        'div',
+        { class: 'step-tooltip-head' },
+        h('strong', { class: 'step-tooltip-title', text: headingText }),
+        h('span', {
+          class: `badge step-tooltip-status st-${statusCls}`,
+          'data-testid': 'step-tooltip-status',
+          text: statusText,
+        }),
+        h('span', {
+          class: 'step-tooltip-time',
+          'data-testid': 'step-tooltip-time',
+          text: timeText,
+        }),
+      ),
+      h('div', {
+        class: 'step-tooltip-action',
+        'data-testid': 'step-tooltip-action',
+        text: actionText,
+      }),
+    ];
+    if (whereText) {
+      tipChildren.push(
+        h('div', {
+          class: 'step-tooltip-meta muted',
+          'data-testid': 'step-tooltip-line',
+          text: whereText,
+        }),
+      );
+    }
+    for (const fr of frames) {
+      tipChildren.push(
+        h('div', { class: 'step-tooltip-meta muted', text: `${c.t('failure.calledFrom')} ${fr}` }),
+      );
+    }
+    if (step.message) {
+      tipChildren.push(h('div', { class: 'step-tooltip-msg st-failed', text: step.message }));
+    }
+    if (typeof step.expect_skipped === 'string') {
+      tipChildren.push(
+        h('div', {
+          class: 'step-tooltip-meta muted',
+          text: c.t('step.expectSkipped', { why: step.expect_skipped }),
+        }),
+      );
+    }
+    tip.replaceChildren(...tipChildren);
+    tip.dataset['step'] = sig;
+  }
+  tip.hidden = false;
+
+  const markerEl =
+    anchorEl && typeof anchorEl.querySelector === 'function'
+      ? (anchorEl.querySelector('.marker') ?? anchorEl)
+      : anchorEl;
+  if (
+    markerEl &&
+    typeof markerEl.getBoundingClientRect === 'function' &&
+    typeof chart.getBoundingClientRect === 'function'
+  ) {
+    // Reset coordinates before measuring so stale right-edge positions never shrink-to-fit wrap the tooltip.
+    tip.style.setProperty('--tip-x', '6px');
+    tip.style.setProperty('--tip-y', '4px');
+    const chartRect = chart.getBoundingClientRect();
+    const anchorRect = markerEl.getBoundingClientRect();
+    const chartW = chart.clientWidth || chartRect.width || 0;
+    const tipW = tip.offsetWidth || 240;
+    const tipH = tip.offsetHeight || 68;
+    const anchorCenterX = anchorRect.left - chartRect.left + anchorRect.width / 2;
+    const anchorTop = anchorRect.top - chartRect.top;
+    const anchorBottom = anchorRect.bottom - chartRect.top;
+    const left = Math.min(Math.max(6, anchorCenterX - tipW / 2), Math.max(6, chartW - tipW - 6));
+    const above = anchorTop - tipH - 8;
+    const top = above >= 4 ? above : anchorBottom + 8;
+    tip.style.setProperty('--tip-x', `${Math.round(left)}px`);
+    tip.style.setProperty('--tip-y', `${Math.round(top)}px`);
+  }
+}
+
 /**
  * Persistent pointer handler attached once to `#chart` (which renderChart never detaches),
  * so Shift+drag panning keeps pointer capture smoothly across full redraws.
@@ -625,6 +778,12 @@ export function attachChartPointer(c: TimelineContext): void {
   const plotOf = (target: EventTarget | null): Element | null => {
     const el = target as Element | null;
     return el && typeof el.closest === 'function' ? el.closest('.lane-plot') : null;
+  };
+  const pointStepOf = (target: EventTarget | null): HTMLElement | null => {
+    const el = target as Element | null;
+    return el && typeof el.closest === 'function'
+      ? (el.closest('[data-step-point]') as HTMLElement | null)
+      : null;
   };
   const xFromClient = (clientX: number, plotLeft: number) =>
     Math.min(c.state.width, Math.max(0, clientX - plotLeft));
@@ -657,6 +816,7 @@ export function attachChartPointer(c: TimelineContext): void {
     if (!plot) return;
     const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
     if (!svg) return;
+    hideStepTooltip(c);
     chart.removeAttribute('data-hover');
     chart.removeAttribute('data-pinned-hover');
     const r = svg.getBoundingClientRect();
@@ -694,6 +854,7 @@ export function attachChartPointer(c: TimelineContext): void {
     const e = ev as PointerEvent;
     if (!c.state.model || !c.state.view) return;
     if (down !== null && downShift && panOrigin) {
+      hideStepTooltip(c);
       const dx = e.clientX - downClientX;
       if (Math.abs(dx) > 2) {
         const span = panOrigin[1] - panOrigin[0];
@@ -703,6 +864,7 @@ export function attachChartPointer(c: TimelineContext): void {
       return;
     }
     if (down !== null) {
+      hideStepTooltip(c);
       const x = xFromClient(e.clientX, downPlotLeft);
       if (!downShift && Math.abs(x - down) > 4 && activeSvg) {
         if (!sel) sel = s('rect', { class: 'selection', y: 0, height: activeHeight }, activeSvg);
@@ -713,9 +875,20 @@ export function attachChartPointer(c: TimelineContext): void {
     }
     const plot = plotOf(e.target);
     if (!plot) {
+      hideStepTooltip(c);
       chart.removeAttribute('data-hover');
       chart.removeAttribute('data-pinned-hover');
       return;
+    }
+    const pointStepEl = pointStepOf(e.target);
+    const pointStep = pointStepEl
+      ? (stepOf(c, Number(pointStepEl.dataset['step'] ?? pointStepEl.getAttribute('data-step'))) ??
+        null)
+      : null;
+    if (pointStep) {
+      showStepTooltip(c, pointStep, pointStepEl);
+    } else {
+      hideStepTooltip(c);
     }
     const svg = typeof plot.querySelector === 'function' ? plot.querySelector('svg') : null;
     if (!svg) return;
@@ -744,8 +917,26 @@ export function attachChartPointer(c: TimelineContext): void {
   });
 
   chart.addEventListener('pointerleave', () => {
+    hideStepTooltip(c);
     chart.removeAttribute('data-hover');
     chart.removeAttribute('data-pinned-hover');
+  });
+
+  chart.addEventListener('focusin', (ev) => {
+    const pointStepEl = pointStepOf(ev.target);
+    if (!pointStepEl) {
+      hideStepTooltip(c);
+      return;
+    }
+    const step = stepOf(
+      c,
+      Number(pointStepEl.dataset['step'] ?? pointStepEl.getAttribute('data-step')),
+    );
+    if (step) showStepTooltip(c, step, pointStepEl);
+  });
+
+  chart.addEventListener('focusout', () => {
+    hideStepTooltip(c);
   });
 
   chart.addEventListener('pointerup', (ev) => {
@@ -936,6 +1127,7 @@ export function attachControls(c: TimelineContext): void {
     const e = ev as KeyboardEvent;
     if (!c.state.model || !c.state.view) return;
     if (e.key === 'Escape') {
+      hideStepTooltip(c);
       if (c.state.pinned || c.state.refCursor !== null) {
         e.preventDefault();
         c.state.pinned = false;

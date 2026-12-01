@@ -157,6 +157,7 @@ def build_recording_payload(
     peers: dict,
     recording: Recording,
     ended_sim_ms: int | None,
+    directory: str | None = None,
 ) -> dict:
     enums = {
         (peer, name): entry["enum"]
@@ -164,7 +165,7 @@ def build_recording_payload(
         for name, entry in p.index.items()
         if entry.get("enum")
     }
-    return {"recording": recording.to_json(run_id, file, state, enums, ended_sim_ms)}
+    return {"recording": recording.to_json(run_id, file, state, enums, ended_sim_ms, directory=directory)}
 
 
 def no_timeline_refusal(run_id: str, kept: int) -> Refused:

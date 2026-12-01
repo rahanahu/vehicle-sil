@@ -1,3 +1,4 @@
+import { compareText, fmtNum } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { KNOWN, compareTarget, isNum, isObject, knows } from './types.ts';
@@ -9,6 +10,8 @@ import type {
   RawStep,
   RawVariable,
   ResolvedComparison,
+  ScalarValue,
+  ValueAtResult,
   VariableModel,
   WatchBand,
 } from './types.ts';
@@ -67,8 +70,8 @@ export function rhsSampleSegments(
   return segs;
 }
 
-type NumericIntersection = Omit<NumericBandSlice, 'from' | 'to'>;
-type DiscreteIntersection = Omit<DiscreteBandSlice, 'from' | 'to'>;
+type NumericIntersection = Omit<NumericBandSlice, 'from' | 'to' | 'atEnd'>;
+type DiscreteIntersection = Omit<DiscreteBandSlice, 'from' | 'to' | 'atEnd'>;
 
 /** Intersection of resolved numeric comparisons on a slice, or null when empty. */
 export function intersectNumeric(
@@ -274,6 +277,7 @@ export function resolveBandSlices(
   for (const [a, b] of intervals) {
     const resolved: ResolvedComparison[] = [];
     let missing = false;
+    let atEnd = true;
     for (const src of sources) {
       let val: number | boolean | null | undefined;
       if (!src.segs) {
@@ -287,6 +291,7 @@ export function resolveBandSlices(
           missing = true;
           break;
         }
+        if (b !== to || !seg.atEnd) atEnd = false;
         val = seg.value;
       }
       resolved.push({
@@ -298,10 +303,14 @@ export function resolveBandSlices(
     if (missing) continue;
     const body = discrete ? intersectDiscrete(resolved, info) : intersectNumeric(resolved, info);
     if (!body) continue;
-    const slice: BandSlice = { from: a, to: b, ...body };
+    const slice: BandSlice = { from: a, to: b, atEnd, ...body };
     const prev = slices[slices.length - 1];
-    if (prev && sameSlice(prev, slice)) prev.to = slice.to;
-    else slices.push(slice);
+    if (prev && sameSlice(prev, slice)) {
+      prev.to = slice.to;
+      prev.atEnd = slice.atEnd;
+    } else {
+      slices.push(slice);
+    }
   }
   return slices;
 }
@@ -402,4 +411,116 @@ export function watchBands(
     });
   });
   return { bands, notes };
+}
+
+const TIME_EPS = 1e-6;
+
+/** Finds the resolved slice of a band active at virtual time `at`, if any. */
+export function activeBandSlice(band: WatchBand, at: number): BandSlice | null {
+  const slices = Array.isArray(band.slices) ? band.slices : [];
+  if (!slices.length) return null;
+  for (let i = slices.length - 1; i >= 0; i--) {
+    const sl = slices[i];
+    if (sl.from === sl.to && Math.abs(sl.from - at) <= TIME_EPS) return sl;
+  }
+  for (const sl of slices) {
+    if (sl.from <= at + TIME_EPS && at < sl.to) return sl;
+  }
+  if (Math.abs(at - band.to) <= TIME_EPS) {
+    for (let i = slices.length - 1; i >= 0; i--) {
+      const sl = slices[i];
+      if (sl.atEnd !== false && sl.from - TIME_EPS <= at && at <= sl.to + TIME_EPS) return sl;
+    }
+  }
+  return null;
+}
+
+/** Evaluates whether a scalar sampled value satisfies a resolved band slice. */
+export function sliceMatchesValue(slice: BandSlice, value: ScalarValue): boolean {
+  if (value === null || value === undefined) return false;
+  if (slice.discrete) {
+    if (slice.value !== null && value !== slice.value) return false;
+    return !slice.excluded.includes(value);
+  }
+  if (!isNum(value)) return false;
+  if (slice.lo !== -Infinity && (slice.loOpen ? value <= slice.lo : value < slice.lo)) return false;
+  if (slice.hi !== Infinity && (slice.hiOpen ? value >= slice.hi : value > slice.hi)) return false;
+  return !slice.excluded.includes(value);
+}
+
+/** Signed violation offset of a numeric value outside a numeric slice's bounds, or null if none. */
+export function numericSliceDelta(slice: NumericBandSlice, value: ScalarValue): number | null {
+  if (!isNum(value)) return null;
+  if (slice.hi !== Infinity && (slice.hiOpen ? value >= slice.hi : value > slice.hi)) {
+    const d = value - slice.hi;
+    return d === 0 ? null : d;
+  }
+  if (slice.lo !== -Infinity && (slice.loOpen ? value <= slice.lo : value < slice.lo)) {
+    const d = value - slice.lo;
+    return d === 0 ? null : d;
+  }
+  return null;
+}
+
+export interface ExpectedReadout {
+  text: string;
+  status: 'ok' | 'bad' | 'neutral';
+}
+
+/**
+ * Computes a concise expected-vs-actual readout for a variable at virtual time `at`.
+ * Returns null when no watch band covers `at`.
+ */
+export function expectedAt(
+  v: VariableModel,
+  at: number,
+  actual: ValueAtResult | null,
+  tr: Translator = t,
+): ExpectedReadout | null {
+  const active = v.bands.filter((b) => at >= b.from - TIME_EPS && at <= b.to + TIME_EPS);
+  if (!active.length) return null;
+  const parts: string[] = [];
+  let status: 'ok' | 'bad' | 'neutral' = 'ok';
+  const elevate = (next: 'ok' | 'bad' | 'neutral') => {
+    if (next === 'bad' || (next === 'neutral' && status === 'ok')) status = next;
+  };
+  const hasActual = Boolean(
+    actual && !actual.missing && actual.value !== undefined && actual.value !== null,
+  );
+  for (const b of active) {
+    const sl = activeBandSlice(b, at);
+    const expected =
+      b.dynamic && sl ? compareText(sl.resolved, v.info, tr) : compareText(b.compare, v.info, tr);
+    if (!expected) continue;
+    if (!sl || !hasActual) {
+      if (b.failed && Math.abs(at - b.to) <= TIME_EPS) {
+        elevate('bad');
+        parts.push(tr('readout.expectNg', { expected, delta: '' }));
+      } else {
+        elevate('neutral');
+        parts.push(tr('readout.expectPending', { expected }));
+      }
+      continue;
+    }
+    const ok = sliceMatchesValue(sl, actual?.value);
+    if (ok) {
+      parts.push(tr('readout.expectOk', { expected }));
+    } else if (b.mode === 'once' && !b.failed) {
+      elevate('neutral');
+      parts.push(tr('readout.expectPending', { expected }));
+    } else {
+      elevate('bad');
+      let delta = '';
+      if (!sl.discrete) {
+        const d = numericSliceDelta(sl, actual?.value);
+        if (d !== null) {
+          const rounded = Number(d.toPrecision(6));
+          delta = `${rounded > 0 ? '+' : ''}${fmtNum(rounded)}`;
+        }
+      }
+      parts.push(tr('readout.expectNg', { expected, delta }));
+    }
+  }
+  if (!parts.length) return null;
+  return { text: parts.join(' · '), status };
 }

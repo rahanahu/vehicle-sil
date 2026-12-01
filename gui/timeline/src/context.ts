@@ -10,6 +10,7 @@ import type {
 export interface ReadoutBinding {
   el: HTMLElement;
   hoverValue: HTMLElement;
+  hoverExpect: HTMLElement;
   v: VariableModel;
 }
 

@@ -28,6 +28,7 @@ from .contracts import (
 from .dashboard import SUFFIX as DASHBOARD_SUFFIX
 from .launcher import InvalidRequest
 from .paths import MARKER, MARKER_BYTES, MAX_DEPTH, SUFFIXES, ConfigFile, ConfigRoot, PathRejected
+from .project import PROJECT_FILE, load_project
 from .refusal import Refused
 from .scenarios import DIRECTORY as SCENARIO_DIRECTORY
 
@@ -92,6 +93,31 @@ def existing_file(root: ConfigRoot, relative: object) -> ConfigFile:
     return config
 
 
+def _resolved_root_relatives(root: ConfigRoot, relative: str) -> set[str]:
+    """Lowercased root-relative paths for `relative`: its lexical spelling, its resolved target when present
+    (or dangling within root), and `(parent.resolve(strict=True) / leaf)` when its parent exists (covering
+    files not yet created under a symlinked directory)."""
+    rel_parts = relative.split("/")
+    names = {relative.lower()}
+    target = root.root / Path(*rel_parts)
+    for strict in (True, False):
+        try:
+            resolved = target.resolve(strict=strict)
+        except (OSError, RuntimeError, ValueError):
+            resolved = None
+        if resolved is not None and resolved.is_relative_to(root.root):
+            names.add(resolved.relative_to(root.root).as_posix().lower())
+    try:
+        resolved_parent = target.parent.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        resolved_parent = None
+    if resolved_parent is not None and resolved_parent.is_dir() and resolved_parent.is_relative_to(root.root):
+        parent_plus_leaf = resolved_parent / target.name
+        if parent_plus_leaf.is_relative_to(root.root):
+            names.add(parent_plus_leaf.relative_to(root.root).as_posix().lower())
+    return names
+
+
 def check_place(root: ConfigRoot, parts: list[str], real: Path) -> None:
     """The file that the screen names with parts, and that is real (its links followed), is where GET api/configs
     would list a configuration file: under the root, through no linked directory (the listing does not follow them; a
@@ -120,11 +146,31 @@ def check_place(root: ConfigRoot, parts: list[str], real: Path) -> None:
     if any(n.lower().endswith(DASHBOARD_SUFFIX) for n in (parts[-1], real.name)):
         raise PathRejected("not-a-configuration", f"{name!r} is the name of a dashboard file (*{DASHBOARD_SUFFIX}), "
                                                   "not of a configuration file: choose another name")
+    real_rel = "/".join(inside)
+    candidates = {name.lower(), real_rel.lower()}
+    if candidates & _resolved_root_relatives(root, PROJECT_FILE):
+        raise PathRejected("not-a-configuration", f"{name!r} is the project configuration file ({PROJECT_FILE}), "
+                                                  "not a simulation configuration file: choose another name")
     parents = [p.lower() for p in (parts[-2] if len(parts) > 1 else "", inside[-2] if len(inside) > 1 else "")]
     if SCENARIO_DIRECTORY in parents:
         raise PathRejected("not-a-configuration", f"{name!r} is in a directory named {SCENARIO_DIRECTORY}, where the "
                                                   "scenario files of the configuration next to it are: choose "
                                                   "another directory")
+    project = load_project(root)
+    if project is not None:
+        if project.dashboard is not None and (candidates & _resolved_root_relatives(root, project.dashboard)):
+            raise PathRejected("not-a-configuration", f"{name!r} is the dashboard file configured in {PROJECT_FILE}, "
+                                                      "not a simulation configuration file: choose another name")
+        if project.scenarios is not None:
+            parent_dirs = {
+                "/".join(parts[:-1]).lower(),
+                "/".join(inside[:-1]).lower(),
+            }
+            for sc_dir in project.scenarios:
+                if sc_dir.lower() in parent_dirs:
+                    raise PathRejected("not-a-configuration",
+                                       f"{name!r} is in the scenario directory {sc_dir!r} configured in "
+                                       f"{PROJECT_FILE}: choose another directory")
 
 
 def _exists(relative: str) -> Refused:
