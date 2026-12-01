@@ -179,6 +179,7 @@ export function viewOf(bound: BoundVariable, track: Track, launcher: Control): V
         } as Reason)
       : null;
   return {
+    info: bound.info ?? null,
     value: bound.reading?.value ?? null,
     text: textOf(bound),
     unit: bound.info?.unit ?? '',
