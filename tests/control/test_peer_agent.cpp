@@ -8,12 +8,14 @@
 
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/peer/peer.hpp"
+#include "vehicle_sil/step/real_time_clock.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -547,4 +549,140 @@ TEST_CASE(control_peer_agent_monitoring_names_a_renamed_network_as_the_simulatio
             "the variable, or set PeerOptions::monitor = false; the monitoring outputs of the network \"J1939_CAN\" have "
             "its name in the simulation, \"VehicleCAN\" (network_names, --map-network))"));
     }
+}
+
+namespace {
+
+class TestRealTimeCanPort final : public can::Port
+{
+public:
+    [[nodiscard]] can::TimeDomain time_domain() const noexcept override { return can::TimeDomain::RealTime; }
+    std::size_t release_before(SimTime now, can::FrameSink sink) override
+    {
+        std::deque<can::TimedFrame> ready;
+        {
+            const std::lock_guard lock(mutex_);
+            while (!inbox_.empty() && inbox_.front().time < now)
+            {
+                ready.push_back(inbox_.front());
+                inbox_.pop_front();
+            }
+        }
+        for (const auto& f : ready)
+        {
+            sink(f);
+        }
+        return ready.size();
+    }
+    can::SendResult send(const can::TimedFrame&) override { return can::SendResult::Accepted; }
+    void set_wakeup(can::Wakeup wakeup) override
+    {
+        const std::lock_guard lock(mutex_);
+        wakeup_ = std::move(wakeup);
+    }
+    void push(const can::TimedFrame& frame)
+    {
+        const std::lock_guard lock(mutex_);
+        inbox_.push_back(frame);
+        if (wakeup_)
+        {
+            wakeup_(frame.time);
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::deque<can::TimedFrame> inbox_;
+    can::Wakeup wakeup_;
+};
+
+} // namespace
+
+TEST_CASE(control_peer_real_time_receive_handler_log_stamps_current_step_on_step_zero_and_later)
+{
+    InProcessRegistry registry;
+    vehicle_sil::step::ManualRealTimeClock clock(at(50ms));
+    PeerOptions o;
+    o.participant = "RealTimeLog";
+    o.registry_uri = registry.uri;
+    o.virtual_time = std::nullopt;
+    o.real_time_clock = &clock;
+    o.max_idle = 50ms;
+    o.monitor = false;
+
+    std::mutex step_mutex;
+    std::condition_variable step_cv;
+    int steps = 0;
+    int param = 0;
+    int mode = 0;
+
+    Peer peer(o);
+    peer.input("rx.param", &param, {.parameter = true});
+    peer.input("rx.mode", &mode);
+    auto port = std::make_unique<TestRealTimeCanPort>();
+    TestRealTimeCanPort& fake = *port;
+    auto& node = peer.j1939("XL1", std::move(port)).add_node({0x30});
+    node.on_message(kPgnEngine, [&](const j1939::Message& m) {
+        peer.log(EventLevel::Info, "rx:" + std::to_string(m.data[0]) + ":param=" + std::to_string(param)
+                                       + ":mode=" + std::to_string(mode));
+    });
+    peer.on_step([&](SimTime) {
+        peer.log(EventLevel::Info, "step:param=" + std::to_string(param) + ":mode=" + std::to_string(mode));
+        {
+            const std::lock_guard lock(step_mutex);
+            ++steps;
+        }
+        step_cv.notify_all();
+    });
+
+    // Log before first step must stamp SimTime{} (0 ms), even though the real-time clock starts at 50 ms.
+    peer.log(EventLevel::Info, "before_start");
+
+    // Step 0 parameter write and step 1 timed write, both queued before start().
+    auto& agent = peer.agent();
+    CHECK(agent.submit(Command{1, {{"rx.param", std::int64_t{7}}}, std::nullopt}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{2, {{"rx.mode", std::int64_t{1}}}, at(80ms)}).status == SubmitStatus::Queued);
+
+    // Push frame 0 (stamped 40 ms < 50 ms) before start() so it is handled in step 0 at 50 ms.
+    can::Frame frame0{};
+    frame0.id = j1939::Identifier{6, kPgnEngine, 0xFF, 0x10}.encode();
+    frame0.format = can::IdFormat::Extended;
+    frame0.length = 1;
+    frame0.data[0] = 1;
+    fake.push(can::TimedFrame{at(40ms), frame0});
+
+    peer.start();
+    {
+        std::unique_lock lock(step_mutex);
+        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return steps >= 1; }));
+    }
+
+    // Advance clock to 80 ms (< 50 ms + max_idle 50 ms = 100 ms, so driver stays asleep), then push frame 1 to trigger step 1 at 80 ms.
+    clock.advance_to(at(80ms));
+    can::Frame frame1 = frame0;
+    frame1.data[0] = 2;
+    fake.push(can::TimedFrame{at(70ms), frame1});
+    {
+        std::unique_lock lock(step_mutex);
+        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return steps >= 2; }));
+    }
+
+    peer.stop();
+    CHECK(!peer.failed());
+
+    std::vector<Event> events;
+    agent.drain_events(events);
+    const std::vector<std::pair<std::int64_t, std::string>> expected{
+        {0, "before_start"},
+        {50, "rx:1:param=0:mode=0"},
+        {50, "step:param=7:mode=0"},
+        {80, "rx:2:param=7:mode=0"},
+        {80, "step:param=7:mode=1"},
+    };
+    std::vector<std::pair<std::int64_t, std::string>> actual;
+    for (const auto& e : events)
+    {
+        actual.emplace_back(ms(e.time), e.text);
+    }
+    CHECK(actual == expected);
 }

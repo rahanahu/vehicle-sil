@@ -165,6 +165,12 @@ void Host::run_posted()
     }
 }
 
+void Host::set_before_step(Application hook)
+{
+    require_not_started("set_before_step()");
+    before_step_ = std::move(hook);
+}
+
 void Host::set_application(Application application)
 {
     require_not_started("set_application()");
@@ -241,6 +247,14 @@ void Host::step(SimTime now)
 
 void Host::run_step(SimTime now)
 {
+    if (before_step_)
+    {
+        before_step_(now);
+        if (failed_)
+        {
+            throw std::logic_error("vehicle_sil::step::Host: the host failed during the step: " + error_);
+        }
+    }
     for (Member* member : members_)
     {
         member->begin(now);

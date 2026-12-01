@@ -431,6 +431,11 @@ void Agent::push_result(CommandResult result)
     static_cast<void>(results_.try_push(result));
 }
 
+void Agent::set_log_time(SimTime now) noexcept
+{
+    log_time_ = now;
+}
+
 void Agent::on_step_begin(SimTime now)
 {
     // The profiling trace (docs/internals/trace.md): the commands applied in this step.
@@ -506,10 +511,12 @@ void Agent::on_step_begin(SimTime now)
             std::swap(a, b);
         }
     }
-    // Advance last_step_ before invoking variable setters so Agent::log() called inside a setter
-    // (e.g. ecu.connected bus disconnect/reconnect) stamps the step in which the write takes effect.
+    // Advance last_step_ and log_time_ before invoking variable setters so Agent::log() called
+    // inside a setter (e.g. ecu.connected bus disconnect/reconnect) stamps the step in which the
+    // write takes effect, even when on_step_begin() is driven directly without set_log_time().
     // Parameter-write rejection still checks stepped_ (true only from the second step onward).
     last_step_ = now;
+    log_time_ = now;
     traceBegin.set_arg(due_.size());
     for (auto& due : due_)
     {
@@ -636,7 +643,7 @@ void Agent::set_step_sink(StepSink sink)
 
 void Agent::log(EventLevel level, std::string text)
 {
-    Event event{last_step_.value_or(SimTime{}), level, std::move(text)};
+    Event event{log_time_.value_or(SimTime{}), level, std::move(text)};
     if (!events_.try_push(event))
     {
         stats_.events_dropped.fetch_add(1, std::memory_order_relaxed);

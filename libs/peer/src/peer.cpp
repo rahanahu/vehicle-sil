@@ -214,6 +214,7 @@ Peer::Peer(PeerOptions options) :
         }
     }
     runtime_ = std::make_unique<ParticipantRuntime>(std::move(runtimeOptions));
+    host_.set_before_step([this](SimTime now) { agent_.set_log_time(now); });
     host_.set_application([this](SimTime now) { run_application(now); });
     agent_.connection().set_on_reconnect([this] {
         for (const auto& c : channels_)

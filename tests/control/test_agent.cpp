@@ -436,6 +436,62 @@ TEST_CASE(control_agent_setter_log_stamps_current_step_time)
     CHECK(events[0].text == "disconnected");
 }
 
+TEST_CASE(control_agent_set_log_time_updates_event_timestamp_without_affecting_step_state)
+{
+    Agent agent;
+    int value = 0;
+    int param = 1;
+    agent.input(
+        "var.value",
+        [&] { return value; },
+        [&](int v) {
+            value = v;
+            agent.log(EventLevel::Info, "setter=" + std::to_string(v));
+        });
+    agent.input("var.param", &param, {.parameter = true});
+
+    // Before the first step: log() still stamps SimTime{}.
+    agent.log(EventLevel::Info, "pre_step");
+
+    // Step 0 at non-zero time (10 ms): set_log_time() updates log() timestamp before on_step_begin(),
+    // without blocking step-0 parameter writes or breaking monotonic time checks.
+    CHECK(agent.submit(Command{1, {{"var.param", std::int64_t{7}}}, std::nullopt}).status == SubmitStatus::Queued);
+    agent.set_log_time(at(10ms));
+    agent.log(EventLevel::Info, "rx_step0");
+    agent.on_step_begin(at(10ms));
+    agent.on_step_end(at(10ms));
+    CHECK_EQ(param, 7);
+
+    // Parameter writes after the first step are still rejected.
+    CHECK(agent.submit(Command{2, {{"var.param", std::int64_t{9}}}, std::nullopt}).status == SubmitStatus::Invalid);
+
+    // Step 1 at 20 ms: set_log_time(20 ms) before on_step_begin(20 ms) stamps 20 ms for early logs,
+    // while last_step_ stays at 10 ms so LatePolicy::Reject rejects at(10 ms) and accepts at(20 ms).
+    CHECK(agent.submit(Command{3, {{"var.value", std::int64_t{11}}}, at(10ms), LatePolicy::Reject}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{4, {{"var.value", std::int64_t{22}}}, at(20ms), LatePolicy::Reject}).status == SubmitStatus::Queued);
+    agent.set_log_time(at(20ms));
+    agent.log(EventLevel::Info, "rx_step1");
+    agent.on_step_begin(at(20ms));
+    agent.on_step_end(at(20ms));
+    CHECK_EQ(value, 22);
+
+    // Monotonic time check on on_step_begin() still holds.
+    CHECK(throws<std::logic_error>([&] { agent.on_step_begin(at(20ms)); }));
+
+    std::vector<CommandResult> results;
+    CHECK_EQ(agent.drain_results(results), std::size_t{3});
+    CHECK(results[0].seq == 1 && results[0].status == CommandStatus::Applied);
+    CHECK(results[1].seq == 3 && results[1].status == CommandStatus::Late && results[1].late);
+    CHECK(results[2].seq == 4 && results[2].status == CommandStatus::Applied && !results[2].late);
+
+    std::vector<Event> events;
+    CHECK_EQ(agent.drain_events(events), std::size_t{4});
+    CHECK(events[0].time == SimTime{} && events[0].text == "pre_step");
+    CHECK(events[1].time == at(10ms) && events[1].text == "rx_step0");
+    CHECK(events[2].time == at(20ms) && events[2].text == "rx_step1");
+    CHECK(events[3].time == at(20ms) && events[3].text == "setter=22");
+}
+
 TEST_CASE(control_agent_finish_cancels_what_is_waiting)
 {
     Fixture f;
