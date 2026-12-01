@@ -58,6 +58,18 @@
       "source": "CAN モニター",
       "target": "CAN monitor"
     },
+    "1927383423126438235": {
+      "source": "表示形式",
+      "target": "View"
+    },
+    "5188771873074309708": {
+      "source": "時系列 Trace",
+      "target": "Trace"
+    },
+    "4746827441564585416": {
+      "source": "ID 別最新値",
+      "target": "Latest Values"
+    },
     "4278090766447423236": {
       "source": "表示モード",
       "target": "Display mode"
@@ -234,6 +246,14 @@
       "source": "{$INTERPOLATION} 件のフレーム",
       "target": "{$INTERPOLATION} frames"
     },
+    "7363274810556756162": {
+      "source": "{$INTERPOLATION} 件の ID 中 {$INTERPOLATION_1} 件を表示（{$INTERPOLATION_2} フレームから集計）",
+      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} IDs (from {$INTERPOLATION_2} frames)"
+    },
+    "208626910806043834": {
+      "source": "{$INTERPOLATION} 件の ID（{$INTERPOLATION_1} フレームから集計）",
+      "target": "{$INTERPOLATION} IDs (from {$INTERPOLATION_1} frames)"
+    },
     "3972575990637072908": {
       "source": "最新 {$INTERPOLATION} 件を描画中（古い {$INTERPOLATION_1} 件を省略）",
       "target": "Rendering latest {$INTERPOLATION} frames ({$INTERPOLATION_1} earlier omitted)"
@@ -249,6 +269,10 @@
     "2380662066263994604": {
       "source": "{$INTERPOLATION} 件中 0 件を表示しています。",
       "target": "Showing 0 of {$INTERPOLATION} frames."
+    },
+    "2987574215417161637": {
+      "source": " {$INTERPOLATION} 件の ID 中 0 件を表示しています。 ",
+      "target": " Showing 0 of {$INTERPOLATION} IDs. "
     },
     "3167354855492950557": {
       "source": " Raw CAN モードへ切替 ",
@@ -286,6 +310,26 @@
       "source": "Pri",
       "target": "Pri"
     },
+    "9086587758008185665": {
+      "source": "最新データ",
+      "target": "Latest Data"
+    },
+    "7177924031556344888": {
+      "source": "回数",
+      "target": "Count"
+    },
+    "1801167976028840257": {
+      "source": "間隔 (ms)",
+      "target": "Interval (ms)"
+    },
+    "2043460232336184689": {
+      "source": "最終時刻 (ms)",
+      "target": "Last Time (ms)"
+    },
+    "9084130244021564389": {
+      "source": "状態",
+      "target": "Status"
+    },
     "8971356358667486271": {
       "source": "フレーム詳細",
       "target": "Frame details"
@@ -309,6 +353,30 @@
     "9069485500448783485": {
       "source": "データ (ASCII)",
       "target": "Data (ASCII)"
+    },
+    "6894173525181353381": {
+      "source": "最新値サマリー",
+      "target": "Latest value summary"
+    },
+    "7537078485897644324": {
+      "source": "前回データ (Hex)",
+      "target": "Previous Data (Hex)"
+    },
+    "1574608506135372493": {
+      "source": "変化バイト数",
+      "target": "Changed bytes"
+    },
+    "2484403595692361011": {
+      "source": "DLC 変化",
+      "target": "DLC changed"
+    },
+    "6341216751178960065": {
+      "source": "受信回数",
+      "target": "RX count"
+    },
+    "8466136002396510028": {
+      "source": "直近間隔 (ms)",
+      "target": "Last interval (ms)"
     },
     "2214833567533238854": {
       "source": "SAE J1939 解釈（29-bit ID）",
@@ -386,9 +454,25 @@
       "source": "実行終了",
       "target": "Ended"
     },
+    "2537045269850338035": {
+      "source": "ID 別最新 CAN 値一覧",
+      "target": "Per-ID latest CAN values table"
+    },
     "5615140625976570843": {
       "source": "CAN トレース一覧",
       "target": "CAN trace table"
+    },
+    "1456901357536647888": {
+      "source": "変化あり",
+      "target": "Changed"
+    },
+    "4868286916650066327": {
+      "source": "停滞",
+      "target": "Stale"
+    },
+    "3543400303505679840": {
+      "source": "更新中",
+      "target": "Active"
     },
     "4046957617045845893": {
       "source": "0xFF (グローバル)",
@@ -1897,10 +1981,6 @@
     "2760833478187716678": {
       "source": "手順",
       "target": "Step"
-    },
-    "9084130244021564389": {
-      "source": "状態",
-      "target": "Status"
     },
     "3426857070569930858": {
       "source": "表示",
