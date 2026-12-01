@@ -42,6 +42,7 @@ from .protocol import (
 
 if TYPE_CHECKING:
     from .client import Control
+    from .timeline import Timeline
 
 _MAX_BAD_LINES = 64
 _MAX_FINDING_DETAIL_CHARS = 500
@@ -261,6 +262,7 @@ class RunHandle:
         self.result: Optional[dict] = None
         self.status: Optional[dict] = None
         self.launcher_ends: Optional[bool] = None
+        self._timeline_path: Optional[str] = None
 
     @property
     def id(self) -> str:
@@ -328,6 +330,34 @@ class RunHandle:
         from .client import Control
 
         return Control(addr, run=self._id, **options)
+
+    def timeline(self) -> "Timeline":
+        """Load the recorded `Timeline` for this run (requires `timeline=<path>`)."""
+        path = self._timeline_path
+        if path is None:
+            res = self.result
+            res_tl = res.get("timeline") if isinstance(res, Mapping) else None
+            if isinstance(res_tl, str) and res_tl:
+                path = (
+                    os.path.join(self._serve._cwd, res_tl)
+                    if (not os.path.isabs(res_tl) and self._serve._cwd is not None)
+                    else res_tl
+                )
+        if path is None:
+            raise ServeError(
+                f"run {self._id} has no timeline path: pass timeline=<path> to start() / Launch() to record one"
+            )
+        if not os.path.isfile(path):
+            with self._serve._changed:
+                finished = self._result_event is not None or self._serve._ended
+            if not finished:
+                raise ServeError(
+                    f"timeline file {path!r} for run {self._id} does not exist yet: call wait() for the run to finish first"
+                )
+            raise ServeError(f"timeline file {path!r} was not written by run {self._id}")
+        from .timeline import Timeline
+
+        return Timeline.load(path)
 
     def send(self, command: Mapping[str, Any]) -> None:
         """Send one stdin command targeted at this run."""
@@ -467,6 +497,7 @@ class Serve:
         command += list(arguments) + ["--", os.fspath(config)]
 
         self.command: List[str] = command
+        self._cwd: Optional[str] = os.fspath(cwd) if cwd is not None else None
         self._bad_lines: collections.deque[bytes] = collections.deque(maxlen=_MAX_BAD_LINES)
         self._keep_logs = keep_logs
         self._on_event = on_event
@@ -1032,6 +1063,12 @@ class Serve:
                     self._pending.pop(cmd_id, None)
             self._unlink_temp(temp_to_delete)
 
+        if timeline is not None:
+            raw_tl = os.fspath(timeline)
+            if not os.path.isabs(raw_tl) and self._cwd is not None:
+                run_handle._timeline_path = os.path.join(self._cwd, raw_tl)
+            else:
+                run_handle._timeline_path = raw_tl
         return run_handle
 
     def close_input(self) -> None:

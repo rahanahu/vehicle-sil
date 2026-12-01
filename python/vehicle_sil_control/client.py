@@ -6,9 +6,9 @@ import dataclasses
 import math
 import sys
 import threading
-from time import monotonic as _monotonic
+from time import monotonic as _monotonic, sleep as _sleep
 import warnings
-from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Union
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 import grpc
 
@@ -25,21 +25,10 @@ from .grpc_helpers import (
     trailing_reason,
 )
 from .protocol import REASON_RUN_REQUIRED
+from .sim_time import NS_PER_MS, SimTime, ms, ns, require_sim_time, s
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
-
-NS_PER_MS = 1_000_000
-
-
-def ms(value: float) -> int:
-    """Milliseconds of simulation time, in nanoseconds."""
-    return int(round(value * NS_PER_MS))
-
-
-def s(value: float) -> int:
-    """Seconds of simulation time, in nanoseconds."""
-    return int(round(value * 1_000_000_000))
 
 
 class ControlWarning(UserWarning):
@@ -72,6 +61,67 @@ class ControlError(Exception):
         super().__init__(f"{code.name}: {message}")
         self.code = code
         self.reason = reason
+
+
+_WRITE_STATUS_HINTS: Dict[str, str] = {
+    "late": (
+        "hint: simulation time already passed `at`; while paused, omit `at` (for the next step), "
+        "pass `at=now + ms(...)`, or pass `late='apply_next'`"
+    ),
+    "invalid": (
+        "hint: check variable name, type, bounds, or writability (output variables cannot be written; "
+        "inspect schema via `check_config()` or `c.peer(name).schema`)"
+    ),
+    "rejected": (
+        "hint: the ECU rejected the write (e.g., parameter written after step 0 or setter threw); "
+        "write parameters while paused before the first step"
+    ),
+    "disconnected": "hint: the target peer disconnected before applying the write",
+    "unknown": "hint: the target peer is no longer tracked by the server",
+    "cancelled": "hint: the write was cancelled before it could be applied (for example, the simulation ended)",
+    "busy": "hint: the target peer's write queue was full; retry after advancing simulation time",
+    "sent": (
+        "hint: the peer has not acknowledged the write yet; verify the peer is connected and responsive"
+    ),
+    "queued": (
+        "hint: the write is queued but has not been applied yet; advance simulation time "
+        "(e.g. `c.sim.step_and_wait(...)`) or use `c.write_and_apply(..., step=...)`"
+    ),
+}
+
+
+class WriteError(ControlError):
+    """One or more target peers failed to apply (or queue) a write operation.
+
+    Attributes:
+        operation: The `Operation` returned by the server.
+        failed: Non-empty list of failing `Target` results (`peer`, `status`, `reason`).
+    """
+
+    def __init__(
+        self,
+        operation: "Operation",
+        failed: Sequence["Target"],
+        message: Optional[str] = None,
+    ) -> None:
+        self.operation = operation
+        self.failed: List[Target] = list(failed)
+        reason = self.failed[0].status if self.failed else ""
+        if message is None:
+            parts = [
+                f"{t.peer}: {t.status}" + (f" ({t.reason})" if t.reason else "")
+                for t in self.failed
+            ]
+            summary = f"write operation {operation.seq} failed: " + "; ".join(parts)
+            hints: List[str] = []
+            seen_hints: set[str] = set()
+            for t in self.failed:
+                hint = _WRITE_STATUS_HINTS.get(t.status)
+                if hint and hint not in seen_hints:
+                    seen_hints.add(hint)
+                    hints.append(hint)
+            message = "\n".join([summary, *hints]) if hints else summary
+        super().__init__(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
 
 
 def _error(e: grpc.RpcError, *, run: Optional[str] = None) -> ControlError:
@@ -139,7 +189,7 @@ class Target:
     (with `late="reject"`) the write."""
     peer: str
     status: str
-    applied_at: Optional[int] = None  # ns
+    applied_at: Optional[SimTime] = None
     late: bool = False
     reason: str = ""
     # how many writes took effect, from the first (None: not known, e.g. still queued)
@@ -156,17 +206,37 @@ class Operation:
     done: bool
 
     def target(self, peer: str) -> Target:
-        """Return the `Target` result for `peer` (raises `StopIteration` if absent)."""
-        return next(t for t in self.targets if t.peer == peer)
+        """Return the `Target` result for `peer` (raises `KeyError(peer)` if absent)."""
+        for t in self.targets:
+            if t.peer == peer:
+                return t
+        raise KeyError(peer)
+
+    @property
+    def ok(self) -> bool:
+        """Whether the operation finished and every target reached `"applied"`."""
+        return self.done and all(t.status == "applied" for t in self.targets)
+
+    def failed_targets(self, *, allow_queued: bool = False) -> List[Target]:
+        """Return targets whose status is not acceptable (`"applied"`, or also `"queued"` when `allow_queued=True`)."""
+        ok_statuses = ("applied", "queued") if allow_queued else ("applied",)
+        return [t for t in self.targets if t.status not in ok_statuses]
+
+    def raise_for_status(self, *, allow_queued: bool = False) -> "Operation":
+        """Raise `WriteError` if any target failed (or has not applied yet unless `allow_queued=True`). Returns `self`."""
+        failed = self.failed_targets(allow_queued=allow_queued)
+        if failed:
+            raise WriteError(self, failed)
+        return self
 
 
 @dataclasses.dataclass(frozen=True)
 class TimeState:
     """Current state of the simulation clock."""
     available: bool
-    now: int  # ns
+    now: SimTime
     paused: bool
-    pause_target: Optional[int]
+    pause_target: Optional[SimTime]
     speed: Optional[float]
     running: bool  # started and not ended
     ended: bool = False  # ran and is over (running is False before the start too)
@@ -189,7 +259,7 @@ class Values:
     """One sample of a peer's variable values."""
     peer: str
     incarnation: str
-    time: int  # ns: the start of the ECU step at whose end the values were read
+    time: SimTime  # the start of the ECU step at whose end the values were read
     sequence: int
     values: Dict[str, Number]
     _enums: Mapping[str, Mapping[int, str]] = dataclasses.field(default_factory=dict, repr=False, compare=False)
@@ -234,9 +304,20 @@ class Snapshot:
 class EventInfo:
     """An event logged by a peer (such as `Ecu::log`)."""
     peer: str
-    time: int
+    time: SimTime
     level: str
     text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class StepUntilResult:
+    """Outcome of `Control.step_until()`: whether `predicate` matched, final simulation time, step count,
+    final `Snapshot`, and collected intermediate snapshots (when `collect=True`)."""
+    matched: bool
+    time: SimTime
+    steps: int
+    snapshot: Snapshot
+    samples: List[Snapshot] = dataclasses.field(default_factory=list)
 
 
 def _enum_lookup(schema: Sequence[Variable]) -> Dict[str, Dict[int, str]]:
@@ -266,7 +347,7 @@ def _build_values(
         if builtin or not v.builtin:
             named[v.name] = _value(x)
     enum_map = _enum_lookup(schema) if enums is None else enums
-    return Values(peer, incarnation, time_ns, sequence, named, _enums=enum_map)
+    return Values(peer, incarnation, SimTime(time_ns), sequence, named, _enums=enum_map)
 
 
 def _variable(v) -> Variable:
@@ -295,12 +376,17 @@ def _to_value(x: Number):
 
 
 def _operation(o) -> Operation:
-    targets = [Target(*proto_target_fields(t, pb)) for t in o.targets]
+    targets: List[Target] = []
+    for t in o.targets:
+        peer, status, applied_at_ns, late, reason, applied_writes, failed_write = proto_target_fields(t, pb)
+        applied_at = SimTime(applied_at_ns) if applied_at_ns is not None else None
+        targets.append(Target(peer, status, applied_at, late, reason, applied_writes, failed_write))
     return Operation(o.seq, targets, o.done)
 
 
 def _time(t) -> TimeState:
-    return TimeState(t.available, t.now_ns, t.paused, t.pause_target_ns if t.HasField("pause_target_ns") else None,
+    pause_target = SimTime(t.pause_target_ns) if t.HasField("pause_target_ns") else None
+    return TimeState(t.available, SimTime(t.now_ns), t.paused, pause_target,
                      t.speed if t.HasField("speed") else None, t.running, t.ended)
 
 
@@ -343,6 +429,25 @@ class _Details(grpc.ClientCallDetails):
         self.compression = getattr(base, "compression", None)
 
 
+def _validate_optional_timeout(timeout: Optional[float], *, name: str = "timeout") -> Optional[float]:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"{name} must be a positive number or None, got {type(timeout).__name__}")
+    if math.isnan(timeout) or math.isinf(timeout) or timeout <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _remaining_timeout(deadline: Optional[float], *, default: float, label: str) -> float:
+    if deadline is None:
+        return default
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
+    return left
+
+
 class _Simulation:
     """Time control (only when the server coordinates the simulation)."""
 
@@ -353,30 +458,51 @@ class _Simulation:
         """Return the current `TimeState` of the simulation."""
         return _time(self._c._call(self._c._stub.GetTime, pb.GetTimeRequest()))
 
-    def pause(self, at: Optional[int] = None) -> TimeState:
-        """Pause immediately (`at=None`) or schedule a pause at `at` ns (replaces any earlier
+    def pause(self, at: Optional[SimTime] = None) -> TimeState:
+        """Pause immediately (`at=None`) or schedule a pause at `at` (`SimTime`; replaces any earlier
         `pause_target`; `at` is rounded up to whole milliseconds and then up to the controller's
         time step). Does not resume from a normal post-start pause (only `--start-paused` before
-        step 0 advances when `at > 0`); use `run_until(at)` to advance to `at` and pause."""
-        request = pb.PauseRequest() if at is None else pb.PauseRequest(at_ns=at)
+        step 0 advances when `at > ms(0)`); use `run_until(at)` to advance to `at` and pause."""
+        at_t = require_sim_time(at, name="at", allow_none=True)
+        request = pb.PauseRequest() if at_t is None else pb.PauseRequest(at_ns=at_t.ns)
         return _time(self._c._call(self._c._stub.Pause, request))
 
     def resume(self) -> TimeState:
         """Resume the simulation and clear any planned `pause_target` (last call wins)."""
         return _time(self._c._call(self._c._stub.Resume, pb.ResumeRequest()))
 
-    def run_until(self, at: int) -> TimeState:
-        """Advance to `at` ns (resuming if paused before `at`) and pause there. Returns once
-        accepted (call `wait_paused()` to wait until the simulation stands still); `at` is rounded
-        up to whole milliseconds and then up to the controller's time step."""
-        return _time(self._c._call(self._c._stub.RunUntil, pb.RunUntilRequest(at_ns=at)))
+    def run_until(self, at: SimTime) -> TimeState:
+        """Advance to `at` (`SimTime`; resuming if paused before `at`) and pause there. Returns once
+        accepted (call `wait_paused()` or `run_until_and_wait()` to wait until the simulation stands
+        still); `at` is rounded up to whole milliseconds and then up to the controller's time step."""
+        at_t = require_sim_time(at, name="at")
+        assert at_t is not None
+        return _time(self._c._call(self._c._stub.RunUntil, pb.RunUntilRequest(at_ns=at_t.ns)))
 
-    def step(self, duration: int) -> TimeState:
-        """Advance by `duration` ns from the current paused time and pause again (valid only while
-        paused; raises ControlError FAILED_PRECONDITION otherwise). Returns once accepted (call
-        `wait_paused()` to wait until paused); the stop time is rounded up to whole milliseconds
-        and then up to the controller's time step."""
-        return _time(self._c._call(self._c._stub.Step, pb.StepRequest(duration_ns=duration)))
+    def run_until_and_wait(self, at: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Advance to `at` (`SimTime`), wait until paused, and return the settled `TimeState`."""
+        at_t = require_sim_time(at, name="at")
+        assert at_t is not None
+        wait_timeout = _validate_optional_timeout(timeout)
+        self.run_until(at_t)
+        return self.wait_paused(timeout=30.0 if wait_timeout is None else wait_timeout)
+
+    def step(self, duration: SimTime) -> TimeState:
+        """Advance by `duration` (`SimTime`) from the current paused time and pause again (valid only
+        while paused; raises ControlError FAILED_PRECONDITION otherwise). Returns once accepted (call
+        `wait_paused()` or `step_and_wait()` to wait until paused); the stop time is rounded up to
+        whole milliseconds and then up to the controller's time step."""
+        dur = require_sim_time(duration, name="duration")
+        assert dur is not None
+        return _time(self._c._call(self._c._stub.Step, pb.StepRequest(duration_ns=dur.ns)))
+
+    def step_and_wait(self, duration: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Advance by `duration` (`SimTime`), wait until paused, and return the settled `TimeState`."""
+        dur = require_sim_time(duration, name="duration")
+        assert dur is not None
+        wait_timeout = _validate_optional_timeout(timeout)
+        self.step(dur)
+        return self.wait_paused(timeout=30.0 if wait_timeout is None else wait_timeout)
 
     def set_speed(self, speed: Optional[float]) -> TimeState:
         """Set simulation speed (simulation seconds per wall-clock second; `None` for max speed)."""
@@ -385,7 +511,8 @@ class _Simulation:
 
     def wait_paused(self, timeout: float = 30.0) -> TimeState:
         """Wait up to `timeout` wall-clock seconds until the simulation pauses, returning its `TimeState`."""
-        return _time(self._c._call(self._c._stub.WaitPaused, pb.WaitPausedRequest(timeout_ms=int(timeout * 1000)),
+        timeout_ms = max(1, int(timeout * 1000)) if timeout > 0 else 0
+        return _time(self._c._call(self._c._stub.WaitPaused, pb.WaitPausedRequest(timeout_ms=timeout_ms),
                                    timeout=timeout + 5))
 
     def stop(self, reason: str = "") -> TimeState:
@@ -587,23 +714,180 @@ class Control:
                                            schema, v.snapshot.values, builtin=builtin, enums=enums)
         return Snapshot(_time(reply.time), values, reply.consistent)
 
-    def write(self, writes: Mapping[str, Mapping[str, WriteValue]], at: Optional[int] = None, late: str = "reject") -> int:
+    def write(
+        self,
+        writes: Mapping[str, Mapping[str, WriteValue]],
+        at: Optional[SimTime] = None,
+        late: str = "reject",
+    ) -> int:
         """Writes {peer: {variable: value}}; returns the operation's sequence number.
 
         Enum variables accept either their integer value or item name (`str`); the server resolves
         item names against the target incarnation's schema.
-        `at` is a simulation time in ns (None: the next step; after a pause set `at > sim.time().now`
+        `at` is a `SimTime` (None: the next step; after a pause set `at > sim.time().now`
         except in the `--start-paused` pre-start hold). `late` decides what happens if `at` has
         already passed when a peer receives the write: `"reject"` (default) leaves the variable
         unchanged with `Target.status == "late"`, while `"apply_next"` applies it in the next step
         with `Target.status == "applied"` and `Target.late == True`."""
+        at_t = require_sim_time(at, name="at", allow_none=True)
         request = pb.WriteRequest(late=pb.LATE_POLICY_APPLY_NEXT if late == "apply_next" else pb.LATE_POLICY_REJECT)
-        if at is not None:
-            request.at_ns = at
+        if at_t is not None:
+            request.at_ns = at_t.ns
         for peer, variables in writes.items():
             for name, value in variables.items():
                 add_proto_peer_write(request, peer, name, value, pb)
         return self._call(self._stub.Write, request).seq
+
+    def write_and_apply(
+        self,
+        writes: Mapping[str, Mapping[str, WriteValue]],
+        *,
+        at: Optional[SimTime] = None,
+        step: Optional[SimTime] = None,
+        late: str = "reject",
+        timeout: Optional[float] = None,
+    ) -> Operation:
+        """Write variables, optionally advance simulation time by `step`, wait until applied, and raise `WriteError` on failure.
+
+        When `step` is provided (for paused stepping workflows):
+        1. Sends the write and waits until `until="queued"`.
+        2. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
+           instead of hanging until timeout.
+        3. Calls `sim.step_and_wait(step)` to advance simulation time.
+        4. Waits until `until="done"` and calls `raise_for_status()`.
+
+        When `step` is `None`: sends the write, waits until `until="done"`, and calls `raise_for_status()`.
+        """
+        at_t = require_sim_time(at, name="at", allow_none=True)
+        step_t = require_sim_time(step, name="step", allow_none=True)
+        budget = _validate_optional_timeout(timeout)
+        deadline = (_monotonic() + budget) if budget is not None else None
+
+        seq = self.write(writes, at=at_t, late=late)
+        if step_t is not None:
+            queued = self.wait(
+                seq,
+                until="queued",
+                timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+            )
+            queued.raise_for_status(allow_queued=True)
+            self.sim.step_and_wait(
+                step_t,
+                timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+            )
+        done = self.wait(
+            seq,
+            until="done",
+            timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+        )
+        return done.raise_for_status()
+
+    def step_until(
+        self,
+        predicate: Callable[[Snapshot], object],
+        *,
+        step: SimTime,
+        max_duration: SimTime,
+        peers: Sequence[str] = (),
+        builtin: bool = True,
+        collect: bool = False,
+        timeout: Optional[float] = None,
+    ) -> StepUntilResult:
+        """Step a paused simulation deterministically until `predicate(snapshot)` becomes truthy or `max_duration` elapses.
+
+        Takes an initial `snapshot(peers=peers, builtin=builtin)` and checks `predicate(snap)` before
+        stepping (`steps == 0`). Then repeats `sim.step_and_wait(delta)` (clamping the final step so
+        elapsed simulation time does not exceed `max_duration`) followed by `snapshot(...)` until
+        `predicate(snap)` is truthy or `elapsed >= max_duration`. Because `snapshot()` runs after
+        `step_and_wait()` pauses the simulation, every step before `snap.time.now` is reflected in
+        `snap.values` (`snap.consistent` is `True`).
+        """
+        if not callable(predicate):
+            raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
+        step_t = require_sim_time(step, name="step")
+        assert step_t is not None
+        if step_t <= SimTime(0):
+            raise ValueError(f"step must be positive, got {step_t}")
+        max_t = require_sim_time(max_duration, name="max_duration")
+        assert max_t is not None
+        if max_t < SimTime(0):
+            raise ValueError(f"max_duration must be non-negative, got {max_t}")
+        if isinstance(peers, (str, bytes)):
+            raise TypeError("peers is a sequence of names, not one name: pass [name]")
+        if not isinstance(collect, bool):
+            raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
+        budget = _validate_optional_timeout(timeout)
+        deadline = (_monotonic() + budget) if budget is not None else None
+
+        snap = self.snapshot(peers=peers, builtin=builtin)
+        start_time = snap.time.now
+        samples: List[Snapshot] = [snap] if collect else []
+        if predicate(snap):
+            return StepUntilResult(matched=True, time=snap.time.now, steps=0, snapshot=snap, samples=samples)
+
+        steps = 0
+        stepped_budget = SimTime(0)
+        while True:
+            elapsed = (snap.time.now - start_time) if snap.time.available else stepped_budget
+            if elapsed < stepped_budget:
+                elapsed = stepped_budget
+            if elapsed >= max_t:
+                break
+            remaining = max_t - elapsed
+            delta = step_t if step_t <= remaining else remaining
+            wait_t = _remaining_timeout(deadline, default=30.0, label="step_until")
+            state = self.sim.step_and_wait(delta, timeout=wait_t)
+            steps += 1
+            stepped_budget = stepped_budget + delta
+            snap = self._snapshot_settled(
+                peers=peers,
+                builtin=builtin,
+                target_now=state.now if state.available else None,
+                deadline=deadline,
+            )
+            if collect:
+                samples.append(snap)
+            if predicate(snap):
+                return StepUntilResult(matched=True, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+
+        return StepUntilResult(matched=False, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+
+    def _snapshot_settled(
+        self,
+        *,
+        peers: Sequence[str],
+        builtin: bool,
+        target_now: Optional[SimTime],
+        deadline: Optional[float],
+    ) -> Snapshot:
+        """Read a snapshot after pausing, allowing a brief bounded window for samples stamped at `target_now` to arrive."""
+        snap = self.snapshot(peers=peers, builtin=builtin)
+        if target_now is None or not (snap.time.available and snap.time.paused):
+            return snap
+        expected_peers = list(peers) if peers else list(snap.values)
+        if not expected_peers:
+            return snap
+
+        def _all_fresh(s_obj: Snapshot) -> bool:
+            if s_obj.time.now < target_now:
+                return False
+            for p in expected_peers:
+                v = s_obj.values.get(p)
+                if v is None or v.time < target_now:
+                    return False
+            return True
+
+        if _all_fresh(snap):
+            return snap
+        settle_until = _monotonic() + 0.01
+        if deadline is not None:
+            settle_until = min(settle_until, deadline)
+        while _monotonic() < settle_until:
+            _sleep(0.001)
+            snap = self.snapshot(peers=peers, builtin=builtin)
+            if _all_fresh(snap) or not snap.time.paused:
+                break
+        return snap
 
     def operation(self, seq: int) -> Operation:
         """Return the current `Operation` state for write sequence number `seq`."""
@@ -619,7 +903,8 @@ class Control:
         `until="done"` (default) waits until every target reaches a final `Target.status`
         ("applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown");
         `until="queued"` waits until no target is still "sent"."""
-        request = pb.WaitOperationRequest(seq=seq, timeout_ms=int(timeout * 1000),
+        timeout_ms = max(1, int(timeout * 1000)) if timeout > 0 else 0
+        request = pb.WaitOperationRequest(seq=seq, timeout_ms=timeout_ms,
                                           until=pb.WAIT_FOR_QUEUED if until == "queued" else pb.WAIT_FOR_DONE)
         return _operation(self._call(self._stub.WaitOperation, request, timeout=timeout + 5))
 
@@ -670,7 +955,7 @@ class Control:
                                         u.values.snapshot.sequence, schema, u.values.snapshot.values, enums=enums)
                 elif kind == "event":
                     e = u.event.event
-                    yield EventInfo(u.event.peer, e.time_ns, _enum_name(pb.EventLevel, e.level, "EVENT_LEVEL_"),
+                    yield EventInfo(u.event.peer, SimTime(e.time_ns), _enum_name(pb.EventLevel, e.level, "EVENT_LEVEL_"),
                                     e.text)
                 elif kind == "operation":
                     yield _operation(u.operation)

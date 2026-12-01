@@ -556,7 +556,7 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 |---|---|
 | Python のバージョン | 3.11 以上です。 |
 | バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。ビルド済みのツールでは、`Control` に要るパッケージの版を `<tools>/python/requirements-control.txt` が固定しています。 |
-| 標準ライブラリのみと gRPC | `Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`Timeline`、`TimelineError`、`decode_j1939_id`、`diff_timelines`、および CLI の `timeline` / `--help` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`run.control()` と gRPC を使う CLI コマンドは実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
+| 標準ライブラリのみと gRPC | `SimTime`、`ms`、`ns`、`s`、`check_config`、`CheckResult`、`Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`Timeline`、`TimelineError`、`decode_j1939_id`、`diff_timelines`、および CLI の `timeline` / `--help` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`launch.control()`、`run.control()`、`WriteError`、`StepUntilResult` と gRPC を使う CLI コマンドは実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
 | `.venv` の外・`uv sync` なしの場合 | `python -m vehicle_sil_control.generate` やスクリプトを実行する前に `export PYTHONPATH=$PWD/python` を設定し、`pip install grpcio grpcio-tools protobuf` でインストールします。 |
 | uv を使わない場合（MSYS2 UCRT64） | `export PYTHONPATH=$PWD/python` を設定し、`pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools` でインストールします。 |
 
@@ -585,7 +585,10 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 
 | メンバー | 内容 |
 |---|---|
+| `id` | ランチャーが付けた不透明な実行 ID です（`RunHandle.id` と対称です）。 |
 | `address` | Control Server のアドレスです（イベント `control_server` を待って返します）。 |
+| `control(**options)` | `Control(launch.address, run=launch.id, **options)` を返します。`run=...` を渡すと `TypeError` になります。 |
+| `timeline()` | この実行の `Timeline` を読み込んで返します（`timeline=<path>` 指定が必要。未指定または未生成時は `LaunchError`）。 |
 | `pid`、`participant_pids` | ランチャーの子プロセスの PID（`int`）と、これまで読んだ Events v4 の `participant`/`started` イベントから起動済み participant 名を PID に写す `dict[str, int]` です。 |
 | `events` | 読んだイベントの dict の一覧です（`bad_lines` は不正な標準出力行、`stderr_text` は `stderr=subprocess.PIPE` 時の標準エラー出力）。 |
 | `result` | 結果です。 |
@@ -598,7 +601,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 
 ランチャーが結果を出力せずに終わったときと、待つイベントが来ないまま実行が終わったときは、`LaunchError` です（メッセージに、結果、エラーの指摘とその `detail`（`--describe` の標準エラーなど、上限 500 文字）、結果なしの異常終了時にはコマンド・終了コード・標準エラー末尾を含みます）。
 
-自分でランチャーを起動するときは、`control_address(lines)` が、イベントの行（文字列か dict）から最初の `control_server` の `address` を返します。
+自分でランチャーを起動するときは、`control_address(lines)` が、イベントの行（文字列か dict）から最初の `control_server` の `address` を返します。実行前に設定・シナリオを検証して `--describe` 由来の変数一覧を調べるには、`check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=False, strict=None, file_only=False, timeout=30.0)`（標準ライブラリのみ、`vehicle_sil_launch check --json` に厳密委譲）を使います。`CheckResult(ok, result, findings, participants, networks, scenario, raw)` と `.variables(participant=None, writable=None, include_builtin=False)` を返します。
 
 ### 1 つのランチャーで順に実行する（`Serve`、`RunHandle`）
 
@@ -641,6 +644,7 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `start_event`、`result_event`、`events`、`participant_pids`、`result`、`status`、`launcher_ends` | `run_start` イベント、終了後の `result` イベント、この実行のイベント一覧、この実行の `participant`/`started` イベントから participant 名を PID に写す `dict[str, int]`、`result` の dict と内包された確定済み `status`（`ExecutionStatus`）、この実行でランチャーが終わるかどうかです。 |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | この実行のイベントから、キーの値が合う最初のイベントを待ちます。 |
 | `control(**options)` | `Control(run.address, run=run.id, **options)` を返します。`run=...` を渡すと `TypeError` になります。 |
+| `timeline()` | この実行の `Timeline` を読み込んで返します（`timeline=<path>` 指定が必要。未指定または未生成時は `ServeError`）。 |
 | `send(command)` | この実行宛ての標準入力コマンド（`"run": run.id`）を送ります。 |
 | `stop(force=None, *, id=None)` | この実行の `stop` を送ります（`False` で順序どおり、`True` で強制、`None` で既定の順序どおり）。 |
 | `wait(timeout=120.0)` | この実行の Events v4 `result` イベントを待ち、内側の `result` dict を返します（`result_event` がイベント全体を保持し、確定済みの `status` を内包して別個の `idle` イベントはありません）。 |
@@ -662,14 +666,20 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
     seq = c.write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
     c.wait(seq, until="queued")         # 全員が受け取ってから進める（at が止まっている時刻より後なので、遅すぎる書き込みが起きない）
     c.sim.run_until(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)   # 100 ms（ns で）
+    print(c.wait(seq).target("Engine").applied_at)   # SimTime(100 ms)
     print(c.values("Engine").values["engine.speed"])
     for update in c.watch(peers=["Body"]):           # Peer、Values、EventInfo、Operation
         print(update)
         break
 ```
 
-時刻は、仮想時間のナノ秒です（`ms()`、`s()` で作ります）。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control` / `Control.sim` の全仮想時刻引数（`step`、`step_and_wait`、`run_until`、`run_until_and_wait`、`pause`、`write`、`write_and_apply`、`step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+
+高レベルなステップ・書き込みヘルパーを使うと、2 往復の定型記述を省き、失敗した書き込みを即時に検出できます。
+
+- `c.sim.step_and_wait(duration, *, timeout=None)` と `c.sim.run_until_and_wait(at, *, timeout=None)` は `step()`/`run_until()` と `wait_paused()` を 1 呼出にまとめ、停止後の `TimeState` を返します。
+- `c.write_and_apply(writes, *, at=None, step=None, late="reject", timeout=None)` は書き込みを送り、失敗した宛先があればヒント付きの `WriteError`（`ControlError` のサブクラス、`operation` と `failed` を保持）を送出します。一時停止中に `step` を指定した場合、`until="queued"` の直後に `raise_for_status(allow_queued=True)` で `invalid`/`late`/`rejected` を即時検出してタイムアウト待ちを防いだうえで `sim.step_and_wait(step)`、`wait(until="done")`、`raise_for_status()` を実行します。
+- `Operation.target(peer)` は未存在時に `KeyError(peer)` を送出し、`Operation.ok`、`Operation.failed_targets(allow_queued=False)`、`Operation.raise_for_status(allow_queued=False)` で書き込み結果を検証できます。
 
 `c.wait(seq, until="done", timeout=30.0)` は、操作 `seq` を最大 `timeout` 秒（実時間）待ち（gRPC の `WaitOperation`）、その操作を返します。
 
@@ -853,38 +863,28 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 
 ### 仮想時間で条件を待つ
 
-値が条件を満たしたところで、毎回同じ仮想時刻に止めるには、ステップで進め、止まった時刻ごとに `snapshot()` で読みます。速度を決めて `watch()` で見張り、`pause()` で止めるやり方では、止まる時刻は一時停止が届いたときにシミュレーションがどこにいるかで決まり、コンピューターによって変わります。
+値が条件を満たしたところで、毎回同じ仮想時刻に止めるには、`c.step_until(predicate, *, step, max_duration, peers=(), builtin=True, collect=False, timeout=None)` を使います（またはステップで進め、止まった時刻ごとに `snapshot()` で読みます）。速度を決めて `watch()` で見張り、`pause()` で止めるやり方では、止まる時刻は一時停止が届いたときにシミュレーションがどこにいるかで決まり、コンピューターによって変わります。
 
 ```python
-import time
+from vehicle_sil_control import ms, s
 
-from vehicle_sil_control import ms
-
-
-def step_and_read(c, peer, duration):
-    """Advances by `duration`, then returns the paused time and the values of `peer` from its step at that time."""
-    c.sim.step(duration)
-    now = c.sim.wait_paused().now
-    while True:
-        values = c.snapshot([peer]).values.get(peer)
-        if values is not None and values.time >= now:   # the peer's step at `now` has sent its values
-            return now, values
-        time.sleep(0.001)                                # wall clock only: virtual time stands still
-
-
-c.sim.wait_paused()                                      # started with start_paused=True: stands at 0
-while True:
-    now, values = step_and_read(c, "Engine", ms(10))
-    if values.values["engine.speed"] >= 1000:
-        break
-print(f"engine.speed {values.values['engine.speed']} rpm at {now / 1e6:g} ms")   # the same in every run
+c.sim.wait_paused()  # start_paused=True で起動: 0 ms で待機
+res = c.step_until(
+    lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
+    step=ms(10),
+    max_duration=s(2),
+    peers=["Engine"],
+    collect=True,
+)
+if res.matched:
+    print(f"engine.speed {res.snapshot.values['Engine'].values['engine.speed']} rpm at {res.time}")
 ```
 
 | ルール | 内容 |
 |---|---|
-| 内側のループの理由 | 止まった時刻ちょうどに始まるステップの値は、シミュレーションが止まっている間に届きます。`wait_paused()` が返った後のこともあります（上の保証）。`Values.time` が `now` に達するまで待つと、どの実行でも同じサンプルで判定できます。 |
-| ステップの長さ | Peer のステップと `sample_period`（既定は 10 ms）の倍数にし、Peer がサンプルを取る時刻から始めます。そうでないと、Peer は `now` でサンプルを取らず、内側のループが終わりません。 |
-| 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。条件にかかる時間より後の `stop_at_ms` を実行に渡すか、ループの回数に上限を付けます。 |
+| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各 `step_and_wait()` 後に `predicate` を評価し、真になるか `elapsed >= max_duration` まで進めます（最後のステップは `max_duration` を超えないよう切り詰めます）。 |
+| サンプルの鮮度 | 各 `step_and_wait()` の後、停止時刻ちょうどのサンプル（`Values.time >= now`）が到着するのを短時間だけ待ってから `predicate` を呼びます。決定的整合のため、`step` は Peer のステップおよび `sample_period`（既定 10 ms）の倍数を選んでください。 |
+| 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
 
 ### タイムラインをオフラインで解析する（`Timeline`）
 

@@ -15,5 +15,5 @@ with Launch(launcher, config, start_paused=True) as launch:
         c.sim.step(ms(500))                                   # run 500 ms, then pause again
         now = c.sim.wait_paused().now
         values = c.values("Engine").values                    # the values the ECU sent last
-        print(f"at {now / 1e6:g} ms: engine.throttle = {values['engine.throttle']}, "
+        print(f"at {now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
               f"engine.speed = {values['engine.speed']}")

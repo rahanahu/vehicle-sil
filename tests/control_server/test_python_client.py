@@ -23,8 +23,26 @@ import time
 import unittest
 import warnings
 
-from vehicle_sil_control import (Control, ControlError, ControlWarning, EventInfo, Launch, Operation, Peer,
-                                 SimulationState, Values, ms)
+from vehicle_sil_control import (
+    CheckResult,
+    Control,
+    ControlError,
+    ControlWarning,
+    EventInfo,
+    Launch,
+    Operation,
+    Peer,
+    SimTime,
+    SimulationState,
+    StepUntilResult,
+    Target,
+    Values,
+    WriteError,
+    check_config,
+    ms,
+    ns,
+    s,
+)
 
 _COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
 if _COMMON_DIR not in sys.path:
@@ -72,6 +90,7 @@ class LaunchedTest(unittest.TestCase):
         config.write_text("vehicle_sil_simulation: 2\nnetworks:\n  - name: J1939_CAN\n    kind: can\n"
                           f"participants:\n  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
                           f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n")
+        cls.config = config
         cls.launch = Launch(os.environ["VEHICLE_SIL_LAUNCH_EXE"], config, start_paused=True, stop_at_ms=600000)
         cls.addClassCleanup(cls.launch.close)
         cls.address = cls.launch.address
@@ -89,7 +108,7 @@ class LaunchedTest(unittest.TestCase):
         # It stands still before its first step, with both agents connected.
         t = c.sim.wait_paused(60)
         self.assertTrue(t.available and t.paused and not t.running)
-        self.assertEqual(t.now, 0)
+        self.assertEqual(t.now, ms(0))
         peers = {p.participant: p for p in c.peers()}
         self.assertEqual(set(peers), {"Engine", "Dashboard"})
         self.assertTrue(all(p.connected for p in peers.values()))
@@ -301,6 +320,101 @@ class LaunchedTest(unittest.TestCase):
                 c.peers()
             self.assertEqual(caught, [])
 
+    def test_e_code_mode_helpers_and_check_config(self):
+        # check_config delegates to the real C++ vehicle_sil_launch check --json.
+        checked = check_config(os.environ["VEHICLE_SIL_LAUNCH_EXE"], self.config)
+        self.assertIsInstance(checked, CheckResult)
+        self.assertTrue(checked.ok, checked.findings)
+        self.assertEqual(checked.result, "passed")
+        self.assertEqual({p["name"] for p in checked.participants}, {"Engine", "Dashboard"})
+        self.assertEqual([n["name"] for n in checked.networks], ["J1939_CAN"])
+        self.assertIsNone(checked.scenario)
+
+        writable_engine = checked.variables(participant="Engine", writable=True)
+        self.assertEqual([v["name"] for v in writable_engine], ["engine.throttle"])
+        self.assertEqual([v["participant"] for v in writable_engine], ["Engine"])
+        all_engine_with_builtin = checked.variables(participant="Engine", include_builtin=True)
+        self.assertIn("ecu.connected", {v["name"] for v in all_engine_with_builtin})
+        self.assertIn("engine.speed", {v["name"] for v in all_engine_with_builtin})
+
+        checked_file_only = check_config(os.environ["VEHICLE_SIL_LAUNCH_EXE"], self.config, file_only=True)
+        self.assertTrue(checked_file_only.ok)
+        self.assertEqual(checked_file_only.variables(), [])
+
+        # Launch.id and Launch.control() symmetry with RunHandle.
+        self.assertTrue(self.launch.id)
+        with self.launch.control() as bound:
+            self.assertEqual(bound.run, self.launch.id)
+
+            # step_and_wait & run_until_and_wait return settled paused TimeState with SimTime.
+            t0 = bound.sim.time()
+            t1 = bound.sim.step_and_wait(ms(20))
+            self.assertTrue(t1.paused)
+            self.assertEqual(t1.now, t0.now + ms(20))
+            target_t = t1.now + ms(20)
+            t2 = bound.sim.run_until_and_wait(target_t)
+            self.assertTrue(t2.paused)
+            self.assertEqual(t2.now, target_t)
+
+            # write_and_apply succeeds while paused with step=SimTime.
+            op = bound.write_and_apply({"Engine": {"engine.throttle": 60.0}}, step=ms(20))
+            self.assertTrue(op.ok)
+            self.assertEqual(op.failed_targets(), [])
+            eng_target = op.target("Engine")
+            self.assertIsInstance(eng_target.applied_at, SimTime)
+            self.assertEqual(bound.values("Engine").values["engine.throttle"], 60.0)
+
+            # Operation.target(missing) raises KeyError (not StopIteration).
+            with self.assertRaises(KeyError):
+                op.target("NoSuchPeer")
+
+            # write_and_apply fails fast on invalid output write (does not hang 30 s).
+            wall_start = time.monotonic()
+            with self.assertRaises(WriteError) as bad_ctx:
+                bound.write_and_apply({"Engine": {"engine.speed": 1234}}, step=ms(20))
+            self.assertLess(time.monotonic() - wall_start, scaled(5.0))
+            self.assertIsInstance(bad_ctx.exception, ControlError)
+            self.assertEqual(bad_ctx.exception.reason, "invalid")
+            self.assertEqual(bad_ctx.exception.failed[0].peer, "Engine")
+            self.assertEqual(bad_ctx.exception.failed[0].status, "invalid")
+
+            # write_and_apply on a past timestamp raises WriteError with `late` hint.
+            with self.assertRaises(WriteError) as late_ctx:
+                bound.write_and_apply({"Engine": {"engine.throttle": 10.0}}, at=ms(0), step=ms(20))
+            self.assertEqual(late_ctx.exception.reason, "late")
+            self.assertIn("now + ms(", str(late_ctx.exception))
+
+            # step_until matches deterministically and collects snapshots.
+            bound.write_and_apply({"Engine": {"engine.throttle": 90.0}}, step=ms(10))
+            res = bound.step_until(
+                lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 2000,
+                step=ms(20),
+                max_duration=s(2),
+                peers=["Engine"],
+                collect=True,
+            )
+            self.assertIsInstance(res, StepUntilResult)
+            self.assertTrue(res.matched)
+            self.assertGreater(res.steps, 0)
+            self.assertTrue(res.snapshot.consistent)
+            self.assertEqual(res.time, res.snapshot.time.now)
+            self.assertEqual(len(res.samples), res.steps + 1)
+            self.assertGreaterEqual(res.snapshot.values["Engine"].values["engine.speed"], 2000)
+
+            # step_until stops at max_duration without matching when predicate stays False.
+            before = bound.sim.time().now
+            unmatched = bound.step_until(
+                lambda snap: False,
+                step=ms(15),
+                max_duration=ms(35),
+                peers=["Engine"],
+                collect=True,
+            )
+            self.assertFalse(unmatched.matched)
+            self.assertEqual(unmatched.steps, 3)  # 15 + 15 + 5 ms
+            self.assertEqual(unmatched.time, before + ms(35))
+            self.assertEqual(len(unmatched.samples), 4)
+
 
 class ConversionTest(unittest.TestCase):
     """What the client makes of the server's messages, without a server."""
@@ -354,10 +468,12 @@ class ConversionTest(unittest.TestCase):
         self.assertIsNone(unlisted.text("cabin.lamp"))
 
     def test_public_client_methods_have_docstrings(self):
-        from vehicle_sil_control import client
+        from vehicle_sil_control import check, client, launcher, serve, sim_time
 
         for cls in (
             Control,
+            client.ControlError,
+            client.WriteError,
             client._Simulation,
             client.Variable,
             client.Peer,
@@ -368,6 +484,12 @@ class ConversionTest(unittest.TestCase):
             client.Values,
             client.Snapshot,
             client.EventInfo,
+            client.StepUntilResult,
+            sim_time.SimTime,
+            check.CheckResult,
+            launcher.Launch,
+            serve.Serve,
+            serve.RunHandle,
         ):
             self.assertTrue(cls.__doc__, f"{cls.__name__} missing class docstring")
             for name, member in vars(cls).items():
@@ -719,7 +841,7 @@ def mock_values_server(
         virtual_time=True,
     )
     snap_pb = pb.Snapshot(
-        time_ns=ms(100),
+        time_ns=ms(100).ns,
         sequence=5,
         values=[pb.Value(b=True), pb.Value(d=1.5), pb.Value(i=3), pb.Value(i=1800), pb.Value(i=1)],
     )
@@ -746,7 +868,7 @@ def mock_values_server(
 
         def GetSnapshot(self, request, context):
             return pb.GetSnapshotReply(
-                time=pb.TimeState(available=True, now_ns=ms(100), paused=True, running=True),
+                time=pb.TimeState(available=True, now_ns=ms(100).ns, paused=True, running=True),
                 values=[pb.PeerValues(peer="Engine", incarnation="inc-1", snapshot=snap_pb)],
                 consistent=True,
             )
@@ -961,6 +1083,69 @@ class ClientSdkUnitTest(unittest.TestCase):
                 with self.assertRaises(ControlError) as ctx:
                     list(c.watch(timeout=bad))
                 self.assertEqual(ctx.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+    def test_bare_int_rejected_and_operation_helpers(self):
+        address = mock_values_server(self)
+        with Control(address) as c:
+            for call in (
+                lambda: c.sim.step(100),  # type: ignore[arg-type]
+                lambda: c.sim.step(10.5),  # type: ignore[arg-type]
+                lambda: c.sim.step(True),  # type: ignore[arg-type]
+                lambda: c.sim.step_and_wait(100),  # type: ignore[arg-type]
+                lambda: c.sim.run_until(500),  # type: ignore[arg-type]
+                lambda: c.sim.run_until_and_wait(500),  # type: ignore[arg-type]
+                lambda: c.sim.pause(100),  # type: ignore[arg-type]
+                lambda: c.write({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
+                lambda: c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
+                lambda: c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=100),  # type: ignore[arg-type]
+                lambda: c.step_until(lambda snap: True, step=10, max_duration=ms(100)),  # type: ignore[arg-type]
+                lambda: c.step_until(lambda snap: True, step=ms(10), max_duration=100),  # type: ignore[arg-type]
+            ):
+                with self.assertRaises(TypeError) as ctx:
+                    call()
+                self.assertIn("ms(500)", str(ctx.exception))
+
+            with self.assertRaises(ValueError):
+                c.step_until(lambda snap: True, step=ms(0), max_duration=ms(10))
+            with self.assertRaises(ValueError):
+                c.step_until(lambda snap: True, step=ms(10), max_duration=ms(-1))
+            with self.assertRaises(TypeError):
+                c.step_until("not-callable", step=ms(10), max_duration=ms(10))  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                c.step_until(lambda snap: True, step=ms(10), max_duration=ms(10), peers="Engine")
+
+            # step_until with immediate match does 0 steps and never calls step_and_wait.
+            immediate = c.step_until(lambda snap: snap.consistent, step=ms(10), max_duration=ms(0), collect=True)
+            self.assertTrue(immediate.matched)
+            self.assertEqual(immediate.steps, 0)
+            self.assertEqual(immediate.time, ms(100))
+            self.assertEqual(len(immediate.samples), 1)
+
+        # Operation.target KeyError, Operation.ok, failed_targets, raise_for_status, WriteError.
+        op_ok = Operation(seq=1, done=True, targets=[Target("Engine", "applied", applied_at=ms(10))])
+        self.assertTrue(op_ok.ok)
+        self.assertEqual(op_ok.failed_targets(), [])
+        self.assertIs(op_ok.raise_for_status(), op_ok)
+        with self.assertRaises(KeyError) as key_ctx:
+            op_ok.target("Missing")
+        self.assertEqual(key_ctx.exception.args, ("Missing",))
+
+        op_queued = Operation(seq=2, done=False, targets=[Target("Engine", "queued")])
+        self.assertFalse(op_queued.ok)
+        self.assertEqual(op_queued.failed_targets(allow_queued=True), [])
+        self.assertIs(op_queued.raise_for_status(allow_queued=True), op_queued)
+        with self.assertRaises(WriteError) as q_ctx:
+            op_queued.raise_for_status()
+        self.assertEqual(q_ctx.exception.reason, "queued")
+        self.assertIn("step_and_wait", str(q_ctx.exception))
+
+        op_late = Operation(seq=3, done=True, targets=[Target("Engine", "late", late=True, reason="past")])
+        self.assertFalse(op_late.ok)
+        with self.assertRaises(WriteError) as l_ctx:
+            op_late.raise_for_status(allow_queued=True)
+        self.assertIs(l_ctx.exception.operation, op_late)
+        self.assertEqual(l_ctx.exception.failed, op_late.targets)
+        self.assertIn("now + ms(", str(l_ctx.exception))
 
 
 if __name__ == "__main__":

@@ -425,7 +425,7 @@ with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launc
         c.sim.step(ms(500))                                   # run 500 ms, then pause again
         now = c.sim.wait_paused().now
         values = c.values("Cooler").values                    # the values of the last step
-        print(f"at {now / 1e6:g} ms: cooler.target = {values['cooler.target']}, "
+        print(f"at {now.ms:g} ms: cooler.target = {values['cooler.target']}, "
               f"cooler.temperature = {values['cooler.temperature']}")
 ```
 

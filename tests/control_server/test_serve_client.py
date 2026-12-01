@@ -21,7 +21,7 @@ from unittest import mock
 
 import grpc
 
-from vehicle_sil_control import Control, ControlError, Launch, Serve, ServeError, ms
+from vehicle_sil_control import Control, ControlError, Launch, LaunchError, Serve, ServeError, Timeline, ms
 
 _COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
 if _COMMON_DIR not in sys.path:
@@ -346,6 +346,56 @@ class ServeClientTest(unittest.TestCase):
             self.assertEqual(by_name["code"]["from"], "command_line")
             self.assertEqual(by_name["tag"]["value"], "50")
             self.assertEqual(by_name["tag"]["from"], "command_line")
+
+    def test_run_handle_and_launch_timeline_and_control_symmetry(self) -> None:
+        cfg = _config("serve_timeline_symmetry")
+        tl_serve = SCRATCH / "serve_run.timeline.json"
+        tl_launch = SCRATCH / "launch_run.timeline.json"
+        tl_serve.unlink(missing_ok=True)
+        tl_launch.unlink(missing_ok=True)
+
+        # 1. RunHandle.timeline(): error when timeline was not requested; loads Timeline when requested.
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(stop_at_ms=50, timeout=scaled(60.0)) as run_no_tl:
+                run_no_tl.wait(timeout=scaled(120.0))
+                with self.assertRaises(ServeError):
+                    run_no_tl.timeline()
+
+            with runner.start(
+                stop_at_ms=100,
+                record=["Engine.engine.speed", "Engine.engine.throttle"],
+                timeline=tl_serve,
+                timeout=scaled(60.0),
+            ) as run_tl:
+                res = run_tl.wait(timeout=scaled(120.0))
+                self.assertEqual(res["result"], "passed", res)
+                tl = run_tl.timeline()
+                self.assertIsInstance(tl, Timeline)
+                summary = tl.summary()
+                self.assertGreaterEqual(summary["variables"]["total"], 2)
+
+        # 2. Launch.id, Launch.control(), and Launch.timeline().
+        with Launch(
+            LAUNCH,
+            cfg,
+            start_paused=True,
+            stop_at_ms=100,
+            record=["Engine.engine.speed", "Engine.engine.throttle"],
+            timeline=tl_launch,
+        ) as launch:
+            self.assertTrue(launch.id)
+            with self.assertRaises(LaunchError):
+                launch.timeline()  # not written yet while paused/running
+            with launch.control(timeout=scaled(10.0)) as c:
+                self.assertEqual(c.run, launch.id)
+                c.sim.wait_paused(timeout=scaled(30.0))
+                c.write_and_apply({"Engine": {"engine.throttle": 45.0}}, step=ms(40))
+                c.sim.resume()
+            res_l = launch.wait(timeout=scaled(120.0))
+            self.assertEqual(res_l["result"], "passed", res_l)
+            tl_l = launch.timeline()
+            self.assertIsInstance(tl_l, Timeline)
+            self.assertGreaterEqual(tl_l.summary()["variables"]["total"], 2)
 
 
 if __name__ == "__main__":
