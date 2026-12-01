@@ -340,7 +340,6 @@ private:
     enum class Kind
     {
         Log,
-        Can,
         Other,
         State,
         Result,
