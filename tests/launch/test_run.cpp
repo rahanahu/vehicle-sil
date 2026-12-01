@@ -2200,3 +2200,137 @@ TEST_CASE(run_json_v3_unifies_top_level_timeline_and_omits_scenario_inputs_lines
     const std::string manualNoTl = format_run_json(report_of(manual));
     CHECK(manualNoTl.ends_with("  },\n  \"timeline\": null\n}\n"));
 }
+
+TEST_CASE(run_json_emits_structured_step_failure_only_on_failed_steps_and_end_detail_only_on_abnormal_end)
+{
+    // 1. Failed scenario step emits self-contained "failure" (conditions + writes); passed/not_run omit it.
+    RunOutcome o = passed_run();
+    scenario::ScenarioRun sr;
+    sr.file = "scenarios/diag.yaml";
+    sr.name = "diag";
+    sr.status = scenario::ScenarioStatus::Failed;
+    sr.over_at = SimTime{std::chrono::milliseconds(210)};
+
+    scenario::ScenarioStepRun passedStep;
+    passedStep.index = 1;
+    passedStep.line = 4;
+    passedStep.kind = scenario::StepKind::Set;
+    passedStep.text = "set Engine.engine.throttle = 50";
+    passedStep.status = scenario::StepStatus::Passed;
+    passedStep.start = SimTime{std::chrono::milliseconds(0)};
+    passedStep.at = SimTime{std::chrono::milliseconds(0)};
+    passedStep.end = SimTime{std::chrono::milliseconds(0)};
+
+    scenario::ScenarioStepRun failedCond;
+    failedCond.index = 2;
+    failedCond.line = 6;
+    failedCond.kind = scenario::StepKind::Expect;
+    failedCond.text = "expect Engine.engine.speed near Dashboard.dashboard.engine_speed (tol 5)";
+    failedCond.status = scenario::StepStatus::Failed;
+    failedCond.start = SimTime{std::chrono::milliseconds(0)};
+    failedCond.at = SimTime{std::chrono::milliseconds(200)};
+    failedCond.code = "scenario-failed";
+    failedCond.message = "mismatch";
+    scenario::StepFailure condFail;
+    scenario::StepFailedCondition fc;
+    fc.variable = "Engine.engine.speed";
+    fc.expected.push_back(scenario::StepExpectedComparison{scenario::Compare::Near, std::nullopt, "Dashboard.dashboard.engine_speed", 5.0});
+    fc.actual = 1050.0;
+    fc.sample = SimTime{std::chrono::milliseconds(200)};
+    fc.compared.push_back(scenario::StepComparedValue{"Dashboard.dashboard.engine_speed", 900.0, SimTime{std::chrono::milliseconds(200)}});
+    condFail.conditions.push_back(std::move(fc));
+    failedCond.failure = std::move(condFail);
+
+    scenario::ScenarioStepRun failedWrite;
+    failedWrite.index = 3;
+    failedWrite.line = 8;
+    failedWrite.kind = scenario::StepKind::Set;
+    failedWrite.text = "set Body.mode = 2, Body.level = 13";
+    failedWrite.status = scenario::StepStatus::Failed;
+    failedWrite.start = SimTime{std::chrono::milliseconds(210)};
+    failedWrite.at = SimTime{std::chrono::milliseconds(210)};
+    failedWrite.code = "scenario-write";
+    failedWrite.message = "rejected";
+    scenario::StepFailure writeFail;
+    writeFail.writes.push_back(scenario::StepFailedWrite{"Body.mode", SimTime{std::chrono::milliseconds(210)}, std::int64_t{2}, true, ""});
+    writeFail.writes.push_back(scenario::StepFailedWrite{"Body.level", SimTime{std::chrono::milliseconds(210)}, std::int64_t{13}, false, "out of range"});
+    failedWrite.failure = std::move(writeFail);
+
+    scenario::ScenarioStepRun notRunStep;
+    notRunStep.index = 4;
+    notRunStep.line = 10;
+    notRunStep.kind = scenario::StepKind::Expect;
+    notRunStep.text = "expect Body.level eq 13";
+    notRunStep.status = scenario::StepStatus::NotRun;
+
+    sr.steps = {passedStep, failedCond, failedWrite, notRunStep};
+    o.scenario.result = sr;
+
+    const std::string j = format_run_json(report_of(o));
+    // Passed step (before index 2) and not_run step (after index 4) have no "failure".
+    const auto idx1 = j.find("\"index\": 1,");
+    const auto idx2 = j.find("\"index\": 2,");
+    const auto idx3 = j.find("\"index\": 3,");
+    const auto idx4 = j.find("\"index\": 4,");
+    CHECK(idx1 != std::string::npos && idx2 != std::string::npos && idx3 != std::string::npos && idx4 != std::string::npos);
+    CHECK(j.substr(idx1, idx2 - idx1).find("\"failure\"") == std::string::npos);
+    CHECK(j.substr(idx4).find("\"failure\"") == std::string::npos);
+
+    const std::string step2 = j.substr(idx2, idx3 - idx2);
+    CHECK(step2.find("\"failure\": {\n") != std::string::npos);
+    CHECK(step2.find("\"variable\": \"Engine.engine.speed\",") != std::string::npos);
+    CHECK(step2.find("\"op\": \"near\",") != std::string::npos);
+    CHECK(step2.find("\"variable\": \"Dashboard.dashboard.engine_speed\",") != std::string::npos);
+    CHECK(step2.find("\"tolerance\": 5") != std::string::npos);
+    CHECK(step2.find("\"actual\": 1050,") != std::string::npos);
+    CHECK(step2.find("\"sample_ms\": 200,") != std::string::npos);
+    CHECK(step2.find("\"compared\": [") != std::string::npos);
+    CHECK(step2.find("\"writes\": []") != std::string::npos);
+
+    const std::string step3 = j.substr(idx3, idx4 - idx3);
+    CHECK(step3.find("\"failure\": {\n") != std::string::npos);
+    CHECK(step3.find("\"code\": \"scenario-write\",") != std::string::npos);
+    CHECK(step3.find("\"variable\": \"Body.mode\",") != std::string::npos);
+    CHECK(step3.find("\"applied\": true,") != std::string::npos);
+    CHECK(step3.find("\"reason\": null") != std::string::npos);
+    CHECK(step3.find("\"variable\": \"Body.level\",") != std::string::npos);
+    CHECK(step3.find("\"applied\": false,") != std::string::npos);
+    CHECK(step3.find("\"reason\": \"out of range\"") != std::string::npos);
+
+    // Normal scenario failure (no abnormal OutcomeEnd) omits top-level end_detail.
+    CHECK(j.find("\"end_detail\"") == std::string::npos);
+
+    // 2. Passing run with --timeout-ms configured (not timed out) also omits end_detail.
+    RunOutcome passingWithTimeout = passed_run();
+    passingWithTimeout.end.timeout_ms = 5000;
+    CHECK(format_run_json(report_of(passingWithTimeout)).find("\"end_detail\"") == std::string::npos);
+
+    // 3. Aborted by participant failure emits end_detail.
+    RunOutcome crashed = passed_run();
+    crashed.end.simulation = SimulationEnd::Aborted;
+    crashed.end.failed_participant = "Engine";
+    crashed.end.failure_reason = "left the simulation (state Error)";
+    crashed.participants[0] = exited(participant("Engine", 5), 1);
+    const std::string crashedJson = format_run_json(report_of(crashed));
+    CHECK(crashedJson.find(
+              "  \"end_detail\": {\n"
+              "    \"failed_participant\": \"Engine\",\n"
+              "    \"failure_reason\": \"left the simulation (state Error)\",\n"
+              "    \"timed_out\": false,\n"
+              "    \"timeout_ms\": null\n"
+              "  }\n") != std::string::npos);
+
+    // 4. Aborted by wall-clock timeout emits end_detail with timed_out and timeout_ms.
+    RunOutcome timedOut = passed_run();
+    timedOut.end.simulation = SimulationEnd::Aborted;
+    timedOut.end.timed_out = true;
+    timedOut.end.timeout_ms = 3000;
+    const std::string timedOutJson = format_run_json(report_of(timedOut));
+    CHECK(timedOutJson.find(
+              "  \"end_detail\": {\n"
+              "    \"failed_participant\": null,\n"
+              "    \"failure_reason\": null,\n"
+              "    \"timed_out\": true,\n"
+              "    \"timeout_ms\": 3000\n"
+              "  }\n") != std::string::npos);
+}

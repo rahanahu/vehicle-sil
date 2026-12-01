@@ -1247,6 +1247,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `code`、`message` | 失敗したときと、スキップしたときにあります（ほかは null）。 |
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
+| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。 |
 
 | 手順の `status` | 意味 |
 |---|---|
@@ -1303,7 +1304,26 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
         "at_ms": 200,
         "end_ms": null,
         "code": "scenario-failed",
-        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)"
+        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)",
+        "failure": {
+          "at_ms": 200,
+          "code": "scenario-failed",
+          "conditions": [
+            {
+              "variable": "Engine.engine.speed",
+              "expected": [
+                {
+                  "op": "ge",
+                  "value": 1700,
+                  "tolerance": null
+                }
+              ],
+              "actual": 1050,
+              "sample_ms": 200
+            }
+          ],
+          "writes": []
+        }
       },
       {
         "index": 3,
@@ -1323,7 +1343,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 
 ### `serve [--once]`
 
-手順が始まったとき（`status` は `running`）と、結果が決まったときに、イベント `scenario_step`（`steps[]` と同じキー）が出力されます。結果のイベントにも `scenario` があります。
+手順が始まったとき（`status` は `running`）と、結果が決まったときに、イベント `scenario_step`（`failure` を除く `steps[]` と同じキー）が出力されます。結果のイベントにも `scenario` があります。
 
 スキップする手順の `scenario_step`（`status` は `skipped`、`at_ms` は null）は 1 回で、その手順の時刻が決まったときに出力されます。実行の前からわかっているので、仮想時間がそこへ進むより前に出力されることがあります。
 

@@ -1247,6 +1247,7 @@ Static `inputs[]` and `lines[]` are in `check.scenario` (not duplicated here), a
 | `code`, `message` | Present when the step failed or was skipped (null otherwise). |
 | `expect_skipped` | Present only on a `ramp` or `wave` that ran with the `expect` beside it skipped: the reason it was skipped. |
 | `call_stack` | Present only for steps expanded from templates: list of caller frames (`file`, `line`, `name`, `params`) from outermost to immediate caller. |
+| `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons), `actual`, `sample_ms`, and optional `compared[]` (`{ "variable", "value", "sample_ms" }`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`). |
 
 | Step `status` | Meaning |
 |---|---|
@@ -1303,7 +1304,26 @@ Here is the `scenario` that `run --json` gives for the failing example of [Resul
         "at_ms": 200,
         "end_ms": null,
         "code": "scenario-failed",
-        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)"
+        "message": "not true at any time within 200 ms (from 0 ms to 200 ms): at the end Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms)",
+        "failure": {
+          "at_ms": 200,
+          "code": "scenario-failed",
+          "conditions": [
+            {
+              "variable": "Engine.engine.speed",
+              "expected": [
+                {
+                  "op": "ge",
+                  "value": 1700,
+                  "tolerance": null
+                }
+              ],
+              "actual": 1050,
+              "sample_ms": 200
+            }
+          ],
+          "writes": []
+        }
       },
       {
         "index": 3,
@@ -1323,7 +1343,7 @@ Here is the `scenario` that `run --json` gives for the failing example of [Resul
 
 ### `serve [--once]`
 
-The event `scenario_step` (with the same keys as `steps[]`) is emitted when a step starts (`status` is `running`) and when its result is decided. The result event also has `scenario`.
+The event `scenario_step` (with the same keys as `steps[]`, without `failure`) is emitted when a step starts (`status` is `running`) and when its result is decided. The result event also has `scenario`.
 
 For a step that is skipped, `scenario_step` (`status` `skipped`, `at_ms` null) is emitted once, when the time of the step is decided. Because that is known before the run, the event can come before virtual time reaches the step.
 

@@ -1159,3 +1159,162 @@ TEST_CASE(scenario_yaml_unclosed_flow_mapping_shows_uncorrupted_snippet_and_hint
     CHECK(r.findings[0].message.find("check preceding lines for an unclosed '{', '[', quote, or mismatched indentation") !=
           std::string::npos);
 }
+
+TEST_CASE(scenario_variable_did_you_mean_handles_missing_participant_prefix_and_real_candidates)
+{
+    ScenarioCatalog cat;
+    {
+        CatalogParticipant engine;
+        engine.name = "Engine";
+        engine.step = 10ms;
+        engine.variables = {
+            control::VariableInfo{"engine.throttle", control::ValueType::Real, control::Causality::Input, "%", 0.0, 100.0, {}, "", {}},
+            control::VariableInfo{"engine.speed", control::ValueType::Real, control::Causality::Output, "rpm", 0.0, 6000.0, {}, "", {}},
+            control::VariableInfo{"shared.flag", control::ValueType::Bool, control::Causality::Output, "", {}, {}, {}, "", {}},
+        };
+        cat.push_back(std::move(engine));
+    }
+    {
+        CatalogParticipant dash;
+        dash.name = "Dashboard";
+        dash.step = 5ms;
+        dash.variables = {
+            control::VariableInfo{"dashboard.engine_speed", control::ValueType::Real, control::Causality::Output, "rpm", 0.0, 6000.0, {}, "", {}},
+            control::VariableInfo{"shared.flag", control::ValueType::Bool, control::Causality::Output, "", {}, {}, {}, "", {}},
+            control::VariableInfo{"flat_var", control::ValueType::Integer, control::Causality::Input, "", 0.0, 10.0, {}, "", {}},
+        };
+        cat.push_back(std::move(dash));
+    }
+    {
+        CatalogParticipant powertrain;
+        powertrain.name = "Powertrain";
+        powertrain.step = 10ms;
+        powertrain.variables = {
+            control::VariableInfo{"motor.torque", control::ValueType::Real, control::Causality::Output, "Nm", {}, {}, {}, "", {}},
+        };
+        cat.push_back(std::move(powertrain));
+    }
+    const auto errors = [&cat](const std::string& text) { return lines(read_scenario(text, cat).findings); };
+
+    // Omitted participant prefix where variable prefix matches participant name case-insensitively:
+    // must suggest 'Engine.engine.throttle', NOT nonexistent 'Engine.throttle'.
+    check_text(errors(kHead + "  - set: { engine.throttle: 50 }\n"),
+               "E 3 scenario-variable: 'engine.throttle': the configuration has no participant 'engine' (the name ends at "
+               "the first '.'): did you mean 'Engine.engine.throttle'?\n");
+
+    // Omitted participant prefix + typo in variable name: suggests real 'Engine.engine.throttle'.
+    check_text(errors(kHead + "  - set: { engine.throttel: 50 }\n"),
+               "E 3 scenario-variable: 'engine.throttel': the configuration has no participant 'engine' (the name ends at "
+               "the first '.'): did you mean 'Engine.engine.throttle'?\n");
+
+    // Omitted participant prefix when participant name does not resemble the variable prefix at all.
+    check_text(errors(kHead + "  - expect: { motor.torque: 10 }\n"),
+               "E 3 scenario-variable: 'motor.torque': the configuration has no participant 'motor' (the name ends at "
+               "the first '.'): did you mean 'Powertrain.motor.torque'?\n");
+
+    // Omitted participant prefix matching multiple participants suggests all matching real candidates.
+    check_text(errors(kHead + "  - expect: { shared.flag: true }\n"),
+               "E 3 scenario-variable: 'shared.flag': the configuration has no participant 'shared' (the name ends at "
+               "the first '.'): did you mean one of 'Engine.shared.flag' or 'Dashboard.shared.flag'?\n");
+
+    // Case typo in participant name for a flat variable still suggests '<Participant>.<flat_var>'.
+    check_text(errors(kHead + "  - set: { dashboard.flat_var: 1 }\n"),
+               "E 3 scenario-variable: 'dashboard.flat_var': the configuration has no participant 'dashboard' (the name "
+               "ends at the first '.'): did you mean 'Dashboard.flat_var'?\n");
+
+    // Typo in participant name with a nonexistent variable must not fabricate 'Engine.totally_bogus'.
+    check_text(errors(kHead + "  - set: { Engin.totally_bogus: 1 }\n"),
+               "E 3 scenario-variable: 'Engin.totally_bogus': the configuration has no participant 'Engin' (the name ends "
+               "at the first '.'): its participants are Engine, Dashboard, Powertrain\n");
+
+    // Dotless reference matching a real flat variable suggests the qualified name.
+    check_text(errors(kHead + "  - set: { flat_var: 1 }\n"),
+               "E 3 scenario-variable: 'flat_var' is not a variable: write <participant>.<variable>: did you mean "
+               "'Dashboard.flat_var'?\n");
+}
+
+TEST_CASE(scenario_engine_populates_step_failure_without_timeline_and_clears_on_superseded)
+{
+    // Condition failure (multi-comparison + near + variable-to-variable) without a TimelineRecord.
+    {
+        const Scenario s = read(kHead +
+                                "  - set: { Body.level: 10 }\n"
+                                "  - at_ms: 20\n"
+                                "    expect:\n"
+                                "      Body.level: { ge: 50, le: 60 }\n"
+                                "      Body.body.speed: { near: { variable: Door.level }, tolerance: 2 }\n"
+                                "  - at_ms: 40\n"
+                                "    expect: { Body.level: 10 }\n");
+        World world;
+        world.tick = 10ms;
+        // No TimelineRecord passed: run() passes record = nullptr.
+        const ScenarioRun run = world.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps.size() == 3);
+        CHECK(!run.steps[0].failure.has_value());
+        CHECK(run.steps[1].status == StepStatus::Failed);
+        CHECK(run.steps[1].failure.has_value());
+        CHECK(!run.steps[2].failure.has_value());
+        if (run.steps[1].failure)
+        {
+            const StepFailure& f = *run.steps[1].failure;
+            CHECK(f.writes.empty());
+            CHECK_EQ(f.conditions.size(), std::size_t{2});
+            if (f.conditions.size() == 2)
+            {
+                const StepFailedCondition& c0 = f.conditions[0];
+                CHECK(c0.variable == "Body.level");
+                CHECK_EQ(c0.expected.size(), std::size_t{2});
+                CHECK(c0.expected[0].op == Compare::Ge && c0.expected[0].value == std::optional<control::Value>(std::int64_t{50}));
+                CHECK(c0.expected[1].op == Compare::Le && c0.expected[1].value == std::optional<control::Value>(std::int64_t{60}));
+                CHECK(c0.actual == std::optional<control::Value>(std::int64_t{10}));
+                CHECK(c0.sample == std::optional<SimTime>(SimTime{20ms}));
+                CHECK(c0.compared.empty());
+
+                const StepFailedCondition& c1 = f.conditions[1];
+                CHECK(c1.variable == "Body.body.speed");
+                CHECK_EQ(c1.expected.size(), std::size_t{1});
+                CHECK(c1.expected[0].op == Compare::Near);
+                CHECK(c1.expected[0].variable == "Door.level");
+                CHECK(c1.expected[0].tolerance == std::optional<double>(2.0));
+                CHECK(c1.actual == std::optional<control::Value>(100.0));
+                CHECK_EQ(c1.compared.size(), std::size_t{1});
+                CHECK(c1.compared[0].variable == "Door.level");
+                CHECK(c1.compared[0].value == std::optional<control::Value>(std::int64_t{0}));
+            }
+        }
+    }
+
+    // Write failure (partial apply + rejection reason) without TimelineRecord, and superseded() clearing.
+    {
+        const Scenario s = read(kHead + "  - set: { Body.gain: 4, Body.level: 13 }\n");
+        World world;
+        world.tick = 10ms;
+        const ScenarioRun r = world.run(s);
+        CHECK(r.status == ScenarioStatus::Failed);
+        CHECK(r.steps[0].status == StepStatus::Failed);
+        CHECK(r.steps[0].failure.has_value());
+        if (r.steps[0].failure)
+        {
+            const StepFailure& f = *r.steps[0].failure;
+            CHECK(f.conditions.empty());
+            CHECK_EQ(f.writes.size(), std::size_t{2});
+            if (f.writes.size() == 2)
+            {
+                CHECK(f.writes[0].variable == "Body.gain");
+                CHECK(f.writes[0].applied == std::optional<bool>(true));
+                CHECK(f.writes[0].reason.empty());
+                CHECK(f.writes[1].variable == "Body.level");
+                CHECK(f.writes[1].applied == std::optional<bool>(false));
+                CHECK(f.writes[1].reason.find("13 is not a level") != std::string::npos);
+            }
+        }
+        World supersededWorld;
+        supersededWorld.tick = 10ms;
+        supersededWorld.superseded = true;
+        const ScenarioRun sup = supersededWorld.run(s);
+        CHECK(sup.status == ScenarioStatus::Incomplete);
+        CHECK(sup.steps[0].status == StepStatus::Unfinished);
+        CHECK(!sup.steps[0].failure.has_value());
+    }
+}

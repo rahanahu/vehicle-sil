@@ -717,6 +717,38 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
     {
         w.null("timeline");
     }
+    if (report.run && (!report.run->end.failed_participant.empty() || !report.run->end.failure_reason.empty() ||
+                       report.run->end.timed_out))
+    {
+        const runner::OutcomeEnd& end = report.run->end;
+        w.begin_object("end_detail");
+        if (end.failed_participant.empty())
+        {
+            w.null("failed_participant");
+        }
+        else
+        {
+            w.string("failed_participant", end.failed_participant);
+        }
+        if (end.failure_reason.empty())
+        {
+            w.null("failure_reason");
+        }
+        else
+        {
+            w.string("failure_reason", end.failure_reason);
+        }
+        w.boolean("timed_out", end.timed_out);
+        if (end.timeout_ms)
+        {
+            w.integer("timeout_ms", *end.timeout_ms);
+        }
+        else
+        {
+            w.null("timeout_ms");
+        }
+        w.end_object();
+    }
     w.end_object();
 }
 
@@ -763,6 +795,109 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     detail::write_call_stack_json(w, "call_stack", step.call_stack);
 }
 
+namespace {
+
+void write_control_value(vehicle_sil::json::JsonWriter& w, std::string_view key, const std::optional<control::Value>& value)
+{
+    if (!value)
+    {
+        w.null(key);
+    }
+    else if (const auto* b = std::get_if<bool>(&*value))
+    {
+        w.boolean(key, *b);
+    }
+    else if (const auto* i = std::get_if<std::int64_t>(&*value))
+    {
+        w.integer(key, *i);
+    }
+    else
+    {
+        w.real(key, std::get<double>(*value));
+    }
+}
+
+void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::ScenarioStepRun& step)
+{
+    const auto time = [&w](std::string_view key, const std::optional<SimTime>& t) {
+        w.real(key, t ? std::optional<double>(static_cast<double>(to_ns(*t)) / static_cast<double>(config::detail::kNanosPerMilli)) : std::nullopt);
+    };
+    const scenario::StepFailure& failure = *step.failure;
+    w.begin_object("failure");
+    time("at_ms", step.at);
+    w.string("code", step.code);
+    w.begin_array("conditions");
+    for (const scenario::StepFailedCondition& cond : failure.conditions)
+    {
+        w.begin_object();
+        w.string("variable", cond.variable);
+        w.begin_array("expected");
+        for (const scenario::StepExpectedComparison& exp : cond.expected)
+        {
+            w.begin_object();
+            w.string("op", scenario::compare_name(exp.op));
+            if (!exp.variable.empty())
+            {
+                w.null("value");
+                w.string("variable", exp.variable);
+            }
+            else
+            {
+                write_control_value(w, "value", exp.value);
+            }
+            w.real("tolerance", exp.tolerance);
+            w.end_object();
+        }
+        w.end_array();
+        write_control_value(w, "actual", cond.actual);
+        time("sample_ms", cond.sample);
+        if (!cond.compared.empty())
+        {
+            w.begin_array("compared");
+            for (const scenario::StepComparedValue& rhs : cond.compared)
+            {
+                w.begin_object();
+                w.string("variable", rhs.variable);
+                write_control_value(w, "value", rhs.value);
+                time("sample_ms", rhs.sample);
+                w.end_object();
+            }
+            w.end_array();
+        }
+        w.end_object();
+    }
+    w.end_array();
+    w.begin_array("writes");
+    for (const scenario::StepFailedWrite& write : failure.writes)
+    {
+        w.begin_object();
+        w.string("variable", write.variable);
+        time("at_ms", write.at);
+        write_control_value(w, "value", write.value);
+        if (write.applied)
+        {
+            w.boolean("applied", *write.applied);
+        }
+        else
+        {
+            w.null("applied");
+        }
+        if (write.reason.empty())
+        {
+            w.null("reason");
+        }
+        else
+        {
+            w.string("reason", write.reason);
+        }
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+}
+
+} // namespace
+
 void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario)
 {
     w.begin_object(key);
@@ -802,6 +937,10 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     {
         w.begin_object();
         write_scenario_step_members(w, step);
+        if (step.status == scenario::StepStatus::Failed && step.failure)
+        {
+            write_step_failure_json(w, step);
+        }
         w.end_object();
     }
     w.end_array();

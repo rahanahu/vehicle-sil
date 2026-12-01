@@ -1207,6 +1207,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
 | `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
+| `end_detail` | Optional (present only on abnormal termination when a participant failed, a controller failure reason was recorded, or `--timeout-ms` expired; omitted on normal completion): `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }` (`null` for fields that do not apply) |
 
 `check` leaves out the configuration of each participant and network and what each executable reported (`participants[]` with its variables, and `networks[]`), which every run of one configuration would repeat. Get them with `check --json` and the same options (`--variant`, `--disable`, `--enable`, `--manual`, `--request`, `--connect`), or from the event `check` of `serve`, which has the whole check. The run's own `participants[]` says how each participant ran. The selected variant (`variant`) and the parameters (`params`, `scenario.params`) are inside `check`. `check` also contains `scenario` (`file`, `name`, `steps`, `inputs[]` for dithers declared in `inputs`, and `lines[]` for what the text places on inputs: empty in a scenario without a `dither`, `null` if the scenario could not be read). Top-level `scenario` holds only runtime execution outcomes and does not duplicate `inputs[]` or `lines[]`.
 
@@ -2106,6 +2107,8 @@ Keys of `runs[]`:
 | `reason` | The right column of the table (`null` if empty) |
 | `run` | The same object as `run --json` for that run (`null` for `skipped` and `not_run`): its `check` has no `participants` or `networks`; `check --json --variant <variant>` gives them once for each variant |
 | `case` | Present after `run` only when the run is for a named case (`cases:`) |
+| `rerun_command` | Present only when `result` is `"failed"`: POSIX shell command to reproduce that single run alone (same command shown below the text table) |
+| `rerun_args` | Present only when `result` is `"failed"`: argument array excluding the executable name (for example `["run", "sim.yaml", "--speed", "max", "--scenario", "..."]`), suitable for passing directly to a process launcher; when the configuration file starts with `-`, the array ends with `["--", "<config>"]`, so insert extra options such as `--timeline <file>` right after `"run"` (or before `"--"`) |
 
 `formats` of `version --json` has the version of this JSON as `test`; `features` has no entry for `test`.
 

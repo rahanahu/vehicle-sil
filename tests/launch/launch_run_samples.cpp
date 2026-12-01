@@ -50,7 +50,10 @@ void scenario_samples(const Options& o)
         require(contains(failed, "    \"status\": \"failed\",\n") &&
                     contains(failed, "        \"status\": \"failed\",\n        \"start_ms\": ") &&
                     contains(failed, "        \"at_ms\": 1053,\n") &&
-                    contains(failed, "        \"code\": \"scenario-failed\",\n        \"message\": \"" + form.failure + "\"\n"),
+                    contains(failed, "        \"code\": \"scenario-failed\",\n        \"message\": \"" + form.failure + "\",\n") &&
+                    contains(failed, "        \"failure\": {\n") &&
+                    contains(failed, "              \"variable\": \"Body.healthy\",\n") &&
+                    contains(failed, "              \"actual\": false,\n              \"sample_ms\": 1053\n"),
                 form.what + ": the step fails at the step of the ECU that was wrong:\n" + failed);
         require(contains(lf(seen.standard_error), " --start-timeout-ms ") &&
                     contains(lf(seen.standard_error), " --sample-every-step\n"),
