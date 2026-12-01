@@ -1,0 +1,696 @@
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  effect,
+  inject,
+  input,
+  linkedSignal,
+  output,
+} from '@angular/core';
+import {
+  VariableInfo,
+  VariableValue,
+  WriteBlock,
+  WriteValue,
+  isWriteError,
+} from '@vehicle-sil/gui-client';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { ServerConnection } from '../core/session/server-connection';
+import { blockText, numberProblemText, roleLabel, writeText } from '../widgets/labels';
+import { bindVariable } from '../widgets/variable-binding';
+import { parseNumber } from '../widgets/variable-state';
+import { DenseVariableItem } from './workbench-model';
+
+type WriteBlockKey = WriteBlock | null;
+
+interface DraftResetKey {
+  readonly blocked: boolean;
+  readonly key: string;
+  readonly info: VariableInfo | undefined;
+  readonly session: string | null;
+}
+
+export interface DenseObservation {
+  readonly key: string;
+  readonly reading: VariableValue | undefined;
+  readonly pending: WriteValue | null;
+  readonly writeRejected?: boolean;
+}
+
+const pinLabelText = (name: string) => $localize`:@@workbenchPinAction:${name}:name: をピン留め`;
+const unpinLabelText = (name: string) =>
+  $localize`:@@workbenchUnpinAction:${name}:name: のピン留めを外す`;
+const sliderLabelText = (name: string) =>
+  $localize`:@@workbenchSliderLabel:${name}:name: のスライダー`;
+
+/**
+ * Single high-density 4-column I/O row for the Precision Workbench view:
+ * `pin (★/☆) | direction/kind badge | naturally wrapping signal name | right-aligned control`.
+ *
+ * Uses `bindVariable()` so each row automatically watches its variable only while visible in the
+ * viewport via the shared IntersectionObserver (`Visibility`), keeping 400+ variable grids smooth.
+ */
+@Component({
+  selector: 'app-dense-variable-row',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    class: 'dense-row-host',
+    '[attr.data-variable]': 'item().key',
+    '[attr.data-badge]': 'item().badge',
+    '[attr.data-pinned]': 'pinned() ? "true" : null',
+    '[attr.data-changed]': 'changed() ? "true" : null',
+    '[attr.data-inactive]': 'variable.availability() === "inactive" ? "true" : null',
+    '[attr.data-stale]': 'variable.condition().kind === "stale" ? "true" : null',
+    '[attr.data-error]': 'writeError() ? "true" : null',
+  },
+  template: `
+    <div class="row" role="group" [attr.aria-labelledby]="variable.id + '-name'">
+      <button
+        type="button"
+        class="pin-btn"
+        data-testid="dense-pin"
+        [attr.aria-pressed]="pinned()"
+        [attr.aria-label]="pinLabel()"
+        [attr.title]="pinLabel()"
+        (click)="togglePin.emit(item().key)"
+      >
+        <span aria-hidden="true">{{ pinned() ? '★' : '☆' }}</span>
+      </button>
+
+      <span
+        class="badge pw-mono"
+        data-testid="dense-badge"
+        [attr.data-badge]="item().badge"
+        [attr.data-out]="!item().info.writable ? '' : null"
+        [attr.data-role]="item().info.role"
+        [attr.title]="badgeTitle()"
+      >
+        {{ item().badge }}
+      </span>
+
+      <span
+        class="name pw-mono"
+        [id]="variable.id + '-name'"
+        data-testid="dense-name"
+        [attr.title]="nameTitle()"
+      >
+        {{ item().info.name }}
+      </span>
+
+      <div class="grp" data-testid="dense-control">
+        @if (item().info.type === 'bool' && item().info.writable) {
+          <button
+            type="button"
+            role="switch"
+            class="switch-btn"
+            data-testid="dense-switch"
+            [attr.aria-checked]="boolChecked()"
+            [attr.aria-disabled]="blocked() ? 'true' : null"
+            [attr.aria-labelledby]="variable.id + '-name'"
+            [attr.title]="controlTitle()"
+            (click)="toggleBool()"
+          >
+            <span class="sw-track" aria-hidden="true">
+              <span class="sw-thumb"></span>
+            </span>
+            <span class="btxt pw-mono" data-testid="dense-value">{{ boolText() }}</span>
+          </button>
+        } @else if (item().info.type === 'bool') {
+          <span
+            class="led"
+            data-testid="dense-led"
+            [attr.data-on]="boolOn()"
+            [attr.title]="controlTitle()"
+          >
+            <span class="led-dot" aria-hidden="true"></span>
+            <span class="btxt pw-mono" data-testid="dense-value">{{ boolText() }}</span>
+          </span>
+        } @else if (isNumeric() && item().info.writable) {
+          <div class="grp">
+            @if (item().hasRange) {
+              <input
+                #slider
+                type="range"
+                class="slider"
+                data-testid="dense-slider"
+                [min]="min()"
+                [max]="max()"
+                [step]="sliderStep()"
+                [value]="sliderPosition()"
+                [disabled]="blocked()"
+                [attr.aria-label]="sliderAriaLabel()"
+                [attr.title]="controlTitle()"
+                (input)="dragging.set(slider.valueAsNumber)"
+                (change)="releaseSlider(slider.valueAsNumber)"
+                (blur)="dragging.set(null)"
+                (pointercancel)="dragging.set(null)"
+              />
+            }
+            <input
+              #numField
+              type="text"
+              inputmode="decimal"
+              class="num-field pw-mono"
+              data-testid="dense-number-input"
+              [attr.autocomplete]="'off'"
+              [attr.aria-labelledby]="variable.id + '-name'"
+              [attr.title]="controlTitle()"
+              [placeholder]="'—'"
+              [value]="numberFieldValue()"
+              [disabled]="blocked()"
+              (input)="draft.set(numField.value)"
+              (keydown.enter)="commitNumber($event)"
+              (keydown.escape)="cancelDraft()"
+              (blur)="commitOnBlur()"
+            />
+            @if (unit()) {
+              <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
+            }
+          </div>
+        } @else if (isNumeric()) {
+          <div class="grp" [attr.title]="controlTitle()">
+            @if (item().hasRange) {
+              <span class="level-bar" data-testid="dense-level-bar" aria-hidden="true">
+                <span class="level-fill" [style.inline-size.%]="levelPercent()"></span>
+              </span>
+            }
+            <span class="readout pw-mono" data-testid="dense-value">{{ numericReadout() }}</span>
+            @if (unit()) {
+              <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
+            }
+          </div>
+        } @else if (isWritableEnum()) {
+          <select
+            #enumSelect
+            class="enum-select pw-mono"
+            data-testid="dense-select"
+            [disabled]="blocked()"
+            [attr.aria-labelledby]="variable.id + '-name'"
+            [attr.title]="controlTitle()"
+            (change)="chooseEnum(enumSelect.value)"
+          >
+            <option value="" disabled [selected]="selectedEnum() === null">—</option>
+            @for (opt of enumItems(); track opt.value) {
+              <option [value]="opt.value" [selected]="selectedEnum() === opt.value">
+                {{ opt.name }}
+              </option>
+            }
+          </select>
+        } @else {
+          <div class="grp" [attr.title]="controlTitle()">
+            <span class="readout pw-mono" data-testid="dense-value">{{ genericReadout() }}</span>
+            @if (unit()) {
+              <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
+            }
+          </div>
+        }
+      </div>
+
+      @if (writeError(); as err) {
+        <p class="row-error" role="alert" data-testid="dense-error">
+          <span aria-hidden="true">⚠</span> {{ err }}
+        </p>
+      }
+    </div>
+  `,
+  styles: `
+    :host {
+      display: block;
+      min-inline-size: 0;
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto var(--dense-row-est-h, 36px);
+    }
+    @supports not (content-visibility: auto) {
+      :host {
+        contain: layout style paint;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 2px var(--dense-col-gap, 6px);
+      padding: var(--dense-pad-y, 5px) var(--dense-pad-x, 8px);
+      border: 1px solid var(--pw-border-subtle);
+      border-radius: var(--mat-sys-corner-small);
+      background: var(--pw-surface);
+      font-size: var(--dense-font-size, 0.8125rem);
+      line-height: 1.3;
+      min-inline-size: 0;
+    }
+    .row:hover {
+      border-color: var(--pw-border);
+    }
+    :host([data-pinned]) .row {
+      border-inline-start: 3px solid var(--pw-warn);
+    }
+    :host([data-changed]) .row {
+      background: var(--pw-accent-soft);
+      border-color: var(--pw-accent);
+    }
+    :host([data-error]) .row {
+      border-color: var(--pw-error);
+    }
+    :host([data-inactive]) .grp {
+      opacity: 0.6;
+    }
+    .pin-btn,
+    .badge {
+      display: inline-grid;
+      place-items: center;
+      border-radius: 4px;
+    }
+    .pin-btn {
+      appearance: none;
+      border: 0;
+      background: 0;
+      color: var(--pw-text-muted);
+      cursor: pointer;
+      padding: 2px;
+      inline-size: 1.375rem;
+      block-size: 1.375rem;
+    }
+    .pin-btn:hover {
+      background: var(--pw-surface-muted);
+      color: var(--pw-text);
+    }
+    .pin-btn[aria-pressed='true'] {
+      color: var(--pw-warn);
+    }
+    :focus-visible {
+      outline: 2px solid var(--pw-accent);
+      outline-offset: 1px;
+    }
+    .badge {
+      min-inline-size: 1.85rem;
+      padding: 1px 4px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      background: var(--pw-accent-soft);
+      color: var(--pw-accent-ink);
+    }
+    .badge[data-out] {
+      background: var(--pw-teal-soft);
+      color: var(--pw-teal-ink);
+    }
+    .badge[data-role='parameter'] {
+      background: var(--pw-warn-soft);
+      color: var(--pw-warn-ink);
+    }
+    .name {
+      font-weight: 500;
+      overflow-wrap: anywhere;
+      min-inline-size: 0;
+    }
+    .grp,
+    .switch-btn,
+    .led,
+    .sw-track,
+    .level-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .grp {
+      justify-content: flex-end;
+      min-inline-size: 0;
+    }
+    .switch-btn,
+    .led,
+    .sw-track,
+    .level-bar {
+      border-radius: 999px;
+    }
+    .switch-btn,
+    .led {
+      padding: 2px 6px;
+      border: 1px solid var(--pw-border);
+      background: var(--pw-surface-subtle);
+      color: var(--pw-text-muted);
+      font-size: 0.72rem;
+      font-weight: 700;
+      line-height: 1;
+      white-space: nowrap;
+    }
+    .switch-btn {
+      appearance: none;
+      padding-inline-start: 3px;
+      cursor: pointer;
+    }
+    .switch-btn[aria-checked='true'] {
+      border-color: var(--pw-accent);
+      background: var(--pw-accent-soft);
+      color: var(--pw-accent-ink);
+    }
+    .switch-btn[aria-disabled='true'],
+    :disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .sw-track {
+      inline-size: 26px;
+      block-size: 14px;
+      background: var(--pw-border);
+      padding: 2px;
+    }
+    .switch-btn[aria-checked='true'] .sw-track {
+      background: var(--pw-accent);
+    }
+    .sw-thumb,
+    .led-dot {
+      inline-size: 10px;
+      block-size: 10px;
+      border-radius: 50%;
+    }
+    .sw-thumb {
+      background: var(--pw-surface);
+      transition: transform 120ms ease;
+    }
+    .switch-btn[aria-checked='true'] .sw-thumb {
+      transform: translateX(12px);
+    }
+    .btxt {
+      min-inline-size: 2.3ch;
+      text-align: center;
+    }
+    .led[data-on='true'] {
+      border-color: var(--pw-teal);
+      background: var(--pw-teal-soft);
+      color: var(--pw-teal-ink);
+    }
+    .led-dot {
+      border: 1.5px solid var(--pw-border);
+      background: var(--pw-surface-muted);
+    }
+    .led[data-on='true'] .led-dot {
+      border-color: var(--pw-teal);
+      background: var(--pw-teal);
+      box-shadow: 0 0 6px var(--pw-teal);
+    }
+    .slider {
+      inline-size: var(--dense-slider-w, 56px);
+      block-size: 16px;
+      margin: 0;
+      accent-color: var(--pw-accent);
+      cursor: pointer;
+    }
+    .num-field,
+    .enum-select {
+      padding: 2px 6px;
+      border: 1px solid var(--pw-border);
+      border-radius: 4px;
+      background: var(--pw-control-bg);
+      color: var(--pw-text);
+      font-size: inherit;
+    }
+    .num-field {
+      inline-size: var(--dense-input-w, 5.75rem);
+      min-inline-size: 5rem;
+      text-align: end;
+    }
+    .enum-select {
+      max-inline-size: 8.5rem;
+      padding-inline: 4px;
+    }
+    .level-bar {
+      inline-size: var(--dense-bar-w, 48px);
+      block-size: 7px;
+      background: var(--pw-surface-muted);
+      border: 1px solid var(--pw-border-subtle);
+      overflow: hidden;
+    }
+    .level-fill {
+      block-size: 100%;
+      background: var(--pw-teal);
+    }
+    .readout,
+    .unit {
+      white-space: nowrap;
+    }
+    .readout {
+      font-weight: 600;
+    }
+    .unit {
+      font-size: 0.72rem;
+      color: var(--pw-text-muted);
+    }
+    .row-error {
+      grid-column: 1 / -1;
+      margin: 2px 0 0;
+      font-size: 0.72rem;
+      color: var(--pw-error);
+      overflow-wrap: anywhere;
+    }
+    @media (forced-colors: active) {
+      .switch-btn[aria-checked='true'] .sw-track,
+      .led[data-on='true'] .led-dot,
+      .level-fill {
+        background: Highlight;
+      }
+    }
+  `,
+})
+export class DenseVariableRow {
+  private readonly server = inject(ServerConnection);
+  private readonly variables = inject(EcuVariables);
+
+  readonly item = input.required<DenseVariableItem>();
+  readonly pinned = input(false);
+  readonly changed = input(false);
+  readonly togglePin = output<string>();
+  readonly observed = output<DenseObservation>();
+
+  protected readonly variable = bindVariable(() => this.item().ref);
+
+  private readonly sessionKey = computed(() => {
+    const sessionId = this.variables.session();
+    this.server.session();
+    if (sessionId === null) return null;
+    const instance = this.server.currentTarget()?.instance ?? '';
+    return `${instance}:${sessionId}`;
+  });
+
+  protected readonly unit = computed(() => this.item().info.unit || '');
+  protected readonly blocked = computed(() => this.variable.block() !== null);
+  protected readonly isNumeric = computed(() => {
+    const type = this.item().info.type;
+    return type === 'integer' || type === 'real';
+  });
+  protected readonly enumItems = computed(() => this.item().info.enum ?? []);
+  protected readonly isWritableEnum = computed(
+    () =>
+      this.item().info.type === 'enum' && this.item().info.writable && this.enumItems().length > 0,
+  );
+
+  protected readonly pinLabel = computed(() =>
+    this.pinned() ? unpinLabelText(this.item().info.name) : pinLabelText(this.item().info.name),
+  );
+  protected readonly sliderAriaLabel = computed(() => sliderLabelText(this.item().info.name));
+  protected readonly badgeTitle = computed(() => roleLabel(this.item().info));
+  protected readonly nameTitle = computed(() => {
+    const info = this.item().info;
+    return info.description ? `${info.name} — ${info.description}` : info.name;
+  });
+
+  protected readonly min = computed(() => this.item().info.min ?? 0);
+  protected readonly max = computed(() => this.item().info.max ?? 100);
+  protected readonly sliderStep = computed(() => {
+    const info = this.item().info;
+    if (info.step && info.step > 0) return info.step;
+    if (info.type === 'integer') return 1;
+    const span = this.max() - this.min();
+    return span > 0 ? span / 100 : 1;
+  });
+
+  private readonly draftResetSource = computed<DraftResetKey>(
+    () => ({
+      blocked: this.variable.block() !== null,
+      key: this.item().key,
+      info: this.variable.info(),
+      session: this.sessionKey(),
+    }),
+    {
+      equal: (a, b) =>
+        a.blocked === b.blocked && a.key === b.key && a.info === b.info && a.session === b.session,
+    },
+  );
+
+  /** Slider drag preview cleared automatically when writing becomes blocked. */
+  protected readonly dragging = linkedSignal<WriteBlockKey, number | null>({
+    source: () => this.variable.block(),
+    computation: () => null,
+  });
+
+  /** Uncommitted user text in the numeric input, reset on block/key/info/session transitions. */
+  protected readonly draft = linkedSignal<DraftResetKey, string | null>({
+    source: this.draftResetSource,
+    computation: (next, previous) => {
+      if (next.blocked || !previous) return null;
+      if (
+        next.key !== previous.source.key ||
+        next.info !== previous.source.info ||
+        next.session !== previous.source.session
+      ) {
+        return null;
+      }
+      return previous.value;
+    },
+  });
+
+  /** Client-side numeric validation error, cleared on Escape, slider release, valid submit, or block/run change. */
+  private readonly localError = linkedSignal<DraftResetKey, string | null>({
+    source: this.draftResetSource,
+    computation: (next, previous) => {
+      if (next.blocked || !previous) return null;
+      if (
+        next.key !== previous.source.key ||
+        next.info !== previous.source.info ||
+        next.session !== previous.source.session
+      ) {
+        return null;
+      }
+      return previous.value;
+    },
+  });
+
+  /** Live/pending value currently shown on the control. */
+  private readonly shownValue = computed(() => {
+    const dragging = this.variable.block() === null ? this.dragging() : null;
+    return dragging ?? this.variable.pending() ?? this.variable.reading()?.value;
+  });
+
+  protected readonly boolChecked = computed(() => this.shownValue() === true);
+  protected readonly boolOn = computed(() => {
+    const value = this.variable.reading()?.value;
+    return typeof value === 'boolean' ? String(value) : null;
+  });
+  protected readonly boolText = computed(() => {
+    const value = this.item().info.writable ? this.shownValue() : this.variable.reading()?.value;
+    if (typeof value !== 'boolean') return '—';
+    return value ? 'ON' : 'OFF';
+  });
+
+  protected readonly sliderPosition = computed(() => {
+    const value = this.shownValue();
+    return typeof value === 'number' && Number.isFinite(value) ? value : this.min();
+  });
+
+  protected readonly numberFieldValue = computed(() => {
+    const draft = this.draft();
+    if (draft !== null) return draft;
+    const value = this.shownValue();
+    if (value === undefined || value === null) return '';
+    return this.variable.text(value);
+  });
+
+  protected readonly numericReadout = computed(() =>
+    this.variable.text(this.variable.reading()?.value),
+  );
+  protected readonly genericReadout = computed(() =>
+    this.variable.text(this.variable.reading()?.value),
+  );
+
+  protected readonly levelPercent = computed(() => {
+    const value = this.variable.reading()?.value;
+    const min = this.min();
+    const max = this.max();
+    if (typeof value !== 'number' || !Number.isFinite(value) || max <= min) return 0;
+    const ratio = ((value - min) / (max - min)) * 100;
+    return Math.max(0, Math.min(100, ratio));
+  });
+
+  protected readonly selectedEnum = computed(() => {
+    const value = this.shownValue();
+    return this.enumItems().some((opt) => opt.value === value) ? value : null;
+  });
+
+  protected readonly writeError = computed(() => {
+    const local = this.localError();
+    if (local !== null) return local;
+    const status = this.variable.writeStatus();
+    if (!isWriteError(status)) return null;
+    const rendered = writeText(status);
+    return rendered.english ? `${rendered.text} ${rendered.english}` : rendered.text;
+  });
+
+  protected readonly controlTitle = computed(() => {
+    const why = blockText(this.variable.block(), this.variable.launcherReason()).text;
+    if (why) return why;
+    return this.writeError() ?? '';
+  });
+
+  constructor() {
+    effect(() => {
+      const reading = this.variable.reading()?.value;
+      const pending = this.variable.pending();
+      const status = this.variable.writeStatus();
+      const writeRejected =
+        status.kind === 'refused' || status.kind === 'failed' || status.kind === 'dropped';
+      const key = this.item().key;
+      if (reading === undefined && pending === null && !writeRejected) return;
+      this.observed.emit({ key, reading, pending, writeRejected });
+    });
+  }
+
+  protected toggleBool(): void {
+    if (this.blocked()) return;
+    this.variable.write(!this.boolChecked());
+  }
+
+  protected releaseSlider(value: number): void {
+    this.dragging.set(null);
+    this.draft.set(null);
+    this.localError.set(null);
+    if (!this.blocked() && Number.isFinite(value)) {
+      this.variable.write(value);
+    }
+  }
+
+  protected commitNumber(event: Event): void {
+    if ((event as KeyboardEvent).isComposing) return;
+    event.preventDefault();
+    this.submitDraft();
+  }
+
+  protected commitOnBlur(): void {
+    if (this.draft() !== null) {
+      this.submitDraft();
+    }
+  }
+
+  protected cancelDraft(): void {
+    this.draft.set(null);
+    this.localError.set(null);
+  }
+
+  protected chooseEnum(raw: string): void {
+    if (this.blocked() || raw === '') return;
+    const value = Number(raw);
+    if (Number.isFinite(value)) {
+      this.variable.write(value);
+    }
+  }
+
+  private submitDraft(): void {
+    const raw = this.draft();
+    if (raw === null) return;
+    const info = this.variable.info() ?? this.item().info;
+    if (this.blocked()) {
+      this.draft.set(null);
+      this.localError.set(null);
+      return;
+    }
+    const parsed = parseNumber(info, raw);
+    if ('problem' in parsed) {
+      this.localError.set(numberProblemText(parsed.problem, info));
+      return;
+    }
+    this.draft.set(null);
+    this.localError.set(null);
+    this.variable.write(parsed.value);
+  }
+}
