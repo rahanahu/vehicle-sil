@@ -15,7 +15,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -195,6 +197,55 @@ std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept
         cur_ms = end_ms;
     }
     return max_ms;
+}
+
+std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step) noexcept
+{
+    std::int64_t align_ns = step.count();
+    if (align_ns <= 0)
+    {
+        return std::nullopt;
+    }
+    const bool has_active_step =
+        std::any_of(scenario.steps.begin(), scenario.steps.end(), [](const ScenarioStep& s) { return s.skipped.empty(); });
+    if (has_active_step)
+    {
+        for (const ScenarioParticipant& sp : scenario.participants)
+        {
+            const std::int64_t b = sp.step.count();
+            if (b <= 0)
+            {
+                continue;
+            }
+            const std::int64_t g = std::gcd(align_ns, b);
+            const std::int64_t q = b / g;
+            if (align_ns > std::numeric_limits<std::int64_t>::max() / q)
+            {
+                return std::nullopt;
+            }
+            align_ns *= q;
+        }
+    }
+    return SimDuration(align_ns);
+}
+
+std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept
+{
+    if (align_ms <= 0 || min_origin_ms < 0 || min_origin_ms > config::kMaxMillis)
+    {
+        return std::nullopt;
+    }
+    const std::int64_t rem = min_origin_ms % align_ms;
+    if (rem == 0)
+    {
+        return min_origin_ms;
+    }
+    const std::int64_t add = align_ms - rem;
+    if (min_origin_ms > config::kMaxMillis - add)
+    {
+        return std::nullopt;
+    }
+    return min_origin_ms + add;
 }
 
 ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step,
@@ -398,12 +449,12 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
     run_.status = ScenarioStatus::Incomplete;
     if (scenario_.steps.empty())
     {
-        if (!end_ms_ || *end_ms_ <= p)
+        if (!end_ms_ || *end_ms_ <= origin_)
         {
             finish(ScenarioStatus::Passed);
             if (!run_.over_at)
             {
-                run_.over_at = p;
+                run_.over_at = origin_;
             }
             close_record();
         }
@@ -416,7 +467,7 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
     }
     if (phase_ == Phase::Over && !run_.over_at)
     {
-        run_.over_at = p;
+        run_.over_at = origin_;
     }
     close_record();
 }

@@ -391,8 +391,9 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         const config::CheckReport* const checked_ptr = &report.check;
         const std::string variant = report.check.config->variant;
         const std::vector<std::string> variants = report.check.variants;
+        const bool strict = request.intent.strict;
         run_observers.prepare_dynamic_scenario =
-            [base, catalog, fallback_params = std::move(fallback_params), checked_ptr, variant, variants](
+            [base, catalog, fallback_params = std::move(fallback_params), checked_ptr, variant, variants, strict](
                 const runner::DynamicScenarioRequest& req, std::int64_t step_ms,
                 std::optional<std::int64_t> current_sim_ms) -> runner::PreparedDynamicScenario {
             runner::PreparedDynamicScenario out;
@@ -447,7 +448,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             }
             for (const config::Finding& f : read.findings)
             {
-                if (f.severity == config::Severity::Error)
+                if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
                 {
                     out.error = f.message;
                     return out;
@@ -460,7 +461,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             }
             for (const config::Finding& f : scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version()))
             {
-                if (f.severity == config::Severity::Error)
+                if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
                 {
                     out.error = f.message;
                     return out;
@@ -468,11 +469,21 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             }
             if (current_sim_ms)
             {
-                const std::int64_t approx_origin = *current_sim_ms + step_ms;
+                const std::optional<SimDuration> align =
+                    scenario::scenario_origin_align(*read.scenario, std::chrono::milliseconds(step_ms));
+                const std::int64_t align_ms =
+                    align ? std::chrono::duration_cast<std::chrono::milliseconds>(*align).count() : 0;
+                const std::optional<std::int64_t> approx_origin =
+                    (align && align_ms > 0) ? scenario::align_origin_ms(*current_sim_ms + step_ms, align_ms)
+                                            : std::nullopt;
                 const std::int64_t max_nominal = scenario::scenario_max_nominal_ms(*read.scenario);
-                if (approx_origin > config::kMaxMillis || max_nominal > config::kMaxMillis - approx_origin)
+                if (!approx_origin || *approx_origin > config::kMaxMillis ||
+                    max_nominal > config::kMaxMillis - *approx_origin)
                 {
-                    out.error = "the scenario anchored at " + std::to_string(approx_origin) +
+                    const std::int64_t shown_ms = (approx_origin && *approx_origin <= config::kMaxMillis)
+                                                      ? *approx_origin
+                                                      : (*current_sim_ms + step_ms);
+                    out.error = "the scenario anchored at " + std::to_string(shown_ms) +
                                 " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) +
                                 " ms)";
                     return out;

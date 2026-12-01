@@ -123,7 +123,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | `file` | Scenario path string as given, or `"<inline>"` for inline `yaml` |
 | `name` | Scenario name (`null` if unnamed) |
 | `case` | Present only when a case was selected: the case name |
-| `steps` | Number of top-level steps (excluding skipped steps unless applicable; matches scenario step count) |
+| `steps` | Number of expanded scenario steps (including skipped steps; matches `steps` in the scenario summary) |
 | `end_ms` | Effective scenario end virtual time (ms) relative to scenario start, or `null` |
 | `params` | Present only when parameters are set: array of `{ "name", "value", "from" }` |
 
@@ -132,7 +132,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | Key | Value |
 |---|---|
 | `scenario_id` | 1-based integer matching `scenario_start` and `scenario_step` |
-| `scenario` | The same scenario result object as `result.scenario` (see "Output" in [scenario.md](scenario.md#output)), with `"start_ms"` right after `"status"` (virtual time in ms when the scenario started) and `"file": "<inline>"` for inline `yaml` |
+| `scenario` | The same scenario result object as `result.scenario` (see "Output" in [scenario.md](scenario.md#output)), with `"start_ms"` right after `"status"` (the aligned virtual time in ms at or after `P + time_step_ms` when the scenario started) and `"file": "<inline>"` for inline `yaml`. `"over_at_ms"` is `null` if the scenario failed before beginning (`scenario-not-observed`, overflow) and `>= start_ms` once begun |
 
 `time`:
 
@@ -296,7 +296,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 | `scenario-running` | A static or dynamic scenario is currently running: a client cannot write variables until a static scenario passes with `after_scenario: "pause"` (`handed_over: true`) or until a dynamic scenario finishes and emits `scenario_result` (it can move time, as stdin can) |
 | `scenarios-not-allowed` | `run_scenario` sent on a run that was not started with `allow_scenarios: true` (`--allow-scenarios`) |
 | `scenario-busy` | `run_scenario` sent while another dynamic scenario is already running (nothing is queued) |
-| `scenario-check-failed` | `run_scenario` failed scenario reading, validation (including parameter writes or unsupported `samples`), or `current_sim_ms + time_step_ms + scenario_end_ms` overflow check |
+| `scenario-check-failed` | `run_scenario` failed scenario reading, validation (errors, or warnings when `--strict` / `strict: true` is set, including parameter writes or unsupported `samples`), or the virtual-time overflow check at the aligned start time |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
 | `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |

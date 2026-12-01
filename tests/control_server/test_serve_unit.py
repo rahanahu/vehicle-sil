@@ -2648,6 +2648,15 @@ class ServeUnitTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=-1)
+        with self.assertRaises(ValueError):
+            protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=protocol.MAX_COMMAND_ID + 1)
+        self.assertEqual(protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=0)["id"], 0)
+        self.assertEqual(
+            protocol.serve_run_scenario_payload(scenario="a.yaml", command_id=protocol.MAX_COMMAND_ID)["id"],
+            protocol.MAX_COMMAND_ID,
+        )
+        with self.assertRaises(ValueError):
             protocol.serve_run_scenario_payload(scenario="a.yaml", run_id="")
         with self.assertRaises(TypeError):
             protocol.serve_run_scenario_payload(scenario="a.yaml", case=1)  # type: ignore[arg-type]
@@ -3036,6 +3045,19 @@ class ServeUnitTest(unittest.TestCase):
                 with self.assertRaises(ServeError) as to_ctx:
                     run.wait_scenario(1, timeout=0.05)
                 self.assertIn("within", str(to_ctx.exception))
+
+                with self.assertRaises(ValueError):
+                    run.run_scenario(yaml="steps: []", id=-1, timeout=5.0)
+                with self.assertRaises(ValueError):
+                    run.run_scenario(yaml="steps: []", id=MAX_COMMAND_ID + 1, timeout=5.0)
+                with self.assertRaises(ValueError):
+                    runner._register_pending(-1, "status")
+                with self.assertRaises(ValueError):
+                    runner._register_pending(MAX_COMMAND_ID + 1, "status")
+                with self.assertRaises(ValueError):
+                    run.run_scenario(yaml="steps: []", timeout=float("nan"))
+                with self.assertRaises(ValueError):
+                    run.wait_scenario(timeout=float("nan"))
 
                 run.stop()
                 self.assertEqual(run.wait()["result"], "stopped")

@@ -280,7 +280,7 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 ## 時刻
 
-手順の時刻 T は、`at_ms` か、前の手順が終わった時刻 + `after_ms` です。最初の手順の前の「終わった時刻」は 0 です。`--allow-scenarios` の実行中に `run_scenario` で開始する動的シナリオでは、シナリオ内の時刻（`at_ms`、`end_ms`、`dither` の位相、`over_at_ms`、`steps[].start_ms` / `steps[].at_ms`）は、ガードされた controller ステップ `P` の次の仮想時刻である動的開始時刻 `start_ms`（`P + time_step_ms`）を基準とする相対時刻になります。
+手順の時刻 T は、`at_ms` か、前の手順が終わった時刻 + `after_ms` です。最初の手順の前の「終わった時刻」は 0 です。`--allow-scenarios` の実行中に `run_scenario` で開始する動的シナリオでは、シナリオ内の相対入力時刻（`at_ms`、`end_ms`、`dither` の位相）は動的開始時刻 `start_ms`（ガードされた controller ステップ `P` の後の `P + time_step_ms` 以降で、`time_step_ms` と非スキップ手順が使う participant 周期の最小公倍数に整合する最初の共通ステップ境界）を基準とし、出力の時刻（`start_ms`、`over_at_ms`、`steps[].start_ms` / `steps[].at_ms` / `steps[].end_ms`）は絶対仮想時刻になります（`over_at_ms` は開始前失敗時は `null`、開始後は `>= start_ms` です）。
 
 | 手順 | 終わる時刻 | 実行の前にわかるか |
 |---|---|---|

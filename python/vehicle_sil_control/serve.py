@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -330,6 +331,8 @@ class RunHandle:
             raise TypeError("wait must be a bool")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise TypeError("timeout must be a number")
+        if math.isnan(timeout):
+            raise ValueError("timeout must not be NaN")
         payload = serve_run_scenario_payload(
             run_id=self._id,
             command_id=id,
@@ -459,6 +462,8 @@ class RunHandle:
                 raise ValueError("scenario_id must be >= 1")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise TypeError("timeout must be a number")
+        if math.isnan(timeout):
+            raise ValueError("timeout must not be NaN")
         deadline = time.monotonic() + timeout
         with self._serve._changed:
             while True:
@@ -1007,6 +1012,8 @@ class Serve:
     ) -> _PendingCommand:
         if isinstance(cmd_id, bool) or not isinstance(cmd_id, int):
             raise TypeError("id must be an int")
+        if cmd_id < 0 or cmd_id > MAX_COMMAND_ID:
+            raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
         with self._changed:
             if cmd_id in self._pending:
                 raise ServeError(f"command id {cmd_id} is already pending", reason="invalid-command")

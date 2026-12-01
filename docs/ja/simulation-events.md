@@ -123,7 +123,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `file` | 指定されたシナリオパス文字列、またはインライン `yaml` の `"<inline>"` |
 | `name` | シナリオ名（無名なら `null`） |
 | `case` | ケースが選択された場合のみ存在: ケース名 |
-| `steps` | トップレベル手順の数 |
+| `steps` | 展開されたシナリオ手順の数（飛ばした手順も含み、シナリオ要約の `steps` と一致します） |
 | `end_ms` | シナリオ開始からの実効終了仮想時刻（ミリ秒）、または `null` |
 | `params` | パラメーターが設定されている場合のみ存在: `{ "name", "value", "from" }` の配列 |
 
@@ -132,7 +132,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | キー | 値 |
 |---|---|
 | `scenario_id` | `scenario_start` および `scenario_step` と一致する 1 始まりの整数 |
-| `scenario` | `result.scenario` と同じシナリオ結果オブジェクト（[scenario.md](scenario.md) の「出力」）。ただし `"status"` の直後に `"start_ms"`（シナリオ開始時の仮想時刻、ミリ秒）が入り、インライン `yaml` では `"file"` が `"<inline>"` になります |
+| `scenario` | `result.scenario` と同じシナリオ結果オブジェクト（[scenario.md](scenario.md) の「出力」）。ただし `"status"` の直後に `"start_ms"`（`P + time_step_ms` 以降で共通ステップ境界に整合したシナリオ開始時の仮想時刻、ミリ秒）が入り、インライン `yaml` では `"file"` が `"<inline>"` になります。`over_at_ms` は開始前に失敗した場合（`scenario-not-observed`、オーバーフロー）は `null`、開始後は `>= start_ms` になります |
 
 `time`:
 
@@ -296,7 +296,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `scenario-running` | 静的または動的シナリオが実行中です。静的シナリオが `after_scenario: "pause"` で引き継ぐ（`handed_over: true`）か、動的シナリオが完了して `scenario_result` を出すまで、クライアントは変数を書けません（時間は、標準入力と同じく動かせます） |
 | `scenarios-not-allowed` | `allow_scenarios: true`（`--allow-scenarios`）で開始していない実行に `run_scenario` を送りました |
 | `scenario-busy` | 別の動的シナリオがすでに実行中のときに `run_scenario` を送りました（キューには入りません） |
-| `scenario-check-failed` | `run_scenario` がシナリオの読み込み・検証（パラメーター書き込みや未対応の `samples` を含む）、または `current_sim_ms + time_step_ms + scenario_end_ms` のオーバーフロー検査に失敗しました |
+| `scenario-check-failed` | `run_scenario` がシナリオの読み込み・検証（エラー、または `--strict` / `strict: true` 時の警告。パラメーター書き込みや未対応の `samples` を含む）、または整合した開始時刻での仮想時刻オーバーフロー検査に失敗しました |
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
 | `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |

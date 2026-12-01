@@ -1231,4 +1231,69 @@ void dynamic_scenarios(const Options& o)
                 "run --json includes scenarios:\n" + all);
         log("CHECK run --stdin-commands --allow-scenarios --json -> ok");
     }
+
+    // 4. Multi-rate alignment (5 ms controller + 10 ms Body), strict warnings, and not_observed over_at_ms: null.
+    {
+        const fs::path multi =
+            scenario_ecus(o, "time_step_ms: 5\n", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+        Live once(o, multi, {"serve", "--once", "--allow-scenarios", "--strict", "--start-paused", "--speed", "max", "sim.yaml"});
+        once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+        once.write("{\"command\":\"step\",\"id\":1,\"ms\":5}\n");
+        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":5"});
+
+        // P = 5 ms on 5 ms/10 ms simulation: aligns to 10 ms and passes during step(20).
+        once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+                   "  - set: { Body.level: 50 }\\n  - expect: { Body.level: 50 }\\n\"}\n");
+        once.wait_for({"\"event\":\"command\"", "\"id\":2", "\"accepted\":true"});
+        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+        once.write("{\"command\":\"step\",\"id\":3,\"ms\":20}\n");
+        const std::string msRes1 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(msRes1, "\"status\":\"passed\"") && contains(msRes1, "\"start_ms\":10"),
+                "multi-rate P=5 passed aligned at 10 ms:\n" + msRes1);
+        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":25"});
+
+        // Step 5 ms to unaligned P = 30 ms: Body step is 10 ms, so start_ms aligns to 40 ms (not 35 ms).
+        once.write("{\"command\":\"step\",\"id\":4,\"ms\":5}\n");
+        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":30"});
+        once.write("{\"command\":\"run_scenario\",\"id\":5,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+                   "  - ramp: { Body.level: { to: 70, over_ms: 20 } }\\n  - expect: { Body.level: 70 }\\n\"}\n");
+        once.wait_for({"\"event\":\"command\"", "\"id\":5", "\"accepted\":true"});
+        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2"});
+        once.write("{\"command\":\"step\",\"id\":6,\"ms\":40}\n");
+        const std::string msRes2 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+        require(contains(msRes2, "\"status\":\"passed\"") && contains(msRes2, "\"start_ms\":40"),
+                "multi-rate P=30 passed aligned at 40 ms:\n" + msRes2);
+
+        // --strict refuses scenario warnings (e.g. scenario-wave-undersampled) with scenario-check-failed.
+        once.write("{\"command\":\"run_scenario\",\"id\":7,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+                   "  - wave: { Body.level: { pulse: { to: 10, width_ms: 5 } } }\\n\"}\n");
+        const std::string strictRefusal = once.wait_for({"\"event\":\"command\"", "\"id\":7"});
+        require(contains(strictRefusal, "\"accepted\":false") &&
+                    contains(strictRefusal, "\"reason\":\"scenario-check-failed\""),
+                "strict dynamic warning rejected:\n" + strictRefusal);
+
+        once.write("{\"command\":\"stop\",\"id\":8}\n");
+        const auto [status, lines] = once.finish();
+        require(status && status->code == 0, "multi-rate serve --once exits 0, not " + code_text(status));
+        log("CHECK multi-rate alignment & --strict dynamic warning -> ok");
+    }
+
+    // 5. Dynamic scenario-not-observed fails with over_at_ms: null without stopping the simulation.
+    {
+        const fs::path noObs =
+            scenario_ecus(o, "", "vehicle_sil_scenario: 1\nsteps:\n  - set: { Body.level: 1 }\n");
+        write_file(noObs / "test-ecu-step-ms", "1\n");
+        write_file(noObs / "test-ecu-own-sample-period", "\n");
+        Live once(o, noObs, {"serve", "--once", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+        once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 1\\nsteps:\\n"
+                   "  - expect: { Body.level: 0 }\\n\"}\n");
+        const std::string res = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(res, "\"status\":\"failed\"") && contains(res, "\"over_at_ms\":null"),
+                "dynamic not_observed reports over_at_ms: null:\n" + res);
+        once.write("{\"command\":\"stop\",\"id\":2}\n");
+        const auto [status, lines] = once.finish();
+        require(status && status->code != 0, "dynamic not_observed rolls up failed");
+        log("CHECK dynamic not_observed over_at_ms: null -> ok");
+    }
 }

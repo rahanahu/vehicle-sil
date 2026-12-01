@@ -445,8 +445,11 @@ void RunScenario::start_dynamic(SimulationController& controller, control_silkit
 
     RunControls::DynamicScenarioHandler handler;
     handler.prepare = ctx_.observers.prepare_dynamic_scenario;
-    handler.on_start = [this](std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
-                              const scenario::ScenarioCheck& check) {
+    handler.on_start = [this, &controller](std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
+                                           const scenario::ScenarioCheck& check) {
+        // Hold the time-gate guard before publishing scenario_start so an external step/resume
+        // sent right after scenario_start cannot slip past the current paused step P.
+        controller.guard_from(SimTime{});
         DynamicScenarioStart start;
         start.command_id = command_id;
         start.scenario_id = scenario_id;
@@ -521,21 +524,29 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
         }
 
-        const SimTime origin = p + step_;
-        const std::int64_t origin_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(origin.time_since_epoch()).count();
+        const std::optional<SimDuration> align = scenario::scenario_origin_align(sc, step_);
+        const std::int64_t first_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>((p + step_).time_since_epoch()).count();
+        const std::int64_t align_ms = align ? std::chrono::duration_cast<std::chrono::milliseconds>(*align).count() : 0;
+        const std::optional<std::int64_t> target_origin_ms =
+            (align && align_ms > 0) ? scenario::align_origin_ms(first_ms, align_ms) : std::nullopt;
         const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
-        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms)
+        if (!align || !target_origin_ms || *target_origin_ms > config::kMaxMillis ||
+            max_nominal_ms > config::kMaxMillis - *target_origin_ms)
         {
+            const std::int64_t shown_ms =
+                (target_origin_ms && *target_origin_ms <= config::kMaxMillis) ? *target_origin_ms : first_ms;
             scenario::ScenarioRun run = scenario::scenario_not_run(sc);
             run.file = file;
             run.status = scenario::ScenarioStatus::Failed;
-            run.start_at = origin;
-            run.over_at = p;
+            if (target_origin_ms && *target_origin_ms <= config::kMaxMillis)
+            {
+                run.start_at = SimTime{} + std::chrono::milliseconds(*target_origin_ms);
+            }
+            run.over_at = std::nullopt;
             run.code = "scenario-time-overflow";
-            run.message = "the scenario anchored at " + std::to_string(origin_ms) +
-                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) +
-                          " ms)";
+            run.message = "the scenario anchored at " + std::to_string(shown_ms) +
+                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
             finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
             return;
         }
@@ -551,34 +562,43 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                                   : std::nullopt);
         }
 
-        const std::vector<control::PeerInfo> peers = control_.hub().peers();
-        const std::vector<control_silkit::LinkInfo> links = transport_->links();
-        std::vector<scenario::EnginePeer> found(sc.participants.size());
-        std::vector<std::string> incarnations(places_.size());
-        std::vector<const control_silkit::LinkInfo*> ready_links(found.size(), nullptr);
-        for (std::size_t i = 0; i < found.size(); ++i)
-        {
-            const std::string& name = sc.participants[i].name;
-            const auto peer = std::find_if(peers.begin(), peers.end(), [&name](const control::PeerInfo& info) {
-                return info.participant == name && info.connected;
-            });
-            const auto link = std::find_if(links.begin(), links.end(), [&name](const control_silkit::LinkInfo& info) {
-                return info.participant == name && info.state == control_silkit::LinkState::Connected && info.ready;
-            });
-            if (peer != peers.end() && link != links.end())
+        std::vector<scenario::EnginePeer> found;
+        std::vector<std::string> incarnations;
+        std::vector<const control_silkit::LinkInfo*> ready_links;
+        std::vector<control::PeerInfo> peers;
+        std::vector<control_silkit::LinkInfo> links;
+        const auto query_peers = [&]() {
+            peers = control_.hub().peers();
+            links = transport_->links();
+            found.assign(sc.participants.size(), scenario::EnginePeer{});
+            incarnations.assign(places_.size(), std::string{});
+            ready_links.assign(found.size(), nullptr);
+            for (std::size_t i = 0; i < found.size(); ++i)
             {
-                ready_links[i] = &*link;
-                found[i].connected = true;
-                found[i].schema = peer->schema;
-                for (std::size_t place = 0; place < places_.size(); ++place)
+                const std::string& name = sc.participants[i].name;
+                const auto peer = std::find_if(peers.begin(), peers.end(), [&name](const control::PeerInfo& info) {
+                    return info.participant == name && info.connected;
+                });
+                const auto link =
+                    std::find_if(links.begin(), links.end(), [&name](const control_silkit::LinkInfo& info) {
+                        return info.participant == name && info.state == control_silkit::LinkState::Connected && info.ready;
+                    });
+                if (peer != peers.end() && link != links.end())
                 {
-                    if (places_[place] == std::optional<std::size_t>(i))
+                    ready_links[i] = &*link;
+                    found[i].connected = true;
+                    found[i].schema = peer->schema;
+                    for (std::size_t place = 0; place < places_.size(); ++place)
                     {
-                        incarnations[place] = peer->incarnation;
+                        if (places_[place] == std::optional<std::size_t>(i))
+                        {
+                            incarnations[place] = peer->incarnation;
+                        }
                     }
                 }
             }
-        }
+        };
+        query_peers();
 
         if (sc.samples == scenario::ScenarioSamples::EveryStep)
         {
@@ -612,12 +632,61 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                 run.file = file;
                 run.status = scenario::ScenarioStatus::Failed;
-                run.start_at = origin;
-                run.over_at = p;
+                run.start_at = SimTime{} + std::chrono::milliseconds(*target_origin_ms);
+                run.over_at = std::nullopt;
                 finish_dynamic_job(controller,
                                    DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
                 return;
             }
+        }
+
+        bool advanced = false;
+        while (((p + step_).time_since_epoch().count() % align->count()) != 0)
+        {
+            advanced = true;
+            controller.guard_from(p + SimDuration(1));
+            while (true)
+            {
+                if (quit_.load())
+                {
+                    return; // active_job_ stays set for finish_dynamic() to finalize as Incomplete
+                }
+                const SimulationController::GuardWaitResult waited =
+                    controller.wait_guarded_result(std::chrono::milliseconds(50));
+                if (waited.status == SimulationController::GuardWaitResult::Status::Ended)
+                {
+                    return; // active_job_ stays set for finish_dynamic() to finalize as Incomplete
+                }
+                if (waited.status == SimulationController::GuardWaitResult::Status::Guarded)
+                {
+                    p = *waited.time;
+                    break;
+                }
+            }
+        }
+
+        const SimTime origin = p + step_;
+        const std::int64_t origin_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(origin.time_since_epoch()).count();
+        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms)
+        {
+            scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+            run.file = file;
+            run.status = scenario::ScenarioStatus::Failed;
+            if (origin_ms <= config::kMaxMillis)
+            {
+                run.start_at = origin;
+            }
+            run.over_at = std::nullopt;
+            run.code = "scenario-time-overflow";
+            run.message = "the scenario anchored at " + std::to_string(origin_ms) +
+                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
+            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+            return;
+        }
+        if (advanced)
+        {
+            query_peers();
         }
 
         std::vector<std::shared_ptr<const control::Snapshot>> raw_seeds =

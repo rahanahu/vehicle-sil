@@ -197,6 +197,8 @@ def serve_run_scenario_payload(
     if command_id is not None:
         if isinstance(command_id, bool) or not isinstance(command_id, int):
             raise TypeError("id must be an int")
+        if command_id < 0 or command_id > MAX_COMMAND_ID:
+            raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
         payload["id"] = command_id
     if scenario is not None:
         scenario_path = os.fspath(scenario)

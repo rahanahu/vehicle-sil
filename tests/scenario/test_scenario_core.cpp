@@ -1252,4 +1252,43 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         const ScenarioRun rSup = sup.run_at(failing, at(90ms));
         CHECK(rSup.status == ScenarioStatus::Incomplete);
     }
+
+    // 5. Multi-rate origin alignment helpers & immediate-over begin_at over_at == start_at invariant.
+    {
+        const Scenario empty;
+        CHECK(scenario_origin_align(empty, 5ms) == std::optional<SimDuration>(5ms));
+        CHECK(align_origin_ms(15, 10) == std::optional<std::int64_t>(20));
+        CHECK(align_origin_ms(20, 10) == std::optional<std::int64_t>(20));
+        CHECK(align_origin_ms(config::kMaxMillis, 10) == std::optional<std::int64_t>(config::kMaxMillis));
+        CHECK(!align_origin_ms(config::kMaxMillis - 5, 30).has_value());
+        CHECK(!align_origin_ms(config::kMaxMillis + 1, 10).has_value());
+
+        World emptyWorld;
+        emptyWorld.tick = 10ms;
+        const ScenarioRun rEmpty = emptyWorld.run_at(empty, at(20ms));
+        CHECK(rEmpty.status == ScenarioStatus::Passed);
+        CHECK(rEmpty.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rEmpty.over_at == std::optional<SimTime>(at(30ms)));
+
+        Scenario allSkipped;
+        allSkipped.participants.push_back(ScenarioParticipant{"Body", 10ms});
+        ScenarioStep skippedStep;
+        skippedStep.kind = StepKind::Set;
+        skippedStep.line = 3;
+        skippedStep.text = "set Body.level = 5";
+        skippedStep.skipped = "absent in variant";
+        allSkipped.steps.push_back(skippedStep);
+        CHECK(scenario_origin_align(allSkipped, 5ms) == std::optional<SimDuration>(5ms));
+        World skipWorld;
+        skipWorld.tick = 10ms;
+        const ScenarioRun rSkip = skipWorld.run_at(allSkipped, at(20ms));
+        CHECK(rSkip.status == ScenarioStatus::Passed);
+        CHECK(rSkip.start_at == std::optional<SimTime>(at(30ms)));
+        CHECK(rSkip.over_at == std::optional<SimTime>(at(30ms)));
+
+        // Non-skipped multi-rate participant step folds into lcm.
+        const Scenario active = read("vehicle_sil_scenario: 1\nsteps:\n"
+                                     "  - set: { Body.level: 5 }\n");
+        CHECK(scenario_origin_align(active, 5ms) == std::optional<SimDuration>(10ms));
+    }
 }

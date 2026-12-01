@@ -248,7 +248,7 @@ While a scenario runs, the Control Server refuses writes. Its clients read, move
 Where to change:
 
 - `ServerOptions::observe_only` and its scope (`ObserveOnly::Refuses`: every change, or the writes alone)
-- The rule that the launcher asks: the row `scenario-running`, `dynamic_scenario_running()`, and `always_refused()` in `libs/runner/src/control_rules.cpp`
+- The rule that the launcher asks: the row `scenario-running`, `ControlSituation::dynamic_scenario_running`, and `always_refused()` in `libs/runner/src/control_rules.cpp`
 - `Effect` in `libs/control_grpc/src/auth.hpp`, and `rpc_rules()` in `auth.cpp`
 - The code that rejects calls: `guarded()` in `control_service.cpp`
 - The code that sets it up: `libs/launch/src/endpoints/control_server.cpp` (`make_server()` wires `options.write_refusal` dynamically for all runs so `run_scenario` locks and unlocks writes on the fly)

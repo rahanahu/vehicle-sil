@@ -130,6 +130,15 @@ struct ScenarioRun
 /// motion lengths, hold/within windows), saturated at `config::kMaxMillis + 1` on overflow.
 [[nodiscard]] std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept;
 
+/// Common virtual-time step alignment period for anchoring a dynamic scenario (`lcm` of controller
+/// `step` and all participant steps referenced by `scenario` when any step is not skipped). Returns
+/// empty on non-positive `step` or 64-bit overflow.
+[[nodiscard]] std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step) noexcept;
+
+/// Smallest multiple of `align_ms` greater than or equal to `min_origin_ms`, or empty on overflow
+/// past `config::kMaxMillis` or invalid arguments.
+[[nodiscard]] std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept;
+
 /// What the engine writes through (the run: the hub; a test: a model).
 class ScenarioPort
 {
