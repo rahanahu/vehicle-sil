@@ -152,7 +152,7 @@ python -m vehicle_sil_control operation 1 --json
 ### Key virtual-time boundaries
 
 - **`SimTime` is required**: All time and duration arguments on `Control` and `c.sim` require `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; properties `.ns`, `.ms`, `.s`). Bare `int` raises `TypeError`.
-- **Schedule writes strictly after paused time**: Once paused at virtual time `P` after step 0, some peers have already executed their step at `P`. Schedule `at=P + ns(1)` (or pass `step=...` to `write_and_apply`) rather than `at=P`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
+- **Schedule writes strictly after paused time**: Once paused at virtual time `P` after step 0, some peers have already executed their step at `P`. `write_and_apply()` forwards `at` unchanged (`step=...` advances time so waiting for `done` does not deadlock, it does not shift `at`), so pass `at=P + ns(1)` (or `late="apply_next"`) together with `write_and_apply(..., at=P + ns(1), step=...)` rather than `at=P`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
 - **Do not wait for `done` while paused**: A queued write is applied inside an ECU step. While paused, use `write_and_apply(..., step=...)`, or wait `until="queued"`, advance time, and then wait `until="done"`.
 - **Bind `Control` to a single run**: Against `Serve`, obtain `Control` from `run.control()` (or pass `--run <id>` in the CLI) to avoid `run-required` / `run-changed` errors.
 - **Manual-run timelines**: Passing `timeline=...` without `scenario=...` requires at least one of `record`, `record_events=True`, or `record_can=True`.

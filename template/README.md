@@ -238,4 +238,4 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 
 ## License
 
-The files of this template are under MIT-0 (MIT No Attribution, `LICENSE`). A project that you create from a copy of the template does not need to keep the copyright or license notice of this template. vehicle-sil itself and its dependencies, which the template pulls in, keep their own licenses (vehicle-sil is MIT; for the dependencies, see `THIRD_PARTY_NOTICES.md` of vehicle-sil).
+The files of this template are under MIT-0 (MIT No Attribution, `LICENSE`). A project that you create from a copy of the template does not need to keep the copyright or license notice of this template. The bundled `schema/` and `.agents/skills/` files are copied from vehicle-sil itself and remain under the MIT License. vehicle-sil itself and its dependencies, which the template pulls in, keep their own licenses (vehicle-sil is MIT; for the dependencies, see `THIRD_PARTY_NOTICES.md` of vehicle-sil).

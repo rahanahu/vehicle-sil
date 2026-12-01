@@ -189,7 +189,7 @@ Windows では `uv venv` にも `--managed-python` を付けます。run の起�
 
 `schema/` のファイルは手で編集しません。`get_tools.py` が、ツールに入っているスキーマで上書きするためです。上書きするのは同じ名前のファイルだけで、自分で追加したファイルはそのまま残ります。
 
-`.agents/skills/` に対応する AI コーディングエージェントは、同梱の `vehicle-sil-*` スキルを自動で読み込みます（Claude Code では `.claude/skills/<name>` からリンクします: `ln -s ../../.agents/skills/<name> .claude/skills/<name>`）。詳しくは「[AI エージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.8.0/docs/ja/ai-workflow.md)」を参照してください。
+`.agents/skills/` に対応する AI コーディングエージェントは、同梱の `vehicle-sil-*` スキルを自動で読み込みます（Claude Code では `.claude/skills/<name>` からリンクします: `ln -s ../../.agents/skills/<name> .claude/skills/<name>`）。詳しくは「[AI コーディングエージェントとの連携](https://github.com/rahanahu/vehicle-sil/blob/v0.8.0/docs/ja/ai-workflow.md)」を参照してください。
 
 ## 自分の ECU にする
 
@@ -238,4 +238,4 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 
 ## ライセンス
 
-このテンプレートのファイルは MIT-0（MIT No Attribution、`LICENSE`）です。コピーして作ったプロジェクトに、このテンプレートの著作権やライセンスの表示を残す必要はありません。テンプレートが取り込む vehicle-sil 本体とその依存ライブラリは、それぞれのライセンスのままです（vehicle-sil は MIT。依存ライブラリは vehicle-sil の `THIRD_PARTY_NOTICES.md`）。
+このテンプレートのファイルは MIT-0（MIT No Attribution、`LICENSE`）です。コピーして作ったプロジェクトに、このテンプレートの著作権やライセンスの表示を残す必要はありません。同梱の `schema/` と `.agents/skills/` は vehicle-sil 本体からのコピーであり、MIT ライセンスのままです。テンプレートが取り込む vehicle-sil 本体とその依存ライブラリは、それぞれのライセンスのままです（vehicle-sil は MIT。依存ライブラリは vehicle-sil の `THIRD_PARTY_NOTICES.md`）。

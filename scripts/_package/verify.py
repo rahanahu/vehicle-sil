@@ -377,6 +377,8 @@ def verify_command(args: argparse.Namespace) -> int:
         s.run([sys.executable, "-S", "-P", "-c",
                "import pathlib, sys, vehicle_sil_control as c; "
                "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address; "
+               "from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id, "
+               "SimTime, ms, ns, s, check_config, CheckResult; "
                "want = pathlib.Path(sys.argv[1]).resolve(); "
                "got = pathlib.Path(c.__file__).resolve(); "
                "assert want in got.parents, f'imported {got}, not under {want}'; "

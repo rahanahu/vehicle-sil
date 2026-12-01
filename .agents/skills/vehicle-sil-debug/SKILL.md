@@ -18,7 +18,7 @@ Diagnose failed runs and scenario tests progressively while keeping context smal
 
 Before re-running anything, extract the structured failure from the JSON result you already have:
 
-- **Overall outcome**: `result`, `end`, `ok`, `message`, `findings[]`, `participants[]` (`ended`, `exit_code`, `signal`, `control_link`), and `traffic.networks[].delivered`.
+- **Overall outcome (`run --json`, or under `runs[].run` in `test --json`)**: `result`, `end`, `ok`, `message`, `findings[]`, `participants[]` (`ended`, `exit_code`, `signal`, `control_link`), and `traffic.networks[].delivered`.
 - **Abnormal termination (`end_detail`)**: Present on `run --json` (and `runs[].run` in `test --json`) only when a participant failed, the controller recorded a failure reason, or `--timeout-ms` expired:
   - `failed_participant`, `failure_reason`, `timed_out`, `timeout_ms` (`timeout_ms` is non-null only when `timed_out` is `true`).
 - **Scenario step failure (`scenario.steps[].failure`)**: Present on the `failed` step in `run --json` even without `--timeline`:
@@ -109,7 +109,7 @@ delta = diff_timelines("fail.timeline.json", "fixed.timeline.json", atol=1e-6)
 print(delta["identical"], delta["variables"])
 ```
 
-Inspect `identical`, `first_divergence_ms`, `max_abs_diff`, `final_before`, and `final_after` to confirm the fix resolved the failure without unintended regressions on unrelated variables, events, or bus traffic.
+Inspect `identical` and per-series entries under `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`) to confirm the fix resolved the failure without unintended regressions on unrelated variables, events, or bus traffic.
 
 ## 5. Failure symptom triage map
 

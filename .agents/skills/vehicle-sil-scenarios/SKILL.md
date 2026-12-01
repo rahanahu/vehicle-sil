@@ -127,7 +127,13 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml \
 vehicle_sil_launch test simulation.yaml scenarios/ --timeout-ms 30000 --json
 ```
 
-Read `result`, `ok`, `errors`, `warnings`, and `findings[]` from JSON output. Each finding includes `severity`, `code`, `file`, `line`, and a fix hint in `message` (close variable/network names are suggested automatically). Pass `--strict` to treat warnings as errors.
+Inspect the command-specific JSON keys:
+
+- `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`).
+- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `end_detail`.
+- `test --json`: `result`, `passed`, `failed`, `skipped`, `runs[]` (each entry's `run` holds `run --json` fields), `findings[]`.
+
+Each entry in `findings[]` includes `severity`, `code`, `file`, `line`, and a fix hint in `message` (close variable/network names are suggested automatically). Pass `--strict` to treat warnings as errors.
 
 When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect `failure` / `end_detail` / `rerun_args` and slice a targeted `--timeline` instead of guessing or dumping raw files.
 

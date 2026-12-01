@@ -152,7 +152,7 @@ python -m vehicle_sil_control operation 1 --json
 ### 仮想時間の主な境界ルール
 
 - **`SimTime` が必須**: `Control` と `c.sim` のすべての時刻・期間引数には `SimTime`（`ms(x)`、`s(x)`、`ns(x)`、`SimTime.from_ms/from_s/from_ns`。属性 `.ns`、`.ms`、`.s`）を渡します。裸の `int` は `TypeError` になります。
-- **一時停止後の書き込み時刻**: ステップ 0 実行後に仮想時刻 `P` で停止している状態では、一部の peer がすでに `P` のステップを実行済みです。`at=P` ではなく `at=P + ns(1)` を指定するか、`write_and_apply(..., step=...)` を使います（`at=ms(0)` がステップ 0 の前に効くのは `--start-paused` の開始前停止だけです）。
+- **一時停止後の書き込み時刻**: ステップ 0 実行後に仮想時刻 `P` で停止している状態では、一部の peer がすでに `P` のステップを実行済みです。`write_and_apply()` は渡された `at` をずらさないため（`step=...` は一時停止中の `done` 待ちデッドロックを解消するための指定）、`at=P` ではなく `at=P + ns(1)`（または `late="apply_next"`）を `write_and_apply(..., at=P + ns(1), step=...)` と組み合わせて使います（`at=ms(0)` がステップ 0 の前に効くのは `--start-paused` の開始前停止だけです）。
 - **停止中に `done` を待たない**: キュー済みの書き込みは ECU ステップ内で確定します。停止中は `write_and_apply(..., step=...)` を使うか、`until="queued"` を待ってから時刻を進め、その後に `until="done"` を待ちます。
 - **1 つの run への束縛**: `Serve` に対しては必ず `run.control()`（CLI では `--run <id>`）を使い、`run-required` / `run-changed` を防ぎます。
 - **手動実行でのタイムライン記録**: `scenario=...` なしで `timeline=...` を渡す場合は、`record`、`record_events=True`、`record_can=True` のいずれか 1 つ以上を指定します。

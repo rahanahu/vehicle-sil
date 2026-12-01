@@ -1067,6 +1067,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn('sys.executable, "-S", "-P", "-c"', source)
         self.assertIn('sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "--help"', source)
         self.assertIn("from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address", source)
+        self.assertIn("from vehicle_sil_control import Timeline, TimelineError, diff_timelines, decode_j1939_id", source)
+        self.assertIn("SimTime, ms, ns, s, check_config, CheckResult", source)
         self.assertIn('for gui_only in ("aiohttp", "pydantic", "pyyaml"):', source)
 
     def test_user_skills_frontmatter_and_staging_exclude_developer_skills(self) -> None:
