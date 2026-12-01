@@ -374,7 +374,25 @@ class ServeClientTest(unittest.TestCase):
                 summary = tl.summary()
                 self.assertGreaterEqual(summary["variables"]["total"], 2)
 
-        # 2. Launch.id, Launch.control(), and Launch.timeline().
+            # Reusing an existing timeline path must still raise ServeError before wait() (never load stale file).
+            self.assertTrue(tl_serve.is_file())
+            with runner.start(
+                start_paused=True,
+                stop_at_ms=100,
+                record=["Engine.engine.speed"],
+                timeline=tl_serve,
+                timeout=scaled(60.0),
+            ) as run_reuse:
+                with run_reuse.control(timeout=scaled(10.0)) as c_reuse:
+                    c_reuse.sim.wait_paused(timeout=scaled(30.0))
+                    with self.assertRaises(ServeError):
+                        run_reuse.timeline()
+                    c_reuse.sim.resume()
+                res_reuse = run_reuse.wait(timeout=scaled(120.0))
+                self.assertEqual(res_reuse["result"], "passed", res_reuse)
+                self.assertIsInstance(run_reuse.timeline(), Timeline)
+
+        # 2. Launch.id, Launch.control(), and Launch.timeline() (even after wait_paused when 0-byte file exists).
         with Launch(
             LAUNCH,
             cfg,
@@ -384,11 +402,12 @@ class ServeClientTest(unittest.TestCase):
             timeline=tl_launch,
         ) as launch:
             self.assertTrue(launch.id)
-            with self.assertRaises(LaunchError):
-                launch.timeline()  # not written yet while paused/running
             with launch.control(timeout=scaled(10.0)) as c:
                 self.assertEqual(c.run, launch.id)
                 c.sim.wait_paused(timeout=scaled(30.0))
+                self.assertTrue(tl_launch.is_file())  # launcher has created the 0-byte file at run startup
+                with self.assertRaises(LaunchError):
+                    launch.timeline()  # must raise LaunchError, not TimelineError on 0-byte file
                 c.write_and_apply({"Engine": {"engine.throttle": 45.0}}, step=ms(40))
                 c.sim.resume()
             res_l = launch.wait(timeout=scaled(120.0))

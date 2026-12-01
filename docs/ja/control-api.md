@@ -601,7 +601,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 
 ランチャーが結果を出力せずに終わったときと、待つイベントが来ないまま実行が終わったときは、`LaunchError` です（メッセージに、結果、エラーの指摘とその `detail`（`--describe` の標準エラーなど、上限 500 文字）、結果なしの異常終了時にはコマンド・終了コード・標準エラー末尾を含みます）。
 
-自分でランチャーを起動するときは、`control_address(lines)` が、イベントの行（文字列か dict）から最初の `control_server` の `address` を返します。実行前に設定・シナリオを検証して `--describe` 由来の変数一覧を調べるには、`check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=False, strict=None, file_only=False, timeout=30.0)`（標準ライブラリのみ、`vehicle_sil_launch check --json` に厳密委譲）を使います。`CheckResult(ok, result, findings, participants, networks, scenario, raw)` と `.variables(participant=None, writable=None, include_builtin=False)` を返します。
+自分でランチャーを起動するときは、`control_address(lines)` が、イベントの行（文字列か dict）から最初の `control_server` の `address` を返します。実行前に設定・シナリオを検証して `--describe` 由来の変数一覧を調べるには、`check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=None, strict=None, file_only=False, timeout=30.0, cwd=None)`（標準ライブラリのみ、`vehicle_sil_launch check --json` に厳密委譲）を使います。`CheckResult(ok, result, findings, participants, networks, scenario, raw)` と `.variables(participant=None, writable=None, include_builtin=False)` を返します。
 
 ### 1 つのランチャーで順に実行する（`Serve`、`RunHandle`）
 
@@ -742,7 +742,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 - 進んでいる途中なら、`paused` は偽で、`now` は進む前か途中の時刻です（速ければ、もう達して止まっていることもあります）。
 - `step()` の止まる時刻は、そのレスポンスにあります: 進んでいる途中なら `pause_target`、そこで止まった後なら `now`（`paused` は真）です。標準入力やほかのクライアントが同時に時間のコマンドを送ると、レスポンスはそのコマンドの後の状態のことがあります。ランチャーの `command` のイベントには、step ごとにその step の時刻（`at_ms`）があります。
 - 開始後の一時停止中に `sim.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新し、`sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `sim.run_until(T)` を使います。
-- 止まっている時刻より前の `T` を渡した `sim.run_until(T)` は `INVALID_ARGUMENT`（`out-of-range`）で拒まれ、メッセージに今の時刻が入ります。今の時刻と等しい `T` はエラーになりません。シミュレーションはそこで止まったままで、呼び出しは今の `TimeState` を返します。進んでいる途中は、今の時刻以前の `T` でもエラーになりません（要求が届くまでに時刻が `T` を越えることがあるためです）。次のコントローラーのステップで止まります（最初のステップの前の待機では、`run_until(0)` は時刻 0 のステップを実行します。[始まる前に書く](#始まる前に書く--start-paused)）。
+- 止まっている時刻より前の `T` を渡した `sim.run_until(T)` は `INVALID_ARGUMENT`（`out-of-range`）で拒まれ、メッセージに今の時刻が入ります。今の時刻と等しい `T` はエラーになりません。シミュレーションはそこで止まったままで、呼び出しは今の `TimeState` を返します。進んでいる途中は、今の時刻以前の `T` でもエラーになりません（要求が届くまでに時刻が `T` を越えることがあるためです）。次のコントローラーのステップで止まります（最初のステップの前の待機では、`run_until(ms(0))` は時刻 0 のステップを実行します。[始まる前に書く](#始まる前に書く--start-paused)）。
 - `TimeState.running` が偽のとき、`ended` が真なら終わっていて、偽ならまだ始まっていません。
 
 ### Peer と変数の情報（`peers()`、`watch()`）
@@ -883,7 +883,7 @@ if res.matched:
 | ルール | 内容 |
 |---|---|
 | 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各 `step_and_wait()` 後に `predicate` を評価し、真になるか `elapsed >= max_duration` まで進めます（最後のステップは `max_duration` を超えないよう切り詰めます）。 |
-| サンプルの鮮度 | 各 `step_and_wait()` の後、停止時刻ちょうどのサンプル（`Values.time >= now`）が到着するのを短時間だけ待ってから `predicate` を呼びます。決定的整合のため、`step` は Peer のステップおよび `sample_period`（既定 10 ms）の倍数を選んでください。 |
+| サンプルの鮮度 | `now` より前に始まったステップの値は必ず含まれます（`consistent` が真）。ちょうど `now` に始まるステップのサンプルについては、`step_until()` はバックオフ付きで最大 50 ms（実時間、`timeout` の範囲内）まで `Values.time >= now` の到着を待つため、非整列な `step` でもハングしません。`now` 時点のステップまで含めた厳密な決定性には、`step` を対象 Peer の `step_ms` と `sample_period`（既定 10 ms）の倍数に合わせてください。 |
 | 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
 
 ### タイムラインをオフラインで解析する（`Timeline`）
@@ -973,6 +973,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | Python の例外と警告 | 出るとき |
 |---|---|
 | `ControlError` | 呼び出しが失敗しました（`code` と `reason` に失敗の内容が入ります）。 |
+| `WriteError` | `ControlError` のサブクラスです。`Operation.raise_for_status()` や `Control.write_and_apply()` で 1 つ以上の宛先が失敗したときに上がります（`operation` と `failed` に構造化された失敗情報を持ち、メッセージにヒントが付きます）。 |
 | `LaunchError` | ランチャーが結果を出力せずに終わったか、待つイベントが来ないまま実行が終わりました。 |
 | `ServeError` | `LaunchError` のサブクラスです。常駐 `serve` のコマンド（`prepare`、`start`、`status`）が拒否・時間切れになったか、常駐ランチャーが起動失敗または予期せず終了しました（`reason` に `"trace-enabled"` や `"busy"` などの拒否・失敗コードが入ることがあります）。 |
 | `TimelineError` | `ValueError` のサブクラスです。タイムラインファイルが読めない、形式 2 でない、構造が不正、またはクエリ引数が不正なときに上がります。 |

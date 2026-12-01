@@ -601,7 +601,7 @@ In `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tl
 
 If the launcher ends without printing a result, or the run ends before the awaited event arrives, `LaunchError` is raised. Its message includes the result, error findings with their `detail` (such as `--describe` stderr, capped to 500 characters), and—on abnormal exit without a result—the command, exit code, and captured stderr tail.
 
-If you start the launcher yourself, `control_address(lines)` returns `address` of the first `control_server` event in the event lines (strings or dicts). To validate a configuration or scenario and inspect described variables before starting a run, call `check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=False, strict=None, file_only=False, timeout=30.0)` (standard library only; delegates strictly to `vehicle_sil_launch check --json`). It returns `CheckResult(ok, result, findings, participants, networks, scenario, raw)` with `.variables(participant=None, writable=None, include_builtin=False)`.
+If you start the launcher yourself, `control_address(lines)` returns `address` of the first `control_server` event in the event lines (strings or dicts). To validate a configuration or scenario and inspect described variables before starting a run, call `check_config(launcher, config, *, variant=None, scenario=None, case=None, params=None, disable=None, enable=None, manual=None, strict=None, file_only=False, timeout=30.0, cwd=None)` (standard library only; delegates strictly to `vehicle_sil_launch check --json`). It returns `CheckResult(ok, result, findings, participants, networks, scenario, raw)` with `.variables(participant=None, writable=None, include_builtin=False)`.
 
 ### Run sequentially in one launcher (`Serve`, `RunHandle`)
 
@@ -742,7 +742,7 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 - While the simulation is advancing, `paused` is false and `now` is the time before or during the advance. If the simulation is fast, it may already have reached the time and stopped.
 - Where a `step()` ends is in its response: `pause_target` while the simulation is advancing, and `now` once it has stopped there (`paused` is true). If stdin or another client sends a time command at the same moment, the response may already show that command's effect; the launcher's `command` event of each step has the time of that step (`at_ms`).
 - Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming, and `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
-- `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(0)` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
+- `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(ms(0))` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
 - When `TimeState.running` is false, `ended` is true if the simulation has ended, and false if it has not started yet.
 
 ### Peers and variable information (`peers()`, `watch()`)
@@ -883,7 +883,7 @@ if res.matched:
 | Rule | Details |
 |---|---|
 | Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. `predicate` is evaluated on the initial snapshot (`steps == 0`) and after each `step_and_wait()` until `predicate` is truthy or `elapsed >= max_duration` (clamping the final step to `max_duration`). |
-| Sample freshness | After each `step_and_wait()`, `step_until()` briefly allows samples stamped at the paused time (`Values.time >= now`) to arrive before calling `predicate`. Choose `step` as a multiple of the peer's step and `sample_period` (10 ms by default) for deterministic alignment. |
+| Sample freshness | Every step strictly before `now` is guaranteed present (`consistent` is `True`). For samples stamped exactly at `now`, `step_until()` polls with backoff up to 50 ms wall-clock (bounded by `timeout`) for `Values.time >= now` to arrive so off-grid `step` sizes never hang. For strict cross-run determinism on the step at `now`, choose `step` as a multiple of the target peers' `step_ms` and `sample_period` (10 ms by default). |
 | The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than `max_duration` can reach. |
 
 ### Analyze timelines offline (`Timeline`)
@@ -973,6 +973,7 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Python exception or warning | Raised when |
 |---|---|
 | `ControlError` | A call failed (`code` and `reason` describe the failure). |
+| `WriteError` | Subclass of `ControlError`; raised by `Operation.raise_for_status()` and `Control.write_and_apply()` when one or more target peers fail (`operation` and `failed` hold the structured targets, with actionable hints in the message). |
 | `LaunchError` | The launcher ended without printing a result, or the run ended before the awaited event arrived. |
 | `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"` or `"busy"`). |
 | `TimelineError` | Subclass of `ValueError`; a timeline file could not be read, is not format 2, has malformed structure, or received an invalid query argument. |

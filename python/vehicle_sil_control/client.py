@@ -25,7 +25,7 @@ from .grpc_helpers import (
     trailing_reason,
 )
 from .protocol import REASON_RUN_REQUIRED
-from .sim_time import NS_PER_MS, SimTime, ms, ns, require_sim_time, s
+from .sim_time import SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
@@ -160,8 +160,8 @@ class Variable:
 
     @property
     def writable(self) -> bool:
-        """Whether a client may write to this variable (`causality != "output"`)."""
-        return self.causality != "output"
+        """Whether a client may write to this variable (`causality in ("input", "parameter")`)."""
+        return self.causality in ("input", "parameter")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -750,18 +750,40 @@ class Control:
         """Write variables, optionally advance simulation time by `step`, wait until applied, and raise `WriteError` on failure.
 
         When `step` is provided (for paused stepping workflows):
-        1. Sends the write and waits until `until="queued"`.
-        2. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
+        1. Validates `step > ms(0)` and checks `sim.time()` is paused before sending any write so invalid
+           arguments or a non-paused simulation never leak a queued write into an ECU.
+        2. Sends the write and waits until `until="queued"`.
+        3. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
            instead of hanging until timeout.
-        3. Calls `sim.step_and_wait(step)` to advance simulation time.
-        4. Waits until `until="done"` and calls `raise_for_status()`.
+        4. Calls `sim.step_and_wait(step)` to advance simulation time.
+        5. Waits until `until="done"` and calls `raise_for_status()`.
 
         When `step` is `None`: sends the write, waits until `until="done"`, and calls `raise_for_status()`.
         """
         at_t = require_sim_time(at, name="at", allow_none=True)
         step_t = require_sim_time(step, name="step", allow_none=True)
+        if step_t is not None and step_t <= SimTime(0):
+            raise ValueError(f"step must be positive, got {step_t}")
         budget = _validate_optional_timeout(timeout)
         deadline = (_monotonic() + budget) if budget is not None else None
+
+        if step_t is not None:
+            _remaining_timeout(deadline, default=30.0, label="write_and_apply")
+            state = self.sim.time()
+            if not state.available:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "write_and_apply(..., step=...) requires time control, which this server does not provide",
+                    reason="not-available",
+                )
+            if not state.paused:
+                reason = "not-running" if state.ended else "not-paused"
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "write_and_apply(..., step=...) requires a paused simulation "
+                    "(omit step=... while running, or pause first)",
+                    reason=reason,
+                )
 
         seq = self.write(writes, at=at_t, late=late)
         if step_t is not None:
@@ -793,14 +815,19 @@ class Control:
         collect: bool = False,
         timeout: Optional[float] = None,
     ) -> StepUntilResult:
-        """Step a paused simulation deterministically until `predicate(snapshot)` becomes truthy or `max_duration` elapses.
+        """Step a paused simulation until `predicate(snapshot)` becomes truthy or `max_duration` elapses.
 
-        Takes an initial `snapshot(peers=peers, builtin=builtin)` and checks `predicate(snap)` before
-        stepping (`steps == 0`). Then repeats `sim.step_and_wait(delta)` (clamping the final step so
-        elapsed simulation time does not exceed `max_duration`) followed by `snapshot(...)` until
-        `predicate(snap)` is truthy or `elapsed >= max_duration`. Because `snapshot()` runs after
-        `step_and_wait()` pauses the simulation, every step before `snap.time.now` is reflected in
-        `snap.values` (`snap.consistent` is `True`).
+        Evaluates `predicate(snap)` on an initial `snapshot(peers=peers, builtin=builtin)` (`steps == 0`),
+        then repeats `sim.step_and_wait(delta)` (clamping the final step so elapsed simulation time does
+        not exceed `max_duration`) followed by `snapshot(...)` until `predicate(snap)` is truthy or
+        `elapsed >= max_duration`.
+
+        Every step strictly before `snap.time.now` is guaranteed present (`snap.consistent` is `True`).
+        For samples stamped exactly at `snap.time.now`, a short bounded settle window (up to 50 ms
+        wall-clock with backoff, bounded by `timeout`) waits for `Values.time >= snap.time.now` before
+        returning the latest consistent snapshot so off-grid `step` sizes never hang. For strict
+        cross-run determinism on the step at `now`, choose `step` as a multiple of the target peers'
+        `step_ms` and `sample_period`.
         """
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
@@ -860,7 +887,7 @@ class Control:
         target_now: Optional[SimTime],
         deadline: Optional[float],
     ) -> Snapshot:
-        """Read a snapshot after pausing, allowing a brief bounded window for samples stamped at `target_now` to arrive."""
+        """Read a snapshot after pausing, allowing a bounded backoff window for samples stamped at `target_now` to arrive."""
         snap = self.snapshot(peers=peers, builtin=builtin)
         if target_now is None or not (snap.time.available and snap.time.paused):
             return snap
@@ -879,14 +906,19 @@ class Control:
 
         if _all_fresh(snap):
             return snap
-        settle_until = _monotonic() + 0.01
+        settle_until = _monotonic() + 0.05
         if deadline is not None:
             settle_until = min(settle_until, deadline)
-        while _monotonic() < settle_until:
-            _sleep(0.001)
+        delay = 0.001
+        while True:
+            now_wall = _monotonic()
+            if now_wall >= settle_until:
+                break
+            _sleep(min(delay, settle_until - now_wall))
             snap = self.snapshot(peers=peers, builtin=builtin)
             if _all_fresh(snap) or not snap.time.paused:
                 break
+            delay = min(delay * 2.0, 0.01)
         return snap
 
     def operation(self, seq: int) -> Operation:

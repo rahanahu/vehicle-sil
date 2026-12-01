@@ -70,12 +70,16 @@ class CheckResult:
                 is_builtin = bool(v.get("builtin", False))
                 if not include_builtin and is_builtin:
                     continue
-                is_writable = v.get("causality") != "output"
+                is_writable = v.get("causality") in ("input", "parameter")
                 if writable is not None and is_writable != writable:
                     continue
                 entry: Dict[str, Any] = {"participant": p_name, **v, "writable": is_writable}
                 out.append(entry)
         return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
 
 
 def _format_param_value(key: str, value: object) -> str:
@@ -102,7 +106,7 @@ def check_config(
     params: Optional[Mapping[str, Union[bool, int, float, str]]] = None,
     disable: Optional[Sequence[str]] = None,
     enable: Optional[Sequence[str]] = None,
-    manual: Union[bool, Sequence[str], None] = False,
+    manual: Optional[Sequence[str]] = None,
     strict: Optional[bool] = None,
     file_only: bool = False,
     timeout: float = 30.0,
@@ -128,12 +132,7 @@ def check_config(
 
     disable_list = validate_name_sequence(disable, "disable") if disable is not None else []
     enable_list = validate_name_sequence(enable, "enable") if enable is not None else []
-    if manual is False or manual is None:
-        manual_list: List[str] = []
-    elif manual is True:
-        raise TypeError("manual must be a sequence of participant names (or False/None), not True")
-    else:
-        manual_list = validate_name_sequence(manual, "manual")
+    manual_list = validate_name_sequence(manual, "manual") if manual is not None else []
 
     cmd: List[str] = [os.fspath(launcher), "check", "--json"]
     if variant is not None:
@@ -185,7 +184,7 @@ def check_config(
             f"vehicle_sil_launch check produced no JSON output (exit code {proc.returncode}){detail}"
         )
     try:
-        raw = json.loads(stdout)
+        raw = json.loads(stdout, parse_constant=_reject_json_constant)
     except ValueError as exc:
         stderr_tail = proc.stderr.strip()[-400:]
         detail = f" (stderr: {stderr_tail})" if stderr_tail else ""

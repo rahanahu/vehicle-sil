@@ -9,6 +9,7 @@ to construct values explicitly.
 from __future__ import annotations
 
 import dataclasses
+from fractions import Fraction
 import math
 from typing import Optional, Tuple, Union, overload
 
@@ -129,7 +130,7 @@ class SimTime:
         if isinstance(other, int):
             if other == 0:
                 raise ZeroDivisionError("SimTime division by zero")
-            return SimTime(int(round(self.ns / other)))
+            return SimTime(round(Fraction(self.ns, other)))
         if isinstance(other, float):
             if not math.isfinite(other):
                 raise ValueError(f"cannot divide SimTime by non-finite float {other!r}")

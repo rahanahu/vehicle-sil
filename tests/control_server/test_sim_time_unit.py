@@ -85,6 +85,10 @@ class SimTimeUnitTest(unittest.TestCase):
         self.assertEqual(a / 4, ms(25))
         self.assertEqual(a / 2.5, ms(40))
         self.assertEqual(a // 3, ns(33_333_333))
+        # Exact arbitrary-precision int division (no float rounding loss above 2**53 or OverflowError).
+        big = ns((1 << 60) + 2)
+        self.assertEqual(big / 2, ns((1 << 59) + 1))
+        self.assertEqual(ns(10**400) / 10**399, ns(10))
 
         # Ratio, floor division, modulo, divmod between SimTime
         self.assertEqual(a / b, 4.0)
@@ -218,6 +222,7 @@ class CheckConfigUnitTest(unittest.TestCase):
                         {"name": "engine.throttle", "type": "real", "causality": "input", "builtin": False, "unit": "%"},
                         {"name": "engine.speed", "type": "integer", "causality": "output", "builtin": False, "unit": "rpm"},
                         {"name": "engine.gain", "type": "real", "causality": "parameter", "builtin": False},
+                        {"name": "engine.unknown", "type": "real", "causality": "unspecified", "builtin": False},
                     ],
                 },
                 {
@@ -281,7 +286,7 @@ class CheckConfigUnitTest(unittest.TestCase):
         self.assertIn("--strict=true", argv)
         self.assertNotIn("--file-only", argv)
 
-        # Default variables(): excludes builtins, includes all participants.
+        # Default variables(): excludes builtins, includes all participants; unknown causality is fail-closed writable=False.
         all_app = res.variables()
         self.assertEqual(
             [(v["participant"], v["name"], v["writable"]) for v in all_app],
@@ -289,6 +294,7 @@ class CheckConfigUnitTest(unittest.TestCase):
                 ("Engine", "engine.throttle", True),
                 ("Engine", "engine.speed", False),
                 ("Engine", "engine.gain", True),
+                ("Engine", "engine.unknown", False),
                 ("Dashboard", "dashboard.speed", False),
             ],
         )
@@ -296,11 +302,11 @@ class CheckConfigUnitTest(unittest.TestCase):
         writable_eng = res.variables(participant="Engine", writable=True)
         self.assertEqual([v["name"] for v in writable_eng], ["engine.throttle", "engine.gain"])
         readonly_eng = res.variables("Engine", writable=False)
-        self.assertEqual([v["name"] for v in readonly_eng], ["engine.speed"])
+        self.assertEqual([v["name"] for v in readonly_eng], ["engine.speed", "engine.unknown"])
         with_builtin = res.variables("Engine", include_builtin=True)
         self.assertEqual(
             [v["name"] for v in with_builtin],
-            ["ecu.connected", "engine.throttle", "engine.speed", "engine.gain"],
+            ["ecu.connected", "engine.throttle", "engine.speed", "engine.gain", "engine.unknown"],
         )
 
     def test_check_config_returns_non_ok_on_failed_exit_codes(self) -> None:
@@ -326,10 +332,14 @@ class CheckConfigUnitTest(unittest.TestCase):
             self._run_with_fake("print('not json')")
         with self.assertRaises(LaunchError):
             self._run_with_fake("import json; print(json.dumps({'vehicle_sil_check': 99, 'result': 'passed'}))")
+        with self.assertRaises(LaunchError):
+            self._run_with_fake("print('{\"vehicle_sil_check\": 2, \"result\": \"passed\", \"bad\": NaN}')")
 
     def test_check_config_argument_validation(self) -> None:
         with self.assertRaises(TypeError):
-            check_config("launch", "sim.yaml", manual=True)
+            check_config("launch", "sim.yaml", manual=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            check_config("launch", "sim.yaml", manual=False)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             check_config("launch", "sim.yaml", strict="yes")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):

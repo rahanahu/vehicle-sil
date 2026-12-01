@@ -378,16 +378,43 @@ class LaunchedTest(unittest.TestCase):
             self.assertEqual(bad_ctx.exception.failed[0].peer, "Engine")
             self.assertEqual(bad_ctx.exception.failed[0].status, "invalid")
 
+            # write_and_apply rejects non-positive step before issuing any write (no leaked ECU mutation).
+            for bad_step in (ms(0), ms(-5)):
+                with self.assertRaises(ValueError):
+                    bound.write_and_apply({"Engine": {"engine.throttle": 77.0}}, step=bad_step)
+            bound.sim.step_and_wait(ms(10))
+            self.assertEqual(bound.snapshot(["Engine"]).values["Engine"].values["engine.throttle"], 60.0)
+
+            # write_and_apply(..., step=...) while running fails fast without leaking a write.
+            import grpc
+            bound.sim.set_speed(0.1)
+            bound.sim.resume()
+            try:
+                deadline = time.monotonic() + scaled(5.0)
+                while bound.sim.time().paused and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(bound.sim.time().paused)
+                with self.assertRaises(ControlError) as not_paused_ctx:
+                    bound.write_and_apply({"Engine": {"engine.throttle": 88.0}}, step=ms(10))
+                self.assertEqual(not_paused_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(not_paused_ctx.exception.reason, "not-paused")
+            finally:
+                bound.sim.pause()
+                bound.sim.wait_paused()
+                bound.sim.set_speed(None)
+            bound.sim.step_and_wait(ms(20))
+            self.assertEqual(bound.snapshot(["Engine"]).values["Engine"].values["engine.throttle"], 60.0)
+
             # write_and_apply on a past timestamp raises WriteError with `late` hint.
             with self.assertRaises(WriteError) as late_ctx:
                 bound.write_and_apply({"Engine": {"engine.throttle": 10.0}}, at=ms(0), step=ms(20))
             self.assertEqual(late_ctx.exception.reason, "late")
             self.assertIn("now + ms(", str(late_ctx.exception))
 
-            # step_until matches deterministically and collects snapshots.
+            # step_until matches deterministically and collects snapshots (60% throttle caps at 2000 rpm; 90% drives to 2600 rpm).
             bound.write_and_apply({"Engine": {"engine.throttle": 90.0}}, step=ms(10))
             res = bound.step_until(
-                lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 2000,
+                lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 2400,
                 step=ms(20),
                 max_duration=s(2),
                 peers=["Engine"],
@@ -399,7 +426,7 @@ class LaunchedTest(unittest.TestCase):
             self.assertTrue(res.snapshot.consistent)
             self.assertEqual(res.time, res.snapshot.time.now)
             self.assertEqual(len(res.samples), res.steps + 1)
-            self.assertGreaterEqual(res.snapshot.values["Engine"].values["engine.speed"], 2000)
+            self.assertGreaterEqual(res.snapshot.values["Engine"].values["engine.speed"], 2400)
 
             # step_until stops at max_duration without matching when predicate stays False.
             before = bound.sim.time().now
@@ -429,6 +456,12 @@ class ConversionTest(unittest.TestCase):
         brake = client._variable(pb.VariableInfo(name="cabin.parking_brake", type=pb.VALUE_TYPE_BOOL,
                                                  causality=pb.CAUSALITY_OUTPUT))
         self.assertEqual((brake.type, brake.writable), ("bool", False))
+        unspecified = client._variable(pb.VariableInfo(name="cabin.mystery", type=pb.VALUE_TYPE_BOOL,
+                                                       causality=pb.CAUSALITY_UNSPECIFIED))
+        self.assertFalse(unspecified.writable)
+        param = client._variable(pb.VariableInfo(name="cabin.gain", type=pb.VALUE_TYPE_REAL,
+                                                 causality=pb.CAUSALITY_PARAMETER))
+        self.assertTrue(param.writable)
         for value in (True, False, 7, 2.5):
             back = client._value(client._to_value(value))
             self.assertEqual((type(back), back), (type(value), value))

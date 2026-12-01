@@ -332,11 +332,17 @@ class RunHandle:
         return Control(addr, run=self._id, **options)
 
     def timeline(self) -> "Timeline":
-        """Load the recorded `Timeline` for this run (requires `timeline=<path>`)."""
+        """Load the recorded `Timeline` for this run (`timeline=<path>` must have been passed to `start()`).
+
+        Raises `ServeError` (a subclass of `LaunchError`) if no timeline path was configured, if the run
+        has not finished yet (call `wait()` first), or if the timeline file was not written.
+        """
+        with self._serve._changed:
+            finished = self._result_event is not None or self._serve._ended
+            result_obj = self.result
         path = self._timeline_path
         if path is None:
-            res = self.result
-            res_tl = res.get("timeline") if isinstance(res, Mapping) else None
+            res_tl = result_obj.get("timeline") if isinstance(result_obj, Mapping) else None
             if isinstance(res_tl, str) and res_tl:
                 path = (
                     os.path.join(self._serve._cwd, res_tl)
@@ -347,13 +353,11 @@ class RunHandle:
             raise ServeError(
                 f"run {self._id} has no timeline path: pass timeline=<path> to start() / Launch() to record one"
             )
+        if not finished:
+            raise ServeError(
+                f"run {self._id} has not finished yet (timeline file {path!r} is not ready): call wait() first"
+            )
         if not os.path.isfile(path):
-            with self._serve._changed:
-                finished = self._result_event is not None or self._serve._ended
-            if not finished:
-                raise ServeError(
-                    f"timeline file {path!r} for run {self._id} does not exist yet: call wait() for the run to finish first"
-                )
             raise ServeError(f"timeline file {path!r} was not written by run {self._id}")
         from .timeline import Timeline
 
