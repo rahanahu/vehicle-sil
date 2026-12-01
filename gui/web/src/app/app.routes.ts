@@ -13,6 +13,11 @@ export const routes: Routes = [
     loadComponent: () => import('./variables/variables-page').then((m) => m.VariablesPage),
   },
   {
+    path: 'can',
+    title: $localize`CAN モニター - vehicle-sil`,
+    loadComponent: () => import('./can/can-page').then((m) => m.CanPage),
+  },
+  {
     path: 'design',
     title: $localize`ネットワークの設計 - vehicle-sil`,
     loadComponent: () => import('./design/design-page').then((m) => m.DesignPage),

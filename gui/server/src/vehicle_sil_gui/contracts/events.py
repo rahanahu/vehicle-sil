@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError, field_validator
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError, ValidationInfo, field_validator
 
 from .base import (
+    CanBatchFrameTuple,
     CommandId,
     ContractModel,
     ExactLiteral2,
@@ -183,6 +184,37 @@ class ScenarioStepEvent(_LauncherEventBase):
     status: StrictStr
 
 
+class CanStatusEvent(_LauncherEventBase):
+    event: Literal["can_status"]
+    state: Literal["recording", "no_can_networks", "ended"]
+    networks: list[StrictStr]
+
+
+class CanBatchEvent(_LauncherEventBase):
+    event: Literal["can_batch"]
+    networks: list[StrictStr]
+    frames: list[CanBatchFrameTuple]
+
+    @field_validator("frames")
+    @classmethod
+    def _check_net_indices(cls, value: list[CanBatchFrameTuple], info: ValidationInfo) -> list[CanBatchFrameTuple]:
+        networks = info.data.get("networks")
+        if isinstance(networks, list):
+            n = len(networks)
+            for frame in value:
+                if frame[1] >= n:
+                    raise ValueError(f"net_idx {frame[1]} out of range for {n} networks")
+        return value
+
+
+class CanDroppedEvent(_LauncherEventBase):
+    event: Literal["can_dropped"]
+    count: CommandId
+    queue: dict[StrictStr, CommandId] = Field(default_factory=dict)
+    stream: dict[StrictStr, CommandId] = Field(default_factory=dict)
+    untimed: dict[StrictStr, CommandId] = Field(default_factory=dict)
+
+
 class HeartbeatEvent(_LauncherEventBase):
     event: Literal["heartbeat"]
 
@@ -206,6 +238,9 @@ _EVENT_MODELS: dict[str, tuple[type[OpenContractModel], str]] = {
     "result": (ResultEvent, "result is not an object"),
     "control_link": (ControlLinkEvent, "name or state is not a string"),
     "scenario_step": (ScenarioStepEvent, "index is not a whole number from 1, or status is not a string"),
+    "can_status": (CanStatusEvent, "state or networks is invalid"),
+    "can_batch": (CanBatchEvent, "networks or frames is invalid"),
+    "can_dropped": (CanDroppedEvent, "count, queue, stream, or untimed is invalid"),
 }
 _KNOWN_EVENT_KINDS: tuple[str, ...] = tuple(sorted((*_EVENT_MODELS, "heartbeat", "hello")))
 _KNOWN_EVENT_KIND_SET: frozenset[str] = frozenset(_KNOWN_EVENT_KINDS)

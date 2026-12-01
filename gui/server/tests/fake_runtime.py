@@ -34,6 +34,7 @@ DEFAULT_FEATURES = (
     "manual-timeline",
     "record-events",
     "record-can",
+    "can-live",
 )
 
 
@@ -119,6 +120,7 @@ _RUN_ALLOWED_RANGE_KEYS: dict[str, tuple[tuple[str, str], bool]] = {
 _EVENTS_V4_OTHER_KINDS = frozenset({
     "phase", "check", "registry", "control_server", "control_link",
     "scenario_step", "log", "log_dropped", "outside", "finding", "time", "heartbeat",
+    "can_status", "can_batch", "can_dropped",
 })
 
 
@@ -341,6 +343,32 @@ def validate_events_v4_event(ev: dict) -> None:
         assert isinstance(ev["result"], dict), ev
         assert isinstance(ev["launcher_ends"], bool), ev
         _validate_status_members(ev["status"], exact_keys=True)
+    elif kind == "can_status":
+        assert set(ev.keys()) == envelope | {"run", "state", "networks"}, ev
+        assert isinstance(ev["run"], str) and ev["run"], ev
+        assert ev["state"] in ("recording", "no_can_networks", "ended"), ev
+        assert isinstance(ev["networks"], list) and all(isinstance(n, str) for n in ev["networks"]), ev
+    elif kind == "can_batch":
+        assert set(ev.keys()) == envelope | {"run", "networks", "frames"}, ev
+        assert isinstance(ev["run"], str) and ev["run"], ev
+        assert isinstance(ev["networks"], list) and all(isinstance(n, str) for n in ev["networks"]), ev
+        assert isinstance(ev["frames"], list), ev
+        for fr in ev["frames"]:
+            assert isinstance(fr, list) and len(fr) == 6, fr
+            assert fr[0] is None or (type(fr[0]) in (int, float) and fr[0] >= 0), fr
+            assert type(fr[1]) is int and 0 <= fr[1] < len(ev["networks"]), fr
+            assert type(fr[2]) is int and 0 <= fr[2] <= 0x1FFFFFFF, fr
+            assert type(fr[3]) is int and 0 <= fr[3] <= 7, fr
+            assert type(fr[4]) is int and 0 <= fr[4] <= 64, fr
+            assert isinstance(fr[5], str), fr
+    elif kind == "can_dropped":
+        assert set(ev.keys()) == envelope | {"run", "count", "queue", "stream", "untimed"}, ev
+        assert isinstance(ev["run"], str) and ev["run"], ev
+        assert type(ev["count"]) is int and ev["count"] >= 0, ev
+        for bucket in ("queue", "stream", "untimed"):
+            assert isinstance(ev[bucket], dict), ev
+            for k, v in ev[bucket].items():
+                assert isinstance(k, str) and type(v) is int and v >= 0, (bucket, k, v)
     elif kind in _EVENTS_V4_OTHER_KINDS:
         pass
     else:
@@ -581,6 +609,7 @@ async def in_process_gui(
     variables: bool | None = None,
     source: Callable[[str, str], object] | None = None,
     variable_limits: object | None = None,
+    can_limits: object | None = None,
     stop_timeout_s: float | None = 1.0,
     silent_after_s: float = 5.0,
     token: str = "test-token",
@@ -597,7 +626,11 @@ async def in_process_gui(
             return await check_fn(argv, request, descriptions, text)
         return 0, default_check_result(argv[-1])
 
-    extra = {"variable_limits": variable_limits} if variable_limits is not None else {}
+    extra: dict[str, object] = {}
+    if variable_limits is not None:
+        extra["variable_limits"] = variable_limits
+    if can_limits is not None:
+        extra["can_limits"] = can_limits
     server = GuiServer(Options(
         root=root,
         launcher=FakeLauncher(features=features),

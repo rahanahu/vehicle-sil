@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, TypeAdapter, ValidationInfo, field_validator
 
 from .base import (
+    CanFrameTuple,
     CommandId,
     ContractModel,
     DEFAULT_PERIOD_MS_MAX,
@@ -27,10 +28,10 @@ from .base import (
     _OmitOnlyMixin,
 )
 from .events import LauncherEventPayload
-from .session import OperationRecord, SessionSummary, SessionWsSummary, VariablesSummary
+from .session import CanDropCounts, CanSummary, OperationRecord, SessionSummary, SessionWsSummary, VariablesSummary
 
 
-# ------------------------------------------------------------ WebSocket Client -> Server (3 frames)
+# ------------------------------------------------------------ WebSocket Client -> Server (5 frames)
 
 
 class WsAuthMessage(BaseModel):
@@ -87,13 +88,29 @@ class WsUnwatchMessage(BaseModel):
     id: CommandId
 
 
+class WatchCanPayload(_OmitOnlyMixin):
+    model_config = ConfigDict(extra="ignore", strict=True)
+    run_id: NonEmptyStr | None = None
+    after_seq: OmitNonNegInt = None
+    period_ms: OmitPosInt = None
+
+
+class WsWatchCanMessage(WatchCanPayload):
+    type: Literal["watch_can"]
+
+
+class WsUnwatchCanMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+    type: Literal["unwatch_can"]
+
+
 WsClientMessage = Annotated[
-    Union[WsAuthMessage, WsWatchMessage, WsUnwatchMessage],
+    Union[WsAuthMessage, WsWatchMessage, WsUnwatchMessage, WsWatchCanMessage, WsUnwatchCanMessage],
     Field(discriminator="type"),
 ]
 
 
-# ------------------------------------------------------------ WebSocket Server -> Client (13 frames)
+# ------------------------------------------------------------ WebSocket Server -> Client (15 frames)
 
 
 class ReplayInfo(ContractModel):
@@ -203,6 +220,24 @@ class WsErrorMessage(ContractModel):
     detail: Any
 
 
+class WsCanStatusMessage(ContractModel):
+    type: Literal["can_status"]
+    stream_seq: NonNegInt
+    run_id: NonEmptyStr
+    can: CanSummary
+
+
+class WsCanFramesMessage(ContractModel):
+    type: Literal["can_frames"]
+    run_id: NonEmptyStr
+    networks: list[StrictStr]
+    frames: list[CanFrameTuple]
+    dropped: CanDropCounts
+    client_dropped: NonNegInt
+    latest_seq: NonNegInt
+    has_more: StrictBool
+
+
 WsServerMessage = Annotated[
     Union[
         WsHelloMessage,
@@ -218,6 +253,8 @@ WsServerMessage = Annotated[
         WsDroppedMessage,
         WsResyncMessage,
         WsErrorMessage,
+        WsCanStatusMessage,
+        WsCanFramesMessage,
     ],
     Field(discriminator="type"),
 ]

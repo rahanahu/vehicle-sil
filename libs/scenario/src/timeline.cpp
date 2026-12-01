@@ -395,6 +395,29 @@ void TimelineRecord::can_frame(std::string_view network, SimTime at, std::uint32
     }
 }
 
+void TimelineRecord::note_can_dropped(std::string_view network, std::uint64_t count,
+                                      std::optional<SimTime> dropped_from)
+{
+    if (closed_ || !can_enabled_ || count == 0)
+    {
+        return;
+    }
+    NetworkCanFrames& nc = network_can_for(network);
+    nc.dropped += count;
+    if (dropped_from)
+    {
+        nc.dropped_from = nc.dropped_from ? std::min(*nc.dropped_from, *dropped_from) : *dropped_from;
+    }
+    if (!nc.frames.empty())
+    {
+        nc.dropped_before = nc.frames.front().at;
+    }
+    else
+    {
+        nc.dropped_before.reset();
+    }
+}
+
 void TimelineRecord::note_untimed_can_dropped(std::string_view network, std::uint64_t count)
 {
     if (closed_ || !can_enabled_ || count == 0)

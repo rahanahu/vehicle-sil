@@ -901,4 +901,84 @@ describe('RunPage: recording options', () => {
     sessionStorage.removeItem('vehicle-sil-gui-carry');
     localStorage.removeItem('vehicle-sil-gui-language');
   });
+
+  it('shows accurate CAN chip text when live CAN is off due to no-can-networks or unsupported (B4)', async () => {
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http.expectOne('api/configs').flush(response('configs'));
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    TestBed.tick();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    const host = fixture.nativeElement as HTMLElement;
+    const baseSession = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+    const emptyDrops = { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} };
+
+    harness.fake.last().send({
+      type: 'session',
+      stream_seq: 70,
+      session: {
+        ...baseSession,
+        id: 'can-off-net',
+        file: 'bad-lines.yaml',
+        state: 'running',
+        intent: { disable: [], manual: [], record_can: true },
+        can: {
+          state: 'off',
+          reason: 'no-can-networks',
+          networks: [],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          dropped: emptyDrops,
+        },
+      },
+    });
+    harness.fake
+      .last()
+      .send({ type: 'synced', stream_seq: 71, run_id: 'can-off-net', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await settle();
+    expect(host.querySelector('[data-testid="run-can-count"]')?.textContent?.trim()).toBe(
+      'CAN ネットワークなし',
+    );
+
+    harness.fake.last().send({
+      type: 'session',
+      stream_seq: 72,
+      session: {
+        ...baseSession,
+        id: 'can-off-unsup',
+        file: 'bad-lines.yaml',
+        state: 'running',
+        intent: { disable: [], manual: [], record_can: true },
+        can: {
+          state: 'off',
+          reason: 'unsupported',
+          networks: [],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          dropped: emptyDrops,
+        },
+      },
+    });
+    harness.fake
+      .last()
+      .send({ type: 'synced', stream_seq: 73, run_id: 'can-off-unsup', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await settle();
+    expect(host.querySelector('[data-testid="run-can-count"]')?.textContent?.trim()).toBe(
+      'ライブ CAN 非対応',
+    );
+  });
 });

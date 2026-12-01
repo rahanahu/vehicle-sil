@@ -92,6 +92,23 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     {
         recorder_.begin(transport);
     }
+    bool has_before_start_error = false;
+    {
+        const std::lock_guard lock(shared_.found_mutex);
+        has_before_start_error = !shared_.before_start_error.empty();
+    }
+    if (ctx_.plan.live_can && !cancelled() && !has_before_start_error)
+    {
+        if (ctx_.plan.can_networks.empty())
+        {
+            out_.event([](RunEvents& e) { e.can_status("no_can_networks", {}); });
+        }
+        else
+        {
+            can_recorder_.live_begins();
+            out_.event([this](RunEvents& e) { e.can_status("recording", can_recorder_.can_networks()); });
+        }
+    }
     // Not for a scenario that was refused: nothing would run after the hold, and its finding is
     // only told when the run ends. The simulation starts and is stopped at 0 at once.
     if (ctx_.holds() && !cancelled() && !scenario_.refused())
@@ -154,9 +171,9 @@ void wait_for_pause_at_start(SimulationController& controller)
 } // namespace
 
 RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-                   RunRecorder& recorder, RunParticipants& participants, RunOutcome& outcome) :
+                   RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants, RunOutcome& outcome) :
   ctx_(ctx), out_(out), control_(control), notes_(notes), participants_(participants), outcome_(outcome),
-  window_(ctx, out, control, scenario, recorder, shared_)
+  window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
 {
 }
 

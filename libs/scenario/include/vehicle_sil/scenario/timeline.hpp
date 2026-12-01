@@ -232,7 +232,7 @@ public:
     struct CanDrop
     {
         std::string network{};
-        std::uint64_t dropped = 0;               ///< frames evicted by timeline limits for this network
+        std::uint64_t dropped = 0;               ///< frames evicted by timeline or capture-ring limits for this network
         std::optional<SimTime> dropped_from{};   ///< virtual time of oldest evicted frame (null if dropped == 0)
         std::optional<SimTime> dropped_before{}; ///< virtual time of oldest kept frame (null if none kept or dropped == 0)
         std::uint64_t untimed_dropped = 0;       ///< frames rejected because SIL Kit event.timestamp < 0
@@ -277,6 +277,9 @@ public:
     /// Records one virtual-timestamped CAN frame (no-op unless enable_can() was called and record is open).
     void can_frame(std::string_view network, SimTime at, std::uint32_t id, bool extended, bool rtr, bool fd,
                    std::uint8_t dlc, std::span<const std::uint8_t> data);
+    /// Notes timed CAN frames dropped by the capture ring before reaching TimelineRecord.
+    void note_can_dropped(std::string_view network, std::uint64_t count,
+                          std::optional<SimTime> dropped_from = std::nullopt);
     /// Notes untimed CAN frames rejected because SIL Kit event.timestamp < 0.
     void note_untimed_can_dropped(std::string_view network, std::uint64_t count);
     /// The index in the written series of `variable` of the point that written() named

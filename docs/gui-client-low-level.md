@@ -42,7 +42,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `createClient(options)` |
 | Type | `ClientOptions` (`baseUrl`, `token`, `origin`, `http`, `socket`, `answerTimeoutMs`, `batchMs`, `watchPeriodMs`, `onError`) |
-| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`) |
+| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`) |
 | Constant | `DEFAULT_LIMITS` |
 
 ### Front door
@@ -81,7 +81,7 @@ In the browser, call `takeToken(window)`. It reads `#token=` from the URL, remov
 
 `ClientSession.allowed` is what the GUI server accepts now (`start`, `stop`, `force` and `save`, each with `ok`, a `reason` code and a `message`; `null` until the server says). `SessionView.launcherState` is the launcher's last `state` event (where the run stands and what it accepts; the larger `rev` wins; `null` until one arrives). `launcherAnswer(launcherState, name)` reads what it says of one operation (`write`, `pause`, ...): `reason` (`null` when the launcher accepts it) and `caution`. A launcher that has not said (no `state` yet, or no entry for the operation) does not accept it (`unsupported`). The front door's `controls` and `variables.bind` read the launcher with it.
 
-Ordered notifications (`session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation`, `error`, `synced`) arrive over the single WebSocket stream ordered by `(instance, run_id, stream_seq)`. Control frames (`synced`, `operation`, `error`, and launcher `command` events) flush immediately on a microtask without waiting for `batchMs`. HTTP mutation endpoints (`api/run`, `api/stop-session`, `api/prepare`, `api/time`, `api/write`) return acknowledgements while state updates arrive on the WebSocket stream.
+Ordered notifications (`session`, `event`, `allowed`, `runtime`, `variables`, `availability`, `operation`, `can_status`, `error`, `synced`) arrive over the single WebSocket stream ordered by `(instance, run_id, stream_seq)` (`can_frames` batches arrive out of band outside `stream_seq`). Control frames (`synced`, `operation`, `error`, and launcher `command` events) flush immediately on a microtask without waiting for `batchMs`. HTTP mutation endpoints (`api/run`, `api/stop-session`, `api/prepare`, `api/time`, `api/write`) return acknowledgements while state updates arrive on the WebSocket stream.
 
 `currentTarget()` returns the current `{ run_id, instance }` pair, or `null` when unknown. `currentInstance()` returns the last authenticated server instance even if no run exists, and retains it while disconnected. On reconnect to the same instance and run, the client sends `{ instance, run_id, after_stream_seq }` so the server resends only log events after that cursor; when the server instance changes, it starts fresh from the new `hello`.
 
@@ -114,6 +114,16 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 | Type | `QueuedOperation` (`session`, `seq`, `applied(options?)`), `WriteOptions` (`instance`, `atMs`, `late`, `timeoutMs`, `keepalive`, `signal`), `WriteWaitOptions` (`timeoutMs`, `signal`), `OperationView`, `OperationPeer`, `WatchProblem` |
 | Class | `WriteError` |
 | Constant | `WATCH_PERIOD_MS` (`100`), `WATCH_PERIODS_MS`, `WRITE_TIMEOUT_MS` (`10_000`), `HISTORY_MAX`, `HISTORY_TOTAL_MAX`, `OPERATIONS_KEPT` |
+
+### Live CAN trace (`client.can`)
+
+| Kind | Name |
+| --- | --- |
+| Type | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
+| Function | `decodeJ1939Id`, `formatCanDataHex`, `formatCanIdHex`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
+| Constant | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_CLIENT_CAN_FRAMES` (`10_000`) |
+
+`client.can` (also backing the sample `/can` live CAN monitor screen) subscribes lazily via `watch_can` / `unwatch_can` only while `watch()` is active, maintains a bounded client-side ring buffer per run, and automatically re-watches across reconnects and run switches.
 
 ### Binding variables to widgets (`bind`)
 
@@ -161,8 +171,8 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 | --- | --- |
 | Types of the `gui/protocol` shapes | `SessionSummary`, `ServerMessage`, `LauncherEvent`, `CheckResult`, `RunResult`, `RunCheck` (`check` of a run result: a check result without `participants` and `networks`), `AppInfo` and others |
 | Constants and functions | `PROTOCOL_VERSION`, `PHASES`, `severityRank` |
-| Parsers | `readServerMessage`, `readAppInfo`, `readConfigList`, `readConfigText`, `readSavedConfig`, `readCheckResponse`, `readConnections`, `readDashboardResponse`, `readPrepareResponse`, `readRecording`, `readRunResponse`, `readRuntimeStatus`, `readScenarioList`, `readSessionAllowed`, `readSessionResponse`, `readSessionRuntime`, `readTimeResponse`, `readVariablesSummary`, `readWriteResponse` |
-| Shapes of the variable API | `VariablesSummary`, `VariableSummary`, `ValuesMessage`, `OperationReport`, `VariableAvailability`, `WatchMessage`, `WriteAnswer` |
+| Parsers | `readServerMessage`, `readAppInfo`, `readCanDropCounts`, `readCanSummary`, `readConfigList`, `readConfigText`, `readSavedConfig`, `readCheckResponse`, `readConnections`, `readDashboardResponse`, `readPrepareResponse`, `readRecording`, `readRunResponse`, `readRuntimeStatus`, `readScenarioList`, `readSessionAllowed`, `readSessionResponse`, `readSessionRuntime`, `readTimeResponse`, `readVariablesSummary`, `readWriteResponse` |
+| Shapes of the variable and CAN APIs | `VariablesSummary`, `VariableSummary`, `ValuesMessage`, `OperationReport`, `VariableAvailability`, `WatchMessage`, `WriteAnswer`, `CanServerLimits`, `CanStatusMessage`, `CanFramesMessage`, `CanFrameTuple`, `WatchCanMessage` |
 | Dashboard files (`dashboard(file)`) | `DashboardResponse`, `DashboardFile`, `DashboardFileSection`, `DashboardFileItem`, `DashboardFileError`, `DashboardPanelModule`, `DashboardVariable` |
 | Scenarios (`--scenario`, `scenarios(file)`, `recording()`) | `ScenarioStep`, `ScenarioStepStatus`, `ScenarioStatus`, `ScenarioCallFrame`, `ScenarioParamType`, `CheckScenario`, `CheckScenarioCaseDetail`, `CheckScenarioParam`, `CheckScenarioParamMeta`, `ScenarioResult`, `SummaryScenario` (includes optional `handed_over`, `case`, `params`), `ScenarioList`, `ScenarioFile`, `Recording` (includes `end_ms: number \| null`) |
 | Request shapes | `AfterScenario`, `CheckRequest`, `CheckTextRequest`, `DescribeRequest`, `PrepareRequest`, `SaveConfigRequest`, `RunRequest`, `SessionIntent`, `ConnectionsRequest`, `Speed`, `StopRequest`, `StopSessionRequestBody`, `TimeCommand` |
@@ -586,7 +596,7 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 
 The browser tests of the parts need Playwright's Chromium (`npx playwright install --only-shell chromium` in `gui/web`; `scripts/doctor.py` says whether it starts). They run headless; to watch them, run `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` in `gui/web`.
 
-The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.ts` via `testing/protocol-examples.ts`) instead of building server notifications by hand, and `protocol-contract.spec.ts` cross-checks both those fixtures and the 60 real Python-exported examples against the generated schemas.
+The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.ts` via `testing/protocol-examples.ts`) instead of building server notifications by hand, and `protocol-contract.spec.ts` cross-checks both those fixtures and the 61 real Python-exported examples against the generated schemas.
 
 ## See also
 

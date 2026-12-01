@@ -1,5 +1,6 @@
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
+import type { ClientCan } from './can';
 import type { GuiClient } from './client';
 import type { RunTarget } from './session';
 import type {
@@ -386,6 +387,8 @@ export interface Front {
   readonly runtime: Readable<RuntimeStatus | null>;
   readonly run: FrontRun;
   readonly time: FrontTime;
+  /** Opt-in live CAN trace stream (`watch()` / `state()` / `subscribe()` / `clear()`). */
+  readonly can: ClientCan;
   /**
    * Prepares the persistent launcher for `options.file` (default: the start-up file) when eligible (`POST api/prepare`).
    */

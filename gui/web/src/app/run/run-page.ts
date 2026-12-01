@@ -17,6 +17,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatRadioModule } from '@angular/material/radio';
 import { MatSelectModule } from '@angular/material/select';
+import { RouterLink } from '@angular/router';
 import {
   AfterScenario,
   CheckResult,
@@ -31,6 +32,7 @@ import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { AuthToken } from '../core/auth/auth-token';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
+import { CanMonitor } from '../core/session/can-monitor';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CheckPanel } from './check-panel';
@@ -132,6 +134,7 @@ const sameStringSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
     MatInputModule,
     MatRadioModule,
     MatSelectModule,
+    RouterLink,
     CheckPanel,
     FindingsList,
     LogView,
@@ -157,6 +160,7 @@ export class RunPage {
   private readonly document = inject(DOCUMENT);
   protected readonly auth = inject(AuthToken);
   protected readonly run = inject(RunSession);
+  private readonly canMonitor = inject(CanMonitor);
   private readonly info = inject(ServerInfo);
   /** 時刻（仮想時間、一時停止、速さ）と、その操作。 */
   protected readonly time = inject(SimulationTime);
@@ -514,6 +518,26 @@ export class RunPage {
   protected readonly sessionRecordCan = computed<boolean>(
     () => this.session()?.intent?.record_can === true,
   );
+  protected readonly canSummary = computed(
+    () => this.canMonitor.summary() ?? this.session()?.can ?? null,
+  );
+  protected readonly canOffReason = computed<'no-can-networks' | 'unsupported' | null>(() => {
+    const can = this.canSummary();
+    if (!can || can.state !== 'off') return null;
+    if (can.reason === 'unsupported') return 'unsupported';
+    if (
+      (can.reason === 'no-can-networks' || can.reason === 'no_can_networks') &&
+      (this.running() || this.selected() === this.session()?.file)
+    ) {
+      return 'no-can-networks';
+    }
+    return null;
+  });
+  protected readonly showCanChip = computed(() => {
+    const can = this.canSummary();
+    if (can && can.state !== 'off') return true;
+    return this.running() ? this.sessionRecordCan() : this.recordCan();
+  });
   private readonly afterScenarioSource = computed(
     () =>
       resolveAfterScenarioSource(

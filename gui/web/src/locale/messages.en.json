@@ -18,6 +18,10 @@
       "source": "変数 - vehicle-sil",
       "target": "Variables - vehicle-sil"
     },
+    "1138251836941309871": {
+      "source": "CAN モニター - vehicle-sil",
+      "target": "CAN monitor - vehicle-sil"
+    },
     "9021176947486116785": {
       "source": "ネットワークの設計 - vehicle-sil",
       "target": "Network design - vehicle-sil"
@@ -50,6 +54,346 @@
       "source": "言語（Language）: {$language}",
       "target": "Language: {$language}"
     },
+    "870048647450167629": {
+      "source": "CAN モニター",
+      "target": "CAN monitor"
+    },
+    "4278090766447423236": {
+      "source": "表示モード",
+      "target": "Display mode"
+    },
+    "4012825870990913116": {
+      "source": "Raw CAN",
+      "target": "Raw CAN"
+    },
+    "5597926600230947379": {
+      "source": "J1939",
+      "target": "J1939"
+    },
+    "6421301387031701512": {
+      "source": "追従を再開",
+      "target": "Resume follow"
+    },
+    "8820854251786628845": {
+      "source": "追従を一時停止",
+      "target": "Pause follow"
+    },
+    "2069915180163257190": {
+      "source": " 表示をクリア ",
+      "target": " Clear buffer "
+    },
+    "5897589235032745351": {
+      "source": " この画面は、GUI サーバーが起動したときに表示した URL（{$START_TAG_CODE}#token={$CLOSE_TAG_CODE} の付いたもの）から開いてください。 ",
+      "target": " Open the GUI from the URL that the GUI server printed when it started (the one with {$START_TAG_CODE}#token={$CLOSE_TAG_CODE}). "
+    },
+    "7721297791232510224": {
+      "source": "総フレーム: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}",
+      "target": "Total frames: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}"
+    },
+    "5333796137820838978": {
+      "source": "保持中: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}",
+      "target": "Buffered: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}"
+    },
+    "6840559649502106380": {
+      "source": "バス:",
+      "target": "Buses:"
+    },
+    "2273894035185406870": {
+      "source": " サーバーとの接続が切れています。表示中のフレームは古い可能性があります。 ",
+      "target": " Disconnected from the server. Displayed frames may be stale. "
+    },
+    "1625242719182437802": {
+      "source": " サーバーへ接続しています… ",
+      "target": " Connecting to the server... "
+    },
+    "7737355667145533642": {
+      "source": " 実行が接続されていません。{$START_LINK}「実行」の画面{$CLOSE_LINK}で「仮想時刻付き CAN フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。 ",
+      "target": " No active run is attached. Enable Record CAN frames with virtual timestamps on the {$START_LINK}Run screen{$CLOSE_LINK} and start a run to view the live CAN trace. "
+    },
+    "7841264094277629027": {
+      "source": "この実行では CAN 記録が無効です。{$START_LINK}「実行」の画面{$CLOSE_LINK}で「仮想時刻付き CAN フレームを記録」を有効にして再実行してください。",
+      "target": "CAN recording is off for this run. Enable Record CAN frames with virtual timestamps on the {$START_LINK}Run screen{$CLOSE_LINK} and run again."
+    },
+    "7985549129428139776": {
+      "source": "この構成には CAN ネットワークが定義されていません。",
+      "target": "This configuration defines no CAN networks."
+    },
+    "4874154852193864419": {
+      "source": "このランチャーはライブ CAN 記録に対応していません。",
+      "target": "This launcher does not support live CAN recording."
+    },
+    "2925041956708817357": {
+      "source": "この実行では CAN 記録がオフです:",
+      "target": "CAN recording is off for this run:"
+    },
+    "1363958190104799403": {
+      "source": " CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。 ",
+      "target": " CAN recording started. Waiting for frames on the virtual bus. "
+    },
+    "2944791794095733912": {
+      "source": " 実行は終了しました。記録されたフレームを表示しています。 ",
+      "target": " The run ended. Showing the recorded frames. "
+    },
+    "5552030229163557295": {
+      "source": " 表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU が受信・処理したことを示すものではありません。 ",
+      "target": " Displayed frames are passive observations on the virtual CAN bus and do not confirm reception or processing by a specific ECU. "
+    },
+    "7191993769079233810": {
+      "source": "追従を一時停止中（+{$INTERPOLATION} 件の新着）— シミュレーションと記録は継続しています。",
+      "target": "Paused (+{$INTERPOLATION} new frames) — simulation and recording continue."
+    },
+    "1903652600361136133": {
+      "source": "追従を一時停止中 — シミュレーションと記録は継続しています。",
+      "target": "Paused — simulation and recording continue."
+    },
+    "8561989851405825389": {
+      "source": " 追従を再開 ",
+      "target": " Resume follow "
+    },
+    "4842077879709358630": {
+      "source": "{$INTERPOLATION} 件の CAN フレームが欠落しました:",
+      "target": "{$INTERPOLATION} CAN frames were dropped:"
+    },
+    "5891640015117818241": {
+      "source": " 表示バッファ上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。 ",
+      "target": " Evicted {$INTERPOLATION} oldest frames from the display buffer due to the buffer limit. "
+    },
+    "3222623208229060475": {
+      "source": " 11-bit 標準フレーム {$INTERPOLATION} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。 ",
+      "target": " Excluded {$INTERPOLATION} 11-bit standard frames in J1939 mode (switch to Raw CAN mode to view them). "
+    },
+    "926694502025552561": {
+      "source": "フィルター",
+      "target": "Filters"
+    },
+    "3988267319937717269": {
+      "source": "バス",
+      "target": "Bus"
+    },
+    "7129416215527586830": {
+      "source": "すべて",
+      "target": "All"
+    },
+    "4927704734264257758": {
+      "source": "形式",
+      "target": "Format"
+    },
+    "8419980193284167922": {
+      "source": "STD (11-bit)",
+      "target": "STD (11-bit)"
+    },
+    "8309405281910362180": {
+      "source": "EXT (29-bit)",
+      "target": "EXT (29-bit)"
+    },
+    "5542124630203765685": {
+      "source": "CAN ID (16進)",
+      "target": "CAN ID (hex)"
+    },
+    "4995107278954758503": {
+      "source": "Src (16進)",
+      "target": "Src (hex)"
+    },
+    "2503548978004190493": {
+      "source": "Dest",
+      "target": "Dest"
+    },
+    "1890662080663832465": {
+      "source": "個別 (0x00..0xFE)",
+      "target": "Specific (0x00..0xFE)"
+    },
+    "4784354535786830719": {
+      "source": "グローバル (0xFF / PDU1)",
+      "target": "Global (0xFF / PDU1)"
+    },
+    "8232554474428947439": {
+      "source": "なし (PDU2)",
+      "target": "None (PDU2)"
+    },
+    "3130518437738653362": {
+      "source": "Dest アドレス",
+      "target": "Dest address"
+    },
+    "3582730878614446478": {
+      "source": "PGN (16進)",
+      "target": "PGN (hex)"
+    },
+    "2364672991938220700": {
+      "source": "データ / 検索",
+      "target": "Data / Search"
+    },
+    "480198490848614370": {
+      "source": " フィルターを解除 ",
+      "target": " Clear filters "
+    },
+    "6456600802234331963": {
+      "source": "{$INTERPOLATION} 件中 {$INTERPOLATION_1} 件を表示",
+      "target": "Showing {$INTERPOLATION_1} of {$INTERPOLATION} frames"
+    },
+    "5071677279642165205": {
+      "source": "{$INTERPOLATION} 件のフレーム",
+      "target": "{$INTERPOLATION} frames"
+    },
+    "3972575990637072908": {
+      "source": "最新 {$INTERPOLATION} 件を描画中（古い {$INTERPOLATION_1} 件を省略）",
+      "target": "Rendering latest {$INTERPOLATION} frames ({$INTERPOLATION_1} earlier omitted)"
+    },
+    "3694987559736047611": {
+      "source": " さらに表示 ",
+      "target": " Load earlier "
+    },
+    "6114924418406179054": {
+      "source": " 最新 {$INTERPOLATION} 件に戻す ",
+      "target": " Back to latest {$INTERPOLATION} "
+    },
+    "2380662066263994604": {
+      "source": "{$INTERPOLATION} 件中 0 件を表示しています。",
+      "target": "Showing 0 of {$INTERPOLATION} frames."
+    },
+    "3167354855492950557": {
+      "source": " Raw CAN モードへ切替 ",
+      "target": " Switch to Raw CAN "
+    },
+    "7763798207305806275": {
+      "source": "時刻 (ms)",
+      "target": "Time (ms)"
+    },
+    "8562415083880869662": {
+      "source": "Δt (ms)",
+      "target": "Δt (ms)"
+    },
+    "1808193620245561284": {
+      "source": "CAN ID",
+      "target": "CAN ID"
+    },
+    "1874556206035318103": {
+      "source": "DLC",
+      "target": "DLC"
+    },
+    "5109552029321239175": {
+      "source": "データ",
+      "target": "Data"
+    },
+    "5712678727850234078": {
+      "source": "Src",
+      "target": "Src"
+    },
+    "7735922258209322572": {
+      "source": "PGN",
+      "target": "PGN"
+    },
+    "722845946731755797": {
+      "source": "Pri",
+      "target": "Pri"
+    },
+    "8971356358667486271": {
+      "source": "フレーム詳細",
+      "target": "Frame details"
+    },
+    "4446680620378695510": {
+      "source": "フレーム詳細 #{$INTERPOLATION}",
+      "target": "Frame details #{$INTERPOLATION}"
+    },
+    "4705493718958076260": {
+      "source": " 閉じる ",
+      "target": " Close "
+    },
+    "6403851100179384240": {
+      "source": "Raw CAN ID",
+      "target": "Raw CAN ID"
+    },
+    "6968833027404257399": {
+      "source": "データ (Hex)",
+      "target": "Data (Hex)"
+    },
+    "9069485500448783485": {
+      "source": "データ (ASCII)",
+      "target": "Data (ASCII)"
+    },
+    "2214833567533238854": {
+      "source": "SAE J1939 解釈（29-bit ID）",
+      "target": "SAE J1939 decode (29-bit ID)"
+    },
+    "624441622029543229": {
+      "source": " Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。 ",
+      "target": " In Raw CAN mode, 29-bit extended IDs are shown as a J1939 reference only. "
+    },
+    "854644853554321426": {
+      "source": "PDU",
+      "target": "PDU"
+    },
+    "1292645563584196671": {
+      "source": "優先度 (Pri)",
+      "target": "Priority (Pri)"
+    },
+    "605960188315949708": {
+      "source": "送信元 (Src)",
+      "target": "Source (Src)"
+    },
+    "4806136980661961016": {
+      "source": "宛先 (Dest)",
+      "target": "Destination (Dest)"
+    },
+    "393444373821552025": {
+      "source": "（個別 / PDU1）",
+      "target": " (Specific / PDU1)"
+    },
+    "3406104205571820039": {
+      "source": "0xFF（グローバル / PDU1）",
+      "target": "0xFF (Global / PDU1)"
+    },
+    "7625864236478365997": {
+      "source": "—（PDU2 グループ拡張）",
+      "target": "— (PDU2 group extension)"
+    },
+    "6485660565677151248": {
+      "source": "キュー超過",
+      "target": "Queue overflow"
+    },
+    "3643237384656720898": {
+      "source": "ストリーム欠落",
+      "target": "Stream dropped"
+    },
+    "5572276503272732392": {
+      "source": "時刻なし除外",
+      "target": "Untimed excluded"
+    },
+    "99539236353065190": {
+      "source": "サーバーバッファ上限",
+      "target": "Server buffer limit"
+    },
+    "212377017413824786": {
+      "source": "クライアント遅延スキップ",
+      "target": "Client slow-consumer skipped"
+    },
+    "871108098716324405": {
+      "source": "未接続",
+      "target": "Unattached"
+    },
+    "1246479628828617694": {
+      "source": "記録オフ",
+      "target": "Recording off"
+    },
+    "1301276980482358704": {
+      "source": "待機中",
+      "target": "Waiting"
+    },
+    "1623599923656861323": {
+      "source": "記録中",
+      "target": "Recording"
+    },
+    "4726570481029330088": {
+      "source": "実行終了",
+      "target": "Ended"
+    },
+    "5615140625976570843": {
+      "source": "CAN トレース一覧",
+      "target": "CAN trace table"
+    },
+    "4046957617045845893": {
+      "source": "0xFF (グローバル)",
+      "target": "0xFF (Global)"
+    },
     "7698381377817405864": {
       "source": "シミュレーション制御",
       "target": "Simulation controls"
@@ -81,10 +425,6 @@
     "7163441862337537378": {
       "source": "接続中",
       "target": "Connecting"
-    },
-    "871108098716324405": {
-      "source": "未接続",
-      "target": "Offline"
     },
     "7112485787729610337": {
       "source": "起動中",
@@ -126,17 +466,9 @@
       "source": "異常終了",
       "target": "Crashed"
     },
-    "1301276980482358704": {
-      "source": "待機中",
-      "target": "Idle"
-    },
     "2003932294110602969": {
       "source": "ネットワークの設計",
       "target": "Network design"
-    },
-    "5897589235032745351": {
-      "source": " この画面は、GUI サーバーが起動したときに表示した URL（{$START_TAG_CODE}#token={$CLOSE_TAG_CODE} の付いたもの）から開いてください。 ",
-      "target": " Open the GUI from the URL that the GUI server printed when it started (the one with {$START_TAG_CODE}#token={$CLOSE_TAG_CODE}). "
     },
     "6386120766786105326": {
       "source": "構成ファイル",
@@ -373,6 +705,10 @@
     "3116623762056091741": {
       "source": "変数",
       "target": "Variables"
+    },
+    "4375432610980041877": {
+      "source": "CAN",
+      "target": "CAN"
     },
     "2161497013529300189": {
       "source": "設計",
@@ -733,10 +1069,6 @@
     "1507490651024932329": {
       "source": "変数: {$state}",
       "target": "Variables: {$state}"
-    },
-    "7129416215527586830": {
-      "source": "すべて",
-      "target": "All"
     },
     "4756073670678722404": {
       "source": "文字で絞る",
@@ -1173,6 +1505,38 @@
     "5118572535897803416": {
       "source": "閉じる",
       "target": "Close"
+    },
+    "4595188329018235770": {
+      "source": "CAN: {$INTERPOLATION} フレーム",
+      "target": "CAN: {$INTERPOLATION} frames"
+    },
+    "3861245408731538233": {
+      "source": "（欠落 {$INTERPOLATION}）",
+      "target": " ({$INTERPOLATION} dropped)"
+    },
+    "1124908658109973716": {
+      "source": "CAN 記録中",
+      "target": "CAN recording"
+    },
+    "609699167774193630": {
+      "source": "CAN 待機中",
+      "target": "CAN waiting"
+    },
+    "6131806942336747955": {
+      "source": "CAN ネットワークなし",
+      "target": "No CAN networks"
+    },
+    "2950415635154199428": {
+      "source": "ライブ CAN 非対応",
+      "target": "Live CAN unsupported"
+    },
+    "4183586689754806617": {
+      "source": "CAN 記録が有効",
+      "target": "CAN recording enabled"
+    },
+    "1831017878122406608": {
+      "source": "CAN モニターを開く",
+      "target": "Open CAN monitor"
     },
     "5575442561937318200": {
       "source": "始めると外につなぐ先:",

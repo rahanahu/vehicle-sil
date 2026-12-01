@@ -43,7 +43,7 @@ def encode(message: dict) -> str:
 class Outgoing:
     """One message for the screens, as text, with what a slow screen's queue needs to know about it."""
 
-    __slots__ = ("text", "size", "kind", "run_id", "source", "counts", "variables_of")
+    __slots__ = ("text", "size", "kind", "run_id", "source", "counts", "variables_of", "session_of")
 
     def __init__(self, message: dict, log_key: Callable[[str], str] | None = None):
         """log_key: the name a log line's source has in the session's summary (where the `dropped` counts of
@@ -64,6 +64,7 @@ class Outgoing:
         # The run whose variables this message tells (a `variables` message): after it, the values of that run
         # may be sent to the screen (Client.variables_of).
         self.variables_of = self.run_id if message.get("type") == "variables" else None
+        self.session_of = self.run_id if message.get("type") == "session" else None
         self.source = None
         self.counts: dict[str, int] | None = None
         self.kind = "keep"
@@ -126,6 +127,7 @@ class Client:
         # The run whose variables this screen was last sent (hello's summary, or a `variables` message): a `values`
         # message of another run would come before the screen knows the run it belongs to.
         self.variables_of: str | None = None
+        self.session_of: str | None = None
 
     def put(self, item: Outgoing) -> None:
         if self.items and (self.items[0] is RESYNC or self.items[-1] is CLOSE):
@@ -240,7 +242,7 @@ class Hub:
             if (
                 self.next_stream_seq is not None
                 and "stream_seq" not in m
-                and m.get("type") not in ("resync", "values", "dropped")
+                and m.get("type") not in ("resync", "values", "dropped", "can_frames")
             ):
                 m["stream_seq"] = self.next_stream_seq()
             told = m.get("allowed") if m.get("type") == "allowed" else \
@@ -273,7 +275,9 @@ class Hub:
         def told(messages: list[dict]) -> list[str]:
             for m in messages:
                 if m.get("type") == "hello":
-                    client.variables_of = m["session"]["id"] if isinstance(m.get("session"), dict) else None
+                    sid = m["session"]["id"] if isinstance(m.get("session"), dict) else None
+                    client.variables_of = sid
+                    client.session_of = sid
             return [encode(m) for m in messages]
 
         try:
@@ -293,6 +297,8 @@ class Hub:
                 elif isinstance(item, Outgoing):
                     if item.variables_of is not None:
                         client.variables_of = item.variables_of
+                    if item.session_of is not None:
+                        client.session_of = item.session_of
                     pending = [item.text]
                 elif isinstance(item, _Dropped):
                     pending = [item.text]

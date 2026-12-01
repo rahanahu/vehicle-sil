@@ -12,6 +12,7 @@ GUI サーバー（`gui/server`）の HTTP と WebSocket の API の、公開す
 | 拒否されたリクエストの `code` | 「エラーの `code`」 |
 | 実行の経過を受信する方法 | 「WebSocket（`ws`）」「要約（`session`）」 |
 | ECU の変数の一覧、値、書き込み | 「ECU の変数」 |
+| ライブ CAN トレース配信 | 「ライブ CAN トレース」 |
 | シナリオ、操作の記録、ダッシュボードのファイル | それぞれの節 |
 | サーバーが覚える量、リクエストの大きさ | 「上限」 |
 
@@ -97,7 +98,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/recording` | いまの（最後の）実行の、反映された書き込みをシナリオの YAML にしたもの: `{recording}`（実行がなければ `null`） | `recording.json` |
 | `GET api/timeline/<run_id>` | 時間の軸を記録した実行のファイル。ランチャーが書いたそのまま（オブジェクトで包まない） | — |
 
-- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s` などがあります。
+- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
@@ -332,11 +333,11 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 2. `dropped`（あれば）: `after_stream_seq` より後の log の行のうち、サーバーが覚えていないので送れない数（source ごと）。
 3. `event`: 覚えている log の行のうち `after_stream_seq` より後のものを、`stream_seq` と `seq` の順に。
 4. `synced`: `{stream_seq, run_id, last_seq}`。再送の終わり。
-5. 以後は、起きるたびに `event`、`session`、`allowed`、`runtime`、`error`、`dropped`、`resync`、`variables`、`values`、`operation`、`availability`。
+5. 以後は、起きるたびに `event`、`session`、`allowed`、`runtime`、`error`、`dropped`、`resync`、`variables`、`values`、`operation`、`availability`、`can_status`、`can_frames`。
 
 `instance` や `run_id` が現在のインスタンスや `hello` の要約の `id` と違う、または `after_stream_seq` が今のセッションのものでないときは、最初からの再送になります（`replay.after_stream_seq` が `null`）。
 
-認証の後に画面が送れるのは、変数の `watch` と `unwatch` です（下の「ECU の変数」）。JSON のオブジェクトで `type` が文字列でないものは `error`（`code: invalid-message`）、知らない `type` は読み飛ばします。どちらでも接続は続きます。
+認証の後に画面が送れるのは、変数の `watch` と `unwatch`（下の「ECU の変数」）と、ライブ CAN トレースの `watch_can` と `unwatch_can`（下の「ライブ CAN トレース」）です。JSON のオブジェクトで `type` が文字列でないものは `error`（`code: invalid-message`）、知らない `type` は読み飛ばします。どちらでも接続は続きます。
 
 ### メッセージの種類
 
@@ -355,6 +356,8 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | `values` | `{watch_id, run_id, sim_ms, paused, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`。書き込みの結果が変わった（下の「ECU の変数」）。全部の接続へ送り、落とさない | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`。ECU が変数を使っているかが変わった（下の「ECU の変数」）。全部の接続へ送る | `ws-availability.json`（下の「利用状態」） |
+| `can_status` | `{stream_seq, run_id, can}`。ライブ CAN トレースの状態かネットワーク一覧が変わった（下の「ライブ CAN トレース」）。全部の接続へ送る | `ws-can.json` |
+| `can_frames` | `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}`。`watch_can` を送った接続向けの、間引かれたライブ CAN フレームのバッチ（下の「ライブ CAN トレース」。`stream_seq` の対象外） | `ws-can.json` |
 
 `session` を送るのは、次のときです。
 
@@ -362,7 +365,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 - 実行が終わったとき（`launcher.running` が `false`、`state` が `ended`。ランチャーの最後のイベントの後）。
 - ランチャーが何も書かなくなったとき（`launcher.silent_s` が変わったとき）と、また書き始めたとき。
 
-`variables` を送るのは、実行が始まった直後（その `session` の通知のすぐ後）と、変わったときです。WebSocket ストリームの順序付きの通知はすべてサーバーの `instance` 内で単調増加する `stream_seq` を持ち、`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`error` がチャネルごとの別々の revision カウンタなしに 1 つの全順序を共有します。**再送中の `stream_seq` 順序（`hello` → 再送 → `synced`）**: `hello.stream_seq` は現在のサーバー先頭位置である一方、`hello` と `synced` の間に再送される `event` は当時の過去の `stream_seq`（再送内では単調増加するが、`hello.stream_seq` より小さいことが多い）を持ちます。ライブ配信の単調増加は `synced.stream_seq`（`>= hello.stream_seq`）から再開するため、再送中の `event` を `stream_seq < hello.stream_seq` を理由に捨ててはいけません。`dropped`、`resync`、および遅延サンプリングの `values` は `stream_seq` の対象外です（`values` は `{watch_id, run_id}` を持ちます）。後の完全な変数要約には現在の利用状態が入り、差分は指定した participant だけを置き換えます。
+`variables` を送るのは、実行が始まった直後（その `session` の通知のすぐ後）と、変わったときです。WebSocket ストリームの順序付きの通知はすべてサーバーの `instance` 内で単調増加する `stream_seq` を持ち、`session`、`event`、`allowed`、`runtime`、`variables`、`availability`、`operation`、`can_status`、`error` がチャネルごとの別々の revision カウンタなしに 1 つの全順序を共有します。**再送中の `stream_seq` 順序（`hello` → 再送 → `synced`）**: `hello.stream_seq` は現在のサーバー先頭位置である一方、`hello` と `synced` の間に再送される `event` は当時の過去の `stream_seq`（再送内では単調増加するが、`hello.stream_seq` より小さいことが多い）を持ちます。ライブ配信の単調増加は `synced.stream_seq`（`>= hello.stream_seq`）から再開するため、再送中の `event` を `stream_seq < hello.stream_seq` を理由に捨ててはいけません。`dropped`、`resync`、遅延サンプリングの `values`、および間引かれた `can_frames` は `stream_seq` の対象外です（`values` は `{watch_id, run_id}`、`can_frames` は `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}` を持ちます）。後の完全な変数要約には現在の利用状態が入り、差分は指定した participant だけを置き換えます。
 
 `dropped` のフィールドは次のとおりです（`ws-slow-client.json` の数は例）。画面は、その source のログのその位置に「ここで N 行が落ちた」を表示します。
 
@@ -383,7 +386,9 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 2. `time` と `state` は、それぞれ最後の 1 つにまとめ、`heartbeat` は数えずに落とす。
 3. それでも追いつかないときだけ `resync`。
 
-`values` は、送るときに、そのときの最後の値で作ります（待ち行列には watch ごとに 1 つ分の場所だけがあり、送れない間の値はためません）。`variables`、`operation`、`availability` は落としません。変数の利用状態を毎ステップ切り替える ECU でも、`availability` の通知は短い時間に 1 通（1 秒に 20 通ほど）までなので、それも読めない画面は `resync` になります。
+`values` は、送るときに、そのときの最後の値で作ります（待ち行列には watch ごとに 1 つ分の場所だけがあり、送れない間の値はためません）。`variables`、`operation`、`availability`、`can_status` は落としません。変数の利用状態を毎ステップ切り替える ECU でも、`availability` の通知は短い時間に 1 通（1 秒に 20 通ほど）までなので、それも読めない画面は `resync` になります。
+
+ライブ CAN トレースのフレーム（`can_frames`）も、`stream_seq` の外で遅い接続から隔離されています。ランチャーの `can_status`、`can_batch`、`can_dropped` イベントは汎用 `event` メッセージとして配信せずサーバーの上限付き CAN トレースリングバッファへ取り込まれ、`can_frames` は `watch_can` を送った接続の送信キューが空いたときにだけ共有リングバッファから遅延生成されます（接続ごとに O(1) のシーケンスカーソルだけを持つ）。受信が遅いクライアントが追いつけず、すでにサーバーのリングバッファから追い出されたフレームは `dropped.buffer` に数えられる一方、`client_dropped` はクライアントの未送信滞留上限（`limits.can.ws_batch_frames * 8`）を超えて読み飛ばされた生存保持フレームだけを数えるため、`client_dropped` は `dropped.buffer` と互いに排他（重複計上なし）であり、`resync` も引き起こしません。
 
 ### `error` の `code`
 
@@ -393,7 +398,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 |---|---|
 | `unauthorized` | 認証のエラー |
 | `invalid-message` | 画面が送ったものが、JSON のオブジェクトで `type` を持つものでない |
-| `invalid-watch`、`too-many-watches` | `watch` の形か範囲が違う、接続の watch が上限を超えた |
+| `invalid-watch`、`too-many-watches` | `watch` または `watch_can` の形か範囲が違う、接続の変数 watch が上限を超えた |
 | `launcher-output` | ランチャーがイベントでない行を書いた |
 | `bad-event` | 知っているイベントのフィールドの型が違うか、サーバーがそのイベントを中継できなかった |
 | `line-too-long` | 1 行が上限（16 MiB）を超えた。捨てる |
@@ -409,7 +414,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 
 - `unauthorized`: `run_id` は `null` です。この後 4401 で閉じます。
 - `invalid-message`: `run_id` は `null` です。その接続にだけ送り、接続は続きます。
-- `invalid-watch`、`too-many-watches`: `run_id` は `null` で、`detail.id` に watch の id が入ります。その接続にだけ送り、接続は続きます。
+- `invalid-watch`、`too-many-watches`: `run_id` は `null` で、`watch` では `detail.id` に watch の id が入ります（`watch_can` では `detail` は `null`）。その接続にだけ送り、接続は続きます。
 - `launcher-output`: JSON のオブジェクトでない、`event` がない、`seq` が 0 から 2^53 までの整数でない行です。`1e999` のような有限でない数を含む行も、ここに入ります。
 - `bad-event`: `t_ms` が 0 から 2^53 までの整数でない、`log_dropped` の `count` と `sources` の値が数でない、`state` の `rev` が 0 から 2^53 までの整数でない、または `allowed` がオブジェクトでない、`command` の `id` が `null` でも 0 から 2^53 までの整数でもない、を含みます。そのイベントは捨てます（中継も要約への反映もしません）。
 - `launcher-stderr`: 最初の 20 行はすぐに送ります。それより後は最後の 30 行だけを、実行が終わったときに送ります。間で落とした行があれば、その前に 1 つ送ります（`detail.skipped`: 落とした行の数）。
@@ -446,6 +451,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 | `scenario` | シナリオの実行（`api/run` の `scenario`）の経過。シナリオのない実行では `null`（下の「シナリオ」） |
 | `timeline_url` | サーバーがその実行の時間の軸のファイルを配る先（`api/timeline/<run_id>`）のトップレベルフィールド。時間の軸を記録して終わった実行（シナリオ実行および `record`・`record_events: true`・`record_can: true` つき手動実行）で設定され、利用可能になる前や時間の軸のない実行では `null` |
 | `intent` | この実行を開始したときの条件（未指定なら `{}`。`variant`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms` など）。`scenario` は GUI API のルート相対パスで保持するため、`{"file": session.file, ...session.intent}` をそのまま `POST api/run` へ渡して再実行できる |
+| `can` | ライブ CAN トレース記録の要約（`{state, reason, networks, total_frames, kept_frames, oldest_seq, latest_seq, dropped}`。下の「ライブ CAN トレース」） |
 
 フィールドごとの補足です。
 
@@ -676,6 +682,58 @@ participant ごとの `state` は次のとおりです。
 - 実行が終わるのと同時にランチャーが受け取った書き込みは、レスポンスで番号を返し、`unknown` で確定させて送ります。
 - GUI サーバーと Control Server の接続が切断されている間に確定した操作と、Control Server が GUI サーバーへ送りきれなかった変化は、再接続したとき（送りきれなかったとわかったとき）に読み直して送ります。
 
+## ライブ CAN トレース
+
+`record_can: true` を指定して実行を始め、ランチャーが `can-live` に対応しているとき（[docs/ja/simulation-events.md](../../docs/ja/simulation-events.md)）、GUI サーバーはランチャーの `can_status`、`can_batch`、`can_dropped` イベントを汎用 `event` メッセージとして配信せず、実行ごとの上限付きリングバッファへ取り込みます。例は `ws-can.json` です。
+
+### 状態（`session.can`、`can_status`）
+
+`session.can`（`hello`、`session`、`api/session` に含まれる）と `{"type": "can_status", "stream_seq", "run_id", "can"}` は同じ `CanSummary` の形を持ちます:
+
+`{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
+
+| フィールド | 内容 |
+|---|---|
+| `state` | `"off"`、`"waiting"`、`"recording"`、`"ended"` のいずれか |
+| `reason` | `state` が `"off"` のときだけ非 `null`: `"not-requested"`、`"unsupported"`（ランチャーが `can-live` 未対応）、`"no-can-networks"` |
+| `networks` | `can_frames` の `net_idx` が参照する CAN ネットワーク名の配列 |
+| `total_frames` | この実行でサーバーが取り込んだ時刻付きフレームの総数 |
+| `kept_frames` | 現在サーバーのリングバッファに保持されているフレーム数 |
+| `oldest_seq` | サーバーのリングバッファに残っている最小の `frame_seq`（`kept_frames` が 0 なら `null`） |
+| `latest_seq` | この実行で採番された最大の `frame_seq`（フレーム受信前は `0`） |
+| `dropped` | `{total, queue, stream, untimed, buffer, by_network}`（`by_network` は `total > 0` のネットワークごとの `{total, queue, stream, untimed, buffer}`） |
+
+- `dropped.queue`: ランチャーの固定長キャプチャリングで上書きされたフレーム数。
+- `dropped.stream`: ランチャーの読み込み側が遅いため `can_batch` から省かれたフレーム数。
+- `dropped.untimed`: SIL Kit が `timestamp < 0` で渡したため除外されたフレーム数。
+- `dropped.buffer`: GUI サーバーの上限付きリングバッファ（`limits.can.max_frames`、`limits.can.max_frames_per_network`、`limits.can.max_bytes`）により破棄または追い出されたフレーム数。
+- `can_status` は `stream_seq` で順序付けられ、`state`、`reason`、`networks` のいずれかが変わったとき（`can_status` イベント受信時、および最初の `can_batch` で `"waiting"` から `"recording"` に遷移したとき）に認証済みの全接続へ送られます。
+
+### フレームの配信（`watch_can`、`unwatch_can`、`can_frames`）
+
+WebSocket 接続は認証後にオプトインできます:
+
+- `{"type": "watch_can", "after_seq": <integer >= 0>, "period_ms": <integer >= 1>, "run_id": <string | null>}`: CAN フレームの配信を開始または更新します（`after_seq` の既定は `0`、`period_ms` の既定は `limits.can.ws_period_ms_default` の `100` で、`limits.can.ws_period_ms_min`〜`limits.can.ws_period_ms_max` の `50`〜`5000` に丸められます。任意の `run_id` が現在のセッション id と一致しない場合は `after_seq` を `0` にリセットします）。形や型が不正なら `error`（`code: invalid-watch`、`detail: null`）を返し、接続は維持します。
+- `{"type": "unwatch_can"}`: この接続への CAN フレーム配信を止めます（購読していなければ何もしません）。
+- 変数の watch と同様、`watch_can` は同じ WebSocket 接続上で実行をまたいで継続し（実行が切り替わるとカーソルを `0` に戻す）、接続が閉じると消えます。
+
+購読中の接続には、サーバーが `{"type": "can_frames", "run_id", "networks", "frames", "dropped", "client_dropped", "latest_seq", "has_more"}` を送ります（`stream_seq` の対象外）:
+
+| フィールド | 内容 |
+|---|---|
+| `run_id` | このバッチが属する実行の識別子 |
+| `networks` | `frames` 内の `net_idx` に対応するネットワーク名テーブル |
+| `frames` | 7 要素のコンパクトタプル `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` の配列（最大 `limits.can.ws_batch_frames` 件） |
+| `dropped` | サーバー・ランチャー側のドロップ集計（`session.can.dropped` と同じ形） |
+| `client_dropped` | 受信が遅いこの WebSocket 接続について、未送信滞留上限 `limits.can.ws_batch_frames * 8` を超えたため読み飛ばされた生存保持フレーム数 |
+| `latest_seq` | この実行でサーバーが採番した最大の `frame_seq` |
+| `has_more` | このバッチの後にも保持中のフレームが残っていれば `true` |
+
+各タプル `[frame_seq, at_ms, net_idx, id, flags, dlc, data_hex]` の意味は次のとおりです: `frame_seq`（実行内で 1 から単調増加するサーバー側連番）、`at_ms`（有限の仮想時刻 ms または `null`）、`net_idx`（`networks` への 0 始まり添字）、`id`（生の 11-bit または 29-bit CAN 調停 ID）、`flags`（ビットマスク: `1` 拡張 ID、`2` RTR、`4` CAN FD）、`dlc`（`0`〜`15`）、`data_hex`（大文字 16 進ペイロード。RTR または 0 バイトでは `""`）。
+
+- **遅いクライアントの隔離**: `can_frames` は `stream_seq` の外で、接続の送信キューが空いたときにだけ共有リングバッファから遅延生成されます。購読ごとに O(1) のカーソルしか持たないため、遅いクライアントでもサーバー上でフレームを複製・蓄積せず、`resync` も起こしません。
+- **`client_dropped` の意味**: 接続のカーソルが `oldest_seq - 1` より後ろに遅れた場合、すでにサーバーのリングバッファから追い出されたフレーム（`dropped.buffer` に計上済み）はスキップして先へ進みます。そのうえでリングバッファ内に残っている生存保持フレームが接続ごとの滞留上限（`limits.can.ws_batch_frames * 8`、既定 `4096`）を超えている分だけを読み飛ばして `client_dropped` に数えるため、`client_dropped` と `dropped.buffer` は厳密に排他で重複計上しません。
+
 ## シナリオ
 
 ランチャーの `run --scenario` と `check --scenario`（[docs/scenario.md](../../docs/ja/scenario.md)）を、画面から使う API です。ランチャーに feature `request` が要ります（このサーバーのどのリクエストも同じです）。例は `scenarios.json`、`check-scenario.json`、`ws-scenario.json`、`error-scenario-not-listed.json`、`error-scenario-running.json` です。
@@ -703,7 +761,7 @@ participant ごとの `state` は次のとおりです。
 - 任意の `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが `passed` で完了した後の挙動を選びます。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要です（反する場合は 400 `invalid-field`）。`"pause"` でシナリオが通ると、ランチャーは `handed_over: true` と `scenario_over_at_ms` を含む `state` イベントを出し、同じ実行のままその仮想時刻で一時停止して（`speed: "max"` でも `step` か `resume` まで進みません）、`scenario-running` 拒否を解除します（`launcher_state.allowed.write.ok: true`）。失敗・停止・`stop_at_ms` 到達・未完了の実行では決して引き継がれません（`handed_over` は `false` のままです）。
 - 任意の `record_after_fail_ms`（整数 `1`〜`600000`、省略時は無効）は、通常のシナリオ条件失敗または待機タイムアウトの後にシナリオからの追加書き込みを行わず、指定した仮想時間だけサンプリング記録を継続してタイムラインへ出力します。
 - 任意の `record_events`（真偽値、省略または `false` で無効）は、`Ecu::log()` / `control::Agent::log()` による仮想時刻付き構造化 ECU イベントを上限付きでタイムラインファイルの `events` 配列に記録します。生の `stdout`/`stderr` パイプ出力は仮想時刻軸には載りません。
-- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で受動観測した仮想時刻付き CAN フレームを上限付きでタイムラインファイルの `can_frames` 配列に記録します。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `limits.can_dropped[].untimed_dropped` に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
+- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で上限付きの受動 CAN フレーム観測を有効にします。`POST api/run` では、ランチャーが `can-live` に対応していれば、タイムラインを書くかどうかにかかわらず GUI サーバーがライブの `can_status` 更新と `watch_can` 購読者向けの `can_frames` バッチ（上の「ライブ CAN トレース」）を配信します。また、タイムラインを書き出す実行（シナリオ実行、および `record`・`record_events: true`・`record_can: true` を指定した手動実行）では、タイムラインファイルの `can_frames` と `limits.can_*` にも仮想時刻付きフレームを上限付きで記録します。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `dropped.untimed`（ライブ）および `limits.can_dropped[].untimed_dropped`（タイムライン）に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
 
 シナリオを実行している間にできることは、次のとおりです。
 
@@ -909,13 +967,23 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 - 1 回の呼び出しで、間隔の来た watch の participant をまとめて読みます。レスポンスの上限に入らず分けたときだけ、1 回の読み取りで複数の呼び出しを同時に出します。
 - Control Server が、接続してから 10 秒たっても今の状態を送らなければ、再接続します。
 
+### ライブ CAN トレース（`limits.can`）
+
+| 対象 | 上限 | 超えたとき |
+|---|---|---|
+| 1 実行あたりに保持するフレーム（`max_frames`） | 20000 | 全体から古い順に追い出し（`dropped.buffer`） |
+| 1 ネットワークあたりに保持するフレーム（`max_frames_per_network`） | 10000 | そのネットワークの古い順に追い出し（`dropped.buffer`） |
+| リングバッファのメモリ上限（`max_bytes`） | 8 MiB（8388608） | 全体から古い順に追い出し（`dropped.buffer`） |
+| `can_frames` 1 通あたりのフレーム数（`ws_batch_frames`） | 512 | 残りは後続バッチで送信（`has_more: true`）。接続ごとの滞留上限は `ws_batch_frames * 8`（4096。超過した生存保持フレームは `client_dropped` に計上） |
+| `watch_can` の配信間隔（`ws_period_ms_min`〜`ws_period_ms_max`、既定 `ws_period_ms_default`） | 50 ms から 5000 ms（既定 100 ms） | `[ws_period_ms_min, ws_period_ms_max]` に丸める |
+
 ## 通信例の JSON 生成
 
-上の表で参照している 60 件の HTTP・WebSocket 通信例 JSON は Git には追跡せず、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）、契約バリデーター（`gui/server/tests/fake_runtime.py`）、Pydantic 型モデル、およびオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）に対して実行時に生成・検証します。
+上の表で参照している 61 件の HTTP・WebSocket 通信例 JSON（`ws-can.json` を含む）は Git には追跡せず、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）、契約バリデーター（`gui/server/tests/fake_runtime.py`）、Pydantic 型モデル、およびオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）に対して実行時に生成・検証します。
 
 - スキーマの `build/gui-protocol/` への書き出しには `uv run python -m vehicle_sil_gui.openapi --write`（決定論の確認には `--check`）を使います。
-- 60 件の正規化済み JSON 例を `build/gui-protocol/examples/` へ書き出すには `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` を実行します。
-- `scripts/verify-gui.py` は両方の書き出しを行い、60 件の実サーバー出力と TypeScript フィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）をクライアントライブラリのパーサー（`gui/client/src/protocol/`）と生成スキーマに対して `npm --prefix gui/web run test:protocol-contract` で突き合わせます。
+- 61 件の正規化済み JSON 例を `build/gui-protocol/examples/` へ書き出すには `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` を実行します。
+- `scripts/verify-gui.py` は両方の書き出しを行い、61 件の実サーバー出力と TypeScript フィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）をクライアントライブラリのパーサー（`gui/client/src/protocol/`）と生成スキーマに対して `npm --prefix gui/web run test:protocol-contract` で突き合わせます。
 - プロセス ID、時刻、インスタンス、この PC のパス、実行ごとに変わる数は、決まった値に置き換えてあります（`t_ms` は `seq × 10`、`"<instance>-<n>"` 形式の実行 ID は書き出し JSON 例では `"<n>"` に正規化しています）。
 
 ## 関連するドキュメント

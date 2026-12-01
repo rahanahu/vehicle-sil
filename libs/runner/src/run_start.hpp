@@ -88,8 +88,9 @@ class RunStartWindow
 {
 public:
     RunStartWindow(const RunContext& ctx, RunOutput& out, RunControl& control, RunScenario& scenario,
-                   RunRecorder& recorder, StartShared& shared) :
-      ctx_(ctx), out_(out), control_(control), scenario_(scenario), recorder_(recorder), shared_(shared)
+                   RunRecorder& recorder, RunCanRecorder& can_recorder, StartShared& shared) :
+      ctx_(ctx), out_(out), control_(control), scenario_(scenario), recorder_(recorder), can_recorder_(can_recorder),
+      shared_(shared)
     {
     }
 
@@ -103,6 +104,7 @@ private:
     RunControl& control_;
     RunScenario& scenario_;
     RunRecorder& recorder_;
+    RunCanRecorder& can_recorder_;
     StartShared& shared_;
 };
 
@@ -116,7 +118,7 @@ class RunStart
 {
 public:
     RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-             RunRecorder& recorder, RunParticipants& participants, RunOutcome& outcome);
+             RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants, RunOutcome& outcome);
 
     /// The controller's start window (the controller's thread).
     void window(control_silkit::HubTransport& transport, SimulationController& controller, const StartWindow& window)

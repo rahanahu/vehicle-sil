@@ -2,6 +2,7 @@ import { Provider } from '@angular/core';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { BATCH_MS, SocketFactory } from '@vehicle-sil/gui-client';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
@@ -64,6 +65,7 @@ export class RunPageHarness<F extends FakeWebSocketsLike> {
     await TestBed.configureTestingModule({
       imports: [RunPage],
       providers: [
+        provideRouter([]),
         provideHttpClient(withInterceptors([authInterceptor])),
         provideHttpClientTesting(),
         { provide: SOCKET_FACTORY, useValue: this.fake.factory },
