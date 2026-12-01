@@ -1052,6 +1052,8 @@ passed: 0 errors, 1 warning, 1 note
 | `unplaced: no control link` | `"no_control_link"` | 実行が終わるまでに、変数の接続がつながらなかった。変数の接続を持たない（ロガー、ブリッジ、ほかのツール、`--no-control`。どの実行でも同じ）か、今回の実行では接続が間に合わなかった（`run` は、`describe: false` の participant の接続を待ちません）かのどちらかです。ランチャーには、この 2 つを区別できません。変数の接続を持つ participant なら、実行を長くすれば居場所がわかります |
 | `unplaced: no J1939 counters` | `"no_counters"` | 変数の接続が、そのネットワークの数を持たない（ネットワークが `-` の行では、設定ファイルのどのネットワークの数も持たない）。その構成では、どの実行でも同じです |
 
+`traffic:` の表は J1939 のカウンターだけを数えるため、生の CAN で使うネットワークは `not counted: no J1939 counters` になります。生の CAN フレームを確認するには、`--timeline <file> --record-can` を付けて実行します（[仮想時刻付き CAN フレーム（`can_frames[]`）](#仮想時刻付き-can-フレームcan_frames)）。
+
 ### 実行の指摘（`code`）
 
 | `code` | 重大度 | 内容 |
@@ -1467,6 +1469,13 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - `--scenario`、`--record`、`--record-events`、`--record-can` のどれもない `run` に `--timeline` を付けると、引数のエラーです（`check` と `test` には付けられません）。手動実行が既定ですべての信号を記録することはありません。記録対象の participant の `--describe` に `sample-every-step` があるときは、ランチャーがベストエフォートで `--sample-every-step` を有効にします（非対応でもエラーや警告は出しません）。
 - 逆に、`run` の CLI で `--timeline` を付けずに `--record`、`--record-after-fail-ms`、`--record-events`（または `--record-events=true`）、`--record-can`（または `--record-can=true`）を指定すると、記録指定が黙って捨てられないよう使い方の誤り（終了コード 4）になります（`--record-events=false` と `--record-can=false` は該当しません）。有効な記録設定が `--request` ファイルだけから来ており `--timeline` が省略された場合は、`run` を続行して注記 `request-record-unused` を出します（`--strict` でも失敗にならず、`vehicle_sil_launch check` では出力されません）。
 - 形は `schema/timeline.schema.json`（JSON Schema）にあります。改行はどの OS でも LF です。
+
+| オプション | タイムライン JSON に記録されるもの | 必要になる場面 |
+|---|---|---|
+| `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` と `sampled`） | 標準のシナリオのグラフ表示、合否調査、シナリオで使う変数の推移確認 |
+| `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`、`recorded: true`）を追加 | シナリオが読み書きしない ECU 変数を記録したいとき、または `--scenario` なしの手動実行で変数を記録したいとき |
+| `--record-events` | `events[]` を追加: 仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
+| `--record-can` | `can_frames[]` を追加: 設定されたすべての `can` ネットワークの仮想時刻付き CAN フレーム（受動的な受信専用 SIL Kit オブザーバーで記録） | J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: no J1939 counters` のとき） |
 
 ### 時間の軸のファイルを見る
 

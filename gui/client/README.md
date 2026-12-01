@@ -294,6 +294,57 @@ const stop = client.variable('Engine.engine.speed').subscribe(
 // Calling stop() restores the slower watch period automatically
 ```
 
+### 6. Momentary UI buttons (`true -> false`) and `paused` vs `running`
+
+A momentary UI button writes `true` on press (`pointerdown`) and `false` on release (`pointerup` / `pointercancel` / `blur` / `visibilitychange`, plus `{ keepalive: true }` on `pagehide`). While `running`, `write(true)` and `write(false)` resolve as ECU steps advance. While `paused`, however, `await write(...)` waits indefinitely for a virtual-time step (`applied()` does not settle while time is stopped). Choose one of two safe patterns:
+
+- **Disable while paused** (`status.run !== 'running'`): gate the button with `watch([client.status, buttonVar], ...)` and release with `enqueue(false)` if the run leaves `'running'` while held.
+- **Step explicitly while paused**: use `enqueue(true)` -> `client.time.step(stepMs)` -> `applied()`, then `enqueue(false)` -> `client.time.step(stepMs)` -> `applied()` (or schedule both edges with `atMs` + `runUntil()` as in Recipe 3).
+
+```ts
+import { connect, watch } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const horn = client.variable('Cab.cab.horn');
+let pressed = false;
+
+// Option A: disable momentary press-and-hold while paused (avoids hanging write())
+watch([client.status, horn], (status, view) => {
+  button.disabled = !view.can_write || status.run !== 'running';
+  if (pressed && status.run !== 'running') {
+    pressed = false;
+    void horn.enqueue(false).catch(() => undefined);
+  }
+});
+
+button.addEventListener('pointerdown', () => {
+  if (button.disabled) return;
+  pressed = true;
+  void horn.write(true).catch(() => undefined);
+});
+
+const release = (keepalive = false) => {
+  if (!pressed) return;
+  pressed = false;
+  void horn.write(false, keepalive ? { keepalive: true } : undefined).catch(() => undefined);
+};
+button.addEventListener('pointerup', () => release());
+button.addEventListener('pointercancel', () => release());
+window.addEventListener('blur', () => release());
+window.addEventListener('pagehide', () => release(true));
+
+// Option B: drive a momentary pulse explicitly while paused
+async function pulseWhilePaused(stepMs: number): Promise<void> {
+  const on = await horn.enqueue(true);
+  await client.time.step(stepMs);
+  await on.applied();
+
+  const off = await horn.enqueue(false);
+  await client.time.step(stepMs);
+  await off.applied();
+}
+```
+
 ## Parts (custom elements)
 
 `@vehicle-sil/gui-client/elements` defines 12 light-DOM custom elements built on `connect()` with no styles of their own. Every HTML attribute has a matching camelCase JS property (including boolean `noUnit`, falsy `value={false}` / `value={0}`, and numeric `stepMs`) so they bind cleanly in plain HTML and in Angular, React, Vue, and Svelte templates.
