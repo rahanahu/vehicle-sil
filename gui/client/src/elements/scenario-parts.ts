@@ -124,6 +124,7 @@ export class VsilVariantSelectElement extends Part {
           const variants = checked.variants ?? [];
           if (variants.length === 0) {
             clear();
+            loaded = true;
             return;
           }
           select.replaceChildren(new Option('(choose a variant)', ''));
@@ -226,6 +227,7 @@ export class VsilCaseSelectElement extends Part {
           const options = caseOptionsFor(checked.scenario, activeVariant);
           if (options.length === 0) {
             clear();
+            loaded = true;
             return;
           }
           select.replaceChildren(new Option('(choose a case)', ''));

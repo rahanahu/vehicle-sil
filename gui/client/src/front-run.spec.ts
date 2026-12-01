@@ -715,6 +715,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         '/https://evil.test/api/timeline/1',
         '/http://evil.test/api/timeline/1',
         '/http:evil.test/api/timeline/1',
+        '/ http:evil.test',
+        '/  http:evil.test/api/timeline/1',
+        '/https:evil.test',
+        '/ /evil.test',
         ' http://evil.test/api/timeline/1',
         '//evil.test/api/timeline/1',
         '///evil.test/api/timeline/1',
@@ -777,10 +781,12 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
 
       // In-flight abort through real fetchTransport (status 0, !timedOut, signal.aborted)
       const fakeWs = new FakeWebSockets();
+      const httpsRequests: string[] = [];
       const transport = fetchTransport({
-        baseUrl: 'http://127.0.0.1:8765/',
+        baseUrl: 'https://127.0.0.1:8765/',
         token: 'tok',
         fetch: ((url: string, init?: RequestInit) => {
+          httpsRequests.push(url);
           if (url.endsWith('/api/app')) {
             return Promise.resolve(
               new Response(JSON.stringify(harness.app()), {
@@ -795,12 +801,24 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         }) as typeof globalThis.fetch,
       });
       const frontWithFetch = await connect({
-        baseUrl: 'http://127.0.0.1:8765/',
+        baseUrl: 'https://127.0.0.1:8765/',
         token: 'tok',
         http: transport,
         socket: fakeWs.factory,
       });
       try {
+        for (const badHttpsUrl of [
+          '/ http:evil.test',
+          '/  http:evil.test/api/timeline/1',
+          '/ /evil.test',
+        ]) {
+          await expect(frontWithFetch.timeline({ url: badHttpsUrl })).rejects.toMatchObject({
+            code: 'invalid-argument',
+            outcome: 'refused',
+          });
+        }
+        expect(httpsRequests).toEqual(['https://127.0.0.1:8765/api/app']);
+
         const acFetch = new AbortController();
         const fetchTl = frontWithFetch.timeline({ runId: '5', signal: acFetch.signal });
         acFetch.abort();
@@ -1237,6 +1255,54 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         { type: 'synced', run_id: null, last_seq: null },
       );
       expect(await doneP).toMatchObject({ code: 'not-running', outcome: 'refused' });
+
+      // connecting -> rejected / incompatible / offline must preserve link error codes (never mask as not-running)
+      for (const linkCase of ['rejected', 'incompatible', 'offline'] as const) {
+        const rigLinkReady = await open();
+        const rigLinkDone = await open();
+        const rP = rigLinkReady.front.run.ready().catch((e: unknown) => e as ActionError);
+        const dP = rigLinkDone.front.run.done().catch((e: unknown) => e as ActionError);
+        if (linkCase === 'rejected') {
+          const errMsg = {
+            type: 'error' as const,
+            run_id: null,
+            code: 'unauthorized',
+            message: 'bad token',
+            detail: null,
+          };
+          rigLinkReady.socket.send(errMsg);
+          rigLinkDone.socket.send(errMsg);
+        } else if (linkCase === 'incompatible') {
+          const mismatch = {
+            type: 'hello' as const,
+            vehicle_sil_gui: 999,
+            version: '9.0.0',
+            instance: 'x',
+            runtime: defaultRuntime,
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+            replay: null,
+          };
+          await rigLinkReady.deliver(mismatch);
+          await rigLinkDone.deliver(mismatch);
+        } else {
+          rigLinkReady.socket.fail();
+          rigLinkDone.socket.fail();
+        }
+        expect(await rP).toMatchObject({ code: linkCase, outcome: 'refused' });
+        expect(await dP).toMatchObject({ code: linkCase, outcome: 'refused' });
+        if (linkCase === 'offline') {
+          // Calling ready/done when already offline with run === 'none' also preserves 'offline'
+          await expect(rigLinkReady.front.run.ready()).rejects.toMatchObject({
+            code: 'offline',
+            outcome: 'refused',
+          });
+          await expect(rigLinkDone.front.run.done()).rejects.toMatchObject({
+            code: 'offline',
+            outcome: 'refused',
+          });
+        }
+      }
     });
   });
 });

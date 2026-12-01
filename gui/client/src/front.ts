@@ -55,10 +55,10 @@ const DASHBOARD_OPTION_FIELDS = new Set(['file']);
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
-const TIMELINE_SENTINEL_ORIGIN = 'http://vehicle-sil.invalid';
+const TIMELINE_SENTINEL_ORIGINS = ['http://vehicle-sil.invalid/', 'https://vehicle-sil.invalid/'];
 const TIMER_MAX_MS = 2_147_483_647;
 
-function normalizeSameOriginTimelinePath(rawUrl: string): string {
+function normalizeSameOriginTimelinePath(rawUrl: string, baseUrl: string): string {
   if (CONTROL_OR_BACKSLASH_RE.test(rawUrl)) {
     throw new ActionError(
       'invalid-argument',
@@ -75,32 +75,40 @@ function normalizeSameOriginTimelinePath(rawUrl: string): string {
     );
   }
   const path = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
-  if (path.length === 0 || URL_SCHEME_RE.test(path) || path.startsWith('/')) {
+  if (
+    path.length === 0 ||
+    path !== path.trimStart() ||
+    URL_SCHEME_RE.test(path) ||
+    path.startsWith('/')
+  ) {
     throw new ActionError(
       'invalid-argument',
       'options.url must be a non-empty relative path without a URL scheme or leading //',
       'refused',
     );
   }
-  const sentinel = new URL(`${TIMELINE_SENTINEL_ORIGIN}/`);
-  let resolvedTrimmed: URL;
-  let resolvedPath: URL;
-  try {
-    resolvedTrimmed = new URL(trimmed, sentinel);
-    resolvedPath = new URL(path, sentinel);
-  } catch {
-    throw new ActionError(
-      'invalid-argument',
-      'options.url must be a non-empty relative path without a URL scheme or leading //',
-      'refused',
-    );
-  }
-  if (resolvedTrimmed.origin !== sentinel.origin || resolvedPath.origin !== sentinel.origin) {
-    throw new ActionError(
-      'invalid-argument',
-      'options.url must be a non-empty relative path without a URL scheme or leading //',
-      'refused',
-    );
+  for (const base of [...TIMELINE_SENTINEL_ORIGINS, baseUrl]) {
+    let origin: string;
+    let resolvedTrimmed: URL;
+    let resolvedPath: URL;
+    try {
+      origin = new URL(base).origin;
+      resolvedTrimmed = new URL(trimmed, base);
+      resolvedPath = new URL(path, base);
+    } catch {
+      throw new ActionError(
+        'invalid-argument',
+        'options.url must be a non-empty relative path without a URL scheme or leading //',
+        'refused',
+      );
+    }
+    if (resolvedTrimmed.origin !== origin || resolvedPath.origin !== origin) {
+      throw new ActionError(
+        'invalid-argument',
+        'options.url must be a non-empty relative path without a URL scheme or leading //',
+        'refused',
+      );
+    }
   }
   return path;
 }
@@ -384,7 +392,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               'refused',
             );
           }
-          path = normalizeSameOriginTimelinePath(rawUrl);
+          path = normalizeSameOriginTimelinePath(rawUrl, options.baseUrl);
         } else if (timelineOptions?.runId !== undefined) {
           const runId = timelineOptions.runId;
           if (typeof runId !== 'string' || runId.length === 0) {
@@ -404,7 +412,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               'refused',
             );
           }
-          path = normalizeSameOriginTimelinePath(currentUrl);
+          path = normalizeSameOriginTimelinePath(currentUrl, options.baseUrl);
         }
       } catch (error) {
         return Promise.reject(actionError(error));
@@ -547,7 +555,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
                 'refused',
               );
             }
-            if (s.run === 'none' && s.link !== 'connecting') {
+            if (s.run === 'none' && s.link === 'online') {
               return new ActionError('not-running', 'no run is starting or running', 'refused');
             }
             if (s.run === 'stopping') {
@@ -569,7 +577,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
           (s) => {
             const linkErr = linkFailureOf(s);
             if (linkErr) return linkErr;
-            if (s.run === 'none' && s.link !== 'connecting') {
+            if (s.run === 'none' && s.link === 'online') {
               return new ActionError('not-running', 'no run is going', 'refused');
             }
             return null;
