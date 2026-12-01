@@ -218,6 +218,172 @@ test('pauses follow without stopping capture, preserves inspector snapshot, and 
   await expect(page.getByTestId('inspector-raw-id')).toContainText('0x0CF00400');
 });
 
+test('supports Latest Values view with dual-bus byte highlights, intervals, stale detection without false stale on pause, and J1939 fixed rows', async ({
+  page,
+}) => {
+  let wsRoute: WebSocketRoute | undefined;
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((message) => {
+      if (typeof message === 'string') {
+        const parsed = JSON.parse(message) as {
+          type?: string;
+          event?: { event?: string };
+        };
+        if (
+          parsed.type === 'event' &&
+          (parsed.event?.event === 'time' || parsed.event?.event === 'state')
+        ) {
+          return;
+        }
+      }
+      ws.send(message);
+    });
+    wsRoute = ws;
+  });
+
+  await page.goto(`/can#token=${guiToken()}`);
+  const runId = await startRunWithCan(page, 'forever.yaml', true);
+  await expect(page.getByTestId('can-row')).toHaveCount(3, { timeout: RUN_TIMEOUT });
+
+  // 同一 CAN ID (0x123) を 2 つのバスに流し、CAN_A のみペイロードを変更 + 同一 PGN の異なる Dest を追加
+  wsRoute?.send(
+    JSON.stringify({
+      type: 'can_frames',
+      run_id: runId,
+      networks: ['CAN_A', 'CAN_B'],
+      frames: [
+        [4, 20.0, 0, 0x123, 0, 4, '11223344'],
+        [5, 22.0, 1, 0x123, 0, 4, '11223344'],
+        [6, 40.0, 0, 0x123, 0, 4, '11FF33EE'], // CAN_A bytes 1 & 3 changed; interval 20ms
+        [7, 42.0, 1, 0x123, 0, 4, '11223344'], // CAN_B unchanged; interval 20ms
+        [8, 45.0, 0, 0x18ef2100, 1, 4, 'AA010203'], // J1939 PDU1 Specific DA 0x21
+        [9, 48.0, 0, 0x18ef3300, 1, 4, 'BB010203'], // J1939 PDU1 Specific DA 0x33
+        [10, 55.0, 0, 0x18ef2100, 1, 4, 'AA990203'], // J1939 DA 0x21 byte 1 changed; interval 10ms
+      ],
+      latest_seq: 10,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    }),
+  );
+
+  // ID 別最新値ビューへ切替
+  await page.getByTestId('view-latest').click();
+  await expect(page.getByTestId('can-latest-table')).toHaveAttribute('data-view', 'latest');
+  await expect(page.getByTestId('can-latest-table')).toHaveAttribute('data-mode', 'raw');
+
+  // 同一 CAN ID 0x123 でも CAN_A と CAN_B は別々の固定行として表示される
+  const canARow = page
+    .getByTestId('can-latest-row')
+    .filter({ hasText: 'CAN_A' })
+    .filter({ hasText: '0x123' });
+  const canBRow = page
+    .getByTestId('can-latest-row')
+    .filter({ hasText: 'CAN_B' })
+    .filter({ hasText: '0x123' });
+  await expect(canARow).toHaveCount(1);
+  await expect(canBRow).toHaveCount(1);
+
+  // CAN_A のみ変化バイト (FF, EE) が強調され、回数・間隔・状態が表示される
+  await expect(canARow.locator('.byte-changed')).toHaveText(['FF', 'EE']);
+  await expect(canARow.getByTestId('latest-count')).toHaveText('2');
+  await expect(canARow.getByTestId('latest-interval')).toHaveText('20.000');
+  await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'changed');
+
+  // CAN_B は変化バイトなし・更新中
+  await expect(canBRow.locator('.byte-changed')).toHaveCount(0);
+  await expect(canBRow.getByTestId('latest-count')).toHaveText('2');
+  await expect(canBRow.getByTestId('latest-interval')).toHaveText('20.000');
+  await expect(canBRow.getByTestId('latest-status')).toHaveAttribute('data-status', 'active');
+
+  // 行クリックでインスペクターに最新値サマリー（前回データ・変化バイト数・受信回数・間隔）が表示される
+  await canARow.click();
+  await expect(page.getByTestId('inspector-latest-meta')).toBeVisible();
+  await expect(page.getByTestId('inspector-prev-data')).toHaveText('11 22 33 44');
+  await expect(page.getByTestId('inspector-changed-bytes')).toContainText('2');
+  await expect(page.getByTestId('inspector-count')).toHaveText('2');
+  await expect(page.getByTestId('inspector-interval')).toHaveText('20.000');
+
+  // 仮想時刻が進むと更新されない ID は Stale になる
+  wsRoute?.send(
+    JSON.stringify({
+      type: 'event',
+      stream_seq: 9001,
+      run_id: runId,
+      event: {
+        event: 'state',
+        seq: 9001,
+        t_ms: 800,
+        rev: 9001,
+        phase: 'running',
+        paused: false,
+        paused_at_ms: null,
+        holding: false,
+        speed: 'max',
+        allowed: {},
+      },
+    }),
+  );
+  wsRoute?.send(
+    JSON.stringify({
+      type: 'event',
+      stream_seq: 9002,
+      run_id: runId,
+      event: {
+        event: 'time',
+        seq: 9002,
+        t_ms: 800,
+        sim_ms: 800,
+        actual_speed: 1,
+        late_steps: 0,
+        max_late_ms: 0,
+        slipped_ms: 0,
+        late_ms: 0,
+      },
+    }),
+  );
+  await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'stale');
+
+  // シミュレーション一時停止中は停滞アラームを抑止（誤った Stale を出さない）
+  wsRoute?.send(
+    JSON.stringify({
+      type: 'event',
+      stream_seq: 9003,
+      run_id: runId,
+      event: {
+        event: 'state',
+        seq: 9003,
+        t_ms: 800,
+        rev: 9003,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 800,
+        holding: false,
+        speed: 'max',
+        allowed: {},
+      },
+    }),
+  );
+  await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'changed');
+
+  // J1939 モードの固定行: 同一 PGN (0xEF00) の異なる Dest (0x21 / 0x33) と PDU1 Global / PDU2 が別行に分かれる
+  await page.getByTestId('mode-j1939').click();
+  await expect(page.getByTestId('can-latest-table')).toHaveAttribute('data-mode', 'j1939');
+  await expect(page.getByTestId('can-latest-row')).toHaveCount(4);
+  const da21Row = page.getByTestId('can-latest-row').filter({ hasText: '0x21' });
+  await expect(da21Row.locator('.byte-changed')).toHaveText(['99']);
+  await expect(da21Row.getByTestId('latest-count')).toHaveText('2');
+  await expect(da21Row.getByTestId('latest-interval')).toHaveText('10.000');
+
+  // 狭い幅から広い幅まで崩れない
+  for (const viewport of VIEWPORTS.filter((v) => [360, 1024, 1920].includes(v.width))) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
+    await expect.poll(() => findLayoutProblems(page)).toEqual([]);
+  }
+});
+
 test.describe('in English', () => {
   test.use({ locale: 'en-US' });
 
@@ -252,6 +418,16 @@ test.describe('in English', () => {
       await expect(page.getByTestId('can-j1939-excluded')).toBeVisible();
       await page.getByTestId('can-row').first().click();
       await expect(page.getByTestId('can-inspector')).toBeVisible();
+      expect(await page.locator('app-can-page').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
+
+      await page.getByTestId('view-latest').click();
+      await expect(page.getByTestId('can-latest-table')).toBeVisible();
+      await page.getByTestId('can-latest-row').first().click();
+      await expect(page.getByTestId('inspector-latest-meta')).toBeVisible();
+      expect(await page.locator('app-can-page').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
+
+      await page.getByTestId('mode-raw').click();
+      await expect(page.getByTestId('can-latest-table')).toHaveAttribute('data-mode', 'raw');
       expect(await page.locator('app-can-page').innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
     } finally {
       await freshServer.stop();

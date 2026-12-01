@@ -1,0 +1,175 @@
+/**
+ * Per-ID latest-value aggregation and stale detection for live CAN frames.
+ *
+ * Rows are keyed by `(network, extended, id)` in first-seen insertion order so fixed-row views keep
+ * every CAN identifier at a stable position even across dual-bus traffic with overlapping IDs.
+ */
+
+import type { CanFrame } from './can';
+
+/** Minimum virtual-time silence before an ID is considered stale (ms). */
+const MIN_STALE_THRESHOLD_MS = 500;
+
+/** Multiplier applied to `lastIntervalMs` when computing the stale threshold. */
+const STALE_INTERVAL_MULTIPLIER = 3;
+
+/** Aggregated fixed-row entry for a single `(network, id, extended)` stream. */
+export interface CanLatestEntry {
+  /** Stable key `${network}\0${extended ? 'ext' : 'std'}\0${id}`. */
+  key: string;
+  /** Most recently observed frame for this key. */
+  latestFrame: CanFrame;
+  /** Compact hex payload of the immediately preceding frame for this key, or `null` on first sight. */
+  prevDataHex: string | null;
+  /** Space-separated uppercase hex payload of the preceding frame, or `null` on first sight. */
+  prevDataSpaced: string | null;
+  /**
+   * Byte-level change flags aligned with the bytes of `latestFrame.dataHex`.
+   * All `false` on the first frame; on subsequent frames, `true` for any byte whose value changed
+   * relative to the previous frame or that was newly added by DLC / CAN-FD payload growth.
+   */
+  changedBytes: readonly boolean[];
+  /** True when the byte length differs from the previous frame (`false` on first sight). */
+  lengthChanged: boolean;
+  /** True when any byte changed or the payload length changed (`false` on first sight). */
+  hasChanges: boolean;
+  /** Total number of frames observed for this key in the aggregated sequence. */
+  count: number;
+  /**
+   * Recent inter-frame interval (`latest.atMs - prevTimed.atMs`) when both frames have virtual
+   * timestamps; preserves the last computed timed interval across untimed frames; `null` until at
+   * least two timed frames exist for this key.
+   */
+  lastIntervalMs: number | null;
+  /** Most recent non-null virtual timestamp observed for this key (`null` if never timed). */
+  lastAtMs: number | null;
+}
+
+interface MutableLatestState {
+  key: string;
+  latestFrame: CanFrame;
+  prevDataHex: string | null;
+  prevDataSpaced: string | null;
+  prevBytes: string[];
+  changedBytes: boolean[];
+  lengthChanged: boolean;
+  hasChanges: boolean;
+  count: number;
+  lastIntervalMs: number | null;
+  lastAtMs: number | null;
+}
+
+function latestKey(frame: CanFrame): string {
+  return `${frame.network}\0${frame.extended ? 'ext' : 'std'}\0${frame.id}`;
+}
+
+function splitHexBytes(dataHex: string): string[] {
+  if (!dataHex) return [];
+  const clean = dataHex.replace(/\s+/g, '').toUpperCase();
+  if (!clean) return [];
+  const bytes: string[] = [];
+  for (let i = 0; i < clean.length; i += 2) {
+    bytes.push(clean.slice(i, i + 2));
+  }
+  return bytes;
+}
+
+/**
+ * Aggregates chronological CAN frames into fixed-row per-`(network, id, extended)` entries,
+ * preserving first-seen insertion order.
+ */
+export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLatestEntry[] {
+  const byKey = new Map<string, MutableLatestState>();
+
+  for (const frame of frames) {
+    const key = latestKey(frame);
+    const currBytes = splitHexBytes(frame.dataHex);
+    const existing = byKey.get(key);
+
+    if (!existing) {
+      byKey.set(key, {
+        key,
+        latestFrame: frame,
+        prevDataHex: null,
+        prevDataSpaced: null,
+        prevBytes: currBytes,
+        changedBytes: currBytes.map(() => false),
+        lengthChanged: false,
+        hasChanges: false,
+        count: 1,
+        lastIntervalMs: null,
+        lastAtMs: frame.atMs,
+      });
+      continue;
+    }
+
+    const prevBytes = existing.prevBytes;
+    const changedBytes = new Array<boolean>(currBytes.length);
+    let anyByteChanged = false;
+    for (let i = 0; i < currBytes.length; i++) {
+      const changed = i >= prevBytes.length || currBytes[i] !== prevBytes[i];
+      changedBytes[i] = changed;
+      if (changed) anyByteChanged = true;
+    }
+    const lengthChanged = currBytes.length !== prevBytes.length;
+
+    existing.prevDataHex = existing.latestFrame.dataHex;
+    existing.prevDataSpaced = existing.latestFrame.dataSpaced;
+    existing.prevBytes = currBytes;
+    existing.latestFrame = frame;
+    existing.changedBytes = changedBytes;
+    existing.lengthChanged = lengthChanged;
+    existing.hasChanges = anyByteChanged || lengthChanged;
+    existing.count += 1;
+
+    if (frame.atMs !== null) {
+      if (existing.lastAtMs !== null) {
+        existing.lastIntervalMs = frame.atMs - existing.lastAtMs;
+      }
+      existing.lastAtMs = frame.atMs;
+    }
+  }
+
+  const result: CanLatestEntry[] = [];
+  for (const state of byKey.values()) {
+    result.push({
+      key: state.key,
+      latestFrame: state.latestFrame,
+      prevDataHex: state.prevDataHex,
+      prevDataSpaced: state.prevDataSpaced,
+      changedBytes: state.changedBytes,
+      lengthChanged: state.lengthChanged,
+      hasChanges: state.hasChanges,
+      count: state.count,
+      lastIntervalMs: state.lastIntervalMs,
+      lastAtMs: state.lastAtMs,
+    });
+  }
+  return result;
+}
+
+/**
+ * Returns whether an aggregated CAN ID row has gone stale relative to `referenceTimeMs`.
+ *
+ * Returns `false` whenever simulation time is paused, `referenceTimeMs` is `null`, or the entry has
+ * no observed virtual timestamp. Otherwise returns `true` when elapsed virtual time strictly
+ * exceeds `Math.max((entry.lastIntervalMs ?? 0) * 3, 500)`.
+ */
+export function isCanLatestStale(
+  entry: Pick<CanLatestEntry, 'lastAtMs' | 'lastIntervalMs'>,
+  referenceTimeMs: number | null,
+  paused: boolean,
+): boolean {
+  if (paused || referenceTimeMs === null || entry.lastAtMs === null) {
+    return false;
+  }
+  if (!Number.isFinite(referenceTimeMs) || !Number.isFinite(entry.lastAtMs)) {
+    return false;
+  }
+  const interval =
+    entry.lastIntervalMs !== null && Number.isFinite(entry.lastIntervalMs)
+      ? entry.lastIntervalMs
+      : 0;
+  const thresholdMs = Math.max(interval * STALE_INTERVAL_MULTIPLIER, MIN_STALE_THRESHOLD_MS);
+  return referenceTimeMs - entry.lastAtMs > thresholdMs;
+}
