@@ -21,7 +21,7 @@ from typing import TypeVar
 from pydantic import ValidationError
 from vehicle_sil_control.protocol import EXIT_USAGE as USAGE_EXIT_CODE
 
-from . import control, dashboard, process
+from . import control, dashboard, process, recording
 from .allowed import Facts, allowed_save
 from .config_save import (check_text, check_unchanged, decide, existing_file, new_file, replace_file, save_request,
                           stamp_of)
@@ -32,8 +32,9 @@ from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launche
                        cached_check_command, check_command, connections_command, describe_command, hide_request,
                        save_check_command, text_check_command, with_participant_timeouts, write_request_file)
 from .paths import ConfigFile, ConfigRoot, PathRejected
+from .project import load_project
 from .refusal import Refused
-from .scenarios import list_scenarios, relative_to_config, resolve_scenario
+from .scenarios import list_scenarios_detailed, relative_to_config, resolve_scenario
 
 MAX_BODY = 64 * 1024
 # The text of a configuration file: `text` of api/check and of POST api/config (as UTF-8), the file of GET api/config
@@ -139,7 +140,8 @@ def utf8_text(relative: str, data: bytes) -> str:
 def refusal_of(e: PathRejected | InvalidRequest) -> Refused:
     """Translates path or request validation errors into a uniform HTTP `Refused`."""
     if isinstance(e, PathRejected):
-        return Refused(404 if e.code == "file-not-found" else 400, e.code, str(e))
+        status = 404 if e.code == "file-not-found" else 422 if e.code == "config-unreadable" else 400
+        return Refused(status, e.code, str(e))
     return Refused(400 if e.code != "launcher-unusable" else 503, e.code, str(e))
 
 
@@ -192,6 +194,7 @@ class ConfigService:
         on_config_saved: Callable[[str], Awaitable[None]] | None = None,
     ):
         self.root = root if isinstance(root, ConfigRoot) else ConfigRoot(root)
+        load_project(self.root)
         self.launcher = launcher
         self._panel_key = panel_key
         self._participant_start_timeout_ms = participant_start_timeout_ms
@@ -275,17 +278,49 @@ class ConfigService:
         text = utf8_text(config.relative, data)
         return {"file": config.relative, "text": text, "stamp": hashlib.sha256(data).hexdigest()}
 
+    def default_simulation(self) -> str | None:
+        """Default simulation config from `vehicle-sil.yaml` (`simulation:`), when configured and present."""
+        project = load_project(self.root)
+        if project is None or project.simulation is None:
+            return None
+        try:
+            return self.root.configuration(project.simulation).relative
+        except PathRejected as e:
+            if e.code == "file-not-found":
+                return None
+            raise
+
+    async def recordings_directory(self) -> str | None:
+        """Configured root-relative recordings directory from `vehicle-sil.yaml`, or `None` when absent."""
+        try:
+            return await asyncio.to_thread(recording.recordings_directory, self.root)
+        except PathRejected as e:
+            raise refusal_of(e) from None
+
     async def dashboard(self, file_param: object) -> dict:
         config = self.resolve(file_param)
-        result = await asyncio.to_thread(dashboard.read_dashboard, self.root, config, f"panels/{self._panel_key}/")
+        try:
+            result = await asyncio.to_thread(dashboard.read_dashboard, self.root, config, f"panels/{self._panel_key}/")
+        except PathRejected as e:
+            raise refusal_of(e) from None
         return result.to_json(config.relative)
 
     async def scenarios(self, file_param: object) -> dict:
-        """The scenario files of a configuration (the .yaml and .yml files in `scenarios` next to it)."""
+        """The scenario files of a configuration (configured `paths.scenarios` or sibling `scenarios/`)."""
         config = self.resolve(file_param)
-        directory, found, files, truncated = await asyncio.to_thread(list_scenarios, self.root, config)
-        return {"file": config.relative, "directory": directory, "found": found,
-                "scenarios": files, "truncated": truncated}
+        try:
+            directory, directories, from_project, found, files, truncated = await asyncio.to_thread(
+                list_scenarios_detailed, self.root, config,
+            )
+        except PathRejected as e:
+            raise refusal_of(e) from None
+        out: dict[str, object] = {
+            "file": config.relative, "directory": directory, "found": found,
+            "scenarios": files, "truncated": truncated,
+        }
+        if from_project:
+            out["directories"] = list(directories)
+        return out
 
     async def read_panel_module(self, path_str: str) -> bytes | None:
         """Reads a validated panel JavaScript module under root, or None if missing/invalid/too large."""
@@ -489,8 +524,14 @@ class ConfigService:
                 disable, manual = list(wanted or ()), list(wanted_manual or ())
         else:
             disable, manual = [], []
+        scenario_rel: str | None = None
+        if scenario is not None:
+            try:
+                scenario_rel = relative_to_config(config, scenario, self.root)
+            except PathRejected as e:
+                raise refusal_of(e) from None
         intent = {"variant": req.variant, "params": req.params or None,
-                  "scenario": relative_to_config(config, scenario) if scenario is not None else None,
+                  "scenario": scenario_rel,
                   "case": req.case,
                   "after_scenario": after_scenario,
                   "disable": disable or None, "enable": list(req.enable) if req.enable else None,

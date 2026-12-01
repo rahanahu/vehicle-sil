@@ -1,0 +1,1094 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { activeBandSlice, expectedAt, numericSliceDelta, sliceMatchesValue } from '../src/bands.ts';
+import { text as i18nText } from '../src/i18n.ts';
+import { valueAt } from '../src/layout.ts';
+import {
+  findNodes,
+  makeDynamicTimeline,
+  makeSeries,
+  model,
+  reference,
+  withMockDom,
+} from './support.mjs';
+
+test('expectedAt evaluates static, dynamic, once, and discrete expectations with EN/JA readouts and signed deltas', () => {
+  const m = model(reference('fails_beside'));
+  const speed = m.byName.get('Body.body.speed');
+  const ja = (key, args) => i18nText('ja', key, args);
+
+  // Outside band [50, 140]: no active expectation.
+  assert.equal(expectedAt(speed, 25, valueAt(speed.sampled, 25, m.recordedTo)), null);
+
+  // Inside band at 100 ms (actual <= 200): OK.
+  const at100 = expectedAt(speed, 100, valueAt(speed.sampled, 100, m.recordedTo));
+  assert.deepEqual(at100, { text: 'expected le 200 (OK)', status: 'ok' });
+  assert.deepEqual(expectedAt(speed, 100, valueAt(speed.sampled, 100, m.recordedTo), ja), {
+    text: '期待 le 200（OK）',
+    status: 'ok',
+  });
+
+  // At failure 140 ms (actual 210 > 200): NG with +10 delta.
+  const at140 = expectedAt(speed, 140, valueAt(speed.sampled, 140, m.recordedTo));
+  assert.deepEqual(at140, { text: 'expected le 200 (NG, +10)', status: 'bad' });
+  assert.deepEqual(expectedAt(speed, 140, valueAt(speed.sampled, 140, m.recordedTo), ja), {
+    text: '期待 le 200（NG、+10）',
+    status: 'bad',
+  });
+
+  // Dynamic near band resolves RHS value at cursor time and reports delta from allowed range.
+  const dynTl = makeDynamicTimeline({
+    steps: [
+      {
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Dashboard.speed near Engine.speed (tolerance 10)',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 40,
+        end_ms: null,
+        code: 'scenario-failed',
+        message: 'mismatch',
+        lines: [],
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 100,
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              compare: [{ op: 'near', value: null, variable: 'Engine.speed', tolerance: 10 }],
+            },
+          ],
+        },
+        failed: {
+          at_ms: 40,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              value: 1650,
+              sample_ms: 40,
+              compared: [{ variable: 'Engine.speed', value: 1800, sample_ms: 30 }],
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      },
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 1500],
+          [30, 1800],
+        ],
+        { last_ms: 40 },
+      ),
+      makeSeries(
+        'Dashboard.speed',
+        'sampled',
+        [
+          [0, 1505],
+          [30, 1650],
+        ],
+        { last_ms: 40 },
+      ),
+    ],
+  });
+  dynTl.scenario.status = 'failed';
+  dynTl.recorded_to_ms = 40;
+  const dm = model(dynTl);
+  const dash = dm.byName.get('Dashboard.speed');
+  assert.deepEqual(expectedAt(dash, 10, valueAt(dash.sampled, 10, dm.recordedTo)), {
+    text: 'expected near 1500 ± 10 (OK)',
+    status: 'ok',
+  });
+  assert.deepEqual(expectedAt(dash, 40, valueAt(dash.sampled, 40, dm.recordedTo)), {
+    text: 'expected near 1800 ± 10 (NG, -140)',
+    status: 'bad',
+  });
+
+  // Passing wait_until (once): pending/neutral before matching, ok when matched.
+  const wm = model(reference('waits'));
+  const wSpeed = wm.byName.get('Body.body.speed');
+  const waitBand = wSpeed.bands.find((b) => b.step === 2);
+  assert.ok(waitBand);
+  const sl = activeBandSlice(waitBand, 0);
+  assert.ok(sl && !sl.discrete);
+  assert.equal(sliceMatchesValue(sl, 0), false);
+  assert.equal(sliceMatchesValue(sl, 100), true);
+  assert.equal(numericSliceDelta(sl, 80), -20);
+  assert.equal(numericSliceDelta(sl, 120), null);
+  assert.equal(expectedAt(wSpeed, 0, { value: 0 })?.status, 'neutral');
+  assert.equal(expectedAt(wSpeed, 10, { value: 100 })?.status, 'ok');
+});
+
+test('waveform lanes render dashed expect bands, legible expect labels, NG diff callout badges, and hover expected-vs-actual comparison', async () => {
+  await withMockDom(async ({ Element }) => {
+    const el = new Element();
+    el.data = reference('fails_beside');
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    const shadow = el._shadow;
+    // Legend shows expect dashed swatch on lanes that have watch bands.
+    const expectKeys = shadow.querySelectorAll('.expect');
+    assert.ok(expectKeys.length >= 1, 'legend includes expect key');
+
+    // Numeric band draws expect label pill (outside .band-slice) and NG diff callout badge.
+    const expectTags = shadow.querySelectorAll('.expect-tag');
+    assert.ok(
+      expectTags.some((tag) => tag.textContent.includes('expect le 200')),
+      'numeric band renders legible expect le 200 label',
+    );
+    const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadges.length, 1);
+    assert.equal(ngBadges[0].textContent, 'NG · Expected le 200 / Actual 210');
+
+    // Moving cursor into the band populates hover-expect with OK at 100 ms and NG (+10) at 140 ms.
+    el.cursor = 100;
+    await new Promise((r) => Promise.resolve().then(r));
+    const hoverExpects100 = shadow.querySelectorAll('.hover-expect').filter((n) => !n.hidden);
+    assert.ok(
+      hoverExpects100.some(
+        (n) => n.className.includes('ok') && n.textContent === 'expected le 200 (OK)',
+      ),
+      'hover readout shows OK comparison inside passing region',
+    );
+
+    el.cursor = 140;
+    await new Promise((r) => Promise.resolve().then(r));
+    const hoverExpects140 = shadow.querySelectorAll('.hover-expect').filter((n) => !n.hidden);
+    assert.ok(
+      hoverExpects140.some(
+        (n) => n.className.includes('bad') && n.textContent === 'expected le 200 (NG, +10)',
+      ),
+      'hover readout shows NG comparison with delta at failure',
+    );
+
+    // Switch to Japanese: expect label, NG diff badge, and hover readout localize cleanly.
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await new Promise((r) => Promise.resolve().then(r));
+    const ngBadgesJa = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadgesJa.length, 1);
+    assert.equal(ngBadgesJa[0].textContent, 'NG · 期待 le 200 / 実測 210');
+    assert.ok(
+      shadow.querySelectorAll('.expect-tag').some((tag) => tag.textContent.includes('期待 le 200')),
+    );
+  });
+});
+
+test('dynamic near band renders dashed tolerance boundary lines and resolved NG diff callout badge', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/tracking.yaml',
+        name: 'speed tracking',
+        status: 'failed',
+        over_at_ms: 40,
+        end_ms: null,
+      },
+      recorded_to_ms: 40,
+      steps: [
+        {
+          index: 1,
+          line: 8,
+          kind: 'expect',
+          text: 'expect Dashboard.speed near Engine.speed (tolerance 10)',
+          status: 'failed',
+          start_ms: 0,
+          at_ms: 40,
+          end_ms: null,
+          code: 'scenario-failed',
+          message: 'mismatch',
+          lines: [],
+          watch: {
+            mode: 'always',
+            from_ms: 0,
+            to_ms: 100,
+            conditions: [
+              {
+                variable: 'Dashboard.speed',
+                compare: [{ op: 'near', value: null, variable: 'Engine.speed', tolerance: 10 }],
+              },
+            ],
+          },
+          failed: {
+            at_ms: 40,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                value: 1650,
+                sample_ms: 40,
+                compared: [{ variable: 'Engine.speed', value: 1800, sample_ms: 30 }],
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [
+        makeSeries(
+          'Engine.speed',
+          'sampled',
+          [
+            [0, 1650],
+            [30, 1800],
+          ],
+          { last_ms: 40 },
+        ),
+        makeSeries('Dashboard.speed', 'sampled', [[0, 1650]], { last_ms: 40 }),
+      ],
+    });
+
+    const el = new Element();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+    el.resetView();
+
+    const shadow = el._shadow;
+    const boundLines = findNodes(
+      shadow,
+      (n) => n.tagName === 'line' && n.attrs.class === 'threshold-bound',
+    );
+    // 2 slices ([0,30] and [30,40]), each with upper + lower tolerance bound = 4 dashed bound lines.
+    assert.equal(boundLines.length, 4);
+
+    const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+    assert.equal(ngBadges.length, 1);
+    assert.equal(ngBadges[0].textContent, 'NG · Expected near 1800 ± 10 / Actual 1650');
+  });
+});
+
+test('diamond step markers widen hit target, replace native <title>, and show zero-delay floating tooltip on hover/focus', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/brake_test.yaml',
+        name: 'brake steps',
+        status: 'failed',
+        over_at_ms: 60,
+        end_ms: null,
+      },
+      recorded_to_ms: 60,
+      steps: [
+        {
+          index: 1,
+          line: 12,
+          kind: 'set',
+          name: 'apply throttle',
+          text: 'set Engine.speed = 1200',
+          status: 'passed',
+          start_ms: 10,
+          at_ms: 10,
+          end_ms: 10,
+          code: null,
+          message: null,
+          lines: [],
+          watch: null,
+          failed: null,
+        },
+        {
+          index: 2,
+          line: 18,
+          kind: 'expect',
+          name: 'check <script>xss</script>',
+          text: 'expect Dashboard.speed ge 1500',
+          status: 'failed',
+          start_ms: 60,
+          at_ms: 60,
+          end_ms: 60,
+          code: 'scenario-failed',
+          message: 'actual was 1200',
+          lines: [],
+          watch: {
+            mode: 'at',
+            from_ms: 60,
+            to_ms: null,
+            conditions: [
+              {
+                variable: 'Dashboard.speed',
+                compare: [{ op: 'ge', value: 1500, tolerance: null }],
+              },
+            ],
+          },
+          failed: {
+            at_ms: 60,
+            code: 'scenario-failed',
+            conditions: [{ condition: 0, value: 1200, sample_ms: 60 }],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [
+        makeSeries('Engine.speed', 'sampled', [[0, 1200]], { last_ms: 60 }),
+        makeSeries('Dashboard.speed', 'sampled', [[0, 1200]], { last_ms: 60 }),
+      ],
+    });
+
+    const el = new Element();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+    el.resetView();
+
+    const shadow = el._shadow;
+    const chart = shadow.getElementById('chart');
+    const tooltip = shadow.getElementById('step-tooltip');
+    assert.ok(tooltip, 'custom floating #step-tooltip exists');
+    assert.equal(tooltip.hidden, true, 'tooltip starts hidden');
+
+    // Both instantaneous steps are diamond markers with widened .marker-hit targets and NO native <title>.
+    const pointSteps = shadow.querySelectorAll('[data-step-point]');
+    assert.equal(pointSteps.length, 2);
+    for (const g of pointSteps) {
+      const hit = findNodes(g, (n) => n.tagName === 'rect' && n.attrs.class === 'marker-hit');
+      assert.equal(hit.length, 1, 'diamond step has invisible hit rect');
+      assert.ok(Number(hit[0].attrs.width) >= 24, `hit width=${hit[0].attrs.width} is widened`);
+      assert.ok(Number(hit[0].attrs.height) >= 20, `hit height=${hit[0].attrs.height} is widened`);
+      const titles = findNodes(g, (n) => n.tagName === 'title');
+      assert.equal(titles.length, 0, 'diamond step does not rely on native SVG <title>');
+    }
+
+    // Hovering the widened hit rect of step 1 shows the floating tooltip immediately (0ms delay).
+    const hit1 = findNodes(pointSteps[0], (n) => n.attrs.class === 'marker-hit')[0];
+    chart.dispatchEvent({ type: 'pointermove', target: hit1, clientX: 120, pointerType: 'mouse' });
+    assert.equal(tooltip.hidden, false, 'tooltip opens synchronously on pointermove');
+    assert.equal(tooltip.querySelector('[data-testid=step-tooltip-time]').textContent, '10 ms');
+    assert.equal(
+      tooltip.querySelector('[data-testid=step-tooltip-action]').textContent,
+      'set Engine.speed = 1200',
+    );
+    assert.match(tooltip.querySelector('[data-testid=step-tooltip-status]').textContent, /passed/);
+    assert.match(
+      tooltip.querySelector('[data-testid=step-tooltip-line]').textContent,
+      /scenarios\/brake_test\.yaml · line 12/,
+    );
+
+    // Pin cursor and hover failed diamond step 2: tooltip still updates immediately and escapes XSS.
+    el.pinCursor(10);
+    const hit2 = findNodes(pointSteps[1], (n) => n.attrs.class === 'marker-hit')[0];
+    chart.dispatchEvent({ type: 'pointermove', target: hit2, clientX: 500, pointerType: 'mouse' });
+    assert.equal(tooltip.hidden, false, 'tooltip works while cursor is pinned');
+    assert.equal(tooltip.querySelector('[data-testid=step-tooltip-time]').textContent, '60 ms');
+    assert.equal(
+      tooltip.querySelector('[data-testid=step-tooltip-action]').textContent,
+      'expect Dashboard.speed ge 1500',
+    );
+    assert.match(tooltip.querySelector('[data-testid=step-tooltip-status]').textContent, /failed/);
+    assert.match(tooltip.querySelector('[data-testid=step-tooltip-line]').textContent, /line 18/);
+    assert.ok(tooltip.textContent.includes('actual was 1200'));
+    assert.equal(shadow.querySelectorAll('script').length, 0, 'XSS in step.name is escaped');
+
+    // Moving pointer to non-diamond plot area hides tooltip immediately.
+    const axisSvg = shadow.querySelector('.lane-plot');
+    chart.dispatchEvent({
+      type: 'pointermove',
+      target: axisSvg,
+      clientX: 200,
+      pointerType: 'mouse',
+    });
+    assert.equal(tooltip.hidden, true, 'tooltip hides when leaving diamond marker');
+
+    // Keyboard focusin/focusout also shows/hides tooltip, and Japanese localizes status & line.
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await new Promise((r) => Promise.resolve().then(r));
+    const pointStepsJa = shadow.querySelectorAll('[data-step-point]');
+    const tipJa = shadow.getElementById('step-tooltip');
+    chart.dispatchEvent({ type: 'focusin', target: pointStepsJa[0] });
+    assert.equal(tipJa.hidden, false);
+    assert.match(tipJa.querySelector('[data-testid=step-tooltip-status]').textContent, /通った/);
+    assert.match(tipJa.querySelector('[data-testid=step-tooltip-line]').textContent, /12 行/);
+    chart.dispatchEvent({ type: 'focusout', target: pointStepsJa[0] });
+    assert.equal(tipJa.hidden, true);
+  });
+});
+
+test('B1: showStepTooltip resets --tip-x/--tip-y before measuring, hideStepTooltip removes them, and disconnectedCallback hides tooltip', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          line: 4,
+          kind: 'set',
+          name: 'mid step',
+          text: 'set Engine.speed = 1000',
+          status: 'passed',
+          start_ms: 40,
+          at_ms: 40,
+          end_ms: 40,
+          code: null,
+          message: null,
+          lines: [],
+          watch: null,
+          failed: null,
+        },
+        {
+          index: 2,
+          line: 8,
+          kind: 'set',
+          name: 'right-edge step',
+          text: 'set Engine.speed = 2000',
+          status: 'passed',
+          start_ms: 95,
+          at_ms: 95,
+          end_ms: 95,
+          code: null,
+          message: null,
+          lines: [],
+          watch: null,
+          failed: null,
+        },
+      ],
+      series: [makeSeries('Engine.speed', 'sampled', [[0, 1000]], { last_ms: 100 })],
+    });
+
+    const el = new Element();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+    el.resetView();
+
+    const shadow = el._shadow;
+    const chart = shadow.getElementById('chart');
+    const tip = shadow.getElementById('step-tooltip');
+    const pointSteps = shadow.querySelectorAll('[data-step-point]');
+    const [g1, g2] = pointSteps;
+    const marker1 = findNodes(g1, (n) => n.attrs.class === 'marker')[0];
+    const marker2 = findNodes(g2, (n) => n.attrs.class === 'marker')[0];
+    const hit1 = findNodes(g1, (n) => n.attrs.class === 'marker-hit')[0];
+    const hit2 = findNodes(g2, (n) => n.attrs.class === 'marker-hit')[0];
+
+    chart.clientWidth = 800;
+    chart.getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 300,
+      width: 800,
+      height: 300,
+    });
+    marker1.getBoundingClientRect = () => ({
+      left: 300,
+      top: 120,
+      right: 312,
+      bottom: 136,
+      width: 12,
+      height: 16,
+    });
+    marker2.getBoundingClientRect = () => ({
+      left: 750,
+      top: 120,
+      right: 762,
+      bottom: 136,
+      width: 12,
+      height: 16,
+    });
+
+    // Record --tip-x/--tip-y at measurement time; simulate browser shrink-to-fit if stale right-edge left remained.
+    const measuredAt = [];
+    Object.defineProperty(tip, 'offsetWidth', {
+      configurable: true,
+      get() {
+        const curX = tip.style.getPropertyValue('--tip-x');
+        const curY = tip.style.getPropertyValue('--tip-y');
+        measuredAt.push({ x: curX, y: curY });
+        return curX === '6px' ? 220 : 60;
+      },
+    });
+    Object.defineProperty(tip, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return tip.style.getPropertyValue('--tip-x') === '6px' ? 64 : 180;
+      },
+    });
+
+    // Hover right-edge diamond first: positions --tip-x near right edge (574px).
+    chart.dispatchEvent({ type: 'pointermove', target: hit2, clientX: 756, pointerType: 'mouse' });
+    assert.equal(tip.hidden, false);
+    assert.deepEqual(measuredAt[0], { x: '6px', y: '4px' });
+    assert.equal(tip.style.getPropertyValue('--tip-x'), '574px');
+
+    // Immediately hover center diamond without hiding first: must reset to 6px/4px before measuring.
+    chart.dispatchEvent({ type: 'pointermove', target: hit1, clientX: 306, pointerType: 'mouse' });
+    assert.equal(tip.hidden, false);
+    assert.deepEqual(measuredAt[1], { x: '6px', y: '4px' });
+    assert.equal(tip.style.getPropertyValue('--tip-x'), '196px');
+    assert.equal(tip.style.getPropertyValue('--tip-y'), '48px');
+
+    // Leaving chart removes --tip-x/--tip-y via hideStepTooltip.
+    chart.dispatchEvent({ type: 'pointerleave' });
+    assert.equal(tip.hidden, true);
+    assert.equal(tip.style.getPropertyValue('--tip-x'), '');
+    assert.equal(tip.style.getPropertyValue('--tip-y'), '');
+
+    // Re-open tooltip, then disconnect element: disconnectedCallback hides and clears coordinates.
+    chart.dispatchEvent({ type: 'pointermove', target: hit1, clientX: 306, pointerType: 'mouse' });
+    assert.equal(tip.hidden, false);
+    el.disconnectedCallback();
+    assert.equal(tip.hidden, true);
+    assert.equal(tip.style.getPropertyValue('--tip-x'), '');
+    assert.equal(tip.style.getPropertyValue('--tip-y'), '');
+  });
+});
+
+test('B2: NG diff badge caps width to chosen side without crossing failure circle and coordinates with expect-tag', async () => {
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/narrow_fail.yaml',
+        name: 'narrow fail',
+        status: 'failed',
+        over_at_ms: 100,
+        end_ms: null,
+      },
+      recorded_to_ms: 100,
+      steps: [
+        {
+          index: 1,
+          line: 10,
+          kind: 'expect',
+          text: 'expect Dashboard.speed near Engine.speed (tolerance 10)',
+          status: 'failed',
+          start_ms: 0,
+          at_ms: 40,
+          end_ms: null,
+          code: 'scenario-failed',
+          message: 'out of tolerance',
+          lines: [],
+          watch: {
+            mode: 'always',
+            from_ms: 0,
+            to_ms: 100,
+            conditions: [
+              {
+                variable: 'Dashboard.speed',
+                compare: [
+                  { op: 'ge', value: 1490, tolerance: null },
+                  { op: 'le', value: 1510, tolerance: null },
+                  { op: 'near', value: null, variable: 'Engine.speed', tolerance: 10 },
+                ],
+              },
+            ],
+          },
+          failed: {
+            at_ms: 40,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                value: 1650.12345,
+                sample_ms: 40,
+                compared: [{ variable: 'Engine.speed', value: 1500.5, sample_ms: 0 }],
+              },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [
+        makeSeries('Engine.speed', 'sampled', [[0, 1500.5]], { last_ms: 100 }),
+        makeSeries(
+          'Dashboard.speed',
+          'sampled',
+          [
+            [0, 1500],
+            [40, 1650.12345],
+          ],
+          { last_ms: 100 },
+        ),
+      ],
+    });
+
+    for (const compact of [false, true]) {
+      const el = new Element();
+      if (compact) el.compact = true;
+      el.data = tl;
+      el.connectedCallback();
+      await new Promise((r) => Promise.resolve().then(r));
+      const shadow = el._shadow;
+      const chart = shadow.getElementById('chart');
+      chart.clientWidth = compact ? 360 : 380;
+      el.resetView();
+
+      const svgs = findNodes(shadow, (n) => n.tagName === 'svg');
+      const dashSvg = svgs.find(
+        (svg) => findNodes(svg, (n) => n.attrs['data-testid'] === 'ng-diff-badge').length > 0,
+      );
+      assert.ok(dashSvg, 'found Dashboard.speed SVG with NG badge');
+      const svgW = Number(dashSvg.attrs.width);
+      const circle = findNodes(dashSvg, (n) => n.tagName === 'circle')[0];
+      const cx = Number(circle.attrs.cx);
+      const ngRect = findNodes(
+        dashSvg,
+        (n) => n.tagName === 'rect' && n.attrs.class === 'ng-diff-bg',
+      )[0];
+      const bx0 = Number(ngRect.attrs.x);
+      const by0 = Number(ngRect.attrs.y);
+      const bx1 = bx0 + Number(ngRect.attrs.width);
+      const by1 = by0 + Number(ngRect.attrs.height);
+
+      // Badge must stay strictly on one side of the failure circle and within [2, svgW - 2].
+      assert.ok(bx0 >= 2 && bx1 <= svgW - 2, `NG badge [${bx0}, ${bx1}] within [2, ${svgW - 2}]`);
+      assert.ok(
+        bx0 >= cx + 9 || bx1 <= cx - 9,
+        `NG badge [${bx0}, ${bx1}] must not cross or cover circle at cx=${cx}`,
+      );
+
+      // Every rendered .expect-tag must not overlap the .ng-diff-badge box.
+      const tagRects = findNodes(
+        dashSvg,
+        (n) => n.tagName === 'rect' && n.attrs.class === 'expect-label-bg',
+      );
+      for (const tr of tagRects) {
+        const tx0 = Number(tr.attrs.x);
+        const ty0 = Number(tr.attrs.y);
+        const tx1 = tx0 + Number(tr.attrs.width);
+        const ty1 = ty0 + Number(tr.attrs.height);
+        const overlaps = tx0 < bx1 && tx1 > bx0 && ty0 < by1 && ty1 > by0;
+        assert.equal(
+          overlaps,
+          false,
+          `expect-tag [${tx0},${ty0},${tx1},${ty1}] must not overlap NG badge [${bx0},${by0},${bx1},${by1}]`,
+        );
+      }
+    }
+  });
+});
+
+test('B3: BandSlice.atEnd prevents activeBandSlice from leaking past half-open ZOH gap, null-RHS, or empty-intersection transitions', () => {
+  // 1. Dynamic slice ending at a sampled gap [40, 100): atEnd is false, activeBandSlice(40) is null.
+  const gapTl = makeDynamicTimeline({
+    steps: [
+      {
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Dashboard.speed eq Engine.speed',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        code: null,
+        message: null,
+        lines: [],
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 100,
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              compare: [{ op: 'eq', value: null, variable: 'Engine.speed', tolerance: null }],
+            },
+          ],
+        },
+        failed: null,
+      },
+    ],
+    series: [
+      makeSeries('Engine.speed', 'sampled', [[0, 1500]], { last_ms: 100 }),
+      makeSeries('Dashboard.speed', 'sampled', [[0, 1500]], { last_ms: 100 }),
+    ],
+    limits: {
+      points_per_series: 10000,
+      points_total: 100000,
+      dropped: [
+        {
+          variable: 'Engine.speed',
+          source: 'sampled',
+          dropped: 5,
+          dropped_from_ms: 40,
+          dropped_before_ms: 100,
+        },
+      ],
+    },
+  });
+  const gm = model(gapTl);
+  const gBand = gm.byName.get('Dashboard.speed').bands[0];
+  assert.equal(gBand.slices.length, 1);
+  assert.equal(gBand.slices[0].from, 0);
+  assert.equal(gBand.slices[0].to, 40);
+  assert.equal(gBand.slices[0].atEnd, false);
+  assert.ok(activeBandSlice(gBand, 39), 'active inside [0, 40)');
+  assert.equal(activeBandSlice(gBand, 40), null, 'half-open gap boundary returns null');
+
+  // 2. Dynamic slice ending at null-RHS right at band.to = 50: atEnd is false, activeBandSlice(50) is null.
+  const nullEndTl = makeDynamicTimeline({
+    recorded_to_ms: 50,
+    steps: [
+      {
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Dashboard.speed eq Engine.speed',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 50,
+        end_ms: 50,
+        code: null,
+        message: null,
+        lines: [],
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 50,
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              compare: [{ op: 'eq', value: null, variable: 'Engine.speed', tolerance: null }],
+            },
+          ],
+        },
+        failed: null,
+      },
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 1500],
+          [50, null],
+        ],
+        { last_ms: 50 },
+      ),
+      makeSeries('Dashboard.speed', 'sampled', [[0, 1500]], { last_ms: 50 }),
+    ],
+  });
+  const nm = model(nullEndTl);
+  const nBand = nm.byName.get('Dashboard.speed').bands[0];
+  assert.equal(nBand.slices.length, 1);
+  assert.equal(nBand.slices[0].atEnd, false);
+  assert.equal(activeBandSlice(nBand, 50), null, 'null-RHS transition at band.to returns null');
+
+  // 3. Dynamic slice ending at an empty-intersection transition at t=30: activeBandSlice(30) is null.
+  const emptyTl = makeDynamicTimeline({
+    recorded_to_ms: 60,
+    steps: [
+      {
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Dashboard.speed ge Engine.speed and le 20',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 60,
+        end_ms: 60,
+        code: null,
+        message: null,
+        lines: [],
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 60,
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              compare: [
+                { op: 'ge', value: null, variable: 'Engine.speed', tolerance: null },
+                { op: 'le', value: 20, tolerance: null },
+              ],
+            },
+          ],
+        },
+        failed: null,
+      },
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 10],
+          [30, 30],
+        ],
+        { last_ms: 60 },
+      ),
+      makeSeries('Dashboard.speed', 'sampled', [[0, 15]], { last_ms: 60 }),
+    ],
+  });
+  const em = model(emptyTl);
+  const eBand = em.byName.get('Dashboard.speed').bands[0];
+  assert.equal(eBand.slices.length, 1);
+  assert.equal(eBand.slices[0].to, 30);
+  assert.equal(eBand.slices[0].atEnd, false);
+  assert.equal(activeBandSlice(eBand, 30), null, 'empty-intersection boundary returns null');
+
+  // 4. Static slice and dynamic slice covering band.to still have atEnd=true and match at band.to.
+  const staticModel = model(reference('fails_beside'));
+  const staticBand = staticModel.byName.get('Body.body.speed').bands[0];
+  assert.equal(staticBand.slices[0].atEnd, true);
+  assert.ok(activeBandSlice(staticBand, staticBand.to));
+});
+
+test('B4: expectedAt returns neutral (expectPending) when actual value is missing/dropped/pre-sample except at failed band.to', () => {
+  // Passing band with missing/dropped/null actual must report neutral, never false NG.
+  const passTl = makeDynamicTimeline({
+    recorded_to_ms: 100,
+    steps: [
+      {
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Dashboard.speed le 200',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        code: null,
+        message: null,
+        lines: [],
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 100,
+          conditions: [
+            { variable: 'Dashboard.speed', compare: [{ op: 'le', value: 200, tolerance: null }] },
+          ],
+        },
+        failed: null,
+      },
+    ],
+    series: [makeSeries('Dashboard.speed', 'sampled', [[50, 150]], { last_ms: 100 })],
+  });
+  const pm = model(passTl);
+  const pDash = pm.byName.get('Dashboard.speed');
+  assert.deepEqual(expectedAt(pDash, 20, null), {
+    text: 'expected le 200',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(pDash, 20, { missing: true }), {
+    text: 'expected le 200',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(pDash, 100, { value: null }), {
+    text: 'expected le 200',
+    status: 'neutral',
+  });
+
+  // Failed band [50, 140]: missing actual BEFORE failure (at 100ms) is neutral; AT failure (140ms) is bad (NG).
+  const fm = model(reference('fails_beside'));
+  const fSpeed = fm.byName.get('Body.body.speed');
+  assert.deepEqual(expectedAt(fSpeed, 100, { missing: true }), {
+    text: 'expected le 200',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(fSpeed, 100, null), {
+    text: 'expected le 200',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(fSpeed, 140, null), {
+    text: 'expected le 200 (NG)',
+    status: 'bad',
+  });
+});
+
+test('B5: hover-readout balances flex shrink across name, value, and expect without starving value or overflowing', async () => {
+  const { TIMELINE_STYLES } = await import('../src/styles.ts');
+  assert.match(
+    TIMELINE_STYLES,
+    /#chart\[data-hover\] \.hover-readout\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*gap:\s*6px;/,
+    'hover-readout lays out as single-line flex row',
+  );
+  assert.match(
+    TIMELINE_STYLES,
+    /\.hover-readout strong,\s*\.hover-readout \.hover-value,\s*\.hover-expect\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/,
+    'name, value, and expect all allow shrinking to prevent gap overflow',
+  );
+  assert.match(
+    TIMELINE_STYLES,
+    /\.hover-readout strong\s*\{[^}]*flex:\s*0\s+4\s+auto;/,
+    'variable name shrinks fastest',
+  );
+  assert.match(
+    TIMELINE_STYLES,
+    /\.hover-readout \.hover-value\s*\{[^}]*flex:\s*0\s+1\s+auto;/,
+    'hover-value preserves readable width ahead of name and expect',
+  );
+  assert.match(
+    TIMELINE_STYLES,
+    /\.hover-expect\s*\{[^}]*flex:\s*0\s+2\s+auto;/,
+    'hover-expect shrinks proportionally instead of flex: none starving hover-value',
+  );
+  assert.doesNotMatch(
+    TIMELINE_STYLES,
+    /\.hover-expect\s*\{[^}]*flex:\s*none;/,
+    'hover-expect must not use flex: none',
+  );
+
+  await withMockDom(async ({ Element }) => {
+    const el = new Element();
+    el.data = reference('fails_beside');
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+    const shadow = el._shadow;
+
+    const hoverReadouts = shadow.querySelectorAll('.hover-readout');
+    assert.ok(hoverReadouts.length >= 1);
+    for (const hr of hoverReadouts) {
+      assert.ok(hr.querySelector('strong'), 'hover-readout contains strong name');
+      assert.ok(hr.querySelector('.hover-value'), 'hover-readout contains .hover-value');
+      assert.ok(hr.querySelector('.hover-expect'), 'hover-readout contains .hover-expect');
+    }
+
+    el.cursor = 140;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.ok(
+      shadow.querySelectorAll('.hover-value').some((n) => n.textContent.includes('210')),
+      'hover-value populated at cursor',
+    );
+    const chart = shadow.getElementById('chart');
+    const room = chart.style.getPropertyValue('--cursor-room');
+    assert.match(room, /^\d+px$/, '--cursor-room is clamped to a non-negative integer pixel value');
+
+    el.cursor = null;
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.ok(
+      shadow.querySelectorAll('.hover-value').every((n) => n.textContent === ''),
+      'hover-value cleared when cursor is removed',
+    );
+  });
+});
+
+test('discrete bool/enum lanes avoid colliding .expect-label and .state-label with .ng-diff-badge', async () => {
+  const { estimateTextWidth } = await import('../src/layout.ts');
+  await withMockDom(async ({ Element }) => {
+    const tl = makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/discrete_fail.yaml',
+        name: 'discrete fail',
+        status: 'failed',
+        over_at_ms: 100,
+        end_ms: null,
+      },
+      recorded_to_ms: 100,
+      variables: [
+        { name: 'ADAS.aeb_engaged', participant: 'ADAS', type: 'bool', causality: 'output' },
+        { name: 'ADAS.aeb_ref', participant: 'ADAS', type: 'bool', causality: 'output' },
+        {
+          name: 'Trans.gear_mode',
+          participant: 'Trans',
+          type: 'enum',
+          causality: 'output',
+          items: [
+            { name: 'PARK', value: 0 },
+            { name: 'DRIVE', value: 1 },
+          ],
+        },
+      ],
+      steps: [
+        {
+          index: 1,
+          line: 9,
+          kind: 'expect',
+          text: 'expect discrete states',
+          status: 'failed',
+          start_ms: 0,
+          at_ms: 10,
+          end_ms: null,
+          code: 'scenario-failed',
+          message: 'discrete mismatch',
+          lines: [],
+          watch: {
+            mode: 'always',
+            from_ms: 0,
+            to_ms: 100,
+            conditions: [
+              {
+                variable: 'ADAS.aeb_engaged',
+                compare: [{ op: 'eq', value: null, variable: 'ADAS.aeb_ref', tolerance: null }],
+              },
+              {
+                variable: 'Trans.gear_mode',
+                compare: [{ op: 'eq', value: 1, tolerance: null }],
+              },
+            ],
+          },
+          failed: {
+            at_ms: 10,
+            code: 'scenario-failed',
+            conditions: [
+              {
+                condition: 0,
+                value: false,
+                sample_ms: 10,
+                compared: [{ variable: 'ADAS.aeb_ref', value: true, sample_ms: 0 }],
+              },
+              { condition: 1, value: 0, sample_ms: 10 },
+            ],
+            writes: [],
+            write: null,
+          },
+        },
+      ],
+      series: [
+        makeSeries('ADAS.aeb_engaged', 'sampled', [[0, false]], { last_ms: 100 }),
+        makeSeries('ADAS.aeb_ref', 'sampled', [[0, true]], { last_ms: 100 }),
+        makeSeries('Trans.gear_mode', 'written', [[0, 0]], { applied: [true], last_ms: 100 }),
+        makeSeries('Trans.gear_mode', 'sampled', [[0, 0]], { last_ms: 100 }),
+      ],
+    });
+
+    for (const width of [800, 360]) {
+      const el = new Element();
+      el.data = tl;
+      el.connectedCallback();
+      await new Promise((r) => Promise.resolve().then(r));
+      const shadow = el._shadow;
+      const chart = shadow.getElementById('chart');
+      chart.clientWidth = width;
+      el.resetView();
+
+      const svgs = findNodes(shadow, (n) => n.tagName === 'svg').filter(
+        (svg) => findNodes(svg, (n) => n.attrs['data-testid'] === 'ng-diff-badge').length > 0,
+      );
+      assert.equal(svgs.length, 2, `both discrete lanes render NG badges at width=${width}`);
+
+      for (const svg of svgs) {
+        const ngRect = findNodes(
+          svg,
+          (n) => n.tagName === 'rect' && n.attrs.class === 'ng-diff-bg',
+        )[0];
+        const bx0 = Number(ngRect.attrs.x);
+        const by0 = Number(ngRect.attrs.y);
+        const bx1 = bx0 + Number(ngRect.attrs.width);
+        const by1 = by0 + Number(ngRect.attrs.height);
+
+        const labels = findNodes(
+          svg,
+          (n) =>
+            n.tagName === 'text' &&
+            typeof n.attrs.class === 'string' &&
+            (n.attrs.class.includes('expect-label') || n.attrs.class.includes('state-label')),
+        );
+        for (const lbl of labels) {
+          const lx0 = Number(lbl.attrs.x);
+          const baseY = Number(lbl.attrs.y);
+          const lx1 = lx0 + estimateTextWidth(lbl.textContent);
+          const ly0 = baseY - 10;
+          const ly1 = baseY + 2;
+          const overlaps = lx0 < bx1 && lx1 > bx0 && ly0 < by1 && ly1 > by0;
+          assert.equal(
+            overlaps,
+            false,
+            `width=${width} ${lbl.attrs.class} "${lbl.textContent}" [${lx0},${ly0},${lx1},${ly1}] must not collide with NG badge [${bx0},${by0},${bx1},${by1}]`,
+          );
+        }
+      }
+    }
+  });
+});

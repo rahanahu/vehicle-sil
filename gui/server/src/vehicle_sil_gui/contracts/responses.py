@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
@@ -13,6 +13,8 @@ from .base import (
     FiniteFloat,
     NonEmptyStr,
     NonNegInt,
+    OmitNonEmptyStr,
+    OmitOnly,
     OpenContractModel,
     ParamScalar,
     PosInt,
@@ -330,6 +332,7 @@ class ScenarioEntry(ContractModel):
 class ScenariosResponse(ContractModel):
     file: NonEmptyStr
     directory: NonEmptyStr
+    directories: Annotated[list[NonEmptyStr] | None, OmitOnly] = None
     found: StrictBool
     scenarios: list[ScenarioEntry]
     truncated: StrictBool
@@ -346,6 +349,7 @@ class RecordingSummary(ContractModel):
     steps: NonNegInt
     end_ms: AtMs | None
     yaml: StrictStr | None
+    directory: OmitNonEmptyStr = None
 
 
 class RecordingResponse(ContractModel):

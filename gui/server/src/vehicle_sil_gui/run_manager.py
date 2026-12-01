@@ -265,7 +265,7 @@ class RunManager:
         return encode({"instance": self.instance, "session": self.session_summary(),
                        "allowed": self.allowed(), "runtime": self.runtime.status()})
 
-    def get_recording(self) -> dict:
+    def get_recording(self, *, directory: str | None = None) -> dict:
         run = self.current
         if run is None:
             return {"recording": None}
@@ -276,6 +276,7 @@ class RunManager:
             peers=run.variables.peers,
             recording=run.recording,
             ended_sim_ms=run.session.ended_sim_ms,
+            directory=directory,
         )
 
     async def get_timeline_file(self, run_id: str) -> tuple[Path, str]:

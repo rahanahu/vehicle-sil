@@ -132,11 +132,23 @@ export async function withMockDom(fn) {
       this.attrs = {};
       this.dataset = {};
       this._text = '';
-      this.hidden = false;
       this.className = '';
       this.clientWidth = 800;
       this.parentElement = null;
-      this.style = { setProperty() {} };
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) {
+          this._props.set(k, String(v));
+        },
+        getPropertyValue(k) {
+          return this._props.get(k) ?? '';
+        },
+        removeProperty(k) {
+          const prev = this._props.get(k) ?? '';
+          this._props.delete(k);
+          return prev;
+        },
+      };
       this.classList = {
         toggle: (cls, force) => {
           const set = new Set((this.className || '').split(/\s+/).filter(Boolean));
@@ -148,6 +160,13 @@ export async function withMockDom(fn) {
           this.className = [...set].join(' ');
         },
       };
+    }
+    get hidden() {
+      return this.hasAttribute('hidden');
+    }
+    set hidden(v) {
+      if (v) this.setAttribute('hidden', '');
+      else this.removeAttribute('hidden');
     }
     get id() {
       return this.attrs.id || '';
@@ -229,13 +248,11 @@ export async function withMockDom(fn) {
     getElementById(id) {
       return byTag(this, (n) => n.attrs.id === id)[0] || null;
     }
-    querySelectorAll(sel) {
+    matches(sel) {
       if (sel.startsWith('.')) {
         const cls = sel.slice(1);
-        return byTag(this, (n) => {
-          const c = n.className || n.attrs.class || '';
-          return c.split(/\s+/).includes(cls);
-        });
+        const c = this.className || this.attrs.class || '';
+        return c.split(/\s+/).includes(cls);
       }
       if (sel.startsWith('[') && sel.endsWith(']')) {
         const inner = sel.slice(1, -1);
@@ -243,11 +260,35 @@ export async function withMockDom(fn) {
         if (eq >= 0) {
           const attr = inner.slice(0, eq);
           const val = inner.slice(eq + 1).replace(/^['"]|['"]$/g, '');
-          return byTag(this, (n) => n.attrs[attr] === val);
+          return this.attrs[attr] === val;
         }
-        return byTag(this, (n) => Object.prototype.hasOwnProperty.call(n.attrs, inner));
+        return Object.prototype.hasOwnProperty.call(this.attrs, inner);
       }
-      return byTag(this, (n) => n.tagName === sel);
+      return this.tagName === sel;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (typeof cur.matches === 'function' && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+    getBoundingClientRect() {
+      return {
+        left: 0,
+        top: 0,
+        right: this.clientWidth || 800,
+        bottom: 200,
+        width: this.clientWidth || 800,
+        height: 200,
+      };
+    }
+    querySelectorAll(sel) {
+      return byTag(this, (n) => n.matches(sel));
     }
   }
   class MockHTMLElement extends MockNode {
