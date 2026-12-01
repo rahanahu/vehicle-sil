@@ -36,6 +36,26 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)
        vehicle_sil::j1939 # the networks that the check's reports show (test_check_reports.cpp)
        rapidyaml) # parsing schema/*.json in test_shared_values.cpp
+# Standalone standard SIL Kit dual-bus test fixture (zero vehicle_sil headers or libs).
+add_executable(standard_silkit_dual_bus_peer standard_silkit_dual_bus_peer.cpp)
+target_link_libraries(standard_silkit_dual_bus_peer PRIVATE SilKit::SilKit)
+set_target_properties(standard_silkit_dual_bus_peer PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF)
+vehicle_sil_set_warnings(standard_silkit_dual_bus_peer)
+vehicle_sil_copy_runtime_dlls(standard_silkit_dual_bus_peer)
+
+add_test(NAME standard_silkit_dual_bus_peer.no_vehicle_sil_includes
+         COMMAND ${CMAKE_COMMAND}
+                 -DROOT=${PROJECT_SOURCE_DIR}
+                 -DFILES=tests/launch/standard_silkit_dual_bus_peer.cpp
+                 -DFORBIDDEN_PREFIXES=vehicle_sil/
+                 -DONLY_PREFIXES=ON
+                 -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
+set_tests_properties(standard_silkit_dual_bus_peer.no_vehicle_sil_includes PROPERTIES
+                     LABELS "unit;launch" TIMEOUT 60)
+
 # The tests of the units below the launcher's library are in tests/config, tests/scenario and tests/runner, with
 # the same test names (launch.<test>): the helpers that both sides use are headers there
 # (launch_test_util.hpp, check_setup.hpp, scenario_model.hpp, run_support.hpp and the other *_support.hpp).
