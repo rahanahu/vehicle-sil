@@ -1,0 +1,420 @@
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
+import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
+import { authInterceptor } from '../core/auth/auth-interceptor';
+import { SOCKET_FACTORY } from '../core/session/gui-client';
+import { CanPage, DEFAULT_RENDER_WINDOW } from './can-page';
+
+describe('CanPage', () => {
+  let fake: FakeWebSockets;
+  let fixture: ComponentFixture<CanPage>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    await TestBed.configureTestingModule({
+      imports: [CanPage],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+      ],
+    }).compileComponents();
+    fixture = TestBed.createComponent(CanPage);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const advance = async (ms = BATCH_MS) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    TestBed.tick();
+  };
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+
+  function sentMessages(): Record<string, unknown>[] {
+    return fake
+      .last()
+      .sent.map((raw) =>
+        typeof raw === 'string'
+          ? (JSON.parse(raw) as Record<string, unknown>)
+          : (raw as Record<string, unknown>),
+      );
+  }
+
+  function baseCanSummary(extra: Partial<CanSummary> = {}): CanSummary {
+    return {
+      state: 'recording',
+      reason: null,
+      networks: ['CAN_A', 'CAN_B'],
+      total_frames: 0,
+      kept_frames: 0,
+      oldest_seq: null,
+      latest_seq: 0,
+      dropped: {
+        total: 0,
+        queue: 0,
+        stream: 0,
+        untimed: 0,
+        buffer: 0,
+        by_network: {},
+      },
+      ...extra,
+    };
+  }
+
+  function sendHello(can: CanSummary | null, runId: string | null = 'run-1') {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session:
+        runId === null
+          ? null
+          : {
+              id: runId,
+              run_t0_ms: 0,
+              file: 'simulation.yaml',
+              speed: 'max',
+              state: can?.state === 'ended' ? 'ended' : 'running',
+              phase: can?.state === 'ended' ? 'ended' : 'running',
+              stop: 'none',
+              last_seq: 1,
+              last_t_ms: 0,
+              time: null,
+              last_command: null,
+              launcher_state: null,
+              allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+              timeline_url: null,
+              intent: { record_can: can?.state !== 'off' },
+              check: null,
+              participants: [],
+              findings: [],
+              result: null,
+              launcher: {
+                mode: 'cold',
+                pid: 1,
+                running: can?.state !== 'ended',
+                process_alive: can?.state !== 'ended',
+                exit_code: null,
+                signal: null,
+                silent_s: null,
+              },
+              log: {},
+              problems: [],
+              problems_omitted: 0,
+              scenario: null,
+              can,
+            },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+  }
+
+  function sendFrames(
+    frames: [number, number | null, number, number, number, number, string][],
+    options: {
+      runId?: string;
+      networks?: string[];
+      clientDropped?: number;
+      dropped?: CanSummary['dropped'];
+    } = {},
+  ) {
+    const latestSeq = frames.at(-1)?.[0] ?? 0;
+    fake.last().send({
+      type: 'can_frames',
+      run_id: options.runId ?? 'run-1',
+      networks: options.networks ?? ['CAN_A', 'CAN_B'],
+      frames,
+      latest_seq: latestSeq,
+      client_dropped: options.clientDropped ?? 0,
+      has_more: false,
+      dropped: options.dropped ?? {
+        total: 0,
+        queue: 0,
+        stream: 0,
+        untimed: 0,
+        buffer: 0,
+        by_network: {},
+      },
+    });
+  }
+
+  it('sends watch_can on mount and unwatch_can when destroyed', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary({ state: 'waiting' }));
+    await advance();
+
+    const typesBefore = sentMessages().map((m) => m['type']);
+    expect(typesBefore).toContain('watch_can');
+    expect(typesBefore).not.toContain('unwatch_can');
+
+    fixture.destroy();
+    const typesAfter = sentMessages().map((m) => m['type']);
+    expect(typesAfter).toContain('unwatch_can');
+  });
+
+  it('renders distinct visibility banners for unattached, not-recording reasons, waiting, and ended', async () => {
+    fake.last().open();
+    sendHello(null, null);
+    await advance();
+    expect(byId('can-banner-unattached')).not.toBeNull();
+    expect(text('can-visibility-badge')).toBe('未接続');
+
+    // not-recording: not-requested
+    sendHello(baseCanSummary({ state: 'off', reason: 'not-requested', networks: [] }), 'run-off-1');
+    await advance();
+    expect(byId('can-banner-not-recording')?.getAttribute('data-reason')).toBe('not-requested');
+    expect(text('can-banner-not-recording')).toContain('仮想時刻付き CAN フレームを記録');
+
+    // not-recording: no-can-networks
+    sendHello(
+      baseCanSummary({ state: 'off', reason: 'no-can-networks', networks: [] }),
+      'run-off-2',
+    );
+    await advance();
+    expect(text('can-banner-not-recording')).toContain('CAN ネットワークが定義されていません');
+
+    // not-recording: unsupported
+    sendHello(baseCanSummary({ state: 'off', reason: 'unsupported', networks: [] }), 'run-off-3');
+    await advance();
+    expect(text('can-banner-not-recording')).toContain('対応していません');
+
+    // waiting -> shows observation note too
+    sendHello(baseCanSummary({ state: 'waiting' }), 'run-wait');
+    await advance();
+    expect(byId('can-banner-waiting')).not.toBeNull();
+    expect(byId('can-observation-note')).not.toBeNull();
+
+    // ended
+    fake.last().send({
+      type: 'can_status',
+      stream_seq: 3,
+      run_id: 'run-wait',
+      can: baseCanSummary({ state: 'ended', total_frames: 2 }),
+    });
+    await advance();
+    expect(byId('can-banner-ended')).not.toBeNull();
+    expect(text('can-visibility-badge')).toBe('実行終了');
+  });
+
+  it('renders Raw CAN columns by default, supports filters, and shows filtered-empty state with Clear', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 0.0, 0, 0x123, 0, 4, '11223344'],
+      [2, 5.5, 1, 0x0cf00400, 1 | 4, 8, '0000001027000000'], // EXT + FD
+      [3, 10.0, 0, 0x456, 2, 0, ''], // STD + RTR
+    ]);
+    await advance();
+
+    expect(byId('can-trace-table')?.getAttribute('data-mode')).toBe('raw');
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0].textContent).toContain('0x123');
+    expect(rows()[0].textContent).toContain('STD');
+    expect(rows()[1].textContent).toContain('0x0CF00400');
+    expect(rows()[1].textContent).toContain('EXT');
+    expect(rows()[1].textContent).toContain('FD');
+    expect(rows()[1].textContent).toContain('+5.500');
+    expect(rows()[2].textContent).toContain('RTR');
+
+    // Filter by CAN ID prefix
+    const idInput = byId('filter-can-id') as HTMLInputElement;
+    idInput.value = '0x0CF0';
+    idInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain('0x0CF00400');
+
+    // Filter to 0 matches -> shows "3 件中 0 件" + Clear filters button
+    idInput.value = '0x7FF';
+    idInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(rows()).toHaveLength(0);
+    expect(text('can-filtered-empty')).toContain('3 件中 0 件');
+
+    byId('can-filtered-clear')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(3);
+  });
+
+  it('switches to explicit J1939 mode, counts excluded STD frames, and filters Specific vs Global vs PDU2', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      // 11-bit STD frame (excluded in J1939 mode)
+      [1, 0.0, 0, 0x123, 0, 4, 'AABBCCDD'],
+      // PDU2 (PF=0xF0 >= 240): PGN=0xF004, SA=0x00, DA=null (none)
+      [2, 5.0, 0, 0x0cf00400, 1, 8, '0102030405060708'],
+      // PDU1 Global (PF=0xEA < 240, PS=0xFF): PGN=0xEA00, SA=0x17, DA=0xFF (global)
+      [3, 10.0, 0, 0x18eaff17, 1, 3, '04F000'],
+      // PDU1 Specific #1 (PF=0xEF, PS=0x21): PGN=0xEF00, SA=0x00, DA=0x21
+      [4, 15.0, 1, 0x18ef2100, 1, 2, 'DE01'],
+      // PDU1 Specific #2 (PF=0xEF, PS=0x33): same PGN=0xEF00, SA=0x00, DA=0x33
+      [5, 20.0, 1, 0x18ef3300, 1, 2, 'DE02'],
+    ]);
+    await advance();
+
+    // Switch to J1939 mode
+    const j1939Btn = el().querySelector<HTMLButtonElement>('[data-testid="mode-j1939"] button');
+    j1939Btn?.click();
+    TestBed.tick();
+
+    expect(byId('can-trace-table')?.getAttribute('data-mode')).toBe('j1939');
+    expect(text('can-j1939-excluded')).toContain('11-bit 標準フレーム 1 件');
+    expect(rows()).toHaveLength(4);
+    expect(rows()[0].querySelector('[data-da-kind="none"]')?.textContent?.trim()).toBe('—');
+    expect(rows()[1].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toContain(
+      '0xFF',
+    );
+    expect(rows()[2].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x21');
+    expect(rows()[3].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x33');
+
+    const comp = fixture.componentInstance as unknown as {
+      j1939DestMode: { set(v: 'all' | 'specific' | 'global' | 'none'): void };
+      j1939DestAddr: { set(v: string): void };
+      j1939PgnFilter: { set(v: string): void };
+    };
+
+    // Global (0xFF) -> matches ONLY PDU1 Global, NOT PDU2
+    comp.j1939DestMode.set('global');
+    TestBed.tick();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].getAttribute('data-seq')).toBe('3');
+
+    // None (PDU2) -> matches ONLY PDU2
+    comp.j1939DestMode.set('none');
+    TestBed.tick();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].getAttribute('data-seq')).toBe('2');
+
+    // Specific (0x00..0xFE) with same PGN 0xEF00 and specific Dest 0x33
+    comp.j1939PgnFilter.set('0xEF00');
+    comp.j1939DestMode.set('specific');
+    comp.j1939DestAddr.set('0x33');
+    TestBed.tick();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].getAttribute('data-seq')).toBe('5');
+  });
+
+  it('pauses UI follow without stopping recording, counts new frames, and preserves inspector across buffer clear', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 0.0, 0, 0x123, 0, 2, 'AA01'],
+      [2, 5.0, 0, 0x0cf00400, 1, 4, '11223344'],
+    ]);
+    await advance();
+    expect(rows()).toHaveLength(2);
+
+    // Select row #2 to open inspector
+    rows()[1].click();
+    TestBed.tick();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(text('inspector-raw-id')).toContain('0x0CF00400');
+    expect(text('inspector-pgn')).toContain('0xF004');
+
+    // Pause follow (UI only)
+    byId('can-pause-follow')?.click();
+    TestBed.tick();
+    expect(byId('can-paused-banner')).not.toBeNull();
+    expect(sentMessages().map((m) => m['type'])).not.toContain('unwatch_can');
+
+    // New frames arrive while paused -> table stays frozen at 2 rows, badge shows +2
+    sendFrames([
+      [3, 10.0, 0, 0x124, 0, 2, 'BB01'],
+      [4, 15.0, 0, 0x125, 0, 2, 'CC01'],
+    ]);
+    await advance();
+    expect(rows()).toHaveLength(2);
+    expect(text('can-paused-badge')).toContain('+2');
+
+    // Resume follow -> all 4 frames appear
+    byId('can-resume-follow')?.click();
+    TestBed.tick();
+    expect(byId('can-paused-banner')).toBeNull();
+    expect(rows()).toHaveLength(4);
+
+    // Clear buffer -> inspector still holds snapshotted frame #2
+    byId('can-clear')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(0);
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(text('inspector-raw-id')).toContain('0x0CF00400');
+  });
+
+  it('displays exact drop breakdown banner whenever server or client drops occur', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([[1, 0.0, 0, 0x123, 0, 1, '01']], {
+      clientDropped: 4,
+      dropped: {
+        total: 10,
+        queue: 3,
+        stream: 2,
+        untimed: 1,
+        buffer: 4,
+        by_network: {},
+      },
+    });
+    await advance();
+
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('14');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="queue"]')?.textContent,
+    ).toContain('3');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="stream"]')?.textContent,
+    ).toContain('2');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="untimed"]')?.textContent,
+    ).toContain('1');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="buffer"]')?.textContent,
+    ).toContain('4');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="client"]')?.textContent,
+    ).toContain('4');
+  });
+
+  it('bounds rendered DOM rows to DEFAULT_RENDER_WINDOW and lets user load earlier frames', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    const count = DEFAULT_RENDER_WINDOW + 50;
+    const batch: [number, number, number, number, number, number, string][] = [];
+    for (let i = 1; i <= count; i++) {
+      batch.push([i, i * 1.0, 0, 0x100 + (i % 16), 0, 1, 'AA']);
+    }
+    sendFrames(batch);
+    await advance();
+
+    expect(rows()).toHaveLength(DEFAULT_RENDER_WINDOW);
+    expect(byId('can-window-controls')).not.toBeNull();
+    expect(rows()[0].getAttribute('data-seq')).toBe('51');
+    expect(rows().at(-1)?.getAttribute('data-seq')).toBe(String(count));
+
+    byId('can-load-earlier')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(count);
+    expect(rows()[0].getAttribute('data-seq')).toBe('1');
+  });
+});

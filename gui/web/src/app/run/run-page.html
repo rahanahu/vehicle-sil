@@ -88,6 +88,33 @@
       <app-time-buttons runStatusActions />
     }
   </app-run-status>
+  @if (showCanChip()) {
+    <div class="can-chip-bar" data-testid="run-can-chip">
+      <span class="can-chip-badge" data-testid="run-can-count">
+        @if (canSummary(); as can) {
+          @if (can.state === 'ended' || (can.state !== 'off' && can.total_frames > 0)) {
+            <ng-container i18n>CAN: {{ can.total_frames }} フレーム</ng-container>
+            @if (can.dropped.total > 0) {
+              <span class="can-chip-dropped" data-testid="run-can-dropped" i18n
+                >（欠落 {{ can.dropped.total }}）</span
+              >
+            }
+          } @else if (can.state === 'recording') {
+            <ng-container i18n>CAN 記録中</ng-container>
+          } @else if (can.state === 'waiting') {
+            <ng-container i18n>CAN 待機中</ng-container>
+          } @else {
+            <ng-container i18n>CAN 記録が有効</ng-container>
+          }
+        } @else {
+          <ng-container i18n>CAN 記録が有効</ng-container>
+        }
+      </span>
+      <a matButton="tonal" routerLink="/can" data-testid="open-can-monitor" i18n
+        >CAN モニターを開く</a
+      >
+    </div>
+  }
   @if (connectSummary(); as summary) {
     <p class="connect-summary" data-testid="connect-summary">
       <ng-container i18n>始めると外につなぐ先:</ng-container>&ngsp;<span lang="en">{{
