@@ -1,6 +1,8 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { By } from '@angular/platform-browser';
+import { Router, provideRouter } from '@angular/router';
+import { MatSidenavContent } from '@angular/material/sidenav';
 import {
   ConnectionState,
   FrontStatus,
@@ -281,5 +283,47 @@ describe('App', () => {
     await fixture.whenStable();
     expect(lag()?.textContent).toContain('9 ms');
     expect(lag()?.getAttribute('data-behind')).toBe('true');
+  });
+
+  it('resets sidenav-content scrollTop to 0 when navigating between routes without fragment', async () => {
+    const router = TestBed.inject(Router);
+    router.resetConfig([
+      { path: 'run', children: [] },
+      { path: 'variables', children: [] },
+      { path: 'design', children: [] },
+    ]);
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await router.navigateByUrl('/run');
+
+    const contentDebug = fixture.debugElement.query(By.directive(MatSidenavContent));
+    const scrollEl = contentDebug.nativeElement as HTMLElement;
+
+    // Simulate scrolling down on /run, then switching tabs to /variables
+    let mockScrollTop = 240;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => mockScrollTop,
+      set: (v: number) => {
+        mockScrollTop = v;
+      },
+    });
+
+    await router.navigateByUrl('/variables');
+    expect(mockScrollTop).toBe(0);
+
+    // Same-route queryParam update should preserve scroll position
+    mockScrollTop = 180;
+    await router.navigateByUrl('/variables?filter=speed');
+    expect(mockScrollTop).toBe(180);
+
+    // Navigating with a URL fragment should preserve browser/target fragment scroll
+    await router.navigateByUrl('/design#network');
+    expect(mockScrollTop).toBe(180);
+
+    // Navigating to another route without fragment resets scrollTop to 0
+    await router.navigateByUrl('/run');
+    expect(mockScrollTop).toBe(0);
   });
 });

@@ -185,114 +185,122 @@ interface Notice {
       }
 
       @if (hasVariables()) {
-        <div class="workbench-bar">
-          @if (ecuNames().length > 0) {
-            <div
-              class="ecu-selector"
-              role="group"
-              data-testid="ecu-selector"
-              aria-label="ECU を選択"
-              i18n-aria-label="@@variablesEcuSelectorLabel"
-            >
-              <button
-                type="button"
-                class="ecu-pill"
-                data-testid="ecu-pill-all"
-                [attr.aria-pressed]="selectedEcu() === null"
-                (click)="selectedEcu.set(null)"
-                i18n="@@variablesEcuAll"
+        <div
+          class="workbench-toolbar"
+          [class.has-filter-chips]="viewMode() === 'workbench'"
+          data-testid="workbench-toolbar"
+        >
+          <div class="workbench-bar">
+            @if (ecuNames().length > 0) {
+              <div
+                class="ecu-selector"
+                role="group"
+                data-testid="ecu-selector"
+                aria-label="ECU を選択"
+                i18n-aria-label="@@variablesEcuSelectorLabel"
               >
-                すべて
-              </button>
-              @for (ecu of ecuNames(); track ecu) {
                 <button
                   type="button"
                   class="ecu-pill"
-                  data-testid="ecu-pill"
-                  [attr.data-ecu]="ecu"
-                  [attr.aria-pressed]="selectedEcu() === ecu"
-                  (click)="selectedEcu.set(ecu)"
+                  data-testid="ecu-pill-all"
+                  [attr.aria-pressed]="selectedEcu() === null"
+                  (click)="selectedEcu.set(null)"
+                  i18n="@@variablesEcuAll"
                 >
-                  {{ ecu }}
+                  すべて
                 </button>
-              }
-            </div>
-          }
-
-          <div class="mode-controls">
-            <div
-              class="segmented"
-              role="group"
-              data-testid="view-mode-toggle"
-              aria-label="表示モード"
-              i18n-aria-label="@@variablesViewModeLabel"
-            >
-              <button
-                type="button"
-                class="seg-btn"
-                data-testid="view-mode-standard"
-                [attr.aria-pressed]="viewMode() === 'standard'"
-                (click)="setViewMode('standard')"
-                i18n="@@variablesModeStandard"
-              >
-                標準
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                data-testid="view-mode-workbench"
-                [attr.aria-pressed]="viewMode() === 'workbench'"
-                (click)="setViewMode('workbench')"
-                i18n="@@variablesModeWorkbench"
-              >
-                ワークベンチ
-              </button>
-            </div>
-
-            @if (viewMode() === 'workbench') {
-              <div
-                class="segmented density-seg"
-                role="group"
-                data-testid="density-selector"
-                aria-label="表示密度"
-                i18n-aria-label="@@variablesDensityLabel"
-              >
-                @for (d of densities; track d) {
+                @for (ecu of ecuNames(); track ecu) {
                   <button
                     type="button"
-                    class="seg-btn pw-mono"
-                    [attr.data-testid]="'density-' + d"
-                    [attr.aria-pressed]="density() === d"
-                    (click)="setDensity(d)"
+                    class="ecu-pill"
+                    data-testid="ecu-pill"
+                    [attr.data-ecu]="ecu"
+                    [attr.aria-pressed]="selectedEcu() === ecu"
+                    (click)="selectedEcu.set(ecu)"
                   >
-                    {{ d }}
+                    {{ ecu }}
                   </button>
                 }
               </div>
             }
-          </div>
-        </div>
 
-        <div class="tools">
-          <mat-form-field class="filter" subscriptSizing="dynamic">
-            <mat-label i18n>名前で絞り込む</mat-label>
-            <input
-              #filter
-              matInput
-              type="search"
-              data-testid="variables-filter"
-              [attr.autocomplete]="'off'"
-              [value]="query()"
-              (input)="query.set(filter.value)"
-            />
-          </mat-form-field>
-          <p class="count" data-testid="variables-count">
-            @if (isFiltered()) {
-              <ng-container i18n>{{ displayTotal() }} 個中 {{ displayShown() }} 個</ng-container>
-            } @else {
-              <ng-container i18n>{{ displayTotal() }} 個の変数</ng-container>
-            }
-          </p>
+            <div class="tools">
+              <mat-form-field class="filter" subscriptSizing="dynamic">
+                <mat-label i18n>名前で絞り込む</mat-label>
+                <input
+                  #filter
+                  matInput
+                  type="search"
+                  data-testid="variables-filter"
+                  [attr.autocomplete]="'off'"
+                  [value]="query()"
+                  (input)="query.set(filter.value)"
+                />
+              </mat-form-field>
+              <p class="count pw-mono" data-testid="variables-count">
+                @if (isFiltered()) {
+                  <ng-container i18n
+                    >{{ displayTotal() }} 個中 {{ displayShown() }} 個</ng-container
+                  >
+                } @else {
+                  <ng-container i18n>{{ displayTotal() }} 個の変数</ng-container>
+                }
+              </p>
+            </div>
+
+            <div class="mode-controls">
+              <div
+                class="segmented"
+                role="group"
+                data-testid="view-mode-toggle"
+                aria-label="表示モード"
+                i18n-aria-label="@@variablesViewModeLabel"
+              >
+                <button
+                  type="button"
+                  class="seg-btn"
+                  data-testid="view-mode-standard"
+                  [attr.aria-pressed]="viewMode() === 'standard'"
+                  (click)="setViewMode('standard')"
+                  i18n="@@variablesModeStandard"
+                >
+                  標準
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  data-testid="view-mode-workbench"
+                  [attr.aria-pressed]="viewMode() === 'workbench'"
+                  (click)="setViewMode('workbench')"
+                  i18n="@@variablesModeWorkbench"
+                >
+                  ワークベンチ
+                </button>
+              </div>
+
+              @if (viewMode() === 'workbench') {
+                <div
+                  class="segmented density-seg"
+                  role="group"
+                  data-testid="density-selector"
+                  aria-label="表示密度"
+                  i18n-aria-label="@@variablesDensityLabel"
+                >
+                  @for (d of densities; track d) {
+                    <button
+                      type="button"
+                      class="seg-btn pw-mono"
+                      [attr.data-testid]="'density-' + d"
+                      [attr.aria-pressed]="density() === d"
+                      (click)="setDensity(d)"
+                    >
+                      {{ d }}
+                    </button>
+                  }
+                </div>
+              }
+            </div>
+          </div>
         </div>
         @if (omitted() > 0) {
           <p class="hint" data-testid="variables-omitted" i18n>
@@ -413,13 +421,25 @@ interface Notice {
       overflow-wrap: anywhere;
     }
 
+    .workbench-toolbar {
+      padding: 8px 12px;
+      border: 1px solid var(--pw-border);
+      border-radius: var(--mat-sys-corner-medium);
+      background: var(--pw-surface);
+      box-shadow: var(--pw-shadow-sm);
+      margin-block-end: var(--app-space-3);
+      min-inline-size: 0;
+    }
+
+    .workbench-toolbar.has-filter-chips {
+      margin-block-end: var(--app-space-2);
+    }
+
     .workbench-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
-      gap: var(--app-space-2) var(--app-space-3);
-      margin-block-end: var(--app-space-3);
+      gap: 8px 12px;
       min-inline-size: 0;
     }
 
@@ -433,9 +453,12 @@ interface Notice {
 
     .ecu-pill {
       appearance: none;
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 30px;
       border: 1px solid var(--pw-border);
       border-radius: 999px;
-      background: var(--pw-surface);
+      background: var(--pw-surface-2);
       color: var(--pw-text-muted);
       font-size: 0.8125rem;
       font-weight: 600;
@@ -462,12 +485,14 @@ interface Notice {
       flex-wrap: wrap;
       align-items: center;
       gap: 8px;
+      margin-inline-start: auto;
       min-inline-size: 0;
     }
 
     .segmented {
       display: inline-flex;
-      align-items: center;
+      align-items: stretch;
+      block-size: 30px;
       border: 1px solid var(--pw-border);
       border-radius: 6px;
       background: var(--pw-surface-subtle);
@@ -477,14 +502,16 @@ interface Notice {
 
     .seg-btn {
       appearance: none;
+      display: inline-flex;
+      align-items: center;
       border: 0;
       border-inline-end: 1px solid var(--pw-border-subtle);
       background: transparent;
       color: var(--pw-text-muted);
       font-size: 0.78rem;
       font-weight: 600;
-      line-height: 1.2;
-      padding: 5px 10px;
+      line-height: 1;
+      padding: 0 10px;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -511,22 +538,31 @@ interface Notice {
 
     .tools {
       display: flex;
+      flex: 1 1 16rem;
       flex-wrap: wrap;
-      gap: var(--app-space-2) var(--app-space-3);
+      gap: 6px 10px;
       align-items: center;
-      margin-block-end: var(--app-space-3);
+      min-inline-size: 0;
     }
 
     .filter {
-      flex: 1 1 16rem;
-      max-inline-size: 32rem;
+      flex: 1 1 11rem;
+      max-inline-size: 20rem;
       min-inline-size: 0;
+      --mat-form-field-container-height: 34px;
+      --mat-form-field-filled-with-label-container-padding-top: 13px;
+      --mat-form-field-filled-with-label-container-padding-bottom: 1px;
     }
 
     .count,
     .hint {
       margin: 0;
       color: var(--mat-sys-on-surface-variant);
+    }
+
+    .count {
+      font-size: 0.8125rem;
+      white-space: nowrap;
     }
 
     .hint {

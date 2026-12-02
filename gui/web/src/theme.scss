@@ -46,6 +46,8 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --pw-surface-dark: #0f172a;
   --pw-surface-subtle-light: #f8fafc;
   --pw-surface-subtle-dark: #131c31;
+  --pw-surface-2-light: var(--pw-surface-subtle-light);
+  --pw-surface-2-dark: var(--pw-surface-subtle-dark);
   --pw-surface-muted-light: #e2e8f0;
   --pw-surface-muted-dark: #1e293b;
   --pw-text-light: #0f172a;
@@ -98,8 +100,10 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
 
   --pw-scrollbar-track-light: #e2e8f0;
   --pw-scrollbar-track-dark: #0f172a;
-  --pw-scrollbar-thumb-light: #94a3b8;
-  --pw-scrollbar-thumb-dark: #475569;
+  --pw-scrollbar-thumb-light: #64748b;
+  --pw-scrollbar-thumb-dark: #64748b;
+  --pw-select-chevron-light: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none'%3E%3Cpath d='M1.5 1.75L6 6.25L10.5 1.75' stroke='%23475569' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --pw-select-chevron-dark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none'%3E%3Cpath d='M1.5 1.75L6 6.25L10.5 1.75' stroke='%2394a3b8' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --pw-shadow-color-light: rgb(15 23 42 / 0.06);
   --pw-shadow-color-dark: rgb(0 0 0 / 0.45);
 
@@ -107,6 +111,7 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --pw-bg: var(--pw-bg-light);
   --pw-surface: var(--pw-surface-light);
   --pw-surface-subtle: var(--pw-surface-subtle-light);
+  --pw-surface-2: var(--pw-surface-2-light);
   --pw-surface-muted: var(--pw-surface-muted-light);
   --pw-text: var(--pw-text-light);
   --pw-text-muted: var(--pw-text-muted-light);
@@ -131,6 +136,7 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --pw-control-bg: var(--pw-control-bg-light);
   --pw-scrollbar-track: var(--pw-scrollbar-track-light);
   --pw-scrollbar-thumb: var(--pw-scrollbar-thumb-light);
+  --pw-select-chevron: var(--pw-select-chevron-light);
   --pw-shadow-color: var(--pw-shadow-color-light);
   --pw-shadow-sm: 0 1px 2px var(--pw-shadow-color), 0 1px 3px var(--pw-shadow-color);
 
@@ -138,6 +144,7 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
     --pw-bg: var(--pw-bg-dark);
     --pw-surface: var(--pw-surface-dark);
     --pw-surface-subtle: var(--pw-surface-subtle-dark);
+    --pw-surface-2: var(--pw-surface-2-dark);
     --pw-surface-muted: var(--pw-surface-muted-dark);
     --pw-text: var(--pw-text-dark);
     --pw-text-muted: var(--pw-text-muted-dark);
@@ -162,6 +169,7 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
     --pw-control-bg: var(--pw-control-bg-dark);
     --pw-scrollbar-track: var(--pw-scrollbar-track-dark);
     --pw-scrollbar-thumb: var(--pw-scrollbar-thumb-dark);
+    --pw-select-chevron: var(--pw-select-chevron-dark);
     --pw-shadow-color: var(--pw-shadow-color-dark);
   }
 
@@ -169,6 +177,7 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
     --pw-bg: light-dark(var(--pw-bg-light), var(--pw-bg-dark));
     --pw-surface: light-dark(var(--pw-surface-light), var(--pw-surface-dark));
     --pw-surface-subtle: light-dark(var(--pw-surface-subtle-light), var(--pw-surface-subtle-dark));
+    --pw-surface-2: light-dark(var(--pw-surface-2-light), var(--pw-surface-2-dark));
     --pw-surface-muted: light-dark(var(--pw-surface-muted-light), var(--pw-surface-muted-dark));
     --pw-text: light-dark(var(--pw-text-light), var(--pw-text-dark));
     --pw-text-muted: light-dark(var(--pw-text-muted-light), var(--pw-text-muted-dark));
@@ -207,6 +216,9 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --mat-sys-background: var(--pw-bg);
   --mat-sys-on-background: var(--pw-text);
   --mat-sys-surface: var(--pw-surface);
+  --mat-sys-surface-dim: var(--pw-bg);
+  --mat-sys-surface-bright: var(--pw-surface);
+  --mat-sys-surface-variant: var(--pw-surface-muted);
   --mat-sys-surface-container-lowest: var(--pw-surface);
   --mat-sys-surface-container-low: var(--pw-surface-subtle);
   --mat-sys-surface-container: var(--pw-surface);
@@ -234,6 +246,166 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --mat-sys-corner-medium: 8px;
   --mat-sys-level1: var(--pw-shadow-sm);
 
+  // Material 3 component tokens aligned to Precision Workbench density and geometry
+  // Buttons: crisp 6px radius, 32px height, compact padding
+  --mat-button-filled-container-height: 32px;
+  --mat-button-filled-container-shape: 6px;
+  --mat-button-filled-horizontal-padding: 14px;
+  --mat-button-filled-label-text-size: 0.8125rem;
+  --mat-button-filled-label-text-weight: 600;
+  --mat-button-filled-touch-target-display: none;
+
+  --mat-button-outlined-container-height: 32px;
+  --mat-button-outlined-container-shape: 6px;
+  --mat-button-outlined-horizontal-padding: 12px;
+  --mat-button-outlined-outline-color: var(--pw-border);
+  --mat-button-outlined-label-text-size: 0.8125rem;
+  --mat-button-outlined-label-text-weight: 600;
+  --mat-button-outlined-touch-target-display: none;
+
+  --mat-button-tonal-container-height: 32px;
+  --mat-button-tonal-container-shape: 6px;
+  --mat-button-tonal-horizontal-padding: 12px;
+  --mat-button-tonal-label-text-size: 0.8125rem;
+  --mat-button-tonal-label-text-weight: 600;
+  --mat-button-tonal-touch-target-display: none;
+
+  --mat-button-text-container-height: 32px;
+  --mat-button-text-container-shape: 6px;
+  --mat-button-text-horizontal-padding: 10px;
+  --mat-button-text-with-icon-horizontal-padding: 12px;
+  --mat-button-text-label-text-size: 0.8125rem;
+  --mat-button-text-label-text-weight: 600;
+  --mat-button-text-touch-target-display: none;
+
+  --mat-button-protected-container-height: 32px;
+  --mat-button-protected-container-shape: 6px;
+  --mat-button-protected-horizontal-padding: 12px;
+  --mat-button-protected-label-text-size: 0.8125rem;
+  --mat-button-protected-label-text-weight: 600;
+  --mat-button-protected-touch-target-display: none;
+
+  // Form fields & Select: compact 1px-bordered inputs matching --pw-surface-2 and --pw-border
+  --mat-form-field-container-height: 38px;
+  --mat-form-field-container-vertical-padding: 8px;
+  --mat-form-field-filled-with-label-container-padding-top: 15px;
+  --mat-form-field-filled-with-label-container-padding-bottom: 3px;
+  --mat-form-field-filled-container-shape: 6px;
+  --mat-form-field-filled-container-color: var(--pw-surface-2);
+  --mat-form-field-filled-disabled-container-color: var(--pw-surface-subtle);
+  --mat-form-field-filled-input-text-color: var(--pw-text);
+  --mat-form-field-filled-input-text-placeholder-color: var(--pw-text-muted);
+  --mat-form-field-filled-label-text-color: var(--pw-text-muted);
+  --mat-form-field-filled-hover-label-text-color: var(--pw-text);
+  --mat-form-field-filled-focus-label-text-color: var(--pw-accent);
+  --mat-form-field-filled-caret-color: var(--pw-accent);
+  --mat-form-field-container-text-size: 0.84375rem;
+  --mat-form-field-container-text-line-height: 1.25rem;
+  --mat-form-field-filled-label-text-size: 0.8125rem;
+  --mat-form-field-outlined-container-shape: 6px;
+  --mat-form-field-outlined-outline-color: var(--pw-border);
+  --mat-form-field-outlined-hover-outline-color: var(--pw-text-muted);
+  --mat-form-field-outlined-focus-outline-color: var(--pw-accent);
+  --mat-form-field-outlined-focus-outline-width: 1.5px;
+  --mat-form-field-outlined-label-text-size: 0.8125rem;
+  --mat-form-field-subscript-text-size: 0.75rem;
+  --mat-form-field-subscript-text-line-height: 1rem;
+  --mat-form-field-hover-state-layer-opacity: 0;
+  --mat-form-field-focus-state-layer-opacity: 0;
+
+  --mat-select-panel-background-color: var(--pw-surface);
+  --mat-select-enabled-trigger-text-color: var(--pw-text);
+  --mat-select-placeholder-text-color: var(--pw-text-muted);
+  --mat-select-enabled-arrow-color: var(--pw-text-muted);
+  --mat-select-focused-arrow-color: var(--pw-accent);
+  --mat-select-trigger-text-size: 0.84375rem;
+  --mat-select-trigger-text-line-height: 1.25rem;
+  --mat-select-arrow-transform: translateY(-6px);
+
+  // Slide toggles: compact ~36x20px workbench switch
+  --mat-slide-toggle-track-width: 36px;
+  --mat-slide-toggle-track-height: 20px;
+  --mat-slide-toggle-track-outline-width: 1px;
+  --mat-slide-toggle-selected-track-outline-width: 1px;
+  --mat-slide-toggle-disabled-unselected-track-outline-width: 1px;
+  --mat-slide-toggle-unselected-handle-size: 14px;
+  --mat-slide-toggle-selected-handle-size: 14px;
+  --mat-slide-toggle-with-icon-handle-size: 14px;
+  --mat-slide-toggle-pressed-handle-size: 16px;
+  --mat-slide-toggle-selected-icon-size: 10px;
+  --mat-slide-toggle-unselected-icon-size: 10px;
+  --mat-slide-toggle-unselected-handle-horizontal-margin: 0 3px;
+  --mat-slide-toggle-unselected-with-icon-handle-horizontal-margin: 0 3px;
+  --mat-slide-toggle-selected-handle-horizontal-margin: 0 19px;
+  --mat-slide-toggle-selected-with-icon-handle-horizontal-margin: 0 19px;
+  --mat-slide-toggle-unselected-pressed-handle-horizontal-margin: 0 2px;
+  --mat-slide-toggle-selected-pressed-handle-horizontal-margin: 0 18px;
+  --mat-slide-toggle-state-layer-size: 28px;
+  --mat-slide-toggle-touch-target-size: 32px;
+  --mat-slide-toggle-unselected-track-color: var(--pw-surface-muted);
+  --mat-slide-toggle-unselected-hover-track-color: var(--pw-surface-muted);
+  --mat-slide-toggle-unselected-focus-track-color: var(--pw-surface-muted);
+  --mat-slide-toggle-unselected-pressed-track-color: var(--pw-surface-muted);
+  --mat-slide-toggle-track-outline-color: var(--pw-border);
+  --mat-slide-toggle-unselected-handle-color: var(--pw-text-muted);
+  --mat-slide-toggle-unselected-hover-handle-color: var(--pw-text);
+  --mat-slide-toggle-unselected-focus-handle-color: var(--pw-text);
+  --mat-slide-toggle-unselected-pressed-handle-color: var(--pw-text);
+  --mat-slide-toggle-unselected-icon-color: var(--pw-surface);
+  --mat-slide-toggle-selected-track-color: var(--pw-accent);
+  --mat-slide-toggle-selected-hover-track-color: var(--pw-accent);
+  --mat-slide-toggle-selected-focus-track-color: var(--pw-accent);
+  --mat-slide-toggle-selected-pressed-track-color: var(--pw-accent);
+  --mat-slide-toggle-selected-handle-color: var(--pw-on-accent);
+  --mat-slide-toggle-selected-hover-handle-color: var(--pw-on-accent);
+  --mat-slide-toggle-selected-focus-handle-color: var(--pw-on-accent);
+  --mat-slide-toggle-selected-pressed-handle-color: var(--pw-on-accent);
+  --mat-slide-toggle-selected-icon-color: var(--pw-accent);
+  --mat-slide-toggle-label-text-size: 0.8125rem;
+  --mat-slide-toggle-label-text-color: var(--pw-text);
+
+  // Cards: 8px radius, hairline 1px border, 15px crisp titles
+  --mat-card-outlined-container-shape: 8px;
+  --mat-card-outlined-outline-width: 1px;
+  --mat-card-outlined-outline-color: var(--pw-border);
+  --mat-card-outlined-container-color: var(--pw-surface);
+  --mat-card-title-text-size: 0.9375rem;
+  --mat-card-title-text-line-height: 1.35;
+  --mat-card-title-text-weight: 600;
+  --mat-card-subtitle-text-size: 0.8125rem;
+  --mat-card-subtitle-text-line-height: 1.35;
+  --mat-card-subtitle-text-color: var(--pw-text-muted);
+
+  // Button toggle groups: 6px radius, 28px item height + 2px border = 30px outer height
+  --mat-button-toggle-shape: 6px;
+  --mat-button-toggle-height: 28px;
+  --mat-button-toggle-background-color: var(--pw-surface-subtle);
+  --mat-button-toggle-text-color: var(--pw-text-muted);
+  --mat-button-toggle-divider-color: var(--pw-border);
+  --mat-button-toggle-selected-state-background-color: var(--pw-accent);
+  --mat-button-toggle-selected-state-text-color: var(--pw-on-accent);
+  --mat-button-toggle-label-text-size: 0.8125rem;
+  --mat-button-toggle-label-text-line-height: 28px;
+  --mat-button-toggle-label-text-weight: 600;
+
+  // Menus & Dialogs: aligned surface and shape
+  --mat-menu-container-color: var(--pw-surface);
+  --mat-menu-container-shape: 8px;
+  --mat-menu-item-label-text-size: 0.84375rem;
+  --mat-dialog-container-color: var(--pw-surface);
+  --mat-dialog-container-shape: 8px;
+  --mat-dialog-subhead-size: 1rem;
+  --mat-dialog-subhead-weight: 600;
+  --mat-dialog-supporting-text-size: 0.875rem;
+
   accent-color: var(--pw-accent);
   scrollbar-color: var(--pw-scrollbar-thumb) var(--pw-scrollbar-track);
+}
+
+html:has(> head > meta[name='color-scheme'][content='dark']) {
+  --pw-select-chevron: var(--pw-select-chevron-dark);
+}
+
+html:has(> head > meta[name='color-scheme'][content='light']) {
+  --pw-select-chevron: var(--pw-select-chevron-light);
 }

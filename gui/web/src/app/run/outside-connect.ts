@@ -128,7 +128,6 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
      */
     :host ::ng-deep select {
       max-inline-size: 100%;
-      font: inherit;
     }
     :host ::ng-deep ul {
       margin: 0;
@@ -174,7 +173,10 @@ export class OutsideChoice {
       display: contents;
     }
     h2 {
-      font: var(--mat-sys-title-large);
+      font: var(--mat-sys-title-medium);
+      font-size: 0.9375rem;
+      font-weight: 600;
+      line-height: 1.35;
       margin: 0;
     }
     mat-card {

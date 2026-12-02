@@ -119,6 +119,61 @@ describe('DesignPage', () => {
     ).toContain('vehicle_sil_simulation: 2');
   });
 
+  it('distinguishes note, warning, and error severities on row findings badges', async () => {
+    let participantName = '';
+    const fixture = await openWith((check) => {
+      participantName = (check['participants'] as { name: string }[])[0].name;
+      check['findings'] = [
+        {
+          severity: 'note',
+          code: 'version-mismatch',
+          file: 'bad-lines.yaml',
+          line: 1,
+          participant: participantName,
+          network: null,
+          message: 'config uses vehicle_sil_simulation: 1',
+          detail: null,
+        },
+        {
+          severity: 'warning',
+          code: 'single-participant',
+          file: 'bad-lines.yaml',
+          line: 6,
+          participant: null,
+          network: 'J1939_CAN',
+          message: 'network J1939_CAN: only one participant is on it',
+          detail: null,
+        },
+        {
+          severity: 'error',
+          code: 'unknown-network',
+          file: 'bad-lines.yaml',
+          line: 9,
+          participant: participantName,
+          network: null,
+          message: 'participant references missing network',
+          detail: null,
+        },
+      ];
+    });
+
+    const participantFindings = element(fixture).querySelectorAll(
+      `[data-testid="participant-${participantName}"] [data-testid="row-findings"] .code-badge`,
+    );
+    expect(participantFindings.length).toBe(2);
+    expect(participantFindings[0].textContent?.trim()).toBe('version-mismatch');
+    expect(participantFindings[0].getAttribute('data-severity')).toBe('2');
+    expect(participantFindings[1].textContent?.trim()).toBe('unknown-network');
+    expect(participantFindings[1].getAttribute('data-severity')).toBe('0');
+
+    const netFindings = element(fixture).querySelectorAll(
+      '[data-testid="network-J1939_CAN"] [data-testid="row-findings"] .code-badge',
+    );
+    expect(netFindings.length).toBe(1);
+    expect(netFindings[0].textContent?.trim()).toBe('single-participant');
+    expect(netFindings[0].getAttribute('data-severity')).toBe('1');
+  });
+
   it('says that a passed check did not compare a participant it could not describe, and describes again', async () => {
     const fixture = await openWith((check) => {
       (check['participants'] as { status: string }[])[0].status = 'not_described';

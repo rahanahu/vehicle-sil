@@ -44,6 +44,13 @@ const unpinLabelText = (name: string) =>
 const sliderLabelText = (name: string) =>
   $localize`:@@workbenchSliderLabel:${name}:name: のスライダー`;
 
+/** Split a signal identifier so `<wbr>` can prefer breaking after `.` and `_`. */
+export function splitSignalName(name: string): readonly string[] {
+  const matches = name.match(/[._]*[^._]+[._]*/g);
+  if (!matches || matches.join('') !== name) return [name];
+  return matches;
+}
+
 /**
  * Single high-density 4-column I/O row for the Precision Workbench view:
  * `pin (★/☆) | direction/kind badge | naturally wrapping signal name | right-aligned control`.
@@ -89,14 +96,13 @@ const sliderLabelText = (name: string) =>
         {{ item().badge }}
       </span>
 
+      <!-- prettier-ignore -->
       <span
         class="name pw-mono"
         [id]="variable.id + '-name'"
         data-testid="dense-name"
         [attr.title]="nameTitle()"
-      >
-        {{ item().info.name }}
-      </span>
+      >@for (seg of nameSegments(); track $index) {{{ seg }}@if (!$last) {<wbr />}}</span>
 
       <div class="grp" data-testid="dense-control">
         @if (item().info.type === 'bool' && item().info.writable) {
@@ -400,21 +406,29 @@ const sliderLabelText = (name: string) =>
     }
     .num-field,
     .enum-select {
-      padding: 2px 6px;
       border: 1px solid var(--pw-border);
       border-radius: 4px;
-      background: var(--pw-control-bg);
+      background-color: var(--pw-control-bg);
       color: var(--pw-text);
       font-size: inherit;
     }
     .num-field {
+      padding: 2px 6px;
       inline-size: var(--dense-input-w, 5.75rem);
       min-inline-size: 5rem;
       text-align: end;
     }
     .enum-select {
+      min-block-size: 0;
       max-inline-size: 8.5rem;
-      padding-inline: 4px;
+      padding: 2px 22px 2px 6px;
+      background-position: right 6px center;
+      background-size: 10px 7px;
+      line-height: 1.3;
+    }
+    :host-context([dir='rtl']) .enum-select {
+      padding: 2px 6px 2px 22px;
+      background-position: left 6px center;
     }
     .level-bar {
       inline-size: var(--dense-bar-w, 48px);
@@ -489,6 +503,7 @@ export class DenseVariableRow {
   protected readonly pinLabel = computed(() =>
     this.pinned() ? unpinLabelText(this.item().info.name) : pinLabelText(this.item().info.name),
   );
+  protected readonly nameSegments = computed(() => splitSignalName(this.item().info.name));
   protected readonly sliderAriaLabel = computed(() => sliderLabelText(this.item().info.name));
   protected readonly badgeTitle = computed(() => roleLabel(this.item().info));
   protected readonly nameTitle = computed(() => {

@@ -8,10 +8,12 @@ import {
   linkedSignal,
   viewChild,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatListModule } from '@angular/material/list';
 import { MatMenuModule } from '@angular/material/menu';
-import { MatSidenav, MatSidenavModule } from '@angular/material/sidenav';
-import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { MatSidenav, MatSidenavContent, MatSidenavModule } from '@angular/material/sidenav';
+import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { filter } from 'rxjs';
 import { ControlBar } from './control-bar';
 import { LanguageCode } from './core/i18n/language';
 import { LanguageChoice } from './core/i18n/language-choice';
@@ -46,8 +48,10 @@ export class App {
   protected readonly widthClass = inject(Layout).widthClass;
   private readonly language = inject(LanguageChoice);
   protected readonly theme = inject(ThemeChoice);
+  private readonly router = inject(Router);
 
   private readonly drawer = viewChild.required(MatSidenav, { read: ElementRef });
+  private readonly sidenavContent = viewChild(MatSidenavContent, { read: ElementRef });
   private readonly toggle = viewChild('navToggle', { read: ElementRef<HTMLElement> });
   private readonly languageButton = viewChild.required('languageButton', {
     read: ElementRef<HTMLElement>,
@@ -85,6 +89,22 @@ export class App {
       afterNextRender(() => this.languageButton().nativeElement.focus());
     }
     this.language.keep('shell', () => 'language', inject(DestroyRef));
+
+    let previousPath: string | null = null;
+    this.router.events
+      .pipe(
+        filter((event): event is NavigationEnd => event instanceof NavigationEnd),
+        takeUntilDestroyed(),
+      )
+      .subscribe((event) => {
+        const parsed = this.router.parseUrl(event.urlAfterRedirects);
+        const nextPath = event.urlAfterRedirects.split(/[?#]/)[0];
+        if (parsed.fragment === null && previousPath !== null && nextPath !== previousPath) {
+          const content = this.sidenavContent()?.nativeElement as HTMLElement | undefined;
+          if (content) content.scrollTop = 0;
+        }
+        previousPath = nextPath;
+      });
   }
 
   protected toggleTheme(): void {

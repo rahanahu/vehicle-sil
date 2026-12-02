@@ -166,10 +166,11 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 4px 10px;
+      min-block-size: 28px;
+      padding: 3px 10px;
       border: 1px solid var(--pw-border);
       border-radius: 999px;
-      background: var(--pw-surface);
+      background: var(--pw-surface-2);
       color: var(--pw-text-muted);
       font-size: 0.78rem;
       font-weight: 600;

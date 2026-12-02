@@ -15,7 +15,13 @@ import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectChange, MatSelectModule } from '@angular/material/select';
-import { ActionError, CheckResult, Finding, errorMessage } from '@vehicle-sil/gui-client';
+import {
+  ActionError,
+  CheckResult,
+  Finding,
+  errorMessage,
+  severityRank,
+} from '@vehicle-sil/gui-client';
 import { AuthToken } from '../core/auth/auth-token';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { RunCommands } from '../core/session/run-commands';
@@ -362,13 +368,16 @@ export class DesignPage {
     return list;
   }
 
-  /** 行の所見の code（participant か network で結ぶ）。 */
-  protected codesOf(by: { participant?: string; network?: string }): string[] {
+  /** 行の所見の code と重要度ランク（participant か network で結ぶ）。 */
+  protected codesOf(by: {
+    participant?: string;
+    network?: string;
+  }): { code: string; rank: number }[] {
     return this.findings()
       .filter((f) =>
         by.participant !== undefined ? f.participant === by.participant : f.network === by.network,
       )
-      .map((f) => f.code);
+      .map((f) => ({ code: f.code, rank: severityRank(f.severity) }));
   }
 
   /**

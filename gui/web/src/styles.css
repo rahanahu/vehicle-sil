@@ -45,14 +45,249 @@ mat-sidenav-container.mat-drawer-container {
 
 mat-card.mat-mdc-card-outlined {
   background: var(--mat-sys-surface);
-  border-color: var(--mat-sys-outline-variant);
+  border-color: var(--pw-border);
   border-radius: var(--mat-sys-corner-medium);
   box-shadow: var(--mat-sys-level1);
+}
+
+.mat-mdc-card-header {
+  padding: 12px 14px 0;
+}
+
+.mat-mdc-card-content {
+  padding: 0 14px;
+}
+
+.mat-mdc-card-content:first-child {
+  padding-top: 12px;
+}
+
+.mat-mdc-card-content:last-child {
+  padding-bottom: 12px;
+}
+
+.mat-mdc-card-actions {
+  min-height: 40px;
+  padding: 6px 14px 10px;
+  gap: 8px;
+}
+
+.mat-mdc-card-title h2,
+.mat-mdc-card-title h3 {
+  font: inherit;
+  margin: 0;
+}
+
+/* Crisp workbench buttons */
+.mat-mdc-button-base.mdc-button {
+  min-width: 48px;
+  letter-spacing: 0.01em;
+}
+
+.mat-mdc-outlined-button:not(:disabled) {
+  background-color: var(--pw-surface);
+}
+
+button.mat-mdc-button-base:focus-visible,
+a.mat-mdc-button-base:focus-visible {
+  outline: 2px solid var(--pw-accent);
+  outline-offset: 2px;
+}
+
+/* Segmented button-toggle groups matching Tier 2 header controls */
+.mat-button-toggle-group-appearance-standard {
+  border-color: var(--pw-border);
+}
+
+.mat-button-toggle-appearance-standard .mat-button-toggle-label-content {
+  padding: 0 10px;
+}
+
+/* Compact workbench slide toggles */
+.mat-mdc-slide-toggle .mdc-switch__track {
+  box-sizing: border-box;
+}
+
+.mat-mdc-slide-toggle .mdc-switch + .mdc-label {
+  padding-inline-start: 8px;
+}
+
+/* Sleek 1px-bordered form fields replacing 56px filled slabs */
+.mat-mdc-form-field.mat-form-field-appearance-fill
+  .mat-mdc-text-field-wrapper.mdc-text-field--filled {
+  height: auto;
+  min-height: var(--mat-form-field-container-height, 38px);
+  padding-inline: 10px;
+  border: 1px solid var(--pw-border);
+  border-radius: 6px;
+  background-color: var(--pw-surface-2);
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease;
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill
+  .mdc-text-field--filled.mdc-text-field--no-label {
+  --mat-form-field-container-height: 32px;
+  --mat-form-field-container-vertical-padding: 5px;
+  min-height: 32px;
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill .mdc-line-ripple,
+.mat-mdc-form-field.mat-form-field-appearance-fill .mat-mdc-form-field-focus-overlay {
+  display: none;
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill:not(.mat-form-field-disabled):not(.mat-focused)
+  .mdc-text-field--filled:hover {
+  border-color: var(--pw-text-muted);
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill.mat-focused .mdc-text-field--filled {
+  border-color: var(--pw-accent);
+  box-shadow: 0 0 0 1px var(--pw-accent);
+  background-color: var(--pw-control-bg);
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill.mat-form-field-invalid:not(
+    .mat-form-field-disabled
+  )
+  .mdc-text-field--filled {
+  border-color: var(--pw-error);
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill.mat-form-field-invalid.mat-focused:not(
+    .mat-form-field-disabled
+  )
+  .mdc-text-field--filled {
+  box-shadow: 0 0 0 1px var(--pw-error);
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill.mat-form-field-disabled .mdc-text-field--filled {
+  border-color: var(--pw-border-subtle);
+  background-color: var(--pw-surface-subtle);
+  opacity: 0.72;
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill .mdc-text-field--filled .mdc-floating-label {
+  left: 10px;
+  right: auto;
+}
+
+[dir='rtl']
+  .mat-mdc-form-field.mat-form-field-appearance-fill
+  .mdc-text-field--filled
+  .mdc-floating-label {
+  left: auto;
+  right: 10px;
+}
+
+.mat-mdc-form-field.mat-form-field-appearance-fill
+  .mdc-text-field--filled
+  .mdc-floating-label--float-above {
+  transform: translateY(-16.5px) scale(0.75);
+}
+
+.mat-mdc-form-field .mat-mdc-form-field-subscript-wrapper .mat-mdc-form-field-hint-wrapper,
+.mat-mdc-form-field .mat-mdc-form-field-subscript-wrapper .mat-mdc-form-field-error-wrapper {
+  padding: 2px 4px 0;
+}
+
+/* Crisp select dropdowns, menus, and dialogs */
+div.mat-mdc-select-panel {
+  border: 1px solid var(--pw-border);
+  border-radius: 6px;
+  padding: 4px 0;
+  box-shadow: var(--pw-shadow-sm);
+}
+
+.mat-mdc-option {
+  min-height: 36px;
+  font-size: 0.84375rem;
+}
+
+.mat-mdc-menu-panel {
+  border: 1px solid var(--pw-border);
+  box-shadow: var(--pw-shadow-sm);
+}
+
+.mat-mdc-dialog-surface {
+  border: 1px solid var(--pw-border);
+}
+
+/* Cohesive native <select> styling matching mat-select and Precision Workbench inputs */
+:where(select) {
+  appearance: none;
+  box-sizing: border-box;
+  min-block-size: 36px;
+  max-inline-size: 100%;
+  padding: 6px 28px 6px 10px;
+  border: 1px solid var(--pw-border);
+  border-radius: 6px;
+  background-color: var(--pw-surface-2);
+  background-image: var(--pw-select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 8px;
+  color: var(--pw-text);
+  font: inherit;
+  font-size: 0.84375rem;
+  line-height: 1.25rem;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease;
+}
+
+[dir='rtl'] :where(select) {
+  padding: 6px 10px 6px 28px;
+  background-position: left 10px center;
+}
+
+:where(select):hover:not(:disabled) {
+  border-color: var(--pw-text-muted);
+}
+
+:where(select):focus-visible {
+  outline: none;
+  border-color: var(--pw-accent);
+  box-shadow: 0 0 0 1px var(--pw-accent);
+  background-color: var(--pw-control-bg);
+}
+
+:where(select):disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+  border-color: var(--pw-border-subtle);
+}
+
+:where(select option) {
+  background-color: var(--pw-surface);
+  color: var(--pw-text);
 }
 
 .pw-mono {
   font-family: var(--app-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 12px;
+    height: 12px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--pw-scrollbar-thumb);
+    border-radius: 5px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--pw-scrollbar-track);
+    border-radius: 5px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
