@@ -39,7 +39,7 @@ async function runFailingScenario(page: Page): Promise<string> {
   await inSync(page);
   await page.getByRole('combobox', { name: '構成ファイル' }).click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
+  await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
   await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText(FAILS);

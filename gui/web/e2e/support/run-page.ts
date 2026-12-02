@@ -56,7 +56,7 @@ export function startButton(page: Page) {
   return page.getByTestId('start');
 }
 
-/** 状態の帯の停止のボタン（停止 / 止めています）。開始とは別の要素で、いつも開始の後ろにある。 */
+/** 状態の帯の停止のボタン。開始とは別の要素で、いつも開始の後ろにある。 */
 export function stopButton(page: Page) {
   return page.getByTestId('stop');
 }

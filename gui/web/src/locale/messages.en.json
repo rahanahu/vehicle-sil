@@ -578,6 +578,10 @@
       "source": "シミュレーション制御",
       "target": "Simulation controls"
     },
+    "headerFreeRun": {
+      "source": "フリーラン",
+      "target": "FreeRun"
+    },
     "headerHandoverSpeedWarn": {
       "source": "最速のまま",
       "target": "Still at Max"
@@ -614,13 +618,13 @@
       "source": "開始",
       "target": "Start"
     },
-    "headerScenarioFreeRun": {
-      "source": "フリーラン",
-      "target": "FreeRun"
+    "headerFreeRunActiveTitle": {
+      "source": "フリーラン上書き中（シナリオを使わず開始します）",
+      "target": "FreeRun override active (starts without scenario)"
     },
-    "headerScenarioModeAria": {
-      "source": "実行モード・シナリオ",
-      "target": "Run mode / scenario"
+    "headerFreeRunIdleTitle": {
+      "source": "シナリオを一時的に外してフリーランで開始",
+      "target": "Override scenario selection and start in FreeRun"
     },
     "headerTransportGroup": {
       "source": "シミュレーション操作",
@@ -646,6 +650,10 @@
       "source": "停止",
       "target": "Stop"
     },
+    "4251342305086603066": {
+      "source": "止めています…",
+      "target": "Stopping…"
+    },
     "headerHandoverSpeed1xAria": {
       "source": "目標速度を 1x に変更",
       "target": "Switch target speed to 1x"
@@ -657,10 +665,6 @@
     "5274138083243608815": {
       "source": "実行の画面で構成ファイルを選んでください。",
       "target": "Choose a configuration file on the Run page."
-    },
-    "4251342305086603066": {
-      "source": "止めています…",
-      "target": "Stopping…"
     },
     "5355857844268745846": {
       "source": "ステップ送りの量は {$min} から {$max} までの整数（ミリ秒）にしてください。",

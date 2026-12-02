@@ -1094,64 +1094,66 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(page.recordAfterFailMs()).toBe('500');
   });
 
-  it('syncs FreeRun / scenario selection bidirectionally between RunPage and Tier 2 header-scenario', async () => {
+  it('allows Tier 2 header-freerun override to unblock scenario errors and start FreeRun without altering RunPage selection', async () => {
     const fixture = await openWithFiles();
     (await checkRequest()).flush(response('check-passed'));
     await settle();
 
     const scenariosList = (response('scenarios') as { scenarios: { path: string }[] }).scenarios;
     const firstScenario = scenariosList[0].path;
-    const secondScenario = scenariosList[1].path;
     const page = harness.runPage<{
       scenarioChoice: () => string | null;
       selectScenario: (s: string | null) => void;
     }>(fixture);
-    const headerSelect = (fixture.nativeElement as HTMLElement).querySelector(
-      '[data-testid="header-scenario"]',
-    ) as HTMLSelectElement;
+    const host = fixture.nativeElement as HTMLElement;
+    const freeRunBtn = button(fixture, 'header-freerun');
 
-    expect(headerSelect).not.toBeNull();
-    expect([...headerSelect.options].map((o) => o.value)).toEqual([
-      '',
-      ...scenariosList.map((s) => s.path),
-    ]);
-    expect(headerSelect.value).toBe('');
-
-    // Selecting scenario from header-scenario updates RunPage and launch intent
-    headerSelect.value = firstScenario;
-    headerSelect.dispatchEvent(new Event('change'));
+    // Select a scenario and enter an invalid parameter value (Start is blocked on /)
+    const baseCheck = response('check-passed') as { check: Record<string, unknown> };
+    page.selectScenario(firstScenario);
+    TestBed.tick();
+    (await checkRequest()).flush({
+      check: {
+        ...baseCheck.check,
+        result: 'passed',
+        errors: 0,
+        scenario: {
+          file: firstScenario,
+          name: 'fails',
+          case: null,
+          cases: [],
+          steps: 0,
+          params: [{ name: 'throttle', value: 50, from: 'scenario' }],
+          param_meta: [{ name: 'throttle', type: 'integer' }],
+        },
+      },
+    });
+    await settle();
+    const thrInput = host.querySelector<HTMLInputElement>('[data-testid="param-input-throttle"]')!;
+    thrInput.value = 'abc';
+    thrInput.dispatchEvent(new Event('input'));
     TestBed.tick();
     expect(page.scenarioChoice()).toBe(firstScenario);
-    expect(pageIntent.get()).toMatchObject({ scenario: firstScenario });
-    const firstCheck = await checkRequest();
-    expect(firstCheck.request.body).toMatchObject({ scenario: firstScenario });
-    firstCheck.flush(response('check-passed'));
-    await settle();
+    expect(disabled(button(fixture, 'start'))).toBe(true);
 
-    // Selecting another scenario in RunPage updates header-scenario
-    page.selectScenario(secondScenario);
+    // Enable Tier 2 FreeRun override -> RunPage keeps its saved scenario, but Start unblocks and strips scenario fields
+    freeRunBtn.click();
     TestBed.tick();
-    expect(headerSelect.value).toBe(secondScenario);
-    const secondCheck = await checkRequest();
-    expect(secondCheck.request.body).toMatchObject({ scenario: secondScenario });
-    secondCheck.flush(response('check-passed'));
-    await settle();
-
-    // Switching back to FreeRun in header-scenario clears RunPage scenario and omits it from check/run
-    headerSelect.value = '';
-    headerSelect.dispatchEvent(new Event('change'));
-    TestBed.tick();
-    expect(page.scenarioChoice()).toBeNull();
-    expect(pageIntent.get().scenario).toBeUndefined();
-    const freeRunCheck = await checkRequest();
-    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
-    freeRunCheck.flush(response('check-passed'));
-    await settle();
-
     await advance(1);
     await settle();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+
     button(fixture, 'start').click();
     const runReq = harness.http.expectOne('api/run');
     expect((runReq.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['case']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['after_scenario']).toBeUndefined();
+    expect(host.querySelector('[data-testid="header-freerun"]')?.getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(page.scenarioChoice()).toBe(firstScenario);
   });
 });

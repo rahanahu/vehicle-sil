@@ -103,7 +103,8 @@ test('the dialog to stop without waiting is in English', async ({ page }) => {
   await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await press(stopButton(page));
-  await expect(stopButton(page)).toHaveText(/Stopping…/);
+  await expect(stopButton(page)).toHaveText(/Stop/);
+  await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   const force = page.getByTestId('force-stop');
   await expect(force).toHaveText(/Stop without waiting…/);
   await press(force);

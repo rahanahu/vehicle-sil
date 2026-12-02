@@ -13,13 +13,8 @@ import {
 import { App } from './app';
 import { ControlBar } from './control-bar';
 import { Layout, WidthClass } from './core/layout/layout';
-import {
-  RunCommands,
-  ScenarioOptionsState,
-  applyScenarioDraftToIntent,
-} from './core/session/run-commands';
+import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
-import { ServerInfo } from './core/session/server-info';
 import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
 import { ACTION_GUARD } from './run/run-outcome';
@@ -656,12 +651,11 @@ describe('App', () => {
   });
 });
 
-describe('ControlBar header scenario selector off /', () => {
-  it('loads scenarios via ServerInfo once, updates launch intent for FreeRun/scenario, and avoids duplicate loads', async () => {
-    const scenarioOptions = signal<ScenarioOptionsState | null>(null);
-    const draftScenario = signal<string | null | undefined>(undefined);
+describe('ControlBar FreeRun toggle and fixed Stop label', () => {
+  it('toggles FreeRun override to strip scenario fields on Start, disables while running, and keeps Stop label fixed', async () => {
+    const freeRunOverride = signal(false);
     const draftSpeed = signal<number | 'max' | undefined>(undefined);
-    const runPageActive = signal(false);
+    const stopInProgressReason = signal<{ code: string; message: string } | null>(null);
     const status = signal<FrontStatus>({
       link: 'online',
       run: 'none',
@@ -671,7 +665,6 @@ describe('ControlBar header scenario selector off /', () => {
     });
     const session = signal<SessionView | null>(null);
     const startCalls: { intent: Record<string, unknown>; file: string }[] = [];
-    const scenarioFetches: string[] = [];
     const ok = { ok: true, reason: null, caution: null };
     const no = { ok: false, reason: null, caution: null };
 
@@ -680,28 +673,6 @@ describe('ControlBar header scenario selector off /', () => {
       providers: [
         { provide: ACTION_GUARD, useValue: 0 },
         { provide: ServerConnection, useValue: { connectionState: signal('open'), session } },
-        {
-          provide: ServerInfo,
-          useValue: {
-            app: {
-              hasValue: () => true,
-              value: () => ({ initial_file: 'sim.yaml', limits: null }),
-            },
-            scenarios: (file: string) => {
-              scenarioFetches.push(file);
-              return Promise.resolve({
-                file,
-                directory: 'scenarios',
-                found: true,
-                truncated: false,
-                scenarios: [
-                  { path: 'scenarios/a.yaml', name: 'a.yaml', title: 'Alpha' },
-                  { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
-                ],
-              });
-            },
-          },
-        },
         {
           provide: SimulationTime,
           useValue: {
@@ -720,7 +691,7 @@ describe('ControlBar header scenario selector off /', () => {
               resume: no,
               step: { ...no, min_ms: 1, max_ms: 60000 },
               speed: { ...no, min: 0.1, max: 10, fastest: true },
-              stop: no,
+              stop: { ok: false, reason: stopInProgressReason(), caution: null },
             }),
           },
         },
@@ -729,34 +700,35 @@ describe('ControlBar header scenario selector off /', () => {
           useValue: {
             status,
             starting: signal(false),
+            stopping: signal<'stop' | 'force' | null>(null),
             controls: () => ({
               start: ok,
               pause: no,
               resume: no,
               step: { ...no, min_ms: 1, max_ms: 60000 },
               speed: { ...no, min: 0.1, max: 10, fastest: true },
-              stop: no,
+              stop: { ok: false, reason: stopInProgressReason(), caution: null },
             }),
             launchDraft: signal({
               file: 'sim.yaml',
               intent: {
+                variant: 'fast',
+                disable: ['Logger'],
                 scenario: 'scenarios/a.yaml',
                 case: 'fast',
                 params: { limit: 10 },
                 after_scenario: 'pause',
+                record_after_fail_ms: 500,
               },
               pageBlocked: false,
               onRunPage: false,
             }),
             draftSpeed,
             setDraftSpeed: (s: number | 'max' | undefined) => draftSpeed.set(s),
-            scenarioOptions,
-            setScenarioOptions: (opts: ScenarioOptionsState | null) => scenarioOptions.set(opts),
-            draftScenario,
-            setDraftScenario: (s: string | null | undefined) => draftScenario.set(s),
-            runPageActive,
+            freeRunOverride,
+            toggleFreeRunOverride: () => freeRunOverride.update((value) => !value),
             start: (intent: Record<string, unknown>, file: string) => {
-              const effective = applyScenarioDraftToIntent(intent, draftScenario());
+              const effective = freeRunOverride() ? withoutScenarioFields(intent) : intent;
               startCalls.push({ intent: effective as Record<string, unknown>, file });
             },
             stop: () => undefined,
@@ -768,38 +740,55 @@ describe('ControlBar header scenario selector off /', () => {
     const fixture = TestBed.createComponent(ControlBar);
     const element = fixture.nativeElement as HTMLElement;
     await fixture.whenStable();
-    await Promise.resolve();
-    await fixture.whenStable();
 
-    expect(scenarioFetches).toEqual(['sim.yaml']);
-    const select = element.querySelector('[data-testid="header-scenario"]') as HTMLSelectElement;
-    expect(select).not.toBeNull();
-    expect([...select.options].map((o) => o.value)).toEqual([
-      '',
-      'scenarios/a.yaml',
-      'scenarios/b.yaml',
-    ]);
-    expect(select.value).toBe('scenarios/a.yaml');
+    const freeRunBtn = element.querySelector('[data-testid="header-freerun"]') as HTMLButtonElement;
+    const stopBtn = element.querySelector('[data-testid="stop"]') as HTMLButtonElement;
+    const startBtn = element.querySelector('[data-testid="start"]') as HTMLButtonElement;
 
-    // Switch to FreeRun from Tier 2 header -> strips scenario fields on start and keeps draftScenario=null
-    select.value = '';
-    select.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
-    expect(draftScenario()).toBeNull();
-    (element.querySelector('[data-testid="start"]') as HTMLButtonElement).click();
-    expect(startCalls[0]).toEqual({ file: 'sim.yaml', intent: {} });
-    expect(draftScenario()).toBeNull();
-    expect(scenarioFetches).toEqual(['sim.yaml']);
+    expect(freeRunBtn).not.toBeNull();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(false);
 
-    // Switch to second scenario -> sets new scenario without stale case/params
-    select.value = 'scenarios/b.yaml';
-    select.dispatchEvent(new Event('change'));
+    // Toggle FreeRun ON -> Start sends variant/disable without scenario-only fields
+    freeRunBtn.click();
     await fixture.whenStable();
-    expect(draftScenario()).toBe('scenarios/b.yaml');
-    (element.querySelector('[data-testid="start"]') as HTMLButtonElement).click();
+    expect(freeRunOverride()).toBe(true);
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    startBtn.click();
+    expect(startCalls[0]).toEqual({
+      file: 'sim.yaml',
+      intent: { variant: 'fast', disable: ['Logger'] },
+    });
+
+    // While running / stopping: header-freerun is disabled, Stop button label stays fixed 停止
+    status.set({ link: 'online', run: 'stopping', file: 'sim.yaml', result: null, problem: null });
+    stopInProgressReason.set({ code: 'already-stopping', message: 'already stopping' });
+    await fixture.whenStable();
+    expect(freeRunBtn.disabled).toBe(true);
+    expect(stopBtn.textContent).toContain('停止');
+    expect(stopBtn.textContent).not.toContain('止めています');
+    expect(stopBtn.getAttribute('title')).toBe('止めるよう頼みました。');
+
+    // Toggle FreeRun OFF once idle again -> scenario intent is sent intact
+    stopInProgressReason.set(null);
+    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    await fixture.whenStable();
+    expect(freeRunBtn.disabled).toBe(false);
+    freeRunBtn.click();
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    startBtn.click();
     expect(startCalls[1]).toEqual({
       file: 'sim.yaml',
-      intent: { scenario: 'scenarios/b.yaml', after_scenario: 'pause' },
+      intent: {
+        variant: 'fast',
+        disable: ['Logger'],
+        scenario: 'scenarios/a.yaml',
+        case: 'fast',
+        params: { limit: 10 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 500,
+      },
     });
   });
 });

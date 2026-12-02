@@ -126,6 +126,7 @@ export interface BlockedByInput {
   checkIsLoading: boolean;
   checkError: unknown;
   shownCheck: CheckResult | null;
+  ignoreScenarioGuidance?: boolean;
 }
 
 /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
@@ -160,9 +161,10 @@ export function blockedByReasons(input: BlockedByInput): string[] {
   if (!check) return [$localize`照合の結果を待っています。`];
   const guidance = checkSelectionGuidance(check);
   if (guidance === 'variant') return [$localize`バリアントを選んでください。`];
-  if (guidance === 'case') return [$localize`シナリオのケースを選んでください。`];
+  if (!input.ignoreScenarioGuidance && guidance === 'case')
+    return [$localize`シナリオのケースを選んでください。`];
   if (check.result !== 'passed') {
-    const missing = check.scenario?.missing_params;
+    const missing = input.ignoreScenarioGuidance ? undefined : check.scenario?.missing_params;
     if (missing && missing.length > 0) {
       return [
         $localize`未指定の必須パラメータ（${missing.join(', ')}:names:）を入力してください。`,

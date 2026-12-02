@@ -150,11 +150,13 @@ describe('RunSession', () => {
     expect(run.failure()).toBeNull();
   });
 
-  it('applies and preserves FreeRun draftScenario (null) on start', () => {
-    run.setDraftScenario(null);
+  it('strips scenario fields when freeRunOverride is enabled and preserves it across start', () => {
+    run.toggleFreeRunOverride();
+    expect(run.freeRunOverride()).toBe(true);
     run.start(
       {
         disable: ['B'],
+        variant: 'small',
         scenario: 'scenarios/a.yaml',
         case: 'c1',
         params: { k: 1 },
@@ -167,34 +169,14 @@ describe('RunSession', () => {
     expect(freeReq.request.body).toEqual({
       file: 'a.yaml',
       disable: ['B'],
+      variant: 'small',
     });
-    expect(run.draftScenario()).toBeNull();
+    expect(run.freeRunOverride()).toBe(true);
     freeReq.flush(examples.get('run')?.response as object);
   });
 
-  it('switches scenario via draftScenario and clears stale scenario fields while preserving draftScenario', () => {
-    run.setDraftScenario('scenarios/b.yaml');
-    run.start(
-      {
-        scenario: 'scenarios/a.yaml',
-        case: 'c1',
-        params: { k: 1 },
-        start_paused: true,
-      },
-      'a.yaml',
-    );
-    const scenReq = http.expectOne('api/run');
-    expect(scenReq.request.body).toEqual({
-      file: 'a.yaml',
-      disable: [],
-      scenario: 'scenarios/b.yaml',
-    });
-    expect(run.draftScenario()).toBe('scenarios/b.yaml');
-    scenReq.flush(examples.get('run')?.response as object);
-  });
-
-  it('leaves scenario fields untouched when preserveScenario is set', () => {
-    run.setDraftScenario('scenarios/b.yaml');
+  it('leaves scenario fields untouched when preserveScenario is set even with freeRunOverride on', () => {
+    run.setFreeRunOverride(true);
     run.start(
       {
         scenario: 'scenarios/a.yaml',

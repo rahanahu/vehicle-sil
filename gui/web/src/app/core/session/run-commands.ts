@@ -5,42 +5,20 @@ import {
   Intent,
   OperationName,
   RunTarget,
-  ScenarioFile,
   Speed,
 } from '@vehicle-sil/gui-client';
 
 export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
 
-/** Scenario list loaded for a specific configuration file, shared between RunPage and ControlBar. */
-export interface ScenarioOptionsState {
-  readonly file: string;
-  readonly scenarios: readonly ScenarioFile[];
-}
-
-/**
- * Applies the Tier 2 FreeRun / Scenario draft selection (`undefined` = defer to base intent,
- * `null` = FreeRun, `string` = scenario path) to a launch intent.
- */
-export function applyScenarioDraftToIntent(
-  intent: Intent,
-  draftScenario: string | null | undefined,
-): Intent {
-  if (draftScenario === undefined) return intent;
-  if (draftScenario === null) {
-    const next: Intent = { ...intent };
-    delete next.scenario;
-    delete next.case;
-    delete next.params;
-    delete next.after_scenario;
-    delete next.record_after_fail_ms;
-    return next;
-  }
-  if (draftScenario === intent.scenario) return intent;
-  const next: Intent = { ...intent, scenario: draftScenario };
+/** Removes scenario-specific fields from an intent when Tier 2 FreeRun override is active. */
+export function withoutScenarioFields(intent: Intent): Intent {
+  const next: Intent = { ...intent };
+  delete next.scenario;
   delete next.case;
   delete next.params;
-  delete next.start_paused;
+  delete next.after_scenario;
+  delete next.record_after_fail_ms;
   return next;
 }
 
@@ -84,17 +62,9 @@ export class RunCommands {
   /** Target speed chosen in Tier 2 while idle (controls initial launch speed on and off /). */
   readonly draftSpeed = this.draftSpeedState.asReadonly();
 
-  private readonly scenarioOptionsState = signal<ScenarioOptionsState | null>(null);
-  /** Available scenarios for the active configuration file, shared across routes. */
-  readonly scenarioOptions = this.scenarioOptionsState.asReadonly();
-
-  private readonly draftScenarioState = signal<string | null | undefined>(undefined);
-  /** FreeRun (null) or scenario path chosen in Tier 2 or synced from RunPage; undefined defers to session/draft. */
-  readonly draftScenario = this.draftScenarioState.asReadonly();
-
-  private readonly runPageActiveState = signal(false);
-  /** True while RunPage is mounted and actively managing scenario fetching. */
-  readonly runPageActive = this.runPageActiveState.asReadonly();
+  private readonly freeRunOverrideState = signal(false);
+  /** Whether Tier 2 FreeRun override strips scenario fields on Start without altering / selection. */
+  readonly freeRunOverride = this.freeRunOverrideState.asReadonly();
 
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
   /**
@@ -123,8 +93,8 @@ export class RunCommands {
       draftSpeed !== undefined && intent.speed === undefined
         ? { ...intent, speed: draftSpeed }
         : intent;
-    if (!options.preserveScenario) {
-      effective = applyScenarioDraftToIntent(effective, this.draftScenarioState());
+    if (!options.preserveScenario && this.freeRunOverrideState()) {
+      effective = withoutScenarioFields(effective);
     }
     this.draftSpeedState.set(undefined);
     this.send('start', () => this.front.run.start(effective, { file }));
@@ -150,19 +120,14 @@ export class RunCommands {
     this.draftSpeedState.set(speed);
   }
 
-  /** Publish the available scenarios for a configuration file. */
-  setScenarioOptions(options: ScenarioOptionsState | null): void {
-    this.scenarioOptionsState.set(options);
+  /** Enable or disable Tier 2 FreeRun launch override. */
+  setFreeRunOverride(enabled: boolean): void {
+    this.freeRunOverrideState.set(enabled);
   }
 
-  /** Set the shared FreeRun (null) / scenario path selection, or undefined to defer to session/draft. */
-  setDraftScenario(scenario: string | null | undefined): void {
-    this.draftScenarioState.set(scenario);
-  }
-
-  /** Mark whether RunPage is mounted so ControlBar avoids duplicate scenario fetches. */
-  setRunPageActive(active: boolean): void {
-    this.runPageActiveState.set(active);
+  /** Toggle Tier 2 FreeRun launch override. */
+  toggleFreeRunOverride(): void {
+    this.freeRunOverrideState.update((value) => !value);
   }
 
   /** Clear transient page-level check/validation blocking when leaving the Run page. */

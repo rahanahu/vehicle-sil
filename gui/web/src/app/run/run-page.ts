@@ -291,18 +291,19 @@ export class RunPage {
     const effectiveVariant =
       this.variantChoice() ??
       (this.selected() === session.file ? (this.selectedCheck()?.variant ?? null) : null);
-    return (
+    const effectiveScenario = this.run.freeRunOverride() ? null : this.scenarioChoice();
+    const sameTarget =
       diffRunTarget(
         {
           file: this.selected(),
           variant: effectiveVariant,
-          scenario: this.scenarioChoice(),
-          case: this.caseChoice(),
-          params: this.paramOverrides(),
+          scenario: effectiveScenario,
+          case: effectiveScenario !== null ? this.caseChoice() : null,
+          params: effectiveScenario !== null ? this.paramOverrides() : {},
         },
         session,
-      ).length > 0
-    );
+      ).length > 0;
+    return sameTarget;
   });
   /** 前の実行で実際に動かした対象の短い表示（古い結果バナー用）。 */
   protected readonly sessionTargetText = computed(() => {
@@ -785,24 +786,26 @@ export class RunPage {
   });
 
   /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
-  protected readonly blockedBy = computed<string[]>(() =>
-    blockedByReasons({
+  protected readonly blockedBy = computed<string[]>(() => {
+    const freeRun = this.run.freeRunOverride();
+    return blockedByReasons({
       selected: this.selected(),
       speedInvalid: false,
-      pauseAfterScenario: this.pauseAfterScenario(),
+      pauseAfterScenario: freeRun ? false : this.pauseAfterScenario(),
       stopAtInvalid: this.stopAtInvalid(),
-      chosenScenario: this.chosenScenario(),
-      recordAfterFailInvalid: this.recordAfterFailInvalid(),
-      paramInvalid: this.paramInvalid(),
-      scenarioChoice: this.scenarioChoice(),
+      chosenScenario: freeRun ? null : this.chosenScenario(),
+      recordAfterFailInvalid: freeRun ? false : this.recordAfterFailInvalid(),
+      paramInvalid: freeRun ? false : this.paramInvalid(),
+      scenarioChoice: freeRun ? null : this.scenarioChoice(),
       scenariosError: this.scenarios.error(),
       scenariosHasValue: this.scenarios.hasValue(),
       scenariosIsLoading: this.scenarios.isLoading(),
       checkIsLoading: this.check.isLoading(),
       checkError: this.check.error(),
       shownCheck: this.shownCheck(),
-    }),
-  );
+      ignoreScenarioGuidance: freeRun,
+    });
+  });
 
   protected readonly connectionText = computed(() =>
     connectionBannerText({
@@ -922,7 +925,6 @@ export class RunPage {
   );
 
   constructor() {
-    this.run.setRunPageActive(true);
     this.route?.queryParamMap?.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
     });
@@ -1021,22 +1023,7 @@ export class RunPage {
         onRunPage: true,
       });
     });
-    effect(() => {
-      const file = this.selected();
-      if (file === null || !this.scenarios.hasValue() || this.running()) return;
-      this.run.setScenarioOptions({ file, scenarios: this.scenarios.value().scenarios });
-    });
-    effect(() => {
-      const draft = this.run.draftScenario();
-      if (draft === undefined || this.running()) return;
-      untracked(() => {
-        if (draft !== this.scenarioChoice()) {
-          this.applyScenarioChoice(draft);
-        }
-      });
-    });
     this.destroyRef.onDestroy(() => {
-      this.run.setRunPageActive(false);
       pageIntent.update(CLEARED_PAGE_INTENT);
       this.run.clearPageBlocking();
     });
@@ -1046,7 +1033,6 @@ export class RunPage {
     if (file !== this.selected()) {
       this.paramInvalid.set(false);
       this.run.setDraftSpeed(undefined);
-      this.run.setDraftScenario(undefined);
     }
     this.chosen.set(file);
   }
@@ -1065,11 +1051,6 @@ export class RunPage {
   }
 
   protected selectScenario(scenario: string | null): void {
-    this.applyScenarioChoice(scenario);
-    this.run.setDraftScenario(scenario);
-  }
-
-  private applyScenarioChoice(scenario: string | null): void {
     this.scenarioChoice.set(scenario);
     this.caseChoice.set(null);
     this.paramOverrides.set({});

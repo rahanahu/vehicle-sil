@@ -74,7 +74,7 @@ async function chooseScenario(page: Page, target: Target, scenario: string) {
   const checked = page.waitForResponse(
     (r) => r.url().endsWith('/api/check') && r.request().postDataJSON().scenario === scenario,
   );
-  await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
+  await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: scenario.split('/').pop(), exact: true }).click();
   await checked;
   await selectRunTab(page, 'diagnostics');
@@ -245,7 +245,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
 
   await page.getByRole('combobox', { name: '構成ファイル' }).click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
+  await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: 'throttle.yaml', exact: true }).click();
   await expect(page.getByTestId('after-scenario')).toBeVisible();
 

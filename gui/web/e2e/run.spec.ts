@@ -169,7 +169,7 @@ test('started paused: a step, resume, pause, a new speed, stop', async ({ page }
   await press(stopButton(page));
   await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
-  // 終わった後: 時間の進み方の要約。止めた後の停止のボタンは「止めています…」のままにしない
+  // 終わった後: 時間の進み方の要約。停止ボタンの表記は常に「停止」のまま
   await expect(result(page, session).getByTestId('timing')).toContainText('2 倍');
   await expect(result(page, session).getByTestId('timing')).toContainText('一時停止していた時間');
   await selectRunTab(page, 'diagnostics');
@@ -363,7 +363,8 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
   await stopButton(page).dblclick();
   // 2 回目のクリックより後に、サーバーが停止を受けた知らせが届いた
   await expect(page.getByTestId('outcome')).toContainText('participant が終わるのを待っています');
-  await expect(stopButton(page)).toHaveText(/止めています/);
+  await expect(stopButton(page)).toHaveText(/停止/);
+  await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   // 待たずに止めてはいない（サーバーの要約でも）
   expect(stops).toEqual([
     { endpoint: 'stop-session', body: { force: false, run_id: session, instance } },
@@ -726,8 +727,9 @@ test('a dropped connection is shown, joined again, and the log goes on without a
     run_id: session,
     instance,
   });
-  // 応答の要約から、止めるよう頼んだことがわかる
-  await expect(stopButton(page)).toHaveText(/止めています/);
+  // 応答の要約から、止めるよう頼んだことがわかり、停止ボタン表記は「停止」のまま押せない
+  await expect(stopButton(page)).toHaveText(/停止/);
+  await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   refuse = false;
   await expect(page.getByTestId('connection')).toHaveText('', { timeout: scaled(10_000) });
   await selectRunTab(page, 'overview');

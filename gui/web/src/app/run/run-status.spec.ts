@@ -462,14 +462,17 @@ describe('RunStatus', () => {
     await show(sessionViewFrom(summary(), summary({ stop: 'requested' })));
     stopButton().click();
     expect(host.stops).toBe(1);
-    expect(stopButton().textContent).toContain('止めています');
+    expect(stopButton().textContent).toContain('停止');
+    expect(stopButton().textContent).not.toContain('止めています');
+    expect(stopButton().getAttribute('title')).toMatch(/止めるよう頼みました|止めています/);
     expect(stopButton().getAttribute('aria-disabled')).toBe('true');
     expect(query('force-stop')).not.toBeNull();
   });
 
   it('does not say that it stops once the stopped run has ended', async () => {
     await show(sessionViewFrom(summary({ stop: 'requested' })));
-    expect(stopButton().textContent).toContain('止めています');
+    expect(stopButton().textContent).toContain('停止');
+    expect(stopButton().textContent).not.toContain('止めています');
     await show(
       sessionViewFrom(
         summary({
@@ -577,9 +580,10 @@ describe('RunStatus', () => {
     expect(query('sim-time')?.textContent).toContain('1.500');
   });
 
-  it('says only what it waits for while stopping (the button says that it stops)', async () => {
+  it('says only what it waits for while stopping (Stop label stays fixed)', async () => {
     await show(sessionViewFrom(summary({ stop: 'requested' })));
-    expect(stopButton().textContent).toContain('止めています');
+    expect(stopButton().textContent).toContain('停止');
+    expect(stopButton().textContent).not.toContain('止めています');
     expect(query('outcome')?.textContent).toContain('participant が終わるのを待っています');
     expect(query('outcome')?.textContent).not.toContain('止めています');
     await show(sessionViewFrom(summary({ stop: 'forced' })));
@@ -596,7 +600,8 @@ describe('RunStatus', () => {
     host.stopWhileStarting.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain('開始をやめます');
-    expect(stopButton().textContent).toContain('止めています');
+    expect(stopButton().textContent).toContain('停止');
+    expect(stopButton().getAttribute('title')).toMatch(/止めるよう頼みました|止めています/);
   });
 
   it('can stop a running launcher while the WebSocket is down, and says what it does not see', async () => {

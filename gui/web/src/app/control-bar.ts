@@ -1,9 +1,9 @@
-import { Component, DOCUMENT, computed, effect, inject } from '@angular/core';
+import { Component, DOCUMENT, computed, inject } from '@angular/core';
 import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { numberText } from './core/format/number-text';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands, applyScenarioDraftToIntent } from './core/session/run-commands';
+import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
@@ -50,24 +50,6 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
           data-testid="header-transport-group"
           [attr.aria-label]="transportLabel"
         >
-          <select
-            class="header-scenario-select f-sel"
-            data-testid="header-scenario"
-            [attr.aria-label]="scenarioModeLabel"
-            [attr.title]="headerScenarioTitle()"
-            [disabled]="scenarioSelectDisabled()"
-            (change)="onHeaderScenarioChange($event)"
-          >
-            <option value="" [selected]="selectedHeaderScenario() === ''">
-              {{ freeRunLabel }}
-            </option>
-            @for (entry of availableScenarios(); track entry.path) {
-              <option [value]="entry.path" [selected]="selectedHeaderScenario() === entry.path">
-                {{ entry.title ? entry.name + ' — ' + entry.title : entry.name }}
-              </option>
-            }
-          </select>
-
           <button
             type="button"
             class="exec-btn exec-primary"
@@ -89,11 +71,24 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             [attr.data-armed]="stopArmed()"
             [attr.aria-disabled]="stopArmed() ? null : 'true'"
             [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
-            [attr.title]="stopBlocked() ?? stopText()"
+            [attr.title]="stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel)"
             (click)="pressStop()"
           >
             <span class="btn-mark" aria-hidden="true">■</span>
-            <span>{{ stopText() }}</span>
+            <span>{{ stopLabel }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="transport-btn freerun-toggle"
+            data-testid="header-freerun"
+            [attr.aria-pressed]="runCommands.freeRunOverride?.() ?? false"
+            [disabled]="isRunActiveOrStarting()"
+            [attr.title]="freeRunTitle()"
+            (click)="runCommands.toggleFreeRunOverride?.()"
+          >
+            <span class="btn-mark" aria-hidden="true">◎</span>
+            <span class="freerun-label" i18n="@@headerFreeRun">フリーラン</span>
           </button>
 
           <button
@@ -338,8 +333,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     }
 
     .exec-btn:hover:not(:disabled):not([aria-disabled='true']),
-    .transport-btn:hover:not(:disabled):not([aria-disabled='true']),
-    .header-scenario-select:hover:not(:disabled) {
+    .transport-btn:hover:not(:disabled):not([aria-disabled='true']) {
       background-color: var(--pw-surface-muted);
     }
 
@@ -368,7 +362,6 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     .exec-btn[aria-disabled='true'],
     .transport-btn:disabled,
     .transport-btn[aria-disabled='true'],
-    .header-scenario-select:disabled,
     .speed-btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
@@ -376,7 +369,6 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
     .exec-btn:focus-visible,
     .transport-btn:focus-visible,
-    .header-scenario-select:focus-visible,
     .handover-speed-btn:focus-visible,
     .speed-btn:focus-visible,
     .status-pill:focus-visible {
@@ -384,31 +376,14 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       outline-offset: -2px;
     }
 
-    .header-scenario-select {
-      appearance: none;
-      block-size: 27px;
-      inline-size: 10rem;
-      max-inline-size: 10rem;
-      padding: 0 22px 0 8px;
-      border: 1px solid var(--pw-border);
-      border-radius: 6px;
-      background: var(--pw-surface-2) var(--pw-select-chevron) no-repeat right 7px center / 10px 7px;
-      color: var(--pw-text);
-      font: inherit;
-      font-size: 0.75rem;
-      font-weight: 600;
-      text-overflow: ellipsis;
-      cursor: pointer;
+    .freerun-toggle {
+      white-space: nowrap;
     }
 
-    .header-scenario-select option {
-      background: var(--pw-surface-2);
-      color: var(--pw-text);
-    }
-
-    [dir='rtl'] .header-scenario-select {
-      padding: 0 8px 0 22px;
-      background-position: left 7px center;
+    .freerun-toggle[aria-pressed='true'] {
+      background: var(--pw-accent-soft);
+      border-color: var(--pw-accent);
+      color: var(--pw-accent-ink);
     }
 
     .btn-mark,
@@ -695,6 +670,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
     @media (forced-colors: active) {
       .exec-primary:not([aria-disabled='true']),
+      .freerun-toggle[aria-pressed='true'],
       .speed-btn[aria-pressed='true'] {
         background: Highlight;
         color: HighlightText;
@@ -702,7 +678,6 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
       .status-pill,
       .status-tooltip,
-      .header-scenario-select,
       .exec-btn,
       .transport-btn,
       .handover-warn,
@@ -723,8 +698,8 @@ export class ControlBar {
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
   protected readonly startLabel = $localize`開始`;
-  protected readonly freeRunLabel = $localize`:@@headerScenarioFreeRun:フリーラン`;
-  protected readonly scenarioModeLabel = $localize`:@@headerScenarioModeAria:実行モード・シナリオ`;
+  private readonly freeRunActiveTitle = $localize`:@@headerFreeRunActiveTitle:フリーラン上書き中（シナリオを使わず開始します）`;
+  private readonly freeRunIdleTitle = $localize`:@@headerFreeRunIdleTitle:シナリオを一時的に外してフリーランで開始`;
   protected readonly targetSpeedLabel = $localize`目標速度`;
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
@@ -732,6 +707,7 @@ export class ControlBar {
   protected readonly stepLabel = $localize`:@@headerStep:ステップ`;
   protected readonly stepMsLabel = $localize`:@@headerStepMsLabel:ステップ送りの量（ms）`;
   protected readonly stopLabel = $localize`:@@headerStop:停止`;
+  protected readonly stoppingLabel = $localize`止めています…`;
   protected readonly switchTo1xLabel = $localize`:@@headerHandoverSpeed1xAria:目標速度を 1x に変更`;
 
   private readonly speedRange = computed(() => {
@@ -744,38 +720,6 @@ export class ControlBar {
     };
   });
 
-  private loadingScenariosFor: string | null = null;
-  private attemptedScenariosFor: string | null = null;
-
-  constructor() {
-    effect(() => {
-      const target = this.launchTarget();
-      const file = target.file;
-      if (this.attemptedScenariosFor !== file) this.attemptedScenariosFor = null;
-      if (!this.info || !file) return;
-      if (this.runCommands.scenarioOptions?.()?.file === file) {
-        this.attemptedScenariosFor = file;
-        return;
-      }
-      if (this.runCommands.runPageActive?.() || target.onRunPage) return;
-      if (this.loadingScenariosFor === file || this.attemptedScenariosFor === file) return;
-      this.loadingScenariosFor = file;
-      void this.info
-        .scenarios(file)
-        .then((list) => {
-          if (this.loadingScenariosFor === file) this.loadingScenariosFor = null;
-          this.attemptedScenariosFor = file;
-          if (this.launchTarget().file === file) {
-            this.runCommands.setScenarioOptions?.({ file, scenarios: list.scenarios });
-          }
-        })
-        .catch(() => {
-          if (this.loadingScenariosFor === file) this.loadingScenariosFor = null;
-          this.attemptedScenariosFor = file;
-        });
-    });
-  }
-
   private readonly launchTarget = computed(() => {
     const draft = this.runCommands.launchDraft?.() ?? null;
     const initialFile = this.info?.app.hasValue() ? this.info.app.value().initial_file : null;
@@ -787,18 +731,18 @@ export class ControlBar {
         ? { ...session.intent }
         : {};
     const draftSpeed = this.runCommands.draftSpeed?.();
-    let intent =
+    const rawIntent =
       draftSpeed !== undefined && baseIntent.speed === undefined
         ? { ...baseIntent, speed: draftSpeed }
         : baseIntent;
-    const draftScenario = this.runCommands.draftScenario?.();
-    intent = applyScenarioDraftToIntent(intent, draftScenario);
+    const freeRun = this.runCommands.freeRunOverride?.() ?? false;
+    const intent = freeRun ? withoutScenarioFields(rawIntent) : rawIntent;
     const sessionDiffersOffRunPage =
+      freeRun &&
       session !== null &&
       !isRunActive(session) &&
       this.runCommands.status().run !== 'starting' &&
-      draftScenario !== undefined &&
-      (session.file !== file || (session.scenario?.file ?? null) !== (intent.scenario ?? null));
+      session.scenario != null;
     return {
       file,
       intent,
@@ -810,29 +754,11 @@ export class ControlBar {
     };
   });
 
-  protected readonly availableScenarios = computed(() => {
-    const file = this.launchTarget().file;
-    const options = this.runCommands.scenarioOptions?.() ?? null;
-    return file !== null && options?.file === file ? options.scenarios : [];
-  });
-
-  protected readonly selectedHeaderScenario = computed(() => {
-    const chosen = this.launchTarget().intent.scenario ?? null;
-    if (!chosen) return '';
-    return this.availableScenarios().some((entry) => entry.path === chosen) ? chosen : '';
-  });
-
-  protected readonly scenarioSelectDisabled = computed(
-    () =>
-      this.launchTarget().file === null || this.timeButtonsShown() || this.runCommands.starting(),
+  protected readonly freeRunTitle = computed(() =>
+    (this.runCommands.freeRunOverride?.() ?? false)
+      ? this.freeRunActiveTitle
+      : this.freeRunIdleTitle,
   );
-
-  protected readonly headerScenarioTitle = computed(() => {
-    const selected = this.selectedHeaderScenario();
-    if (!selected) return this.freeRunLabel;
-    const entry = this.availableScenarios().find((item) => item.path === selected);
-    return entry?.title ? `${entry.name} — ${entry.title}` : (entry?.name ?? selected);
-  });
 
   protected readonly timeButtonsShown = computed(() => {
     if (this.runCommands.starting()) return true;
@@ -848,13 +774,17 @@ export class ControlBar {
     );
   });
 
+  protected readonly isRunActiveOrStarting = computed(
+    () => this.timeButtonsShown() || this.runCommands.starting(),
+  );
+
   private readonly stopRequestCount = computed(() =>
     stopRequestsOf(this.server.session(), this.runCommands.controls(), this.runCommands.starting()),
   );
 
   protected readonly stopInProgress = computed(
     () =>
-      (this.timeButtonsShown() || this.runCommands.starting()) &&
+      this.isRunActiveOrStarting() &&
       (this.stopRequestCount() >= 1 ||
         (this.runCommands.stopping?.() ?? null) !== null ||
         (this.runCommands.stopWhileStarting?.() ?? false)),
@@ -894,10 +824,6 @@ export class ControlBar {
     if (this.stopApplies()) return 'run-outcome';
     return this.launchTarget().onRunPage ? 'run-reason' : 'header-start-why';
   });
-
-  protected readonly stopText = computed(() =>
-    this.stopInProgress() ? $localize`止めています…` : this.stopLabel,
-  );
 
   protected readonly pauseWhy = computed(() => this.timeWhy('pause'));
   protected readonly resumeWhy = computed(() => this.timeWhy('resume'));
@@ -982,11 +908,6 @@ export class ControlBar {
     );
     if (failure) return failure;
     return controlLine(op, this.time.controls()[op]);
-  }
-
-  protected onHeaderScenarioChange(event: Event): void {
-    const value = (event.target as HTMLSelectElement).value;
-    this.runCommands.setDraftScenario?.(value === '' ? null : value);
   }
 
   protected pressStart(): void {

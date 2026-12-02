@@ -1,11 +1,6 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import { CheckResult, Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
-import {
-  DraftSpeed,
-  LaunchDraft,
-  RunCommands,
-  ScenarioOptionsState,
-} from '../core/session/run-commands';
+import { DraftSpeed, LaunchDraft, RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
 export type { StopAction } from '@vehicle-sil/gui-client';
@@ -113,24 +108,17 @@ export class RunSession {
     this.commands.setDraftSpeed(speed);
   }
 
-  /** Available scenarios for the active config file, shared with Tier 2 header. */
-  readonly scenarioOptions = this.commands.scenarioOptions;
-  /** Shared FreeRun / scenario selection from Tier 2 header or RunPage. */
-  readonly draftScenario = this.commands.draftScenario;
+  /** Whether Tier 2 FreeRun override strips scenario fields on Start. */
+  readonly freeRunOverride = this.commands.freeRunOverride;
 
-  /** Publish scenario list for the active configuration file. */
-  setScenarioOptions(options: ScenarioOptionsState | null): void {
-    this.commands.setScenarioOptions(options);
+  /** Enable or disable Tier 2 FreeRun launch override. */
+  setFreeRunOverride(enabled: boolean): void {
+    this.commands.setFreeRunOverride(enabled);
   }
 
-  /** Sync FreeRun (null) or scenario path selection with Tier 2 header. */
-  setDraftScenario(scenario: string | null | undefined): void {
-    this.commands.setDraftScenario(scenario);
-  }
-
-  /** Inform RunCommands whether RunPage is mounted. */
-  setRunPageActive(active: boolean): void {
-    this.commands.setRunPageActive(active);
+  /** Toggle Tier 2 FreeRun launch override. */
+  toggleFreeRunOverride(): void {
+    this.commands.toggleFreeRunOverride();
   }
 
   /** Clear transient Run-page validation blocking on route unmount. */
