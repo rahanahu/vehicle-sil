@@ -382,15 +382,28 @@ class RunManager:
             and (self._source is not None or self._no_library is None)
         )
         checked_stamp = self._configs.stamp(config.relative)
-        inspection = await self.runtime.inspect_config(
-            config.relative,
-            variant=req.variant,
-            disable=tuple(raw_disable),
-            enable=tuple(raw_enable),
-            manual=tuple(raw_manual),
-            want_control=want_control_hint,
-            need_metadata=need_metadata,
+        inspection = (
+            None
+            if self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint)
+            else self._configs.cached_inspection(
+                config.relative,
+                checked_stamp,
+                variant=req.variant,
+                disable=tuple(raw_disable),
+                enable=tuple(raw_enable),
+                manual=tuple(raw_manual),
+            )
         )
+        if inspection is None:
+            inspection = await self.runtime.inspect_config(
+                config.relative,
+                variant=req.variant,
+                disable=tuple(raw_disable),
+                enable=tuple(raw_enable),
+                manual=tuple(raw_manual),
+                want_control=want_control_hint,
+                need_metadata=need_metadata,
+            )
         known_participants = inspection.participants
         known_networks = inspection.networks
         checked_sha256 = inspection.file_sha256

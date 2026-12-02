@@ -769,3 +769,281 @@ def test_case_validation_and_root_relative_session_intent(tmp_path: Path) -> Non
             await configs.cleanup()
 
     asyncio.run(main())
+
+
+def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /api/check caches ConfigInspection for RunManager when no resident is reusable, and falls back safely."""
+    import os
+    from vehicle_sil_gui.config_service import MAX_NAMES_CACHED, file_sha256
+    from vehicle_sil_gui.runtime import ConfigInspection, HotDecision
+
+    root = _simple_root(tmp_path)
+    cfg = root / "simple.yaml"
+    alt = root / "alt.yaml"
+    alt.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
+    cold = root / "cold.yaml"
+    cold.write_text(
+        "vehicle_sil_simulation: 2\nregistry_uri: silkit://127.0.0.1:8500\n"
+        "participants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+
+    class SpyRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reusable = False
+            self.inspect_calls: list[dict] = []
+
+        def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
+            return self.reusable
+
+        async def inspect_config(
+            self,
+            config: str,
+            *,
+            variant: str | None = None,
+            disable: tuple[str, ...] = (),
+            enable: tuple[str, ...] = (),
+            manual: tuple[str, ...] = (),
+            want_control: bool = True,
+            need_metadata: bool = True,
+            allow_prepare_on_resident: bool = True,
+        ) -> ConfigInspection:
+            self.inspect_calls.append({
+                "config": config,
+                "variant": variant,
+                "disable": disable,
+                "enable": enable,
+                "manual": manual,
+                "want_control": want_control,
+                "need_metadata": need_metadata,
+            })
+            return ConfigInspection(
+                hot=HotDecision(True, None, None),
+                participants=["Engine"],
+                networks=["CAN1"],
+                file_sha256=file_sha256(root / config),
+                result="passed",
+            )
+
+    check_mode = {"status": "passed", "code": 0, "raise_exc": False, "bad_sha": False}
+
+    async def fake_check(
+        argv: list[str],
+        request: Path,
+        descriptions: Path | None = None,
+        text: bytes | None = None,
+    ) -> tuple[int, dict]:
+        if check_mode["raise_exc"]:
+            raise Refused(504, "check-timeout", "timed out")
+        rel = argv[-1]
+        res = default_check_result(rel)
+        res["networks"] = [{"name": "CAN1"}]
+        res["file_sha256"] = "f" * 64 if check_mode["bad_sha"] else file_sha256(root / rel)
+        if rel == "cold.yaml":
+            res["hot_eligibility"] = {
+                "eligible": False,
+                "reason": "fixed-registry",
+                "message": "configuration uses a fixed registry_uri",
+            }
+        if "--compare-commands" in argv:
+            res["commands"] = "same"
+        if text is None:
+            res["result"] = check_mode["status"]
+            return int(check_mode["code"]), res
+        return 0, res
+
+    async def main() -> None:
+        monkeypatch.delenv("VEHICLE_SIL_TRACE", raising=False)
+        launcher = FakeLauncher()
+        configs = ConfigService(root, launcher, check_runner=fake_check)
+        runtime = SpyRuntime()
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        ws = WsGateway(runs, auth=False)
+        runs.bind_hub(ws.hub, ws.wake_watches)
+
+        async def start_and_finish(payload: dict) -> None:
+            req = RunRequest.model_validate(payload)
+            await runs.start_run(req, payload)
+            await runtime.runs[-1].finish(returncode=0)
+
+        try:
+            # 1. Uncached start falls back to runtime.inspect_config().
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == 1
+
+            # 2. POST /api/check (even with extra run intent like speed/start_paused/record_events) caches inspection
+            #    so the following Start skips runtime.inspect_config() completely.
+            await configs.check({"file": "simple.yaml", "speed": 2, "start_paused": True, "record_events": True})
+            cached = configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml"))
+            assert cached is not None and cached.hot.hot is True and cached.participants == ["Engine"]
+            assert cached.networks == ["CAN1"]
+            # Defensive copy: mutating returned lists does not corrupt cached entry.
+            assert cached.participants is not None and cached.networks is not None
+            cached.participants.append("Mutated")
+            cached.networks.append("Mutated")
+            cached2 = configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml"))
+            assert cached2 is not None and cached2.participants == ["Engine"] and cached2.networks == ["CAN1"]
+
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == 1
+            assert runtime.runs[-1].spec.hot_decision == HotDecision(True, None, None)
+
+            # 3. Cold config (fixed-registry) is also reused without calling runtime.inspect_config().
+            await configs.check({"file": "cold.yaml"})
+            await start_and_finish({"file": "cold.yaml"})
+            assert len(runtime.inspect_calls) == 1
+            assert runtime.runs[-1].spec.hot_decision is not None
+            assert runtime.runs[-1].spec.hot_decision.hot is False
+            assert runtime.runs[-1].spec.hot_decision.reason == "fixed-registry"
+
+            # 4. Manual override cached and reused with pre_launch_hot_guard applied.
+            await configs.check({"file": "simple.yaml", "manual": ["Engine"]})
+            await start_and_finish({"file": "simple.yaml", "manual": ["Engine"]})
+            assert len(runtime.inspect_calls) == 1
+            assert runtime.runs[-1].spec.hot_decision is not None
+            assert runtime.runs[-1].spec.hot_decision.hot is False
+            assert runtime.runs[-1].spec.hot_decision.reason == "manual-participants"
+
+            # 5. Override mismatches (variant / disable / enable / manual) fall back to runtime.inspect_config().
+            for mismatched in (
+                {"file": "simple.yaml", "variant": "fast"},
+                {"file": "simple.yaml", "disable": ["Engine"]},
+                {"file": "simple.yaml", "enable": ["Engine"]},
+                {"file": "simple.yaml", "manual": ["Engine"], "variant": "fast"},
+            ):
+                before_calls = len(runtime.inspect_calls)
+                await start_and_finish(mismatched)
+                assert len(runtime.inspect_calls) == before_calls + 1, mismatched
+
+            # 6. Reusable resident present -> RunManager calls runtime.inspect_config() to run resident prepare.
+            runtime.reusable = True
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+            runtime.reusable = False
+
+            # 7. File modification (stamp change) falls back to runtime.inspect_config().
+            cfg.write_text(cfg.read_text(encoding="utf-8") + "# modified\n", encoding="utf-8")
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+
+            # 8. Same-stamp in-place content edit (preserving mtime_ns and size) is caught by file_sha256.
+            await configs.check({"file": "simple.yaml"})
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is not None
+            st_before = cfg.stat()
+            orig_text = cfg.read_text(encoding="utf-8")
+            same_len_text = orig_text.replace("modified", "MODIFIED")
+            assert len(same_len_text.encode("utf-8")) == len(orig_text.encode("utf-8"))
+            cfg.write_text(same_len_text, encoding="utf-8")
+            os.utime(cfg, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+
+            # 9. VEHICLE_SIL_TRACE environment change invalidates hit and falls back.
+            await configs.check({"file": "simple.yaml"})
+            monkeypatch.setenv("VEHICLE_SIL_TRACE", "1")
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+            await configs.check({"file": "simple.yaml"})
+            monkeypatch.delenv("VEHICLE_SIL_TRACE", raising=False)
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+
+            # 10. Launcher stamp change invalidates hit and falls back.
+            await configs.check({"file": "simple.yaml"})
+            launcher._stamp = (12345, 678)
+            before_calls = len(runtime.inspect_calls)
+            await start_and_finish({"file": "simple.yaml"})
+            assert len(runtime.inspect_calls) == before_calls + 1
+
+            # 11. Error/non-passed check responses and check exceptions invalidate prior cache and fall back.
+            for status, code in (("failed", 1), ("usage", 2), ("unreadable", 3)):
+                check_mode.update(status="passed", code=0, raise_exc=False, bad_sha=False)
+                await configs.check({"file": "simple.yaml"})
+                assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is not None
+                check_mode.update(status=status, code=code)
+                await configs.check({"file": "simple.yaml"})
+                assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+                before_calls = len(runtime.inspect_calls)
+                await start_and_finish({"file": "simple.yaml"})
+                assert len(runtime.inspect_calls) == before_calls + 1
+
+            check_mode.update(status="passed", code=0, raise_exc=False, bad_sha=False)
+            await configs.check({"file": "simple.yaml"})
+            check_mode["raise_exc"] = True
+            with pytest.raises(Refused):
+                await configs.check({"file": "simple.yaml"})
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+
+            check_mode.update(raise_exc=False, bad_sha=True)
+            await configs.check({"file": "simple.yaml"})
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+            check_mode["bad_sha"] = False
+
+            # 12. Unsaved text check does not populate inspection cache.
+            await configs.check({"file": "alt.yaml", "text": alt.read_text(encoding="utf-8") + "# unsaved\n"})
+            # Pre-populate descriptions first, then clear inspections and re-run text check: must not cache.
+            configs._inspections.clear()
+            await configs.check({"file": "alt.yaml", "text": alt.read_text(encoding="utf-8") + "# unsaved2\n"})
+            assert configs.cached_inspection("alt.yaml", configs.stamp("alt.yaml")) is None
+
+            # 13. Symlink retargeting and POST /api/config save invalidation (including symlink alias).
+            link = root / "link.yaml"
+            try:
+                link.symlink_to(cfg)
+            except OSError:
+                link = None
+            if link is not None:
+                await configs.check({"file": "link.yaml"})
+                assert configs.cached_inspection("link.yaml", configs.stamp("link.yaml")) is not None
+                # Retarget symlink to alt.yaml with matching mtime/size: resolved_path check catches it.
+                alt.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
+                st_cfg = cfg.stat()
+                os.utime(alt, ns=(st_cfg.st_atime_ns, st_cfg.st_mtime_ns))
+                link.unlink()
+                link.symlink_to(alt)
+                assert configs.cached_inspection("link.yaml", configs.stamp("link.yaml")) is None
+                # Re-point to cfg, cache both cfg and link, then save cfg -> both invalidated.
+                link.unlink()
+                link.symlink_to(cfg)
+                await configs.check({"file": "link.yaml"})
+                await configs.check({"file": "simple.yaml"})
+                got = await configs.get_config("simple.yaml")
+                await configs.save_config({
+                    "file": "simple.yaml",
+                    "text": got["text"] + "# saved\n",
+                    "stamp": got["stamp"],
+                })
+                assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+                assert configs.cached_inspection("link.yaml", configs.stamp("link.yaml")) is None
+            else:
+                await configs.check({"file": "simple.yaml"})
+                got = await configs.get_config("simple.yaml")
+                await configs.save_config({
+                    "file": "simple.yaml",
+                    "text": got["text"] + "# saved\n",
+                    "stamp": got["stamp"],
+                })
+                assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml")) is None
+
+            # 14. Inspection cache is bounded by MAX_NAMES_CACHED.
+            configs._inspections.clear()
+            for idx in range(MAX_NAMES_CACHED + 5):
+                await configs.check({"file": "simple.yaml", "variant": f"v{idx}"})
+            assert len(configs._inspections) == MAX_NAMES_CACHED
+            assert configs.cached_inspection("simple.yaml", configs.stamp("simple.yaml"), variant="v0") is None
+            assert configs.cached_inspection(
+                "simple.yaml", configs.stamp("simple.yaml"), variant=f"v{MAX_NAMES_CACHED + 4}",
+            ) is not None
+        finally:
+            await runs.shutdown_runtime()
+            await ws.shutdown()
+            await runs.cleanup_timelines()
+            await configs.cleanup()
+
+    asyncio.run(main())

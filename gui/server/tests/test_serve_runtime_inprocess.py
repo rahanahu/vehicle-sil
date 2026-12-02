@@ -497,6 +497,7 @@ async def _serve_gui(
     external_registry_uri: str | None = None,
     source=None,
     env: dict[str, str] | None = None,
+    check_runner=None,
 ):
     root = tmp_path / "cfg"
     root.mkdir(exist_ok=True)
@@ -533,7 +534,7 @@ async def _serve_gui(
         external_registry_uri=external_registry_uri,
         variables=variables,
         source=resolved_source,
-        check_runner=fake_check,
+        check_runner=check_runner or fake_check,
     ))
     test_server = TestServer(server.app(), host="127.0.0.1", port=port)
     await test_server.start_server()
@@ -2137,6 +2138,86 @@ def test_serve_runtime_forwards_external_registry_in_hot_and_cold_modes(tmp_path
             assert "--once" in argv_cold
             assert "--external-registry" in argv_cold and argv_cold[argv_cold.index("--external-registry") + 1] == ext_uri
             assert server.runs.runtime.active_pids() == []
+            await sock.close()
+
+    asyncio.run(run())
+
+
+def test_check_inspection_reuse_skips_file_only_check_and_keeps_resident_prepare(tmp_path: Path) -> None:
+    """POST /api/check warms ConfigService inspection cache so initial/switched Starts skip check --file-only,
+    while active resident Starts keep using serve prepare and stale/mismatched configs fall back cleanly."""
+    from vehicle_sil_gui.config_service import file_sha256
+
+    async def real_hash_check(
+        argv: list[str],
+        request: Path,
+        descriptions: Path | None = None,
+        text: bytes | None = None,
+    ) -> tuple[int, dict]:
+        rel = argv[-1]
+        res = default_check_result(rel)
+        cfg_path = tmp_path / "cfg" / rel
+        res["file_sha256"] = file_sha256(cfg_path)
+        if "--compare-commands" in argv:
+            res["commands"] = "same"
+        return 0, res
+
+    async def run() -> None:
+        async with _serve_gui(tmp_path, variables=False, check_runner=real_hash_check) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            # 1. POST /api/check -> initial Start on a.yaml (no resident yet): 0 check-file-only subprocesses!
+            st_chk1, _ = await c.post("api/check", {"file": "a.yaml", "speed": 1})
+            assert st_chk1 == 200
+            st_run1, _ = await c.post("api/run", {"file": "a.yaml"})
+            assert st_run1 == 200
+            await sock.until(is_ended)
+            entries1 = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            assert sum(1 for e in entries1 if e.get("cmd") == "check-file-only") == 0
+            assert rt.resident_starts == 1
+
+            # 2. Run 2 on already-running resident for a.yaml: uses serve prepare (still 0 check-file-only).
+            st_run2, _ = await c.post("api/run", {"file": "a.yaml"})
+            assert st_run2 == 200
+            await sock.until(is_ended)
+            entries2 = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            assert sum(1 for e in entries2 if e.get("cmd") == "check-file-only") == 0
+            assert sum(1 for e in entries2 if isinstance(e.get("cmd"), dict) and e["cmd"].get("command") == "prepare") == 1
+            assert rt.resident_starts == 1
+
+            # 3. Config switch: POST /api/check on b.yaml -> Start b.yaml reuses cache (still 0 check-file-only).
+            st_chk_b, _ = await c.post("api/check", {"file": "b.yaml"})
+            assert st_chk_b == 200
+            st_run_b, _ = await c.post("api/run", {"file": "b.yaml"})
+            assert st_run_b == 200
+            await sock.until(is_ended)
+            entries3 = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            assert sum(1 for e in entries3 if e.get("cmd") == "check-file-only") == 0
+            assert rt.resident_starts == 2
+
+            # 4. Save b.yaml (invalidates inspection cache & releases resident) -> Start b.yaml falls back to check-file-only.
+            st_get, got = await c.get("api/config?file=b.yaml")
+            assert st_get == 200
+            st_save, _ = await c.post(
+                "api/config",
+                {"file": "b.yaml", "text": got["text"] + "# edited\n", "stamp": got["stamp"]},
+            )
+            assert st_save == 200
+            st_run_b2, _ = await c.post("api/run", {"file": "b.yaml"})
+            assert st_run_b2 == 200
+            await sock.until(is_ended)
+            entries4 = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            assert sum(1 for e in entries4 if e.get("cmd") == "check-file-only") == 1
+
+            # 5. Override mismatch on uncached config switch back to a.yaml (disable=["Engine"]) -> falls back to check-file-only.
+            st_run_a_dis, _ = await c.post("api/run", {"file": "a.yaml", "disable": ["Engine"]})
+            assert st_run_a_dis == 200
+            await sock.until(is_ended)
+            entries5 = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            assert sum(1 for e in entries5 if e.get("cmd") == "check-file-only") == 2
             await sock.close()
 
     asyncio.run(run())
