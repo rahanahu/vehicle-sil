@@ -3,7 +3,7 @@
 Owns:
 - `ConfigRoot`, `Descriptions`, and `_checks` (tracked short-lived check/probe subprocesses)
 - `_check_lock` and `_check_waiting` (serialized check/save/connections queue)
-- `_names`, `_networks`, and `_targets` (bounded caches and TOCTOU connect-target allowlist)
+- `_names`, `_networks`, `_inspections`, and `_targets` (bounded caches and TOCTOU connect-target allowlist)
 
 Does not import `RunManager`, `WsGateway`, or `server` (strict acyclic DAG). Cross-service
 notifications (`on_config_saved`, `ensure_usable`, `not_closing`, `facts`) are injected.
@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+import os
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
@@ -34,6 +36,7 @@ from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launche
 from .paths import ConfigFile, ConfigRoot, PathRejected
 from .project import load_project
 from .refusal import Refused
+from .runtime_protocol import ConfigInspection, parse_file_only_check, pre_launch_hot_guard
 from .scenarios import list_scenarios_detailed, relative_to_config, resolve_scenario
 
 MAX_BODY = 64 * 1024
@@ -50,6 +53,41 @@ _MAX_CONFIG_HASH_BYTES = 16 * 1024 * 1024
 
 T = TypeVar("T")
 CheckRunner = Callable[[list[str], Path, Path | None, bytes | None], Awaitable[tuple[int, dict]]]
+_InspectionKey = tuple[str, str | None, tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _CachedInspection:
+    stamp: tuple[int, int]
+    resolved_path: Path
+    file_stat: tuple[int, int, int, int]
+    trace_env: str | None
+    launcher_path: Path
+    launcher_stamp: tuple | None
+    inspection: ConfigInspection
+
+
+def _inspection_key(
+    relative: str,
+    *,
+    variant: str | None = None,
+    disable: Sequence[str] = (),
+    enable: Sequence[str] = (),
+    manual: Sequence[str] = (),
+) -> _InspectionKey:
+    return (relative, variant, tuple(disable), tuple(enable), tuple(manual))
+
+
+def _intent_inspection_key(relative: str, intent: dict) -> _InspectionKey:
+    raw_variant = intent.get("variant")
+    variant = raw_variant if isinstance(raw_variant, str) else None
+    return _inspection_key(
+        relative,
+        variant=variant,
+        disable=intent.get("disable") or (),
+        enable=intent.get("enable") or (),
+        manual=intent.get("manual") or (),
+    )
 
 
 def remember(cache: dict, key: object, value: object) -> None:
@@ -213,6 +251,7 @@ class ConfigService:
         self._check_waiting = 0
         self._names: dict[tuple[str, str | None], tuple[tuple, list[str]]] = {}
         self._networks: dict[tuple[str, str | None], tuple[tuple, list[str]]] = {}
+        self._inspections: dict[_InspectionKey, _CachedInspection] = {}
         # Of each (file, network), the targets that its last list (POST api/connections) gave as usable, with the
         # file's stamp and SHA-256 then: the only targets that a check or a run passes on (see validate_connect_targets).
         self._targets: dict[tuple[str, str], tuple[tuple, str | None, tuple[str, ...]]] = {}
@@ -389,11 +428,13 @@ class ConfigService:
                           "open, or this user may not write it or its directory; close that program or fix the "
                           "permissions, then save again") from None
         self.descriptions.forget(config.relative)
+        self._forget_inspections_for_file(config.relative, config.absolute)
         if self._on_config_saved is not None:
             await self._on_config_saved(config.relative)
         for kept in (self._names, self._networks, self._targets):
             for key in [k for k in kept if k[0] == config.relative]:
                 del kept[key]
+        self._forget_inspections_for_file(config.relative, config.absolute)
 
     async def check(self, body: dict) -> dict:
         if "text" in body:
@@ -476,6 +517,43 @@ class ConfigService:
     def cached_networks(self, relative: str, variant: str | None, current_stamp: tuple) -> list[str] | None:
         cached = self._networks.get((relative, variant))
         return cached[1] if cached and cached[0] == current_stamp else None
+
+    def cached_inspection(
+        self,
+        relative: str,
+        current_stamp: tuple,
+        *,
+        variant: str | None = None,
+        disable: Sequence[str] = (),
+        enable: Sequence[str] = (),
+        manual: Sequence[str] = (),
+    ) -> ConfigInspection | None:
+        """Returns a cached ConfigInspection matching file identity, overrides, env, and launcher, or None."""
+        key = _inspection_key(relative, variant=variant, disable=disable, enable=enable, manual=manual)
+        entry = self._inspections.get(key)
+        if entry is None or entry.stamp != current_stamp:
+            return None
+        current = self._file_identity(relative)
+        if (
+            current is None
+            or current[0] != entry.resolved_path
+            or current[1] != entry.file_stat
+            or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
+            or entry.launcher_path != self.launcher.path
+            or entry.launcher_stamp != self.launcher._stamp
+            or entry.inspection.file_sha256 is None
+            or file_sha256(current[0]) != entry.inspection.file_sha256
+        ):
+            return None
+        guard = pre_launch_hot_guard(manual=tuple(manual))
+        inspection = entry.inspection
+        return ConfigInspection(
+            hot=guard if guard is not None else inspection.hot,
+            participants=list(inspection.participants) if inspection.participants is not None else None,
+            networks=list(inspection.networks) if inspection.networks is not None else None,
+            file_sha256=inspection.file_sha256,
+            result=inspection.result,
+        )
 
     def remember_names(self, relative: str, variant: str | None, current_stamp: tuple, names: list[str]) -> None:
         remember(self._names, (relative, variant), (current_stamp, names))
@@ -627,7 +705,11 @@ class ConfigService:
 
     async def _check_and_guard(self, relative: str, intent: dict) -> tuple[int, dict]:
         code, result = await self._check_locked(relative, intent)
-        self.validate_connect_targets(relative, intent.get("connect", {}), network_names(result))
+        try:
+            self.validate_connect_targets(relative, intent.get("connect", {}), network_names(result))
+        except BaseException:
+            self._inspections.pop(_intent_inspection_key(relative, intent), None)
+            raise
         return code, result
 
     async def _in_check_queue(self, work: Callable[[], Awaitable[T]]) -> T:
@@ -725,6 +807,73 @@ class ConfigService:
         finally:
             control.remove(request)
 
+    def _file_identity(self, relative: str) -> tuple[Path, tuple[int, int, int, int]] | None:
+        try:
+            resolved = self.root.resolve(relative).absolute
+            st = resolved.stat()
+        except (PathRejected, OSError):
+            return None
+        return (resolved, (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev))
+
+    def _forget_inspections_for_file(self, relative: str, resolved_path: Path | None = None) -> None:
+        for key in [
+            k for k, entry in self._inspections.items()
+            if k[0] == relative or (resolved_path is not None and entry.resolved_path == resolved_path)
+        ]:
+            del self._inspections[key]
+
+    def _update_inspection_cache(
+        self,
+        insp_key: _InspectionKey,
+        relative: str,
+        stamp: tuple,
+        code: int,
+        result: dict,
+        *,
+        before: tuple[Path, tuple[int, int, int, int]] | None,
+        trace_env: str | None,
+        launcher_path: Path,
+        launcher_stamp: tuple | None,
+    ) -> None:
+        if result.get("result") == "unreadable":
+            self._forget_inspections_for_file(relative, before[0] if before is not None else None)
+            return
+        if code != 0 or result.get("result") != "passed" or _needs_live_describe(result):
+            self._inspections.pop(insp_key, None)
+            return
+        after = self._file_identity(relative)
+        if (
+            before is None
+            or after != before
+            or after[1][:2] != stamp
+            or os.environ.get("VEHICLE_SIL_TRACE") != trace_env
+            or self.launcher.path != launcher_path
+            or self.launcher._stamp != launcher_stamp
+        ):
+            self._inspections.pop(insp_key, None)
+            return
+        try:
+            inspection = parse_file_only_check(result)
+        except Refused:
+            self._inspections.pop(insp_key, None)
+            return
+        if inspection.file_sha256 is None or file_sha256(after[0]) != inspection.file_sha256:
+            self._inspections.pop(insp_key, None)
+            return
+        remember(
+            self._inspections,
+            insp_key,
+            _CachedInspection(
+                stamp=after[1][:2],
+                resolved_path=after[0],
+                file_stat=after[1],
+                trace_env=trace_env,
+                launcher_path=launcher_path,
+                launcher_stamp=launcher_stamp,
+                inspection=inspection,
+            ),
+        )
+
     async def _run_check(
         self,
         relative: str,
@@ -741,12 +890,32 @@ class ConfigService:
             argv = describe_command(self.launcher, relative, request, descriptions)
         else:
             argv = cached_check_command(self.launcher, relative, request, descriptions)
-        code, result = await self._run_launcher_check(argv, request, descriptions)
+        insp_key = _intent_inspection_key(relative, intent)
+        before = self._file_identity(relative)
+        trace_env = os.environ.get("VEHICLE_SIL_TRACE")
+        launcher_path = self.launcher.path
+        launcher_stamp = self.launcher._stamp
+        try:
+            code, result = await self._run_launcher_check(argv, request, descriptions)
+        except BaseException:
+            self._inspections.pop(insp_key, None)
+            raise
         names = [p["name"] for p in result["participants"] if isinstance(p, dict) and isinstance(p.get("name"), str)]
         if names or result.get("result") not in ("usage",):
             remember(self._names, (relative, intent.get("variant")), (stamp, names))
         if result.get("result") == "passed":
             remember(self._networks, (relative, intent.get("variant")), (stamp, network_names(result)))
+        self._update_inspection_cache(
+            insp_key,
+            relative,
+            stamp,
+            code,
+            result,
+            before=before,
+            trace_env=trace_env,
+            launcher_path=launcher_path,
+            launcher_stamp=launcher_stamp,
+        )
         return code, result
 
     async def _run_launcher_check(

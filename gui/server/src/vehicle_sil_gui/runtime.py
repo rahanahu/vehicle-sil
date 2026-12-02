@@ -131,6 +131,11 @@ class ServeRuntime:
             return resident.proc.pid
         return None
 
+    def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
+        """Whether an idle persistent `serve` resident can handle `prepare` for this config and control mode."""
+        resident = self._resident
+        return resident is not None and not resident.once and resident.is_reusable(config, want_control)
+
     def execution_status(self) -> dict | None:
         for resident in (self._active_resident, self._resident):
             if (
