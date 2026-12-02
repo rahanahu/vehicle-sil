@@ -3270,3 +3270,497 @@ TEST_CASE(timeline_faults_format_and_runner_fault_helpers)
         }
     }
 }
+
+TEST_CASE(timeline_synthesizes_ecu_gate_faults_from_series)
+{
+    auto make_gate_scenario = [](const std::string& yaml) {
+        ScenarioCatalog cat = catalog();
+        for (const char* name : {"ecu.connected", "ecu.bus.J1939_CAN.connected", "ecu.bus.J1939_CAN.tx",
+                                 "ecu.bus.J1939_CAN.rx", "ecu.bus.CAN_HW.rx"})
+        {
+            control::VariableInfo v;
+            v.name = name;
+            v.type = control::ValueType::Bool;
+            v.causality = control::Causality::Input;
+            v.initial = control::Value{true};
+            cat[0].variables.push_back(v);
+        }
+        const ScenarioRead r = read_scenario(yaml, cat);
+        if (!r.scenario)
+        {
+            throw unit::Failure("scenario parse failed:\n" + lines(r.findings));
+        }
+        return std::pair{*r.scenario, cat};
+    };
+
+    // 1. Cleared false -> true transitions on connected (both), tx, and rx, plus deduplication when
+    //    both written and sampled series exist for the same gate variable.
+    {
+        const auto [s, cat] = make_gate_scenario(
+            kHead +
+            "  - at_ms: 100\n"
+            "    set: { Body.ecu.bus.J1939_CAN.rx: false }\n"
+            "  - at_ms: 250\n"
+            "    set: { Body.ecu.bus.J1939_CAN.tx: false }\n"
+            "  - at_ms: 400\n"
+            "    set: { Body.ecu.bus.J1939_CAN.rx: true }\n"
+            "  - at_ms: 500\n"
+            "    set: { Body.ecu.bus.J1939_CAN.tx: true }\n"
+            "  - at_ms: 600\n"
+            "    set: { Body.ecu.bus.J1939_CAN.connected: false }\n"
+            "  - at_ms: 700\n"
+            "    set: { Body.ecu.bus.J1939_CAN.connected: true }\n"
+            "  - at_ms: 750\n"
+            "    expect: { Body.ecu.bus.J1939_CAN.rx: true }\n");
+
+        TimelineRecord record(s);
+        // Variable 0 = rx, 1 = tx, 2 = connected (in first-use order).
+        static_cast<void>(record.written(0, 0, at(100ms), control::Value{false}, false));
+        static_cast<void>(record.written(1, 1, at(250ms), control::Value{false}, false));
+        static_cast<void>(record.written(2, 0, at(400ms), control::Value{true}, false));
+        static_cast<void>(record.written(3, 1, at(500ms), control::Value{true}, false));
+        static_cast<void>(record.written(4, 2, at(600ms), control::Value{false}, false));
+        static_cast<void>(record.written(5, 2, at(700ms), control::Value{true}, false));
+        // Also populate sampled series on rx (variable 0) to verify no duplicate synthesis.
+        record.sampled(0, at(0ms), control::Value{true});
+        record.sampled(0, at(100ms), control::Value{false});
+        record.sampled(0, at(400ms), control::Value{true});
+        record.sampled(0, at(750ms), control::Value{true});
+        record.close(at(750ms));
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &s;
+        in.catalog = &cat;
+        in.record = &record;
+
+        const auto faults = synthesize_ecu_gate_faults(in);
+        CHECK_EQ(faults.size(), std::size_t{3});
+
+        CHECK_EQ(faults[0].index, std::size_t{0});
+        CHECK(faults[0].placement == "ecu_gate");
+        CHECK(faults[0].network == "J1939_CAN");
+        CHECK(faults[0].participant == "Body");
+        CHECK(!faults[0].controller.has_value());
+        CHECK(faults[0].direction == config::CanFaultDirection::Rx);
+        CHECK_EQ(faults[0].requested_start_ms, std::int64_t{100});
+        CHECK(faults[0].requested_end_ms == std::optional<std::int64_t>{400});
+        CHECK(faults[0].effective_start_ms == std::optional<double>{100.0});
+        CHECK(faults[0].effective_end_ms == std::optional<double>{400.0});
+        CHECK(faults[0].end_reason == runner::FaultEndReason::Cleared);
+        CHECK_EQ(faults[0].drop_counts.tx_canceled, std::uint64_t{0});
+        CHECK_EQ(faults[0].drop_counts.rx_suppressed, std::uint64_t{0});
+        CHECK_EQ(faults[0].matched_controllers, std::uint64_t{1});
+
+        CHECK_EQ(faults[1].index, std::size_t{1});
+        CHECK(faults[1].direction == config::CanFaultDirection::Tx);
+        CHECK_EQ(faults[1].requested_start_ms, std::int64_t{250});
+        CHECK(faults[1].requested_end_ms == std::optional<std::int64_t>{500});
+        CHECK(faults[1].end_reason == runner::FaultEndReason::Cleared);
+
+        CHECK_EQ(faults[2].index, std::size_t{2});
+        CHECK(faults[2].direction == config::CanFaultDirection::Both);
+        CHECK_EQ(faults[2].requested_start_ms, std::int64_t{600});
+        CHECK(faults[2].requested_end_ms == std::optional<std::int64_t>{700});
+        CHECK(faults[2].end_reason == runner::FaultEndReason::Cleared);
+
+        const std::string json = format_timeline_json(in);
+        CHECK(json.find("\"faults\": [") != std::string::npos);
+        CHECK(json.find("\"placement\": \"ecu_gate\",") != std::string::npos);
+        CHECK(json.find("\"direction\": \"rx\",") != std::string::npos);
+        CHECK(json.find("\"direction\": \"tx\",") != std::string::npos);
+        CHECK(json.find("\"direction\": \"both\",") != std::string::npos);
+        CHECK(json.find("\"end_reason\": \"cleared\",") != std::string::npos);
+        CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
+    }
+
+    // 2. Open-ended false until end of run: requested_end_ms = null, effective_end_ms = recorded_to_ms,
+    //    end_reason = "run_ended" (or "aborted" when run_aborted == true).
+    {
+        const auto [s, cat] = make_gate_scenario(
+            kHead +
+            "  - at_ms: 200\n"
+            "    set: { Body.ecu.bus.J1939_CAN.rx: false }\n");
+
+        TimelineRecord record(s);
+        static_cast<void>(record.written(0, 0, at(200ms), control::Value{false}, false));
+        record.close(at(900ms));
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &s;
+        in.catalog = &cat;
+        in.record = &record;
+
+        const std::string jsonEnded = format_timeline_json(in);
+        CHECK(jsonEnded.find("\"placement\": \"ecu_gate\",") != std::string::npos);
+        CHECK(jsonEnded.find("\"requested_start_ms\": 200,") != std::string::npos);
+        CHECK(jsonEnded.find("\"requested_end_ms\": null,") != std::string::npos);
+        CHECK(jsonEnded.find("\"effective_start_ms\": 200,") != std::string::npos);
+        CHECK(jsonEnded.find("\"effective_end_ms\": 900,") != std::string::npos);
+        CHECK(jsonEnded.find("\"end_reason\": \"run_ended\",") != std::string::npos);
+
+        in.run_aborted = true;
+        const std::string jsonAborted = format_timeline_json(in);
+        CHECK(jsonAborted.find("\"requested_end_ms\": null,") != std::string::npos);
+        CHECK(jsonAborted.find("\"effective_end_ms\": 900,") != std::string::npos);
+        CHECK(jsonAborted.find("\"end_reason\": \"aborted\",") != std::string::npos);
+    }
+
+    // 3. Clean run where gate is only ever true (or only ecu.connected is toggled, or a false write
+    //    was overwritten at the same ECU step, or refused): faults[] must be completely omitted.
+    {
+        const auto [s, cat] = make_gate_scenario(
+            kHead +
+            "  - at_ms: 100\n"
+            "    set: { Body.ecu.bus.J1939_CAN.rx: true, Body.ecu.connected: false }\n"
+            "  - at_ms: 200\n"
+            "    set: { Body.ecu.bus.J1939_CAN.tx: false }\n"
+            "  - at_ms: 200\n"
+            "    set: { Body.ecu.bus.J1939_CAN.tx: true }\n"
+            "  - at_ms: 300\n"
+            "    set: { Body.ecu.connected: true }\n"
+            "  - at_ms: 400\n"
+            "    set: { Body.ecu.bus.J1939_CAN.connected: false }\n");
+
+        TimelineRecord record(s);
+        // Var 0 = rx (true only), Var 1 = ecu.connected (ignored), Var 2 = tx (false then true at same step 200),
+        // Var 3 = connected (refused write at 400).
+        static_cast<void>(record.written(0, 0, at(100ms), control::Value{true}, false));
+        static_cast<void>(record.written(0, 1, at(100ms), control::Value{false}, false));
+        static_cast<void>(record.written(1, 2, at(200ms), control::Value{false}, false));
+        static_cast<void>(record.written(2, 2, at(200ms), control::Value{true}, false));
+        static_cast<void>(record.written(3, 1, at(300ms), control::Value{true}, false));
+        const auto refusedSerial = record.written(4, 3, at(400ms), control::Value{false}, false);
+        TimelineFailure fail;
+        fail.writes.push_back(TimelineFailedWrite{3, at(400ms), control::Value{false}, refusedSerial, false, "refused"});
+        record.failed(4, std::move(fail));
+        record.close(at(400ms));
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &s;
+        in.catalog = &cat;
+        in.record = &record;
+
+        CHECK(synthesize_ecu_gate_faults(in).empty());
+        const std::string json = format_timeline_json(in);
+        CHECK(json.find("\"faults\"") == std::string::npos);
+    }
+
+    // 4. Mixing can_bus_simulator fault (index 0) with synthesized ecu_gate faults (sequential index 1, 2)
+    //    plus --map-network resolution from CheckReport (CAN_HW -> J1939_SIM).
+    {
+        const auto [s, cat] = make_gate_scenario(
+            kHead +
+            "  - at_ms: 150\n"
+            "    set: { Body.ecu.bus.CAN_HW.rx: false }\n"
+            "  - at_ms: 350\n"
+            "    set: { Body.ecu.bus.CAN_HW.rx: true }\n"
+            "  - at_ms: 500\n"
+            "    set: { Body.ecu.bus.J1939_CAN.tx: false }\n");
+
+        TimelineRecord record(s);
+        static_cast<void>(record.written(0, 0, at(150ms), control::Value{false}, false));
+        static_cast<void>(record.written(1, 0, at(350ms), control::Value{true}, false));
+        static_cast<void>(record.written(2, 1, at(500ms), control::Value{false}, false));
+        record.close(at(800ms));
+
+        config::CheckReport check;
+        config::SimulationConfig simCfg;
+        config::ParticipantConfig bodyCfg;
+        bodyCfg.name = "Body";
+        bodyCfg.network_names.push_back(config::NetworkName{"J1939_SIM", "CAN_HW", 5});
+        simCfg.participants.push_back(bodyCfg);
+        check.config = simCfg;
+
+        config::ParticipantResult bodyRes;
+        bodyRes.status = config::ParticipantStatus::Described;
+        config::ReportedEcu bodyEcu;
+        vehicle_sil::NetworkDescription netHw;
+        netHw.name = "CAN_HW";
+        netHw.use = vehicle_sil::NetworkUse::Raw;
+        bodyEcu.description.networks.push_back(netHw);
+        vehicle_sil::NetworkDescription netJ1939;
+        netJ1939.name = "J1939_CAN";
+        netJ1939.use = vehicle_sil::NetworkUse::Raw;
+        bodyEcu.description.networks.push_back(netJ1939);
+        bodyRes.ecu = bodyEcu;
+        check.participants.push_back(bodyRes);
+
+        runner::FaultRun simFault;
+        simFault.index = 0;
+        simFault.placement = "can_bus_simulator";
+        simFault.network = "J1939_CAN";
+        simFault.participant = "Engine";
+        simFault.direction = config::CanFaultDirection::Tx;
+        simFault.requested_start_ms = 100;
+        simFault.requested_end_ms = 300;
+        simFault.effective_start_ms = 100.0;
+        simFault.effective_end_ms = 300.0;
+        simFault.end_reason = runner::FaultEndReason::ScheduledEnd;
+        simFault.drop_counts = {3, 0};
+        simFault.matched_controllers = 1;
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &s;
+        in.catalog = &cat;
+        in.record = &record;
+        in.faults = {simFault};
+        in.check = &check;
+
+        const auto synth = synthesize_ecu_gate_faults(in);
+        CHECK_EQ(synth.size(), std::size_t{2});
+        CHECK_EQ(synth[0].index, std::size_t{1});
+        CHECK(synth[0].placement == "ecu_gate");
+        CHECK(synth[0].network == "J1939_SIM"); // mapped from CAN_HW via CheckReport
+        CHECK(synth[0].direction == config::CanFaultDirection::Rx);
+        CHECK(synth[0].end_reason == runner::FaultEndReason::Cleared);
+
+        CHECK_EQ(synth[1].index, std::size_t{2});
+        CHECK(synth[1].placement == "ecu_gate");
+        CHECK(synth[1].network == "J1939_CAN"); // unmapped stays J1939_CAN
+        CHECK(synth[1].direction == config::CanFaultDirection::Tx);
+        CHECK(!synth[1].requested_end_ms.has_value());
+        CHECK(synth[1].effective_end_ms == std::optional<double>{800.0});
+        CHECK(synth[1].end_reason == runner::FaultEndReason::RunEnded);
+
+        const std::string json = format_timeline_json(in);
+        const std::size_t idx0 = json.find("\"index\": 0,\n      \"placement\": \"can_bus_simulator\",");
+        const std::size_t idx1 = json.find("\"index\": 1,\n      \"placement\": \"ecu_gate\",\n      \"network\": \"J1939_SIM\",");
+        const std::size_t idx2 = json.find("\"index\": 2,\n      \"placement\": \"ecu_gate\",\n      \"network\": \"J1939_CAN\",");
+        CHECK(idx0 != std::string::npos);
+        CHECK(idx1 != std::string::npos && idx1 > idx0);
+        CHECK(idx2 != std::string::npos && idx2 > idx1);
+    }
+
+    // 5. Manual run (scenario == nullptr, sampled extra_variables only): synthesizes ecu_gate intervals.
+    {
+        RecordedVariable rv;
+        rv.participant = "Dashboard";
+        rv.name = "ecu.bus.J1939_CAN.rx";
+        rv.text = "Dashboard.ecu.bus.J1939_CAN.rx";
+        rv.type = control::ValueType::Bool;
+        rv.step = 5ms;
+        const std::vector<RecordedVariable> extras{rv};
+        TimelineRecord manualRecord{std::span<const RecordedVariable>{extras}};
+        manualRecord.sampled(0, at(0ms), control::Value{true});
+        manualRecord.sampled(0, at(120ms), control::Value{false});
+        manualRecord.sampled(0, at(340ms), control::Value{true});
+        manualRecord.close(at(500ms));
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 5;
+        in.record = &manualRecord;
+        in.recorded_variables = extras;
+
+        const auto synth = synthesize_ecu_gate_faults(in);
+        CHECK_EQ(synth.size(), std::size_t{1});
+        CHECK_EQ(synth[0].index, std::size_t{0});
+        CHECK(synth[0].placement == "ecu_gate");
+        CHECK(synth[0].participant == "Dashboard");
+        CHECK(synth[0].network == "J1939_CAN");
+        CHECK(synth[0].direction == config::CanFaultDirection::Rx);
+        CHECK_EQ(synth[0].requested_start_ms, std::int64_t{120});
+        CHECK(synth[0].requested_end_ms == std::optional<std::int64_t>{340});
+        CHECK(synth[0].effective_start_ms == std::optional<double>{120.0});
+        CHECK(synth[0].effective_end_ms == std::optional<double>{340.0});
+        CHECK(synth[0].end_reason == runner::FaultEndReason::Cleared);
+    }
+
+    // 6. ParticipantConfig::variables mappings resolved via CheckReport:
+    //    (a) real gate mapped to an alias (bus.rx_gate <- ecu.bus.J1939_CAN.rx) emits ecu_gate
+    //        (and resolves --map-network J1939_CAN -> POWERTRAIN_CAN);
+    //    (b) non-bus variables mapped to fake gate names (ecu.bus.FAKE_NET.rx <- ecu.connected,
+    //        ecu.bus.FAKE_NET.tx <- lamp) do NOT fabricate ecu_gate entries.
+    {
+        auto make_bool_var = [](const char* name) {
+            control::VariableInfo v;
+            v.name = name;
+            v.type = control::ValueType::Bool;
+            v.causality = control::Causality::Input;
+            v.initial = control::Value{true};
+            return v;
+        };
+
+        config::CheckReport check;
+        config::SimulationConfig simCfg;
+        config::ParticipantConfig bodyCfg;
+        bodyCfg.name = "Body";
+        bodyCfg.network_names.push_back(config::NetworkName{"POWERTRAIN_CAN", "J1939_CAN", 4});
+        bodyCfg.variables.push_back(control::VariableMapping{.name = "bus.rx_gate", .from = "ecu.bus.J1939_CAN.rx"});
+        bodyCfg.variables.push_back(control::VariableMapping{.name = "ecu.bus.FAKE_NET.rx", .from = "ecu.connected"});
+        bodyCfg.variables.push_back(control::VariableMapping{.name = "ecu.bus.FAKE_NET.tx", .from = "lamp"});
+        simCfg.participants.push_back(bodyCfg);
+        check.config = simCfg;
+
+        config::ParticipantResult bodyRes;
+        bodyRes.status = config::ParticipantStatus::Described;
+        config::ReportedEcu bodyEcu;
+        bodyEcu.variables_reported = true;
+        vehicle_sil::NetworkDescription netJ1939;
+        netJ1939.name = "J1939_CAN";
+        netJ1939.use = vehicle_sil::NetworkUse::Raw;
+        bodyEcu.description.networks.push_back(netJ1939);
+        bodyEcu.description.variables.push_back(make_bool_var("ecu.connected"));
+        bodyEcu.description.variables.push_back(make_bool_var("lamp"));
+        bodyEcu.description.variables.push_back(make_bool_var("ecu.bus.J1939_CAN.connected"));
+        bodyEcu.description.variables.push_back(make_bool_var("ecu.bus.J1939_CAN.tx"));
+        bodyEcu.description.variables.push_back(make_bool_var("ecu.bus.J1939_CAN.rx"));
+        bodyRes.ecu = bodyEcu;
+        check.participants.push_back(bodyRes);
+
+        ScenarioCatalog mappedCat = catalog();
+        mappedCat[0].variables.push_back(make_bool_var("bus.rx_gate"));
+        mappedCat[0].variables.push_back(make_bool_var("ecu.bus.FAKE_NET.rx"));
+        mappedCat[0].variables.push_back(make_bool_var("ecu.bus.FAKE_NET.tx"));
+
+        // (a) Mapped real gate + fake gates together: only the real gate is synthesized.
+        const ScenarioRead rReal = read_scenario(
+            kHead +
+                "  - at_ms: 50\n"
+                "    set: { Body.ecu.bus.FAKE_NET.rx: false, Body.ecu.bus.FAKE_NET.tx: false }\n"
+                "  - at_ms: 100\n"
+                "    set: { Body.ecu.bus.FAKE_NET.rx: true, Body.ecu.bus.FAKE_NET.tx: true }\n"
+                "  - at_ms: 200\n"
+                "    set: { Body.bus.rx_gate: false }\n"
+                "  - at_ms: 450\n"
+                "    set: { Body.bus.rx_gate: true }\n",
+            mappedCat);
+        CHECK(rReal.scenario.has_value());
+        TimelineRecord recReal(*rReal.scenario);
+        // Var 0 = FAKE_NET.rx, Var 1 = FAKE_NET.tx, Var 2 = bus.rx_gate
+        static_cast<void>(recReal.written(0, 0, at(50ms), control::Value{false}, false));
+        static_cast<void>(recReal.written(0, 1, at(50ms), control::Value{false}, false));
+        static_cast<void>(recReal.written(1, 0, at(100ms), control::Value{true}, false));
+        static_cast<void>(recReal.written(1, 1, at(100ms), control::Value{true}, false));
+        static_cast<void>(recReal.written(2, 2, at(200ms), control::Value{false}, false));
+        static_cast<void>(recReal.written(3, 2, at(450ms), control::Value{true}, false));
+        recReal.close(at(500ms));
+
+        TimelineInput inReal;
+        inReal.file = "simulation.yaml";
+        inReal.time_step_ms = 10;
+        inReal.scenario = &*rReal.scenario;
+        inReal.catalog = &mappedCat;
+        inReal.record = &recReal;
+        inReal.check = &check;
+
+        const auto synthReal = synthesize_ecu_gate_faults(inReal);
+        CHECK_EQ(synthReal.size(), std::size_t{1});
+        CHECK_EQ(synthReal[0].index, std::size_t{0});
+        CHECK(synthReal[0].placement == "ecu_gate");
+        CHECK(synthReal[0].network == "POWERTRAIN_CAN");
+        CHECK(synthReal[0].participant == "Body");
+        CHECK(synthReal[0].direction == config::CanFaultDirection::Rx);
+        CHECK_EQ(synthReal[0].requested_start_ms, std::int64_t{200});
+        CHECK(synthReal[0].requested_end_ms == std::optional<std::int64_t>{450});
+        CHECK(synthReal[0].end_reason == runner::FaultEndReason::Cleared);
+
+        // (b) Only fake mapped gates toggled -> faults[] omitted completely.
+        const ScenarioRead rFakeOnly = read_scenario(
+            kHead +
+                "  - at_ms: 50\n"
+                "    set: { Body.ecu.bus.FAKE_NET.rx: false }\n"
+                "  - at_ms: 100\n"
+                "    set: { Body.ecu.bus.FAKE_NET.rx: true }\n",
+            mappedCat);
+        CHECK(rFakeOnly.scenario.has_value());
+        TimelineRecord recFakeOnly(*rFakeOnly.scenario);
+        static_cast<void>(recFakeOnly.written(0, 0, at(50ms), control::Value{false}, false));
+        static_cast<void>(recFakeOnly.written(1, 0, at(100ms), control::Value{true}, false));
+        recFakeOnly.close(at(150ms));
+
+        TimelineInput inFakeOnly;
+        inFakeOnly.file = "simulation.yaml";
+        inFakeOnly.time_step_ms = 10;
+        inFakeOnly.scenario = &*rFakeOnly.scenario;
+        inFakeOnly.catalog = &mappedCat;
+        inFakeOnly.record = &recFakeOnly;
+        inFakeOnly.check = &check;
+
+        CHECK(synthesize_ecu_gate_faults(inFakeOnly).empty());
+        CHECK(format_timeline_json(inFakeOnly).find("\"faults\"") == std::string::npos);
+    }
+
+    // 7. Aborted/incomplete run without over_at: written points whose applied ECU step exceeds
+    //    recorded_to_ms (e.g., participant crashed before reaching that step) must not emit
+    //    phantom future ecu_gate faults or false cleared endpoints.
+    {
+        ScenarioCatalog slowCat = catalog(50ms, 10ms);
+        control::VariableInfo gateVar;
+        gateVar.name = "ecu.bus.CAN1.rx";
+        gateVar.type = control::ValueType::Bool;
+        gateVar.causality = control::Causality::Input;
+        gateVar.initial = control::Value{true};
+        slowCat[0].variables.push_back(gateVar);
+
+        const ScenarioRead r = read_scenario(
+            kHead +
+                "  - at_ms: 110\n"
+                "    set: { Body.ecu.bus.CAN1.rx: false }\n",
+            slowCat);
+        CHECK(r.scenario.has_value());
+        TimelineRecord rec(*r.scenario);
+        // Body step is 50 ms, so write at 110 ms would only apply at 150 ms; run aborted at 140 ms.
+        static_cast<void>(rec.written(0, 0, at(110ms), control::Value{false}, false));
+        rec.close(at(140ms));
+
+        ScenarioRun incompleteRun;
+        incompleteRun.file = "scenario.yaml";
+        incompleteRun.status = ScenarioStatus::Incomplete;
+        incompleteRun.over_at = std::nullopt;
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.scenario = &*r.scenario;
+        in.run = &incompleteRun;
+        in.catalog = &slowCat;
+        in.record = &rec;
+        in.run_aborted = true;
+
+        CHECK(synthesize_ecu_gate_faults(in).empty());
+        CHECK(format_timeline_json(in).find("\"faults\"") == std::string::npos);
+
+        // If an earlier write at 50 ms DID apply (50 <= 140) and a clearing write at 110 ms
+        // (applying at 150 ms > 140 ms) was never reached, the fault stays open and ends as aborted at 140 ms.
+        const ScenarioRead r2 = read_scenario(
+            kHead +
+                "  - at_ms: 50\n"
+                "    set: { Body.ecu.bus.CAN1.rx: false }\n"
+                "  - at_ms: 110\n"
+                "    set: { Body.ecu.bus.CAN1.rx: true }\n",
+            slowCat);
+        CHECK(r2.scenario.has_value());
+        TimelineRecord rec2(*r2.scenario);
+        static_cast<void>(rec2.written(0, 0, at(50ms), control::Value{false}, false));
+        static_cast<void>(rec2.written(1, 0, at(110ms), control::Value{true}, false));
+        rec2.close(at(140ms));
+
+        TimelineInput in2 = in;
+        in2.scenario = &*r2.scenario;
+        in2.record = &rec2;
+
+        const auto synth2 = synthesize_ecu_gate_faults(in2);
+        CHECK_EQ(synth2.size(), std::size_t{1});
+        CHECK_EQ(synth2[0].requested_start_ms, std::int64_t{50});
+        CHECK(!synth2[0].requested_end_ms.has_value());
+        CHECK(synth2[0].effective_start_ms == std::optional<double>{50.0});
+        CHECK(synth2[0].effective_end_ms == std::optional<double>{140.0});
+        CHECK(synth2[0].end_reason == runner::FaultEndReason::Aborted);
+
+        // Unclosed record (recorded_to == nullopt) with no over_at must not synthesize phantom faults.
+        TimelineRecord unclosed(*r.scenario);
+        static_cast<void>(unclosed.written(0, 0, at(50ms), control::Value{false}, false));
+        TimelineInput inUnclosed = in;
+        inUnclosed.record = &unclosed;
+        CHECK(synthesize_ecu_gate_faults(inUnclosed).empty());
+    }
+}

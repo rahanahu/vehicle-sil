@@ -143,6 +143,12 @@ public:
     /// Member::start() before the first step.
     void set_step_size(SimDuration step_size);
 
+    /// Runs the before_step hook for the step at `now` once (idempotent for the same `now`).
+    /// StepDriver calls this for every host due at `now` before stepping any of them so that
+    /// synchronous cross-host buses observe every due host's pre-step state; the following
+    /// step(now) skips re-running the hook.
+    void run_before_step(SimTime now);
+
     /// Runs the step at `now`. `now` must be greater than the previous step's.
     void step(SimTime now);
 
@@ -178,6 +184,7 @@ private:
     Wakeup wakeup_;
     std::optional<SimDuration> step_size_;
     std::optional<SimTime> last_step_;
+    std::optional<SimTime> before_step_ran_at_;
     bool in_step_ = false;
     std::atomic<bool> failed_{false};
     std::string error_;

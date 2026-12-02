@@ -36,7 +36,7 @@
 
 controller のタイムステップ（`time_step_ms`）、`incomplete` の実行、`stop_at_ms` で終わった実行には、それぞれ例外があります。[timeline.md](timeline.md) の「実行を時間の軸で記録する（`--timeline`）」を見てください。
 
-シナリオが使う変数は、`ecu_main` で作った ECU が宣言したものと、どの ECU にもある `ecu.connected` です（[ecu-executable.md](ecu-executable.md) の「変数を公開する」）。名前は `vehicle_sil_launch check --json` の `participants[].variables` でわかります。実行時に追加される `peer.*` および `j1939.<net>.*` 監視変数は Control API とブラウザの GUI 専用であり、`--describe` には含まれず、シナリオからは読むことも書くこともできません（[control-api.md](control-api.md#peer-と変数の情報peerswatch) の「Peer と変数の情報（`peers()`、`watch()`）」）。gRPC は使いません（Control Server のないビルドでも動きます）。
+シナリオが使う変数は、`ecu_main` で作った ECU が宣言したものと、組み込みのバス接続変数 `ecu.connected` および `ecu.bus.<net>.{connected,tx,rx}` です（[ecu-executable.md](ecu-executable.md#組み込みのバス接続変数) の「組み込みのバス接続変数」）。名前は `vehicle_sil_launch check --json` の `participants[].variables` でわかります。実行時に追加される `peer.*` および `j1939.<net>.*` 監視変数は Control API とブラウザの GUI 専用であり、`--describe` には含まれず、シナリオからは読むことも書くこともできません（[control-api.md](control-api.md#peer-と変数の情報peerswatch) の「Peer と変数の情報（`peers()`、`watch()`）」）。gRPC は使いません（Control Server のないビルドでも動きます）。
 
 このドキュメントでは、シナリオの `steps` に書く 1 項目を「手順」と呼びます。「ステップ」は、ECU や controller が仮想時間を 1 回進める単位のことです。
 
@@ -126,7 +126,21 @@ steps:
     within_ms: 200
 ```
 
-`simulation.yaml` を書き換えずにネットワーク・participant・コントローラー・方向（`tx` / `rx` / `both`）単位で選択的に CAN 通信を遮断したいときは、シナリオファイルの最上位キー `faults` に直接記述します（`check`・`run`・`test` のいずれでも使えます）。
+実行中に特定 1 本のバス `<net>`（CAN、LIN、Ethernet）だけを方向別（送受信 `connected`、送信のみ `tx`、受信のみ `rx`）に抜線・再接続したいときは、`wait_until` 後の条件連動抜線を含め、シナリオ `steps:` の `set:` や Python Control SDK、ブラウザ GUI の通常変数操作から `<participant>.ecu.bus.<net>.{connected,tx,rx}` に `false` / `true` を書き込みます。
+
+```yaml
+steps:
+  - wait_until: { Dashboard.dashboard.engine_speed: { ge: 1000 } }
+    timeout_ms: 500
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: false }
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 400
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: true }
+  - expect: { Dashboard.dashboard.engine_lost: false }
+    within_ms: 200
+```
+
+`simulation.yaml` を書き換えずに、模擬バス側で固定の仮想時刻区間 `[from_ms, until_ms)` にわたって CAN 通信を選択遮断したいときは、シナリオファイルの最上位キー `faults` に直接記述します（`check`・`run`・`test` のいずれでも使えます）。バス側 `faults` と ECU 側ゲート（`ecu.bus.<net>.*` / `ecu.connected`）の使い分け、`announce_again()` の挙動、`CanBusSimulator` 併用時の注意点は [simulation-run.md](simulation-run.md#バス側-faults-と-ecu-側ゲートの使い分け) の「バス側 `faults` と ECU 側ゲートの使い分け」を参照してください。
 
 ## ファイルの形式
 
@@ -389,7 +403,7 @@ Control Peer が切断されたとき（`PeerInfo::connected == false`）、そ�
 
 - `expect`、`wait_until`、`within_ms`、`hold_for_ms`、`ramp`/`wave` 併設の `expect`（左右どちらかの変数間比較を含む）は、`t_disc` より前の古い値で偽合格しません。失敗詳細には `participant '<name>' disconnected at <t> ms` を記録します。
 - 同様に、Control Server の `GetSnapshot` と `GetValues` も切断済み Peer（`PeerInfo::connected == false`）の古いキャッシュ値をライブ値として返しません。
-- **適用範囲**: このガードは **Control Peer の切断**（`PeerInfo::connected == false`）に適用されます。`ecu.connected: false` や CAN `faults` でバスからだけ切断されたライブ ECU は Control リンクを維持し続けて自身の変数を送信するため、ライブ ECU のバス断を検証するシナリオは、受信側 ECU の明示的なタイムアウト・途絶検出状態変数（例: `Dashboard.dashboard.engine_lost: true`）で検証してください。
+- **適用範囲**: このガードは **Control Peer の切断**（`PeerInfo::connected == false`）に適用されます。`ecu.connected: false`、`ecu.bus.<net>.{connected,tx,rx}: false`、または CAN `faults` でバスからだけ切断されたライブ ECU は Control リンクを維持し続けて自身の変数を送信するため、ライブ ECU のバス断を検証するシナリオは、受信側 ECU の明示的なタイムアウト・途絶検出状態変数（例: `Dashboard.dashboard.engine_lost: true`）で検証してください。
 
 ## 書き込み
 

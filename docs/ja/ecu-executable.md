@@ -296,7 +296,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --map-network VehicleCAN=J1939
 |---|---|
 | 替わる単位 | 名前ごとに効きます。同じ名前の `j1939()` と `can()` は両方替わります。`lin_master()`、`lin_slave()`、`ethernet()` のネットワークも同じです。書いていないネットワークは、コードの名前のままです。2 つの名前が同じもの（`CAN=CAN`）は、何も替えません。 |
 | 替わるもの | SIL Kit のネットワークの名前と、`Peer` の監視の出力の名前（`j1939.<シミュレーションの名前>.` で始まる変数と、ノードの状態のイベントの本文）だけです。 |
-| コードの名前のままのもの | コードから見える名前（`ecu.network("J1939_CAN")` など）、SIL Kit のコントローラーの名前、`--describe` の `networks[].name` です。 |
+| コードの名前のままのもの | コードから見える名前（`ecu.network("J1939_CAN")` など）、SIL Kit のコントローラーの名前、`--describe` の `networks[].name`、および組み込みのバス接続変数 `ecu.bus.<net>.{connected,tx,rx}` の `<net>` 部分です。 |
 | `--describe` と `--local` | どちらにも付けられません（終了コード 4）。`--describe` の出力は引数で変わりません。`--map-network` を受け取れる実行ファイルは、`features` に `"map-network"` を出します（[キー](#キー)）。`--local` での監視の出力は、コードの名前です。 |
 
 終了コード 4 になる値: `=` がない、どちらかの名前が空、同じシミュレーションの名前を 2 回、同じ実行ファイルの名前を 2 回、ASCII でも UTF-8 でもない値、Windows では ASCII でない文字のある値。
@@ -380,7 +380,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 
 | 接頭辞 | 使う変数 | 例 |
 |---|---|---|
-| `ecu.` | どの ECU にもある変数 | `ecu.connected` |
+| `ecu.` | vehicle-sil が ECU に追加する組み込み変数 | `ecu.connected`、`ecu.bus.<net>.connected` |
 | `peer.` | `Peer` が追加する監視用の変数 | `peer.steps` |
 | `j1939.` | `Peer` が J1939 のネットワークごとに追加する監視用の変数（`j1939.<ネットワーク名>.`） | `j1939.J1939_CAN.frames_sent` |
 | `can.`、`lin.`、`eth.` | raw CAN のチャネル、LIN のノード、Ethernet のチャネルの監視用の変数のために空けてある（まだない） | |
@@ -420,9 +420,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 
 **`nodes`**: `address` は、ノードが求めたアドレスです。Address Claim で別のアドレスになった後も変わりません（今のアドレスは `Node::address()`、求めたアドレスは `Node::requested_address()`）。`j1939::kNullAddress`（254）は、任意アドレスの範囲から空いているものを取るノードです。`name` は NAME です（NAME を持たないノードは空。JSON のキーは `j1939_name`）。`arbitrary_address_capable()` は、NAME の任意アドレスの bit です。
 
-**`variables`**: 先頭は、どの ECU にもある入力 `ecu.connected` で、Agent を作る前でも並びます。その後に、ECU が宣言した変数（`input()`、`output()` などと、`agent()` に直接登録したもの）が宣言した順に並びます。`Peer` が追加する監視用の変数（`PeerOptions::monitor`）は含みません。
-
-`ecu.connected` は bool の入力で、`false` の間、ECU はすべてのバスから切断されます。ステップは動き続けます（[internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus (`ecu.connected`)」）。
+**`variables`**: 先頭は、どの ECU にもある入力 `ecu.connected` で、Agent を作る前でも並びます。その後に ECU 自身が宣言した変数（`input()`、`output()` などと、`agent()` に直接登録したもの）が宣言した順に並び（`"builtin": false`）、続いて ECU に登録された各バス `<net>`（CAN、LIN、Ethernet）に対する 3 つの組み込み `bool` 入力（`"builtin": true`、初期値 `true`）`ecu.bus.<net>.connected`、`ecu.bus.<net>.tx`、`ecu.bus.<net>.rx` が並びます。`Peer` が追加する監視用の変数（`PeerOptions::monitor`）は含みません。
 
 `describe()` を呼べる時点と、返す内容のルールは次のとおりです。
 
@@ -434,6 +432,26 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | 実装による違い | 同じクラスで同じように組み立てた ECU は、`Peer`（仮想時間）と `LocalBench` で同じ内容を返します（`name` と `step` を含めて）。 |
 | 実行の前後 | 実行の前と後でも同じ内容です。 |
 | 比較 | `EcuDescription` とそのメンバーの型は `==` で比べられます。 |
+
+### 組み込みのバス接続変数
+
+各 ECU は、ステップ・タイマー・Control リンクを動かし続けたままバスとの接続を切り替えられる組み込み `bool` 入力（`"builtin": true`、初期値 `true`）を公開します（[internals/execution.md](../internals/execution.md#disconnecting-from-the-bus-ecuconnected) の「The `Ecu` class」の「Disconnecting from the bus (`ecu.connected`)」）。
+
+| 変数 | 対象範囲 | 方向 | ステップ `T` での適用位置 | `T1` で `false`、`T2` で `true` の遮断区間 | 再接続時の J1939 `announce_again()` |
+|---|---|---|---|---|---|
+| `ecu.connected` | 全バス一括（CAN、LIN、Ethernet） | 送受信（both） | ポート受信後、アプリ処理前（`Agent::on_step_begin(T)`） | TX: `[T1, T2)`、RX: `(T1, T2]` | あり（`NetworkOptions::on_reconnect` に従う） |
+| `ecu.bus.<net>.connected` | 特定バス `<net>`（CAN、LIN、Ethernet） | 送受信（both） | ポート受信前（`before_step(T)` / `Agent::on_pre_step(T)`） | TX・RX とも `[T1, T2)`（対称） | なし |
+| `ecu.bus.<net>.tx` | 特定バス `<net>`（CAN、LIN、Ethernet） | 送信のみ（tx） | ポート受信前（`before_step(T)` / `Agent::on_pre_step(T)`） | TX: `[T1, T2)` | なし |
+| `ecu.bus.<net>.rx` | 特定バス `<net>`（CAN、LIN、Ethernet） | 受信のみ（rx） | ポート受信前（`before_step(T)` / `Agent::on_pre_step(T)`） | RX: `[T1, T2)` | なし |
+
+- **併存ルール（実効接続）**: `ecu.connected` とバス別ゲートは、各バス `<net>`・各方向について論理積（AND）で効きます。
+  - 実効 TX = `ecu.connected` AND `ecu.bus.<net>.connected` AND `ecu.bus.<net>.tx`
+  - 実効 RX = `ecu.connected`（イベント時刻に対する判定）AND `ecu.bus.<net>.connected` AND `ecu.bus.<net>.rx`
+- **`[T1, T2)` の対称性**: `ecu.bus.<net>.{connected,tx,rx}` はステップ `T` のポート受信前（`before_step(T)`）で適用されるため、`T1` で `false`・`T2` で `true` とすると TX・RX とも半開区間 `[T1, T2)` で対称に遮断されます。
+- **バス別再接続時の J1939 `announce_again()` 非発火**: バス別ゲート（`ecu.bus.<net>.{connected,tx,rx}`）を `false` → `true` に戻しても J1939 の `announce_again()` は自動発火しません。自動 `announce_again()` は `ecu.connected` の `false` → `true` のみです。
+- **宣言タイミング**: バス別変数 `ecu.bus.<net>.{connected,tx,rx}` は、Agent のスキーマが確定する前（`complete_schema()`。シミュレーション開始時や `--describe` 時に確定）までに登録されたすべてのバスに対して宣言されます。
+- **ネットワーク名の改名（`--map-network` / `network_names`）**: シミュレーションでネットワーク名を変更しても、変数名 `ecu.bus.<net>.{connected,tx,rx}` の `<net>` は実行ファイル側のネットワーク名（`--describe` に出る名前）のままです。`timeline.json` の `faults[]` では `network` がシミュレーション上のネットワーク名へ解決されます。
+- **`rx`-only 遮断による送信バッファ保護**: `ecu.bus.<net>.rx = false` は `<net>` の受信フレームだけを破棄し、自 ECU の送信・`TransmitCompleted`（`TxConfirmation`）・`outstanding` 管理には一切影響しません。`TxConfirmation` 待ちの送信メールボックスを持つ ECU や統合 DLL で受信タイムアウトを検証するときに適しています。
 
 ## JSON の形式
 
@@ -488,7 +506,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `networks[].nodes[].j1939_name` | NAME（`"0x"` と 16 桁）。NAME のないノードは `null` |
 | `networks[].nodes[].arbitrary_address_capable` | NAME の任意アドレスの bit（NAME がなければ `false`） |
 | `networks[].mac` | イーサネットのネットワークでの ECU のアドレス（`"02:00:00:00:00:01"` の形、小文字）。出力していないときと、イーサネット以外のネットワークでは `null` |
-| `variables` | 変数の配列（`ecu.connected`、続いて宣言の順） |
+| `variables` | 変数の配列（先頭に `ecu.connected`、続いて ECU の宣言した変数が宣言順、その後にバス別の組み込みゲート `ecu.bus.<net>.{connected,tx,rx}`） |
 | `variables[].name` | 変数の名前 |
 | `variables[].type` | `"bool"`、`"integer"`、`"real"`、`"enum"` |
 | `variables[].causality` | `"input"`、`"output"`、`"parameter"` |
@@ -498,7 +516,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `variables[].description` | 説明（なければ `""`） |
 | `variables[].initial` | ECU の宣言が終わった時点、最初のステップより前の値。真偽値、整数（`"enum"` は `value`）または数値。ECU が最初のステップや開始処理で別の値を設定すると、0 ms の値はこれと違うことがある。読めなかったときは `null` |
 | `variables[].items` | `"enum"` の値の配列（`name` と、64 ビットの整数の `value`）。ほかの型では空 |
-| `variables[].builtin` | `true` は vehicle-sil がどの ECU にも付ける変数（名前が `ecu.` で始まる。`ecu.connected`）、`false` は ECU が宣言した変数 |
+| `variables[].builtin` | `true` は vehicle-sil が追加する組み込み変数（名前が `ecu.` で始まる `ecu.connected` と `ecu.bus.<net>.{connected,tx,rx}`）、`false` は ECU が宣言した変数 |
 | `control` | この実行ファイルが `--registry-uri` のときに変数をシミュレーションに公開するなら、その方法。公開しない（`--no-control`）なら `null` |
 | `control.transport` | トランスポート。今は `"silkit"`（SIL Kit の publish/subscribe）だけ |
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
@@ -583,6 +601,45 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
       "initial": 0,
       "items": [],
       "builtin": false
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus J1939_CAN; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus J1939_CAN; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus J1939_CAN; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
     }
   ],
   "control": {

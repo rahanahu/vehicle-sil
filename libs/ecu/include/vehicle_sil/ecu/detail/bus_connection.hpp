@@ -15,28 +15,68 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace vehicle_sil::detail {
 
 /// The input every ECU has: true while the ECU is on its buses.
 inline constexpr std::string_view kConnectedVariable = "ecu.connected";
+/// The prefix of the per-bus connection gate inputs: "ecu.bus.<net>.{connected,tx,rx}".
+inline constexpr std::string_view kBusVariablePrefix = "ecu.bus.";
 
-/// Whether one ECU is on its buses (all of them: CAN, LIN and Ethernet). The ECU's step writes it (the
-/// input kConnectedVariable, applied with the other writes before the application); the ports of
-/// the ECU read it (GatedCanPort, GatedLinPort, GatedEthPort).
+[[nodiscard]] inline std::string bus_connected_variable(std::string_view network)
+{
+    std::string out(kBusVariablePrefix);
+    out += network;
+    out += ".connected";
+    return out;
+}
+
+[[nodiscard]] inline std::string bus_tx_variable(std::string_view network)
+{
+    std::string out(kBusVariablePrefix);
+    out += network;
+    out += ".tx";
+    return out;
+}
+
+[[nodiscard]] inline std::string bus_rx_variable(std::string_view network)
+{
+    std::string out(kBusVariablePrefix);
+    out += network;
+    out += ".rx";
+    return out;
+}
+
+/// Per-bus directional gate state for one network of an ECU (ecu.bus.<net>.{connected,tx,rx}).
+/// Written on the step thread before bus receive (Agent::on_pre_step()); read by the gated ports
+/// (also from LIN callbacks on another thread).
+struct BusGate
+{
+    std::string name;
+    std::atomic<bool> connected{true};
+    std::atomic<bool> tx{true};
+    std::atomic<bool> rx{true};
+
+    explicit BusGate(std::string bus_name) : name(std::move(bus_name)) {}
+};
+
+/// Whether one ECU is on its buses (all of them: CAN, LIN and Ethernet), plus optional per-bus
+/// directional gates (ecu.bus.<net>.{connected,tx,rx}). The ECU's step writes them (kConnectedVariable
+/// in Agent::on_step_begin(); per-bus gates in Agent::on_pre_step()); the ports of the ECU read
+/// them (GatedCanPort, GatedLinPort, GatedEthPort).
 ///
-/// - What the ECU sends in a step leaves only if it is connected in that step (after the writes
-///   of the step).
-/// - A bus event stamped `t` (a frame, a LIN header) reaches the ECU only if it was connected
-///   after the last change made in a step before `t`: a change in the step at P applies to the
-///   events stamped after P. So the result does not depend on whether an event stamped P arrives
-///   before or after the ECU's own step at P (SIL Kit, the order of the ECUs on LocalBench).
-///   This needs at most one change per step and the events stamped up to a change to have
-///   arrived before the next change (true for virtual time: what is sent at T has arrived by
-///   every step after T).
+/// - Effective TX: ecu.connected() && bus.connected && bus.tx.
+/// - Effective RX: ecu.connected_for(time) && bus.connected && bus.rx.
+/// - For kConnectedVariable: a bus event stamped `t` reaches the ECU only if it was connected
+///   after the last change made in a step before `t` (TX [T1, T2), RX (T1, T2]).
+/// - For per-bus gates: applied before bus receive (Agent::on_pre_step()), so both TX and RX are
+///   gated on the symmetric half-open interval [T1, T2), and reconnecting does not trigger on_reconnect().
 ///
 /// Thread safe (the LIN ports report on their own thread).
 class BusConnection
@@ -48,21 +88,45 @@ public:
 
     /// Called by the ECU before the writes of the step at `now` (the time a change is made at).
     void begin_step(SimTime now);
-    /// true while connected (for what is sent now).
+    /// true while connected globally (ecu.connected, for what is sent now).
     [[nodiscard]] bool connected() const;
-    /// For an event stamped `time` (see the class comment).
+    /// For an event stamped `time` (ecu.connected; see the class comment).
     [[nodiscard]] bool connected_for(SimTime time) const;
+    /// Registers a named bus and returns its gate handle (idempotent; nullptr for an empty name).
+    /// If `added` is non-null, sets `*added` to true when a new bus entry was created.
+    [[nodiscard]] const BusGate* register_bus(std::string_view network, bool* added = nullptr);
+    /// The names of the registered buses, in registration order.
+    [[nodiscard]] std::vector<std::string> bus_names() const;
+    /// Current per-bus gate states (true if the network is not registered).
+    [[nodiscard]] bool bus_connected(std::string_view network) const;
+    [[nodiscard]] bool bus_tx(std::string_view network) const;
+    [[nodiscard]] bool bus_rx(std::string_view network) const;
+    /// Direct per-bus gate setters (primarily for unit tests; no-op if not registered).
+    void set_bus_connected(std::string_view network, bool value);
+    void set_bus_tx(std::string_view network, bool value);
+    void set_bus_rx(std::string_view network, bool value);
+    /// Effective TX gate: connected() && (bus == nullptr || (bus->connected && bus->tx)).
+    [[nodiscard]] bool can_tx(const BusGate* bus) const;
+    /// Per-bus RX gate only: bus == nullptr || (bus->connected && bus->rx).
+    [[nodiscard]] static bool bus_can_rx(const BusGate* bus) noexcept;
+    /// Effective RX gate: connected_for(time) && bus_can_rx(bus).
+    [[nodiscard]] bool can_rx(const BusGate* bus, SimTime time) const;
     /// What the ECU does when it comes back (its J1939 networks: announce_again()). Called once
     /// in the step it comes back in, if it was off before that step (not for a write of false and
-    /// then true in one step). Set before the run.
+    /// then true in one step). Only triggered by kConnectedVariable, not per-bus gates. Set before the run.
     void set_on_reconnect(std::function<void()> fn) { on_reconnect_ = std::move(fn); }
     /// Registers kConnectedVariable on `agent` (a bool input, true at the start). Its setter
     /// calls set().
     void declare(control::Agent& agent);
+    /// Registers ecu.bus.<net>.{connected,tx,rx} as pre-step bool inputs on `agent` for every
+    /// registered bus, in registration order.
+    void declare_buses(control::Agent& agent);
     /// The write of the input in the current step.
     void set(bool connected);
 
 private:
+    [[nodiscard]] BusGate* find_bus_locked(std::string_view network) const noexcept;
+
     mutable std::mutex mutex_;
     bool current_ = true;
     bool previous_ = true; ///< before the step changed_at_
@@ -70,6 +134,7 @@ private:
     std::optional<SimTime> reconnected_at_; ///< the step on_reconnect_ last ran in
     SimTime now_{};
     std::function<void()> on_reconnect_;
+    std::vector<std::unique_ptr<BusGate>> buses_;
 };
 
 /// A CAN port of an ECU that keeps the ECU off the bus while it is not connected: send() returns
@@ -80,7 +145,12 @@ private:
 class GatedCanPort final : public can::Port
 {
 public:
-    GatedCanPort(can::Port& inner, const BusConnection& connection) noexcept : inner_(inner), connection_(connection) {}
+    GatedCanPort(can::Port& inner, const BusConnection& connection, const BusGate* bus = nullptr) noexcept :
+      inner_(inner), connection_(connection), bus_(bus)
+    {
+    }
+
+    void set_bus(const BusGate* bus) noexcept { bus_ = bus; }
 
     [[nodiscard]] can::TimeDomain time_domain() const noexcept override { return inner_.time_domain(); }
     [[nodiscard]] can::TransmitCapabilities transmit_capabilities() const noexcept override
@@ -99,6 +169,7 @@ public:
 private:
     can::Port& inner_;
     const BusConnection& connection_;
+    const BusGate* bus_ = nullptr;
 };
 
 /// An Ethernet port of an ECU that keeps the ECU off the network while it is not connected, like
@@ -108,7 +179,12 @@ private:
 class GatedEthPort final : public eth::Port
 {
 public:
-    GatedEthPort(eth::Port& inner, const BusConnection& connection) noexcept : inner_(inner), connection_(connection) {}
+    GatedEthPort(eth::Port& inner, const BusConnection& connection, const BusGate* bus = nullptr) noexcept :
+      inner_(inner), connection_(connection), bus_(bus)
+    {
+    }
+
+    void set_bus(const BusGate* bus) noexcept { bus_ = bus; }
 
     [[nodiscard]] eth::TimeDomain time_domain() const noexcept override { return inner_.time_domain(); }
     [[nodiscard]] eth::TransmitCapabilities transmit_capabilities() const noexcept override
@@ -127,25 +203,29 @@ public:
 private:
     eth::Port& inner_;
     const BusConnection& connection_;
+    const BusGate* bus_ = nullptr;
 };
 
 /// A LIN port of an ECU that keeps the ECU off the bus while it is not connected: what the node
-/// sends (headers, frames, the go-to-sleep command, wakeup pulses) does not go to `inner`, and
-/// the events of the bus do not reach the node. A master then gets no response to its headers
-/// (LinResultStatus::NoResponse); a slave gets no headers, so it answers none. The results of a
-/// master's header that went out pass, also if the master went off in the rest of the slot (they
-/// are decided by the state the header was sent with). open(), resume() and respond() (only from
-/// on_header(), which passed) always pass. `inner` and `connection` must outlive it.
+/// sends (headers, frames, slave responses, the go-to-sleep command, wakeup pulses) does not go
+/// to `inner` when TX is blocked, and the events of the bus do not reach the node when RX is
+/// blocked. For the global ecu.connected gate, the results of a master's header that went out
+/// pass even if the master went off later in the slot; the per-bus RX gate (ecu.bus.<net>.rx /
+/// connected) is checked on on_response() for both master and slave. open() and resume() always
+/// pass. `inner` and `connection` must outlive it.
 class GatedLinPort final : public lin::LinPort, private lin::LinPortListener
 {
 public:
-    GatedLinPort(lin::LinPort& inner, const BusConnection& connection, lin::LinRole role) noexcept :
-      inner_(inner), connection_(connection), role_(role)
+    GatedLinPort(lin::LinPort& inner, const BusConnection& connection, lin::LinRole role,
+                 const BusGate* bus = nullptr) noexcept :
+      inner_(inner), connection_(connection), role_(role), bus_(bus)
     {
     }
     GatedLinPort(const GatedLinPort&) = delete;
     GatedLinPort& operator=(const GatedLinPort&) = delete;
     ~GatedLinPort() override { inner_.set_listener(nullptr); }
+
+    void set_bus(const BusGate* bus) noexcept { bus_ = bus; }
 
     void set_listener(lin::LinPortListener* listener) override
     {
@@ -156,7 +236,7 @@ public:
     void send_header(SimTime now, lin::LinId id, std::uint8_t data_length, lin::LinChecksumModel checksum_model) override;
     void send_frame(SimTime now, const lin::LinFrame& frame) override;
     void send_go_to_sleep(SimTime now) override;
-    void respond(SimTime header_time, const lin::LinFrame& frame) override { inner_.respond(header_time, frame); }
+    void respond(SimTime header_time, const lin::LinFrame& frame) override;
     void send_wakeup(SimTime now) override;
     void resume() override { inner_.resume(); }
 
@@ -171,6 +251,7 @@ private:
     lin::LinPort& inner_;
     const BusConnection& connection_;
     lin::LinRole role_;
+    const BusGate* bus_ = nullptr;
     lin::LinPortListener* listener_ = nullptr;
     /// Master: the identifier of the header (or own frame) of the current slot if it went out,
     /// else kNone. Set on the step thread; read where the port reports.

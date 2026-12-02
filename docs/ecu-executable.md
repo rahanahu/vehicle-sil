@@ -296,7 +296,7 @@ The value is `<simulation name>=<executable name>`, in that direction. In the ex
 |---|---|
 | What is renamed | A name, not a call. `j1939()` and `can()` with the same name are both renamed, and the networks of `lin_master()`, `lin_slave()` and `ethernet()` the same way. Networks that are not listed keep the code's name. A mapping onto the same name (`CAN=CAN`) changes nothing. |
 | What changes | Only the name of the SIL Kit network and the names in the monitoring output of `Peer` (the variables that start with `j1939.<simulation name>.`, and the text of the node state events). |
-| What keeps the code's name | The names that the code sees (`ecu.network("J1939_CAN")` and the like), the names of the SIL Kit controllers and `networks[].name` in `--describe`. |
+| What keeps the code's name | The names that the code sees (`ecu.network("J1939_CAN")` and the like), the names of the SIL Kit controllers, `networks[].name` in `--describe`, and the `<net>` segment of the built-in bus gate variables `ecu.bus.<net>.{connected,tx,rx}`. |
 | `--describe` and `--local` | Not allowed with either (exit code 4). The `--describe` output does not depend on the arguments: an executable that accepts `--map-network` lists `"map-network"` in `features` (see [Keys](#keys)). Under `--local`, the monitoring output uses the code's names. |
 
 Values that give exit code 4: no `=`, an empty name on either side, the same simulation name twice, the same executable name twice, a value that is neither ASCII nor UTF-8, and on Windows a value with a non-ASCII character.
@@ -380,7 +380,7 @@ Names that start with these prefixes are for the variables that vehicle-sil adds
 
 | Prefix | Used for | Example |
 |---|---|---|
-| `ecu.` | Variables that every ECU has | `ecu.connected` |
+| `ecu.` | Built-in variables that vehicle-sil adds to an ECU | `ecu.connected`, `ecu.bus.<net>.connected` |
 | `peer.` | Monitoring variables that `Peer` adds | `peer.steps` |
 | `j1939.` | Monitoring variables that `Peer` adds for each J1939 network (`j1939.<network name>.`) | `j1939.J1939_CAN.frames_sent` |
 | `can.`, `lin.`, `eth.` | Kept for the monitoring variables of raw CAN channels, LIN nodes and Ethernet channels (none yet) | |
@@ -420,9 +420,7 @@ The `std::invalid_argument` of `input()` and the like is the same for `Peer` and
 
 **`nodes`**: `address` is the address that the node requested. It does not change when address claiming leaves the node at another address (the current address is `Node::address()`, the requested one `Node::requested_address()`). `j1939::kNullAddress` (254) marks a node that takes a free address from the arbitrary address range. `name` is the NAME (empty for a node without a NAME; the JSON key is `j1939_name`). `arbitrary_address_capable()` is the arbitrary address bit of the NAME.
 
-**`variables`**: First comes `ecu.connected`, the input that every ECU has; it is listed even before the Agent is created. Then come the variables the ECU declared (with `input()`, `output()` and the like, and those registered directly with `agent()`), in declaration order. The monitoring variables that `Peer` adds (`PeerOptions::monitor`) are not included.
-
-`ecu.connected` is a bool input. While it is `false`, the ECU is disconnected from all its buses, and its steps keep running (see "Disconnecting from the bus (`ecu.connected`)" in [internals/execution.md](internals/execution.md#disconnecting-from-the-bus-ecuconnected)).
+**`variables`**: First comes `ecu.connected`, the input that every ECU has; it is listed even before the Agent is created. Then come the ECU's own declared variables (declared with `input()`, `output()` and the like, or registered directly with `agent()`) in declaration order (`"builtin": false`), followed by three built-in `bool` inputs (`"builtin": true`, initial value `true`) for each registered bus `<net>` (CAN, LIN, and Ethernet): `ecu.bus.<net>.connected`, `ecu.bus.<net>.tx`, and `ecu.bus.<net>.rx`. The monitoring variables that `Peer` adds (`PeerOptions::monitor`) are not included.
 
 When you can call `describe()`, and what it returns:
 
@@ -434,6 +432,26 @@ When you can call `describe()`, and what it returns:
 | Differences between implementations | An ECU built the same way from the same class returns the same content on `Peer` (virtual time) and on `LocalBench`, including `name` and `step`. |
 | Before and after the run | The same content. |
 | Comparison | `EcuDescription` and the types of its members can be compared with `==`. |
+
+### Built-in bus connection variables
+
+Every ECU exposes built-in `bool` inputs (`"builtin": true`, initial value `true`) that disconnect the ECU from its buses while its steps, timers, and Control link keep running (see "Disconnecting from the bus" in [internals/execution.md](internals/execution.md#disconnecting-from-the-bus-ecuconnected)):
+
+| Variable | Scope | Direction | When applied in step `T` | Cut interval for `false` at `T1`, `true` at `T2` | J1939 `announce_again()` on reconnect |
+|---|---|---|---|---|---|
+| `ecu.connected` | All buses (CAN, LIN, Ethernet) | Both TX and RX | After port receive, before application (`Agent::on_step_begin(T)`) | TX: `[T1, T2)`, RX: `(T1, T2]` | Yes (controlled by `NetworkOptions::on_reconnect`) |
+| `ecu.bus.<net>.connected` | Single bus `<net>` (CAN, LIN, Ethernet) | Both TX and RX | Before port receive (`before_step(T)` / `Agent::on_pre_step(T)`) | TX and RX both `[T1, T2)` (symmetric) | No |
+| `ecu.bus.<net>.tx` | Single bus `<net>` (CAN, LIN, Ethernet) | TX only | Before port receive (`before_step(T)` / `Agent::on_pre_step(T)`) | TX: `[T1, T2)` | No |
+| `ecu.bus.<net>.rx` | Single bus `<net>` (CAN, LIN, Ethernet) | RX only | Before port receive (`before_step(T)` / `Agent::on_pre_step(T)`) | RX: `[T1, T2)` | No |
+
+- **Coexistence and effective connection**: `ecu.connected` and the per-bus gates combine by logical AND for each direction on bus `<net>`:
+  - Effective TX = `ecu.connected` AND `ecu.bus.<net>.connected` AND `ecu.bus.<net>.tx`
+  - Effective RX = `ecu.connected` (judged for the event time) AND `ecu.bus.<net>.connected` AND `ecu.bus.<net>.rx`
+- **Symmetric `[T1, T2)` timing**: Because `ecu.bus.<net>.{connected,tx,rx}` are applied before port reception in step `T` (`before_step(T)`), setting one to `false` at `T1` and back to `true` at `T2` suppresses both TX and RX symmetrically over the half-open interval `[T1, T2)`.
+- **No automatic J1939 `announce_again()` on per-bus reconnect**: Reconnecting a per-bus variable (`ecu.bus.<net>.{connected,tx,rx}` `false` → `true`) does not automatically trigger J1939 `announce_again()`. Automatic `announce_again()` remains exclusive to `ecu.connected` `false` → `true`.
+- **Registration timing**: Per-bus variables `ecu.bus.<net>.{connected,tx,rx}` are declared for every bus registered before the Agent's schema is finalized (`complete_schema()`, which runs at simulation start or `--describe`).
+- **Network renaming (`--map-network` / `network_names`)**: When a network is renamed for a simulation, `<net>` in `ecu.bus.<net>.{connected,tx,rx}` keeps the executable's network name (matching `--describe`), while `timeline.json` `faults[]` resolves `network` to the simulation network name.
+- **Protecting sender transmit buffers with `rx`-only cuts**: Setting `ecu.bus.<net>.rx = false` discards only incoming frames on `<net>` and leaves the ECU's own transmissions, `TransmitCompleted` (`TxConfirmation`), and `outstanding` tracking completely intact. Use `ecu.bus.<net>.rx = false` when testing receive-timeout handling on an ECU or integrated DLL whose transmit mailboxes wait for `TxConfirmation`.
 
 ## JSON format
 
@@ -488,7 +506,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `networks[].nodes[].j1939_name` | NAME (`"0x"` and 16 digits). `null` for a node without a NAME |
 | `networks[].nodes[].arbitrary_address_capable` | The arbitrary address bit of the NAME (`false` without a NAME) |
 | `networks[].mac` | The ECU's address on an Ethernet network (in the form `"02:00:00:00:00:01"`, lower case). `null` if not reported, and on networks other than Ethernet |
-| `variables` | Array of variables (`ecu.connected`, then in declaration order) |
+| `variables` | Array of variables (`ecu.connected` first, then the ECU's declared variables in declaration order, followed by the per-bus built-in gates `ecu.bus.<net>.{connected,tx,rx}`) |
 | `variables[].name` | Name of the variable |
 | `variables[].type` | `"bool"`, `"integer"`, `"real"`, `"enum"` |
 | `variables[].causality` | `"input"`, `"output"`, `"parameter"` |
@@ -498,7 +516,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `variables[].description` | Description (`""` if none) |
 | `variables[].initial` | The value when the ECU's declarations ended, before the first step: a boolean, an integer (an `"enum"`: its `value`) or a number. The ECU may set another value in its first step or start-up, so the value at 0 ms can differ. `null` if it could not be read |
 | `variables[].items` | Array of the values of an `"enum"` (`name` and a 64-bit integer `value`). Empty for other types |
-| `variables[].builtin` | `true`: a variable that vehicle-sil gives every ECU (its name starts with `ecu.`; `ecu.connected`). `false`: a variable that the ECU declared |
+| `variables[].builtin` | `true`: a built-in variable that vehicle-sil adds (its name starts with `ecu.`, such as `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}`). `false`: a variable that the ECU declared |
 | `control` | How this executable exposes its variables to the simulation under `--registry-uri`. `null` if it does not (`--no-control`) |
 | `control.transport` | The transport. Currently only `"silkit"` (SIL Kit publish/subscribe) |
 | `control.wire_version` | The message format version (an integer) |
@@ -583,6 +601,45 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
       "initial": 0,
       "items": [],
       "builtin": false
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus J1939_CAN; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus J1939_CAN; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.J1939_CAN.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus J1939_CAN; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
     }
   ],
   "control": {

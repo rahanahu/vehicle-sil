@@ -776,6 +776,100 @@ void scenario_acceptance(const Options& o)
         require(repText == taggedTl0,
                 "tagged repeat run #" + std::to_string(i) + " timeline.json differs from run #0");
     }
+
+    // --- Condition 5: Per-bus directional ECU gate (ecu.bus.<net>.rx) end-to-end via scenario steps ---
+    log("verifying per-bus directional ecu_gate scenario (wait_until + set Dashboard.ecu.bus.J1939_CAN.rx)");
+    write_file(b.sim_dir / "ecu_gate_rx.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "name: dashboard rx ecu gate disconnect\n"
+               "steps:\n"
+               "  - wait_until:\n"
+               "      Dashboard.dashboard.engine_speed: { gt: 0 }\n"
+               "      Dashboard.dashboard.engine_lost: false\n"
+               "    timeout_ms: 500\n"
+               "  - set: { Dashboard.ecu.bus.J1939_CAN.rx: false }\n"
+               "  - wait_until: { Dashboard.dashboard.engine_lost: true }\n"
+               "    timeout_ms: 500\n"
+               "  - set: { Dashboard.ecu.bus.J1939_CAN.rx: true }\n"
+               "  - wait_until: { Dashboard.dashboard.engine_lost: false }\n"
+               "    timeout_ms: 300\n");
+
+    const Captured ecuGateRun = run_launch(
+        b.launch_exe,
+        {"run", "simulation.yaml", "--scenario", "ecu_gate_rx.yaml", "--record-can", "--timeline", "ecu_gate_rx.json",
+         "--json"},
+        b.sim_dir);
+    expect_code(ecuGateRun, 0, "ecu_gate rx scenario run");
+    require(contains(ecuGateRun.standard_output, "\"result\": \"passed\""), "ecu_gate rx run JSON passed");
+
+    const std::string ecuGateTl = read_text(b.sim_dir / "ecu_gate_rx.json");
+    {
+        config::detail::YamlDocument doc(ecuGateTl);
+        const ryml::Tree& t = doc.tree();
+        const ryml::id_type root = doc.root();
+
+        const ryml::id_type faults = find_key(t, root, "faults");
+        require(faults != ryml::NONE && t.is_seq(faults) && t.num_children(faults) == 1,
+                "ecu_gate timeline.json must contain 1 synthesized fault entry");
+        const ryml::id_type f0 = t.first_child(faults);
+        require(i64_val(t, find_key(t, f0, "index")) == 0, "ecu_gate index == 0");
+        require(str_val(t, find_key(t, f0, "placement")) == "ecu_gate", "ecu_gate placement == ecu_gate");
+        require(str_val(t, find_key(t, f0, "network")) == "J1939_CAN", "ecu_gate network == J1939_CAN");
+        require(str_val(t, find_key(t, f0, "participant")) == "Dashboard", "ecu_gate participant == Dashboard");
+        require(find_key(t, f0, "controller") == ryml::NONE, "ecu_gate controller omitted");
+        require(str_val(t, find_key(t, f0, "direction")) == "rx", "ecu_gate direction == rx");
+        const std::int64_t reqStart = i64_val(t, find_key(t, f0, "requested_start_ms"));
+        const std::int64_t reqEnd = i64_val(t, find_key(t, f0, "requested_end_ms"));
+        const double effStart = num_val(t, find_key(t, f0, "effective_start_ms"));
+        const double effEnd = num_val(t, find_key(t, f0, "effective_end_ms"));
+        require(reqStart >= 0 && reqEnd > reqStart,
+                "ecu_gate requested interval must be strictly positive: " + std::to_string(reqStart) + ".." +
+                    std::to_string(reqEnd));
+        require(effStart >= 0.0 && effEnd > effStart,
+                "ecu_gate effective interval must be strictly positive");
+        require(str_val(t, find_key(t, f0, "end_reason")) == "cleared", "ecu_gate end_reason == cleared");
+        const ryml::id_type drops = find_key(t, f0, "drop_counts");
+        require(i64_val(t, find_key(t, drops, "tx_canceled")) == 0, "ecu_gate tx_canceled == 0");
+        require(i64_val(t, find_key(t, drops, "rx_suppressed")) == 0, "ecu_gate rx_suppressed == 0");
+        require(i64_val(t, find_key(t, f0, "matched_controllers")) == 1, "ecu_gate matched_controllers == 1");
+
+        // Bus observer still sees Engine transmitting on J1939_CAN during Dashboard's RX-only gate window.
+        const ryml::id_type frames = find_key(t, root, "can_frames");
+        require(frames != ryml::NONE && t.is_seq(frames), "ecu_gate timeline.json has can_frames");
+        std::size_t engineFramesDuringRxGate = 0;
+        for (auto item = t.first_child(frames); item != ryml::NONE; item = t.next_sibling(item))
+        {
+            const double at = num_val(t, find_key(t, item, "at_ms"));
+            const bool ext = bool_val(t, find_key(t, item, "extended"));
+            if (ext && at >= effStart && at < effEnd)
+            {
+                ++engineFramesDuringRxGate;
+            }
+        }
+        require(engineFramesDuringRxGate >= 2,
+                "Engine must keep transmitting on J1939_CAN during Dashboard RX-only gate, got " +
+                    std::to_string(engineFramesDuringRxGate));
+
+        // Dashboard.dashboard.engine_lost must transition false -> true -> false.
+        const ryml::id_type series = find_key(t, root, "series");
+        require(series != ryml::NONE && t.is_seq(series), "ecu_gate series present");
+        std::vector<bool> lostValues;
+        for (auto s = t.first_child(series); s != ryml::NONE; s = t.next_sibling(s))
+        {
+            if (str_val(t, find_key(t, s, "variable")) == "Dashboard.dashboard.engine_lost" &&
+                str_val(t, find_key(t, s, "source")) == "sampled")
+            {
+                const ryml::id_type pts = find_key(t, s, "points");
+                for (auto pt = t.first_child(pts); pt != ryml::NONE; pt = t.next_sibling(pt))
+                {
+                    const auto valNode = t.next_sibling(t.first_child(pt));
+                    lostValues.push_back(bool_val(t, valNode));
+                }
+            }
+        }
+        require(lostValues == std::vector<bool>({false, true, false}),
+                "ecu_gate Dashboard.dashboard.engine_lost must transition false -> true -> false");
+    }
 }
 
 void scenario_serve_isolation(const Options& o)

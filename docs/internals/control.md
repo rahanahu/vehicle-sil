@@ -163,6 +163,11 @@ In a `Peer`, J1939 receive processing, handlers and timers (such as the Encoder 
 
 Writes applied in the same step are applied in (at, seq) order (a write without `at` sorts as if its time were the time of that step).
 
+Variables declared as `pre_step` inputs (such as `ecu.bus.<net>.{connected,tx,rx}`) are applied earlier in `on_pre_step(now)` (called from `before_step(now)` before port reception) in `(at, seq)` order:
+
+- A due command whose writes all target `pre_step` variables is applied and produces its `CommandResult` in `on_pre_step(now)`.
+- A mixed command containing both `pre_step` and regular variables validates all writes first: if every write is valid, only its `pre_step` writes are applied in `on_pre_step(now)` in `(at, seq)` order while the remaining regular writes are deferred to `on_step_begin(now)` (where they apply and the command emits its `CommandResult`); if any write fails validation, nothing is partially applied in `on_pre_step(now)` and the whole command is deferred to `on_step_begin(now)` to be rejected as usual.
+
 | Condition | Result |
 |---|---|
 | Before the operation was received, the participant had already run a step that starts at or after `at` (a late operation). Default. | Not applied; `Late` |
@@ -195,7 +200,7 @@ If you register a function, the Agent calls it at the end of every step (right a
 
 | Thread | Functions it calls |
 |---|---|
-| The step thread (one) | `on_step_begin`, `on_step_end`, `log`, `set_availability`, `availability`, `availability_version`, `finish` |
+| The step thread (one) | `on_pre_step`, `on_step_begin`, `on_step_end`, `log`, `set_availability`, `availability`, `availability_version`, `finish` |
 | The transport side | `submit`, `drain_results`, `drain_events`, `latest`, `stats` (thread-safe with each other; can be called from several threads) |
 
 - The step thread never waits for the transport side.
@@ -222,7 +227,7 @@ Operations applied in the same step are ordered (seq) as the Hub accepted them. 
 ### Driving from the ECU
 
 - When the ECU creates the Agent, it binds itself to the Agent as the driver (`bind_driver()`).
-- The ECU calls `on_step_begin()` right before the application's processing, `on_step_end()` right after LIN processing and `finish()` when it stops (see "Order within one step" in [execution.md](execution.md#order-within-one-step)).
+- The ECU calls `on_pre_step()` in `before_step(now)` before port reception (applying due `pre_step` writes—including validated `pre_step` writes inside mixed commands—in `(at, seq)` order while deferring non-`pre_step` writes for `on_step_begin(now)`), `on_step_begin()` right before the application's processing, `on_step_end()` right after LIN processing and `finish()` when it stops (see "Order within one step" in [execution.md](execution.md#order-within-one-step)).
 - In a real-time `Peer`, queuing an operation wakes the driver (`Host::post()`; at most one pending wake-up).
 - When a `Peer` starts to stop, it no longer lets the Agent wake it, and it calls `finish()` once steps no longer run. A `submit()` after that returns `Invalid` and does not touch the `Peer`.
 - In `start()`, a `Peer` that has an Agent fixes the schema.
