@@ -20,10 +20,12 @@ import { MatSelectModule } from '@angular/material/select';
 import { RouterLink } from '@angular/router';
 import {
   AfterScenario,
+  CaseOption,
   CheckResult,
   Intent,
   ScenarioParamValue,
   Speed,
+  caseOptionsFor,
   errorMessage,
   isLauncherFinishing,
   isRunActive,
@@ -83,7 +85,6 @@ import {
 } from './run-guidance';
 import { RunSession } from './run-session';
 import { RunStatus } from './run-status';
-import { CaseOption, caseOptionsFor } from './scenario-param-model';
 import { ScenarioParamsPanel } from './scenario-params';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 import { SpeedPicker } from './speed-picker';

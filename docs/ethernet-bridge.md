@@ -20,7 +20,7 @@ For the Vector XL CAN Bridge, see [bridges.md](bridges.md). It is not in the pre
 
 ## First connection
 
-These steps connect the bridge to a TAP device inside the computer, on Linux. With a TAP device that you created beforehand and own, you need no external library and no privileges at run time. With the launcher you need no registry of your own: after step 1, `vehicle_sil_launch connections simulation.yaml` lists the interfaces of this computer, and `vehicle_sil_launch run --connect ETH1=tap:vsil0 simulation.yaml` starts the registry and the bridge (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). Omit `--stop-at-ms` to run without an automatic virtual-time limit. The steps below start the bridge by hand: they assume that `vehicle_sil_ethernet_bridge` and `sil-kit-registry` (from a SIL Kit release, or under `_deps` of a build from source) are in `PATH`.
+These steps connect the bridge to a TAP device inside the computer, on Linux. With a TAP device that you created beforehand and own, you need no external library and no privileges at run time. With the launcher you need no registry of your own: after step 1, `vehicle_sil_launch connections simulation.yaml` lists the interfaces of this computer, and `vehicle_sil_launch run --connect ETH1=tap:vsil0 simulation.yaml` starts the registry and the bridge (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md). Omit `--stop-at-ms` to run without an automatic virtual-time limit. The steps below start the bridge by hand: they assume that `vehicle_sil_ethernet_bridge` and `sil-kit-registry` (from a SIL Kit release, or under `_deps` of a build from source) are in `PATH`.
 
 | Step | What you do | What you see |
 |---|---|---|
@@ -158,7 +158,7 @@ On Linux, write `--backend packet` (or `pcap`) and the name of the network inter
 - What the launcher adds, and what `--describe` writes, are in "[Starting a bridge of your own](bridge-contract.md#starting-a-bridge-of-your-own-role-bridge)" and "[`--describe`](bridge-contract.md#--describe)" in bridge-contract.md. This bridge does not open the interface, load the pcap library or connect to SIL Kit for `--describe`, so `check` works on a computer without Npcap or libpcap.
 - `required: false`: the simulation does not wait for the bridge, and when the run ends, the launcher asks the bridge to stop (see "[Startup order](bridges.md#startup-order)" in [bridges.md](bridges.md) for frames sent before the bridge joins).
 
-To have the launcher start the bridge without an entry in the file, give `--connect <network>=<target>` to `check` and `run` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). The adapter or channel differs from PC to PC, so it is given when you start, not written in the shared file. `run` then starts the bridge before the ECUs, waits until it runs, so that the first frames reach the bus too, and fails the run if the bridge ends (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+To have the launcher start the bridge without an entry in the file, give `--connect <network>=<target>` to `check` and `run` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). The adapter or channel differs from PC to PC, so it is given when you start, not written in the shared file. `run` then starts the bridge before the ECUs, waits until it runs, so that the first frames reach the bus too, and fails the run if the bridge ends (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md).
 
 ### Trying `run --connect` on one computer (Linux)
 
@@ -212,7 +212,7 @@ sudo setcap -r build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge
 
 - Without step 2, the run fails with `connect-failed`, and the bridge's line says which `setcap` command to run.
 - The launcher gives the bridge `--backend packet` here, the default on Linux. To connect a TAP device that you created (see "[First connection](#first-connection)") instead, write the backend in the target: `--connect ETH=tap:vsil0`; on Windows the default is `npcap` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md).
-- A real device on a NIC is connected the same way: give `--connect ETH=<the NIC's name>` instead of `vsil0`. For an automatic test with the device, run a scenario with `--speed 1 --strict` (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+- A real device on a NIC is connected the same way: give `--connect ETH=<the NIC's name>` instead of `vsil0`. For an automatic test with the device, run a scenario with `--speed 1 --strict` (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md).
 - The test `ethernet_bridge.netns.launch` does the same in a network namespace, where it needs neither `sudo` nor `setcap` (see "[`ethernet_bridge.netns.*`](#ethernet_bridgenetns)").
 
 ## Exit codes

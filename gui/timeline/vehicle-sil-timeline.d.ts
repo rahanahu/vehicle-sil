@@ -1,7 +1,8 @@
-// Types of vehicle-sil-timeline.js: the custom element <vehicle-sil-timeline>, which draws a timeline file of
-// vehicle-sil. Importing the file defines the element (it exports nothing):
+// Types of vehicle-sil-timeline.js and @vehicle-sil/gui-client/timeline: the custom element
+// <vehicle-sil-timeline> and headless timeline analysis helpers. Importing defines the custom element
+// when a DOM is present and exports pure analysis functions that also run in DOM-less Node environments:
 //
-//   import '@vehicle-sil/gui-client/timeline';            // the npm package of the client library
+//   import { readTimeline, buildModel, valueAt } from '@vehicle-sil/gui-client/timeline';
 //   const timeline = document.createElement('vehicle-sil-timeline');
 //
 // docs/gui.md ("Putting a timeline on your own screen") says what each attribute, property and event does.
@@ -9,7 +10,10 @@
 /** Words of the element that a page adds or changes: { <language>: { <key of src/messages.ts>: text } }. */
 export type VehicleSilTimelineMessages = Record<
   string,
-  Record<string, string | ((args: Record<string, unknown>) => string)>
+  Record<
+    string,
+    string | Array<string | [string, string]> | ((args: Record<string, unknown>) => string)
+  >
 >;
 
 /** The parts of the element that `hide` can leave out. */
@@ -170,7 +174,7 @@ export interface VehicleSilTimelineElement extends HTMLElement {
   /** The name shown for the file (attribute file-name). */
   fileName: string;
   /** The file itself: its text or its parsed JSON. Shown instead of src while it is not null. */
-  data: string | object | null;
+  data: string | TimelineDocument | Record<string, unknown> | null;
   /** The token sent with src (Authorization: Bearer). Default: the one the GUI's screens keep in the tab. */
   token: string | null;
   /** More headers sent with src. */
@@ -248,15 +252,16 @@ export interface VehicleSilTimelineAttributes {
   to?: string | number;
   variables?: string;
   hide?: string;
-  compact?: boolean | '';
+  compact?: true | '';
   theme?: 'light' | 'dark' | 'auto';
+  lang?: 'en' | 'ja' | (string & {});
 }
 
 /** JS properties accepted by `<vehicle-sil-timeline>`. */
 export interface VehicleSilTimelineProperties {
   src?: string;
   fileName?: string;
-  data?: string | object | null;
+  data?: string | TimelineDocument | Record<string, unknown> | null;
   token?: string | null;
   headers?: Record<string, string> | null;
   cursor?: number | null;
@@ -268,6 +273,7 @@ export interface VehicleSilTimelineProperties {
   hide?: string;
   compact?: boolean;
   theme?: 'light' | 'dark' | 'auto';
+  lang?: 'en' | 'ja' | (string & {});
   messages?: VehicleSilTimelineMessages | null;
 }
 
@@ -280,6 +286,572 @@ export interface VehicleSilTimelineContract {
     readonly events: VehicleSilTimelineEventMap;
   };
 }
+
+/** Scalar value held in a timeline series point or comparison. */
+export type TimelineScalarValue = number | boolean | null | undefined;
+
+/** Virtual-time interval `[fromMs, toMs]`. */
+export type TimelineView = [number, number];
+
+/** Enum item declaration inside a timeline variable entry. */
+export interface TimelineEnumItem {
+  name: string;
+  value: number;
+}
+
+/** Variable entry inside a serialized timeline document. */
+export interface TimelineDocumentVariable {
+  name: string;
+  participant?: string;
+  type: string;
+  causality?: string;
+  unit?: string;
+  min?: number;
+  max?: number;
+  ecu_step_ms?: number;
+  items?: TimelineEnumItem[];
+  written?: boolean;
+  watched?: boolean;
+  recorded?: boolean;
+  [key: string]: unknown;
+}
+
+/** Comparison entry inside a serialized step watch condition. */
+export interface TimelineDocumentComparison {
+  op: string;
+  value?: number | boolean | null;
+  variable?: string;
+  tolerance?: number | null;
+  [key: string]: unknown;
+}
+
+/** Variable condition inside a serialized step watch block. */
+export interface TimelineDocumentWatchCondition {
+  variable: string;
+  compare: TimelineDocumentComparison[];
+  [key: string]: unknown;
+}
+
+/** Watch block inside a serialized step. */
+export interface TimelineDocumentWatch {
+  mode: string;
+  from_ms: number;
+  to_ms?: number | null;
+  conditions: TimelineDocumentWatchCondition[];
+  [key: string]: unknown;
+}
+
+/** Right-hand compared variable entry inside a serialized failed condition. */
+export interface TimelineDocumentFailedCompared {
+  variable?: string;
+  value?: number | boolean | null;
+  sample_ms?: number | null;
+}
+
+/** Failed condition entry inside a serialized step failure. */
+export interface TimelineDocumentFailedCondition {
+  condition: number;
+  value?: number | boolean | null;
+  sample_ms?: number | null;
+  compared?: TimelineDocumentFailedCompared[];
+}
+
+/** Failed write entry inside a serialized step failure. */
+export interface TimelineDocumentFailedWrite {
+  variable: string;
+  at_ms?: number | null;
+  value?: number | boolean | null;
+  point?: number | null;
+  applied?: boolean | null;
+}
+
+/** Failure details inside a serialized step. */
+export interface TimelineDocumentFailed {
+  at_ms?: number | null;
+  code?: string | null;
+  write?: number | null;
+  conditions?: TimelineDocumentFailedCondition[];
+  writes?: TimelineDocumentFailedWrite[];
+}
+
+/** Scenario call-stack frame inside a serialized step. */
+export interface TimelineCallStackFrame {
+  file?: string | null;
+  line?: number | null;
+  name?: string | null;
+  params?: Record<string, unknown> | null;
+}
+
+/** Scenario step entry in a timeline document or model. */
+export interface TimelineStep {
+  index: number;
+  kind: string;
+  status: string;
+  line?: number | null;
+  failed_line?: number | null;
+  file?: string | null;
+  name?: string | null;
+  text?: string | null;
+  message?: string | null;
+  code?: string | null;
+  expect_skipped?: string | null;
+  start_ms?: number | null;
+  at_ms?: number | null;
+  end_ms?: number | null;
+  watch?: TimelineDocumentWatch | null;
+  failed?: TimelineDocumentFailed | null;
+  call_stack?: TimelineCallStackFrame[] | null;
+  [key: string]: unknown;
+}
+
+/** Input line entry inside a timeline document. */
+export interface TimelineLine {
+  index?: number;
+  variable: string;
+  kind: string;
+  step?: number | null;
+  line?: number | null;
+  file?: string | null;
+  from_ms?: number | null;
+  to_ms?: number | null;
+  until?: number | null;
+  base?: number | boolean | null;
+  base_source?: string | null;
+  shape?: { type?: string; [key: string]: unknown } | null;
+  text?: string | null;
+  [key: string]: unknown;
+}
+
+/** Input line entry with a resolved 0-based index in the built model. */
+export interface TimelineIndexedLine extends TimelineLine {
+  index: number;
+}
+
+/** Serialized value series entry in a timeline document. */
+export interface TimelineDocumentSeries {
+  variable: string;
+  source: string;
+  encoding?: string;
+  columns?: string[];
+  points: unknown[];
+  not_applied_from?: number | null;
+  first_ms?: number | null;
+  last_ms?: number | null;
+  samples?: number | null;
+  [key: string]: unknown;
+}
+
+/** Dropped points summary for one series in `limits.dropped`. */
+export interface TimelineDroppedSeries {
+  variable: string;
+  source: string;
+  dropped: number;
+  dropped_from_ms?: number;
+  dropped_before_ms?: number;
+  [key: string]: unknown;
+}
+
+/** Dropped ECU events summary in `limits.events_dropped`. */
+export interface TimelineDroppedEvents {
+  participant?: string;
+  dropped?: number;
+  agent_dropped?: number;
+  dropped_from_ms?: number;
+  dropped_before_ms?: number;
+}
+
+/** Dropped CAN frames summary in `limits.can_dropped`. */
+export interface TimelineDroppedCan {
+  network?: string;
+  dropped?: number;
+  untimed_dropped?: number;
+  dropped_from_ms?: number;
+  dropped_before_ms?: number;
+}
+
+/** Recorder limit metadata inside a timeline document. */
+export interface TimelineDocumentLimits {
+  dropped?: TimelineDroppedSeries[];
+  events_dropped?: TimelineDroppedEvents[];
+  can_dropped?: TimelineDroppedCan[];
+  [key: string]: unknown;
+}
+
+/** Diagnostic finding entry in a timeline document. */
+export interface TimelineFinding {
+  severity?: string;
+  code?: string;
+  file?: string | null;
+  line?: number | null;
+  message?: string | null;
+}
+
+/** Parameter binding recorded in a timeline document. */
+export interface TimelineParam {
+  name?: string;
+  value?: unknown;
+  from?: string;
+}
+
+/** Serialized ECU event entry in a timeline document. */
+export interface TimelineDocumentEcuEvent {
+  at_ms: number;
+  participant?: string;
+  level?: string;
+  text?: string;
+}
+
+/** Serialized CAN frame entry in a timeline document. */
+export interface TimelineDocumentCanFrame {
+  at_ms: number;
+  network?: string;
+  id: number;
+  extended?: boolean;
+  dlc?: number;
+  data?: string;
+  rtr?: boolean;
+  fd?: boolean;
+}
+
+/** Scenario header inside a timeline document (null for manual runs). */
+export interface TimelineScenario {
+  name?: string | null;
+  file?: string | null;
+  case?: string | null;
+  status: string;
+  over_at_ms?: number | null;
+  [key: string]: unknown;
+}
+
+/** Format-2 timeline JSON document validated by `readTimeline()`. */
+export interface TimelineDocument {
+  vehicle_sil_timeline: number;
+  vehicle_sil?: string;
+  file?: string | null;
+  variant?: string | null;
+  time_step_ms?: number | null;
+  recorded_to_ms: number | null;
+  scenario: TimelineScenario | null;
+  params?: TimelineParam[];
+  variables: TimelineDocumentVariable[];
+  steps: TimelineStep[];
+  lines?: TimelineLine[];
+  series: TimelineDocumentSeries[];
+  findings?: TimelineFinding[];
+  limits?: TimelineDocumentLimits;
+  events?: TimelineDocumentEcuEvent[];
+  can_frames?: TimelineDocumentCanFrame[];
+  [key: string]: unknown;
+}
+
+/** Result returned by `readTimeline()`. */
+export type ReadTimelineResult =
+  { timeline: TimelineDocument; error?: undefined } | { error: string; timeline?: undefined };
+
+/** Interval where a series dropped points due to recorder limits. */
+export interface TimelineSeriesGap {
+  from: number;
+  before: number;
+  dropped: number;
+}
+
+/** Columnar time series built for one variable source (`written` or `sampled`). */
+export interface TimelineSeries {
+  source: string;
+  t: number[];
+  v: TimelineScalarValue[];
+  base: TimelineScalarValue[] | null;
+  applied: Map<number, boolean | null> | null;
+  notAppliedFrom: number | null;
+  dithered: boolean;
+  beforeApplied: boolean;
+  firstMs: number | null;
+  lastMs: number | null;
+  samples: number | null;
+}
+
+/** Comparison resolved to a concrete value over one band slice. */
+export interface TimelineResolvedComparison {
+  op: string;
+  value: TimelineScalarValue;
+  tolerance: number | null;
+}
+
+/** Continuous numeric watch-band slice. */
+export interface TimelineNumericBandSlice {
+  from: number;
+  to: number;
+  discrete: false;
+  lo: number;
+  loOpen: boolean;
+  hi: number;
+  hiOpen: boolean;
+  hasBound: boolean;
+  excluded: number[];
+  resolved: TimelineResolvedComparison[];
+}
+
+/** Discrete (boolean or enum) watch-band slice. */
+export interface TimelineDiscreteBandSlice {
+  from: number;
+  to: number;
+  discrete: true;
+  value: number | boolean | null;
+  excluded: (number | boolean)[];
+  resolved: TimelineResolvedComparison[];
+}
+
+/** Watch-band slice over a time interval. */
+export type TimelineBandSlice = TimelineNumericBandSlice | TimelineDiscreteBandSlice;
+
+/** Condition watch band attached to a variable in `TimelineModel`. */
+export interface TimelineWatchBand {
+  step: number;
+  condition: number;
+  mode: string;
+  from: number;
+  to: number;
+  until: number;
+  limit: number | null;
+  limitValue: number | null;
+  compare: TimelineDocumentComparison[];
+  dynamic: boolean;
+  slices: TimelineBandSlice[];
+  status: string;
+  failed: boolean;
+}
+
+/** Compared right-hand variable details inside a model failure condition. */
+export interface TimelineFailureCompared {
+  variable: string | null;
+  value: TimelineScalarValue;
+  valueText: string | null;
+  sampleMs: number | null;
+}
+
+/** Unmet condition details inside `TimelineFailure`. */
+export interface TimelineFailureCondition {
+  variable: string | null;
+  compare: string | null;
+  value: TimelineScalarValue;
+  valueText: string | null;
+  sampleMs: number | null;
+  mode: string | null;
+  compared?: TimelineFailureCompared[];
+}
+
+/** Write details inside `TimelineFailure`. */
+export interface TimelineFailureWrite {
+  variable: string;
+  at: number | null;
+  value: TimelineScalarValue;
+  valueText: string;
+  point: number | null;
+  applied: boolean | null;
+  pointDropped: boolean;
+  cause: boolean;
+}
+
+/** Parsed failure details inside `TimelineModel`. */
+export interface TimelineFailure {
+  step: TimelineStep;
+  file: string | null;
+  name: string | null;
+  callStack: TimelineCallStackFrame[];
+  at: number | null;
+  code: string | null;
+  message: string | null;
+  conditions: TimelineFailureCondition[];
+  writes: TimelineFailureWrite[];
+}
+
+/** Failure condition marker placed on a variable lane. */
+export interface TimelineConditionMark {
+  kind: 'condition';
+  at: number | null;
+  value: TimelineScalarValue;
+  text: string | null;
+}
+
+/** Compared variable marker placed on a variable lane. */
+export interface TimelineComparedMark {
+  kind: 'compared';
+  at: number | null;
+  value: TimelineScalarValue;
+  text: string | null;
+  against: string;
+}
+
+/** Failed write marker placed on a variable lane. */
+export interface TimelineWriteMark {
+  kind: 'write';
+  at: number | null;
+  value: TimelineScalarValue;
+  applied: boolean | null;
+  sent: boolean;
+  cause: boolean;
+}
+
+/** Failure marker attached to a variable in `TimelineModel`. */
+export type TimelineVariableMark = TimelineConditionMark | TimelineComparedMark | TimelineWriteMark;
+
+/** Parsed variable model with series, watch bands, lines, marks, and gaps. */
+export interface TimelineVariable {
+  name: string;
+  participant: string;
+  info: TimelineDocumentVariable;
+  written: TimelineSeries | null;
+  sampled: TimelineSeries | null;
+  notes: string[];
+  bands: TimelineWatchBand[];
+  lines: TimelineIndexedLine[];
+  marks: TimelineVariableMark[];
+  gaps: {
+    written?: TimelineSeriesGap;
+    sampled?: TimelineSeriesGap;
+    [key: string]: TimelineSeriesGap | undefined;
+  };
+  failing: boolean;
+}
+
+/** Normalized severity class of a virtual-time ECU event. */
+export type TimelineEcuEventSeverity = 'info' | 'warning' | 'error';
+
+/** Parsed virtual-time ECU event in `TimelineModel`. */
+export interface TimelineEcuEvent {
+  index: number;
+  atMs: number;
+  participant: string;
+  level: string;
+  text: string;
+}
+
+/** ECU events sharing the exact same virtual timestamp. */
+export interface TimelineEcuEventGroup {
+  atMs: number;
+  severity: TimelineEcuEventSeverity;
+  events: TimelineEcuEvent[];
+}
+
+/** Decoded 29-bit J1939 CAN identifier fields. */
+export interface J1939Decoded {
+  priority: number;
+  pgn: number;
+  pgnHex: string;
+  sa: number;
+  saHex: string;
+  da: number;
+  daHex: string;
+  pdu1: boolean;
+}
+
+/** Parsed virtual-time CAN frame in `TimelineModel`. */
+export interface TimelineCanFrame {
+  index: number;
+  atMs: number;
+  network: string;
+  id: number;
+  idHex: string;
+  extended: boolean;
+  dlc: number;
+  data: string;
+  dataSpaced: string;
+  rtr: boolean;
+  fd: boolean;
+  j1939: J1939Decoded | null;
+}
+
+/** Structured analysis and rendering model returned by `buildModel()`. */
+export interface TimelineModel {
+  tl: TimelineDocument;
+  isManual: boolean;
+  name: string | null;
+  caseName: string | null;
+  status: string | null;
+  recordedTo: number | null;
+  overAt: number | null;
+  timeStep: number | null;
+  steps: TimelineStep[];
+  simGroups: Map<number, TimelineStep[]>;
+  lines: TimelineIndexedLine[];
+  vars: TimelineVariable[];
+  byName: Map<string, TimelineVariable>;
+  inputs: TimelineVariable[];
+  others: TimelineVariable[];
+  failure: TimelineFailure | null;
+  findings: TimelineFinding[];
+  dropped: TimelineDroppedSeries[];
+  events: TimelineEcuEvent[];
+  eventGroups: TimelineEcuEventGroup[];
+  eventsDropped: TimelineDroppedEvents[];
+  canFrames: TimelineCanFrame[];
+  canDropped: TimelineDroppedCan[];
+  late: boolean;
+  domain: TimelineView;
+}
+
+/** Result of evaluating a series at a virtual timestamp with `valueAt()`. */
+export interface TimelineValueAtResult {
+  value?: TimelineScalarValue;
+  missing?: true;
+  state?: 'not-applied' | 'not-known';
+  kept?: { value?: TimelineScalarValue } | { lastSent: TimelineScalarValue } | null;
+}
+
+/** Filter criteria accepted by `filterEcuEvents()`. */
+export interface EcuEventFilterOptions {
+  participant?: string;
+  level?: string;
+  query?: string;
+  visibleOnly?: boolean;
+  view?: TimelineView | null;
+}
+
+/** Filter criteria accepted by `filterCanFrames()`. */
+export interface CanFrameFilterOptions {
+  network?: string;
+  query?: string;
+  visibleOnly?: boolean;
+  view?: TimelineView | null;
+}
+
+/** Built-in English and Japanese message dictionaries used by `<vehicle-sil-timeline>`. */
+export declare const TIMELINE_MESSAGES: VehicleSilTimelineMessages;
+
+/** Reads a timeline JSON string or parsed object, returning `{ timeline }` or `{ error }`. */
+export declare function readTimeline(input: unknown, name?: string | null): ReadTimelineResult;
+
+/** Builds the structured analysis and rendering model from a validated timeline document. */
+export declare function buildModel(timeline: TimelineDocument): TimelineModel;
+
+/** Extracts summary metadata (`load` event detail) from a parsed timeline model. */
+export declare function modelMetadata(
+  model: TimelineModel,
+  file?: string | null,
+): VehicleSilTimelineLoadDetail;
+
+/** Evaluates the held value and application state of a series at virtual time `atMs`. */
+export declare function valueAt(
+  series: TimelineSeries | null | undefined,
+  atMs: number,
+  end: number | null,
+  gap?: TimelineSeriesGap | null,
+): TimelineValueAtResult | null;
+
+/** Decodes a 29-bit J1939 CAN identifier into priority, PGN, SA, DA, and PDU1 flag. */
+export declare function decodeJ1939Id(id: number): J1939Decoded;
+
+/** Filters recorded CAN frames by network, ID/PGN/hex query, and optional visible zoom window. */
+export declare function filterCanFrames(
+  frames: readonly TimelineCanFrame[],
+  options?: CanFrameFilterOptions,
+): TimelineCanFrame[];
+
+/** Filters structured ECU events by participant, level, text query, and optional visible zoom window. */
+export declare function filterEcuEvents(
+  events: readonly TimelineEcuEvent[],
+  options?: EcuEventFilterOptions,
+): TimelineEcuEvent[];
 
 declare global {
   interface HTMLElementTagNameMap {

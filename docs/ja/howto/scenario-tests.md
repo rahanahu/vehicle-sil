@@ -609,7 +609,7 @@ to see a failed run in full, run it alone: vehicle_sil_launch run simulation.var
 FAILED: 8 runs, 6 passed, 1 failed, 1 skipped
 ```
 
-失敗した組があっても、残りの組は実行されます。`to see a failed run in full` の行のコマンドで、失敗した 1 組だけを、`test` と同じ条件（`--speed max`: 最速）で実行し直せます。ファイルに有効な `role: bridge` の participant がいるときは、`test` は速さ 1 で実行し、コマンドに `--speed max` は付きません（[外につながる実行の時間](../simulation-run.md#外につながる実行の時間--time-policy)）。
+失敗した組があっても、残りの組は実行されます。`to see a failed run in full` の行のコマンドで、失敗した 1 組だけを、`test` と同じ条件（`--speed max`: 最速）で実行し直せます。ファイルに有効な `role: bridge` の participant がいるときは、`test` は速さ 1 で実行し、コマンドに `--speed max` は付きません（[外につながる実行の時間](../simulation-connect.md#外につながる実行の時間--time-policy)）。
 
 | したいこと | 書き方 |
 |---|---|
@@ -685,7 +685,7 @@ CI では、次の引数も使います。
 | `--record-events` | `events[]` を追加: 仮想時刻付きの `Ecu::log()` / `control::Agent::log()` イベント（J1939 アドレス獲得や `ecu.connected` イベントを含む） | 仮想時間軸で ECU のログを突き合わせたいとき |
 | `--record-can` | `can_frames[]` を追加: すべての `can` ネットワークの仮想時刻付き CAN フレーム | J1939 や生の CAN バスのフレームを確認したいとき |
 
-形式の詳細、上限、手動実行での使い方は、[simulation-run.md](../simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する（`--timeline`）」にあります。
+形式の詳細、上限、手動実行での使い方は、[timeline.md](../timeline.md)にあります。
 
 | 知りたいこと | 読む所 |
 |---|---|

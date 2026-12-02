@@ -4,8 +4,8 @@ import {
   ScenarioParamValue,
   SessionView,
   Speed,
+  isParamRecord,
 } from '@vehicle-sil/gui-client';
-import { isParamRecord } from './scenario-param-model';
 
 /** 失敗後の追加記録（仮想時間 ms）の上限。 */
 export const RECORD_AFTER_FAIL_MS_MAX = 600_000;

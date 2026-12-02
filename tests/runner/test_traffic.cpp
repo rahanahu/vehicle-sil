@@ -724,3 +724,47 @@ TEST_CASE(a_participant_that_was_started_again_is_not_counted)
         CHECK(said(t.samples.finish(100)).find("A restarted at") != std::string::npos);
     }
 }
+
+TEST_CASE(run_samples_dynamic_history_seeds_handles_incarnation_change_and_isolates_recorder)
+{
+    // Build a tapped RunSamples with keep_history = true.
+    control::Hub hub;
+    TrafficPlan plan;
+    RunSamples samples({"A", "B"}, plan, /*keep_history=*/true);
+    SimTime now{};
+    samples.tap(hub, 10ms, [&now] { return now; });
+
+    FakeAgent a(hub, "A", "a1");
+    FakeAgent b(hub, "B", "b1");
+    // Start manual timeline recording on A and B.
+    samples.recording_begins({"a1", "b1"});
+
+    now = at(10ms);
+    a.step(10ms, 1, 0);
+    b.step(10ms, 0, 1);
+    now = at(20ms);
+    a.step(20ms, 2, 0);
+    // Guard P = 20ms: A already delivered @20ms (prev=@10ms, curr=@20ms); B only delivered @10ms (curr=@10ms).
+    const auto seeds = samples.dynamic_scenario_begins({"a1", "b1"}, at(20ms));
+    CHECK(seeds.size() == 2);
+    CHECK(seeds[0] && seeds[0]->time == at(10ms)); // prev (< 20ms)
+    CHECK(seeds[1] && seeds[1]->time == at(10ms)); // curr (< 20ms)
+    // A's @20ms sample was queued for scenario_queue_.
+    const auto taken = samples.take();
+    CHECK(taken.size() == 1 && taken[0].first == 0 && taken[0].second->time == at(20ms));
+
+    // scenario_ends() must NOT clear recorder_queue_.
+    samples.scenario_ends();
+    const auto recorded = samples.take_recorded();
+    CHECK(recorded.size() == 3);
+
+    // Incarnation change clears prev/curr so stale snapshots from old process are never seeded.
+    FakeAgent a_new(hub, "A", "a2");
+    a_new.step(30ms, 0, 0);
+    const auto stale_seeds = samples.dynamic_scenario_begins({"a1", ""}, at(40ms));
+    CHECK(!stale_seeds[0]);
+    const auto fresh_seeds = samples.dynamic_scenario_begins({"a2", ""}, at(40ms));
+    CHECK(fresh_seeds[0] && fresh_seeds[0]->time == at(30ms));
+
+    static_cast<void>(samples.finish(50));
+}

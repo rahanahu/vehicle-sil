@@ -178,6 +178,10 @@ std::string format_run_text(const RunReport& report)
     {
         out += detail::scenario_text(*run.scenario.result) + "\n";
     }
+    for (const runner::DynamicScenarioResult& dyn : run.scenario.dynamic_results)
+    {
+        out += "dynamic scenario #" + std::to_string(dyn.scenario_id) + ":\n" + detail::scenario_text(dyn.result) + "\n";
+    }
     // --connect: the networks connected to a real bus, each through its bridge (the last rows below).
     for (const runner::RunOutside& o : run.outside)
     {
@@ -709,6 +713,18 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
         // Only with --scenario: a result without one is as it was before scenarios.
         detail::write_scenario_json(w, "scenario", *report.run->scenario.result);
     }
+    if (report.run && report.run->scenario.allow_scenarios)
+    {
+        w.begin_array("scenarios");
+        for (const runner::DynamicScenarioResult& dyn : report.run->scenario.dynamic_results)
+        {
+            w.begin_object();
+            w.integer("scenario_id", static_cast<std::int64_t>(dyn.scenario_id));
+            detail::write_scenario_json(w, "scenario", dyn.result, /*include_start_ms=*/true);
+            w.end_object();
+        }
+        w.end_array();
+    }
     if (report.run && !report.run->scenario.timeline.empty())
     {
         w.string("timeline", report.run->scenario.timeline);
@@ -898,7 +914,8 @@ void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::S
 
 } // namespace
 
-void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key, const scenario::ScenarioRun& scenario)
+void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_view key,
+                                 const scenario::ScenarioRun& scenario, bool include_start_ms)
 {
     w.begin_object(key);
     w.string("file", scenario.file);
@@ -911,6 +928,13 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
         w.string("name", scenario.name);
     }
     w.string("status", scenario::scenario_status_name(scenario.status));
+    if (include_start_ms)
+    {
+        w.real("start_ms",
+               scenario.start_at ? std::optional<double>(static_cast<double>(to_ns(*scenario.start_at)) /
+                                                         static_cast<double>(config::detail::kNanosPerMilli))
+                                 : std::nullopt);
+    }
     w.real("over_at_ms", scenario.over_at ? std::optional<double>(static_cast<double>(to_ns(*scenario.over_at)) /
                                                                   static_cast<double>(config::detail::kNanosPerMilli))
                                           : std::nullopt);

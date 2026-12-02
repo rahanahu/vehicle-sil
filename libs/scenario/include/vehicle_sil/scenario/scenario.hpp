@@ -402,6 +402,9 @@ struct ScenarioContext
     /// When `case_name` came from a request file or inline serve intent, its shown name (e.g.
     /// "bench.json" or "intent"), used to attribute case usage errors consistently. Empty for CLI `--case`.
     std::string case_request_file{};
+    /// True when reading a dynamic scenario submitted mid-run (`run_scenario`): step 0 has already
+    /// passed, so writes to `Causality::Parameter` variables are rejected.
+    bool dynamic = false;
 };
 
 struct ScenarioRead

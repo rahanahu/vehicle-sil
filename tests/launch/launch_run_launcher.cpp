@@ -67,6 +67,7 @@ int main(int argc, char** argv)
             {"crash", crash},
             {"disabled", disabled},
             {"docs", docs},
+            {"dynamic_scenarios", dynamic_scenarios},
             {"ended_early", ended_early},
             {"ethernet", ethernet},
             {"events", events},

@@ -742,9 +742,12 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
             out.push_back(std::move(*f));
         }
     }
-    if (outcome.scenario.result)
-    {
-        const scenario::ScenarioRun& scenario = *outcome.scenario.result;
+    const auto assess_scenario = [&](const scenario::ScenarioRun& scenario,
+                                     const std::vector<ScenarioNotObserved>& not_observed,
+                                     const std::string& scenario_error,
+                                     std::optional<std::uint64_t> scenario_id) {
+        const std::string id_prefix =
+            scenario_id ? "[scenario #" + std::to_string(*scenario_id) + "] " : std::string{};
         const auto format_provenance = [&scenario](const std::vector<scenario::SourceFrame>* call_stack) {
             std::string detail = call_stack != nullptr ? scenario::format_call_stack_text(*call_stack) : std::string{};
             if (!scenario.case_name.empty())
@@ -779,7 +782,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                                       config::Severity severity = config::Severity::Error,
                                       std::string file = {},
                                       const std::vector<scenario::SourceFrame>* call_stack = nullptr) {
-            out.push_back(config::Finding{severity, std::move(code), std::move(message), line, "", "",
+            out.push_back(config::Finding{severity, std::move(code), id_prefix + std::move(message), line, "", "",
                                           format_provenance(call_stack),
                                           file.empty() ? scenario.file : std::move(file),
                                           call_stack != nullptr ? *call_stack : std::vector<config::SourceFrame>{}});
@@ -802,13 +805,13 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
             add_scenario(scenario.code, msg, scenario.failed_line, config::Severity::Error, scenario.failed_file,
                          &scenario.failed_call_stack);
         }
-        for (const ScenarioNotObserved& coarse : outcome.scenario.not_observed)
+        for (const ScenarioNotObserved& coarse : not_observed)
         {
             // Not a step's failure: nothing was judged. Named so that it is told apart from a
             // condition that was false ("scenario-failed").
             out.push_back(config::Finding{
                 config::Severity::Error, "scenario-not-observed",
-                "the scenario was not begun: it reads values of participant '" + coarse.participant +
+                id_prefix + "the scenario was not begun: it reads values of participant '" + coarse.participant +
                     "' and judges with every step of the ECU, and '" + coarse.participant + "' sends its values every " +
                     millis_text(coarse.sample_period.count()) + " ms (its sample_period) while its step is " +
                     millis_text(coarse.step.count()) + " ms, so a condition would not see what a variable does between two samples. " +
@@ -831,9 +834,9 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
             const EndReason end = end_reason(outcome);
             // The stop ended the simulation (one that came while the participants were ending did not).
             const bool cutShort = (end == EndReason::Stopped || end == EndReason::Interrupted) &&
-                                  !outcome.end.interrupted_while_ending && outcome.scenario.error.empty();
+                                  !outcome.end.interrupted_while_ending && scenario_error.empty();
             const bool reachedLimit = outcome.end.simulation == SimulationEnd::ReachedStopAt &&
-                                      outcome.scenario.error.empty() && outcome.scenario.not_observed.empty();
+                                      scenario_error.empty() && not_observed.empty();
             add_scenario("scenario-incomplete",
                          "the scenario did not get to its end: the simulation ended at " + std::to_string(outcome.timing.sim_ms) +
                              " ms when " + std::to_string(passed) + " of " + std::to_string(scenario.steps.size()) +
@@ -846,8 +849,8 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                                         (reached->name.empty() ? reached->text : "'" + reached->name + "' (" + reached->text + ")") +
                                         ") was not decided yet"
                                   : std::string{}) +
-                             (!outcome.scenario.error.empty()
-                                  ? "; the launcher's scenario thread failed (" + outcome.scenario.error +
+                             (!scenario_error.empty()
+                                  ? "; the launcher's scenario thread failed (" + scenario_error +
                                         "): this is an error of vehicle_sil_launch"
                               : reachedLimit ? "; the run reached the requested stop_at_ms"
                               : cutShort
@@ -860,6 +863,14 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                          reached != scenario.steps.rend() ? reached->file : std::string{},
                          reached != scenario.steps.rend() ? &reached->call_stack : nullptr);
         }
+    };
+    if (outcome.scenario.result)
+    {
+        assess_scenario(*outcome.scenario.result, outcome.scenario.not_observed, outcome.scenario.error, std::nullopt);
+    }
+    for (const DynamicScenarioResult& dyn : outcome.scenario.dynamic_results)
+    {
+        assess_scenario(dyn.result, dyn.not_observed, dyn.error, dyn.scenario_id);
     }
     if (!outcome.scenario.timeline.empty() && outcome.scenario.timeline_record &&
         outcome.scenario.timeline_record->dropped_any())

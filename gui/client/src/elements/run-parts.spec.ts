@@ -27,7 +27,29 @@ const described = (b: HTMLElement) => document.getElementById(b.getAttribute('ar
 afterEach(() => {
   document.body.replaceChildren();
   setReasonText(null);
-  pageIntent.update({ scenario: '', variant: '', speed: '' });
+  pageIntent.reset();
+});
+
+describe('pageIntent.reset', () => {
+  it('replaces intent wholesale, strips empty/undefined fields while preserving falsy values, and notifies listeners', () => {
+    pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'v1', speed: 'max' });
+    const seen: unknown[] = [];
+    const off = pageIntent.subscribe((next) => seen.push(next));
+
+    pageIntent.reset({
+      strict: false,
+      stop_at_ms: 0,
+      scenario: '',
+      variant: undefined,
+    } as never);
+    expect(pageIntent.get()).toEqual({ strict: false, stop_at_ms: 0 });
+    expect(seen).toEqual([{ strict: false, stop_at_ms: 0 }]);
+
+    pageIntent.reset();
+    expect(pageIntent.get()).toEqual({});
+    expect(seen).toEqual([{ strict: false, stop_at_ms: 0 }, {}]);
+    off();
+  });
 });
 
 describe('<vsil-status>', () => {
@@ -155,6 +177,22 @@ describe('the buttons', () => {
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'other/b.yaml' });
     front.cells.status.patch({ file: null });
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, undefined);
+  });
+
+  it('prefers the explicit file attribute over status.file when starting', async () => {
+    front.cells.status.patch({ file: 'status.yaml' });
+    const part = await mount('vsil-run-controls', front, { file: 'explicit.yaml' });
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'explicit.yaml' });
+
+    front.cells.status.patch({ file: null });
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'explicit.yaml' });
+
+    part.file = null;
+    await settle();
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, undefined);
   });

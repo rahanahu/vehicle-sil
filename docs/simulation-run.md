@@ -11,15 +11,15 @@ This reference describes what `vehicle_sil_launch run <file>` does and in which 
 | When a run aborts, and how timeouts are measured | [Abort conditions and timeouts](#abort-conditions-and-timeouts) |
 | Whether ECU variables can be read and written (`control_link`) | [Connection to ECU variables](#connection-to-ecu-variables-control_link) |
 | `speed`, and how lateness behind real time is measured | [Running at a set speed](#running-at-a-set-speed-speed) |
-| Connecting a network to a real bus, and what happens when its bridge ends | [Connecting a bus outside](#connecting-a-bus-outside---connect) |
-| Where each network can be connected on this computer | [`connections`](#where-a-network-can-be-connected-vehicle_sil_launch-connections) |
+| Connecting a network to a real bus, and what happens when its bridge ends | [simulation-connect.md](simulation-connect.md) |
+| Where each network can be connected on this computer | [`connections`](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections) |
 | The order in which participants are ended, Ctrl+C | [Stopping a run](#stopping-a-run), [Interrupting (Ctrl+C)](#interrupting-ctrlc) |
 | Which addresses participants listen on, Windows Firewall | [Listen addresses](#listen-addresses) |
 | Stderr, log files, the result table, the `code` of findings | [Output](#output) |
 | Exit codes | [Exit codes](#exit-codes) |
 | Keys of `run --json` | [JSON](#json-run---json) |
-| Recording what a scenario wrote and saw in a JSON file | [`--timeline`](#recording-a-scenario-run-on-a-timeline---timeline) |
-| Seeing that file as a chart, and why a scenario failed | [Viewing a timeline file](#viewing-a-timeline-file) |
+| Recording values, ECU events, and CAN frames to a timeline JSON file | [`--timeline`](timeline.md) |
+| Seeing that file as a chart, and why a scenario failed | [Viewing a timeline file](timeline.md#viewing-a-timeline-file) |
 | Recording cumulative Control Hub transport counters in a JSON file | [`--control-metrics`](#recording-control-hub-transport-metrics---control-metrics) |
 | Running several scenarios on every variant | [`test`](#running-several-scenarios-vehicle_sil_launch-test) |
 | Keeping one launcher process for sequential runs | [`serve`](#running-sequentially-in-one-launcher-vehicle_sil_launch-serve) |
@@ -43,7 +43,7 @@ Stage 2: The registry address is `registry_uri`, or a free port on 127.0.0.1 if 
 
 Stage 3: The participants the simulation waits for (called "required participants" on this page) are those with `required: true` that are not disabled. The controller joins time synchronization with the time step (the configured or resolved `time_step_ms`). It holds each time step at its end and decides there on speed, pauses and single-steps. This applies at maximum speed too, which adds one synchronization per time step.
 
-Stage 4: With `--connect`, `run` first starts the bridge of each connected network and waits until it runs (see [Connecting a bus outside](#connecting-a-bus-outside---connect)). `run` does not start a `manual` participant; it prints the command that starts it. A participant that `run` starts gets the directory of the configuration file as its working directory and an empty stdin.
+Stage 4: With `--connect`, `run` first starts the bridge of each connected network and waits until it runs (see [Connecting a bus outside](simulation-connect.md)). `run` does not start a `manual` participant; it prints the command that starts it. A participant that `run` starts gets the directory of the configuration file as its working directory and an empty stdin.
 
 Stage 5: Before the start, `run` waits for the connection to the ECUs that expose variables (see [Waiting before the start](#waiting-before-the-start); normally there is no wait). With `--control` and `--start-paused`, every participant pauses before it starts the step at time 0, and the run waits for a `resume`, `step` or `run_until` command (see "Write before the start (`--start-paused`)" in [control-api.md](control-api.md#write-before-the-start---start-paused)). If `stop_at_ms` is set, the simulation stops when virtual time reaches it. Otherwise it runs until a participant stops it, or until Ctrl+C.
 
@@ -68,6 +68,14 @@ With `--after-scenario pause` / `"after_scenario": "pause"` (feature `scenario-h
 - When the scenario passes (including reaching `end_ms`, if set) without a concurrent stop or abort, the launcher pauses the simulation atomically at that controller step (`over_at_ms`), keeps the same Run and all ECU state, emits `state` with `handed_over: true` and `scenario_over_at_ms`, and holds paused even at `--speed max` until a `step`, `run_until`, or `resume` command arrives. With `--control`, `Write` and `ForgetPeer` unlock only once `handed_over` becomes `true` (see "While a scenario runs" in [control-api.md](control-api.md#while-a-scenario-runs)).
 - If the scenario fails, ends `incomplete`, hits `stop_at_ms`, or receives a concurrent stop, handover does not occur (`handed_over` stays `false`, writes stay refused, and the run ends normally).
 - Validation rules: `--after-scenario pause` (`"after_scenario": "pause"`) requires a scenario, cannot be combined with `stop_at_ms` (`--stop-at-ms`), is rejected by `test`, requires `--stdin-commands` or `--control` in `run`, is refused under `--time-policy realtime` when connected outside (`outside-real-time`), and emits the note `outside-not-real-time` under `--time-policy free`. To override `"after_scenario": "pause"` from a `--request` file, pass `--after-scenario stop`.
+
+### Runs with dynamic scenarios (`--allow-scenarios`)
+
+With `--allow-scenarios` (or `"allow_scenarios": true` in a `--request` file or `serve` `intent`), a free-run can execute scenarios on demand during `phase: "running"` via stdin `{"command":"run_scenario",...}` commands (feature `dynamic-scenarios`).
+
+- **Mutual exclusions and requirements**: Cannot be combined with `--scenario` / `"scenario"` (nor with `--case`, `--after-scenario pause`, or `--record-after-fail-ms`). In `run`, requires `--stdin-commands` (`serve [--once]` always reads stdin commands). Rejected by `test` (`--allow-scenarios` CLI and `"allow_scenarios": true` in `--request`). Allows `--param` without `--scenario` as run-level default parameters for dynamic scenarios.
+- **Runtime effect**: Enables `--sample-every-step` on all enabled `describe: true` participants that declare an ECU step and support `sample-every-step`, without overriding an explicit `time_step_ms`. Dynamic scenarios do not record into `--timeline`.
+- **Lifecycle and roll-up**: While a dynamic scenario runs, Control Server `Write` and `ForgetPeer` calls are refused with `scenario-running`, then unlocked automatically when `scenario_result` is emitted and the simulation continues in free-run (whether the scenario passed, failed, or ended `not-observed`). Findings from failed or incomplete dynamic scenarios appear in `findings[]` prefixed with `[scenario #<id>] `, each scenario entry is recorded in `result.scenarios[]`, any dynamic failure fails the run (`"failed"`, exit code 1), and an incomplete dynamic scenario on an otherwise clean stop or `stop_at_ms` completion makes the run `"incomplete"` (exit code 5).
 
 ## Abort conditions and timeouts
 
@@ -205,7 +213,7 @@ With `speed` in a request file or `run --speed`, the controller paces virtual ti
 
 Pacing only adds waits, so it never makes the simulation faster than its slowest participant. At maximum speed (`max`), there is no pacing and no lateness is counted.
 
-A run that is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) goes at speed 1 whatever speed is set here, unless you pass `--time-policy free` (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)).
+A run that is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) goes at speed 1 whatever speed is set here, unless you pass `--time-policy free` (see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 Real-time devices do not wait for the simulation. When the simulation falls behind real time, the devices see different results. That is why `run` measures lateness with the definitions below and reports it.
 
@@ -321,331 +329,20 @@ Pause, single-step and change the speed during a run with stdin commands and wit
 
 In a run with a scenario (`--scenario`), these commands and calls are accepted too, and they do not change the result of the scenario: it writes and checks by virtual time alone (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)). `--start-paused` cannot be combined with `--scenario`.
 
-With `--connect`, the devices on the real bus do not stop or change speed with the simulation: `--start-paused` and a `--speed` other than 1 are refused unless you pass `--time-policy free`, and so are the commands that pause, step or change the speed while the run lasts (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)).
+With `--connect`, the devices on the real bus do not stop or change speed with the simulation: `--start-paused` and a `--speed` other than 1 are refused unless you pass `--time-policy free`, and so are the commands that pause, step or change the speed while the run lasts (see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 ## Connecting a bus outside (`--connect`)
 
-`run --connect <network>=<target>` connects the network to a real bus (an Ethernet adapter or TAP device, a SocketCAN interface, or a CAN channel of the Vector XL Driver Library) through the bridge of this repository. First see where each network can be connected on this computer, and copy a `--connect` line of the output (see [Where a network can be connected](#where-a-network-can-be-connected-vehicle_sil_launch-connections)):
+The full reference for `--connect`, `--time-policy`, bridge lifecycle, frame counts (`outside[]`), link/bus states, shared devices, and `vehicle_sil_launch connections` (`connections --json`) has moved to [simulation-connect.md](simulation-connect.md).
 
-```sh
-vehicle_sil_launch connections simulation.yaml
-vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" simulation.yaml
-```
-
-The target is `none` or `[<backend>:]<selector>`: a backend (`packet`, `tap`, `npcap`, `xl`, `socketcan`) chooses how the network is connected, and a target without one takes the default of this OS (the grammar and the table are in "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). On Linux, `--connect J1939_CAN1=can0` connects a CAN network to the SocketCAN interface `can0` and `--connect ETH_EXT=tap:vsil0` an Ethernet network to the TAP device `vsil0`.
-
-`--connect` connects a network to a bus or an adapter of this computer. An ECU that runs on another computer needs no `--connect`: it joins the simulation through the registry (see [Run on several computers](howto/multi-pc.md)).
-
-The check looks for the bridge and asks it `--describe`, as `check --connect` does (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). If the check passes, `run` goes on:
-
-| Order | What `run` does |
-|---|---|
-| 1 | Starts the bridge of each connected network as the participant `bridge.<network>`, in the order of the networks in the file. The arguments are the command that the check shows (`networks[].outside.command` of `check --json`), then `--name`, `--registry-uri`, `--start-timeout-ms` and `--stats-every-ms 1000`. |
-| 2 | Waits until each bridge runs in SIL Kit, up to `start_timeout_ms`. A bridge runs in real time and does not take part in the coordinated start. |
-| 3 | Starts the participants of the file, as without `--connect`. |
-| 4 | When the simulation ends, asks the bridges to stop together with the other participants with `required: false` (see [Stopping a run](#stopping-a-run)). |
-
-The bridges start first because a frame that an ECU sends before its bridge has joined does not reach the bus outside (for example the address claims at time 0).
-
-A bridge is not a participant of the file. It appears in the result (`participants[]`, after the participants of the file, with `for_network`; `outside[]`) and in the events (`started`, `joined`, `ended`, its lines) like any participant, except for its statistics lines (see below). `--disable`, `--enable` and `--manual` do not take its name: to run the network on SIL Kit only, give `--connect <network>=none` or leave `--connect` out.
-
-| What happens to a bridge | What `run` does | Finding |
-|---|---|---|
-| It cannot be started, ends, or leaves the simulation before the simulation starts (also while the run waits for a participant you start yourself, or stands still before its first step with `--start-paused` and `--control`) | Starts nothing more and ends what it started. | `connect-failed` |
-| It does not run in SIL Kit within `start_timeout_ms` | The same. | `connect-failed` |
-| It ends while the simulation runs (also with exit code 0, while the simulation is paused, and at time 0 of `--start-paused` without `--control`) | Aborts the simulation at once. | `connect-lost` |
-| It has ended by itself when the simulation ends, before `run` asks it to stop | Ends the run as usual. | `connect-lost` |
-| It ends by itself after the launcher aborted the simulation for another reason (SIL Kit tells the bridges of the abort too) | Nothing more: the other finding says why. | None (`participants[]` has how it ended) |
-
-The messages say how the bridge ended and quote the line in which it said why: its last line that starts with `error:` or `FAIL`, after its tag such as `[eth-bridge]`. A bridge that was killed, or ended without such a line, has none quoted (its last line would be about something else, such as `stopped`). `run` watches the bridge's process: a bridge that ends before it connects to SIL Kit fails the start at once, without waiting for `start_timeout_ms`.
-
-A real bus does not wait for the virtual time: see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy) below.
-
-### Time of a run that is connected outside (`--time-policy`)
-
-A run is connected outside the simulation if at least one of these holds:
-
-- `--connect` connects a network (a target other than `none`).
-- The file has an enabled participant with `role: bridge` (also one with `describe: false`). A participant that is disabled (`enabled: false`, `--disable`) does not count.
-
-What is connected there does not wait for the virtual time, so by default such a run keeps real time. `--time-policy` chooses:
-
-| `--time-policy` | Speed of the run | `--speed` other than 1, `--start-paused`, `--after-scenario pause` |
-|---|---|---|
-| `realtime` (the default) | 1. The note `outside-speed-set` reports the change when the default would be as fast as possible. | The error `outside-real-time` of the check: nothing starts. (`--start-paused` goes with `--control` or `--stdin-commands`; alone it is a usage error, exit code 4, before this check. The same applies to `--after-scenario pause` / `after_scenario: "pause"` in `run`.) |
-| `free` | As in any run: `--speed`, or else `speed` in the run request, or else as fast as possible. | Accepted. The note `outside-not-real-time` says that the run is not in real time. |
-
-- `--time-policy` has no effect on a run that is not connected outside.
-- `check`, `run` and `test` take it. `check` and `run` use the run request and the command-line options. `check --json` has the decision in `time_lock` (see [simulation-check.md](simulation-check.md#json---json)).
-- `test` runs each scenario as fast as possible, but at speed 1 when the file has an enabled `role: bridge` participant (the note `outside-speed-set`). The table of `test` then has the note `test-speed-set` after it, once for all the runs. To run them as fast as possible all the same, pass `--time-policy free` or `--disable` the bridge.
-- `free` changes only what you may do with the time. The bridge still carries frames both ways: while the simulation is paused, frames from outside pile up, and what the ECUs sent before stays sent.
-- The notes do not fail a run with `--strict`.
-- A real-time participant of your own (an ECU or a `role: test` participant without a step) does not make the run keep real time.
-
-The commands during the run (stdin, a Control Server client, the GUI) follow the same choice:
-
-| Command | `realtime` (the default) | `free` |
-|---|---|---|
-| `pause`, `step`, `run_until`, `speed` other than 1 (also `max`) | Refused with the reason `outside-real-time`. Nothing changes. | Accepted. The run ends with the note `outside-time-changed`. |
-| `resume`, `speed` 1 | Accepted (they change nothing). | Accepted. |
-| `stop` | Accepted. | Accepted. |
-
-- The answer is the same from every entry, with a scenario or without: in `serve [--once]` the `command` event has `accepted: false` and `reason: "outside-real-time"`, a Control Server client gets `FAILED_PRECONDITION` with that reason (see "In a run that is connected outside" in [control-api.md](control-api.md#in-a-run-that-is-connected-outside)), and under `run --stdin-commands` a refused stdin line is a line on stderr. The message says what to do: start the run again with `--time-policy free`, or without the connection.
-- The `state` event says it before you send anything: with `realtime`, `allowed.pause`, `allowed.step` and `allowed.run_until` have `ok: false` with that reason, and `allowed.speed` has `min` and `max` 1. With `free` they have `ok: true` and a `caution` with the code `outside-not-real-time` (see "The `state` event" in [simulation-events.md](simulation-events.md#the-state-event)).
-- A run with a scenario (`--scenario`) follows this table too, for stdin commands and for Control Server clients alike. Only a client's write is rejected for the scenario (reason `scenario-running`; see "While a scenario runs" in [control-api.md](control-api.md#while-a-scenario-runs)).
-- A command that arrives before the launcher has read the configuration file waits, and is answered once the file is read: nothing gets past the rule by being early (see "When time commands are accepted" in [simulation-events.md](simulation-events.md#when-time-commands-are-accepted)).
-- `outside-time-changed` is written once, when the run ends: it names the first accepted command that paused or stepped the simulation or set a speed other than 1, where it came from and the virtual time it came at (the `command` events show every command). `resume`, a speed of 1 and `--start-paused` itself do not count.
-
-A real-time participant of your own does not stop either while the simulation is paused. In a run that has one (an ECU or a `role: test` participant whose `--describe` output has no step), the first such command gives the run the note `unsynchronized-time-changed` when it ends: what that participant sent and saw from then on does not fit the virtual time, and another run with the same commands can go differently. A participant with `describe: false`, and one that joins without being in the file, are not known to the launcher and get no note.
-
-### Counting the frames to and from the bus
-
-`run` counts, for each connected network, the frames that the bridge sent to the bus and the frames that came from a device there. It reads them from the statistics line of the bridge (`stats ...`, see "[Statistics line](bridge-contract.md#statistics-line)" in bridge-contract.md). `--stats-every-ms 1000` makes the bridge write that line while it runs, once a second when a count has changed, and once more when it stops.
-
-| Network | `to_outside` | `from_outside` |
-|---|---|---|
-| Ethernet | `silkit_to_ext` | `ext_from_devices`: frames whose source is not this computer, counted before the bridge's filter |
-| CAN | `silkit_to_ext` | `ext_from_devices`: frames that came from other nodes on the bus |
-
-- The counts are in the result (`outside[]`; `outside:` lines of the human-readable result, such as `outside: ETH_EXT -> vEthernet (A) (bridge.ETH_EXT): 152 frames out, 3 from devices`) and, under `serve [--once]`, in the event `outside` while the run goes (see "Counts of a connected network (`outside`)" in [simulation-events.md](simulation-events.md#counts-of-a-connected-network-outside)). They are the same in `run` and `serve [--once]`.
-- On a wire that other devices share, as on an ordinary LAN, `from_outside` also counts the frames of those devices that the bridge's filter does not let into the simulation (ARP, for example). The number that entered the simulation is `ext_to_silkit` in the bridge's last statistics line. Then `connect-nothing-received` does not appear even if the device you meant does not answer.
-- The statistics lines that `run` reads while the bridge runs are not shown as lines of the bridge (`[bridge.<network>] ...`) or as `log` events. When the bridge has ended, `run` shows the last one it read, once, as a line of the bridge: the bridge's report with every count, such as the frames that the filter kept from the ECUs (`filtered_from_ext`) or that were dropped at the stop (`ext_tx_unsent`). It is the line the bridge wrote when it stopped, or its last line while it ran if it was ended without one. The `--log-dir` file of the bridge has every line. A line that `run` cannot read (for example, of a bridge of another version without these keys) is shown as usual.
-- The counts are those of the last line read. A bridge that was ended without its last line (on Windows, where the launcher could not ask it to stop) has the counts of its last line while it ran. Without any line read, both are `null`.
-
-When the simulation ran and a bridge sent frames to the bus but none came from a device there before the run ended, the run ends with the note `connect-nothing-received`. A device that does not answer is not always a fault, so it is a note: `--strict` does not fail on it. A bridge that failed the run (`connect-failed`, `connect-lost`) and counts of `null` give no such note. On Ethernet, frames that this computer sends on the adapter (for example the IPv6 and ARP frames of the operating system on a Hyper-V `vEthernet` adapter) do not count, so a cable that is not plugged in gives the note when the adapter still takes the frames. Npcap on Windows refuses every frame on an adapter without a cable: then no frame is sent, neither the note nor the bridge's hint below comes, and the warning `outside-frames-dropped` says that not one frame was sent (`ext_tx_failures`, `silkit_to_ext=0`). The bridges also warn while they run, 10 s after the first frame they sent with nothing from a device ("Hint when nothing comes from a device" in [ethernet-bridge.md](ethernet-bridge.md#hint-when-nothing-comes-from-a-device)).
-
-```text
-network 'ETH_EXT': nothing came from a device on the real bus (vEthernet (A)) before the run ended: bridge.ETH_EXT sent 152 frames there and got none from a device (frames that this computer sent do not count). If a device is meant to answer, check that it is on, its cable, and that --connect names the adapter it is on; a short run can end before a device answers
-```
-
-For an automatic test with a device on the bus, run one scenario at speed 1 with `--strict`. `test` does not take `--connect`: it is made for runs that go as fast as possible, one after the other, and a real bus does not wait for the virtual time. A run that is connected outside gets input that differs every time, so its result is not promised to be the same (see the start of [scenarios](scenario.md)).
-
-```sh
-vehicle_sil_launch run --scenario <scenario> --speed 1 --strict --connect <network>=<target> <file>
-```
-
-### The state of the link and the bus
-
-While the run goes, `run` also reads the other lines of the bridge: the link line (`link link=up|down|unknown` of the Ethernet bridge, `link bus=active|passive|bus-off|unknown` of the CAN bridge; see "[Link line](bridge-contract.md#link-line)" in bridge-contract.md) and every `key=N` of the statistics line, not only the two it counts above. Keys and values it does not know are skipped. The link line is not shown as a line of the bridge either; a change of it is one line of the launcher, with the time from the start of the run, and it is a `log` event under `serve [--once]`:
-
-```text
-outside: ETH_EXT -> enp3s0: link down at 12.40 s
-outside: ETH_EXT -> enp3s0: link up at 15.10 s
-```
-
-The first line of a bridge says nothing when all is well (`up`, `active`). `run` tells apart three kinds of trouble:
-
-| Kind | What `run` does | At the end |
-|---|---|---|
-| The link or the bus is down for a while (`link=down`, `bus=bus-off`) and the bridge goes on | Goes on. When it has lasted 30 s, `run` aborts the simulation as for a bridge that ended: an unplugged cable that is plugged in again, or a device that restarts, is a matter of seconds, but a run that is meant to be connected must not go on to its end without the bus. | A warning (`outside-link-down`, `outside-bus-off`: how many times, and how long in all), or, for the 30 s, the error `connect-lost` ("link down for 30 s", "bus off for 30 s"). |
-| The bridge is connected, but frames were lost | Goes on | A warning for each kind that happened (below). One frame is enough. |
-| The bridge cannot go on | Aborts the simulation | The error `connect-lost` (above) |
-
-Npcap does not read the state of the link, so when the link goes down, neither `outside-link-down` nor `connect-lost` follows: the frames that cannot be sent show in `frames-dropped` and, at the end, in `outside-frames-dropped`.
-
-The kinds of loss are told from the counts of the statistics line and the link line; the launcher keeps one table of the keys:
-
-| Finding | From |
-|---|---|
-| `outside-frames-dropped` | Any of these counts is not 0: `ext_queue_full`, `ext_tx_failures`, `silkit_tx_failures` (both bridges); `ext_overruns` (Ethernet); `overruns`, `ext_tx_dropped`, `ext_tx_unsent`, `silkit_rejected`, `ext_rejected` (CAN). The message names each count that is not 0. |
-| `outside-loop-suspected` | `loop_suspected` is not 0: the Ethernet bridge found a source MAC address on both sides and drops its frames from then on. |
-| `outside-bus-errors` | The CAN bridge reported `bus=passive` (error passive): the message has the time in all and `error_frames`. |
-
-The other counts (`own_tx_dropped`, `filtered_to_ext`, `filtered_from_ext`, `mac_unguarded`, `oversize`, `malformed`, `ext_checksum_incomplete`) are no losses of the bridge and give no finding; they are in the result, as the bridge wrote them. The messages say what happened, whether to trust the result and what to check, for example `network 'ETH_EXT' -> enp3s0: the link was down once, for 2.70 s in all. The run went on, but frames sent meanwhile did not reach the devices, ...`. These findings are made at the end, from what was read until then.
-
-Under `serve [--once]`, each `state` event tells the same while the run goes, for each bridge, in `outside[]` (`condition` `ok`, `interrupted` or `degraded`, with `reasons`; see [the `state` event](simulation-events.md#the-state-event)). A link or bus that is down, or a bus that is off, is `interrupted`; error passive, lost frames or stopped loops (for 5 s after the count grew), and a device that a bridge outside the run shares, are `degraded`.
-
-### A device that another run uses too
-
-A bridge puts a mark on the device it opens and reports how many other vehicle-sil bridges are on it (`shared`, and on Linux their process IDs in `peers`; see "[Device in use by another bridge](bridge-contract.md#device-in-use-by-another-bridge)"). Two runs on one device, or a bridge left over from an earlier run, mix their frames: the devices of this run get frames meant for the other, and the other's get this run's. `run` takes the bridges of its own run out of the count, so only a bridge that is not part of this run counts, and tells it once, with the time since the run began and, on Linux, the process ID:
-
-```text
-outside: CAN1 -> can0: also used by another vehicle-sil bridge (process 4321) at 3.10 s
-```
-
-The bridge's own warning about it (`warning: ... is also used by another vehicle-sil bridge ...`) is not shown in the run's output, as the link line is not; the bridge's log file (`--log-dir`) has it.
-
-With J1939, the nodes of the two runs also take part in each other's address claims. When a node of one run has the address of a node of the other, the one whose NAME is not lower loses its address; with the same NAME (one configuration run twice), the node that was there first loses it, because it receives the claim of the node that starts later. It then sends nothing more until its run ends (Cannot Claim; see "[Contention](internals/j1939.md#contention)" in internals/j1939.md). `run` does not report it; the Control API and the GUI show the event `j1939.N.node<i>: cannot_claim at address 254`. To run both, give their nodes other addresses (see "[Matching J1939 addresses and NAMEs](simulation-config.md#matching-j1939-addresses-and-names-j1939_nodes)" in simulation-config.md), or connect each run to a device of its own.
-
-| When | Without `--strict` | With `--strict` |
-|---|---|---|
-| The device is shared when the bridges have started | The run goes on. `run` says it (the log line and the state `outside`) before it starts the ECUs, from the first link line of the bridge, with the same wait as `--strict` | `run` starts no ECU and ends the run: the error `outside-device-shared`, result `failed`. It waits up to 2 s for the first link line of each bridge, which comes before the bridge's lifecycle; a bridge that has not written it by then is taken as one that shares nothing |
-| It begins while the simulation runs | The run goes on | When it has lasted 3 s, `run` aborts the simulation as for a bridge that ended: the error `outside-device-shared`. A bridge that another run started and that is gone again within 3 s does not stop this run, so one run that stops before its ECUs start does not take the other down |
-| At the end | The warning `outside-device-shared`: the process IDs, when it was first seen | The same warning, and `--strict` fails on it; the error where `run` stopped the run |
-
-The message says what happens (the frames of both mix, so what the run says of the devices cannot be trusted) and what to do: connect each run to a device of its own, or stop the bridge left over from an earlier run.
-
-If two networks of this run have different `--connect` values (so the check does not see it) but their bridges report one device, `run` warns with `connect-target-shared` in the form of the check's ("the same device under two names"). Two networks with the same target are the check's (see [simulation-check.md](simulation-check.md)); `run` does not repeat it.
-
-### Where a network can be connected (`vehicle_sil_launch connections`)
-
-```text
-vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
-```
-
-`connections` lists, for each `can` and `ethernet` network of the file, where it can be connected on this computer. It asks the network's bridge for its list (`vehicle_sil_ethernet_bridge --list-targets --backend <backend> --json`, `vehicle_sil_socketcan_bridge --list-targets --json`, `vehicle_sil_vector_xl_bridge --list-targets --json`) and looks for the bridge as `--connect` does: next to `vehicle_sil_launch`, then in the absolute directories of `PATH`. It connects to nothing: it starts neither SIL Kit nor a participant, and the bridges open no adapter and no channel. It lists each network once for each backend of this OS that it can list (on Linux an Ethernet network twice, `packet` and `tap`; a CAN network `socketcan`; on Windows `npcap` and `xl`), and each bridge is asked once for a backend, also for two networks of its kind. A target of the default backend is written without a prefix, a target of another backend with it, so the `--connect` line can be copied as it is.
-
-- `--network <name>` lists that network only. A name that the file does not have is a usage error.
-- The file is read without a variant, because every variant has the networks of the file. `--variant` is a usage error.
-- `--connect <network>=<target>` (repeatable; `--connect=<network>=<target>` is also accepted) checks whether `<target>` is listed and usable on this computer for `<network>`, using the same syntax as `check` and `run`. Only the connected networks are listed, so no other bridge is started. `--connect` can be combined with `--request` and `--network`: CLI `--connect` overrides `--request` per network, and `<network>=none` on a known network clears that network's connection (overriding `--request`) without starting its bridge. An explicit `--connect` naming a network that the configuration does not have — including `<unknown>=none`, and even when excluded by `--network` — fails with the `connect-network` error (exit code 1).
-- `--request <file>` checks a [request file](#request-files---request) of a test bench against this computer, before a run: for each network that its `connect` gives a target (not `none`, and not overridden by `--connect`) it says whether that target is there and can be used. Only the effective connected networks are listed, so no other bridge is started (and no Npcap check is made for a network that is not connected). `--network` lists that network alone; if neither `--request` nor `--connect` connects it, nothing is checked for it. `connections` reads only `connect` of the file; the other keys are read for their form and not used. A network of the file's `connect` that the configuration lacks is left out with the note `connect-network-unused`, as for `check --request`. A request file that cannot be read is a usage error (exit code 4), with the same message as for `check --request`.
-- Errors in the file do not stop the list: the networks that could be read are listed, and the file's errors follow, as `check` reports them (exit code 1).
-- The launcher starts each bridge in the bridge's own directory, as for `--connect` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md).
-
-An example on Windows, where the Vector XL bridge is not installed (on Linux, the line of an Ethernet network is `--connect ETH_EXT=enp3s0` for `packet` and `--connect ETH_EXT=tap:vsil0` for `tap`, each list under its own heading; a CAN network lists `--connect J1939_CAN1=can0` under `vehicle_sil_socketcan_bridge`):
-
-```text
-simulation.yaml: where each network can be connected on this computer
-ETH_EXT (ethernet; vehicle_sil_ethernet_bridge, npcap: Npcap version 1.80, based on libpcap version 1.10.5):
-  --connect "ETH_EXT=vEthernet (A)"  up, connected; Hyper-V Virtual Ethernet Adapter; \Device\NPF_{0A1B2C3D-0000-1111-2222-333344445555}
-  --connect "ETH_EXT=Ethernet 2"     up, disconnected; Intel(R) Ethernet; \Device\NPF_{4E5F6A7B-0000-1111-2222-333344445555}
-  cannot be used: \Device\NPF_Loopback  (loopback: not an Ethernet adapter)
-J1939_CAN1 (can; vehicle_sil_vector_xl_bridge):
-  cannot list: vehicle_sil_vector_xl_bridge is neither next to vehicle_sil_launch (C:/vsil/bin) nor on PATH: build it with the Vector XL Driver Library (docs/bridges.md) and put it next to vehicle_sil_launch, or its directory on PATH [tool-missing]
-BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
-```
-
-| Line | Meaning |
-|---|---|
-| `<network> (<kind>; <bridge>, <backend>: <library>):` | The network, its bridge, and the backend and library version that the bridge reports. |
-| `--connect ...` | A target that the bridge can use. Copy the argument to `check` or `run`. After it: the target's name if it differs, and what the bridge says about it. |
-| `cannot be used: <target>  (<reason>)` | A target that the bridge lists but cannot use (the loopback), or one that `--connect` does not take: a name that starts with `-`, and the other values that `connect-target` refuses. |
-| `cannot be connected with --connect: ...` | The network's name has `=` or starts with `--`, so `--connect` cannot name it: rename the network. |
-| `note: ...` | What the bridge adds (Npcap that offers no network adapter), or a target quoted for sh only (below). |
-| `cannot list: <message> [<code>]` | The list could not be made (see the codes below). |
-| `nothing listed: ...` | The bridge lists nothing on this computer. |
-| `requested in <file>: --connect <network>=<target>  usable` | With `--request`: the target from the request file is in the list and can be used. It is compared by backend and name, so `packet:enp3s0` and `enp3s0` are one target. |
-| `requested in <file>: ...  not usable: <reason> [<code>]` | With `--request`: the target from the request file cannot be used here. The reason says what to do: choose a target from the list, or fix the request file. The codes are below. |
-| `requested: --connect <network>=<target>  usable` | With `--connect`: the CLI target is in the list and can be used. |
-| `requested: ...  not usable: <reason> [<code>]` | With `--connect`: the CLI target cannot be used here. The reason says what to do: choose a target from the list, or fix `--connect <network>`. The codes are below. |
-| `<network> (<kind>): SIL Kit only (<why>)` | There is no bridge for the network: none for LIN. |
-| `<network>: its kind in the file has an error` | `check` says what is wrong. |
-
-The argument of a `--connect` line is written so that sh (bash, zsh), PowerShell and cmd all read it the same: as it is if it has only ASCII letters, digits and `_ - . : / = +`, otherwise in double quotes. A target with `"`, `$`, `` ` ``, `%`, `!`, the quotation marks `“` `”` `„` (U+201C, U+201D, U+201E, which PowerShell reads as `"`) or a control character, or with `\` at its end or before `"`, `$`, `` ` `` or `\`, cannot be written so for all of them: its line is quoted for sh (`'...'`), and a `note:` line says so.
-
-The text after the `--connect` arguments starts in one column. The arguments are padded to one width counted in console columns, as in the list of the Ethernet bridge: a wide character (Japanese, Chinese, Korean, full-width forms), such as one of a Windows connection name in Japanese, counts as 2.
-
-#### `connections --json`
-
-```json
-{
-  "vehicle_sil_connections": 1,
-  "vehicle_sil": "<version>",
-  "file": "simulation.yaml",
-  "result": "listed",
-  "networks": [
-    {
-      "name": "ETH_EXT",
-      "kind": "ethernet",
-      "tool": "vehicle_sil_ethernet_bridge",
-      "backend": "npcap",
-      "tool_path": "C:/vsil/bin/vehicle_sil_ethernet_bridge.exe",
-      "list": {
-        "vehicle_sil_targets": 1,
-        "tool": "vehicle_sil_ethernet_bridge",
-        "backend": "npcap",
-        "source": "Npcap version 1.80, based on libpcap version 1.10.5",
-        "targets": [
-          {
-            "value": "vEthernet (A)",
-            "label": "vEthernet (A)",
-            "detail": "up, connected; Hyper-V Virtual Ethernet Adapter; \\Device\\NPF_{0A1B2C3D-0000-1111-2222-333344445555}",
-            "usable": true,
-            "reason": null,
-            "in_use": false,
-            "in_use_by": [],
-            "in_use_count": 0,
-            "ethernet": {
-              "pcap_name": "\\Device\\NPF_{0A1B2C3D-0000-1111-2222-333344445555}",
-              "connection": "vEthernet (A)",
-              "description": "Hyper-V Virtual Ethernet Adapter",
-              "up": true,
-              "connected": true,
-              "loopback": false,
-              "wireless": false
-            }
-          }
-        ],
-        "notes": [],
-        "error": null
-      }
-    },
-    {
-      "name": "J1939_CAN1",
-      "kind": "can",
-      "tool": "vehicle_sil_vector_xl_bridge",
-      "backend": "xl",
-      "tool_path": null,
-      "list": {
-        "vehicle_sil_targets": 1,
-        "tool": "vehicle_sil_vector_xl_bridge",
-        "backend": null,
-        "source": null,
-        "targets": [],
-        "notes": [],
-        "error": {
-          "code": "tool-missing",
-          "message": "vehicle_sil_vector_xl_bridge is neither next to vehicle_sil_launch (C:/vsil/bin) nor on PATH: build it with the Vector XL Driver Library (docs/bridges.md) and put it next to vehicle_sil_launch, or its directory on PATH"
-        }
-      }
-    },
-    {
-      "name": "BODY_LIN",
-      "kind": "lin",
-      "tool": null,
-      "backend": null,
-      "tool_path": null,
-      "list": null
-    }
-  ],
-  "findings": []
-}
-```
-
-| Key | Content |
-|---|---|
-| `vehicle_sil_connections` | The version of this form (1). |
-| `vehicle_sil` | The vehicle-sil version. |
-| `file` | The file as given. |
-| `result` | `listed`: every bridge that is on this computer made its list (a bridge that is not, `tool-missing`, is part of the answer). `failed`: a bridge that is there could not make its list, the file has errors (also a network's kind), an explicit `--connect` names an unknown network (`connect-network`), or a requested target cannot be used. `unreadable`: the file cannot be read. `usage`: the command line is wrong. |
-| `request` | Only with `--request` or `--connect`. `file`: the request file as given, or `null` when `--request` is not used. `connect[]`: one entry for each effective connected network (not `none`) that is listed: `network`, `target` as written, `usable` (boolean), and for a target that cannot be used its `code` and `reason` (`null` if usable). |
-| `networks[]` | The networks in the order of the file; with `--network`, that one. A network has one entry for each backend that is listed on this computer, one after the other (on Linux an Ethernet network has `packet` and `tap`). |
-| `networks[].name` | The network's name. |
-| `networks[].kind` | `can`, `ethernet` or `lin`; `null` if its kind in the file has an error. |
-| `networks[].tool` | The bridge's executable; `null` where there is no bridge for the network (`lin`) and for an unknown kind. |
-| `networks[].backend` | The backend of the entry (`npcap`, `packet`, `tap`, `xl`, `socketcan`); `null` where `tool` is `null`. |
-| `networks[].tool_path` | Where the launcher found it; `null` if it did not, or there is no bridge. |
-| `networks[].list` | The bridge's list as the bridge wrote it, every key passed on: the form of "[Lists of devices](bridge-contract.md#lists-of-devices)". For a bridge that gives no list, a list of the same form that the launcher makes (below). `null` where `tool` is `null`. |
-| `findings` | Why the file cannot be read, the usage error, explicit `--connect` unknown-network errors (`connect-network`), unused request-file network notes (`connect-network-unused`), or the errors of the file, as in `check --json`; otherwise empty. |
-
-`value` of a target with `usable: true` is what `--connect <network>=<value>` takes (a program passes it as one argument, without a shell): the name that the bridge lists, with `<backend>:` before it where `--connect` needs it (a backend that is not the default of this OS, a name that is `none` or begins with a backend's word). The launcher writes it in `value` in place of the bridge's own text. the launcher sets `usable: false` and the `reason` of a target that `--connect` does not take (the `cannot be used` and `cannot be connected` lines above), so the text and the JSON say the same. When the launcher cannot get a list from the bridge, it makes one with no targets and the error. The bridge's own codes (`library-missing`, `permission-denied`, `backend-unavailable`, `driver-missing`, `failed`) come in the bridge's list.
-
-| `error.code` | When |
-|---|---|
-| `tool-missing` | The bridge is neither next to `vehicle_sil_launch` nor on `PATH`. This is an answer, not a failure: the exit code stays 0. |
-| `tool-cannot-start` | The bridge could not be started. On Windows also when it ends with exit status `0xC0000135` or `0xC0000139` before it starts (a DLL is missing or of another version; the Vector XL bridge needs `vxlapi64.dll` of the Vector XL Driver Library). |
-| `tool-timeout` | The bridge did not end within 30 seconds. |
-| `tool-bad-output` | The bridge wrote no list that the launcher reads (a bridge of another vehicle-sil), or nested deeper than 64 levels. The message quotes the line of its stderr that says why. |
-
-The `code` of a requested target (`--request` or `--connect`) that cannot be used (`request.connect[].code`):
-
-| `code` | When |
-|---|---|
-| `target-not-listed` | The list of the target's backend does not have it, or no list of that backend is made on this computer. Choose a target from the list. |
-| `target-unusable` | The list has it with `usable: false`. The reason is the list's. |
-| `list-failed` | The list of the network could not be made (its error code is in the reason), or the network's kind in the file has an error. |
-| `target-bad` | The target is not one that `--connect` takes for this kind of network on this OS (including a backend that the OS lacks), or the network has no bridge (LIN). |
-
-| Exit code | Case |
-|---|---|
-| 0 | Every bridge that is on this computer made its list. A bridge that is not there (`tool-missing`) and a network without a bridge here (LIN, CAN elsewhere than on Windows) are part of the answer. |
-| 1 | A bridge that is there could not make its list (`tool-cannot-start`, `tool-timeout`, `tool-bad-output`, or the bridge's own error), the file has errors, an explicit `--connect` names an unknown network (`connect-network`), or with `--request` / `--connect` a requested target cannot be used. |
-| 3 | The file cannot be read. |
-| 4 | Usage error, also a request file that cannot be read. |
+- Start bridges before ECUs as `bridge.<network>` and abort on `connect-failed` / `connect-lost` → [simulation-connect.md](simulation-connect.md)
+- Keep real time (`realtime`) or unlock virtual time (`--time-policy free`) → [Time of a run that is connected outside (`--time-policy`)](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)
+- List usable interfaces/channels on this computer (`vehicle_sil_launch connections`) → [Where a network can be connected (`vehicle_sil_launch connections`)](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)
+- Inspect frame counts, link/bus health findings, and shared-device behavior → [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus), [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus), [A device that another run uses too](simulation-connect.md#a-device-that-another-run-uses-too)
 
 ## Request files (`--request`)
 
-A request file says what to run: the variant, the scenario and its parameters, the participants to leave out or to start by hand, where the networks are connected outside, and the speed. `check` and `run` read it with `--request <file>`; `connections --request <file>` says before a run whether its targets are there and can be used on this computer (see [Where a network can be connected](#where-a-network-can-be-connected-vehicle_sil_launch-connections)). Put into it what stays the same on one computer or for one kind of run (for example, the adapters of a test bench), and keep the configuration file the same for everyone.
+A request file says what to run: the variant, the scenario and its parameters, the participants to leave out or to start by hand, where the networks are connected outside, and the speed. `check` and `run` read it with `--request <file>`; `connections --request <file>` says before a run whether its targets are there and can be used on this computer (see [Where a network can be connected](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)). Put into it what stays the same on one computer or for one kind of run (for example, the adapters of a test bench), and keep the configuration file the same for everyone.
 
 For example, a test bench whose configuration file has the networks `ETH_EXT` and `CAN1` (with a configuration file that has neither, such as the example's, `check` notes both as unused and connects nothing):
 
@@ -665,7 +362,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 - An argument wins over the file, field by field (see [Arguments together with a request file](#arguments-together-with-a-request-file)).
 - The launcher reads only the file that `--request` names. It never looks for one: not next to the configuration file, not in the working directory or the home directory, and not through an environment variable.
-- `check --request` judges the same request as `run --request`, the speed, `start_paused`, and `after_scenario` for the [time lock](#time-of-a-run-that-is-connected-outside---time-policy) included (as well as checking that `after_scenario: "pause"` has a scenario and no `stop_at_ms`). Check first, then run. One rule is left to `run`: that `start_paused` and `after_scenario: "pause"` need `--stdin-commands` or `--control`, which are arguments of `run` only.
+- `check --request` judges the same request as `run --request`, the speed, `start_paused`, and `after_scenario` for the [time lock](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy) included (as well as checking that `after_scenario: "pause"` has a scenario and no `stop_at_ms`). Check first, then run. One rule is left to `run`: that `start_paused` and `after_scenario: "pause"` need `--stdin-commands` or `--control`, which are arguments of `run` only.
 - `test` accepts a request file with shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless default values (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`). Batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`) are rejected with a usage error (exit code 4). CLI arguments override request fields (including `--strict=false`, `--time-policy realtime`, `--variant`, `--param`, `--disable`/`--enable`, `--stop-at-ms`). Unused parameters from `--request` emit the note `request-params-unused` (while unused CLI `--param` remains a usage error).
 - Write the file as JSON. The launcher may read a looser form, but that is no promise: the schema and the other tools that read the file take JSON only.
 - A mistake in the file (an unknown key, a key written twice, a value of the wrong type, `null`, another version) is a usage error (exit code 4) that names the file and the line; nothing is checked or started. Leave a key out to not set it.
@@ -680,9 +377,10 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `vehicle_sil_run_request` | `1` (required) | |
 | `$schema` | The path or URL of the schema, for an editor. The launcher skips it. | |
 | `variant` | A text | `--variant` |
-| `params` | A mapping of parameter names to values (a number, `true` or `false`, or a text). Used only when a scenario runs. | `--param` |
+| `params` | A mapping of parameter names to values (a number, `true` or `false`, or a text). Used when a static or dynamic scenario runs. | `--param` |
 | `scenario` | The path of the scenario file. A relative path is from the directory of the configuration file. | `--scenario` |
 | `case` | The named case of the scenario (its `cases:`) to check or run. Requires `scenario`. | `--case` |
+| `allow_scenarios` | `true` or `false` (default `false`). Allows dynamic `run_scenario` stdin commands during free-run. Cannot be combined with `scenario`; `run` needs `--stdin-commands`. | `--allow-scenarios[=true\|false]` |
 | `disable` | A list of participant names | `--disable` |
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
@@ -706,7 +404,7 @@ An argument wins over the file, field by field (including bidirectional override
 | Key | With an argument for the same thing |
 |---|---|
 | `variant`, `scenario`, `case`, `speed`, `time_policy`, `stop_at_ms`, `after_scenario`, `record_after_fail_ms` | The argument replaces the file's value (for example, `--after-scenario stop` overrides `"after_scenario": "pause"` and `--time-policy realtime` overrides `"time_policy": "free"`). |
-| `start_paused`, `strict`, `record_events`, `record_can` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`). |
+| `start_paused`, `strict`, `record_events`, `record_can`, `allow_scenarios` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`, `--allow-scenarios=false`). |
 | `connect` | By network: `--connect <network>=<target>` replaces the file's target of that network, and `--connect <network>=none` takes it away for this run. The other networks of the file stay. |
 | `params` | By name: `--param <name>=<value>` replaces the file's value of that parameter. The others stay; their `from` in the check JSON is `request_file`. |
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
@@ -726,7 +424,7 @@ Where a request file differs from the arguments:
 
 A participant in `disable`, `enable` or `manual` that the configuration file does not have is a usage error from the file too, as it is from an argument; the message names the key and the file (`manual Engine in bench.json: …`).
 
-A message about a value from the file names the key and the file, not an option: `speed 5 in bench.json is refused`. To run without a network that the file connects, the message says to take it out of `connect` in the file or to pass `--connect <network>=none`. With `"time_policy": "free"` in the file, the notes `outside-not-real-time` name the file too, because the file lifts the time lock for everyone who uses it (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)).
+A message about a value from the file names the key and the file, not an option: `speed 5 in bench.json is refused`. To run without a network that the file connects, the message says to take it out of `connect` in the file or to pass `--connect <network>=none`. With `"time_policy": "free"` in the file, the notes `outside-not-real-time` name the file too, because the file lifts the time lock for everyone who uses it (see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 ## Stopping a run
 
@@ -1052,7 +750,7 @@ When the simulation started, the result shows after the participant table whethe
 | `unplaced: no control link` | `"no_control_link"` | No connection to its ECU variables had connected when the run ended. Either it has none (a logger, a bridge, another tool, `--no-control`), which is the same in every run, or its connection came too late in this run (`run` does not wait for the connection of a `describe: false` participant). The launcher cannot tell these apart. If the participant has a connection, a longer run places it |
 | `unplaced: no J1939 counters` | `"no_counters"` | Its connection to ECU variables has no counters for the network (in the row with `-` as the network: for any network of the configuration file). This is the same in every run of the configuration |
 
-Because the `traffic:` table counts J1939 counters only, raw CAN networks show `not counted: no J1939 counters`. To inspect raw CAN frames, run with `--timeline <file> --record-can` (see [Virtual-time CAN frames (`can_frames[]`)](#virtual-time-can-frames-can_frames)).
+Because the `traffic:` table counts J1939 counters only, raw CAN networks show `not counted: no J1939 counters`. To inspect raw CAN frames, run with `--timeline <file> --record-can` (see [Virtual-time CAN frames (`can_frames[]`)](timeline.md#virtual-time-can-frames-can_frames)).
 
 ### Run findings (`code`)
 
@@ -1064,14 +762,14 @@ Because the `traffic:` table counts J1939 counters only, raw CAN networks show `
 | `not-joined` | Error | The process of a required participant is running, but it did not join within `start_timeout_ms` |
 | `simulation-start` | Error | All required participants joined, but the simulation could not be started |
 | `participant-failed` | Error | A required participant failed during the run, and the simulation was aborted |
-| `connect-failed` | Error | The bridge of `--connect` did not get to run before the simulation started, so the simulation was not started; if it failed before the participants of the file were started, they were not (see [Connecting a bus outside](#connecting-a-bus-outside---connect)) |
-| `connect-lost` | Error | The bridge of `--connect` ended while the simulation was running, and the simulation was aborted; or it had ended when the simulation ended; or its link or bus was down for 30 s (see [The state of the link and the bus](#the-state-of-the-link-and-the-bus)) |
-| `outside-time-changed` | Note | In a run that is connected outside with `--time-policy free`, a command paused or stepped the simulation, or set a speed other than 1, while what is connected went on (one for the run, about the first such command; see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `connect-failed` | Error | The bridge of `--connect` did not get to run before the simulation started, so the simulation was not started; if it failed before the participants of the file were started, they were not (see [Connecting a bus outside](simulation-connect.md)) |
+| `connect-lost` | Error | The bridge of `--connect` ended while the simulation was running, and the simulation was aborted; or it had ended when the simulation ended; or its link or bus was down for 30 s (see [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus)) |
+| `outside-time-changed` | Note | In a run that is connected outside with `--time-policy free`, a command paused or stepped the simulation, or set a speed other than 1, while what is connected went on (one for the run, about the first such command; see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `unsynchronized-time-changed` | Note | In a run with a participant that runs in real time (no step), a command paused or stepped the simulation, or set a speed other than 1, while that participant went on (one for the run, about the first such command) |
-| `connect-nothing-received` | Note | With `--connect`, the bridge of a network sent frames to the real bus, and none came from a device there (one for each such network; see [Counting the frames to and from the bus](#counting-the-frames-to-and-from-the-bus)) |
-| `outside-link-down`, `outside-bus-off` | Warning | The link or the bus of a connected network was down while the simulation ran, and the bridge went on: how many times and how long in all (see [The state of the link and the bus](#the-state-of-the-link-and-the-bus)) |
+| `connect-nothing-received` | Note | With `--connect`, the bridge of a network sent frames to the real bus, and none came from a device there (one for each such network; see [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
+| `outside-link-down`, `outside-bus-off` | Warning | The link or the bus of a connected network was down while the simulation ran, and the bridge went on: how many times and how long in all (see [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus)) |
 | `outside-bus-errors`, `outside-frames-dropped`, `outside-loop-suspected` | Warning | The bridge of a connected network was error passive, dropped frames (even one), or stopped a loop of MAC addresses (the same section) |
-| `outside-device-shared` | Warning (error where `--strict` stopped or did not start the run) | The device of a connected network was also used by a vehicle-sil bridge that is not part of this run: the process IDs, and when it was first seen (see [A device that another run uses too](#a-device-that-another-run-uses-too)) |
+| `outside-device-shared` | Warning (error where `--strict` stopped or did not start the run) | The device of a connected network was also used by a vehicle-sil bridge that is not part of this run: the process IDs, and when it was first seen (see [A device that another run uses too](simulation-connect.md#a-device-that-another-run-uses-too)) |
 | `connect-target-shared` | Warning | Two networks of the run have different `--connect` values, but their bridges report one device (the same finding as the check's, for the case the check cannot see; same section) |
 | `exit-code` | Error (warning for `required: false`) | A participant's exit code is not 0, or it ended by a signal (when none of the above applies) |
 | `did-not-end` | Error | A required participant was still running `stop_timeout_ms` after the end of the simulation |
@@ -1101,7 +799,7 @@ Notes on individual codes:
 | `code` | Notes |
 |---|---|
 | `connection-not-closed` | Gives the time waited. The result is complete. |
-| `connect-failed`, `connect-lost` | Give the network, the target, how the bridge ended and the line in which it said why (see [Connecting a bus outside](#connecting-a-bus-outside---connect)). They take the place of `start`, `ended-before-start`, `not-joined`, `participant-failed` and `exit-code` for the bridge. `connect-failed` names `vehicle_sil_launch connections`, which lists where each network can be connected. |
+| `connect-failed`, `connect-lost` | Give the network, the target, how the bridge ended and the line in which it said why (see [Connecting a bus outside](simulation-connect.md)). They take the place of `start`, `ended-before-start`, `not-joined`, `participant-failed` and `exit-code` for the bridge. `connect-failed` names `vehicle_sil_launch connections`, which lists where each network can be connected. |
 | `timeout` | In a run with a required manual participant, also reported when the simulation did not start (it names what the run was waiting for). |
 | `control-link-no-hello` | The message says whether the hello or the reply did not arrive (see [Connection state](#connection-state-state)). |
 | `control-link-dropped` | Gives the numbers of rejected hellos, of unreadable messages, and of messages that matched no known ECU or none of its variables. |
@@ -1112,7 +810,7 @@ Notes on individual codes:
 | `before-start` | The action is supplied by the code that calls `run` as a function (internal use). |
 | `behind-real-time` | Gives the number of late time steps, the largest lateness, the total slip, the overall actual speed and, if the run ended while standing still, the lateness at that moment. In a run that keeps real time because it is connected outside, it also says that what is connected does not wait: the run was that far off from it. |
 | `coarse-time-step` | Gives by how many ms at most ECU steps are delayed and run bunched together, and the value to write in `time_step_ms`. |
-| `timeline-write` | The file holds only part of the record, so do not use it. The scenario result does not change, but this finding fails the run (exit code 1). Free some disk space or name another file, then run again (see [Recording a scenario run on a timeline](#recording-a-scenario-run-on-a-timeline---timeline)). |
+| `timeline-write` | The file holds only part of the record, so do not use it. The scenario result does not change, but this finding fails the run (exit code 1). Free some disk space or name another file, then run again (see [Recording a scenario run on a timeline](timeline.md)). |
 | `timeline-limit` | Gives the number of dropped points. The points at the end are all kept. The series and times are in `limits.dropped` of the file. If you need every point, make the scenario shorter. |
 
 `connection-not-closed` should not happen with any configuration, so it indicates a bug in `vehicle_sil_launch` or SIL Kit. Report it with the result and the output of `run`.
@@ -1163,8 +861,8 @@ The result says three things about the end, in the JSON of `run --json` and in t
 
 | `end` | Why the run ended | `result` |
 |---|---|---|
-| `"completed"` | It reached an end that was set: `stop_at_ms`, a participant ended the simulation, or the scenario was over | `"passed"`; `"incomplete"` if the requested stop time cut the scenario short; `"failed"` if errors were found |
-| `"stopped"` | A command stopped it (`{"command":"stop"}`, `Stop` of the Control API) before the simulation ended, or a `{"command":"stop"}` after the end cut short the end of a required participant | `"stopped"`; `"incomplete"` if its scenario did not get to its end; `"failed"` if errors were found |
+| `"completed"` | It reached an end that was set: `stop_at_ms`, a participant ended the simulation, or the scenario was over | `"passed"`; `"incomplete"` if the requested stop time cut the static or an active dynamic scenario short; `"failed"` if errors were found (including failed dynamic scenarios) |
+| `"stopped"` | A command stopped it (`{"command":"stop"}`, `Stop` of the Control API) before the simulation ended, or a `{"command":"stop"}` after the end cut short the end of a required participant | `"stopped"`; `"incomplete"` if its static or active dynamic scenario did not get to its end; `"failed"` if errors were found |
 | `"interrupted"` | A signal or a console event, the end of stdin, or a closed stdout, before the simulation ended or while `run` waited for the participants to end on their own | `"interrupted"` |
 | `"failed"` | It could not start or go on: a participant or a bridge failed, `--timeout-ms` passed, the participants did not all join | `"failed"` |
 | `"setup_failed"` | The registry or the controller could not be set up | `"setup_failed"` |
@@ -1208,6 +906,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
 | `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
 | `scenario` | Only with `--scenario`: the scenario result (see "Output" in [scenario.md](scenario.md#output)) |
+| `scenarios[]` | Only with `--allow-scenarios` (`allow_scenarios: true`): array of dynamic scenario results (`{ "scenario_id", "scenario" }` where `scenario` adds `"start_ms"` right after `"status"` and uses `"file": "<inline>"` for inline `yaml`; empty `[]` if none were started) |
 | `timeline` | Name of the timeline file written by `--timeline` (as given in the arguments), or `null` without `--timeline` or if nothing started |
 | `end_detail` | Optional (present only on abnormal termination when a participant failed, a controller failure reason was recorded, or `--timeout-ms` expired; omitted on normal completion): `{ "failed_participant", "failure_reason", "timed_out", "timeout_ms" }` (`timeout_ms` is populated only when `timed_out` is `true`, and `null` for fields that do not apply) |
 
@@ -1223,7 +922,7 @@ Values of `simulation`:
 | `"interrupted"` | Stopped by a stop request (Ctrl+C, the `stop` command and similar; `end` says which kind) |
 | `"not_started"` | Did not start |
 
-In a run with `--scenario`, look at `scenario.status` to tell which meaning `"ended"` has. If it is `"passed"` or `"failed"`, the run stopped because the scenario ended (or, after an `after_scenario: "pause"` handover where `scenario.status` is already `"passed"`, because a participant stopped it or a `stop` command ended the run with `"stopped"`, exit code 0 rather than `incomplete` exit code 5). If scenario steps were skipped, `scenario.skipped_steps` has their number (`status` stays `"passed"`). A skipped step has `at_ms` null. In any run with `--timeline`, top-level `timeline` holds the name of the timeline file, as given in the arguments, and `null` without it (see [Recording a scenario run on a timeline](#recording-a-scenario-run-on-a-timeline---timeline)).
+In a run with `--scenario`, look at `scenario.status` to tell which meaning `"ended"` has. If it is `"passed"` or `"failed"`, the run stopped because the scenario ended (or, after an `after_scenario: "pause"` handover where `scenario.status` is already `"passed"`, because a participant stopped it or a `stop` command ended the run with `"stopped"`, exit code 0 rather than `incomplete` exit code 5). If scenario steps were skipped, `scenario.skipped_steps` has their number (`status` stays `"passed"`). A skipped step has `at_ms` null. In any run with `--timeline`, top-level `timeline` holds the name of the timeline file, as given in the arguments, and `null` without it (see [Recording a scenario run on a timeline](timeline.md)).
 
 Keys of `participants[]`:
 
@@ -1243,7 +942,7 @@ Keys of `participants[]`:
 
 The simulation waits for the participants whose `required` and `enabled` are both `true`. For `manual`, see [Starting a participant yourself](simulation-config.md#starting-a-participant-yourself-manual---manual).
 
-Keys of `outside[]` (see [Connecting a bus outside](#connecting-a-bus-outside---connect)):
+Keys of `outside[]` (see [Connecting a bus outside](simulation-connect.md)):
 
 | Key | Value |
 |---|---|
@@ -1251,7 +950,7 @@ Keys of `outside[]` (see [Connecting a bus outside](#connecting-a-bus-outside---
 | `target` | Where it is connected, as `--connect` gave it |
 | `participant` | The bridge's name in `participants[]` (`bridge.<network>`) |
 | `to_outside` | The frames that the bridge sent to the bus (`silkit_to_ext` in both), or `null` if no statistics line of the bridge could be read |
-| `from_outside` | The frames that came from a device on the bus (`ext_from_devices` in both), or `null` as `to_outside` (see [Counting the frames to and from the bus](#counting-the-frames-to-and-from-the-bus)) |
+| `from_outside` | The frames that came from a device on the bus (`ext_from_devices` in both), or `null` as `to_outside` (see [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
 | `counts` | Every `key=N` of the last statistics line of the bridge, with the bridge's own keys (an object; `{}` if no line could be read) |
 
 Keys of `participants[].control_link` (see [Connection to ECU variables](#connection-to-ecu-variables-control_link)):
@@ -1457,365 +1156,11 @@ The CTest test `launch_run.docs` also compares the examples of this section with
 
 ## Recording a scenario run on a timeline (`--timeline`)
 
-With `--timeline <file>`, `run` writes the values (and, when enabled, virtual-timestamped structured ECU events and CAN frames) recorded over virtual time to one JSON file — for a scenario run (`--scenario`), or for a manual run without `--scenario` when at least one variable is requested via `--record` (or `"record"` in a request file / `serve` `intent`), `--record-events` / `"record_events"` is enabled, or `--record-can` / `"record_can"` is enabled. The file is for tools that draw graphs or compare 2 runs. The launcher supports scenario timelines if `features` of `vehicle_sil_launch version --json` contains `timeline`, manual-run timelines if `features` contains `manual-timeline`, virtual-timestamped ECU events if `features` contains `record-events`, and virtual-timestamped CAN frames if `features` contains `record-can`.
+The full reference for `--timeline <file>`, manual recording (`--record`, `--record-events`, `--record-can`), `--record-after-fail-ms`, the timeline viewer, and the `vehicle_sil_timeline: 2` JSON file format (`schema/timeline.schema.json`) has moved to [timeline.md](timeline.md).
 
-```sh
-vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
-```
-
-- The file is written after the run, and stderr gets the line `[vehicle_sil_launch] timeline: <file>` (a `log` event under `serve [--once]`). In the result of `run --json` and `serve [--once]`, top-level `timeline` holds the file name when `--timeline` wrote a timeline, and `null` otherwise (regardless of whether `--scenario` was passed). **Without `--timeline`, nothing else in the output of a run changes.**
-- The file is opened before anything is started (missing directories are created). If it cannot be opened, the run ends with the error `setup` (exit code 3) and starts nothing. If the file cannot be written after the run (a full disk, for example), the error is `timeline-write`. The scenario result (`scenario.status`) does not change, but the finding is an error, so the run fails even when the scenario passed (exit code 1).
-- If points, ECU events, or CAN frames were dropped (at the limits or because a CAN frame had no virtual timestamp), the `timeline:` line adds the dropped counts, and the run reports the note `timeline-limit` (see "Limits" below). The exit code does not change.
-- The file is written whether the run passes, fails or ends partway. It is not written when a check error kept the run from starting anything.
-- `--timeline` on a `run` with none of `--scenario`, `--record`, `--record-events`, or `--record-can` is a usage error (`check` and `test` do not take `--timeline`). Manual runs never default to recording all signals; for each recorded participant whose `--describe` advertises `sample-every-step`, the launcher enables `--sample-every-step` best-effort (with no error or warning if unsupported).
-- Conversely, passing `--record`, `--record-after-fail-ms`, `--record-events` (or `--record-events=true`), or `--record-can` (or `--record-can=true`) on the `run` CLI without `--timeline` fails with a usage error (exit code 4) so recording requests are not silently discarded (`--record-events=false` and `--record-can=false` do not trigger this error). When effective recording fields come only from a `--request` file and `--timeline` is omitted, `run` proceeds and emits the note `request-record-unused` instead (never fails `--strict`, and never emitted by `vehicle_sil_launch check`).
-- The format is in `schema/timeline.schema.json` (JSON Schema). Line ends are LF on every OS.
-
-| Option(s) | What is recorded in the timeline JSON | When you need it |
-|---|---|---|
-| `--timeline <file>` (plain, with `--scenario`) | Scenario steps, input `lines[]`, scenario `findings[]`, and `series[]` (`written` + `sampled`) only for variables used in the scenario | Default scenario charts, pass/fail inspection, and traces of scenario-used variables |
-| `--record <participant>.<var>` (repeatable) | Adds `series[]` (`sampled`) for the specified variable (`recorded: true`) | Recording ECU variables the scenario does not write or watch, or recording variables in a manual run without `--scenario` |
-| `--record-events` | Adds `events[]`: virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`, including J1939 address-claim and `ecu.connected` events; excludes raw `stdout`/`stderr`) | Correlating ECU log messages with signals on virtual time |
-| `--record-can` | Adds `can_frames[]`: virtual-timestamped CAN frames across all configured `can` networks via a passive RX-only SIL Kit observer | Inspecting J1939 or raw CAN bus frames (especially when `traffic:` shows `not counted: no J1939 counters`) |
-
-### Viewing a timeline file
-
-The timeline page draws a timeline file as a chart. After a scenario run started from the browser GUI, open it with the **Timeline** link of the **Scenario** card: the GUI server records the run's timeline and serves the page in the GUI's language (see "Timeline of a scenario run" in [gui.md](gui.md#timeline-of-a-scenario-run)).
-
-For a file you wrote with `--timeline`, the page is `build/gui-timeline/timeline.html` in the vehicle-sil repository (generated by `npm --prefix gui/web run bundle:timeline` or `npm --prefix gui/web run build`), or `python/vehicle_sil_gui/timeline/timeline.html` in the prebuilt tools archive. Open it in a browser (as a local file is fine; it needs `vehicle-sil-timeline.js` and `page.js` beside it) and drop the timeline file on it, or choose the file with **Open a file** (a button, so the keyboard works too). The page reads the file in the browser and sends nothing anywhere.
-
-- If the scenario failed, the page opens on the failure: the step that failed and when, the launcher's message, each condition that did not hold with the value it saw, and, for a failed write, which writes for that time the ECU applied, which it did not, and for which no result says (not known).
-- The chart has a lane for the steps and one for each variable: the inputs (the values sent, and the values seen when a condition reads them), then the other variables. The bands show the values that each condition allows (green: it held; red: it did not; grey: the step was not decided by it). A value sent that the ECU did not apply is red and dashed, one for which that is not known is orange and dotted; neither is drawn as a value the variable took. Drag across the chart to zoom in; double-click shows the whole run.
-- Below the chart, tables hold the same steps, input lines and findings.
-- The page is in English or Japanese: `?lang=en` or `?lang=ja` in its address, else the browser's language, else English. The names, values and messages of the file and the launcher are shown as they are.
-- Served by a web server, the page also takes the file's address in `?src=`, on the same server only (`timeline.html?src=runs/throttle_step.timeline.json`).
-- The page reads format 2. For another format (including format 1), it says that it cannot show the file instead of drawing it. It ignores keys it does not know, and names the values it does not know, and values that are not of their variable's type, under their lane instead of drawing them. A file it cannot show leaves the page empty, so that nothing of the file before is taken for it; the name of the file shown is in the header.
-
-### File format
-
-All times are virtual time in ms, and can be fractional. A variable is always referred to by the string `"<participant>.<name>"`.
-
-| Key | Value |
-|---|---|
-| `vehicle_sil_timeline` | Version of this format (currently 2) |
-| `vehicle_sil` | The vehicle-sil version |
-| `file`, `variant`, `params` | The configuration file (as given in the arguments), the variant (`null` if none), and the scenario parameters with the values in effect (the same form as `scenario.params` of `check --json`) |
-| `time_step_ms` | The controller's time step (the same as `timing.time_step_ms` of `run --json`) |
-| `scenario` | `file`, `name`, optional `case`, `status`, `over_at_ms` and `end_ms` (as in `run --json`); `null` for a manual run (`--record`, `--record-events` or `--record-can` without `--scenario`) |
-| `recorded_to_ms` | Always emitted at the top level (for both scenario runs and manual runs): the right edge of the recorded timeline in virtual time, or `null` if nothing was recorded (see "End of the record" below) |
-| `variables[]` | The variables that the scenario uses (in order of first use), followed by any extra variables requested with `--record` / `"record"`: `name`, `participant`, `type`, `causality`, `unit`, `min`, `max`, `items` (enum), `ecu_step_ms` (the step size of that ECU), `written` (the scenario writes it), `watched` (a condition reads it), and optional `recorded` (`true` when requested via `--record` / `"record"`, omitted otherwise) |
-| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `call_stack`), plus `lines`, `watch` and `failed` |
-| `series[]` | The value series (see below) |
-| `lines[]` | The line of each input: the values and motions that steps placed (see "Input lines" below) |
-| `events[]` | Optional (emitted only when `--record-events` / `"record_events"` is enabled; omitted completely otherwise): virtual-timestamped structured ECU events (`at_ms`, `participant`, `level`, `text`; see "Virtual-time ECU events" below) |
-| `can_frames[]` | Optional (emitted only when `--record-can` / `"record_can"` is enabled; omitted completely otherwise): virtual-timestamped CAN frames (`at_ms`, `network`, `id`, `extended`, `dlc`, `data`, and optional `rtr` / `fd`; see "Virtual-time CAN frames" below) |
-| `findings[]` | The check and run findings whose `code` starts with `scenario-` (the same form as in `run --json`). The finding `control-link-late-values`, which says that ECU values arrived later than guaranteed, appears with its `severity` and `code` only, the other keys `null` (in a run with this finding, the record can differ from run to run). Other findings, such as the real-time speed finding `behind-real-time`, are left out |
-| `limits` | The limits on the number of points, the dropped points, and (when enabled) the limits and drop records for ECU events and CAN frames (see "Limits" below) |
-
-A reader ignores keys it does not know. For a value it does not know (`source` and `encoding` of a series, `mode` of `watch`, `op` of a condition, `kind` of a step, `kind` and `base_source` of a line, `type` of `shape`), it leaves that part undrawn and shows the name and `text`. Keys and values can be added without raising the format version. A step's `status` is not one of them: see [Values that carry the result](scenario.md#values-that-carry-the-result).
-
-Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items) and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), `recorded` on a variable, `expect_skipped`, `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case` on `scenario`, which are emitted only when applicable.
-
-The `lines` of a step is an array of the positions (from 0) in the top-level `lines[]` of the lines that the step placed. It is empty for a step that writes nothing, a step whose time is after `recorded_to_ms`, and a step that sent no write.
-
-The `watch` of a step is the condition that the step checks (`null` for a step without a condition).
-
-| `mode` | Step | What it looks at | `to_ms` |
-|---|---|---|---|
-| `at` | `expect` at one point in time | The value at `from_ms` | `null` |
-| `always` | `expect` with `hold_for_ms` | The value at `from_ms` and every sample up to `to_ms` | The step's time + `hold_for_ms` |
-| `once` | `expect` with `within_ms`, `wait_until` | The value at `from_ms` and the samples after it. The time at which the condition held is the step's `at_ms` | The wait limit |
-| `during` | `expect` beside `ramp` and `wave` | Only the samples with times from `from_ms` to `to_ms` | The ECU step in which the final value enters the ECU (it can be after the step's `end_ms`; see "Checking values during a ramp or wave" in [scenario.md](scenario.md#checking-values-during-a-ramp-or-wave)) |
-
-- `watch.conditions[]` has one entry per variable: `variable` and `compare[]` (`op` is `eq`, `ne`, `ge`, `le`, `gt`, `lt` or `near`; `value`, or `value: null` with `"variable": "<participant>.<name>"` when comparing two variables; `tolerance` for `near`, `null` for the other ops).
-- For a step that the scenario never reached (`not_run`), `from_ms` and `to_ms` are `null`.
-
-The `failed` of a failed step holds what failed, as numbers (`null` for other steps; the text for people is in `message`).
-
-```json
-"failed": {
-  "at_ms": 1340,
-  "code": "scenario-failed",
-  "conditions": [
-    {
-      "condition": 0,
-      "value": 3050,
-      "sample_ms": 1340
-    }
-  ],
-  "writes": [],
-  "write": null
-}
-```
-
-- `conditions[]` lists every condition that did not hold. `condition` is the index (from 0) in `watch.conditions[]`. `value` and `sample_ms` are the value at that moment and the time of the sample it came from. Both are `null` for a condition that had no value yet, was non-finite, or got no sample in its `during` interval. When one or more variable-to-variable comparisons on that condition failed, `compared` lists the right-hand variables (`{ "variable", "value", "sample_ms" }`, with `value` and `sample_ms` `null` when the right-hand variable had no sample yet, was non-finite, or had no sample in a `during` interval).
-- `writes[]` and `write` describe a failed write (below). In a step that did not fail on a write, `writes[]` is empty and `write` is `null`.
-
-For a step that failed on a write, `writes[]` holds every write that the scenario sent together for that time. In this example, one `set` wrote 2 variables of the participant `Body`, and the ECU's setter rejected the second one:
-
-```json
-"failed": {
-  "at_ms": 20,
-  "code": "scenario-write",
-  "conditions": [],
-  "writes": [
-    {
-      "variable": "Body.mode",
-      "at_ms": 20,
-      "value": 2,
-      "point": 0,
-      "applied": true
-    },
-    {
-      "variable": "Body.level",
-      "at_ms": 20,
-      "value": 13,
-      "point": 1,
-      "applied": false
-    }
-  ],
-  "write": 1
-}
-```
-
-- `writes[]` lists the writes of the failed request in the order sent: every variable of the `set` (for all its participants), the one write of a `ramp` or `wave`, or the writes that the `dither`s made for that time. It is empty unless a write failed.
-- The writes that `dither`s make while no motion runs belong to no step. The ones for the same time and the same participant reach the ECU together, like the variables of one `set`, so `applied` follows the same rules: the inputs before the rejected one are already written.
-- `applied` says whether the ECU applied that write:
-
-  | `applied` | Meaning |
-  |---|---|
-  | `true` | The ECU applied it. The value is in the ECU although the step failed. |
-  | `false` | The ECU did not apply it: the ECU or its Agent refused it, it comes after the refused write in the same `set`, or it was never sent. |
-  | `null` | Not known: no result came, or the ECU's result does not say which writes took effect. |
-
-  An ECU applies the writes of one `set` one after the other and stops at the write that its setter rejects. So the writes before the rejected one are already applied (`true`), and the rejected one and the ones after it are not (`false`). When the ECU's Agent refuses a write as it receives it (wrong name, type or range), none of that participant's writes in the `set` is applied. The same holds when the `set` writes a parameter after the first step: the ECU refuses that participant's writes as a whole.
-- `point` is the index (from 0) in the `points` of that variable's `written` series; that point is this write. It is `null` if nothing was sent. A point whose `applied` is `false` or `null` is at or after the `not_applied_from` of its series.
-- `write` is the index (from 0) in `writes[]` of the write that caused the failure: the write that the ECU or its Agent pointed at when it refused (by its position among that participant's writes, not by its name), or the only write for the participant that refused. It is `null` if no single write is known to be the cause (a participant refused several writes together without pointing at one, or no result came), and in a step that did not fail on a write.
-- If the step failed before it sent anything (the variable cannot be written, or a `ramp` or `wave` had no start value), `writes[]` holds that one write with `point: null` and `applied: false`. Its `value` is `null` if the value was never computed.
-
-### Value series (`series[]`)
-
-```json
-{
-  "variable": "Engine.engine.throttle",
-  "source": "written",
-  "encoding": "all",
-  "columns": ["at_ms", "value"],
-  "samples": null,
-  "first_ms": null,
-  "last_ms": null,
-  "not_applied_from": null,
-  "points": [
-    [0, 50],
-    [500, 50],
-    [510, 47.5]
-  ]
-}
-```
-
-| `source` | Contents | `encoding` |
-|---|---|---|
-| `written` | Every write that the scenario sent. A point is `[time, value]`, where the time is when the write takes effect. **These are the values sent; they did not necessarily reach the ECU** (see `not_applied_from` below) | `all` |
-| `sampled` | The sample values seen during the run, for variables that conditions read or that were requested with `--record` / `"record"` | `changes`: only samples whose value changed become points. `samples` (the number of samples seen), `first_ms` and `last_ms` (the times of the first and the last sample) are kept beside the points. They are `null` in a `written` series |
-
-- `columns` names the columns of a point: `["at_ms", "value"]`. **The `written` series of an input on which the scenario places a `dither` has 3 columns**: `["at_ms", "value", "base"]`. The third column, `base`, is the value before the dither is added and the type rounding is applied: the value of a `set`, or the value of a `ramp` or `wave` at that time (see "Overlaying a dither" in [scenario.md](scenario.md#overlaying-a-dither-dither)). A series has 3 columns when the text of the scenario places a dither on that input (a declaration in `inputs`, or a `dither` step with a waveform that runs in the variant). Then every point has 3 columns, also before the dither is placed and after it is removed, whether or not the run reached that step (the number of columns does not change with the controller's time step). A reader takes the columns by the names in `columns`.
-
-  ```json
-  {
-    "variable": "Engine.engine.throttle",
-    "source": "written",
-    "encoding": "all",
-    "columns": ["at_ms", "value", "base"],
-    "samples": null,
-    "first_ms": null,
-    "last_ms": null,
-    "not_applied_from": null,
-    "points": [
-      [0, 50, 50],
-      [10, 52, 50],
-      [20, 50, 50]
-    ]
-  }
-  ```
-
-- Only the variables that the scenario uses and any extra variables requested with `--record` (or `"record"` in a request file / `serve` `intent`) are recorded. A variable that the scenario writes has a `written` series, and a variable that a condition reads or that is requested with `--record` has a `sampled` series (a variable that is both has 2). Extra `--record` variables do not affect scenario verdicts or trigger scenario sampling warnings. The series follow the order of `variables[]`, with `written` first for each variable.
-- Each point is on a line of its own. Times never go back. Several points can share a time (the end of a `ramp` and the next `set`); they are in the order sent.
-- Values: a bool is `true` or `false`, an enum is the item's value (the names are in `variables[].items`), and a real that is not a number is `null`.
-- A sample is the value at the end of an ECU step, with the time of the start of that step (see "Values that conditions see" in [scenario.md](scenario.md#values-that-conditions-see)). Read a `sampled` value as lasting from its point to the next point (the last point lasts until `last_ms`).
-- "Changed" in `changes` means that the written text differs (`0` and `-0` differ; consecutive `null`s are the same).
-- If `not_applied_from` of a `written` series is not `null`, the points from that index (from 0) on were sent but are not known to have reached the ECU. Do not draw them as if the value changed. These are:
-  - The point of a write of the failed step whose `applied` is `false` or `null` (the `point` of that entry in `failed.writes[]`) and the points after it, whether the ECU's Agent refused the write at once or the ECU refused it in its step. A write of the same `set` (or of the same time's `dither` writes) that the ECU did apply (`applied: true`) is not marked.
-  - Points whose time is after `scenario.over_at_ms` (no ECU advanced to that time).
-- In a failed run and in a run that ended partway, some points before `not_applied_from` can also be writes that the scenario had not confirmed when the run ended (it had not yet seen their results; for a point at exactly `over_at_ms`, whether the ECU ran the step at that time differs from run to run). In a run that passed, every point was applied, with one exception: a `dither` write for the time of the last step may not have its result yet, because the scenario is over as soon as its last step passes.
-
-### Input lines (`lines[]`)
-
-Each variable that the scenario writes has one line. When a step's time comes, the step places what it does on the line: a `set` places a value, and a `ramp` or `wave` places a motion. `lines[]` lists the placed items for which at least one write was sent, in the order placed (time order; at the same time, step order; within one step, the order written).
-
-```json
-{
-  "variable": "Engine.engine.throttle",
-  "kind": "ramp",
-  "line": 9,
-  "step": 2,
-  "from_ms": 500,
-  "to_ms": 1500,
-  "base": 50,
-  "base_source": "line",
-  "shape": {
-    "type": "ramp",
-    "to": 80,
-    "over_ms": 1000
-  },
-  "text": "Engine.engine.throttle to 80 over 1000 ms"
-}
-```
-
-| Key | Value |
-|---|---|
-| `variable` | The variable |
-| `kind`, `file`, `line`, `step` | The kind of step that placed it (`set`, `ramp`, `wave`; for `dither`, see below), the optional source file (omitted when it is the root scenario file), the line in that file, and the step's `index` |
-| `from_ms`, `to_ms` | The step's time and the end of the motion as written (`from_ms` + the duration). The same value for `set`. If the run ended first, points exist only up to `recorded_to_ms` |
-| `base` | For `set`, the value written. For `ramp` and `wave`, the start value or the center of the swing (`from` and `around` in [scenario.md](scenario.md)). Written the same way as the series points (a number that the step wrote stays as written). `null` for shapes that carry their own values (`square` with `low` and `high`, `points` that start at 0 ms, and so on) |
-| `base_source` | Where `base` came from (see the table below). `null` if `base` is `null` |
-| `shape` | The shape of `ramp` and `wave`: `type` (`ramp` or the waveform name) and the keys and values written in the step (after parameters are applied). `null` for `set` |
-| `text` | One line for people (this variable's part of the step's `text`) |
-
-| `base_source` | Where `base` came from |
-|---|---|
-| `written` | A value written in the step (the value of `set`, `from`, `around`, or the other value of a bool) |
-| `line` | The line's value: the value that the scenario had placed for the variable at that time (the value of an earlier `set` or the end value of an earlier motion, rounded for integers) |
-| `sample` | The latest sample at that moment, for a variable that the scenario has not written yet. **Which sample it is depends on the controller's time step** (see "End of the record" below). The same holds for `line` bases after a motion that ends by returning to this value |
-
-- `shape` holds only the keys written in the step (for the defaults of omitted keys, see the waveform tables in [scenario.md](scenario.md#waveform-keys)). `from` and `around` are not in `shape`; they become `base`. For `wave`, `shape` also holds `for_ms` (for waveforms that take `for_ms`). `shape` is there to display the line. The values are in the series, so do not compute them again from `shape`.
-- Read the meaning of `base` from `shape.type`: the start value for `ramp`, `lag` and `chatter`, the center of the swing for waveforms with a center such as `sine`, and the value to return to at the end for `pulse`.
-- **A `dither` line** (`kind` is `dither`) is a dither overlaid on an input. Each `inputs` declaration and each item that a `dither` step placed is one line.
-
-  | Key | Value in a `dither` line |
-  |---|---|
-  | `line`, `step` | The line and `index` of the `dither` step. For an `inputs` declaration, the line of that input and `null` |
-  | `from_ms` | The time of the first write that carried this dither (a dither placed on an input without a base starts at the first `set`, `ramp` or `wave`) |
-  | `to_ms` | `null` (the text gives no end). **The `from_ms` of the next `dither` line of the same variable is the end of this dither** |
-  | `base`, `base_source` | `null` |
-  | `shape` | The waveform of the dither. `null` for `none` (removed) |
-
-  A dither line comes after the lines that steps placed at that time, in the order in which the first writes were sent. The `lines` of a `dither` step are the positions of the dither lines that the step placed. A dither that no write ever carried (on an input that never got a base, or replaced by the next step before any write) does not become a line.
-- The `shape` of `points` holds the number of points (`points`) and `interpolate`. For points read from a CSV file, it also holds `file`, `value`, `time` and `time_unit` as written (the column names only; the point values are in the series).
-- The file holds only lines whose `from_ms` is at or before `recorded_to_ms` and **for which at least one write was sent** (the file records what happened). If the scenario failed before the first write of a line, the line is left out, and it is not in the step's `lines` either. Example: when one step moves several variables and the start value of one is not found, that variable and the variables written after it. A refused write was sent, so its line is included (as with the series points). So is the line of a write sent in the same time step after one that an ECU's Agent refused at once (the launcher sends the writes of a time step before it looks at the Agents' answers), for example a `ramp` after such a refused `set` of an earlier step at the same time. A write that the launcher itself could not send (no control link, for example) stops the writes after it.
-- In a run where the scenario did not start, `lines` is empty.
-
-### End of the record (`recorded_to_ms`)
-
-Top-level `recorded_to_ms` is the virtual time at the right edge of the record (for both scenario runs and manual runs). The series hold only points up to this time, and `lines[]` holds only lines placed up to this time for which a write was sent.
-
-| Scenario | `recorded_to_ms` |
-|---|---|
-| Failed (`failed`) | The `at_ms` of the failed step (or of the failed dither write when all steps had already passed; in a run that ended at `stop_at_ms`, the time it stopped). With `--record-after-fail-ms <ms>` (or `record_after_fail_ms`), a normal assertion or wait-timeout failure extends recording passively up to `at_ms + <ms>` (or the actual stop time if stopped earlier by the user, `stop_at_ms`, `--timeout-ms`, or a participant failure during the tail), with no new scenario steps, writes, motions, or dithers issued after failure detection (`over_at_ms`). |
-| Passed (`passed`) | The latest `at_ms` of the steps (extended up to `min(end_ms, now)` when `end_ms` is set; with `after_scenario: "pause"`, the timeline closes at handover and does not record post-handover manual steps) |
-| Ended partway (`incomplete`) | The latest time among observed samples and writes sent through the last controller time (0 if there were none). If a write was refused and then a participant failure became the result of the run, the time of that write (`failed` is `null` for every step, but `not_applied_from` is not `null`) |
-| Did not start (`not_run`; if the simulation started but the scenario could not, `incomplete`) | `null` (the series are empty) |
-| Manual run (`scenario` is `null`) | `stop_at_ms` when the run reached `stop_at_ms`; otherwise the latest sample, ECU event, or CAN frame time seen (`null` if nothing was recorded or the simulation did not start) |
-
-- The controller sees samples only once per time step, so the time at which it knows that the scenario is over (`over_at_ms`) is usually after `recorded_to_ms`. The samples and writes in between are left out of the file. Two exceptions can place `over_at_ms` at or before `recorded_to_ms`: a run that failed on a write that the ECU's Agent refused at once (`over_at_ms` is the time step of the refusal while `recorded_to_ms` is the time of that write), and a run with `--record-after-fail-ms` (where `over_at_ms` stays at the failure detection tick while `recorded_to_ms` extends through the passive post-failure tail). Post-failure tail recording applies only to normal assertion or wait-timeout failures (`scenario-failed` / `scenario-timeout`) when `--timeline` is active; write errors (`scenario-write`), unusable-variable failures, passes, and early stops before failure do not enter the tail. No new scenario steps, writes, motions, or dithers are issued after failure detection (`over_at_ms`), while writes already pipelined for `(at_ms, over_at_ms]` before detection (when `time_step_ms >= ecu_step_ms`) may already have been applied by the ECU and remain visible in the timeline.
-- **The same run gives the same file.** The file holds only what virtual time decides (no real time, process IDs or lateness counts), so a different speed (`--speed`) gives the same file. This holds for runs that passed and for runs that failed on a sample or a wait. If an ECU itself depends on real time or random numbers, its value series change too.
-- For runs that passed and runs that failed on a sample or a wait, a different controller time step (`time_step_ms`) gives the same file, except `over_at_ms` and `time_step_ms`. The following do depend on the time step, in the same places as the scenario result does (see "Timing" in [scenario.md](scenario.md#timing) and "Results" in [scenario.md](scenario.md#results)):
-  - The `end_ms` of a wait step that succeeded (`wait_until`, `expect` with `within_ms`), and the times of the steps after it.
-  - In a run where a step failed, the `status` of the other steps (the steps after the failed one and the steps in progress), which can be `passed`, `unfinished` or `not_run`, and their `start_ms`, `at_ms` and `end_ms`. The time step decides how far ahead the controller had sent and how many results it had seen before the failure was known. **So a `passed` step can have an `at_ms` after `recorded_to_ms`, and the points of that step's writes are not in the series** (the series and `recorded_to_ms` do not depend on the time step).
-  - Everything in a run that ended with a write not applied. When a write that a `dither` makes while no motion runs (a write that belongs to no step) is refused, the step that fails (the first step not yet decided at that moment) also depends on the time step. If that write would be sent after the time step that decides the last step, with some time steps the scenario passes without sending it (see "When a step fails" in [scenario.md](scenario.md#when-a-step-fails)).
-  - The start value of a `ramp` or `wave` without `from` or `around` on a variable that the scenario has not written yet (the `base` of a line whose `base_source` is `sample`), and the values of that motion. When that motion ends by returning to its start value (`pulse`, and waveforms that return to the center, such as `sine` without `around`), the `base` of the following motions without `from` or `around` (`base_source` `line`) comes from the same sample and changes the same way. The controller sends a write for time T in its own time step before T, and the start value is the latest sample seen by then. A coarse time step therefore gives an older sample, and before any sample has been seen (T is at most the length of the controller's first time step: with a 30 ms time step, times up to 30 ms), the step fails with `scenario-write` (no start value). For a result that does not depend on the time step, write `from` or `around`, or `set` the variable first.
-- An `incomplete` run and a run that ended at `stop_at_ms` do not always give the same file, because real time can decide how far the run saw.
-
-### Virtual-time ECU events (`events[]`)
-
-When `--record-events` (or `"record_events": true` in a request file / `serve` `intent`) is set together with `--timeline`, the timeline records structured ECU events emitted through `Ecu::log()` / `control::Agent::log()` from every connected control agent (including built-in J1939 address-claim and `ecu.connected` bus disconnect/reconnect events, and even for participants whose variables are not listed in `--record`). When `record_events` is `false` (the default), `events` and the `limits.events_*` keys are omitted completely so existing timeline files remain byte-for-byte unchanged.
-
-```json
-{
-  "at_ms": 300,
-  "participant": "Engine",
-  "level": "info",
-  "text": "disconnected from its buses (ecu.connected false): what it sends does not leave, what the buses carry does not reach it"
-}
-```
-
-| Key | Value |
-|---|---|
-| `at_ms` | Virtual time in ms stamped by the ECU's `control::Agent` on the step thread (truncated at `recorded_to_ms` on close) |
-| `participant` | Name of the participant that emitted the event |
-| `level` | Severity string (`"info"`, `"warning"`, or `"error"`) |
-| `text` | Event message text |
-
-- **Virtual-time grounding only:** Only structured `control::Event` messages carried over the time-synchronized control link (`Ecu::log()` / `control::Agent::log()`) are recorded here. Raw child process `stdout` and `stderr` pipes carry wall-clock times only (`--log-dir` and `serve` `log` events) and are **never** placed on the virtual-time axis.
-- Events are ordered deterministically by `(at_ms, participant, emission order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail).
-
-### Virtual-time CAN frames (`can_frames[]`)
-
-When `--record-can` (or `"record_can": true` in a request file / `serve` `intent`) is set together with `--timeline`, the launcher attaches a passive RX-only SIL Kit CAN controller (`vehicle_sil_can_tap_<network>`) for each configured `can` network on `SimulationController`. The passive observer never calls `SetBaudRate()` or `SendFrame()`, so it does not affect `CanBusSimulator` bitrate conflict detection or CAN bus arbitration timing. When `record_can` is `false` (the default), no passive CAN controllers are created and `can_frames` and `limits.can_*` are omitted completely so existing timeline files remain byte-for-byte unchanged.
-
-```json
-{
-  "at_ms": 260,
-  "network": "J1939_CAN",
-  "id": 217056256,
-  "extended": true,
-  "dlc": 8,
-  "data": "FFFFFF201EFFFFFF"
-}
-```
-
-| Key | Value |
-|---|---|
-| `at_ms` | SIL Kit `CanFrameEvent::timestamp` in virtual ms (for time-synchronized virtual-time participants: sender step time on direct SIL Kit CAN or exact arbitration end time `tx.end` with `CanBusSimulator`; for unsynchronized senders once `t >= 0`, the controller's current virtual step time stamped by SIL Kit; truncated at `recorded_to_ms` on close) |
-| `network` | Name of the CAN network from `networks:` |
-| `id` | CAN arbitration ID as an integer (`0..2047` when `extended` is `false`; `0..536870911` when `extended` is `true`) |
-| `extended` | `true` for 29-bit extended ID (`IDE`), `false` for 11-bit standard ID |
-| `dlc` | CAN Data Length Code (`0..15`) |
-| `data` | Payload bytes as an uppercase hexadecimal string (`""` when empty or RTR) |
-| `rtr` | Optional: present and `true` only for Remote Transmission Request frames; omitted otherwise |
-| `fd` | Optional: present and `true` only for CAN FD frames; omitted otherwise |
-
-- **Virtual-time grounding and mixed-run honesty:** Grounded virtual timestamps (`event.timestamp` = sender step time on direct SIL Kit CAN, or `CanBusSimulator` arbitration end time `tx.end`) apply to time-synchronized virtual-time participants. Frames arriving with `event.timestamp < 0` (such as from unsynchronized senders before `SimulationController`'s first step) are dropped and counted per network in `limits.can_dropped[].untimed_dropped` instead of fabricating a timestamp. Once virtual time is running (`t >= 0`), however, SIL Kit's synchronized receiver (`SimulationController`) stamps frames from unsynchronized/real-time senders (for example, external bridges in mixed runs) with the controller's current virtual step time before `AddFrameHandler` runs (matching `docs/internals/can.md`); `--record-can` does not alter mixed runs and cannot distinguish those frames after step 0.
-- **Ordering and cutoff boundary:** Frames are ordered deterministically by `(at_ms, network, arrival order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail). Deterministic `< p` tick gating applies to scenario runs (including `end_ms` and `after_scenario: "pause"` handover, where recording stops at handover). Manual `--stop-at-ms` runs capture inclusively up to `stop_at_ms`, so concurrent output at `t == stop_at_ms` is best-effort (matching `--record` and `--record-events`). Without `CanBusSimulator`, frames transmitted by different ECUs at the exact same virtual timestamp may arrive in non-deterministic IPC order; with `CanBusSimulator`, arbitration serializes their timestamps deterministically.
-
-### Limits
-
-When a series, the ECU event buffer, or the CAN frame buffer has too many entries, **the older entries are dropped and the newer ones kept**. The end, where a failure is, is always kept in full.
-
-- The series limits are 100,000 points per series and 1,000,000 points for all series together (limits on the points kept). They count the points of `sampled` and the `ramp` and `wave` points of `written`. `set` points are not counted and never dropped.
-- When the total point limit is exceeded, older points are dropped from the series with the most points first, until those series have the same number of points.
-- `limits` holds the limits (`points_per_series`, `points_total`) and the series that dropped points (`dropped[]`). If nothing was dropped, `dropped` is empty. `samples` and `first_ms` of a `sampled` series include the dropped points.
-
-  | Key of `dropped[]` | Value |
-  |---|---|
-  | `variable`, `source` | Which series |
-  | `dropped` | The number of dropped points |
-  | `dropped_from_ms` | The time of the oldest dropped point |
-  | `dropped_before_ms` | The time of the oldest point kept among those that can be dropped (all points of `sampled`; the `ramp` and `wave` points of `written`) |
-
-- **Values are missing from `dropped_from_ms` up to `dropped_before_ms`.** A tool that draws the file must not join points across this interval. In a `written` series, `set` points remain in and before this interval (they are correct as the values sent at that time), but the `ramp` and `wave` values between such a point and `dropped_before_ms` are missing.
-- When `--record-events` / `"record_events"` is enabled, `limits` also holds `events_per_participant` (2,000), `events_total` (5,000), and `events_dropped[]` (empty when no events were dropped). When the total event limit is exceeded, older events are dropped from the participant with the most kept events first.
-
-  | Key of `events_dropped[]` | Value |
-  |---|---|
-  | `participant` | Participant whose events were dropped |
-  | `dropped` | Number of older events evicted by the timeline recorder |
-  | `dropped_from_ms` | Virtual time of the oldest evicted event (`null` if `dropped` is 0) |
-  | `dropped_before_ms` | Virtual time of the oldest kept event for that participant (`null` if none kept or `dropped` is 0) |
-  | `agent_dropped` | Number of events dropped inside the ECU's `control::Agent` before reaching the launcher, when reported by the transport (SIL Kit wire v2 currently reports `0`) |
-
-- When `--record-can` / `"record_can"` is enabled, `limits` also holds `can_frames_per_network` (10,000), `can_frames_total` (20,000), and `can_dropped[]` (empty when no CAN frames were evicted or rejected as untimed). When the total CAN frame limit is exceeded, older frames are dropped from the network with the most kept frames first.
-
-  | Key of `can_dropped[]` | Value |
-  |---|---|
-  | `network` | CAN network whose frames were dropped |
-  | `dropped` | Number of older frames evicted by the timeline recorder |
-  | `dropped_from_ms` | Virtual time of the oldest evicted frame (`null` if `dropped` is 0) |
-  | `dropped_before_ms` | Virtual time of the oldest kept frame for that network (`null` if none kept or `dropped` is 0) |
-  | `untimed_dropped` | Number of frames rejected because SIL Kit delivered `event.timestamp < 0` (never stamped with fabricated virtual time) |
-
-- The CAN frame limits are fixed. In a long manual run (also one started from the browser GUI with CAN recorded, which uses the same limits), only the newest frames remain: a network that carries 500 frames per second keeps about its last 20 s, and less when other networks share the 20,000 frames. The traffic table of the result gives each network's frame counts over the run (see [Network traffic](#network-traffic-traffic)). To keep the frames around an event, end the run soon after it (the record ends with the run), or make the event part of a scenario that ends shortly after it (`--record-after-fail-ms` keeps a tail after a failure). `limits.can_dropped[].dropped_before_ms` tells where the kept frames of a network begin.
-
-- In a run that dropped points (and no events or CAN frames), the stderr line is `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)`. When ECU events or CAN frames were also or exclusively dropped (or untimed CAN frames were rejected), the stderr line names the relevant `limits.*_dropped` keys and counts as well, and the result reports the note `timeline-limit`. You can tell that entries are missing without opening the file.
+- Record scenario or manual runs (`--timeline`, `--record`, `--record-events`, `--record-can`) → [timeline.md](timeline.md)
+- View a timeline file in a browser → [Viewing a timeline file](timeline.md#viewing-a-timeline-file)
+- JSON format (`series[]`, `lines[]`, `recorded_to_ms`, `events[]`, `can_frames[]`) and limits → [File format](timeline.md#file-format), [Limits](timeline.md#limits)
 
 ## Recording Control Hub transport metrics (`--control-metrics`)
 
@@ -1984,8 +1329,8 @@ Every run is `skipped`, for example, when the variants selected with `--variant`
 | `--variant <name>` | Runs only matching variants in configuration file order (repeatable; overrides `variant` in `--request`). |
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips caseless scenarios; usage error if no scenario defines `<name>`). |
 | `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter (overrides `params` in `--request` by name). |
-| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
-| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--after-scenario` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
+| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `allow_scenarios: false`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, `allow_scenarios: true`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
+| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--after-scenario`, `--allow-scenarios` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
 | `--scenario`, `--scenarios` | Usage error (pass scenarios positionally after `<config>`). |
 
 If no scenario has the name given to CLI `--param`, it is a usage error (nothing runs). This keeps a typo from being silently ignored. Unused parameters originating from `--request` emit a `request-params-unused` note instead of failing.
@@ -2048,7 +1393,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - A configuration file without variants gives no `variant` column.
 - When any run is for a named case, a `case` column appears after `scenario` (with `-` for caseless rows).
 
-While it runs, `test` names each participant it starts (`starting Engine`) without the long command line that `run` prints; use the `run` command below to see it. The right column is cut at 80 characters (`...` at the end). Below the table, each failed run has its command to rerun it alone (`to see a failed run in full, ...`), for up to 10 runs (then `and N more failed runs` says how to run the others). When the table cut the error, or when several runs failed, the line before the command gives the run (`<variant> <scenario> <case>`) and the whole error. The command lists the options given to `test` that apply to that run, so executing it reproduces the exact same run and effective settings. The options listed are `--case` (when the run is for a named case), CLI `--param` (only names that are in that run's scenario; parameters from `--request` stay in `--request`), CLI `--disable`, CLI `--enable`, `--strict` or `--strict=false` (when overriding `--request`), `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max` when `test` ran at its default speed; it omits `--speed` when `speed` came from `--request` or when the run went at speed 1 under the time lock (see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy)), and includes `--time-policy free` or `--time-policy realtime` when explicitly set on the CLI to establish or override `--request`. If the configuration file name starts with `-`, it is placed at the end after `--`; option values starting with `--` use inline `--opt=<value>`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`. PowerShell takes `'...'` as a literal string too, so the command can be pasted there as it is, with two exceptions: write a `'` inside a value (shown as `'\''`) as `''`, and enclose in `'...'` a value shown without quotes that contains `,` or starts with `@` (PowerShell would read it as a list or a splat).
+While it runs, `test` names each participant it starts (`starting Engine`) without the long command line that `run` prints; use the `run` command below to see it. The right column is cut at 80 characters (`...` at the end). Below the table, each failed run has its command to rerun it alone (`to see a failed run in full, ...`), for up to 10 runs (then `and N more failed runs` says how to run the others). When the table cut the error, or when several runs failed, the line before the command gives the run (`<variant> <scenario> <case>`) and the whole error. The command lists the options given to `test` that apply to that run, so executing it reproduces the exact same run and effective settings. The options listed are `--case` (when the run is for a named case), CLI `--param` (only names that are in that run's scenario; parameters from `--request` stay in `--request`), CLI `--disable`, CLI `--enable`, `--strict` or `--strict=false` (when overriding `--request`), `--request` (carried over when `test` was given `--request`), `--stop-at-ms` (when passed on the CLI without `--request` or overriding `--request`), `--participant-start-timeout-ms`, `--participant-stop-timeout-ms`, `--timeout-ms`, `--describe-timeout-ms` and `--external-registry`. The command has `--speed max` when `test` ran at its default speed; it omits `--speed` when `speed` came from `--request` or when the run went at speed 1 under the time lock (see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)), and includes `--time-policy free` or `--time-policy realtime` when explicitly set on the CLI to establish or override `--request`. If the configuration file name starts with `-`, it is placed at the end after `--`; option values starting with `--` use inline `--opt=<value>`. Paths and values that contain white space or similar characters are enclosed in `'...'` so that you can paste them into a POSIX shell (sh, bash). In the Windows Command Prompt, `'` does not quote, so change them to `"..."`. PowerShell takes `'...'` as a literal string too, so the command can be pasted there as it is, with two exceptions: write a `'` inside a value (shown as `'\''`) as `''`, and enclose in `'...'` a value shown without quotes that contains `,` or starts with `@` (PowerShell would read it as a list or a splat).
 
 The last line is `passed`, `FAILED` or `interrupted`, followed by the counts of runs. The counts of `interrupted` and `not run` appear only when there are such runs.
 
@@ -2134,7 +1479,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 ```
 
 - `serve` always writes NDJSON events to stdout and reads commands from stdin (see "Resident launcher (`serve`)" in [simulation-events.md](simulation-events.md#resident-launcher-serve)). Passing `--events`, `--stdin-commands`, or `--file-only` is a usage error.
-- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--connect`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command.
+- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--allow-scenarios`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--connect`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command. Runs started with `"allow_scenarios": true` also accept `{"command":"run_scenario",...}` while running.
 - `{"command":"prepare"}` re-validates the bound `<file>` (`--file-only` semantics, optional `"variant"`, `"disable"`, `"enable"`, `"manual"` arrays) and replies with `prepare`; `{"command":"status"}` replies with `status`.
 - With `--log-dir <dir>`, each run writes its participant logs under `<dir>/<run ID>/`.
 - With `--control-credentials <file>`, the credentials file is read again before each run so callers can rotate tokens per run.
@@ -2222,6 +1567,8 @@ vehicle_sil_launch run sim.yaml --json --request bench.json --scenario scn.yaml 
 ## See also
 
 - How to write the configuration file, and the list of arguments → [simulation-config.md](simulation-config.md)
+- Connecting a bus outside (`--connect`, `connections`) → [simulation-connect.md](simulation-connect.md)
+- Timeline recording (`--timeline`, `--record`, `--record-events`, `--record-can`) and format → [timeline.md](timeline.md)
 - The check and its findings → [simulation-check.md](simulation-check.md)
 - The events of `serve [--once]`, and stdin commands → [simulation-events.md](simulation-events.md)
 - How to write scenarios → [scenario.md](scenario.md)

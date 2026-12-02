@@ -38,6 +38,26 @@ export function checkVanillaNegative(): void {
     void bad;
   });
 
+  const num = document.createElement('vsil-number');
+  // @ts-expect-error periodMs rejects boolean
+  num.periodMs = true;
+  // @ts-expect-error min rejects boolean
+  num.min = false;
+
+  const sw = document.createElement('vsil-switch');
+  sw.addEventListener('vsil-write-queued', (e) => {
+    // @ts-expect-error seq is number, not string
+    const bad: string = e.detail.seq;
+    void bad;
+  });
+
+  const sel = document.createElement('vsil-select');
+  sel.addEventListener('vsil-write-result', (e) => {
+    // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
+    const bad: number | null = e.detail.appliedAtMs;
+    void bad;
+  });
+
   const time = document.createElement('vsil-time-controls');
   // @ts-expect-error stepMs rejects boolean
   time.stepMs = false;
@@ -45,6 +65,8 @@ export function checkVanillaNegative(): void {
   const tl = document.createElement('vehicle-sil-timeline');
   // @ts-expect-error compact requires boolean
   tl.compact = 'yes';
+  // @ts-expect-error lang requires string
+  tl.lang = 123;
   // @ts-expect-error theme rejects unknown literal
   tl.theme = 'solarized';
   // @ts-expect-error variables requires string[] | null

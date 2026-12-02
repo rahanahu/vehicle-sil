@@ -5,9 +5,9 @@
 //   4. Vue 3 (vue-tsc --noEmit, positive + negative)
 //   5. Svelte 5 (svelte-check, positive + negative)
 // Plus real Playwright Chromium runtime mount smoke tests for Vanilla, React 19, Vue 3, and Svelte 5
-// exercising live property binding (false, 0, boolean toggle, numeric stepMs, array variables) and
-// genuine custom event reception (vsil-write-queued / vsil-write-result on <vsil-write> / <vsil-slider>
-// plus load and mouse-driven cursorchange on <vehicle-sil-timeline>).
+// exercising live property binding (false, 0, boolean toggle, numeric stepMs, array variables, compact="false") and
+// genuine custom event reception (vsil-write-queued / vsil-write-result on <vsil-write>, <vsil-slider>, <vsil-switch>,
+// <vsil-select>, and <vsil-number>, plus load and mouse-driven cursorchange on <vehicle-sil-timeline>).
 //
 // Usage: node gui/client/fixtures/verify-consumers.mjs [--tgz <path>] [--no-install]
 import { execFileSync } from 'node:child_process';
@@ -274,6 +274,10 @@ async function runChromiumSmoke(bundles) {
             Boolean(document.querySelector('#w-zero button')) &&
             Boolean(document.querySelector('#w-fail button')) &&
             Boolean(document.querySelector('#sl input')) &&
+            Boolean(document.querySelector('#sw button')) &&
+            Boolean(document.querySelector('#sel select')) &&
+            Boolean(document.querySelector('#num input')) &&
+            Boolean(document.querySelector('#num button')) &&
             Boolean(document.querySelector('#val output')) &&
             Boolean(document.querySelector('#rc button')) &&
             Boolean(document.querySelector('#tc input')),
@@ -290,6 +294,9 @@ async function runChromiumSmoke(bundles) {
           const rc = document.querySelector('#rc');
           const tc = document.querySelector('#tc');
           const tl = document.querySelector('#tl');
+          const sw = document.querySelector('#sw');
+          const sel = document.querySelector('#sel');
+          const num = document.querySelector('#num');
           return {
             wFalseAttr: wFalse.getAttribute('value'),
             wFalseProp: wFalse.value,
@@ -304,6 +311,14 @@ async function runChromiumSmoke(bundles) {
                   output: valKebab.querySelector('output')?.textContent ?? null,
                 }
               : null,
+            swText: sw.querySelector('button').textContent,
+            swChecked: sw.querySelector('button').getAttribute('aria-checked'),
+            selValue: sel.querySelector('select').value,
+            selOptionCount: sel.querySelector('select').options.length,
+            numValue: num.querySelector('input').value,
+            numMin: num.querySelector('input').min,
+            numMax: num.querySelector('input').max,
+            numStep: num.querySelector('input').step,
             rcHasClient: rc.client !== null && rc.client !== undefined,
             rcIntentSpeed: rc.intent?.speed ?? null,
             tcStepAttr: tc.getAttribute('step-ms'),
@@ -328,6 +343,14 @@ async function runChromiumSmoke(bundles) {
         assertEq(initial.valHasNoUnit, true, 'vsil-value noUnit=true attribute');
         assertEq(initial.valNoUnitProp, true, 'vsil-value noUnit=true property');
         assertEq(initial.valOutput, '42', 'vsil-value hides unit when noUnit=true');
+        assertEq(initial.swText, 'OFF', 'vsil-switch initial off label');
+        assertEq(initial.swChecked, 'false', 'vsil-switch initial aria-checked');
+        assertEq(initial.selValue, '0', 'vsil-select initial enum value');
+        assertEq(initial.selOptionCount, 3, 'vsil-select enum option count');
+        assertEq(initial.numValue, '1000', 'vsil-number initial input value');
+        assertEq(initial.numMin, '0', 'vsil-number min attribute');
+        assertEq(initial.numMax, '8000', 'vsil-number max attribute');
+        assertEq(initial.numStep, '50', 'vsil-number step attribute');
         if (name === 'vue') {
           assertEq(initial.valKebab, { noUnit: true, output: '42' }, 'vue :no-unit="true" initial');
         }
@@ -519,6 +542,86 @@ async function runChromiumSmoke(bundles) {
           'VsilRunControlsElement.intent normalizes undefined to null',
         );
 
+        // Exercise live write interactions on <vsil-switch>, <vsil-select>, and <vsil-number>.
+        await page.locator('#sw button').click();
+        await page.locator('#sel select').selectOption('2');
+        await page.locator('#num input').fill('2500');
+        await page.locator('#num button[type="submit"]').click();
+        await page.waitForFunction(
+          () => (window.__vsilSmoke?.resultEvents?.length ?? 0) >= 8,
+          undefined,
+          { timeout: 5_000 },
+        );
+        const afterTypedInputs = await page.evaluate(() => ({
+          writes: window.__vsilSmoke.writes.slice(5),
+          queuedEvents: window.__vsilSmoke.queuedEvents.slice(4),
+          resultEvents: window.__vsilSmoke.resultEvents.slice(5),
+          eventLog: window.__vsilSmoke.eventLog,
+        }));
+        assertEq(
+          afterTypedInputs.writes,
+          [
+            { ref: 'E.e.enabled', value: true },
+            { ref: 'E.e.mode', value: 2 },
+            { ref: 'E.e.rpm', value: 2500 },
+          ],
+          'vsil-switch, vsil-select, and vsil-number enqueue typed values',
+        );
+        assertEq(
+          afterTypedInputs.queuedEvents,
+          [
+            { source: 'sw', session: 's1', seq: 5, peer: 'E', name: 'e.enabled', value: true },
+            { source: 'sel', session: 's1', seq: 6, peer: 'E', name: 'e.mode', value: 2 },
+            { source: 'num', session: 's1', seq: 7, peer: 'E', name: 'e.rpm', value: 2500 },
+          ],
+          'vsil-switch, vsil-select, and vsil-number emit vsil-write-queued',
+        );
+        assertEq(
+          afterTypedInputs.resultEvents,
+          [
+            {
+              source: 'sw',
+              ok: true,
+              peer: 'E',
+              name: 'e.enabled',
+              value: true,
+              seq: 5,
+              appliedAtMs: 150,
+              late: false,
+            },
+            {
+              source: 'sel',
+              ok: true,
+              peer: 'E',
+              name: 'e.mode',
+              value: 2,
+              seq: 6,
+              appliedAtMs: 160,
+              late: false,
+            },
+            {
+              source: 'num',
+              ok: true,
+              peer: 'E',
+              name: 'e.rpm',
+              value: 2500,
+              seq: 7,
+              appliedAtMs: 170,
+              late: false,
+            },
+          ],
+          'vsil-switch, vsil-select, and vsil-number emit vsil-write-result',
+        );
+        for (const seq of [5, 6, 7]) {
+          const qIdx = afterTypedInputs.eventLog.indexOf(`queued:${seq}`);
+          const rIdx = afterTypedInputs.eventLog.indexOf(`result:${seq}`);
+          if (qIdx < 0 || rIdx < 0 || qIdx >= rIdx) {
+            fail(
+              `[runtime:${name}] expected queued:${seq} before result:${seq}, got ${JSON.stringify(afterTypedInputs.eventLog)}`,
+            );
+          }
+        }
+
         // Trigger a real pointermove inside <vehicle-sil-timeline>'s shadow DOM plot to emit cursorchange.
         const svgBox = await page.evaluate(() => {
           const tl = document.querySelector('#tl');
@@ -545,6 +648,36 @@ async function runChromiumSmoke(bundles) {
             `[runtime:${name}] cursorchange detail.cursor expected number, got ${JSON.stringify(cursors)}`,
           );
         }
+
+        // Verify compact="false" disables compact mode and removes the compact attribute (both parsed HTML and setAttribute).
+        const compactFalse = await page.evaluate(() => {
+          const host = document.createElement('div');
+          host.innerHTML = '<vehicle-sil-timeline compact="false"></vehicle-sil-timeline>';
+          document.body.append(host);
+          const parsedEl = host.querySelector('vehicle-sil-timeline');
+          const parsedResult = {
+            compact: parsedEl.compact,
+            hasAttr: parsedEl.hasAttribute('compact'),
+          };
+          host.remove();
+          const tl = document.querySelector('#tl');
+          tl.setAttribute('compact', 'false');
+          const dynamicResult = {
+            compact: tl.compact,
+            hasAttr: tl.hasAttribute('compact'),
+          };
+          return { parsedResult, dynamicResult };
+        });
+        assertEq(
+          compactFalse.parsedResult,
+          { compact: false, hasAttr: false },
+          'vehicle-sil-timeline compact="false" in HTML disables compact and removes attribute',
+        );
+        assertEq(
+          compactFalse.dynamicResult,
+          { compact: false, hasAttr: false },
+          'vehicle-sil-timeline setAttribute("compact", "false") disables compact and removes attribute',
+        );
 
         if (pageErrors.length > 0) {
           fail(`[runtime:${name}] uncaught page errors:\n${pageErrors.join('\n')}`);
@@ -690,6 +823,8 @@ async function main() {
         expectFail: true,
         expectErrors: [
           /Type 'number' is not assignable to type 'boolean/,
+          /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
+          /Type 'number' is not assignable to type '.*?"en"/,
           /Argument of type 'number' is not assignable to parameter of type 'string'/,
           /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
           /Type '"neon"' is not assignable to type/,
@@ -733,6 +868,8 @@ async function main() {
         expectErrors: [
           /Type 'number' is not assignable to type 'boolean/,
           /Type 'false' is not assignable to type/,
+          /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
+          /Type 'number' is not assignable to type '.*?"en"/,
           /Argument of type 'number' is not assignable to parameter of type 'string'/,
           /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
           /Type '"neon"' is not assignable to type/,

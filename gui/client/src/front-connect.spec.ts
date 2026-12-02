@@ -158,6 +158,113 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       controller.abort();
       expect(await aborted).toMatchObject({ code: 'aborted' });
     });
+
+    it('supports failIf return forms, checks test before failIf, cleans up on thrown predicates, and validates options', async () => {
+      let current: { value: number; err?: string } = { value: 0 };
+      const listeners = new Set<(v: { value: number; err?: string }) => void>();
+      const source = {
+        get: () => current,
+        subscribe: (fn: (v: { value: number; err?: string }) => void) => {
+          listeners.add(fn);
+          return () => {
+            listeners.delete(fn);
+          };
+        },
+      };
+      const emit = (next: { value: number; err?: string }) => {
+        current = next;
+        for (const fn of [...listeners]) fn(next);
+      };
+
+      // test() wins over failIf() when both match the same value
+      current = { value: 10, err: 'ignored' };
+      await expect(
+        until(source, (v) => v.value === 10, {
+          failIf: () => 'should not trigger',
+        }),
+      ).resolves.toEqual({ value: 10, err: 'ignored' });
+      expect(listeners.size).toBe(0);
+
+      // ActionError returned by failIf is preserved as-is (including outcome and findings)
+      const customErr = new ActionError('custom-code', 'custom message', 'unknown');
+      current = { value: 0 };
+      const pActionErr = until(source, (v) => v.value === 5, {
+        failIf: (v) => (v.err ? customErr : null),
+      });
+      emit({ value: 1 }); // null -> keeps waiting
+      emit({ value: 2, err: 'boom' });
+      await expect(pActionErr).rejects.toBe(customErr);
+      expect(listeners.size).toBe(0);
+
+      // Reason object -> ActionError(code, message, 'refused')
+      current = { value: 0 };
+      const pReason = until(source, (v) => v.value === 5, {
+        failIf: (v) => (v.err ? { code: 'bad-state', message: v.err } : undefined),
+      });
+      emit({ value: 1, err: 'state went wrong' });
+      await expect(pReason).rejects.toMatchObject({
+        code: 'bad-state',
+        message: 'state went wrong',
+        outcome: 'refused',
+      });
+
+      // Non-empty string, empty string, and true -> ActionError('failed', ..., 'refused')
+      current = { value: 0, err: 'text reason' };
+      await expect(
+        until(source, () => false, { failIf: (v) => v.err ?? false }),
+      ).rejects.toMatchObject({
+        code: 'failed',
+        message: 'text reason',
+        outcome: 'refused',
+      });
+
+      await expect(until(source, () => false, { failIf: () => '' })).rejects.toMatchObject({
+        code: 'failed',
+        message: 'wait failed',
+        outcome: 'refused',
+      });
+
+      await expect(until(source, () => false, { failIf: () => true })).rejects.toMatchObject({
+        code: 'failed',
+        message: 'wait failed',
+        outcome: 'refused',
+      });
+
+      // Thrown predicate errors clean up subscriptions and timers and reject cleanly
+      current = { value: 0 };
+      const boom = new Error('predicate exploded');
+      await expect(
+        until(
+          source,
+          () => {
+            throw boom;
+          },
+          { timeoutMs: 500 },
+        ),
+      ).rejects.toBe(boom);
+      expect(listeners.size).toBe(0);
+
+      const failBoom = new Error('failIf exploded');
+      const pAsyncThrow = until(source, () => false, {
+        timeoutMs: 500,
+        failIf: (v) => {
+          if (v.value === 9) throw failBoom;
+          return null;
+        },
+      });
+      emit({ value: 9 });
+      await expect(pAsyncThrow).rejects.toBe(failBoom);
+      expect(listeners.size).toBe(0);
+
+      // Invalid failIf and signal options are refused
+      await expect(
+        until(source, () => false, { failIf: 'not-a-fn' as never }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      await expect(until(source, () => false, { signal: {} as never })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+    });
   });
 
   describe('connect', () => {
@@ -201,6 +308,222 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       fake.last().open();
       expect(fake.last().greeting).toEqual([{ type: 'auth', token: '' }]);
       front.close();
+    });
+
+    it('connect(url, options) extracts #token=, supports waitForSync, and closes on sync failure', async () => {
+      const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+
+      // 1. connect(serverUrl, { waitForSync: true }) extracts #token= and waits until WS synced
+      const http1 = new FakeHttp();
+      const fake1 = new FakeWebSockets();
+      let resolved = false;
+      const attempt1 = connect('http://127.0.0.1:8765/#token=url-secret', {
+        waitForSync: true,
+        answerTimeoutMs: ANSWER_MS,
+        http: http1.transport,
+        socket: fake1.factory,
+      }).then((f) => {
+        resolved = true;
+        return f;
+      });
+      http1.expectOne('api/app').flush(app);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(resolved).toBe(false);
+      expect(fake1.last().url).toBe('ws://127.0.0.1:8765/ws');
+      fake1.last().open();
+      expect(fake1.last().greeting).toEqual([{ type: 'auth', token: 'url-secret' }]);
+      fake1.last().send({
+        type: 'hello',
+        stream_seq: 1,
+        vehicle_sil_gui: 5,
+        version: '0.1.0',
+        instance: 'i1',
+        runtime: defaultRuntime,
+        session: null,
+        allowed: serverAllowed(1, startOk, notRunning),
+        replay: null,
+      });
+      fake1.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      const front1 = await attempt1;
+      expect(resolved).toBe(true);
+      expect(front1.status.get().link).toBe('online');
+      front1.close();
+
+      // 2. waitForSync: true closes the connection and rejects on rejected / offline / timeout
+      const http2 = new FakeHttp();
+      const fake2 = new FakeWebSockets();
+      const attempt2 = connect('http://127.0.0.1:8765/#token=bad', {
+        waitForSync: true,
+        answerTimeoutMs: ANSWER_MS,
+        http: http2.transport,
+        socket: fake2.factory,
+      }).catch((e: unknown) => e as ActionError);
+      http2.expectOne('api/app').flush(app);
+      await Promise.resolve();
+      fake2.last().open();
+      fake2.last().send({
+        type: 'error',
+        run_id: null,
+        code: 'unauthorized',
+        message: 'bad token',
+        detail: null,
+      });
+      expect(await attempt2).toMatchObject({ code: 'rejected', outcome: 'refused' });
+      expect(fake2.last().closedByClient).toBe(true);
+
+      const http3 = new FakeHttp();
+      const fake3 = new FakeWebSockets();
+      const attempt3 = connect({
+        baseUrl: 'http://127.0.0.1:8765/#token=tok',
+        waitForSync: true,
+        answerTimeoutMs: ANSWER_MS,
+        http: http3.transport,
+        socket: fake3.factory,
+      }).catch((e: unknown) => e as ActionError);
+      http3.expectOne('api/app').flush(app);
+      await Promise.resolve();
+      fake3.last().open();
+      await vi.advanceTimersByTimeAsync(ANSWER_MS);
+      expect(await attempt3).toMatchObject({ code: 'timeout', outcome: 'unknown' });
+      expect(fake3.last().closedByClient).toBe(true);
+
+      // 3. Invalid connect(url, options) forms and token conflict (without leaking tokens)
+      const conflict = await connect('http://127.0.0.1:8765/#token=secret-1', {
+        token: 'secret-2',
+        http: new FakeHttp().transport,
+        socket: new FakeWebSockets().factory,
+      }).catch((e: unknown) => e as ActionError);
+      expect(conflict).toBeInstanceOf(ActionError);
+      expect(conflict).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((conflict as ActionError).message).not.toContain('secret-1');
+      expect((conflict as ActionError).message).not.toContain('secret-2');
+
+      await expect(
+        connect('http://127.0.0.1:8765/', { baseUrl: 'http://127.0.0.1:9999/' } as never),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      await expect(connect('http://127.0.0.1:8765/', null as never)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+
+      await expect(
+        connect({ baseUrl: 'http://127.0.0.1:8765/', waitForSync: 'yes' as never }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      await expect(
+        connect({ baseUrl: 'http://127.0.0.1:8765/', wait_for_sync: true } as never),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+      expect(() =>
+        createFront({
+          baseUrl: 'http://127.0.0.1:8765/',
+          waitForSync: true,
+        } as unknown as Parameters<typeof createFront>[0]),
+      ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+    });
+  });
+
+  describe('front.synced()', () => {
+    it('resolves when online, defaults timeoutMs to answerTimeoutMs, supports signal/failIf, and does not set status.problem', async () => {
+      // Resolves on connecting -> online
+      const rig = await open();
+      expect(rig.front.status.get().link).toBe('connecting');
+      const syncing = rig.front.synced();
+      rig.socket.send({
+        type: 'hello',
+        stream_seq: 1,
+        vehicle_sil_gui: 5,
+        version: '0.1.0',
+        instance: 'x',
+        runtime: defaultRuntime,
+        session: null,
+        allowed: serverAllowed(1, startOk, notRunning),
+        replay: null,
+      });
+      rig.socket.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      const status = await syncing;
+      expect(status.link).toBe('online');
+      // Already online resolves immediately
+      await expect(rig.front.synced()).resolves.toMatchObject({ link: 'online' });
+
+      // Default timeout uses answerTimeoutMs and does NOT write to status.problem
+      const rigTimeout = await open();
+      const timed = rigTimeout.front.synced().catch((e: unknown) => e as ActionError);
+      await vi.advanceTimersByTimeAsync(ANSWER_MS);
+      expect(await timed).toMatchObject({ code: 'timeout', outcome: 'unknown' });
+      expect(rigTimeout.front.status.get().problem).toBeNull();
+
+      // Custom timeoutMs, signal abort, and caller failIf
+      const rigOpts = await open();
+      const ac = new AbortController();
+      const pAbort = rigOpts.front
+        .synced({ signal: ac.signal })
+        .catch((e: unknown) => e as ActionError);
+      ac.abort();
+      expect(await pAbort).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      expect(rigOpts.front.status.get().problem).toBeNull();
+
+      const pFailIf = rigOpts.front
+        .synced({ failIf: () => 'custom stop' })
+        .catch((e: unknown) => e as ActionError);
+      expect(await pFailIf).toMatchObject({
+        code: 'failed',
+        message: 'custom stop',
+        outcome: 'refused',
+      });
+
+      await expect(rigOpts.front.synced({ bogus: 1 } as never)).rejects.toMatchObject({
+        code: 'unknown-field',
+        outcome: 'refused',
+      });
+    });
+
+    it('rejects immediately on rejected, incompatible, offline, and close() (never offline on close)', async () => {
+      // rejected
+      const rigRej = await open();
+      const pRej = rigRej.front.synced().catch((e: unknown) => e as ActionError);
+      rigRej.socket.send({
+        type: 'error',
+        run_id: null,
+        code: 'unauthorized',
+        message: 'bad token',
+        detail: null,
+      });
+      expect(await pRej).toMatchObject({ code: 'rejected', outcome: 'refused' });
+
+      // incompatible
+      const rigInc = await open();
+      const pInc = rigInc.front.synced().catch((e: unknown) => e as ActionError);
+      rigInc.socket.send({
+        type: 'hello',
+        vehicle_sil_gui: 99,
+        version: '9.0.0',
+        instance: 'x',
+        session: null,
+        replay: null,
+      });
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      expect(await pInc).toMatchObject({ code: 'incompatible', outcome: 'refused' });
+
+      // offline
+      const rigOff = await open();
+      const pOff = rigOff.front.synced().catch((e: unknown) => e as ActionError);
+      rigOff.socket.fail();
+      expect(await pOff).toMatchObject({ code: 'offline', outcome: 'refused' });
+
+      // close() while waiting rejects with 'closed' (never 'offline')
+      const rigClose = await open();
+      const pClose = rigClose.front.synced().catch((e: unknown) => e as ActionError);
+      rigClose.front.close();
+      expect(await pClose).toMatchObject({ code: 'closed', outcome: 'refused' });
+
+      // synced() called after close() rejects with 'closed'
+      await expect(rigClose.front.synced()).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
     });
   });
 

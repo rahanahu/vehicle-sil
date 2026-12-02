@@ -262,8 +262,24 @@ std::pair<std::optional<vehicle_sil::process::ExitStatus>, std::string> run_unti
 class Live
 {
 public:
+    /// Launches `args` verbatim without serve --once auto-translation (for multi-run `serve` tests).
+    struct Raw
+    {
+    };
+
     /// `detached` (Windows): without a console, through the helper's --run-detached.
-    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached = false)
+    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached = false) :
+      Live(o, dir, args, detached, false)
+    {
+    }
+
+    Live(Raw, const Options& o, const fs::path& dir, const std::vector<std::string>& args) :
+      Live(o, dir, args, false, true)
+    {
+    }
+
+private:
+    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached, bool raw)
     {
         vehicle_sil::process::ProcessOptions options;
         options.working_directory = dir;
@@ -286,12 +302,16 @@ public:
         };
         std::vector<std::string> all;
         std::string initial_input;
-        if (!args.empty() && args.front() == "serve")
+        if (!raw && !args.empty() && args.front() == "serve")
         {
             serve_once_ = true;
             ServeOnceInvocation inv = split_serve_once_arguments(dir, args);
             all = std::move(inv.cli_args);
             initial_input = std::move(inv.run_command_line);
+        }
+        else if (raw)
+        {
+            all = args;
         }
         else
         {
@@ -307,6 +327,8 @@ public:
             static_cast<void>(process_->write_input(initial_input));
         }
     }
+
+public:
 
     ~Live()
     {
@@ -708,6 +730,7 @@ void ethernet(const Options& o);
 void scenario_expect_beside(const Options& o);
 void scenario_failures(const Options& o);
 void scenario_samples(const Options& o);
+void dynamic_scenarios(const Options& o);
 
 // launch_run_scenario_time.cpp
 void scenario_time_commands_same(const Options& o);

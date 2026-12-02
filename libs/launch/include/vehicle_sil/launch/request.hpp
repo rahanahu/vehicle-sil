@@ -71,6 +71,9 @@ struct RunIntent
     /// Record virtual-timestamped CAN frames via passive SIL Kit CAN observers into the timeline
     /// (opt-in; false by default).
     bool record_can = false;
+    /// Prepare the run to execute dynamic scenarios submitted via `run_scenario` commands
+    /// (opt-in; false by default; enables --sample-every-step on supporting participants).
+    bool allow_scenarios = false;
 };
 
 /// run --control: where the run's control server listens and the files it reads, as the caller
@@ -240,6 +243,7 @@ struct RequestOverrides
     bool after_scenario = false;
     bool record_events = false;
     bool record_can = false;
+    bool allow_scenarios = false;
 };
 
 /// `arguments` (the request as the command line gave it) with what `file` adds: an argument wins,

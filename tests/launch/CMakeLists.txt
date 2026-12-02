@@ -334,6 +334,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       crash
       disabled
       docs
+      dynamic_scenarios
       ended_early
       ethernet
       events

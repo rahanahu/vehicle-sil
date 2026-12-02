@@ -94,6 +94,89 @@ describe('the front door: a variable', () => {
         unit: 'rpm',
         can_write: true,
         why: null,
+        info: {
+          name: 'engine.offset',
+          type: 'real',
+          role: 'input',
+          writable: true,
+          builtin: false,
+          unit: 'rpm',
+        },
+      });
+    });
+
+    it('exposes VariableInfo on VariableView.info (including enum/description) and null when missing', async () => {
+      const rig = await open();
+      const missing = rig.front.variable('Gearbox.gear.mode');
+      expect(missing.get().info).toBeNull();
+
+      await rig.deliver(
+        {
+          type: 'hello',
+          vehicle_sil_gui: 5,
+          version: '0.7.0',
+          instance: 'x',
+          session: {
+            ...summary(),
+            variables: {
+              state: 'ready',
+              reason: null,
+              peers: [
+                {
+                  name: 'Gearbox',
+                  connected: true,
+                  variables: [
+                    {
+                      name: 'gear.mode',
+                      type: 'enum',
+                      role: 'input',
+                      writable: true,
+                      builtin: false,
+                      unit: '',
+                      min: null,
+                      max: null,
+                      step: null,
+                      description: 'Selected drive mode',
+                      enum: [
+                        { name: 'PARK', value: 0 },
+                        { name: 'DRIVE', value: 1 },
+                      ],
+                      availability: 'active',
+                    },
+                  ],
+                },
+              ],
+              peers_omitted: 0,
+              variables_omitted: 0,
+              operations: [],
+              operations_from_seq: 0,
+              operations_open_omitted: 0,
+            },
+          },
+          allowed: serverAllowed(3, alreadyRunning),
+          replay: null,
+          runtime: defaultRuntime,
+        },
+        event(stateEvent(1)),
+        { type: 'synced', run_id: '1', last_seq: null },
+      );
+
+      const view = missing.get();
+      expect(view.info).toEqual({
+        name: 'gear.mode',
+        type: 'enum',
+        role: 'input',
+        writable: true,
+        builtin: false,
+        unit: '',
+        min: null,
+        max: null,
+        step: null,
+        description: 'Selected drive mode',
+        enum: [
+          { name: 'PARK', value: 0 },
+          { name: 'DRIVE', value: 1 },
+        ],
       });
     });
 

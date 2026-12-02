@@ -25,7 +25,7 @@ flowchart LR
     B <-- "frames" --> R["bus outside SIL Kit"]
 ```
 
-What the launcher does with what it reads (the counts, the findings, the times) is in [simulation-run.md](simulation-run.md#connecting-a-bus-outside---connect). This page does not repeat it.
+What the launcher does with what it reads (the counts, the findings, the times) is in [simulation-connect.md](simulation-connect.md). This page does not repeat it.
 
 ## Arguments
 
@@ -93,7 +93,7 @@ A bridge started by `--connect` must say its version: the launcher compares `veh
 
 ## Lists of devices
 
-`--list-targets` prints the devices the bridge can open and exit. Without `--json` the text is for people and its layout may change. With `--json`, programs get one JSON object on stdout, in UTF-8, followed by a line break. `vehicle_sil_launch connections` reads these lists (see "[Where a network can be connected](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-run.md). With `--request <file>` or `--connect <network>=<target>` it also says whether the requested targets are in these lists and can be used.
+`--list-targets` prints the devices the bridge can open and exit. Without `--json` the text is for people and its layout may change. With `--json`, programs get one JSON object on stdout, in UTF-8, followed by a line break. `vehicle_sil_launch connections` reads these lists (see "[Where a network can be connected](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-connect.md). With `--request <file>` or `--connect <network>=<target>` it also says whether the requested targets are in these lists and can be used.
 
 ```json
 {
@@ -352,7 +352,7 @@ Two bridges that open the same device receive each other's frames: two networks,
 
 On Linux a process ID in `peers` is the one in the PID namespace of the bridge that placed the mark: a bridge in a container with its own PID namespace (and the same network namespace) shows its number in the container.
 
-`vehicle_sil_launch run --connect` reads these keys. It takes the bridges of its own run out of `shared` (by their process IDs in `peers`, on Windows by their number), shows the bridge's warning as one line of its own with the process ID, and makes the finding `outside-device-shared` of what is left; with `--strict` it does not start a run on a shared device, and stops one that shares it for 3 s (see "[A device that another run uses too](simulation-run.md#a-device-that-another-run-uses-too)" in simulation-run.md).
+`vehicle_sil_launch run --connect` reads these keys. It takes the bridges of its own run out of `shared` (by their process IDs in `peers`, on Windows by their number), shows the bridge's warning as one line of its own with the process ID, and makes the finding `outside-device-shared` of what is left; with `--strict` it does not start a run on a shared device, and stops one that shares it for 3 s (see "[A device that another run uses too](simulation-connect.md#a-device-that-another-run-uses-too)" in simulation-connect.md).
 
 ### How the mark is placed
 

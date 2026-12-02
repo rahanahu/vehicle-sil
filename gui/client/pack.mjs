@@ -33,10 +33,23 @@ const REPOSITORY = resolve(CLIENT, '../..');
 const WEB = join(REPOSITORY, 'gui', 'web');
 const NAME = '@vehicle-sil/gui-client';
 const TIMELINE = join(REPOSITORY, 'gui', 'timeline');
-/** A screen's use of the element, type-checked against the package: the import, properties and events. */
+/** A screen's use of the element and headless helpers, type-checked against the package. */
 const TIMELINE_EXAMPLE = `
-import '@vehicle-sil/gui-client/timeline';
-import type { VehicleSilTimelineElement } from '@vehicle-sil/gui-client/timeline';
+import {
+  TIMELINE_MESSAGES,
+  buildModel,
+  decodeJ1939Id,
+  filterCanFrames,
+  filterEcuEvents,
+  modelMetadata,
+  readTimeline,
+  valueAt,
+} from '@vehicle-sil/gui-client/timeline';
+import type {
+  TimelineDocument,
+  TimelineModel,
+  VehicleSilTimelineElement,
+} from '@vehicle-sil/gui-client/timeline';
 const timeline: VehicleSilTimelineElement = document.createElement('vehicle-sil-timeline');
 timeline.src = '/api/timeline/3';
 timeline.token = null;
@@ -44,12 +57,32 @@ timeline.variables = ['Body.*'];
 timeline.labels = { 'Body.body.speed': 'Speed' };
 timeline.hide = 'tables help';
 timeline.compact = true;
+timeline.lang = 'ja';
 timeline.from = 0;
 timeline.addEventListener('load', (e) => console.log(e.detail.status, e.detail.end));
 timeline.addEventListener('error', (e) => console.log(e.detail.message, e.detail.status));
 timeline.addEventListener('cursorchange', (e) => console.log(e.detail.cursor));
 timeline.addEventListener('stepselect', (e) => console.log(e.detail.step));
 timeline.addEventListener('viewchange', (e) => console.log(e.detail.from, e.detail.to));
+const read = readTimeline({
+  vehicle_sil_timeline: 2,
+  recorded_to_ms: 100,
+  scenario: null,
+  variables: [],
+  steps: [],
+  series: [],
+});
+if (read.timeline) {
+  const doc: TimelineDocument = read.timeline;
+  const model: TimelineModel = buildModel(doc);
+  const meta = modelMetadata(model, 'run.json');
+  const sample = valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+  const j1939 = decodeJ1939Id(0x18fef100);
+  const frames = filterCanFrames(model.canFrames, { network: 'CAN1' });
+  const events = filterEcuEvents(model.events, { level: 'error' });
+  timeline.data = doc;
+  void [meta, sample, j1939, frames, events, TIMELINE_MESSAGES];
+}
 document.body.append(timeline);
 `;
 /** What a screen writes to use the parts, type-checked against the package. */
@@ -59,32 +92,63 @@ import { pageIntent, setReasonText } from '@vehicle-sil/gui-client/elements';
 import type {
   VsilCaseSelectElement,
   VsilElementContracts,
+  VsilNumberElement,
   VsilRunControlsElement,
+  VsilSelectElement,
+  VsilSwitchElement,
+  VsilVariantSelectElement,
 } from '@vehicle-sil/gui-client/elements';
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 pageIntent.update({ scenario: 'scenarios/a.yaml', case: 'nominal' });
+pageIntent.reset();
 const controls: VsilRunControlsElement | null = document.querySelector('vsil-run-controls');
 if (controls) {
   controls.intent = { speed: 'max' };
   controls.labelStart = 'Run';
+  controls.file = 'bench.yaml';
 }
 const caseSelect: VsilCaseSelectElement = document.createElement('vsil-case-select');
+caseSelect.file = 'bench.yaml';
+const variantSelect: VsilVariantSelectElement = document.createElement('vsil-variant-select');
+variantSelect.file = 'bench.yaml';
+const num: VsilNumberElement = document.createElement('vsil-number');
+num.variable = 'Engine.e.rpm';
+num.step = 50;
+num.min = 0;
+num.max = 8000;
+num.periodMs = 20;
+num.label = 'Set';
+const sel: VsilSelectElement = document.createElement('vsil-select');
+sel.variable = 'Engine.e.mode';
+sel.periodMs = 50;
+const sw: VsilSwitchElement = document.createElement('vsil-switch');
+sw.variable = 'Engine.e.enabled';
+sw.periodMs = 20;
+sw.on = 'ON';
+sw.off = 'OFF';
 const write = document.createElement('vsil-write');
-write.variable = 'Engine.ecu.connected';
+write.variable = 'Engine.e.connected';
 write.value = false;
-const _contractCheck: keyof VsilElementContracts = 'vsil-case-select';
-void [_contractCheck, caseSelect];
+write.periodMs = 100;
+const _contractChecks: (keyof VsilElementContracts)[] = [
+  'vsil-case-select',
+  'vsil-number',
+  'vsil-select',
+  'vsil-switch',
+  'vsil-variant-select',
+];
+void [_contractChecks, caseSelect, variantSelect, num, sel, sw];
 document.body.append(write);
 `;
 
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
-const ALL_CONTRACTS_DTS = `// Single source of truth combining all 12 vsil-* parts and <vehicle-sil-timeline>.
+const ALL_CONTRACTS_DTS = `// Single source of truth combining all 16 vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
 import type { VehicleSilTimelineContract } from '../../timeline/vehicle-sil-timeline.js';
 
-/** Combined contract map for all 13 vehicle-sil custom elements. */
+/** Combined contract map for all 17 vehicle-sil custom elements. */
 export type AllElementContracts = VsilElementContracts & VehicleSilTimelineContract;
 
 /** Per-key union of HTML attributes and JS properties (avoids intersection collapse on union types). */
@@ -396,11 +460,19 @@ function check(packageDir, checkDir, tsc) {
   }
   const probe =
     `const m = await import('${NAME}');` +
-    "for (const name of ['createClient', 'takeToken', 'WriteError']) " +
+    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText']) " +
     "if (typeof m[name] !== 'function') throw new Error('not exported: ' + name);" +
     // Without a DOM the element's file defines only its functions that need none.
-    `await import('${NAME}/timeline');` +
+    `const tl = await import('${NAME}/timeline');` +
+    "for (const name of ['readTimeline', 'buildModel', 'modelMetadata', 'valueAt', 'decodeJ1939Id', 'filterCanFrames', 'filterEcuEvents']) " +
+    "if (typeof tl[name] !== 'function') throw new Error('timeline not exported: ' + name);" +
+    "if (typeof tl.TIMELINE_MESSAGES !== 'object' || tl.TIMELINE_MESSAGES === null) throw new Error('timeline not exported: TIMELINE_MESSAGES');" +
     "if (typeof globalThis.VehicleSilTimeline?.readTimeline !== 'function') throw new Error('timeline: no VehicleSilTimeline');" +
+    "const parsed = tl.readTimeline({ vehicle_sil_timeline: 2, recorded_to_ms: 100, scenario: null, variables: [{ name: 'Body.speed', type: 'real' }], steps: [], series: [{ variable: 'Body.speed', source: 'sampled', encoding: 'changes', columns: ['at_ms', 'value'], points: [[0, 10], [100, 20]] }] });" +
+    "if (!parsed.timeline) throw new Error('timeline readTimeline failed: ' + parsed.error);" +
+    'const model = tl.buildModel(parsed.timeline);' +
+    'const sample = tl.valueAt(model.vars[0]?.sampled, 50, model.recordedTo);' +
+    "if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON.stringify(sample));" +
     `const tlMjs = (await import('node:fs')).readFileSync(${JSON.stringify(join('node_modules', ...NAME.split('/'), 'timeline', 'vehicle-sil-timeline.mjs'))}, 'utf8');` +
     "if (/\\bmodule\\.exports\\b/.test(tlMjs)) throw new Error('timeline ESM bundle must not contain module.exports');" +
     // Type-only framework adapter entries resolve to a no-op ES module in Node and bundlers.

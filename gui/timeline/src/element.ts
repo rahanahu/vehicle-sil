@@ -22,11 +22,12 @@ import { TIMELINE_STYLES } from './styles.ts';
 import { renderHeader } from './summary-tables.ts';
 import { isNum, isObject, parseList, parseNumber, parseVarList } from './types.ts';
 import type {
+  TimelineDocument,
   VehicleSilTimelineElement as VehicleSilTimelineElementContract,
   VehicleSilTimelineFocusOptions,
   VehicleSilTimelineMessages,
   VehicleSilTimelinePart,
-} from './types.ts';
+} from '../vehicle-sil-timeline.d.ts';
 
 /**
  * The simple options: attribute -> [property, kind, what a change redraws]. A string or boolean option is kept
@@ -287,7 +288,14 @@ export function createTimelineElementClass(
       }
       if (kind === 'number') o[property] = parseNumber(after);
       else if (kind === 'list') o[property] = parseList(after);
-      else if (kind === 'boolean') o[property] = after !== null;
+      else if (kind === 'boolean') {
+        const enabled = after !== null && after.toLowerCase() !== 'false';
+        o[property] = enabled;
+        if (after !== null && !enabled) {
+          this.removeAttribute(name);
+          return;
+        }
+      }
       check(c, property, after);
       // A number set again applies again: the user may have moved the cursor or the view since.
       this.#change(what, before !== after || what === 'source' || kind === 'number');
@@ -516,7 +524,8 @@ export function createTimelineElementClass(
       );
     }
     get compact(): boolean {
-      return this.hasAttribute('compact');
+      const raw = this.getAttribute('compact');
+      return raw !== null && raw.toLowerCase() !== 'false';
     }
     set compact(v: boolean) {
       this.toggleAttribute('compact', Boolean(v));
@@ -571,10 +580,10 @@ export function createTimelineElementClass(
 
     // --- the options that are properties only
 
-    get data(): string | object | null {
-      return this.#c.options.data;
+    get data(): string | TimelineDocument | Record<string, unknown> | null {
+      return this.#c.options.data as string | TimelineDocument | Record<string, unknown> | null;
     }
-    set data(v: string | object | null) {
+    set data(v: string | TimelineDocument | Record<string, unknown> | null) {
       this.#c.options.data = v === undefined ? null : v;
       this.#change('source');
     }

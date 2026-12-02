@@ -4,7 +4,7 @@
 
 This guide splits one simulation across 2 computers. One computer runs `vehicle_sil_launch` (the launcher), and an ECU started on the other computer joins that simulation. The later sections show how to use the Control API and the GUI from another computer.
 
-To connect a network to a real bus or an adapter of a computer, rather than to an ECU on another computer, use `connections` and `run --connect` (see "[Connecting a bus outside](../simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+To connect a network to a real bus or an adapter of a computer, rather than to an ECU on another computer, use `connections` and `run --connect` (see "[Connecting a bus outside (`--connect`, `connections`)](../simulation-connect.md)" in simulation-connect.md).
 
 > [!WARNING]
 > **SIL Kit has no authentication.** Anyone who can connect to the registry (the SIL Kit server that introduces the joining processes to each other) can join the simulation and write ECU variables. Use it on a closed network.

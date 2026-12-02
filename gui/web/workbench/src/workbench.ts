@@ -11,13 +11,20 @@ import {
 } from '@angular/core';
 import { DecimalPipe } from '@angular/common';
 import {
+  buildScenarioParamRows,
+  caseOptionsFor,
+  checkSelectionGuidance,
+  coerceSelectParamValue,
   connect,
   createWaveforms,
+  formatParamValue,
   isRunActive,
   isScenarioHandedOver,
+  parseScenarioParamText,
   takeToken,
   watch,
   type AfterScenario,
+  type CaseOption,
   type CheckResult,
   type Front,
   type FrontClock,
@@ -25,6 +32,8 @@ import {
   type FrontScenario,
   type FrontStatus,
   type Intent,
+  type ParamProvenance,
+  type ParamRow,
   type RunTarget,
   type ScenarioFile,
   type ScenarioParamValue,
@@ -45,17 +54,6 @@ import {
   type ChannelView,
   type DesignerModel,
 } from '../../src/app/design/designer-model';
-import {
-  buildParamRows,
-  caseOptionsFor,
-  checkSelectionGuidance,
-  coerceSelectParamValue,
-  formatParamValue,
-  parseParamText,
-  type CaseOption,
-  type ParamProvenance,
-  type ParamRow,
-} from '../../src/app/run/scenario-param-model';
 import { IoRow } from './io-row';
 import {
   canPickFolder,
@@ -182,7 +180,11 @@ export class Workbench {
   );
   readonly paramRows = computed<readonly ParamRow[]>(() =>
     this.selectedScenario()
-      ? buildParamRows(this.activeCheck()?.scenario, this.paramOverrides(), this.paramDrafts())
+      ? buildScenarioParamRows(
+          this.activeCheck()?.scenario,
+          this.paramOverrides(),
+          this.paramDrafts(),
+        )
       : [],
   );
   readonly validParams = computed(() => !this.paramRows().some((row) => row.invalid));
@@ -590,7 +592,7 @@ export class Workbench {
 
   onParamTextInput(row: ParamRow, raw: string) {
     this.paramDrafts.update((current) => ({ ...current, [row.name]: raw }));
-    const parsed = parseParamText(raw, row.control, row.type, row.resolvedValue);
+    const parsed = parseScenarioParamText(raw, row.control, row.type, row.resolvedValue);
     if (parsed.ok) {
       this.paramOverrides.update((current) => ({ ...current, [row.name]: parsed.value }));
       this.check.set(null);

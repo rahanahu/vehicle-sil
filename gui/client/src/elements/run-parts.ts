@@ -41,7 +41,7 @@ export class VsilStatusElement extends Part {
 
 /** `<vsil-run-controls>`: Start (with the page's selection and the `intent` property), Stop and, after a first stop, force stop. */
 export class VsilRunControlsElement extends Part {
-  static override observedAttributes = ['label-start', 'label-stop', 'label-force-stop'];
+  static override observedAttributes = ['label-start', 'label-stop', 'label-force-stop', 'file'];
 
   /** What to start with, over what the choosing parts of the page selected. */
   get intent(): Intent | null {
@@ -73,9 +73,16 @@ export class VsilRunControlsElement extends Part {
     this.reflectString('label-force-stop', value);
   }
 
+  get file(): string {
+    return this.getAttribute('file') ?? '';
+  }
+  set file(value: string | null) {
+    this.reflectNonEmpty('file', value);
+  }
+
   constructor() {
     super();
-    this.upgrade('intent', 'labelStart', 'labelStop', 'labelForceStop');
+    this.upgrade('intent', 'labelStart', 'labelStop', 'labelForceStop', 'file');
   }
 
   protected draw(client: Front, root: HTMLElement): void {
@@ -90,13 +97,14 @@ export class VsilRunControlsElement extends Part {
       ),
     );
     root.append(
-      ...this.button(client, this.text('label-start', 'Start'), 'start', () =>
-        // the file that the scenario part lists the scenarios of (null: the server's start-up file)
-        client.run.start(
+      ...this.button(client, this.text('label-start', 'Start'), 'start', () => {
+        // explicit `file` attribute, else the file that the scenario part lists the scenarios of (null: server start-up file)
+        const chosenFile = (this.getAttribute('file') || null) ?? client.status.get().file;
+        return client.run.start(
           { ...pageIntent.get(), ...this.intent },
-          client.status.get().file === null ? undefined : { file: client.status.get().file! },
-        ),
-      ),
+          chosenFile === null ? undefined : { file: chosenFile },
+        );
+      }),
       ...this.button(client, this.text('label-stop', 'Stop'), 'stop', () => client.run.stop()),
       force,
     );

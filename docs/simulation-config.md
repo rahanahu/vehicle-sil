@@ -501,7 +501,7 @@ Other rules:
 
 - In the participant table of the human-readable output, the name of a participant whose role is not `ecu` is followed by `(role: test)` or similar.
 - `check --json` writes the role to `participants[].role`.
-- A run with an enabled `role: bridge` participant keeps real time, as one with `--connect` does: it goes at speed 1, and `test` runs its scenarios at speed 1 too (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- A run with an enabled `role: bridge` participant keeps real time, as one with `--connect` does: it goes at speed 1, and `test` runs its scenarios at speed 1 too (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 - A variant (`variants`) cannot change it, as with `describe` and `required`.
 
 ### Connecting a network outside (`external`, `--connect`)
@@ -535,7 +535,7 @@ Other rules:
 
 #### `--connect`
 
-`--connect <network>=<target>` connects the network to a real bus through a bridge of this repository. `check --connect` checks the file as it runs connected; `run --connect` starts the bridge before the other participants and fails the run if the bridge ends (see "[Connecting a bus outside (`--connect`)](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). `test` ends with a usage error (exit code 4) for `--connect`: it runs each scenario as fast as possible.
+`--connect <network>=<target>` connects the network to a real bus through a bridge of this repository. `check --connect` checks the file as it runs connected; `run --connect` starts the bridge before the other participants and fails the run if the bridge ends (see "[Connecting a bus outside (`--connect`, `connections`)](simulation-connect.md)" in simulation-connect.md). `test` ends with a usage error (exit code 4) for `--connect`: it runs each scenario as fast as possible.
 
 ```sh
 vehicle_sil_launch check --connect "ETH_EXT=vEthernet (A)" --connect J1939_CAN1=physical:1 simulation.yaml
@@ -558,7 +558,7 @@ A target is `none` or `[<backend>:]<selector>`. The backend says which way the n
 - A backend that the OS does not have (`tap:x` or `socketcan:can0` on Windows, `npcap:x` on Linux) is the error `connect-backend`: it lists the backends that this OS has and says to give the target without a prefix to take the default.
 - The launcher always passes the backend of an Ethernet network to the bridge (`--backend`), so the bridge does not choose by itself.
 
-`vehicle_sil_launch connections <file>` lists the targets of each network on this computer, as `--connect` lines to copy (see "[Where a network can be connected](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-run.md).
+`vehicle_sil_launch connections <file>` lists the targets of each network on this computer, as `--connect` lines to copy (see "[Where a network can be connected](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-connect.md).
 
 - `none` as the target: SIL Kit only, the same as no `--connect` for that network (for a script that says so outright). Give an interface named `none` with its backend: `packet:none`.
 - To keep the targets of one computer in a file instead of typing them, write them in a request file (`"connect"`) and pass `--request <file>`; `--connect` then replaces or removes the target of one network (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)).
@@ -569,7 +569,7 @@ A target is `none` or `[<backend>:]<selector>`. The backend says which way the n
 - The Vector XL bridge runs on Windows only. `xl:virtual:1` on Linux gives `connect-tool-missing`, which says that the network runs on SIL Kit only, unless a bridge is found anyway (a build for tests).
 - The check runs the bridge's `--describe` with the arguments below and `--name bridge.<network>`, the bridge's participant name. `run` starts it with the same arguments and `--name bridge.<network> --registry-uri <URI> --start-timeout-ms <start_timeout_ms>`. `bridge.<network>` is not a participant of the file: `--disable`, `--enable` and `--manual` do not take it. With `--describe`, the bridge opens neither the adapter nor the channel. A bridge that refuses the arguments is the error `connect-tool-failed`, with the bridge's own line.
 - On a connected network, the bridge counts as a participant (one ECU there is not `single-participant`), and a `role: bridge` participant on the same network is a loop (`connect-loop`).
-- A real bus does not wait for the virtual time: a run with `--connect` goes at speed 1 by default (the note `outside-speed-set`). An explicit speed other than 1 or `--start-paused` is the error `outside-real-time`. `--time-policy free` lifts this (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- A real bus does not wait for the virtual time: a run with `--connect` goes at speed 1 by default (the note `outside-speed-set`). An explicit speed other than 1 or `--start-paused` is the error `outside-real-time`. `--time-policy free` lifts this (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 The arguments that the launcher gives the bridge:
 
@@ -882,7 +882,7 @@ For the syntax and the errors, see "Variants and parameters" in [scenario.md](sc
 ```text
 vehicle_sil_launch check [--json[=true|false]] [--file-only] [--strict[=true|false]] [--variant <name>]
                          [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                         [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                         [--allow-scenarios[=true|false]] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                          [--record-events[=true|false]] [--record-can[=true|false]]
                          [--describe-timeout-ms <ms>] [--connect <network>=<target>]...
                          [--time-policy realtime|free] [--request <file>] [--speed <speed>] [--stop-at-ms <ms>]
@@ -894,7 +894,7 @@ vehicle_sil_launch run [--json[=true|false]] [--stdin-commands] [--start-paused[
                        [--control <address> [--control-credentials <file>] [--control-tls-cert <file> --control-tls-key <file>]
                        [--control-audit-log <file>]]
                        [--variant <name>] [--scenario <file> [--case <name>] [--param <name>=<value>]... [--after-scenario stop|pause]]
-                       [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
+                       [--allow-scenarios[=true|false]] [--timeline <file>] [--record <participant>.<variable>]... [--record-after-fail-ms <ms>]
                        [--record-events[=true|false]] [--record-can[=true|false]]
                        [--speed <speed>] [--strict[=true|false]] [--log-dir <dir>] [--control-metrics <file>]
                        [--external-registry <uri>] [--timeout-ms <ms>] [--stop-at-ms <ms>]
@@ -920,7 +920,7 @@ Always pass the command first (`vehicle_sil_launch <command> [options]`); option
 
 Value options accept both `--key value` and `--key=value` (split on the first `=`, so values such as `--param=a=b=c` or `--scenario=--file.yaml` work). Boolean flags accept `--flag`, `--flag=true`, or `--flag=false`, which lets you override a `--request` file in either direction (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`; passing any other value or repeating a flag such as `--strict --strict=false` is a usage error, exit code 4). `late_tolerance_ms` is configured in a `--request` JSON file (or `serve` `intent`) rather than via a CLI option (the former `--late-tolerance-ms` CLI flag was removed).
 
-`connections` lists where each network of the file can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-run.md](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)).
+`connections` lists where each network of the file can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-connect.md](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)).
 
 `test` runs each scenario once for each variant and shows all results in one table (see "Running several scenarios (`vehicle_sil_launch test`)" in [simulation-run.md](simulation-run.md#running-several-scenarios-vehicle_sil_launch-test)).
 
@@ -942,9 +942,10 @@ The usage above shows which commands accept each option. The Condition column of
 | `--scenario <file>` | | The scenario file ([scenario.md](scenario.md)). |
 | `--case <name>` | `check`, `run` (with `--scenario`), and `test` | Selects a named case from the scenario's `cases` (see "Named cases (`cases`, `--case`)" in [scenario.md](scenario.md#named-cases-cases---case)). Repeatable in `test`. |
 | `--variant <name>` | | Selects a variant of the configuration file (see [Variants](#variants-variants---variant)). |
-| `--param <name>=<value>` | Only with `--scenario` | The value of the scenario parameter `${name}` (see [Scenario parameters](#scenario-parameters-params---param)). |
+| `--param <name>=<value>` | With `--scenario` or `--allow-scenarios` | The value of the scenario parameter `${name}` (see [Scenario parameters](#scenario-parameters-params---param)). |
 | `--after-scenario stop\|pause` | `check` and `run` (`pause` requires `--scenario`, and in `run` also needs `--stdin-commands` or `--control`) | What to do when the scenario passes: `stop` (default; also overrides `"after_scenario": "pause"` in `--request`) or `pause` (pause atomically at handover for manual control; cannot be combined with `--stop-at-ms`). |
-| `--timeline <file>` | `run` only, with `--scenario`, `--record`, `--record-events` or `--record-can` | Writes the values and optional virtual-timestamped ECU events / CAN frames that the run wrote and saw (scenario runs, or manual runs with `--record`, `--record-events` or `--record-can`) to a JSON file, in virtual-time order (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)). |
+| `--allow-scenarios[=true\|false]` | `check` and `run` (`run` requires `--stdin-commands`; incompatible with `--scenario`) | Allows dynamic `run_scenario` stdin commands during free-run (`--allow-scenarios=false` overrides `"allow_scenarios": true` in `--request`). |
+| `--timeline <file>` | `run` only, with `--scenario`, `--record`, `--record-events` or `--record-can` | Writes the values and optional virtual-timestamped ECU events / CAN frames that the run wrote and saw (scenario runs, or manual runs with `--record`, `--record-events` or `--record-can`) to a JSON file, in virtual-time order (see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md)). |
 | `--record <participant>.<variable>` | `check` and `run` (`run` CLI requires `--timeline`) | Samples and records an extra ECU variable into the `--timeline` file without affecting scenario verdicts (can be repeated; also validated before starting participants; on `run` CLI without `--timeline`, fails with exit code 4). |
 | `--record-after-fail-ms <ms>` | `check` and `run`, only with `--scenario` (`run` CLI requires `--timeline`) | Continues advancing virtual time passively for up to `<ms>` ms (1 to 600000) after a normal scenario assertion or wait-timeout failure to record post-failure samples into `--timeline` without executing further scenario steps, writes, or dithers (on `run` CLI without `--timeline`, fails with exit code 4; `--request` fields without `--timeline` emit note `request-record-unused`). |
 | `--record-events[=true\|false]` | `check` and `run` (`run` CLI `true` requires `--timeline`) | Opts in to bounded recording of virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`) from all connected control agents into `--timeline` (`events[]`). Raw child `stdout`/`stderr` pipes carry wall-clock times only and are never placed on the virtual-time axis (`--record-events=false` overrides `record_events: true` in `--request`; on `run` CLI without `--timeline`, enabling it fails with exit code 4). |
@@ -960,7 +961,7 @@ The usage above shows which commands accept each option. The Condition column of
 | `--timeout-ms <ms>` | `run`, and `test` (per run) | Limit on the wall-clock time from the start to the end of the simulation (an integer of 1 or more; default no limit). |
 | `--describe-timeout-ms <ms>` | | How long to wait for the `--describe` of one executable (an integer of 1 or more; default 10000). |
 | `--connect <network>=<target>` | `check`, `run` and `connections` | Connects the network to a real bus at `<target>` through its bridge; `none`: SIL Kit only (can be repeated, each network once; see [Connecting a network outside](#connecting-a-network-outside-external---connect)). In `connections`, checks whether `<target>` is listed and usable here (overriding `--request` per network; `none` clears a network without starting its bridge). |
-| `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)). |
+| `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)). |
 | `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
 | `--network <name>` | `connections` only | Lists the network `<name>` only. |
 | `--text-from-stdin` | `check` only | Reads the text of the configuration from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
@@ -988,6 +989,7 @@ Notes on individual options:
 | `--scenario` | Cannot be used with `--start-paused`. |
 | `--scenario` | With `--control`, clients can read and move time, and cannot write (until handover with `--after-scenario pause`; see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)). |
 | `--after-scenario` | `stop` (default) stops when the scenario ends; `pause` hands over to manual control when the scenario passes (requires `--scenario`, cannot be combined with `--stop-at-ms`, and in `run` needs `--control` or `--stdin-commands`). `--after-scenario stop` overrides `"after_scenario": "pause"` in `--request`. |
+| `--allow-scenarios` | Cannot be combined with `--scenario`; in `run`, requires `--stdin-commands`. Enables `--sample-every-step` on capable `describe: true` participants without changing explicit `time_step_ms`. Rejected by `test` and `serve` CLI (in `serve`, set `"allow_scenarios"` inside `run.request` or `run.intent`). |
 | `--variant` | Always required for a configuration file with variants. |
 | `--variant` | Not allowed for a configuration file without variants. |
 | `--variant` | In `test`, limits the variants to run (can be repeated; without it, all variants run). |
@@ -1002,7 +1004,7 @@ Notes on individual options:
 | `--timeout-ms` | In a run with a required manual participant, counts from the moment `run` starts to wait for the participants. |
 | `--timeout-ms` | When it runs out, the run is aborted with an error. |
 | `--manual` | `run` does not start the participant; it prints the command and waits. |
-| `--connect` | `run` starts the bridge `bridge.<network>` before the other participants (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). `test` refuses `--connect` on the CLI (use `connect` in `--request` for shared bench connections). |
+| `--connect` | `run` starts the bridge `bridge.<network>` before the other participants (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md). `test` refuses `--connect` on the CLI (use `connect` in `--request` for shared bench connections). |
 | `--request` | Only the file that is named is read; the launcher looks for none. |
 | `--request` | `scenario` in the file is from the directory of the configuration file, not from the working directory. |
 | `--time-policy` | `test` runs each scenario at speed 1 when the file has an enabled `role: bridge` participant or `--request` sets `connect`; `--time-policy free` runs them as fast as possible all the same. |
@@ -1093,5 +1095,7 @@ The following give exit code 4:
 | The arguments of ECU executables and the `--describe` JSON | [ecu-executable.md](ecu-executable.md) |
 | The check order and the finding codes | [simulation-check.md](simulation-check.md) |
 | Running, stopping and results | [simulation-run.md](simulation-run.md) |
+| Connecting a bus outside (`--connect`, `connections`) | [simulation-connect.md](simulation-connect.md) |
+| Recording runs on a timeline (`--timeline`) | [timeline.md](timeline.md) |
 | Using `run` from a program (events, stdin commands) | [simulation-events.md](simulation-events.md) |
 | Steps to write a configuration file and run ECUs | [Integrate and run several ECUs](howto/integrate-ecus.md) |

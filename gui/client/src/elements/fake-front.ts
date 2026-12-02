@@ -45,6 +45,7 @@ export const refused = (code: string, message: string): Control => ({
 
 export const viewOf = (fields: Partial<VariableView> = {}): VariableView =>
   ({
+    info: null,
     value: 1,
     text: '1',
     unit: '',
@@ -67,6 +68,7 @@ export const viewOf = (fields: Partial<VariableView> = {}): VariableView =>
 
 export interface FakeVariable extends FrontVariable {
   cell: Cell<VariableView>;
+  subscribeOptions: ({ periodMs?: number } | undefined)[];
   enqueue: ReturnType<
     typeof vi.fn<
       (value: number | boolean | string, options?: FrontWriteOptions) => Promise<QueuedWrite>
@@ -95,6 +97,8 @@ export interface FakeFront extends Front {
     | 'start'
     | 'stop'
     | 'forceStop'
+    | 'ready'
+    | 'done'
     | 'pause'
     | 'resume'
     | 'step'
@@ -102,7 +106,10 @@ export interface FakeFront extends Front {
     | 'runUntil'
     | 'scenarios'
     | 'connections'
-    | 'check',
+    | 'check'
+    | 'timeline'
+    | 'dashboard'
+    | 'synced',
     ReturnType<typeof vi.fn>
   >;
   /** How many listeners the states and the variables have now. */
@@ -144,6 +151,13 @@ export function fakeFront(): FakeFront {
     start: vi.fn(async () => undefined),
     stop: vi.fn(async () => undefined),
     forceStop: vi.fn(async () => undefined),
+    ready: vi.fn(async () => status.get()),
+    done: vi.fn(async () => ({
+      end: 'completed' as const,
+      scenario: null,
+      ok: true,
+      message: 'ok',
+    })),
     pause: vi.fn(async () => undefined),
     resume: vi.fn(async () => undefined),
     step: vi.fn(async () => undefined),
@@ -152,6 +166,9 @@ export function fakeFront(): FakeFront {
     scenarios: vi.fn(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
     connections: vi.fn(async () => []),
     check: vi.fn(async () => ({ findings: [] }) as unknown as CheckResult),
+    timeline: vi.fn(async () => ({})),
+    dashboard: vi.fn(async () => ({ found: false, errors: [], dashboard: null })),
+    synced: vi.fn(async () => status.get()),
   };
   const front = {
     low: { session: { session }, limits },
@@ -164,7 +181,16 @@ export function fakeFront(): FakeFront {
     scenarios: spies.scenarios,
     connections: spies.connections,
     check: spies.check,
-    run: { start: spies.start, stop: spies.stop, forceStop: spies.forceStop },
+    timeline: spies.timeline,
+    dashboard: spies.dashboard,
+    synced: spies.synced,
+    run: {
+      start: spies.start,
+      stop: spies.stop,
+      forceStop: spies.forceStop,
+      ready: spies.ready,
+      done: spies.done,
+    },
     time: {
       pause: spies.pause,
       resume: spies.resume,
@@ -176,6 +202,7 @@ export function fakeFront(): FakeFront {
       let variable = variables.get(ref);
       if (!variable) {
         const cell = new Cell<VariableView>(viewOf());
+        const subscribeOptions: ({ periodMs?: number } | undefined)[] = [];
         const dot = ref.indexOf('.');
         const peer = dot > 0 ? ref.slice(0, dot) : ref;
         const name = dot > 0 ? ref.slice(dot + 1) : ref;
@@ -191,8 +218,12 @@ export function fakeFront(): FakeFront {
         });
         variable = {
           cell,
+          subscribeOptions,
           get: cell.get,
-          subscribe: cell.subscribe,
+          subscribe: (listener, options) => {
+            subscribeOptions.push(options);
+            return cell.subscribe(listener);
+          },
           enqueue: vi.fn(async (value: number | boolean | string): Promise<QueuedWrite> => {
             const seq = ++nextSeq;
             return {

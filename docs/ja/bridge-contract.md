@@ -25,7 +25,7 @@ flowchart LR
     B <-- "frames" --> R["bus outside SIL Kit"]
 ```
 
-ランチャーが読んだものをどう使うか（数、所見、時刻）は、[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) にあります。このページには写しません。
+ランチャーが読んだものをどう使うか（数、所見、時刻）は、[simulation-connect.md](simulation-connect.md) にあります。このページには写しません。
 
 ## 引数
 
@@ -93,7 +93,7 @@ flowchart LR
 
 ## デバイスの一覧
 
-`--list-targets` は、ブリッジが開けるデバイスを出して終わります。`--json` がなければ、文は人が読むためのもので、形が変わることがあります。`--json` を付けると、プログラムのために、1 つの JSON のオブジェクトを UTF-8 で標準出力に書き、最後に改行を付けます。`vehicle_sil_launch connections` がこの一覧を読みます（simulation-run.md の「[つなげる先の一覧](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)」）。`--request <file>` や `--connect <network>=<target>` を付けると、要求した先がこの一覧にあり、使えるかも答えます。
+`--list-targets` は、ブリッジが開けるデバイスを出して終わります。`--json` がなければ、文は人が読むためのもので、形が変わることがあります。`--json` を付けると、プログラムのために、1 つの JSON のオブジェクトを UTF-8 で標準出力に書き、最後に改行を付けます。`vehicle_sil_launch connections` がこの一覧を読みます（simulation-connect.md の「[つなげる先の一覧](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)」）。`--request <file>` や `--connect <network>=<target>` を付けると、要求した先がこの一覧にあり、使えるかも答えます。
 
 ```json
 {
@@ -352,7 +352,7 @@ stats silkit_to_ext=0 ext_to_silkit=0 ext_from_devices=0 own_tx_dropped=0 loop_s
 
 Linux で `peers` にあるプロセス ID は、印を置いたブリッジの PID 名前空間のものです。独自の PID 名前空間（ネットワーク名前空間は同じ）のコンテナの中のブリッジは、コンテナの中の番号で見えます。
 
-`vehicle_sil_launch run --connect` は、これらのキーを読みます。`shared` から自分の実行のブリッジを除き（`peers` のプロセス ID で。Windows では数で）、ブリッジの警告をプロセス ID 付きの自分の 1 行にして、残ったものを所見 `outside-device-shared` にします。`--strict` では、共有のデバイスで実行を始めず、共有が 3 秒続くと止めます（simulation-run.md の「[別の実行も使っているデバイス](simulation-run.md#別の実行も使っているデバイス)」）。
+`vehicle_sil_launch run --connect` は、これらのキーを読みます。`shared` から自分の実行のブリッジを除き（`peers` のプロセス ID で。Windows では数で）、ブリッジの警告をプロセス ID 付きの自分の 1 行にして、残ったものを所見 `outside-device-shared` にします。`--strict` では、共有のデバイスで実行を始めず、共有が 3 秒続くと止めます（simulation-connect.md の「[別の実行も使っているデバイス](simulation-connect.md#別の実行も使っているデバイス)」）。
 
 ### 印の付け方
 

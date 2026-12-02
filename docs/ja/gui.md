@@ -202,7 +202,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 道 | 使うとき | 書くもの | 自分のコードが受け取るもの | サンプルの画面 | 出発点 |
 |---|---|---|---|---|---|
-| カスタムパネル | サンプルの画面に、自分の ECU の部品を足すとき。複数のチームが、それぞれの ECU の部品を持ち寄るときにも合います。 | カスタム要素を定義する ES モジュール。構成ファイルの横の `panels/` に置き、ダッシュボードのファイルに書きます。 | プロパティの `client`（つながった `GuiClient`）と、ダッシュボードの項目の `options` と `variables`。 | 残ります。パネルは「変数」の画面に出ます。 | 「[カスタムパネル](#カスタムパネル)」 |
+| カスタムパネル | サンプルの画面に、自分の ECU の部品を足すとき。複数のチームが、それぞれの ECU の部品を持ち寄るときにも合います。 | カスタム要素を定義する ES モジュール。構成ファイルの横の `panels/` に置き、ダッシュボードのファイルに書きます。 | プロパティの `front`（つながった `Front`）、`client`（土台の `GuiClient`）、ダッシュボードの項目の `options` と `variables`（`DashboardPanelProps`）。 | 残ります。パネルは「変数」の画面に出ます。 | 「[カスタムパネル](#カスタムパネル)」 |
 | 自分の画面（`--web`） | 画面の全体を、自分の画面に置き換えるとき。 | 静的なファイル。クライアントのライブラリの部品を並べた HTML と、要るならスクリプト（フレームワークは自由）。 | ページの全体。GUI サーバーの origin から、URL にトークンを付けて開かれます。 | 置き換わります。実行の画面、時間の操作、「変数」の画面は、自分の画面に作らなければなくなります。 | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | 画面のないツール | テストの駆動や記録を、プログラムからするとき。 | クライアントのライブラリか、サーバーの API を使うプログラム。 | サーバーが表示した、トークン付きの URL（環境変数で渡します）。 | 残ります。ツールは、画面と同じ GUI サーバーを並んで使います。 | 「[画面のないツールから使う](#画面のないツールから使う)」 |
 
@@ -437,7 +437,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 - ランチャーの `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused` は起動時に必須として確かめるので、サーバーはコマンドごとには確かめません。
 - GUI が `speed` なしで始めた実行は実時間（`1`）で進みます。ランチャーの既定（`max`）はコマンドラインと Python のものです。サーバーは既定を `api/app` の `limits.speed_default` で伝えます。
-- シミュレーションの外につながる実行（ファイルに `role: bridge` の participant がいる、または実行の要求に `connect` がある）では、ランチャーが、一時停止、ステップ、1 以外の速さを、理由 `outside-real-time` で断ります。コマンドラインのときと同じです（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」）。これはランチャーの規則です。GUI サーバーは自分の規則を持たず、答えを中継します。要求の `time_policy`（`"free"`）がこれを外し、実行が実時間を守るかは、照合の `time_lock` が言います。「時刻」のカードは、一時停止とステップの下にランチャーの理由を出し、「等速」のほかの速さは選べません（カードが、この実行で選べる速さは等速だけだと言います）。
+- シミュレーションの外につながる実行（ファイルに `role: bridge` の participant がいる、または実行の要求に `connect` がある）では、ランチャーが、一時停止、ステップ、1 以外の速さを、理由 `outside-real-time` で断ります。コマンドラインのときと同じです（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。これはランチャーの規則です。GUI サーバーは自分の規則を持たず、答えを中継します。要求の `time_policy`（`"free"`）がこれを外し、実行が実時間を守るかは、照合の `time_lock` が言います。「時刻」のカードは、一時停止とステップの下にランチャーの理由を出し、「等速」のほかの速さは選べません（カードが、この実行で選べる速さは等速だけだと言います）。
 - 時間の操作ごとの、使えるか、使えない理由、ステップと速さの範囲は、クライアントのライブラリの `controls` から来ます（[gui/client/README.ja.md](../../gui/client/README.ja.md) および下の「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」）。画面は自分の規則を持ちません。画面に言葉のある理由は画面の言語で、ほかの理由はランチャーの英語の文のままで出ます。注意（コマンドは受け付けるが、先に知っておくとよいこと。`outside-not-real-time` など）も同じ場所に出ます。
 - 途中から開いた画面や、別のタブも、同じ時間の状態を表示します（サーバーの要約に、最後の `time` と `command` のイベントがあるため）。
 - 指摘 `behind-real-time` と `coarse-time-step` は、ほかの指摘と同じく結果の指摘に表示されます。
@@ -546,7 +546,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 | 追加で記録する信号 | ランチャーが `record-signals` に対応している場合（シナリオ実行、およびランチャーが `manual-timeline` にも対応しているときの手動実行）、「構成ファイル」カード内の「追加で記録する信号」折りたたみ欄から、申告済み participant の `<participant>.<variable>` 信号を選んでタイムラインに記録できます（既定は空で、全信号を自動記録しません）。追加信号はシナリオの合否判定に影響せず、実行前に照合され（`api/check`・`api/run` の `record`）、再実行用に `session.intent` へ保持されます。手動実行で信号を選んで終了・停止すると手動タイムライン（`scenario: null`）が書き出され、シナリオ手順や合否なしの全幅「時間の軸」カードで自動展開されます。 |
 | 失敗後の追加記録 | シナリオを選んでいてランチャーが `record-after-fail` に対応している場合、「構成ファイル」カード内の「失敗後の追加記録 (ms)」欄で、通常のシナリオ条件失敗または待機タイムアウト後にサンプリング記録を継続する仮想時間（`1`〜`600000` ms、空欄で無効）を指定できます（`api/check`・`api/run`・`session.intent` の `record_after_fail_ms`）。 |
 | 仮想時刻付き ECU イベント | ランチャーが `record-events` に対応している場合（シナリオ実行、およびランチャーが `manual-timeline` にも対応しているときの手動実行）、「構成ファイル」カード内の「仮想時刻付き ECU イベントを記録」チェックボックスで、`Ecu::log()` / `control::Agent::log()` による構造化 ECU イベント（組み込みのバス切断・再接続や J1939 アドレス取得イベントを含む）を上限付きでタイムラインに記録できます（既定はオフ。`api/check`・`api/run`・`session.intent` の `record_events`）。子プロセスの生の `stdout`/`stderr` パイプ出力は実時間の到着時刻しか持たないため仮想時刻軸には載らず、実時間の「ログ」カードに残ります。 |
-| 仮想時刻付き CAN フレーム | ランチャーが `record-can` に対応している場合（シナリオ実行、およびランチャーが `manual-timeline` にも対応しているときの手動実行）、「構成ファイル」カード内の「仮想時刻付き CAN フレームを記録」チェックボックスで、構成された `can` ネットワーク上の仮想時刻付き CAN フレームを受動観測して上限付きでタイムラインに記録できます（既定はオフ。`api/check`・`api/run`・`session.intent` の `record_can`）。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前の非同期送信元など）は仮想時刻を補わずネットワークごとに `limits.can_dropped[].untimed_dropped` に計上します。なお仮想時間の進行開始後（`t >= 0`）に非同期・実時間送信元や外部ブリッジから届くフレームは、`AddFrameHandler` 呼び出し前に SIL Kit 自身がコントローラーの現在ステップ時刻を付与します。時間の軸が持つフレームは、ネットワークごとに 10,000 個、全体で 20,000 個までです。超えると古いフレームから捨て、新しいものを残すので、実行の終わり（失敗のある所）は残ります。捨てたフレームの数とその時刻は、`limits.can_dropped[]` と「CAN フレーム」表の通知でわかります（[simulation-run.md](simulation-run.md#上限) の「上限」）。混んだバスでは、長い実行は最後の部分しか残りません。フレームが要る実行だけを短く記録するか、すべてのフレームを取るなら ECU の中で `spy::Scope::on_frame` で記録します（[control-api.md](control-api.md#制限) の「制限」）。 |
+| 仮想時刻付き CAN フレーム | ランチャーが `record-can` に対応している場合（シナリオ実行、およびランチャーが `manual-timeline` にも対応しているときの手動実行）、「構成ファイル」カード内の「仮想時刻付き CAN フレームを記録」チェックボックスで、構成された `can` ネットワーク上の仮想時刻付き CAN フレームを受動観測して上限付きでタイムラインに記録できます（既定はオフ。`api/check`・`api/run`・`session.intent` の `record_can`）。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前の非同期送信元など）は仮想時刻を補わずネットワークごとに `limits.can_dropped[].untimed_dropped` に計上します。なお仮想時間の進行開始後（`t >= 0`）に非同期・実時間送信元や外部ブリッジから届くフレームは、`AddFrameHandler` 呼び出し前に SIL Kit 自身がコントローラーの現在ステップ時刻を付与します。時間の軸が持つフレームは、ネットワークごとに 10,000 個、全体で 20,000 個までです。超えると古いフレームから捨て、新しいものを残すので、実行の終わり（失敗のある所）は残ります。捨てたフレームの数とその時刻は、`limits.can_dropped[]` と「CAN フレーム」表の通知でわかります（[timeline.md](timeline.md#上限) の「上限」）。混んだバスでは、長い実行は最後の部分しか残りません。フレームが要る実行だけを短く記録するか、すべてのフレームを取るなら ECU の中で `spy::Scope::on_frame` で記録します（[control-api.md](control-api.md#制限) の「制限」）。 |
 
 - ほかの場所のシナリオのファイルは選べません（「[セキュリティ](#セキュリティ)」）。
 - 手順の表は、ランチャーのイベント `scenario_step` で進み、結果が出たら、実行されなかった手順を含む全部の手順になります。途中から開いた画面も同じ表を表示します。
@@ -558,7 +558,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 ### シナリオの実行の時間の軸
 
-ランチャーの `features` に `timeline` があると、GUI サーバーはシナリオつきの実行のすべてで時間の軸を記録します（ランチャーに `--timeline` を渡します。「[シナリオの実行を時間の軸で記録する](simulation-run.md#シナリオの実行を時間の軸で記録する--timeline)」）。実行が終わったら、通っても失敗しても、「シナリオ」のカードにリンク「時間の軸」が出ます。新しいタブで時間の軸のページを開きます。手順と、シナリオが書いた値と見た値を仮想時刻で並べ、失敗したシナリオなら、失敗した手順、成り立たなかった条件と、そのとき見た値を出します（「[時間の軸のファイルを見る](simulation-run.md#時間の軸のファイルを見る)」）。ページは GUI と同じ言語です。
+ランチャーの `features` に `timeline` があると、GUI サーバーはシナリオつきの実行のすべてで時間の軸を記録します（ランチャーに `--timeline` を渡します。「[実行を時間の軸で記録する](timeline.md)」）。実行が終わったら、通っても失敗しても、「シナリオ」のカードにリンク「時間の軸」が出ます。新しいタブで時間の軸のページを開きます。手順と、シナリオが書いた値と見た値を仮想時刻で並べ、失敗したシナリオなら、失敗した手順、成り立たなかった条件と、そのとき見た値を出します（「[時間の軸のファイルを見る](timeline.md#時間の軸のファイルを見る)」）。ページは GUI と同じ言語です。
 
 | 項目 | 内容 |
 |---|---|
@@ -752,7 +752,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 
 ### ネットワークを外につなぐ
 
-選んだファイルの照合に `can` か `ethernet` のネットワークがあるときに出ます。ランチャーがすることは、[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ（`--connect`）」にあります。
+選んだファイルの照合に `can` か `ethernet` のネットワークがあるときに出ます。ランチャーがすることは、[simulation-connect.md](simulation-connect.md) の「バスを外につなぐ（`--connect`、`connections`）」にあります。
 
 - **選ぶ**: 「構成ファイル」の下に、そのネットワークごとの選択があり、最初は `SIL Kit only (not connected)` です。先の一覧は、選択を開いたとき（マウスか、Tab と Escape 以外のキー）にだけ尋ねるので、SIL Kit だけを動かす PC ではブリッジを起こしません。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。使えない先は選べず、理由が出ます。先ごとのブリッジの文（たとえば、別の vehicle-sil のブリッジがそのデバイスを使っていること）は、ブリッジが書いたとおりに出ます。選択の言葉は、どちらの言語でも英語です（クライアントのライブラリの部品 `<vsil-connect>` のもの）。
 - **始める前**: 状態の帯の下に、始めるとどのネットワークをどこにつなぐかを出します。照合は選択を含めてやり直し、その所見（`connect-*`、`outside-*`。実行が実時間を保つという注記など）が、選択の下と「照合」のカードに出ます。どちらも同じ照合で、画面の選択（participant、シナリオ、速度、「止めた状態で始める」、ネットワーク）を、開始が送るとおりに全部含みます。実時間を保つ実行は、等速以外の速度と「止めた状態で始める」を断ります: 照合が始める前にそう言い（誤り `outside-real-time`）、「開始」は押せないままです。
@@ -1069,11 +1069,13 @@ sections:
 
 | プロパティ | 内容 |
 |---|---|
-| `client` | クライアントのライブラリの `GuiClient`（[gui/client/README.md](../../gui/client/README.ja.md)） |
+| `front` | クライアントのライブラリの高水準 `Front`（`status`、`clock`、`controls`、`variable()`、`timeline()` 等。[gui/client/README.md](../../gui/client/README.ja.md)） |
+| `client` | クライアントのライブラリの低水準 `GuiClient`（[docs/ja/gui-client-low-level.md](gui-client-low-level.md)） |
 | `options` | 項目の `options`（プレーンなオブジェクト） |
 | `variables` | 項目の `variables`（`[{peer, name}]`） |
 
-- `client` は、パネルが自分で import しなくても使えます。値は `client.variables.watch(...)`、書き込みは `client.variables.write(...)` を使います。
+- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps } from '@vehicle-sil/gui-client'` で `{ client, front, options, variables }` に型を付けられます。
+- パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を使えます。
 - 要素がページから外れたら（画面を移動した、セクションを畳んだ、絞り込みで隠れた）、`disconnectedCallback` で watch を `close()` します。
 - モジュールを読み込めない、`panel:` の名前の要素が定義されていない、要素を作れないときは、その場所に理由を表示します（ほかのコンポーネントは描きます）。
 - 別の設定ファイルの同じ名前のパネルを前に読み込んでいると、このファイルのモジュールは定義に失敗し、前の定義で描きます。そのときも、その場所に通知を表示します（ページを読み込み直すと、このファイルのモジュールで描きます）。
@@ -1292,11 +1294,11 @@ headers: {
 - 応答がなかった書き込みを、自動で送り直すことはしません。
 - 変数の時系列のグラフには、`{ history: 600 }` で作ります。`history()` が点（`sampleMs`、`value`）を古い順に返すので、好きな描画のコードで描きます。点はライブラリが持ちます。上限は [docs/ja/gui-client-low-level.md](gui-client-low-level.md#履歴) の「履歴」にあります。走っている間の値をグラフにする部品はありません。`<vsil-timeline>` が見せるのは、実行の後の、シナリオの値です。
 - コンポーネントが多い画面では、`{ visible: false }` で作って `setVisible()` を呼ぶと、見えているコンポーネントだけが値を受信します。
-- 部品 `<vsil-slider>`、`<vsil-value>`、`<vsil-write>` が、よく使うコンポーネントをまかない、この API の上に作ってあります（動く見本は `gui/client/src/elements/variable-parts.ts`）。部品にないもの（スイッチ、数値の欄、選択肢）には `bind` を使います。サンプルの画面のコンポーネント（Angular）も、この API を signal に変換して使っています（「[コンポーネントを追加する](#コンポーネントを追加する)」）。
+- 部品 `<vsil-value>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>` が、よく使うコンポーネントをまかない、この API の上に作ってあります（動く見本は `gui/client/src/elements/variable-parts.ts`）。部品にない独自コンポーネント（ライブグラフや複数変数を扱う部品など）には `bind` を使います。サンプルの画面のコンポーネント（Angular）も、この API を signal に変換して使っています（「[コンポーネントを追加する](#コンポーネントを追加する)」）。
 
 ### 部品のスタイリングと書き込みイベントの購読
 
-`<vsil-slider>` と `<vsil-write>` は、バブリング・composed のカスタムイベント（`vsil-write-queued` と `vsil-write-result`）を発火し、`data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を更新します。部品を書き換えずに書き込み結果のログ記録・トースト表示・保留中や失敗時の装飾を行えます。
+`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>` は、バブリング・composed のカスタムイベント（`vsil-write-queued` と `vsil-write-result`）を発火し、`data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を更新します。部品を書き換えずに書き込み結果のログ記録・トースト表示・保留中や失敗時の装飾を行えます。
 
 ```js
 // 部品に直接、または親コンテナで購読できる（両イベントともバブリング・composed）。
@@ -1355,10 +1357,10 @@ panel.addEventListener('vsil-write-result', (event) => {
 |---|---|
 | GUI サーバーが配る画面（`--web`、カスタムパネル） | サーバーの `timeline/vehicle-sil-timeline.js`（画面のファイルと同じく、トークンなしで配ります） |
 | ビルド済みのツール | `client/vehicle-sil-timeline.js`。型は `client/vehicle-sil-timeline.d.ts` |
-| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。要素を定義し、何も export しません） |
+| クライアントのライブラリの npm パッケージ | `import '@vehicle-sil/gui-client/timeline'`（型つきの ES モジュール。DOM がある環境で `<vehicle-sil-timeline>` を定義し、ヘッドレス解析関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES` と要素・イベント・モデル型を export します） |
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
-- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）です。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が、`client.timelineUrl` に合わせて要素の `src` と `hidden` を設定し、ほかの属性は自分で決められます。
+- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timelineUrl` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
 - 要素は、インラインのスタイルを許さない CSP（`style-src 'self'`。GUI サーバーのものはこれより緩い）の下でも動きます。CSS は `<style>` の要素ではなく、組み立てたスタイルシート（constructable stylesheet）で入れます。
@@ -1379,7 +1381,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | | `data` | オブジェクトか文字列 | `null` | ファイルそのもの（読み取った JSON か、その文字列）。`null` でない間は、`src` の代わりにこれを出します |
 | | `token` | 文字列 | タブにある GUI のトークン | `src` と一緒に送るトークン。ページのマークアップに出ないように、プロパティだけです |
 | | `headers` | オブジェクト | `null` | `src` と一緒に送る、ほかのリクエストヘッダー（値は文字列）。自分のサーバーの後ろにあるファイル用 |
-| `lang` | `lang` | `en`、`ja`、または `messages` の言語 | ブラウザーの言語、なければ `en` | 文の言語 |
+| `lang` | `lang` | `'en'`、`'ja'`、または `messages` の言語 | ブラウザーの言語、なければ `'en'` | 文の言語（属性と JS プロパティの両方に対応） |
 | | `messages` | オブジェクト | `null` | 足す・変える文: `{ <言語>: { <キー>: <文か関数> } }`。キーは `VehicleSilTimeline.MESSAGES.en` のもの（スクリプトを読むと `globalThis` にあります。元は `gui/timeline/src/messages.ts`）。ここの言語は `lang` に書けます。ない文は英語で出します |
 | `cursor` | `cursor` | 数（ms） | なし | カーソルの時刻 |
 | `step` | `step` | 数 | なし | 選んだ手順（その `index`）。図と表で印を付け、そこを出します |
@@ -1387,7 +1389,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | `variables` | `variables` | コンマか空白で区切った名前。文字列の配列 | 全部 | 描くレーンとその順: 変数の名前か、`*` で終わる頭の部分。ないときは、シナリオの入力が先、その後にほかのもの |
 | | `labels` | オブジェクト | `null` | 変数の名前ごとのラベル。レーンの名前の上に出します |
 | `hide` | `hide` | 空白（かコンマ）で区切った語 | なし | 出さない部分: `header`、`summary`、`toolbar`、`help`、`steps`（手順のレーン）、`events`（ECU イベント帯と表）、`can`（CAN フレーム表）、`readout`、`legend`、`tables` |
-| `compact` | `compact` | 真偽（属性があれば真） | 偽 | 狭い所向け: レーンの見出しを狭く、数のレーンを低く、文字を小さく |
+| `compact` | `compact` | 真偽（属性があれば真。`compact="false"` は無効化して属性を除去） | 偽 | 狭い所向け: レーンの見出しを狭く、数のレーンを低く、文字を小さく |
 | `theme` | `theme` | `light`、`dark`、`auto` | `auto` | 色。`auto` は、要素を置いたページの `color-scheme` に従います。`light dark`（サンプルの画面と時間の軸のページの宣言）ならブラウザーの明るい・暗いの設定に、ページが宣言していなければ明るい色になります |
 
 `cursor`、`step`、`from`、`to` のゲッターは、いま出しているもの（利用者が動かした後も）を返します。メソッドは `reload()`（`src` を読み直す）、`jumpToFailure(options?)`（失敗時刻へ移動してカーソルを固定・失敗手順を選択。拡大中は既定でズーム幅を維持、`leadMs` / `trailMs` 指定時は `from`/`to` を固定せず失敗前後のウィンドウを表示）、`focusStep(index, options?)`（1 始まりの手順番号にフォーカスしてカーソルを固定。`{ preserveZoom: true }` で表示範囲を維持）、`resetView()`（実行の全体を表示）、`pan(fraction)`（現在の表示幅の割合で横移動）、`zoomOut()`（中央基準で縮小）、`pinCursor(atMs)`（`atMs` にカーソルをクランプ固定し、表示範囲外なら移動して `cursorchange` を発火）、`unpinCursor()`（カーソル固定と `Δt` 基準を解除）です。`variables` を設定している間、要素内の participant チェックボックスは自動で隠れ、呼び出し側のフィルタと競合しません。
@@ -1644,11 +1646,13 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 |---|---|
 | [external-api.md](external-api.md) | 外部 API の仕様、OpenAPI・JSON Schema、マニュアル、実行可能なサンプルへのタグ固定の入口 |
 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) | 画面のテンプレートから、変数を 1 つ表示する画面を作る手順 |
-| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、12 部品、5 フレームワーク） |
+| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、16 部品、5 フレームワーク） |
 | [gui-client-low-level.md](gui-client-low-level.md) | 低水準 `createClient()` API、公開エクスポート全一覧、`variables.bind()`、ライフサイクル |
 | [gui/protocol/README.md](../../gui/protocol/README.ja.md) | サーバーの HTTP と WebSocket の API |
 | [gui/web/README.md](../../gui/web/README.ja.md) | サンプルの画面の開発 |
 | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |
 | [simulation-run.md](simulation-run.md) | ランチャーの `run` と用語 |
+| [simulation-connect.md](simulation-connect.md) | バスを外につなぐ（`--connect`、`connections`） |
+| [timeline.md](timeline.md) | 時間の軸で実行を記録する（`--timeline`）とファイル形式 |
 | [control-api.md](control-api.md) | ECU の変数と Control API |
 | [scenario.md](scenario.md) | シナリオのファイルの書き方 |

@@ -77,6 +77,10 @@ struct RecordedVariablesCheck
 [[nodiscard]] std::vector<bool> sample_every_step_participants(const config::CheckReport& check,
                                                                std::span<const RecordedVariable> recorded);
 
+/// Dynamic-scenarios overload (`allow_scenarios: true`): true for every enabled, described,
+/// virtual-time participant whose --describe declares `ecu_executable::kFeatureSampleEveryStep`.
+[[nodiscard]] std::vector<bool> sample_every_step_all_participants(const config::CheckReport& check);
+
 /// What the check says about the samples `scenario` judges with (Finding::file is not set):
 /// - "scenario-samples-unsupported" (warning) for each participant whose values the scenario reads
 ///   and whose --describe does not say that it takes --sample-every-step. Only for a participant

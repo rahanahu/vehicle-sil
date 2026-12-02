@@ -114,6 +114,11 @@ void Serve::command(const ServeCommand& line)
         static_cast<void>(runtime_->stop_run(line.run.value_or(""), mode, "stdin", command.id));
         return;
     }
+    if (*command.name == "run_scenario" && line.dynamic_scenario)
+    {
+        static_cast<void>(runtime_->send_dynamic_scenario(line.run.value_or(""), *line.dynamic_scenario, "stdin"));
+        return;
+    }
     static_cast<void>(runtime_->send_time_command(line.run.value_or(""), command, "stdin"));
 }
 

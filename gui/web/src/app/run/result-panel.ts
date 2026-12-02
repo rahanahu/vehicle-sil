@@ -6,6 +6,8 @@ import {
   RunResult,
   ScenarioCallFrame,
   ScenarioStep,
+  formatParamValue,
+  normalizeProvenance,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
 import { FindingsList } from '../widgets/findings-list';
@@ -20,7 +22,6 @@ import {
   simulationLabel,
   speedLabel,
 } from './labels';
-import { formatParamValue, normalizeProvenance } from './scenario-param-model';
 import { formatCallFrame } from './scenario-panel';
 
 /** 実行の結果: 結果と、どう終わったか、時間の進み方、シナリオ出典・パラメータ、理由（所見）。 */

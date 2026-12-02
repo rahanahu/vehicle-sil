@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/launch/command_input.hpp"
 
+#include "vehicle_sil/config/detail/yaml_reader.hpp"
 #include "vehicle_sil/config/detail/yaml_tree.hpp"
 
 #include "vehicle_sil/config/config.hpp"
@@ -8,10 +9,12 @@
 
 #include <algorithm>
 #include <charconv>
+#include <map>
 #include <span>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace vehicle_sil::launch {
 
@@ -32,10 +35,13 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
         static constexpr std::string_view kStep[] = {"command", "id", "ms"};
         static constexpr std::string_view kRunUntil[] = {"command", "id", "at_ms"};
         static constexpr std::string_view kSpeed[] = {"command", "id", "value"};
+        static constexpr std::string_view kRunScenario[] = {"command", "id",     "scenario",   "yaml",
+                                                            "case",    "params", "cli_params", "files_beside"};
         if (name == "stop" || name == "pause" || name == "resume") return kPlain;
         if (name == "step") return kStep;
         if (name == "run_until") return kRunUntil;
         if (name == "speed") return kSpeed;
+        if (name == "run_scenario") return kRunScenario;
         return {};
     }
     static constexpr std::string_view kRun[] = {"command", "id", "request", "intent", "timeline"};
@@ -46,6 +52,8 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
     static constexpr std::string_view kStep[] = {"command", "id", "run", "ms"};
     static constexpr std::string_view kRunUntil[] = {"command", "id", "run", "at_ms"};
     static constexpr std::string_view kSpeed[] = {"command", "id", "run", "value"};
+    static constexpr std::string_view kRunScenario[] = {"command", "id",   "run",    "scenario",    "yaml",
+                                                        "case",    "params", "cli_params", "files_beside"};
     if (name == "run") return kRun;
     if (name == "prepare") return kPrepare;
     if (name == "status") return kStatus;
@@ -54,8 +62,77 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
     if (name == "step") return kStep;
     if (name == "run_until") return kRunUntil;
     if (name == "speed") return kSpeed;
+    if (name == "run_scenario") return kRunScenario;
     return {};
 }
+
+class CommandParamsReader final : public config::detail::YamlReader
+{
+public:
+    CommandParamsReader(const config::detail::YamlDocument& doc, std::vector<config::Finding>& findings) :
+      YamlReader(doc, findings)
+    {
+    }
+
+    std::vector<config::ParamValue> read_typed_params(ryml::id_type node)
+    {
+        std::vector<config::ParamValue> out = read_params(node, "run_scenario: ", config::ParamSource::CommandLine);
+        for (config::ParamValue& p : out)
+        {
+            p.line = 0;
+        }
+        return out;
+    }
+
+    std::vector<config::ParamValue> read_cli_params(ryml::id_type node)
+    {
+        std::vector<config::ParamValue> out;
+        if (!tree().is_map(node))
+        {
+            error("value", doc().line(node),
+                  "run_scenario: cli_params must be a mapping of parameter names to string values, not " +
+                      shown_value(node));
+            return out;
+        }
+        std::map<std::string, std::size_t> seen;
+        for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+        {
+            config::ParamValue param;
+            param.name = config::detail::to_string(tree().key(child));
+            param.source = config::ParamSource::CommandLine;
+            param.line = 0;
+            param.from_cli = true;
+            if (!first_occurrence(seen, param.name, child, "run_scenario: cli_params: "))
+            {
+                continue;
+            }
+            if (!config::is_param_name(param.name))
+            {
+                error("value", doc().line(child),
+                      "run_scenario: cli_params: '" + param.name +
+                          "' cannot be a parameter's name: use letters, digits and _ (not a digit first)");
+                continue;
+            }
+            if (!is_scalar(child) || is_null(child) || !tree().is_val_quoted(child))
+            {
+                error("value", doc().line(child),
+                      "run_scenario: cli_params: " + param.name + " must be a string, not " + shown_value(child));
+                continue;
+            }
+            param.text = config::detail::to_string(tree().val(child));
+            param.quoted = false;
+            if (param.text.find("${") != std::string::npos)
+            {
+                error("value", doc().line(child),
+                      "run_scenario: cli_params: " + param.name +
+                          " cannot use another parameter (${...}): write the value out");
+                continue;
+            }
+            out.push_back(std::move(param));
+        }
+        return out;
+    }
+};
 
 std::string quoted_key_list(std::span<const std::string_view> keys)
 {
@@ -177,7 +254,8 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
             // The name as far as it is worth showing.
             const std::string shown = out.name->size() > 64 ? out.name->substr(0, 64) + "..." : *out.name;
             out.message = "unknown command '" + shown + "': the commands are " +
-                          (!single_run ? "run, prepare, status, " : "") + "stop, pause, resume, step, run_until and speed";
+                          (!single_run ? "run, prepare, status, " : "") +
+                          "stop, pause, resume, step, run_until, speed and run_scenario";
             out.reason = runner::reason::kUnknownCommand;
             return serve;
         }
@@ -332,6 +410,81 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
                 out.reason = runner::reason::kInvalidArgument;
                 return serve;
             }
+        }
+        else if (*out.name == "run_scenario")
+        {
+            runner::DynamicScenarioRequest req;
+            req.command_id = out.id;
+            bool scenario_given = false;
+            bool yaml_given = false;
+            bool case_given = false;
+            bool files_beside_given = false;
+            if (!text("scenario", req.scenario, scenario_given))
+            {
+                out.message = "run_scenario: \"scenario\" must be a non-empty file path string";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            if (!text("yaml", req.yaml, yaml_given))
+            {
+                out.message = "run_scenario: \"yaml\" must be a non-empty YAML string";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            if (scenario_given && yaml_given)
+            {
+                out.message = "run_scenario: cannot give both \"scenario\" and \"yaml\"; choose one";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            if (!scenario_given && !yaml_given)
+            {
+                out.message = "run_scenario: requires either \"scenario\" (file path) or \"yaml\" (inline YAML)";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            if (!text("case", req.scenario_case, case_given))
+            {
+                out.message = "run_scenario: \"case\" must be a non-empty case name string; leave it out for none";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            if (!text("files_beside", req.files_beside, files_beside_given))
+            {
+                out.message =
+                    "run_scenario: \"files_beside\" must be a non-empty directory path string; leave it out for none";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            std::vector<config::Finding> param_findings;
+            CommandParamsReader reader(doc, param_findings);
+            std::vector<config::ParamValue> typed_params;
+            std::vector<config::ParamValue> cli_params;
+            if (const auto p_node = tree.find_child(root, ryml::csubstr("params", 6)); p_node != ryml::NONE)
+            {
+                typed_params = reader.read_typed_params(p_node);
+            }
+            if (const auto cp_node = tree.find_child(root, ryml::csubstr("cli_params", 10)); cp_node != ryml::NONE)
+            {
+                cli_params = reader.read_cli_params(cp_node);
+            }
+            if (!param_findings.empty())
+            {
+                out.message = param_findings.front().message;
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
+            // cli_params win over params regardless of key order.
+            req.params = std::move(cli_params);
+            for (config::ParamValue& p : typed_params)
+            {
+                if (std::none_of(req.params.begin(), req.params.end(),
+                                 [&](const config::ParamValue& existing) { return existing.name == p.name; }))
+                {
+                    req.params.push_back(std::move(p));
+                }
+            }
+            serve.dynamic_scenario = std::move(req);
         }
     }
     catch (const config::detail::YamlSyntaxError&)

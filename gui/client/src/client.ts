@@ -41,6 +41,7 @@ import {
 import { ClientRun, RunControl } from './run';
 import { ClientSession, SessionFeed } from './session';
 import { ANSWER_TIMEOUT_MS, ClientTime, TimeControl } from './time';
+import { parseServerUrl } from './token';
 import { webSocketUrl } from './urls';
 import { VariableBinder } from './variable-binding';
 import {
@@ -266,6 +267,20 @@ const CLIENT_OPTION_FIELDS = new Set([
   'onError',
 ]);
 
+const TOKEN_CONFLICT_MESSAGE = 'options.baseUrl contains a #token= that differs from options.token';
+
+function resolveTokenValue(
+  provided: string | null | undefined,
+  urlToken: string | null,
+): string | null {
+  if (urlToken === null) return provided ?? null;
+  if (provided === undefined || provided === null) return urlToken;
+  if (provided !== urlToken) {
+    throw new ActionError('invalid-argument', TOKEN_CONFLICT_MESSAGE, 'refused');
+  }
+  return provided;
+}
+
 /** Validates ClientOptions / ConnectOptions at runtime, rejecting unknown (e.g. legacy snake_case) fields. */
 export function validateClientOptions(options: unknown): asserts options is ClientOptions {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
@@ -288,14 +303,26 @@ export function validateClientOptions(options: unknown): asserts options is Clie
       'refused',
     );
   }
+  let parsedBaseUrl: URL;
   try {
-    new URL(baseUrl);
+    parsedBaseUrl = new URL(baseUrl);
   } catch {
+    const safeUrl = baseUrl.split('#', 1)[0];
     throw new ActionError(
       'invalid-argument',
-      `options.baseUrl '${baseUrl}' is not a valid absolute URL`,
+      `options.baseUrl '${safeUrl}' is not a valid absolute URL`,
       'refused',
     );
+  }
+  const urlToken =
+    parsedBaseUrl.hash || baseUrl.includes('#') ? parseServerUrl(baseUrl).token : null;
+  const rawToken = candidate['token'] as ClientOptions['token'];
+  if (urlToken !== null) {
+    if (typeof rawToken === 'function') {
+      resolveTokenValue(rawToken(), urlToken);
+    } else if (rawToken !== undefined && rawToken !== null) {
+      resolveTokenValue(rawToken as string, urlToken);
+    }
   }
   const answerTimeoutMs = candidate['answerTimeoutMs'];
   if (
@@ -343,12 +370,19 @@ export function validateClientOptions(options: unknown): asserts options is Clie
 /** createClient, and the parts the front door is built from. */
 export function buildClient(options: ClientOptions): ClientParts {
   validateClientOptions(options);
+  const parsed = new URL(options.baseUrl);
+  const { baseUrl, token: urlToken } =
+    parsed.hash || options.baseUrl.includes('#')
+      ? parseServerUrl(options.baseUrl)
+      : { baseUrl: options.baseUrl, token: null };
   const rawToken = options.token;
   const token: () => string | null =
-    typeof rawToken === 'function' ? rawToken : () => rawToken ?? null;
+    typeof rawToken === 'function'
+      ? () => resolveTokenValue(rawToken(), urlToken)
+      : () => resolveTokenValue(rawToken, urlToken);
   const onError = options.onError ?? reportToConsole;
-  const origin = options.origin ?? defaultOrigin(options.baseUrl);
-  const http = options.http ?? fetchTransport({ baseUrl: options.baseUrl, token, origin });
+  const origin = options.origin ?? defaultOrigin(baseUrl);
+  const http = options.http ?? fetchTransport({ baseUrl, token, origin });
   const app = new Writable<AppInfo | null>(null, Object.is, onError);
   const limits = new Writable<AppInfo['limits']>(DEFAULT_LIMITS, Object.is, onError);
   app.subscribe((info) => limits.set(info?.limits ?? DEFAULT_LIMITS));
@@ -358,7 +392,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   let variablesFeed: VariablesFeed | null = null;
   let canFeed: CanFeed | null = null;
   const connection = new Connection({
-    url: webSocketUrl(options.baseUrl, 'ws'),
+    url: webSocketUrl(baseUrl, 'ws'),
     socket: options.socket ?? webSocketFactory({ origin }),
     greeting: (): AuthMessage[] => [
       {

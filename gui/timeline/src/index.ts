@@ -1,6 +1,6 @@
 // Entry point of <vehicle-sil-timeline> (IIFE script vehicle-sil-timeline.js and ESM @vehicle-sil/gui-client/timeline).
-// Importing or loading this module publishes globalThis.VehicleSilTimeline and, when a DOM is present, defines the
-// <vehicle-sil-timeline> custom element. It exports nothing at runtime (only public types for TypeScript consumers).
+// Importing or loading this module publishes globalThis.VehicleSilTimeline, defines the <vehicle-sil-timeline>
+// custom element when a DOM is present, and exports headless timeline analysis APIs for ESM consumers.
 import { createTimelineElementClass } from './element.ts';
 import type { TimelineElementConstructor } from './element.ts';
 import {
@@ -53,6 +53,58 @@ import { readTimeline } from './reader.ts';
 import { FORMAT, KNOWN } from './types.ts';
 
 export type {
+  CanFrameFilterOptions,
+  EcuEventFilterOptions,
+  J1939Decoded,
+  ReadTimelineResult,
+  TimelineBandSlice,
+  TimelineCallStackFrame,
+  TimelineCanFrame,
+  TimelineComparedMark,
+  TimelineConditionMark,
+  TimelineDiscreteBandSlice,
+  TimelineDocument,
+  TimelineDocumentCanFrame,
+  TimelineDocumentComparison,
+  TimelineDocumentEcuEvent,
+  TimelineDocumentFailed,
+  TimelineDocumentFailedCompared,
+  TimelineDocumentFailedCondition,
+  TimelineDocumentFailedWrite,
+  TimelineDocumentLimits,
+  TimelineDocumentSeries,
+  TimelineDocumentVariable,
+  TimelineDocumentWatch,
+  TimelineDocumentWatchCondition,
+  TimelineDroppedCan,
+  TimelineDroppedEvents,
+  TimelineDroppedSeries,
+  TimelineEcuEvent,
+  TimelineEcuEventGroup,
+  TimelineEcuEventSeverity,
+  TimelineEnumItem,
+  TimelineFailure,
+  TimelineFailureCompared,
+  TimelineFailureCondition,
+  TimelineFailureWrite,
+  TimelineFinding,
+  TimelineIndexedLine,
+  TimelineLine,
+  TimelineModel,
+  TimelineNumericBandSlice,
+  TimelineParam,
+  TimelineResolvedComparison,
+  TimelineScalarValue,
+  TimelineScenario,
+  TimelineSeries,
+  TimelineSeriesGap,
+  TimelineStep,
+  TimelineValueAtResult,
+  TimelineVariable,
+  TimelineVariableMark,
+  TimelineView,
+  TimelineWatchBand,
+  TimelineWriteMark,
   VehicleSilTimelineAttributes,
   VehicleSilTimelineComparison,
   VehicleSilTimelineContract,
@@ -142,4 +194,13 @@ if (typeof document !== 'undefined' && typeof customElements !== 'undefined') {
   }
 }
 
-export {};
+export {
+  readTimeline,
+  buildModel,
+  modelMetadata,
+  valueAt,
+  decodeJ1939Id,
+  filterCanFrames,
+  filterEcuEvents,
+  MESSAGES as TIMELINE_MESSAGES,
+};

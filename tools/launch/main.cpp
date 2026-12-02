@@ -688,7 +688,14 @@ void start_reading_commands()
         // Never null: the reader starts from the phase observer of these controls, which are set
         // before the run begins.
         runner::RunControls* controls = shared().controls;
-        launch::CommandInput input([controls](const runner::Command& command) {
+        launch::CommandInput input(launch::CommandInput::SingleRun{}, [controls](const launch::ServeCommand& line) {
+            const runner::Command& command = line.command;
+            if (command.accepted && command.name == "run_scenario" && line.dynamic_scenario)
+            {
+                static_cast<void>(controls->submit_dynamic_scenario(*line.dynamic_scenario, "stdin"));
+                write_stdin_notes(false);
+                return;
+            }
             if (command.is_time() || command.is_stop())
             {
                 static_cast<void>(command.is_stop()
@@ -860,7 +867,8 @@ int run(const cli::Args& args, std::string& active_control_metrics, std::optiona
             }
         };
         shared().controls = new runner::RunControls(g_stops, request.intent.start_paused, std::move(observers),
-                                                    request.intent.scenario.has_value());
+                                                    request.intent.scenario.has_value(),
+                                                    request.intent.allow_scenarios);
         // The state names the first stop request as the result does.
         shared().controls->set_stop_name(interrupt_name);
         // Without --control nothing can send a write: the state says so.

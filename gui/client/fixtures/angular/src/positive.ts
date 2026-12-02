@@ -2,13 +2,17 @@ import { CUSTOM_ELEMENTS_SCHEMA, Component, ElementRef, signal, viewChild } from
 import type { Front, Intent } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import type {
+  VsilNumberElement,
+  VsilSelectElement,
   VsilSliderElement,
+  VsilSwitchElement,
   VsilWriteElement,
   WriteOutcome,
   WriteQueuedInfo,
 } from '@vehicle-sil/gui-client/elements';
-import '@vehicle-sil/gui-client/timeline';
+import { buildModel, readTimeline, valueAt } from '@vehicle-sil/gui-client/timeline';
 import type {
+  TimelineDocument,
   VehicleSilTimelineElement,
   VehicleSilTimelineErrorDetail,
   VehicleSilTimelineLoadDetail,
@@ -25,11 +29,13 @@ import type {
       [intent]="intent"
       label-start="Run"
       [labelStop]="'Stop'"
+      file="bench.yaml"
     ></vsil-run-controls>
     <vsil-time-controls [client]="front" [stepMs]="25" speeds="0.5 1 max"></vsil-time-controls>
     <vsil-value
       [client]="front"
       [variable]="varName()"
+      [periodMs]="20"
       [noUnit]="noUnit()"
       on="ON"
       off="off"
@@ -38,9 +44,43 @@ import type {
       #sliderRef
       [client]="front"
       variable="Engine.e.throttle"
+      period-ms="20"
+      [step]="5"
+      [min]="0"
+      [max]="100"
       (vsil-write-queued)="onWriteQueued($event)"
       (vsil-write-result)="onWriteResult($event)"
     ></vsil-slider>
+    <vsil-number
+      #numberRef
+      [client]="front"
+      variable="Engine.e.rpm"
+      period-ms="20"
+      [step]="50"
+      [min]="0"
+      [max]="8000"
+      label="Apply"
+      (vsil-write-queued)="onWriteQueued($event)"
+      (vsil-write-result)="onWriteResult($event)"
+    ></vsil-number>
+    <vsil-select
+      #selectRef
+      [client]="front"
+      variable="Engine.e.mode"
+      period-ms="50"
+      (vsil-write-queued)="onWriteQueued($event)"
+      (vsil-write-result)="onWriteResult($event)"
+    ></vsil-select>
+    <vsil-switch
+      #switchRef
+      [client]="front"
+      variable="Engine.e.enabled"
+      period-ms="20"
+      on="ON"
+      off="OFF"
+      (vsil-write-queued)="onWriteQueued($event)"
+      (vsil-write-result)="onWriteResult($event)"
+    ></vsil-switch>
     <vsil-write
       #writeRef
       [client]="front"
@@ -53,14 +93,17 @@ import type {
     <vsil-write [client]="front" variable="Engine.e.throttle" [value]="0"></vsil-write>
     <vsil-connect [client]="front" network="CAN1" [file]="'bench.yaml'"></vsil-connect>
     <vsil-outside [client]="front"></vsil-outside>
-    <vsil-scenario-select [client]="front"></vsil-scenario-select>
-    <vsil-case-select [client]="front"></vsil-case-select>
+    <vsil-scenario-select [client]="front" file="bench.yaml"></vsil-scenario-select>
+    <vsil-variant-select [client]="front" file="bench.yaml"></vsil-variant-select>
+    <vsil-case-select [client]="front" file="bench.yaml"></vsil-case-select>
     <vsil-scenario-result [client]="front"></vsil-scenario-result>
     <vsil-timeline [client]="front"></vsil-timeline>
     <vehicle-sil-timeline
       #tlRef
       [compact]="true"
+      lang="ja"
       [variables]="vars()"
+      [data]="doc"
       theme="dark"
       (load)="onLoad($event)"
       (error)="onError($event)"
@@ -71,10 +114,21 @@ import type {
 export class AngularConsumerComponent {
   front: Front | null = null;
   intent: Intent = { speed: 'max' };
+  readonly doc: TimelineDocument = {
+    vehicle_sil_timeline: 2,
+    recorded_to_ms: 100,
+    scenario: null,
+    variables: [],
+    steps: [],
+    series: [],
+  };
   readonly varName = signal('Dash.d.speed');
   readonly noUnit = signal(true);
   readonly vars = signal<string[]>(['Body.*']);
   readonly sliderRef = viewChild<ElementRef<VsilSliderElement>>('sliderRef');
+  readonly numberRef = viewChild<ElementRef<VsilNumberElement>>('numberRef');
+  readonly selectRef = viewChild<ElementRef<VsilSelectElement>>('selectRef');
+  readonly switchRef = viewChild<ElementRef<VsilSwitchElement>>('switchRef');
   readonly writeRef = viewChild<ElementRef<VsilWriteElement>>('writeRef');
   readonly tlRef = viewChild<ElementRef<VehicleSilTimelineElement>>('tlRef');
 
@@ -111,8 +165,17 @@ export class AngularConsumerComponent {
   }
 
   syncElements(): void {
+    const read = readTimeline(this.doc);
+    if (read.timeline) {
+      const model = buildModel(read.timeline);
+      void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+    }
     const slider = this.sliderRef()?.nativeElement;
     if (slider) {
+      slider.step = 5;
+      slider.min = 0;
+      slider.max = 100;
+      slider.periodMs = 20;
       slider.addEventListener('vsil-write-queued', (e) => {
         const seq: number = e.detail.seq;
         // @ts-expect-error seq is number, not string
@@ -128,6 +191,36 @@ export class AngularConsumerComponent {
           const bad: number = e.detail.error.code;
           void bad;
         }
+      });
+    }
+    const num = this.numberRef()?.nativeElement;
+    if (num) {
+      num.step = 50;
+      num.min = 0;
+      num.max = 8000;
+      num.periodMs = 20;
+      num.label = 'Apply';
+      // @ts-expect-error periodMs rejects boolean
+      num.periodMs = true;
+    }
+    const sel = this.selectRef()?.nativeElement;
+    if (sel) {
+      sel.periodMs = 50;
+      sel.addEventListener('vsil-write-result', (e) => {
+        // @ts-expect-error appliedAtMs requires narrowing ok === true
+        const bad: number | null = e.detail.appliedAtMs;
+        void bad;
+      });
+    }
+    const sw = this.switchRef()?.nativeElement;
+    if (sw) {
+      sw.on = 'ON';
+      sw.off = 'OFF';
+      sw.periodMs = 20;
+      sw.addEventListener('vsil-write-queued', (e) => {
+        // @ts-expect-error seq is number, not string
+        const bad: string = e.detail.seq;
+        void bad;
       });
     }
     const write = this.writeRef()?.nativeElement;
@@ -148,8 +241,12 @@ export class AngularConsumerComponent {
     if (tl) {
       tl.variables = ['Body.*'];
       tl.compact = true;
+      tl.lang = 'ja';
+      tl.data = this.doc;
       // @ts-expect-error theme rejects unknown literal
       tl.theme = 'invalid-theme';
+      // @ts-expect-error lang requires string
+      tl.lang = 123;
     }
   }
 }

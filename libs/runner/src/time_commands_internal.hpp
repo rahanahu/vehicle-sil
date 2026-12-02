@@ -26,6 +26,15 @@ class RunSamples;
 
 namespace vehicle_sil::runner::detail {
 
+struct DynamicStateSnapshot
+{
+    bool detached = false;
+    bool holding = false;
+    std::string end{};
+    std::int64_t step_ms = 1;
+    std::optional<std::int64_t> current_sim_ms{};
+};
+
 struct TimeCommandsAccess
 {
     static void attach(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
@@ -40,6 +49,18 @@ struct TimeCommandsAccess
     static bool handover_from_scenario(TimeCommands& commands, SimulationController& controller,
                                        const StopRequests& stops, SimTime at, const std::atomic<bool>& quit,
                                        RunSamples& samples);
+    /// Reads state needed to validate and prepare a dynamic `run_scenario` request.
+    static DynamicStateSnapshot inspect_for_dynamic(const TimeCommands& commands);
+    /// Emits a refused command event under TimeCommands' mutex without mutating state.
+    static void record_refused_command(TimeCommands& commands, const Command& command, std::string_view source);
+    /// Atomically verifies `!detached`, emits `accepted_cmd`, sets `dynamic_scenario_running = true`,
+    /// publishes `state`, and invokes `on_accepted()` under TimeCommands' mutex. If `detached`,
+    /// emits a `kNotRunning` refusal, stores it in `out_refused`, and returns false.
+    static bool begin_dynamic_scenario(TimeCommands& commands, const Command& accepted_cmd, std::string_view source,
+                                       const std::function<void()>& on_accepted, Command& out_refused);
+    /// Invokes `on_result()` (e.g. emitting `scenario_result`), clears `dynamic_scenario_running`,
+    /// and publishes `state` under TimeCommands' mutex.
+    static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
 };
 
 struct RunControlsAccess

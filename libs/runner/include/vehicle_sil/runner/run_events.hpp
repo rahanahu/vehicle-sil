@@ -9,6 +9,7 @@
 
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
+#include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/process/process.hpp"
 
@@ -94,6 +95,19 @@ enum class ParticipantState
     Killed,        ///< the launcher ended it with the processes it started
 };
 
+/// Metadata emitted when a dynamic scenario (`run_scenario`) is accepted and started.
+struct DynamicScenarioStart
+{
+    std::optional<std::int64_t> command_id{};
+    std::uint64_t scenario_id = 0;
+    std::string file{};
+    std::string name{};
+    std::string case_name{};
+    std::size_t steps = 0;
+    std::vector<config::ParamValue> params{};
+    std::optional<std::int64_t> end_ms{};
+};
+
 /// What the parts of a run tell while it lasts (run_file(): RunLent::events, as the run sees it).
 ///
 /// Threads: every thread of the run calls it (run.cpp lists them: the main thread, the start
@@ -142,6 +156,15 @@ public:
                               std::optional<int> version) = 0;
     /// run --scenario: a step of the scenario began (StepStatus::Running) or was decided.
     virtual void scenario_step(const scenario::ScenarioStepRun& step) = 0;
+    /// Dynamic scenario accepted and queued (allow_scenarios: true).
+    virtual void dynamic_scenario_start(const DynamicScenarioStart& /*start*/) {}
+    /// Dynamic scenario step update (includes `scenario_id`).
+    virtual void dynamic_scenario_step(std::uint64_t /*scenario_id*/, const scenario::ScenarioStepRun& step)
+    {
+        scenario_step(step);
+    }
+    /// Dynamic scenario finished (passed, failed, or incomplete).
+    virtual void dynamic_scenario_result(std::uint64_t /*scenario_id*/, const scenario::ScenarioRun& /*result*/) {}
     /// One line of a participant's output (`source`: its name) or of the launcher
     /// ("vehicle_sil_launch"), as the text output shows it but without "[<source>] ". May be
     /// dropped on slow readers (alongside `can_batch`).
@@ -215,6 +238,12 @@ struct RunObservers
     /// or an earlier Force does not leave its connection open. Short, no wait, no call into the run
     /// or its controls.
     std::function<bool(int stops_before_close)> close_cut{};
+    /// Dynamic scenario preparation callback (wired by run_file() when `allow_scenarios` is true):
+    /// resolves paths, reads files, parses/checks the scenario against the checked catalog with
+    /// `ScenarioContext::dynamic = true`, and validates virtual-time bounds.
+    std::function<PreparedDynamicScenario(const DynamicScenarioRequest& request, std::int64_t step_ms,
+                                          std::optional<std::int64_t> current_sim_ms)>
+        prepare_dynamic_scenario{};
 };
 
 } // namespace vehicle_sil::runner

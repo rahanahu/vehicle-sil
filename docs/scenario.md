@@ -11,6 +11,7 @@ This is the reference for the scenario file format and for the rules that apply 
 | The values that conditions see | [Values that conditions see](#values-that-conditions-see) |
 | The ECU step in which a write is applied | [Writes](#writes) |
 | Waveform types and keys | [Waveforms (`wave`)](#waveforms-wave) |
+| Overlaying a dither (`dither`) | [Overlaying a dither (`dither`)](#overlaying-a-dither-dither) |
 | `expect` beside `ramp` and `wave` | [Checking values during a ramp or wave](#checking-values-during-a-ramp-or-wave) |
 | Using one scenario for several variants, requests or configurations | [Reusing a scenario](#reusing-a-scenario) |
 | Parameters, variants and skipped steps | [Variants and parameters](#variants-and-parameters) |
@@ -33,7 +34,7 @@ This holds when:
 - the ECUs themselves do not depend on real time or random numbers, and send their values within their steps (otherwise the run gets the warning `control-link-late-values`). What a participant outside the time synchronization does (an ECU without a time step, a `describe: false` participant, or one that is not in the configuration) can change the result. Of these, the launcher knows only the ECUs without a time step (the note `unsynchronized-time-changed`);
 - the build is the same: the integer rounding of `sine`, `chirp` and `lag` can differ by 1 between operating systems and compilers (see [How values are computed](#how-values-are-computed)).
 
-The controller's time step (`time_step_ms`), an `incomplete` run and a run that ended at `stop_at_ms` have their own exceptions: see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline).
+The controller's time step (`time_step_ms`), an `incomplete` run and a run that ended at `stop_at_ms` have their own exceptions: see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md).
 
 A scenario can use the variables that an ECU built with `ecu_main` declares, and `ecu.connected`, which every ECU has (see "Exposing variables (`--registry-uri`)" in [ecu-executable.md](ecu-executable.md#exposing-variables---registry-uri)). `participants[].variables` in the output of `vehicle_sil_launch check --json` lists their names. Runtime-added `peer.*` and `j1939.<net>.*` monitoring variables are available only through the Control API and the browser GUI (they are not included in `--describe` and can neither be read nor written in scenarios; see "Peers and variable information (`peers()`, `watch()`)" in [control-api.md](control-api.md#peers-and-variable-information-peers-watch)). Scenarios do not use gRPC, so they also work in a build without the Control Server.
 
@@ -220,7 +221,7 @@ The kind of declaration decides which variables a scenario can write.
 | Kind of variable | Write | Read (conditions) |
 |---|---|---|
 | Input | Can be written with `set`, `ramp` and `wave`. | Yes. |
-| Parameter | Can be written only with a `set` at time 0 (applied before the first simulation step). | Yes. |
+| Parameter | Can be written only with a `set` at time 0 (applied before the first simulation step); rejected at check time in dynamic scenarios (`run_scenario`, since step 0 has already passed). | Yes. |
 | Output | Cannot be written. | Yes. |
 
 Values of `set`, `ramp` and `wave` must be within the variable's range (`min`, `max`). `ramp` works only on integer and real variables (integer values are rounded). Each waveform of `wave` works on certain types only.
@@ -280,7 +281,7 @@ The JSON Schema is [schema/scenario.schema.json](../schema/scenario.schema.json)
 
 ## Timing
 
-The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`. Before the first step, the "end of the previous step" is 0.
+The time T of a step is `at_ms`, or the end of the previous step plus `after_ms`. Before the first step, the "end of the previous step" is 0. For a dynamic scenario launched via `run_scenario` on an `--allow-scenarios` run, relative input times in the scenario (`at_ms`, `end_ms`, and `dither` phase) are anchored relative to the scenario's dynamic start virtual time `start_ms` (the next common step boundary at or after `P + time_step_ms` after the guarded controller step `P`, aligned to the LCM of `time_step_ms` and the step periods of participants used by non-skipped steps or `inputs`); reported output timestamps (`start_ms`, `over_at_ms`, and `steps[].start_ms` / `steps[].at_ms` / `steps[].end_ms`) are absolute virtual times (`over_at_ms` is `null` if it failed before beginning and `>= start_ms` once begun).
 
 | Step | Ends at | Known before the run |
 |---|---|---|
@@ -388,12 +389,12 @@ A `set` is a write stamped with time T. Each ECU applies it at the start of its 
 | One `set` with several variables of the same participant | They are applied together in the same ECU step. |
 | When `ramp` writes | For each variable, at T, T + step, T + 2 steps, … (in steps of that ECU), it writes the value on the line from `from` to `to`. At T + `over_ms`, it writes `to`. |
 | Start value of `ramp` (without `from`) | The last value the scenario wrote to that variable. |
-| Start value of a variable the scenario has not written yet | The value of the latest sample. Which sample it is, and whether there is one yet, depends on the controller's time step, because a write at T is sent in a time step before T (see "End of the record (`recorded_to_ms`)" in [simulation-run.md](simulation-run.md#end-of-the-record-recorded_to_ms)). For a result that does not depend on the time step, write `from`. |
+| Start value of a variable the scenario has not written yet | The value of the latest sample. Which sample it is, and whether there is one yet, depends on the controller's time step, because a write at T is sent in a time step before T (see "End of the record (`recorded_to_ms`)" in [timeline.md](timeline.md#end-of-the-record-recorded_to_ms)). For a result that does not depend on the time step, write `from`. |
 | Neither a written value nor a sample | The step fails (write `from`). |
 | Another writer (such as the ECU itself) changed the value after the scenario wrote it | The start value does not change. |
 | When the result of a write is checked | At the controller step after the ECU step that applies it. |
 | A write that was not applied (the ECU's setter rejected it, the target is not connected, and so on) | The step fails. |
-| One `set` with several variables, and the ECU's setter rejects one of them | The step fails. **The variables before the rejected one in that `set` are already written and stay written.** The rejected one and the ones after it are not written. The message names them, and the timeline file marks each write (see "File format" in [simulation-run.md](simulation-run.md#file-format)). |
+| One `set` with several variables, and the ECU's setter rejects one of them | The step fails. **The variables before the rejected one in that `set` are already written and stay written.** The rejected one and the ones after it are not written. The message names them, and the timeline file marks each write (see "File format" in [timeline.md](timeline.md#file-format)). |
 | A write of a `dither` while no motion runs | A write that belongs to no step is made once per ECU step (see [Overlaying a dither](#overlaying-a-dither-dither)). Writes for the same time and the same participant are combined into one write. If it is refused, the first step whose result is not yet decided fails (`scenario-write`). As with one `set`, the inputs of that participant before the rejected one are already written. |
 
 A write is never too late for the ECU step at its time. The launcher holds each controller step with the time gate, and lets time advance only after it has handed the ECUs every write up to the next time step. It hands over the writes for time 0 while all participants wait before the first simulation step.
@@ -1147,7 +1148,7 @@ How the check judges a `dither`:
 
 ## Output
 
-With `--timeline <file>`, `run --scenario` also writes the values that the scenario wrote and saw to a JSON file, in virtual-time order: the interval each step watched, the values at a failure, and the value series (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)).
+With `--timeline <file>`, `run --scenario` also writes the values that the scenario wrote and saw to a JSON file, in virtual-time order: the interval each step watched, the values at a failure, and the value series (see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md)).
 
 ### Values that carry the result
 
@@ -1220,12 +1221,12 @@ Keys about the `dither`s:
 | Key | Meaning |
 |---|---|
 | `inputs[]` | For each input declared in `inputs`: `variable`, `line` (the line of that input) and `dither` (`shape` and `text`, written as the same keys of `lines[]` below). Declarations that the variant does not use are left out. |
-| `lines[]` | The list of what the text places on the inputs (the same rows as the human-readable list: only inputs on which a `dither` is placed or removed). Keys with the same names as in `lines[]` of the `--timeline` file have the same meaning and are written the same way (see "Input lines" in [simulation-run.md](simulation-run.md#input-lines-lines), which records what happened in the run): `variable`, `kind` (`dither`, `set`, `ramp`, `wave`), `line`, `step` (the step's `index`; null for an `inputs` declaration), `from_ms`, `to_ms`, `shape` (null for `set` and `none`) and `text` (with the variable). There is no `base` or `base_source`, because they are not known until the run. The keys that only the check has are `time_source` and `after_line`. |
+| `lines[]` | The list of what the text places on the inputs (the same rows as the human-readable list: only inputs on which a `dither` is placed or removed). Keys with the same names as in `lines[]` of the `--timeline` file have the same meaning and are written the same way (see "Input lines" in [timeline.md](timeline.md#input-lines-lines), which records what happened in the run): `variable`, `kind` (`dither`, `set`, `ramp`, `wave`), `line`, `step` (the step's `index`; null for an `inputs` declaration), `from_ms`, `to_ms`, `shape` (null for `set` and `none`) and `text` (with the variable). There is no `base` or `base_source`, because they are not known until the run. The keys that only the check has are `time_source` and `after_line`. |
 | `lines[].time_source` | Where `from_ms` and `to_ms` come from, and whether the text gives them. `text`: the times of the text (`to_ms` is null only for a `dither` without an end, as in the timeline). `after_wait`: after a wait step, so not known before the run (both are null, and `after_line` is the line of that wait step). `first_write`: a dither declared in `inputs`, applied from the first write to that input (`from_ms` is null). |
 
 ### The `scenario` of `run --json`
 
-`scenario` is at the top level (only with `--scenario`).
+`scenario` is at the top level (only with `--scenario`). With `--allow-scenarios`, dynamic scenario results appear instead in top-level `scenarios[]` (array of `{ "scenario_id", "scenario" }`, where each `scenario` matches this shape with `"start_ms"` right after `"status"` and `"file": "<inline>"` for inline `yaml`).
 
 | Key | Meaning |
 |---|---|
@@ -1380,7 +1381,7 @@ A rejected write:
 Pausing, stepping and changing the speed do not change the result of the scenario, whoever does it (a client or stdin) and whenever:
 
 - The scenario writes and checks by virtual time alone. A pause, a step, a `run_until` or another speed changes where virtual time stands still and how fast it goes, not what happens at a virtual time. The steps of the result (status, times, messages) and the timeline file (`--timeline`) are the same, byte for byte, as in a run that nobody touched. The CTest test `launch_run.scenario_time_commands_same` checks this.
-- This holds for a run in which every participant is in the time synchronization. A run that is connected outside the simulation follows `--time-policy` instead (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)): by default these calls are rejected with the reason `outside-real-time`. In a run with a participant that runs in real time (one without a step), the calls are accepted and the run ends with the note `unsynchronized-time-changed`: that participant went on while the others stood still, so the result is not promised to be the same.
+- This holds for a run in which every participant is in the time synchronization. A run that is connected outside the simulation follows `--time-policy` instead (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)): by default these calls are rejected with the reason `outside-real-time`. In a run with a participant that runs in real time (one without a step), the calls are accepted and the run ends with the note `unsynchronized-time-changed`: that participant went on while the others stood still, so the result is not promised to be the same.
 - `--timeout-ms` counts real time, so it also counts the time the simulation stands still. A scenario that is left paused until `--timeout-ms` runs out is `incomplete`, not `failed`; the run itself fails with the finding `timeout` (exit code 1). Without `--timeout-ms`, a run that a client pauses and leaves stands still until someone resumes or stops it: pass `--timeout-ms` to a run that nobody watches (CI).
 - The values a time call can be rejected with are those of any run (for example `not-paused` for a `Step` while the simulation runs; see "Reason codes" in [simulation-events.md](simulation-events.md#reason-codes)).
 
@@ -1423,6 +1424,7 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 | `scenario-templates` | Reusable scenario templates (`- template:`), `call_stack` provenance, and `param_meta` / `missing_params` | `template` is an unknown-key error. |
 | `scenario-variable-compare` | Runtime variable-to-variable comparisons (`{ variable: <participant>.<variable> }`) in `expect` and `wait_until` | `variable` in a condition is an unknown-key or type error. |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` post-failure passive tail recording into `--timeline` | `--record-after-fail-ms` is a usage error and `"record_after_fail_ms"` is an unknown-key error. |
+| `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` during free-run, `scenario_start` / `scenario_result` events, and `result.scenarios[]` | `--allow-scenarios` is a usage error, `"allow_scenarios"` is an unknown-key error, and `run_scenario` is an unknown command. |
 
 [simulation-events.md](simulation-events.md) lists every `features` name.
 
@@ -1434,5 +1436,6 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 | Configuration file, variants, arguments and exit codes | [simulation-config.md](simulation-config.md) |
 | The check (`check`) | [simulation-check.md](simulation-check.md) |
 | The run (`run`), and `test`, which runs several scenarios | [simulation-run.md](simulation-run.md) |
+| Recording runs on a timeline (`--timeline`) and file format | [timeline.md](timeline.md) |
 | Events (`serve [--once]`) and stdin commands | [simulation-events.md](simulation-events.md) |
 | Reading values from outside during a run | [control-api.md](control-api.md) |

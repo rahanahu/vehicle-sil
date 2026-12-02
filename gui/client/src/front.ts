@@ -10,8 +10,11 @@ import {
   Front,
   FrontClock,
   FrontControls,
+  FrontResult,
   FrontScenario,
   FrontStatus,
+  Reason,
+  UntilOptions,
 } from './front-types';
 import {
   Candidate,
@@ -28,22 +31,87 @@ import {
 } from './front-compose';
 import { FrontActions, actionError, noFileError } from './front-actions';
 import { entriesOf, outsideRows } from './front-outside';
-import { makeVariable, refOf, validateFrontWriteOptions } from './front-variable';
+import {
+  makeVariable,
+  refOf,
+  registerVariableEditorBridge,
+  validateFrontWriteOptions,
+  variableEditorBridge,
+} from './front-variable';
+import { isAbortSignalLike } from './variables';
 import { Readable, derived } from './values';
 
-/** Options of `connect()`: the same camelCase options as `createFront()` and `createClient()`. */
-export type ConnectOptions = ClientOptions;
+export type { UntilOptions } from './front-types';
 
-/** Options of `until()`. */
-export interface UntilOptions {
-  /** Maximum wait duration in milliseconds before rejecting with `ActionError('timeout', ..., 'unknown')`. */
-  timeoutMs?: number;
-  /** Signal to abort the wait with `ActionError('aborted', ..., 'unknown')`. */
-  signal?: AbortSignal;
+/** Options of `connect()`: the same camelCase options as `createFront()` and `createClient()`, plus `waitForSync`. */
+export interface ConnectOptions extends ClientOptions {
+  /** When true, `connect()` waits for `front.synced()` after `loadApp()` before resolving (default: false). */
+  waitForSync?: boolean;
 }
 
-const UNTIL_OPTION_FIELDS = new Set(['timeoutMs', 'signal']);
+const UNTIL_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf']);
+const TIMELINE_OPTION_FIELDS = new Set(['runId', 'url', 'signal']);
+const DASHBOARD_OPTION_FIELDS = new Set(['file']);
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
+const TIMELINE_SENTINEL_ORIGINS = ['http://vehicle-sil.invalid/', 'https://vehicle-sil.invalid/'];
 const TIMER_MAX_MS = 2_147_483_647;
+
+function normalizeSameOriginTimelinePath(rawUrl: string, baseUrl: string): string {
+  if (CONTROL_OR_BACKSLASH_RE.test(rawUrl)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without control characters, backslashes, a URL scheme, or leading //',
+      'refused',
+    );
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || URL_SCHEME_RE.test(trimmed) || trimmed.startsWith('//')) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  const path = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
+  if (
+    path.length === 0 ||
+    path !== path.trimStart() ||
+    URL_SCHEME_RE.test(path) ||
+    path.startsWith('/')
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.url must be a non-empty relative path without a URL scheme or leading //',
+      'refused',
+    );
+  }
+  for (const base of [...TIMELINE_SENTINEL_ORIGINS, baseUrl]) {
+    let origin: string;
+    let resolvedTrimmed: URL;
+    let resolvedPath: URL;
+    try {
+      origin = new URL(base).origin;
+      resolvedTrimmed = new URL(trimmed, base);
+      resolvedPath = new URL(path, base);
+    } catch {
+      throw new ActionError(
+        'invalid-argument',
+        'options.url must be a non-empty relative path without a URL scheme or leading //',
+        'refused',
+      );
+    }
+    if (resolvedTrimmed.origin !== origin || resolvedPath.origin !== origin) {
+      throw new ActionError(
+        'invalid-argument',
+        'options.url must be a non-empty relative path without a URL scheme or leading //',
+        'refused',
+      );
+    }
+  }
+  return path;
+}
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
   const { client: low, http, onError, runControl } = buildClient(options);
@@ -94,6 +162,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     subscribe: (listener) => controlsValue.subscribe(listener),
   };
   const run = () => runOf(snapshot());
+  const answerTimeoutMs = options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
   actions = new FrontActions({
     low,
     http,
@@ -103,7 +172,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     controls: () => controls.get(),
     run,
     initialFile,
-    answerTimeoutMs: options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
+    answerTimeoutMs,
     onError,
     stamp,
   });
@@ -201,7 +270,27 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   const outside = outsideRows(low, onError);
 
   const variables = new Map<string, ReturnType<typeof makeVariable>>();
+  const waitCancelers = new Set<() => void>();
   let closed = false;
+
+  const makeCloseHook = (message: string, outcome: 'refused' | 'unknown'): CloseWaitHook => ({
+    isClosed: () => closed,
+    register: (cancel) => {
+      waitCancelers.add(cancel);
+      return () => waitCancelers.delete(cancel);
+    },
+    error: () => new ActionError('closed', message, outcome),
+  });
+
+  const linkFailureOf = (s: FrontStatus): ActionError | null =>
+    s.link === 'rejected' || s.link === 'incompatible'
+      ? new ActionError(s.link, s.problem?.message ?? s.link, 'refused')
+      : null;
+
+  const offlineFailureOf = (s: FrontStatus): ActionError | null =>
+    s.link === 'offline'
+      ? new ActionError('offline', s.problem?.message ?? 'offline', 'refused')
+      : null;
 
   return {
     low,
@@ -241,6 +330,174 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
       low.recording().catch((error: unknown) => {
         throw actionError(error);
       }),
+    synced: (waitOptions) =>
+      waitUntil(
+        status,
+        (s) => s.link === 'online',
+        waitOptions,
+        'synced',
+        makeCloseHook('the client was closed while waiting for initial sync', 'refused'),
+        answerTimeoutMs,
+        linkFailureOf,
+        offlineFailureOf,
+      ),
+    timeline: (timelineOptions) => {
+      if (timelineOptions !== undefined) {
+        if (
+          typeof timelineOptions !== 'object' ||
+          timelineOptions === null ||
+          Array.isArray(timelineOptions)
+        ) {
+          return Promise.reject(
+            new ActionError(
+              'invalid-argument',
+              'the options of timeline must be an object',
+              'refused',
+            ),
+          );
+        }
+        const unknown = Object.keys(timelineOptions).filter((k) => !TIMELINE_OPTION_FIELDS.has(k));
+        if (unknown.length > 0) {
+          return Promise.reject(
+            new ActionError(
+              'unknown-field',
+              `the options of timeline have ${unknown.join(', ')}, which timeline does not know: the fields are ${[...TIMELINE_OPTION_FIELDS].join(', ')}`,
+              'refused',
+            ),
+          );
+        }
+        if (timelineOptions.runId !== undefined && timelineOptions.url !== undefined) {
+          return Promise.reject(
+            new ActionError(
+              'invalid-argument',
+              'options.runId and options.url cannot both be provided',
+              'refused',
+            ),
+          );
+        }
+        if (timelineOptions.signal !== undefined && !isAbortSignalLike(timelineOptions.signal)) {
+          return Promise.reject(
+            new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused'),
+          );
+        }
+      }
+
+      let path: string;
+      try {
+        if (timelineOptions?.url !== undefined) {
+          const rawUrl = timelineOptions.url;
+          if (typeof rawUrl !== 'string') {
+            throw new ActionError(
+              'invalid-argument',
+              'options.url must be a non-empty relative path without a URL scheme or leading //',
+              'refused',
+            );
+          }
+          path = normalizeSameOriginTimelinePath(rawUrl, options.baseUrl);
+        } else if (timelineOptions?.runId !== undefined) {
+          const runId = timelineOptions.runId;
+          if (typeof runId !== 'string' || runId.length === 0) {
+            throw new ActionError(
+              'invalid-argument',
+              'options.runId must be a non-empty string',
+              'refused',
+            );
+          }
+          path = `api/timeline/${encodeURIComponent(runId)}`;
+        } else {
+          const currentUrl = timelineUrl.get();
+          if (currentUrl === null) {
+            throw new ActionError(
+              'no-timeline',
+              'no timeline is available yet for the current run',
+              'refused',
+            );
+          }
+          path = normalizeSameOriginTimelinePath(currentUrl, options.baseUrl);
+        }
+      } catch (error) {
+        return Promise.reject(actionError(error));
+      }
+
+      const signal = timelineOptions?.signal;
+      if (signal?.aborted) {
+        return Promise.reject(
+          new ActionError('aborted', 'the timeline request was aborted', 'unknown'),
+        );
+      }
+      return new Promise<unknown>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          if (!outcome.ok) {
+            if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
+              reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+              return;
+            }
+            reject(actionError(outcome.error));
+            return;
+          }
+          resolve(outcome.body);
+        });
+      });
+    },
+    dashboard: (dashboardOptions) => {
+      if (dashboardOptions !== undefined) {
+        if (
+          typeof dashboardOptions !== 'object' ||
+          dashboardOptions === null ||
+          Array.isArray(dashboardOptions)
+        ) {
+          return Promise.reject(
+            new ActionError(
+              'invalid-argument',
+              'the options of dashboard must be an object',
+              'refused',
+            ),
+          );
+        }
+        const unknown = Object.keys(dashboardOptions).filter(
+          (k) => !DASHBOARD_OPTION_FIELDS.has(k),
+        );
+        if (unknown.length > 0) {
+          return Promise.reject(
+            new ActionError(
+              'unknown-field',
+              `the options of dashboard have ${unknown.join(', ')}, which dashboard does not know: the fields are ${[...DASHBOARD_OPTION_FIELDS].join(', ')}`,
+              'refused',
+            ),
+          );
+        }
+        if (
+          dashboardOptions.file !== undefined &&
+          (typeof dashboardOptions.file !== 'string' || dashboardOptions.file.length === 0)
+        ) {
+          return Promise.reject(
+            new ActionError(
+              'invalid-argument',
+              'options.file must be a non-empty string',
+              'refused',
+            ),
+          );
+        }
+      }
+      const file = dashboardOptions?.file ?? initialFile();
+      if (file === null) {
+        return Promise.reject(noFileError());
+      }
+      return low.dashboard(file).catch((error: unknown) => {
+        throw actionError(error);
+      });
+    },
     connections: ({ network }, listOptions = {}) => {
       const file = listOptions.file ?? initialFile();
       if (file === null) {
@@ -274,6 +531,60 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     saveConfig: (saveOptions) => actions.saveConfig(saveOptions),
     run: {
       start: (intent, startOptions) => actions.start(intent, startOptions),
+      ready: (waitOptions) =>
+        waitUntil(
+          status,
+          (s) => s.link === 'online' && (s.run === 'running' || s.run === 'paused'),
+          waitOptions,
+          'run.ready',
+          makeCloseHook('the client was closed while waiting for the run to be ready', 'refused'),
+          undefined,
+          (s) => {
+            const linkErr = linkFailureOf(s);
+            if (linkErr) return linkErr;
+            if (s.run === 'crashed') {
+              return new ActionError(
+                'launcher-crashed',
+                s.result?.message ?? s.problem?.message ?? 'launcher crashed',
+                'refused',
+              );
+            }
+            if (s.run === 'ended') {
+              return new ActionError(
+                s.result?.ok ? 'ended' : 'run-failed',
+                s.result?.message ?? 'the run has ended',
+                'refused',
+              );
+            }
+            if (s.run === 'none' && s.link === 'online') {
+              return new ActionError('not-running', 'no run is starting or running', 'refused');
+            }
+            if (s.run === 'stopping') {
+              return new ActionError('stopping', 'the run is stopping', 'refused');
+            }
+            return null;
+          },
+          offlineFailureOf,
+        ),
+      done: (waitOptions) =>
+        waitUntil(
+          status,
+          (s) =>
+            s.link === 'online' && (s.run === 'ended' || s.run === 'crashed') && s.result !== null,
+          waitOptions,
+          'run.done',
+          makeCloseHook('the client was closed while waiting for the run to finish', 'unknown'),
+          undefined,
+          (s) => {
+            const linkErr = linkFailureOf(s);
+            if (linkErr) return linkErr;
+            if (s.run === 'none' && s.link === 'online') {
+              return new ActionError('not-running', 'no run is going', 'refused');
+            }
+            return null;
+          },
+          offlineFailureOf,
+        ).then((s) => s.result as FrontResult),
       stop: () => actions.stop(),
       forceStop: (target) => actions.forceStop(target),
     },
@@ -360,6 +671,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
               }),
             ),
         };
+        const bridge = variableEditorBridge(base);
+        if (bridge) registerVariableEditorBridge(variable, bridge);
         variables.set(key, variable);
       }
       return variable;
@@ -367,6 +680,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     close: () => {
       if (closed) return;
       closed = true;
+      for (const cancel of [...waitCancelers]) cancel();
+      waitCancelers.clear();
       outside.stop();
       actions.dispose();
       low.close();
@@ -378,11 +693,37 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
 /** The connection that `connect()` without options shares (a promise, so that two callers at once get one connection). */
 let shared: Promise<Front> | null = null;
 
-async function open(options: ConnectOptions, onClose: () => void): Promise<Front> {
-  const front = makeFront(options, onClose);
+function splitConnectOptions(options: unknown): {
+  clientOptions: ClientOptions;
+  waitForSync: boolean;
+} {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
+  }
+  const record = options as Record<string, unknown>;
+  const waitForSync = record['waitForSync'];
+  if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
+    throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
+  }
+  const clientOptions: Record<string, unknown> = {};
+  for (const key of Object.keys(record)) {
+    if (key !== 'waitForSync') clientOptions[key] = record[key];
+  }
+  return {
+    clientOptions: clientOptions as unknown as ClientOptions,
+    waitForSync: waitForSync === true,
+  };
+}
+
+async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
+  const { clientOptions, waitForSync } = splitConnectOptions(rawOptions);
+  const front = makeFront(clientOptions, onClose);
   front.low.connect();
   try {
     await front.low.loadApp();
+    if (waitForSync) {
+      await front.synced();
+    }
   } catch (error) {
     front.close();
     throw actionError(error);
@@ -417,11 +758,59 @@ function pageOptions(): ConnectOptions {
 
 /**
  * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
- * the same connection to every caller: the parts of a page share it. With options it makes a connection of its own
- * (close it with `close()`). A failure to connect is not remembered: the next call connects again.
+ * the same connection to every caller: the parts of a page share it. With options or a server URL string it makes a
+ * connection of its own (close it with `close()`). A failure to connect is not remembered: the next call connects again.
  */
-export function connect(options?: ConnectOptions): Promise<Front> {
-  if (options !== undefined) return open(options, () => undefined);
+export function connect(): Promise<Front>;
+export function connect(
+  serverUrl: string,
+  options?: Omit<ConnectOptions, 'baseUrl'>,
+): Promise<Front>;
+export function connect(options: ConnectOptions): Promise<Front>;
+export function connect(
+  optionsOrUrl?: ConnectOptions | string,
+  extraOptions?: Omit<ConnectOptions, 'baseUrl'>,
+): Promise<Front> {
+  if (typeof optionsOrUrl === 'string') {
+    if (extraOptions !== undefined) {
+      if (
+        typeof extraOptions !== 'object' ||
+        extraOptions === null ||
+        Array.isArray(extraOptions)
+      ) {
+        return Promise.reject(
+          new ActionError('invalid-argument', 'options must be an object', 'refused'),
+        );
+      }
+      if ('baseUrl' in extraOptions) {
+        return Promise.reject(
+          new ActionError(
+            'invalid-argument',
+            'options must not contain baseUrl when a server URL string is passed',
+            'refused',
+          ),
+        );
+      }
+    }
+    return open({ ...(extraOptions ?? {}), baseUrl: optionsOrUrl }, () => undefined);
+  }
+  if (optionsOrUrl !== undefined) {
+    if (extraOptions !== undefined) {
+      return Promise.reject(
+        new ActionError('invalid-argument', 'connect(options) takes only one argument', 'refused'),
+      );
+    }
+    return open(optionsOrUrl, () => undefined);
+  }
+  if (extraOptions !== undefined) {
+    return Promise.reject(
+      new ActionError(
+        'invalid-argument',
+        'connect() with options requires a server URL string or an options object with baseUrl',
+        'refused',
+      ),
+    );
+  }
   if (shared) return shared;
   let promise: Promise<Front>;
   try {
@@ -508,71 +897,170 @@ function describeObservedValue(value: unknown): string {
   }
 }
 
-/**
- * Resolves with the first value that satisfies `test` (the current one counts). Rejects with an ActionError `timeout`
- * after `timeoutMs`, or `aborted` when `signal` aborts (`unknown`: the thing waited for may still happen).
- */
-export function until<T>(
+interface CloseWaitHook {
+  isClosed(): boolean;
+  register(cancel: () => void): () => void;
+  error(): ActionError;
+}
+
+function validateUntilOptions<T>(options: unknown, label: string): UntilOptions<T> | ActionError {
+  if (options === undefined) return {};
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    return new ActionError(
+      'invalid-argument',
+      `the options of ${label} must be an object`,
+      'refused',
+    );
+  }
+  const unknown = Object.keys(options).filter((k) => !UNTIL_OPTION_FIELDS.has(k));
+  if (unknown.length > 0) {
+    return new ActionError(
+      'unknown-field',
+      `the options of ${label} have ${unknown.join(', ')}, which ${label} does not know: the fields are ${[...UNTIL_OPTION_FIELDS].join(', ')}`,
+      'refused',
+    );
+  }
+  const candidate = options as UntilOptions<T>;
+  if (
+    candidate.timeoutMs !== undefined &&
+    (typeof candidate.timeoutMs !== 'number' ||
+      !Number.isFinite(candidate.timeoutMs) ||
+      candidate.timeoutMs < 0)
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      'options.timeoutMs must be a finite number of milliseconds, 0 or more',
+      'refused',
+    );
+  }
+  if (candidate.signal !== undefined && !isAbortSignalLike(candidate.signal)) {
+    return new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  if (candidate.failIf !== undefined && typeof candidate.failIf !== 'function') {
+    return new ActionError('invalid-argument', 'options.failIf must be a function', 'refused');
+  }
+  return candidate;
+}
+
+function toFailIfError(value: unknown): ActionError | null {
+  if (value === null || value === undefined || value === false) return null;
+  if (value instanceof ActionError) return value;
+  if (value === true) return new ActionError('failed', 'wait failed', 'refused');
+  if (typeof value === 'string') {
+    return new ActionError('failed', value || 'wait failed', 'refused');
+  }
+  if (
+    typeof value === 'object' &&
+    typeof (value as Reason).code === 'string' &&
+    typeof (value as Reason).message === 'string'
+  ) {
+    const reason = value as Reason;
+    return new ActionError(reason.code, reason.message, 'refused');
+  }
+  return new ActionError('failed', 'wait failed', 'refused');
+}
+
+function waitUntil<T>(
   source: Readable<T>,
   test: (value: T) => boolean,
-  options: UntilOptions = {},
+  rawOptions: unknown,
+  label: string,
+  closeHook?: CloseWaitHook,
+  defaultTimeoutMs?: number,
+  builtInFailIf?: (value: T) => ActionError | Reason | string | boolean | null | undefined,
+  deferredFailIf?: (value: T) => ActionError | null,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-      reject(
-        new ActionError('invalid-argument', 'the options of until must be an object', 'refused'),
-      );
+    const validated = validateUntilOptions<T>(rawOptions, label);
+    if (validated instanceof ActionError) {
+      reject(validated);
       return;
     }
-    const unknown = Object.keys(options).filter((k) => !UNTIL_OPTION_FIELDS.has(k));
-    if (unknown.length > 0) {
-      reject(
-        new ActionError(
-          'unknown-field',
-          `the options of until have ${unknown.join(', ')}, which until does not know: the fields are ${[...UNTIL_OPTION_FIELDS].join(', ')}`,
-          'refused',
-        ),
-      );
+    if (closeHook?.isClosed()) {
+      reject(closeHook.error());
       return;
     }
-    if (
-      options.timeoutMs !== undefined &&
-      (typeof options.timeoutMs !== 'number' ||
-        !Number.isFinite(options.timeoutMs) ||
-        options.timeoutMs < 0)
-    ) {
-      reject(
-        new ActionError(
-          'invalid-argument',
-          'options.timeoutMs must be a finite number of milliseconds, 0 or more',
-          'refused',
-        ),
-      );
+    if (validated.signal?.aborted) {
+      reject(new ActionError('aborted', 'the wait was aborted', 'unknown'));
       return;
     }
+    const timeoutMs = validated.timeoutMs ?? defaultTimeoutMs;
+    const callerFailIf = validated.failIf;
+
+    let settled = false;
+    let deferredQueued = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let unregisterClose: (() => void) | undefined;
     const cleanups: (() => void)[] = [];
     const finish = (done: () => void) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      cleanups.forEach((cleanup) => cleanup());
-      options.signal?.removeEventListener('abort', onAbort);
+      unregisterClose?.();
+      unregisterClose = undefined;
+      for (const cleanup of cleanups) cleanup();
+      cleanups.length = 0;
+      validated.signal?.removeEventListener('abort', onAbort);
       done();
     };
     const onAbort = () =>
       finish(() => reject(new ActionError('aborted', 'the wait was aborted', 'unknown')));
-    if (options.signal?.aborted) {
-      reject(new ActionError('aborted', 'the wait was aborted', 'unknown'));
+
+    let last: T = source.get();
+    const evaluate = (value: T, confirmDeferred: boolean) => {
+      if (settled) return;
+      last = value;
+      try {
+        if (test(value)) {
+          finish(() => resolve(value));
+          return;
+        }
+        if (builtInFailIf) {
+          const own = toFailIfError(builtInFailIf(value));
+          if (own) {
+            finish(() => reject(own));
+            return;
+          }
+        }
+        if (deferredFailIf) {
+          const deferred = deferredFailIf(value);
+          if (deferred) {
+            if (confirmDeferred) {
+              finish(() => reject(deferred));
+            } else if (!deferredQueued) {
+              // SessionFeed closes the connection before setting `rejected`/`incompatible` in the same turn;
+              // confirm transient `offline` on a microtask so `rejected`/`incompatible` always win.
+              deferredQueued = true;
+              queueMicrotask(() => {
+                deferredQueued = false;
+                if (!settled) evaluate(source.get(), true);
+              });
+            }
+            return;
+          }
+        }
+        if (callerFailIf) {
+          const failed = toFailIfError(callerFailIf(value));
+          if (failed) finish(() => reject(failed));
+        }
+      } catch (error) {
+        finish(() => reject(error));
+      }
+    };
+    const check = (value: T) => evaluate(value, false);
+
+    const unsub = source.subscribe(check);
+    if (settled) {
+      unsub();
       return;
     }
-    let last: T = source.get();
-    const check = (value: T) => {
-      last = value;
-      if (test(value)) finish(() => resolve(value));
-    };
-    cleanups.push(source.subscribe(check));
-    options.signal?.addEventListener('abort', onAbort);
-    if (options.timeoutMs !== undefined) {
-      const timeoutMs = options.timeoutMs;
+    cleanups.push(unsub);
+    if (closeHook) {
+      unregisterClose = closeHook.register(() => finish(() => reject(closeHook.error())));
+    }
+    validated.signal?.addEventListener('abort', onAbort);
+    check(source.get());
+    if (!settled && timeoutMs !== undefined) {
       timer = setTimeout(
         () =>
           finish(() =>
@@ -587,8 +1075,18 @@ export function until<T>(
         Math.min(timeoutMs, TIMER_MAX_MS),
       );
     }
-    const first = source.get();
-    last = first;
-    if (test(first)) finish(() => resolve(first));
   });
+}
+
+/**
+ * Resolves with the first value that satisfies `test` (the current one counts). Rejects immediately if `options.failIf`
+ * returns a failure value, after `timeoutMs` with `ActionError('timeout', ..., 'unknown')`, or when `signal` aborts
+ * with `ActionError('aborted', ..., 'unknown')`.
+ */
+export function until<T>(
+  source: Readable<T>,
+  test: (value: T) => boolean,
+  options: UntilOptions<T> = {},
+): Promise<T> {
+  return waitUntil(source, test, options, 'until');
 }

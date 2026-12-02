@@ -8,8 +8,52 @@
  * directly). In the browser, call `takeToken(window)`.
  */
 
+import { ActionError } from './front-types';
+
 /** sessionStorage key. Screens of the same server (same origin) share this key. */
 export const TOKEN_STORAGE_KEY = 'vehicle-sil-gui-token';
+
+/**
+ * Splits a GUI server URL (such as `http://127.0.0.1:<port>/#token=<...>`) into its fragment-free `baseUrl`
+ * and decoded `token` (or `null` when `#token=` is absent or empty).
+ * Throws `ActionError('invalid-argument', ..., 'refused')` if the URL or `#token=` percent-encoding is invalid,
+ * without echoing the `#...` fragment or token in the error message.
+ */
+export function parseServerUrl(url: string | URL): { baseUrl: string; token: string | null } {
+  if ((typeof url !== 'string' || url.length === 0) && !(url instanceof URL)) {
+    throw new ActionError(
+      'invalid-argument',
+      'server URL must be a non-empty URL string or URL object',
+      'refused',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    const redacted = typeof url === 'string' ? url.split('#', 1)[0] : '';
+    throw new ActionError(
+      'invalid-argument',
+      `server URL '${redacted}' is not a valid absolute URL`,
+      'refused',
+    );
+  }
+  const match = /(?:^#|&)token=([^&]*)/.exec(parsed.hash);
+  let token: string | null = null;
+  if (match) {
+    try {
+      token = decodeURIComponent(match[1]) || null;
+    } catch {
+      throw new ActionError(
+        'invalid-argument',
+        'server URL has a malformed #token= value (invalid percent-encoding)',
+        'refused',
+      );
+    }
+  }
+  parsed.hash = '';
+  return { baseUrl: parsed.href, token };
+}
 
 /** Where to read the token from. The browser's `window` has this shape. */
 export interface TokenPlace {

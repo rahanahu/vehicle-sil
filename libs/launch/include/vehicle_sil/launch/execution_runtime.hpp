@@ -295,6 +295,9 @@ public:
                                         std::optional<std::int64_t> command_id = std::nullopt);
     [[nodiscard]] CommandReply send_time_command(const std::string& run_id, const runner::Command& command,
                                                  std::string_view source = "api");
+    [[nodiscard]] CommandReply send_dynamic_scenario(const std::string& run_id,
+                                                     const runner::DynamicScenarioRequest& request,
+                                                     std::string_view source = "api");
     [[nodiscard]] ExecutionStatus status() const;
     [[nodiscard]] ExecutionStatus report_status(std::optional<std::int64_t> command_id = std::nullopt) const;
 

@@ -13,8 +13,16 @@ import type {
   VsilScenarioResultElement,
   VsilScenarioSelectElement,
   VsilTimelineElement,
+  VsilVariantSelectElement,
 } from './scenario-parts';
-import type { VsilSliderElement, VsilValueElement, VsilWriteElement } from './variable-parts';
+import type {
+  VsilNumberElement,
+  VsilSelectElement,
+  VsilSliderElement,
+  VsilSwitchElement,
+  VsilValueElement,
+  VsilWriteElement,
+} from './variable-parts';
 
 /** Declarative contract of one custom element: its DOM class, HTML attributes, JS properties and custom events. */
 export interface ElementContract<
@@ -64,13 +72,13 @@ export interface WriteFailure {
 /** Detail of the `vsil-write-result` event: either applied (`ok: true`) or failed (`ok: false`). */
 export type WriteOutcome = WriteSuccess | WriteFailure;
 
-/** Custom DOM events dispatched by `<vsil-slider>` and `<vsil-write>`. */
+/** Custom DOM events dispatched by `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>`. */
 export interface VsilWriteEventMap {
   'vsil-write-queued': CustomEvent<WriteQueuedInfo>;
   'vsil-write-result': CustomEvent<WriteOutcome>;
 }
 
-/** Contracts of all 12 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
+/** Contracts of all 16 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
 export interface VsilElementContracts {
   'vsil-status': ElementContract<VsilStatusElement, Record<never, never>, VsilPartProps>;
   'vsil-run-controls': ElementContract<
@@ -79,12 +87,14 @@ export interface VsilElementContracts {
       'label-start'?: string;
       'label-stop'?: string;
       'label-force-stop'?: string;
+      file?: string;
     },
     VsilPartProps & {
       intent?: Intent | null;
       labelStart?: string | null;
       labelStop?: string | null;
       labelForceStop?: string | null;
+      file?: string | null;
     }
   >;
   'vsil-time-controls': ElementContract<
@@ -110,12 +120,14 @@ export interface VsilElementContracts {
     VsilValueElement,
     {
       variable?: string;
+      'period-ms'?: string | number;
       on?: string;
       off?: string;
       'no-unit'?: BooleanAttr;
     },
     VsilPartProps & {
       variable?: string | null;
+      periodMs?: number | string | null;
       on?: string | null;
       off?: string | null;
       noUnit?: boolean;
@@ -125,9 +137,65 @@ export interface VsilElementContracts {
     VsilSliderElement,
     {
       variable?: string;
+      'period-ms'?: string | number;
+      step?: string | number;
+      min?: string | number;
+      max?: string | number;
     },
     VsilPartProps & {
       variable?: string | null;
+      periodMs?: number | string | null;
+      step?: number | string | null;
+      min?: number | string | null;
+      max?: number | string | null;
+    },
+    VsilWriteEventMap
+  >;
+  'vsil-number': ElementContract<
+    VsilNumberElement,
+    {
+      variable?: string;
+      'period-ms'?: string | number;
+      step?: string | number;
+      min?: string | number;
+      max?: string | number;
+      label?: string;
+    },
+    VsilPartProps & {
+      variable?: string | null;
+      periodMs?: number | string | null;
+      step?: number | string | null;
+      min?: number | string | null;
+      max?: number | string | null;
+      label?: string | null;
+    },
+    VsilWriteEventMap
+  >;
+  'vsil-select': ElementContract<
+    VsilSelectElement,
+    {
+      variable?: string;
+      'period-ms'?: string | number;
+    },
+    VsilPartProps & {
+      variable?: string | null;
+      periodMs?: number | string | null;
+    },
+    VsilWriteEventMap
+  >;
+  'vsil-switch': ElementContract<
+    VsilSwitchElement,
+    {
+      variable?: string;
+      'period-ms'?: string | number;
+      on?: string;
+      off?: string;
+    },
+    VsilPartProps & {
+      variable?: string | null;
+      periodMs?: number | string | null;
+      on?: string | null;
+      off?: string | null;
     },
     VsilWriteEventMap
   >;
@@ -135,11 +203,13 @@ export interface VsilElementContracts {
     VsilWriteElement,
     {
       variable?: string;
+      'period-ms'?: string | number;
       value?: string;
       label?: string;
     },
     VsilPartProps & {
       variable?: string | null;
+      periodMs?: number | string | null;
       value?: string | number | boolean | null;
       label?: string | null;
     },
@@ -147,10 +217,31 @@ export interface VsilElementContracts {
   >;
   'vsil-scenario-select': ElementContract<
     VsilScenarioSelectElement,
-    Record<never, never>,
-    VsilPartProps
+    {
+      file?: string;
+    },
+    VsilPartProps & {
+      file?: string | null;
+    }
   >;
-  'vsil-case-select': ElementContract<VsilCaseSelectElement, Record<never, never>, VsilPartProps>;
+  'vsil-variant-select': ElementContract<
+    VsilVariantSelectElement,
+    {
+      file?: string;
+    },
+    VsilPartProps & {
+      file?: string | null;
+    }
+  >;
+  'vsil-case-select': ElementContract<
+    VsilCaseSelectElement,
+    {
+      file?: string;
+    },
+    VsilPartProps & {
+      file?: string | null;
+    }
+  >;
   'vsil-scenario-result': ElementContract<
     VsilScenarioResultElement,
     Record<never, never>,

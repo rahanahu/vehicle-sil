@@ -5,14 +5,18 @@
 // the run (run.hpp: RunLent::controls). Internal.
 #pragma once
 
+#include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
+#include "vehicle_sil/scenario/scenario_check.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::runner {
@@ -110,6 +114,29 @@ struct RunState
     [[nodiscard]] bool operator==(const RunState&) const = default;
 };
 
+/// A dynamic scenario submission (`run_scenario` command during a run with `allow_scenarios: true`).
+struct DynamicScenarioRequest
+{
+    std::optional<std::int64_t> command_id{};
+    /// Path to a scenario YAML file (resolved relative to the simulation config directory). Mutually exclusive with `yaml`.
+    std::string scenario{};
+    /// Inline scenario YAML document. Mutually exclusive with `scenario`.
+    std::string yaml{};
+    /// Selected case name (optional).
+    std::string scenario_case{};
+    /// Scenario parameter overrides (both typed `params` and string `cli_params`).
+    std::vector<config::ParamValue> params{};
+    /// Base directory for relative CSV / external file references (optional).
+    std::string files_beside{};
+};
+
+/// Result of preparing and validating a `DynamicScenarioRequest` on the command thread.
+struct PreparedDynamicScenario
+{
+    std::optional<scenario::ScenarioCheck> check{};
+    std::string error{};
+};
+
 /// The controls of one run: the stop requests (borrowed), the time commands and the phase.
 /// Whoever asks something of the run from outside (the reader of standard input, the threads of a
 /// control server) and the run itself meet here; nothing here knows the events or SIL Kit.
@@ -167,17 +194,21 @@ public:
 
     /// `stops`: the stop requests, the caller's; they must outlive this object. `start_paused`:
     /// run --start-paused (TimeCommands). Without `observers`: none. `scenario`: the run plays a
-    /// scenario (the rules: ControlSituation::scenario). Both are the run's (RunIntent::start_paused,
-    /// RunIntent::scenario): run_file() refuses controls lent for a run whose request says otherwise.
-    RunControls(StopRequests& stops, bool start_paused, Observers observers, bool scenario);
+    /// static scenario (the rules: ControlSituation::scenario). `allow_scenarios`: the run accepts
+    /// dynamic scenarios submitted via `run_scenario`. All are the run's (RunIntent::start_paused,
+    /// RunIntent::scenario, RunIntent::allow_scenarios): run_file() refuses controls lent for a
+    /// run whose request says otherwise.
+    RunControls(StopRequests& stops, bool start_paused, Observers observers, bool scenario,
+                bool allow_scenarios = false);
     /// Controls without observers, for a run that plays no scenario.
     explicit RunControls(StopRequests& stops, bool start_paused = false);
     RunControls(const RunControls&) = delete;
     RunControls& operator=(const RunControls&) = delete;
 
-    /// What this object was made with: run --start-paused, and whether the run plays a scenario.
+    /// What this object was made with: run --start-paused, static scenario, and dynamic scenarios.
     [[nodiscard]] bool start_paused() const noexcept { return start_paused_; }
     [[nodiscard]] bool scenario() const noexcept { return scenario_; }
+    [[nodiscard]] bool allow_scenarios() const noexcept { return allow_scenarios_; }
     /// The stop requests this object was made with.
     [[nodiscard]] StopRequests& stops() noexcept { return stops_; }
     [[nodiscard]] const StopRequests& stops() const noexcept { return stops_; }
@@ -252,6 +283,29 @@ public:
     /// publish().
     [[nodiscard]] RunState state();
 
+    /// Callbacks registered by RunScenario while the simulation is in Phase::Running (and cleared
+    /// before shutdown) to prepare, announce, and enqueue dynamic scenarios.
+    struct DynamicScenarioHandler
+    {
+        std::function<PreparedDynamicScenario(const DynamicScenarioRequest& request, std::int64_t step_ms,
+                                              std::optional<std::int64_t> current_sim_ms)>
+            prepare{};
+        std::function<void(std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
+                           const scenario::ScenarioCheck& check)>
+            on_start{};
+        std::function<void(std::uint64_t scenario_id, scenario::ScenarioCheck check)> enqueue{};
+    };
+    void set_dynamic_scenario_handler(DynamicScenarioHandler handler);
+    void clear_dynamic_scenario_handler();
+    /// Synchronously validates, prepares, accepts/refuses, and (if accepted) enqueues a dynamic
+    /// scenario. Emits the `"command"` event (and on acceptance `"state"` + `"scenario_start"`).
+    /// Thread safe; acquires `dynamic_mutex_` (outer to `TimeCommands::State::mutex`).
+    Command submit_dynamic_scenario(const DynamicScenarioRequest& request, std::string_view source);
+    /// Called by RunScenario when a dynamic scenario finishes (after releasing the time gate guard):
+    /// invokes `emit_result()` (emitting `"scenario_result"`), clears `dynamic_scenario_running`,
+    /// publishes `"state"`, and marks the run idle for the next `run_scenario`.
+    void complete_dynamic_scenario(const std::function<void()>& emit_result);
+
 private:
     friend struct detail::RunControlsAccess;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
@@ -270,6 +324,7 @@ private:
     bool control_server_ = false;
     const bool start_paused_;
     const bool scenario_;
+    const bool allow_scenarios_;
     const bool has_command_observer_;
     /// The state told last (rev 0: none). Under TimeCommands' mutex.
     RunState told_{};
@@ -281,6 +336,11 @@ private:
     int notified_stops_ = 0;
     /// Highest stops_.count() already woken for hold_before_start() in publish(). Under TimeCommands' mutex.
     int notified_hold_stops_ = 0;
+    /// Dynamic scenario submission and completion serialization (outer to TimeCommands' mutex).
+    mutable std::mutex dynamic_mutex_;
+    std::optional<DynamicScenarioHandler> dynamic_handler_{};
+    bool dynamic_scenario_active_ = false;
+    std::uint64_t next_scenario_id_ = 0;
 };
 
 } // namespace vehicle_sil::runner

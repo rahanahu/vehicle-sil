@@ -172,7 +172,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | `on`、`off` | bool の変数で、true と false に出す文字です（`on="LOST" off="ok"` なら `LOST` か `ok` と出ます）。指定しないと `on` と `off` と出ます。 |
 | `no-unit` | 単位を出しません（`1200 rpm` でなく `1200`）。 |
 
-部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。テンプレートは、そのほとんど（スライダー、値を書き込むボタン、ランプ、時間の操作、`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>` などのシナリオ/ケース部品）を使っています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
+部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
 
 `<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。選ばないと、GUI サーバーが実時間で始めます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で最速です。もっと速く始めるには、自分のスクリプトから `pageIntent.update({ speed: 'max' })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。`<vsil-time-controls>` は、「Start」の前は次の実行の速さ（ページの選択、なければサーバーの既定）を表示して変えられます。始まった後は、その実行の速さを変えます。
 
@@ -185,7 +185,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | 名前 | この実行にない名前は、ページのエラーにはなりません。部品が「this variable is not in the current run: check the names (ECU and variable)」と表示します。 |
 | 接続は 1 本 | 部品はページの接続を共有します。自分のスクリプトも同じ接続を使います。テンプレートの `main.js` の `connect()` が同じ接続を返します。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品（たとえばスライダー）の所と、自分のスクリプトが受ける `ActionError` に出ます。 |
 | ボタンが使えない理由 | 今は仕事をできない部品（実行がないときの「Stop」）は `aria-disabled="true"` になり、理由のコードが `data-reason` に入ります。文はスクリーンリーダーが読み、空の説明や自明な `QUIET` 理由（`not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`）は `hidden` が付いてレイアウトを乱しません。`.vsil-why` や `.vsil-note` に CSS を当てるときは `:not([hidden])` を使ってください（[gui.md](../gui.md#部品のスタイリングと書き込みイベントの購読) の「部品のスタイリングと書き込みイベントの購読」）。 |
-| 書き込みイベントと状態 | `<vsil-slider>` と `<vsil-write>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
+| 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
 
 ## 手順 4: 配信して確認する
 
@@ -245,14 +245,13 @@ echo "$RUN_JSON"
 cp "$TOOLS/client/vehicle-sil-gui-client.mjs" .
 ```
 
-次の内容を、プロジェクトのディレクトリに `read-value.mjs` として保存します。
+次の内容を、プロジェクトのディレクトリに `read-value.mjs` として保存します（`connect()` は表示された URL から `parseServerUrl()` で `#token=` を自動で取り出し、`{ waitForSync: true }` は初回 WebSocket 同期の完了を待ちます）。
 
 ```js
 // 自分の画面と同じライブラリで、変数の値を 1 回読み取って表示する（Node 22 以上）。
 import { connect, until } from './vehicle-sil-gui-client.mjs';
 
-const url = new URL(process.env.VEHICLE_SIL_GUI_URL); // サーバーが表示した URL
-const client = await connect({ baseUrl: `${url.origin}/`, token: url.hash.replace('#token=', '') });
+const client = await connect(process.env.VEHICLE_SIL_GUI_URL, { waitForSync: true });
 const speed = client.variable('Engine.engine.speed');
 // 生きている値を待つ（`note` は、値が生きていないときの文）
 const view = await until(speed, (v) => v.value !== null && v.note === null, { timeoutMs: 10_000 });
@@ -295,7 +294,7 @@ rm token.header
 
 ## ネットワークを外につなぐ（任意）
 
-構成ファイルの `can` か `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[simulation-run.md](../simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ（`--connect`）」）。部品 2 つで行います。
+構成ファイルの `can` か `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[simulation-connect.md](../simulation-connect.md)）。部品 2 つで行います。
 
 ```html
 <label>ETH_EXT <vsil-connect network="ETH_EXT"></vsil-connect></label>
@@ -318,7 +317,7 @@ import { pageIntent } from '/vsil/vehicle-sil-gui-elements.mjs';
 document.querySelector('#request').addEventListener('change', async (event) => {
   const request = JSON.parse(await event.target.files[0].text());
   delete request.$schema; // for an editor only
-  pageIntent.update(request);
+  pageIntent.reset(request);
 });
 // <button type="button" id="save">: save the choice of the next run as a request file
 document.querySelector('#save').addEventListener('click', () => {

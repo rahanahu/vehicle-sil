@@ -1,22 +1,93 @@
-import type { Front } from '@vehicle-sil/gui-client';
-import '@vehicle-sil/gui-client/elements';
+import {
+  caseOptionsFor,
+  connect,
+  createVariableEditor,
+  createWaveforms,
+  parseServerUrl,
+  until,
+} from '@vehicle-sil/gui-client';
 import type {
+  CaseOption,
+  DashboardPanelProps,
+  DashboardResponse,
+  Front,
+  FrontResult,
+  FrontStatus,
+  VariableInfo,
+} from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/elements';
+import { pageIntent } from '@vehicle-sil/gui-client/elements';
+import type {
+  VsilCaseSelectElement,
   VsilElementContracts,
+  VsilNumberElement,
   VsilRunControlsElement,
+  VsilScenarioSelectElement,
+  VsilSelectElement,
   VsilSliderElement,
+  VsilSwitchElement,
   VsilTimeControlsElement,
   VsilValueElement,
+  VsilVariantSelectElement,
   VsilWriteElement,
   WriteOutcome,
   WriteQueuedInfo,
 } from '@vehicle-sil/gui-client/elements';
-import '@vehicle-sil/gui-client/timeline';
+import { buildModel, readTimeline, valueAt } from '@vehicle-sil/gui-client/timeline';
 import type {
+  TimelineDocument,
+  TimelineModel,
   VehicleSilTimelineContract,
   VehicleSilTimelineElement,
 } from '@vehicle-sil/gui-client/timeline';
 
+export async function checkVanillaSdk(url: string): Promise<void> {
+  const parsed = parseServerUrl(url);
+  const baseUrl: string = parsed.baseUrl;
+  const token: string | null = parsed.token;
+  const front: Front = await connect(url, { waitForSync: true });
+  const synced: FrontStatus = await front.synced({ timeoutMs: 5000 });
+  const tlDoc: unknown = await front.timeline();
+  const dash: DashboardResponse = await front.dashboard({ file: 'bench.yaml' });
+  const ready: FrontStatus = await front.run.ready();
+  const done: FrontResult = await front.run.done();
+  const waited = await until(front.status, (s) => s.run === 'running', {
+    failIf: (s) => (s.run === 'crashed' ? 'crashed' : false),
+  });
+  const variable = front.variable('Engine.e.throttle');
+  const info: VariableInfo | null = variable.get().info;
+  const waveforms = createWaveforms(front);
+  waveforms.setSignals(['Engine.e.throttle', { peer: 'Engine', name: 'e.speed' }]);
+  const editor = createVariableEditor(front, 'Engine.e.throttle', { periodMs: 20, visible: true });
+  const checked = await front.check({ scenario: 'scenarios/a.yaml' });
+  const cases: CaseOption[] = caseOptionsFor(checked.scenario, checked.variant);
+  const panelProps: DashboardPanelProps<{ title?: string }> = {
+    client: front.low,
+    front,
+    options: { title: 'Panel' },
+    variables: [{ peer: 'Engine', name: 'e.throttle' }],
+  };
+  void [
+    baseUrl,
+    token,
+    synced,
+    tlDoc,
+    dash,
+    ready,
+    done,
+    waited,
+    info,
+    waveforms,
+    editor,
+    cases,
+    panelProps,
+  ];
+}
+
 export function checkVanilla(front: Front): void {
+  pageIntent.reset({ scenario: 'scenarios/a.yaml' });
+  pageIntent.reset();
+
   const status = document.createElement('vsil-status');
   status.client = front;
 
@@ -26,6 +97,7 @@ export function checkVanilla(front: Front): void {
   run.labelStart = 'Run';
   run.labelStop = 'Stop';
   run.labelForceStop = 'Kill';
+  run.file = 'bench.yaml';
 
   const time: VsilTimeControlsElement = document.createElement('vsil-time-controls');
   time.client = front;
@@ -40,6 +112,7 @@ export function checkVanilla(front: Front): void {
   const val: VsilValueElement = document.createElement('vsil-value');
   val.client = front;
   val.variable = 'Dash.d.speed';
+  val.periodMs = 20;
   val.on = 'ON';
   val.off = 'off';
   val.noUnit = true;
@@ -47,6 +120,10 @@ export function checkVanilla(front: Front): void {
   const slider: VsilSliderElement = document.createElement('vsil-slider');
   slider.client = front;
   slider.variable = 'Engine.e.throttle';
+  slider.periodMs = 20;
+  slider.step = 5;
+  slider.min = 0;
+  slider.max = 100;
   slider.addEventListener('vsil-write-queued', (e) => {
     const info: WriteQueuedInfo = e.detail;
     const seq: number = info.seq;
@@ -63,9 +140,70 @@ export function checkVanilla(front: Front): void {
     }
   });
 
+  const num: VsilNumberElement = document.createElement('vsil-number');
+  num.client = front;
+  num.variable = 'Engine.e.rpm';
+  num.periodMs = 20;
+  num.step = 50;
+  num.min = 0;
+  num.max = 8000;
+  num.label = 'Apply';
+  num.addEventListener('vsil-write-queued', (e) => {
+    const seq: number = e.detail.seq;
+    void seq;
+  });
+  num.addEventListener('vsil-write-result', (e) => {
+    if (e.detail.ok) {
+      const at: number | null = e.detail.appliedAtMs;
+      void at;
+    } else {
+      const code: string = e.detail.error.code;
+      void code;
+    }
+  });
+
+  const enumSelect: VsilSelectElement = document.createElement('vsil-select');
+  enumSelect.client = front;
+  enumSelect.variable = 'Engine.e.mode';
+  enumSelect.periodMs = 50;
+  enumSelect.addEventListener('vsil-write-queued', (e) => {
+    const seq: number = e.detail.seq;
+    void seq;
+  });
+  enumSelect.addEventListener('vsil-write-result', (e) => {
+    if (e.detail.ok) {
+      const late: boolean = e.detail.late;
+      void late;
+    } else {
+      const code: string = e.detail.error.code;
+      void code;
+    }
+  });
+
+  const sw: VsilSwitchElement = document.createElement('vsil-switch');
+  sw.client = front;
+  sw.variable = 'Engine.e.enabled';
+  sw.periodMs = 20;
+  sw.on = 'ON';
+  sw.off = 'OFF';
+  sw.addEventListener('vsil-write-queued', (e) => {
+    const seq: number = e.detail.seq;
+    void seq;
+  });
+  sw.addEventListener('vsil-write-result', (e) => {
+    if (e.detail.ok) {
+      const at: number | null = e.detail.appliedAtMs;
+      void at;
+    } else {
+      const code: string = e.detail.error.code;
+      void code;
+    }
+  });
+
   const write: VsilWriteElement = document.createElement('vsil-write');
   write.client = front;
   write.variable = 'Engine.e.flag';
+  write.periodMs = 50;
   write.value = false;
   write.value = 0;
   write.value = 'eco';
@@ -85,10 +223,15 @@ export function checkVanilla(front: Front): void {
     }
   });
 
-  const select = document.createElement('vsil-scenario-select');
+  const select: VsilScenarioSelectElement = document.createElement('vsil-scenario-select');
   select.client = front;
-  const caseSelect = document.createElement('vsil-case-select');
+  select.file = 'bench.yaml';
+  const variantSelect: VsilVariantSelectElement = document.createElement('vsil-variant-select');
+  variantSelect.client = front;
+  variantSelect.file = 'bench.yaml';
+  const caseSelect: VsilCaseSelectElement = document.createElement('vsil-case-select');
   caseSelect.client = front;
+  caseSelect.file = 'bench.yaml';
   const result = document.createElement('vsil-scenario-result');
   result.client = front;
   const tlWrap = document.createElement('vsil-timeline');
@@ -100,11 +243,27 @@ export function checkVanilla(front: Front): void {
   const outside = document.createElement('vsil-outside');
   outside.client = front;
 
+  const doc: TimelineDocument = {
+    vehicle_sil_timeline: 2,
+    recorded_to_ms: 100,
+    scenario: null,
+    variables: [],
+    steps: [],
+    series: [],
+  };
+  const read = readTimeline(doc);
+  if (read.timeline) {
+    const model: TimelineModel = buildModel(read.timeline);
+    const sample = valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+    void sample;
+  }
+
   const timeline: VehicleSilTimelineElement = document.createElement('vehicle-sil-timeline');
   timeline.compact = true;
+  timeline.lang = 'ja';
   timeline.variables = ['Body.*'];
   timeline.theme = 'dark';
-  timeline.data = { vehicle_sil_timeline: 2 };
+  timeline.data = doc;
   timeline.addEventListener('load', (e) => {
     const s: string = e.detail.status;
     void s;
@@ -118,18 +277,28 @@ export function checkVanilla(front: Front): void {
     void c;
   });
 
-  const _tag: keyof VsilElementContracts = 'vsil-case-select';
+  const _tags: (keyof VsilElementContracts)[] = [
+    'vsil-case-select',
+    'vsil-number',
+    'vsil-select',
+    'vsil-switch',
+    'vsil-variant-select',
+  ];
   const _tlTag: keyof VehicleSilTimelineContract = 'vehicle-sil-timeline';
   void [
-    _tag,
+    _tags,
     _tlTag,
     status,
     run,
     time,
     val,
     slider,
+    num,
+    enumSelect,
+    sw,
     write,
     select,
+    variantSelect,
     caseSelect,
     result,
     tlWrap,

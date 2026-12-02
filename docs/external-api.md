@@ -44,6 +44,8 @@ For scenario files, **validate syntax with JSON Schema, and validate against the
 | Scenarios reference and test guide | [scenario.md](scenario.md), [Write tests with scenarios](howto/scenario-tests.md) |
 | Simulation configuration and `check` | [simulation-config.md](simulation-config.md), [simulation-check.md](simulation-check.md) |
 | Running simulations (`run`, `test`, `serve`) | [simulation-run.md](simulation-run.md) |
+| Connecting a bus outside (`--connect`, `connections`) | [simulation-connect.md](simulation-connect.md) |
+| Timeline recording (`--timeline`) and `vehicle_sil_timeline: 2` format | [timeline.md](timeline.md) |
 | Events v4 (`serve [--once]`), stdin commands, and `version --json` | [simulation-events.md](simulation-events.md) |
 | Control API (gRPC) and Python SDK | [control-api.md](control-api.md) |
 | AI coding agent workflow and bundled skills | [ai-workflow.md](ai-workflow.md) |

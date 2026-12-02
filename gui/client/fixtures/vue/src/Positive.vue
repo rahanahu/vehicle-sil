@@ -2,8 +2,9 @@
 import type { Front, Intent } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elements';
-import '@vehicle-sil/gui-client/timeline';
+import { buildModel, readTimeline, valueAt } from '@vehicle-sil/gui-client/timeline';
 import type {
+  TimelineDocument,
   VehicleSilTimelineErrorDetail,
   VehicleSilTimelineLoadDetail,
 } from '@vehicle-sil/gui-client/timeline';
@@ -13,6 +14,19 @@ import type { VueEventProps } from '@vehicle-sil/gui-client/vue';
 const front: Front | null = null;
 const intent: Intent = { speed: 'max' };
 const vars = ['Body.*'];
+const doc: TimelineDocument = {
+  vehicle_sil_timeline: 2,
+  recorded_to_ms: 100,
+  scenario: null,
+  variables: [],
+  steps: [],
+  series: [],
+};
+const read = readTimeline(doc);
+if (read.timeline) {
+  const model = buildModel(read.timeline);
+  void valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+}
 
 function onWriteQueued(event: CustomEvent<WriteQueuedInfo>) {
   const seq: number = event.detail.seq;
@@ -78,21 +92,54 @@ void hyphenCheck;
       label-start="Run"
       labelStop="Halt"
       labelForceStop="Kill"
+      file="bench.yaml"
     />
     <vsil-time-controls :client="front" speeds="0.5 1 max" :step-ms="25" />
     <vsil-time-controls :client="front" :stepMs="50" />
-    <vsil-value :client="front" variable="Dash.d.speed" on="HI" off="lo" no-unit />
-    <vsil-value :client="front" variable="Dash.d.speed" :noUnit="true" />
+    <vsil-value :client="front" variable="Dash.d.speed" :period-ms="20" on="HI" off="lo" no-unit />
+    <vsil-value :client="front" variable="Dash.d.speed" :periodMs="50" :noUnit="true" />
     <vsil-value :client="front" variable="Dash.d.speed" :noUnit="false" />
     <vsil-slider
       :client="front"
       variable="Engine.e.throttle"
+      :period-ms="20"
+      :step="5"
+      :min="0"
+      :max="100"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+    <vsil-number
+      :client="front"
+      variable="Engine.e.rpm"
+      :period-ms="20"
+      :step="50"
+      :min="0"
+      :max="8000"
+      label="Apply"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+    <vsil-select
+      :client="front"
+      variable="Engine.e.mode"
+      :period-ms="50"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+    <vsil-switch
+      :client="front"
+      variable="Engine.e.enabled"
+      :period-ms="20"
+      on="ON"
+      off="OFF"
       @vsil-write-queued="onWriteQueued"
       @vsil-write-result="onWriteResult"
     />
     <vsil-write
       :client="front"
       variable="Engine.e.flag"
+      :periodMs="50"
       :value="false"
       label="Cut"
       @vsil-write-queued="onWriteQueued"
@@ -100,17 +147,19 @@ void hyphenCheck;
     />
     <vsil-write :client="front" variable="Engine.e.throttle" :value="0" />
     <vsil-write :client="front" variable="Engine.e.mode" value="eco" />
-    <vsil-scenario-select :client="front" />
-    <vsil-case-select :client="front" />
+    <vsil-scenario-select :client="front" file="bench.yaml" />
+    <vsil-variant-select :client="front" file="bench.yaml" />
+    <vsil-case-select :client="front" file="bench.yaml" />
     <vsil-scenario-result :client="front" />
     <vsil-timeline :client="front" />
     <vsil-connect :client="front" network="CAN1" file="bench.yaml" />
     <vsil-outside :client="front" />
     <vehicle-sil-timeline
       :compact="true"
+      lang="ja"
       :variables="vars"
       theme="dark"
-      :data="{ vehicle_sil_timeline: 2 }"
+      :data="doc"
       @load="onLoad"
       @error="onError"
       @cursorchange="onCursor"
