@@ -561,6 +561,9 @@ class FakeRuntime:
     def execution_status(self) -> dict | None:
         return None
 
+    def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
+        return False
+
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
                       want_control: bool = True) -> dict:
