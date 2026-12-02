@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { URLSearchParams } from 'node:url';
 import {
   decodeJ1939Id,
   filterCanFrames,
@@ -7,8 +10,10 @@ import {
   formatCanDataHex,
   formatCanIdHex,
 } from '../src/events-can.ts';
+import { pickLanguage, text } from '../src/i18n.ts';
+import { LANGUAGES, MESSAGES } from '../src/messages.ts';
 import { modelMetadata } from '../src/model.ts';
-import { findNodes, fixture, model, reference, withMockDom } from './support.mjs';
+import { TIMELINE_DIR, findNodes, fixture, model, reference, withMockDom } from './support.mjs';
 
 test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinCursor(), and events_dropped banner', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
@@ -220,7 +225,7 @@ test('virtual-time ECU events: parsing, grouping, filtering, ticks, drawer, pinC
 
 test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click-to-pin, nearest highlight, dropped/untimed banner, 20k pagination, XSS safety, and legacy v1 invariance', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    // 1. Exact stateless 29-bit J1939 decode (PDU1 broadcast, PDU1 unicast, PDU2, DP/EDP)
+    // 1. Exact stateless 29-bit J1939 decode (PDU1 global, PDU1 specific, PDU2 null DA, DP/EDP)
     assert.deepEqual(decodeJ1939Id(0x18eeff00), {
       priority: 6,
       pgn: 0xee00,
@@ -229,6 +234,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       saHex: '0x00',
       da: 0xff,
       daHex: '0xFF',
+      daKind: 'global',
       pdu1: true,
     });
     assert.deepEqual(decodeJ1939Id(0x18ea1700), {
@@ -239,6 +245,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       saHex: '0x00',
       da: 0x17,
       daHex: '0x17',
+      daKind: 'specific',
       pdu1: true,
     });
     assert.deepEqual(decodeJ1939Id(0x0cf00400), {
@@ -247,8 +254,9 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       pgnHex: '0xF004',
       sa: 0x00,
       saHex: '0x00',
-      da: 0xff,
-      daHex: '0xFF',
+      da: null,
+      daHex: null,
+      daKind: 'none',
       pdu1: false,
     });
     // DP=1, EDP=1 (0x1B F0 04 2A -> P=6, EDP=1, DP=1, PF=0xF0, PS=0x04, SA=0x2A)
@@ -258,8 +266,9 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
       pgnHex: '0x3F004',
       sa: 0x2a,
       saHex: '0x2A',
-      da: 0xff,
-      daHex: '0xFF',
+      da: null,
+      daHex: null,
+      daKind: 'none',
       pdu1: false,
     });
     assert.equal(formatCanIdHex(0x0cf00400, true), '0x0CF00400');
@@ -273,16 +282,24 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     assert.equal(m.canFrames.length, 5);
     assert.equal(m.canDropped.length, 0);
     assert.equal(m.canFrames[0].idHex, '0x18EEFF00');
+    assert.equal(m.canFrames[0].j1939.daKind, 'global');
     assert.equal(m.canFrames[1].j1939.daHex, '0x17');
+    assert.equal(m.canFrames[1].j1939.daKind, 'specific');
     assert.equal(m.canFrames[2].j1939.pgnHex, '0xF004');
+    assert.equal(m.canFrames[2].j1939.da, null);
+    assert.equal(m.canFrames[2].j1939.daHex, null);
+    assert.equal(m.canFrames[2].j1939.daKind, 'none');
     assert.equal(m.canFrames[3].j1939, null);
     assert.equal(m.canFrames[3].fd, true);
     assert.equal(m.canFrames[4].rtr, true);
     assert.equal(modelMetadata(m, 'can_frames.timeline.json').canFrameCount, 5);
 
+    // Raw mode (default): filters by network, raw CAN ID, data, flags, visible range — never implicitly decodes J1939
     assert.equal(filterCanFrames(m.canFrames, { network: 'AUX_CAN' }).length, 2);
     assert.equal(filterCanFrames(m.canFrames, { query: 'F004' }).length, 1);
-    assert.equal(filterCanFrames(m.canFrames, { query: '0x00→0x17' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { query: '0x00→0x17' }).length, 0);
+    assert.equal(filterCanFrames(m.canFrames, { query: '0xEA00' }).length, 0);
+    assert.equal(filterCanFrames(m.canFrames, { query: '18EA1700' }).length, 1);
     assert.equal(filterCanFrames(m.canFrames, { query: 'DE AD' }).length, 1);
     assert.equal(filterCanFrames(m.canFrames, { query: 'rtr' }).length, 1);
     assert.equal(
@@ -291,6 +308,18 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
         .join(','),
       '100,250',
     );
+    // J1939 mode: excludes 11-bit STD frames, supports Src/Dest/PGN filters, and handles null daHex safely
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939' }).length, 3);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', query: '0x00→0x17' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', query: 'null' }).length, 0);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', destMode: 'global' }).length, 1);
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', destMode: 'none' }).length, 1);
+    assert.equal(
+      filterCanFrames(m.canFrames, { mode: 'j1939', destMode: 'specific', destAddr: '0x17' })
+        .length,
+      1,
+    );
+    assert.equal(filterCanFrames(m.canFrames, { mode: 'j1939', pgn: '0xEA00' }).length, 1);
 
     // 3. Legacy v1 timeline without can_frames remains unchanged (0 frames, hidden #can-frames)
     const legacyTl = reference('waits');
@@ -315,14 +344,25 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     const rows = el._shadow.querySelectorAll('[data-testid=can-frame-row]');
     assert.equal(rows.length, 5);
     assert.equal(el._shadow.querySelectorAll('[data-testid=can-dropped-banner]').length, 0);
-    // Check rendered J1939 decode + 11-bit standard + FD/RTR badges
+    // Raw mode is default: explicit Raw CAN | J1939 toggle is rendered, and NO implicit J1939 decode badges appear on 29-bit EXT frames
+    assert.equal(
+      el._shadow.querySelectorAll('[data-testid=can-frames-mode-raw]')[0].attrs['aria-pressed'],
+      'true',
+    );
+    assert.equal(
+      el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0].attrs['aria-pressed'],
+      'false',
+    );
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-excluded]').length, 0);
     assert.ok(
       rows[1].textContent.includes('0x18EA1700') &&
-        rows[1].textContent.includes('P6 PGN 0xEA00 0x00→0x17'),
+        !rows[1].textContent.includes('PGN') &&
+        !rows[1].textContent.includes('→'),
     );
     assert.ok(
       rows[2].textContent.includes('0x0CF00400') &&
-        rows[2].textContent.includes('P3 PGN 0xF004 0x00→0xFF'),
+        !rows[2].textContent.includes('PGN') &&
+        !rows[2].textContent.includes('→'),
     );
     assert.ok(
       rows[3].textContent.includes('0x123') &&
@@ -369,7 +409,7 @@ test('virtual-time CAN frames: J1939 PDU1/PDU2 + 11-bit decode, filtering, click
     netSelect.dispatchEvent({ type: 'change', target: netSelect });
 
     const searchInput = el._shadow.getElementById('can-frames-search');
-    searchInput.value = '0xEA00';
+    searchInput.value = '0x18EA1700';
     searchInput.dispatchEvent({ type: 'input', target: searchInput });
     assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 1);
     searchInput.value = '';
@@ -620,4 +660,337 @@ test('CAN and ECU event row selection clears cleanly on jumpToFailure(), focusSt
       0,
     );
   });
+});
+
+test('CAN drawer explicit Raw CAN | J1939 toggle: columns, STD exclusion notice, and Specific (0x21/0x33) vs Global (0xFF) vs PDU2 (—) filters without DBC', async () => {
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = JSON.parse(JSON.stringify(fixture('can_frames')));
+    tl.can_frames = [
+      // Same PDU1 PGN 0xEF00 (Proprietary A), SA 0x10, Specific DA 0x21
+      {
+        at_ms: 10,
+        network: 'J1939_CAN',
+        id: 0x18ef2110,
+        extended: true,
+        dlc: 8,
+        data: '0102030405060708',
+      },
+      // Same PDU1 PGN 0xEF00, SA 0x10, Specific DA 0x33
+      {
+        at_ms: 20,
+        network: 'J1939_CAN',
+        id: 0x18ef3310,
+        extended: true,
+        dlc: 8,
+        data: '1112131415161718',
+      },
+      // Same PDU1 PGN 0xEF00, SA 0x10, Global DA 0xFF
+      {
+        at_ms: 30,
+        network: 'J1939_CAN',
+        id: 0x18efff10,
+        extended: true,
+        dlc: 8,
+        data: '2122232425262728',
+      },
+      // PDU2 PGN 0xF004 (EEC1), SA 0x00, no DA (da: null, daKind: 'none')
+      {
+        at_ms: 40,
+        network: 'J1939_CAN',
+        id: 0x0cf00400,
+        extended: true,
+        dlc: 8,
+        data: '0000008025000000',
+      },
+      // Non-J1939 11-bit standard CAN frame
+      {
+        at_ms: 50,
+        network: 'AUX_CAN',
+        id: 0x123,
+        extended: false,
+        dlc: 4,
+        data: 'DEADBEEF',
+      },
+    ];
+
+    const el = new MockElement();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    const click = (node) =>
+      node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+
+    // Default Raw CAN mode: all 5 frames visible, no excluded banner, no implicit J1939 decode badges
+    const rawTable = el._shadow.querySelectorAll('[data-testid=can-frames-table]')[0];
+    assert.equal(rawTable.attrs['data-mode'], 'raw');
+    assert.deepEqual(
+      rawTable.querySelectorAll('th').map((th) => th.textContent),
+      ['Time', 'Δt', 'Network', 'CAN ID', 'DLC', 'Data'],
+    );
+    const rawRows = el._shadow.querySelectorAll('[data-testid=can-frame-row]');
+    assert.equal(rawRows.length, 5);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-excluded]').length, 0);
+    for (const r of rawRows) {
+      assert.ok(!r.textContent.includes('PGN'), `raw row must not imply J1939: ${r.textContent}`);
+    }
+
+    // Switch explicitly to J1939 mode
+    click(el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0]);
+    assert.equal(
+      el._shadow.querySelectorAll('[data-testid=can-frames-mode-j1939]')[0].attrs['aria-pressed'],
+      'true',
+    );
+    const jTable = el._shadow.querySelectorAll('[data-testid=can-frames-table]')[0];
+    assert.equal(jTable.attrs['data-mode'], 'j1939');
+    assert.deepEqual(
+      jTable.querySelectorAll('th').map((th) => th.textContent),
+      ['Time', 'Δt', 'Bus', 'Src', 'Dest', 'PGN', 'Data'],
+    );
+
+    // Excluded-STD notice banner reports 1 excluded 11-bit standard frame
+    const excludedBanner = el._shadow.querySelectorAll('[data-testid=can-j1939-excluded]')[0];
+    assert.ok(excludedBanner, 'excluded-STD notice banner must render in J1939 mode');
+    assert.ok(excludedBanner.textContent.includes('1 11-bit standard frame excluded'));
+
+    // Only the 4 extended frames remain; verify Src, Dest (0x21, 0x33, 0xFF without Global label, —), PGN + raw CAN ID
+    const jRows = el._shadow.querySelectorAll('[data-testid=can-frame-row]');
+    assert.equal(jRows.length, 4);
+    assert.deepEqual(
+      jRows.map((r) => r.querySelectorAll('.can-j1939-src')[0].textContent),
+      ['0x10', '0x10', '0x10', '0x00'],
+    );
+    assert.deepEqual(
+      jRows.map((r) => [
+        r.querySelectorAll('.can-j1939-dest')[0].textContent,
+        r.querySelectorAll('.can-j1939-dest')[0].attrs['data-da-kind'],
+      ]),
+      [
+        ['0x21', 'specific'],
+        ['0x33', 'specific'],
+        ['0xFF', 'global'],
+        ['—', 'none'],
+      ],
+    );
+    assert.ok(
+      !jRows[2].textContent.includes('Global'),
+      '0xFF must render cleanly without (Global)',
+    );
+    assert.ok(!jRows[3].textContent.includes('null'), 'PDU2 must never render null');
+    assert.ok(
+      jRows[0].querySelectorAll('.can-j1939-pgn')[0].textContent.includes('0xEF00') &&
+        jRows[0].querySelectorAll('.can-raw-id')[0].textContent === '0x18EF2110',
+    );
+    assert.ok(
+      jRows[3].querySelectorAll('.can-j1939-pgn')[0].textContent.includes('0xF004') &&
+        jRows[3].querySelectorAll('.can-raw-id')[0].textContent === '0x0CF00400',
+    );
+
+    // Filter by PGN 0xEF00 -> 3 frames (0x21, 0x33, 0xFF)
+    const pgnInput = el._shadow.getElementById('can-frames-j1939-pgn');
+    pgnInput.value = '0xEF00';
+    pgnInput.dispatchEvent({ type: 'input', target: pgnInput });
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
+
+    // Filter Dest = specific -> shows Dest addr input, narrows to 0x21 & 0x33
+    const destModeSel = el._shadow.getElementById('can-frames-j1939-dest-mode');
+    const destAddrInput = el._shadow.getElementById('can-frames-j1939-dest-addr');
+    assert.equal(destAddrInput.hidden, true);
+    destModeSel.value = 'specific';
+    destModeSel.dispatchEvent({ type: 'change', target: destModeSel });
+    assert.equal(destAddrInput.hidden, false);
+    assert.deepEqual(
+      el._shadow
+        .querySelectorAll('[data-testid=can-frame-row]')
+        .map((r) => r.querySelectorAll('.can-j1939-dest')[0].textContent),
+      ['0x21', '0x33'],
+    );
+
+    // Narrow Specific Dest addr to 0x21, then 0x33
+    destAddrInput.value = '0x21';
+    destAddrInput.dispatchEvent({ type: 'input', target: destAddrInput });
+    assert.deepEqual(
+      el._shadow.querySelectorAll('[data-testid=can-frame-row]').map((r) => r.attrs['data-can-at']),
+      ['10'],
+    );
+    destAddrInput.value = '33';
+    destAddrInput.dispatchEvent({ type: 'input', target: destAddrInput });
+    assert.deepEqual(
+      el._shadow.querySelectorAll('[data-testid=can-frame-row]').map((r) => r.attrs['data-can-at']),
+      ['20'],
+    );
+
+    // Switch Dest = global -> hides Dest addr input, shows only 0xFF
+    destModeSel.value = 'global';
+    destModeSel.dispatchEvent({ type: 'change', target: destModeSel });
+    assert.equal(destAddrInput.hidden, true);
+    assert.deepEqual(
+      el._shadow.querySelectorAll('[data-testid=can-frame-row]').map((r) => r.attrs['data-can-at']),
+      ['30'],
+    );
+
+    // Clear PGN, switch Dest = none -> shows only PDU2 (—)
+    pgnInput.value = '';
+    pgnInput.dispatchEvent({ type: 'input', target: pgnInput });
+    destModeSel.value = 'none';
+    destModeSel.dispatchEvent({ type: 'change', target: destModeSel });
+    assert.deepEqual(
+      el._shadow.querySelectorAll('[data-testid=can-frame-row]').map((r) => r.attrs['data-can-at']),
+      ['40'],
+    );
+
+    // Filter Src = 0x10 with Dest = all -> 3 frames; search "null" matches 0 frames
+    destModeSel.value = 'all';
+    destModeSel.dispatchEvent({ type: 'change', target: destModeSel });
+    const srcInput = el._shadow.getElementById('can-frames-j1939-src');
+    srcInput.value = '0x10';
+    srcInput.dispatchEvent({ type: 'input', target: srcInput });
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
+    srcInput.value = '';
+    srcInput.dispatchEvent({ type: 'input', target: srcInput });
+    const searchInput = el._shadow.getElementById('can-frames-search');
+    searchInput.value = 'null';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 0);
+    searchInput.value = '';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+
+    // Language switch to JA preserves J1939 mode and translates columns & excluded banner
+    el.setAttribute('lang', 'ja');
+    el.attributeChangedCallback('lang', null, 'ja');
+    await new Promise((r) => Promise.resolve().then(r));
+    assert.deepEqual(
+      el._shadow
+        .querySelectorAll('[data-testid=can-frames-table]')[0]
+        .querySelectorAll('th')
+        .map((th) => th.textContent),
+      ['時刻', 'Δt', 'バス', 'Src', 'Dest', 'PGN', 'データ'],
+    );
+    assert.ok(
+      el._shadow
+        .querySelectorAll('[data-testid=can-j1939-excluded]')[0]
+        .textContent.includes('11-bit 標準フレーム 1 件は J1939 対象外'),
+    );
+
+    // Switch back to Raw CAN mode -> all 5 frames visible again, excluded banner removed
+    click(el._shadow.querySelectorAll('[data-testid=can-frames-mode-raw]')[0]);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 5);
+    assert.equal(el._shadow.querySelectorAll('[data-testid=can-j1939-excluded]').length, 0);
+  });
+});
+
+test('page.js ?at=<ms> deep link pins cursor once on first load and ignores invalid values', () => {
+  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
+
+  function runPageWithSearch(search) {
+    const pinned = [];
+    const loadListeners = [];
+    const makeEl = (id) => ({
+      id,
+      hidden: false,
+      textContent: '',
+      value: '',
+      dataset: {},
+      classList: { add() {}, remove() {} },
+      addEventListener() {},
+      replaceChildren() {},
+      click() {},
+    });
+    const byId = new Map([
+      ['load', makeEl('load')],
+      ['page-error', makeEl('page-error')],
+      ['open', makeEl('open')],
+      ['file', makeEl('file')],
+      ['timeline-data', makeEl('timeline-data')],
+    ]);
+    const timeline = {
+      lang: '',
+      messages: null,
+      token: null,
+      src: '',
+      data: null,
+      fileName: '',
+      addEventListener(type, fn) {
+        if (type === 'load') loadListeners.push(fn);
+      },
+      pinCursor(atMs) {
+        pinned.push(atMs);
+        return true;
+      },
+    };
+    const mockWindow = {
+      VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
+      sessionStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+    };
+    const mockDocument = {
+      documentElement: { lang: '' },
+      title: '',
+      body: { textContent: '', classList: { add() {}, remove() {} } },
+      getElementById: (id) => byId.get(id) ?? null,
+      querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
+      querySelectorAll: () => [],
+      createElement: () => ({ textContent: '' }),
+      addEventListener() {},
+    };
+    const mockLocation = { search, hash: '', pathname: '/timeline/' };
+    const mockCustomElements = { get: () => true };
+    const mockHistory = { state: null, replaceState() {} };
+    const mockNavigator = { languages: ['en'], language: 'en' };
+
+    new Function(
+      'window',
+      'document',
+      'location',
+      'customElements',
+      'history',
+      'navigator',
+      'URLSearchParams',
+      pageCode,
+    )(
+      mockWindow,
+      mockDocument,
+      mockLocation,
+      mockCustomElements,
+      mockHistory,
+      mockNavigator,
+      URLSearchParams,
+    );
+
+    const fireLoad = () => {
+      for (const fn of loadListeners) {
+        fn({ detail: { scenario: 'test', manual: false } });
+      }
+    };
+    return { pinned, fireLoad, timeline };
+  }
+
+  // Valid non-negative finite ms: pins once on initial load, not on subsequent file loads
+  const valid = runPageWithSearch('?src=%2Fapi%2Ftimeline%2Frun1&at=125.5');
+  assert.equal(valid.timeline.src, '/api/timeline/run1');
+  assert.deepEqual(valid.pinned, []);
+  valid.fireLoad();
+  assert.deepEqual(valid.pinned, [125.5]);
+  valid.fireLoad();
+  assert.deepEqual(valid.pinned, [125.5]);
+
+  // Zero ms is valid
+  const zero = runPageWithSearch('?src=%2Fapi%2Ftimeline%2Frun1&at=0');
+  zero.fireLoad();
+  assert.deepEqual(zero.pinned, [0]);
+
+  // Empty, whitespace, negative, NaN, Infinity, non-numeric are ignored
+  for (const badSearch of [
+    '?src=%2Fapi%2Ftimeline%2Frun1',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=%20%20',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=-10',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=NaN',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=Infinity',
+    '?src=%2Fapi%2Ftimeline%2Frun1&at=abc',
+  ]) {
+    const run = runPageWithSearch(badSearch);
+    run.fireLoad();
+    assert.deepEqual(run.pinned, [], `expected no pinCursor for ${badSearch}`);
+  }
 });

@@ -1336,6 +1336,34 @@ tr.ecu-event-row:focus-visible {
   gap: 6px 10px;
   margin: 8px 0 6px;
 }
+.can-mode-toggle {
+  display: inline-flex;
+  border: 1px solid var(--_border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--_bg);
+}
+.can-mode-btn {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 2px 9px;
+  font-weight: 500;
+}
+.can-mode-btn + .can-mode-btn {
+  border-left: 1px solid var(--_border);
+}
+.can-mode-btn[aria-pressed='true'] {
+  background: var(--_selection);
+  color: var(--_sent);
+  font-weight: 600;
+}
+.can-j1939-excluded {
+  margin: 6px 0 4px;
+  padding: 6px 10px;
+  border-left-color: var(--_neutral);
+  color: var(--_muted);
+}
 .can-frames-controls select,
 .can-frames-controls input[type='search'] {
   font: inherit;
@@ -1349,6 +1377,15 @@ tr.ecu-event-row:focus-visible {
   min-width: 160px;
   flex: 1 1 200px;
   max-width: 320px;
+}
+.can-frames-controls input.can-j1939-input {
+  min-width: 92px;
+  flex: 0 1 110px;
+  max-width: 132px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+.can-frames-controls input[hidden] {
+  display: none;
 }
 .can-frames-visible-toggle {
   display: inline-flex;
@@ -1385,7 +1422,10 @@ tr.can-frame-row:focus-visible {
   outline: 2px solid var(--_sent);
   outline-offset: -2px;
 }
-.can-id-cell {
+.can-id-cell,
+.can-j1939-src,
+.can-j1939-dest,
+.can-j1939-pgn {
   white-space: nowrap;
 }
 .can-flag {
@@ -1398,7 +1438,7 @@ tr.can-frame-row:focus-visible {
   border: 1px solid var(--_border);
   color: var(--_muted);
 }
-.can-j1939 {
+.can-raw-id {
   margin-left: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;

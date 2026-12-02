@@ -733,6 +733,9 @@ export interface TimelineEcuEventGroup {
   events: TimelineEcuEvent[];
 }
 
+/** How the destination address field applies to a decoded 29-bit J1939 identifier. */
+export type J1939DaKind = 'specific' | 'global' | 'none';
+
 /** Decoded 29-bit J1939 CAN identifier fields. */
 export interface J1939Decoded {
   priority: number;
@@ -740,8 +743,9 @@ export interface J1939Decoded {
   pgnHex: string;
   sa: number;
   saHex: string;
-  da: number;
-  daHex: string;
+  da: number | null;
+  daHex: string | null;
+  daKind: J1939DaKind;
   pdu1: boolean;
 }
 
@@ -807,10 +811,21 @@ export interface EcuEventFilterOptions {
   view?: TimelineView | null;
 }
 
+/** Trace display/filter mode for CAN frames (`raw` default; explicit `j1939` decode). */
+export type CanTraceMode = 'raw' | 'j1939';
+
+/** Destination address filter mode in J1939 CAN trace mode. */
+export type J1939DestFilterMode = 'all' | 'specific' | 'global' | 'none';
+
 /** Filter criteria accepted by `filterCanFrames()`. */
 export interface CanFrameFilterOptions {
+  mode?: CanTraceMode;
   network?: string;
   query?: string;
+  src?: string;
+  destMode?: J1939DestFilterMode;
+  destAddr?: string;
+  pgn?: string;
   visibleOnly?: boolean;
   view?: TimelineView | null;
 }

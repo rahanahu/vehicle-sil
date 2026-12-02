@@ -310,20 +310,31 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
         { missing: true },
       );
 
-      // J1939 decoding (PDU2 broadcast + PDU1 peer-to-peer).
+      // J1939 decoding (PDU2 broadcast + PDU1 peer-to-peer + PDU1 global).
       const pdu2 = decodeJ1939Id(0x18fef100);
       assert.equal(pdu2.priority, 6);
       assert.equal(pdu2.pgn, 0xfef1);
       assert.equal(pdu2.pgnHex, '0xFEF1');
       assert.equal(pdu2.sa, 0x00);
-      assert.equal(pdu2.da, 0xff);
+      assert.equal(pdu2.da, null);
+      assert.equal(pdu2.daHex, null);
+      assert.equal(pdu2.daKind, 'none');
       assert.equal(pdu2.pdu1, false);
 
       const pdu1 = decodeJ1939Id(0x18ea0b21);
       assert.equal(pdu1.pgn, 0xea00);
       assert.equal(pdu1.da, 0x0b);
+      assert.equal(pdu1.daHex, '0x0B');
+      assert.equal(pdu1.daKind, 'specific');
       assert.equal(pdu1.sa, 0x21);
       assert.equal(pdu1.pdu1, true);
+
+      const pdu1Global = decodeJ1939Id(0x18eeff00);
+      assert.equal(pdu1Global.pgn, 0xee00);
+      assert.equal(pdu1Global.da, 0xff);
+      assert.equal(pdu1Global.daHex, '0xFF');
+      assert.equal(pdu1Global.daKind, 'global');
+      assert.equal(pdu1Global.pdu1, true);
 
       // CAN frame and ECU event filters.
       const filteredCan = filterCanFrames(model.canFrames, {
@@ -409,8 +420,21 @@ if (parsed.timeline) {
   const gap: TimelineSeriesGap | undefined = firstVar?.gaps.sampled;
   const val: TimelineValueAtResult | null = valueAt(series, 10, model.recordedTo, gap);
   const j1939: J1939Decoded = decodeJ1939Id(0x18fef100);
-  const canOpts: CanFrameFilterOptions = { network: 'can0', visibleOnly: true, view: model.domain };
+  const daVal: number | null = j1939.da;
+  const daHexVal: string | null = j1939.daHex;
+  const daKindVal: 'specific' | 'global' | 'none' = j1939.daKind;
+  const canOpts: CanFrameFilterOptions = {
+    mode: 'j1939',
+    network: 'can0',
+    src: '0x00',
+    destMode: 'specific',
+    destAddr: '0x21',
+    pgn: '0xFEF1',
+    visibleOnly: true,
+    view: model.domain,
+  };
   const frames: TimelineCanFrame[] = filterCanFrames(model.canFrames, canOpts);
+  void [daVal, daHexVal, daKindVal];
   const evOpts: EcuEventFilterOptions = { participant: 'Engine', level: 'error' };
   const events: TimelineEcuEvent[] = filterEcuEvents(model.events, evOpts);
   const msgs: VehicleSilTimelineMessages = TIMELINE_MESSAGES;
