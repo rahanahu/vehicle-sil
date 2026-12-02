@@ -275,7 +275,7 @@ def main() -> int:
                         help="do not run uv sync --locked (use the existing .venv)")
     parser.add_argument("-k", dest="keyword", help="only the server tests matching this pytest -k expression")
     parser.add_argument("-n", "--workers", type=int, metavar="N",
-                        help="pytest-xdist workers for pytest steps (server, example, contract export; default: up to 4 "
+                        help="pytest-xdist workers for pytest steps (server, example, contract export; default: up to 12 "
                         "on a full run, serial with -k or TEST targets; 1 disables xdist)")
     parser.add_argument("--tag", default="gui", help="prefix of the log names (default: gui)")
     parser.add_argument("--json", action="store_true",
@@ -338,12 +338,12 @@ def main() -> int:
         pytest += ["-k", args.keyword]
     protocol_out = ROOT / "build" / "gui-protocol"
     examples_out = protocol_out / "examples"
-    default_workers = min(os.cpu_count() or 1, 4)
+    default_workers = min(os.cpu_count() or 1, 12)
     effective_workers = args.workers if args.workers is not None else default_workers
     if args.workers is not None:
         if args.workers > 1:
             pytest += ["-n", str(args.workers)]
-    elif not server_only:
+    elif not server_only and default_workers > 1:
         pytest += ["-n", str(default_workers)]
     steps = [] if args.no_sync else [Step("sync", [uv, "sync", "--locked"])]
     skipped_server = "--skip-server" if args.skip_server else None

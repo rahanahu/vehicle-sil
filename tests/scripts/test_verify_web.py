@@ -553,6 +553,48 @@ class VerifyWebFilteringTest(unittest.TestCase):
             self.assertIn("--e2e-spec", err)
             self.assertEqual(ran, [])
 
+    def test_run_step_sets_ci_for_non_e2e_and_preserves_caller_ci_for_e2e(self) -> None:
+        captured: list[tuple[str, dict[str, str]]] = []
+
+        class FakePopen:
+            def __init__(self, _cmd, *, env, **_kwargs):
+                captured.append((current_step, dict(env)))
+
+            def wait(self) -> int:
+                return 0
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        local_base = {"NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
+        ci_base = {**local_base, "CI": "true"}
+
+        with (
+            mock.patch.object(verify_web_mod, "WEB", self.web_dir),
+            mock.patch.object(verify_web_mod.subprocess, "Popen", FakePopen),
+        ):
+            for current_step, base_env in (
+                ("test", local_base),
+                ("e2e", local_base),
+                ("e2e-dev", local_base),
+                ("e2e", ci_base),
+            ):
+                step = verify_web_mod.Step(current_step, ["/fake/npm", "run", current_step])
+                verify_web_mod.run_step(step, base_env, self.log_dir / f"{current_step}.log")
+
+        env_by_case = [(name, env.get("CI"), env.get("NO_COLOR")) for name, env in captured]
+        self.assertEqual(
+            env_by_case,
+            [
+                ("test", "1", "1"),
+                ("e2e", None, None),
+                ("e2e-dev", None, None),
+                ("e2e", "true", None),
+            ],
+        )
+
+        pw_cfg = (ROOT / "gui" / "web" / "playwright.config.ts").read_text(encoding="utf-8")
+        self.assertIn("PLAYWRIGHT_WORKERS", pw_cfg)
+        self.assertIn("Math.min(8, Math.max(2, Math.floor(cpus().length / 2)))", pw_cfg)
+
 
 class VerifyGuiFilteringTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -658,6 +700,22 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             self.assertEqual(code, 2, (bad, err))
             self.assertIn("--workers", err)
             self.assertEqual(ran, [])
+
+    def test_default_workers_scales_with_cpu_count_and_keeps_4_vcpu_ci_unchanged(self) -> None:
+        for cpu_count, expected_n in ((4, "4"), (8, "8"), (24, "12")):
+            with mock.patch.object(verify_gui_mod.os, "cpu_count", return_value=cpu_count):
+                code, out, err, ran, _ = self._run_main(["--no-sync", "--no-wait"])
+            self.assertEqual(code, 0, (cpu_count, err + out))
+            by_name = dict(ran)
+            self.assertEqual(by_name["server"][by_name["server"].index("-n") + 1], expected_n, cpu_count)
+            self.assertEqual(by_name["example"][by_name["example"].index("-n") + 1], expected_n, cpu_count)
+
+        with mock.patch.object(verify_gui_mod.os, "cpu_count", return_value=1):
+            code, out, err, ran, _ = self._run_main(["--no-sync", "--no-wait"])
+        self.assertEqual(code, 0, err + out)
+        by_name = dict(ran)
+        self.assertNotIn("-n", by_name["server"])
+        self.assertNotIn("-n", by_name["example"])
 
     def test_positional_targets_implies_server_only_without_n_or_ignore(self) -> None:
         target = "gui/server/tests/test_availability.py"

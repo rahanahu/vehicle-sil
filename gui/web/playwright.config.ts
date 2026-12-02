@@ -9,6 +9,17 @@ import { scaled } from './e2e/support/timeouts';
 // 切り替えは設定ファイルで行う（環境変数は Windows の npm スクリプトで書き方が変わるため）。
 export type E2eMode = 'static' | 'dev';
 
+const parsePlaywrightWorkers = (): number | undefined => {
+  const raw = process.env['PLAYWRIGHT_WORKERS']?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`PLAYWRIGHT_WORKERS must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return Number(raw);
+};
+
 const junitOutputFile = (mode: E2eMode): string => {
   const fromEnv = process.env['VEHICLE_SIL_PLAYWRIGHT_JUNIT']?.trim();
   if (fromEnv) {
@@ -36,9 +47,8 @@ export const e2eConfig = (mode: E2eMode) => {
     fullyParallel: false,
     workers:
       mode === 'static'
-        ? process.env['CI']
-          ? 3
-          : Math.min(4, Math.max(2, Math.floor(cpus().length / 2)))
+        ? (parsePlaywrightWorkers() ??
+          (process.env['CI'] ? 3 : Math.min(8, Math.max(2, Math.floor(cpus().length / 2)))))
         : 1,
     retries: 0,
     forbidOnly: true,
