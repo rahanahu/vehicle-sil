@@ -490,6 +490,21 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         fixture_install = next(s for s in gui_steps if s.get("name") == "Install consumer fixture packages")
         self.assertIn("steps.consumer-fixture-modules.outputs.cache-hit != 'true'", fixture_install["if"])
 
+        wb_cache = next(s for s in gui_steps if s.get("id") == "workbench-node-modules")
+        self.assertEqual(wb_cache["if"], "needs.changes.outputs.docs_only != 'true'")
+        self.assertEqual(wb_cache["with"]["path"], "gui/web/workbench/node_modules")
+        self.assertEqual(
+            wb_cache["with"]["key"],
+            "workbench-node-modules-${{ runner.os }}-${{ runner.arch }}-"
+            "${{ steps.setup-node.outputs.node-version }}-"
+            "${{ hashFiles('gui/web/workbench/package-lock.json') }}",
+        )
+        wb_install = next(s for s in gui_steps if s.get("name") == "Install the packages of the Workbench")
+        self.assertEqual(
+            wb_install["if"],
+            "needs.changes.outputs.docs_only != 'true' && steps.workbench-node-modules.outputs.cache-hit != 'true'",
+        )
+
     def test_ci_sanitizers_use_o1_g1_and_tsan_warns_on_pr_failure(self):
         linux_run = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "Configure, build and test")["run"]
         self.assertIn("linux-clang-asan)", linux_run)

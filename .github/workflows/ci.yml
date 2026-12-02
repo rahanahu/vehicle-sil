@@ -1030,8 +1030,14 @@ jobs:
         run: python3 scripts/verify-gui.py --skip-server --skip-contract --skip-install --no-wait --tag ci
       # The Workbench example (gui/web/workbench) has its own packages and build, and its browser tests skip
       # themselves unless VEHICLE_SIL_VERIFY_WORKBENCH is set (verify-web.py --workbench sets it).
-      - name: Install the packages of the Workbench
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: workbench-node-modules
         if: needs.changes.outputs.docs_only != 'true'
+        with:
+          path: gui/web/workbench/node_modules
+          key: workbench-node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-node.outputs.node-version }}-${{ hashFiles('gui/web/workbench/package-lock.json') }}
+      - name: Install the packages of the Workbench
+        if: needs.changes.outputs.docs_only != 'true' && steps.workbench-node-modules.outputs.cache-hit != 'true'
         run: npm --prefix gui/web/workbench ci --no-fund --no-audit
       - name: Workbench (build and browser tests)
         if: needs.changes.outputs.docs_only != 'true'

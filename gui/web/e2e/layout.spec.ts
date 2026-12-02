@@ -4,6 +4,8 @@ import { Page, expect, test } from './support/gui-test';
 import { guiToken } from './support/gui-server';
 import { VIEWPORTS, Viewport, findLayoutProblems } from './support/layout';
 
+test.describe.configure({ mode: 'parallel' });
+
 /**
  * 確かめる経路と、その画面の見出し。最初のもの（中身を固定した試験用の画面）は、ほかの試験も使う。
  * 実行の画面は、いろいろな状態での崩れを run.spec.ts でも確かめる。
@@ -25,17 +27,31 @@ async function open(page: Page, path: string, heading: string) {
   await expect(page.getByRole('heading', { level: 1, name: heading })).toBeVisible();
 }
 
-for (const viewport of VIEWPORTS) {
-  test.describe(`${viewport.width}x${viewport.height}`, () => {
-    test.use({ viewport: { width: viewport.width, height: viewport.height } });
+async function resetScroll(page: Page) {
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+  });
+}
 
-    for (const route of ROUTES) {
-      test(`${route.path} lays out without overflow or overlap`, async ({ page }, testInfo) => {
-        await open(page, route.path, route.heading);
-        const nav = page.getByTestId('nav');
+for (const route of ROUTES) {
+  test(`${route.path || 'run'} lays out without overflow or overlap across viewports`, async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: VIEWPORTS[0].width, height: VIEWPORTS[0].height });
+    await open(page, route.path, route.heading);
+    const nav = page.getByTestId('nav');
+    for (const viewport of VIEWPORTS) {
+      await test.step(`${viewport.width}x${viewport.height}`, async () => {
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+        await resetScroll(page);
         await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
         await expect(page.getByTestId('app-title')).toBeVisible();
-        expect(await findLayoutProblems(page)).toEqual([]);
+        await expect
+          .poll(() => findLayoutProblems(page), {
+            message: `${route.path || 'run'} at ${viewport.width}x${viewport.height}`,
+          })
+          .toEqual([]);
 
         if (SCREENSHOT_WIDTHS.includes(viewport.width)) {
           await page.screenshot({
@@ -47,6 +63,12 @@ for (const viewport of VIEWPORTS) {
         }
       });
     }
+  });
+}
+
+for (const viewport of VIEWPORTS) {
+  test.describe(`${viewport.width}x${viewport.height}`, () => {
+    test.use({ viewport: { width: viewport.width, height: viewport.height } });
 
     test('the navigation follows the width and the keyboard', async ({ page }) => {
       await open(page, ROUTES[0].path, ROUTES[0].heading);
@@ -59,26 +81,35 @@ for (const viewport of VIEWPORTS) {
 test.describe('in English', () => {
   test.use({ locale: 'en-US' });
 
-  for (const viewport of VIEWPORTS) {
-    for (const route of ROUTES) {
-      test(`${viewport.width}x${viewport.height}: ${route.path} lays out without overflow or overlap`, async ({
-        page,
-      }, testInfo) => {
-        await page.setViewportSize({ width: viewport.width, height: viewport.height });
-        await open(page, route.path, route.english);
-        await expect(page.getByTestId('nav')).toHaveAttribute('data-nav-mode', viewport.navMode);
-        await expect(page.getByTestId('language-menu')).toBeInViewport({ ratio: 1 });
-        expect(await findLayoutProblems(page)).toEqual([]);
-        if (SCREENSHOT_WIDTHS.includes(viewport.width)) {
-          await page.screenshot({
-            path: testInfo.outputPath(
-              `layout-en-${route.path.replace(/\W+/g, '-') || 'run'}-${viewport.width}.png`,
-            ),
-            fullPage: true,
-          });
-        }
-      });
-    }
+  for (const route of ROUTES) {
+    test(`${route.path || 'run'} lays out without overflow or overlap across viewports`, async ({
+      page,
+    }, testInfo) => {
+      await page.setViewportSize({ width: VIEWPORTS[0].width, height: VIEWPORTS[0].height });
+      await open(page, route.path, route.english);
+      const nav = page.getByTestId('nav');
+      for (const viewport of VIEWPORTS) {
+        await test.step(`${viewport.width}x${viewport.height}`, async () => {
+          await page.setViewportSize({ width: viewport.width, height: viewport.height });
+          await resetScroll(page);
+          await expect(nav).toHaveAttribute('data-nav-mode', viewport.navMode);
+          await expect(page.getByTestId('language-menu')).toBeInViewport({ ratio: 1 });
+          await expect
+            .poll(() => findLayoutProblems(page), {
+              message: `en ${route.path || 'run'} at ${viewport.width}x${viewport.height}`,
+            })
+            .toEqual([]);
+          if (SCREENSHOT_WIDTHS.includes(viewport.width)) {
+            await page.screenshot({
+              path: testInfo.outputPath(
+                `layout-en-${route.path.replace(/\W+/g, '-') || 'run'}-${viewport.width}.png`,
+              ),
+              fullPage: true,
+            });
+          }
+        });
+      }
+    });
   }
 });
 
