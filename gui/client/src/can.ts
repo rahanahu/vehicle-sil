@@ -7,6 +7,7 @@
  */
 
 import { J1939Decoded, decodeJ1939Id, formatCanDataHex, formatCanIdHex } from './can-j1939';
+import { CanLatestAccumulator, CanLatestEntry, MAX_CAN_LATEST_KEYS } from './can-latest';
 import type { ConnectionState } from './connection';
 import {
   CanDropCounts,
@@ -87,6 +88,12 @@ export interface CanSnapshot {
   summary: CanSummary | null;
   /** Bounded ring of received CAN frames (newest last, at most `MAX_CLIENT_CAN_FRAMES`). */
   frames: readonly CanFrame[];
+  /** Incremental per-`(network, extended, id)` latest entries decoupled from ring eviction. */
+  latest: readonly CanLatestEntry[];
+  /** Unseen keys skipped once `MAX_CAN_LATEST_KEYS` distinct entries are tracked in this run. */
+  latestOverflow: number;
+  /** Highest finite virtual timestamp (`atMs`) observed in the current run, decoupled from ring eviction. */
+  maxAtMs: number | null;
   /** Cumulative frames skipped for this slow WS client across `can_frames` batches in the current run. */
   clientDropped: number;
   /** Number of oldest frames evicted from the client-side ring buffer in the current run. */
@@ -178,6 +185,8 @@ export class CanFeed implements ClientCan {
   private runId: string | null = null;
   private summary: CanSummary | null = null;
   private frames: CanFrame[] = [];
+  private readonly latestAccumulator = new CanLatestAccumulator(MAX_CAN_LATEST_KEYS);
+  private maxAtMs: number | null = null;
   private latestSeq = 0;
   private clientDropped = 0;
   private clientEvicted = 0;
@@ -274,12 +283,21 @@ export class CanFeed implements ClientCan {
   }
 
   clear(): void {
-    if (this.frames.length === 0 && this.lastTimedAtMs === null && this.clientEvicted === 0) {
+    if (
+      this.frames.length === 0 &&
+      this.lastTimedAtMs === null &&
+      this.clientEvicted === 0 &&
+      this.latestAccumulator.entries().length === 0 &&
+      this.latestAccumulator.overflowCount() === 0 &&
+      this.maxAtMs === null
+    ) {
       return;
     }
     this.frames = [];
     this.lastTimedAtMs = null;
     this.clientEvicted = 0;
+    this.latestAccumulator.reset();
+    this.maxAtMs = null;
     this.publish();
   }
 
@@ -440,12 +458,16 @@ export class CanFeed implements ClientCan {
       const extended = (flags & 1) !== 0;
       const rtr = (flags & 2) !== 0;
       const fd = (flags & 4) !== 0;
+      const finiteAtMs = atMs !== null && Number.isFinite(atMs) ? atMs : null;
       const deltaMs =
-        atMs !== null && this.lastTimedAtMs !== null ? atMs - this.lastTimedAtMs : null;
-      if (atMs !== null) {
-        this.lastTimedAtMs = atMs;
+        finiteAtMs !== null && this.lastTimedAtMs !== null ? finiteAtMs - this.lastTimedAtMs : null;
+      if (finiteAtMs !== null) {
+        this.lastTimedAtMs = finiteAtMs;
+        if (this.maxAtMs === null || finiteAtMs > this.maxAtMs) {
+          this.maxAtMs = finiteAtMs;
+        }
       }
-      added.push({
+      const frame: CanFrame = {
         seq,
         atMs,
         deltaMs,
@@ -459,7 +481,9 @@ export class CanFeed implements ClientCan {
         dataHex,
         dataSpaced: formatCanDataHex(dataHex),
         j1939: extended ? decodeJ1939Id(id) : null,
-      });
+      };
+      this.latestAccumulator.push(frame);
+      added.push(frame);
     }
 
     if (message.frames.length === 0 && !message.has_more && message.latest_seq > this.latestSeq) {
@@ -504,6 +528,8 @@ export class CanFeed implements ClientCan {
     this.runId = nextRunId;
     this.summary = null;
     this.frames = [];
+    this.latestAccumulator.reset();
+    this.maxAtMs = null;
     this.latestSeq = 0;
     this.clientDropped = 0;
     this.clientEvicted = 0;
@@ -547,6 +573,9 @@ export class CanFeed implements ClientCan {
       visibility: deriveVisibility(this.connected, this.runId, this.summary),
       summary: this.summary,
       frames: this.frames,
+      latest: this.latestAccumulator.entries(),
+      latestOverflow: this.latestAccumulator.overflowCount(),
+      maxAtMs: this.maxAtMs,
       clientDropped: this.clientDropped,
       clientEvicted: this.clientEvicted,
       watching: this.watchers.size > 0,

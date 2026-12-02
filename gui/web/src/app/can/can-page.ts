@@ -10,16 +10,22 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatCardModule } from '@angular/material/card';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { MatSelectModule } from '@angular/material/select';
 import { RouterLink } from '@angular/router';
-import { CanFrame, CanVisibilityState, parseCanHexId } from '@vehicle-sil/gui-client';
+import {
+  CanFrame,
+  CanLatestEntry,
+  CanVisibilityState,
+  isCanLatestStale,
+  parseCanHexId,
+} from '@vehicle-sil/gui-client';
 import { AuthToken } from '../core/auth/auth-token';
 import { CanMonitor } from '../core/session/can-monitor';
 import { ServerConnection } from '../core/session/server-connection';
+import { SimulationTime } from '../core/session/simulation-time';
+
+/** 表示ビューの種類: 時系列トレースまたは ID 別最新値（固定行）。 */
+export type CanViewKind = 'trace' | 'latest';
 
 /** トレースの表示モード。29-bit 拡張フレームを暗黙に J1939 とみなさないため、明示的に切り替える。 */
 export type CanTraceMode = 'raw' | 'j1939';
@@ -29,6 +35,27 @@ export type CanFormatFilter = 'all' | 'std' | 'ext';
 
 /** J1939 モードの宛先アドレス（DA）絞り込みモード。 */
 export type J1939DestFilterMode = 'all' | 'specific' | 'global' | 'none';
+
+/** ID 別最新値行の状態区分。 */
+export type CanLatestStatus = 'changed' | 'active' | 'stale';
+
+/** ID 別最新値テーブル 1 行分の表示モデル。 */
+export interface CanLatestRow {
+  entry: CanLatestEntry;
+  bytes: readonly string[];
+  status: CanLatestStatus;
+}
+
+/** ID 別最新値ビューから開いたインスペクターに付随する集計メタデータ。 */
+export interface SelectedLatestMeta {
+  key: string;
+  prevDataSpaced: string | null;
+  changedBytes: readonly boolean[];
+  changedByteCount: number;
+  lengthChanged: boolean;
+  count: number;
+  lastIntervalMs: number | null;
+}
 
 /** 既定で DOM に描画する最新フレーム件数の上限（10,000 件保持しても描画を軽く保つ）。 */
 export const DEFAULT_RENDER_WINDOW = 300;
@@ -48,6 +75,11 @@ function parseHexByte(input: string, max = 0xff): number | null {
   const value = parseCanHexId(input);
   if (value === null || value > max) return null;
   return value;
+}
+
+function splitSpacedBytes(dataSpaced: string): readonly string[] {
+  const trimmed = dataSpaced.trim();
+  return trimmed ? trimmed.split(/\s+/) : [];
 }
 
 function matchesRawCanId(frame: CanFrame, query: string): boolean {
@@ -115,6 +147,11 @@ export function formatDeltaMs(value: number | null): string {
   return `${sign}${Math.abs(value).toFixed(3)}`;
 }
 
+export function formatIntervalMs(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return value.toFixed(3);
+}
+
 /** 欠落カウントの内訳 1 項目。 */
 export interface DropBreakdownItem {
   key: 'queue' | 'stream' | 'untimed' | 'buffer' | 'client';
@@ -126,6 +163,7 @@ export interface DropBreakdownItem {
  * ライブ CAN トレース画面（`/can`）。
  *
  * - 表示している間だけ `CanMonitor.watch()` で `watch_can` を購読し、画面を離れると `unwatch_can` を送る。
+ * - 時系列 Trace と ID 別最新値（固定行・変化バイト強調・停滞検知）を切り替えられる。
  * - Raw CAN（既定）と明示的な J1939 トレースモードを切り替えられる。
  * - 未接続・記録オフ・待機中・欠落・絞り込み一致 0 件を、それぞれ別の状態として明示する。
  * - 「追従を一時停止」は表示の更新と自動スクロールだけを止め、シミュレーションや記録は止めない。
@@ -133,15 +171,7 @@ export interface DropBreakdownItem {
 @Component({
   selector: 'app-can-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [
-    MatButtonModule,
-    MatButtonToggleModule,
-    MatCardModule,
-    MatFormFieldModule,
-    MatInputModule,
-    MatSelectModule,
-    RouterLink,
-  ],
+  imports: [MatButtonModule, MatCardModule, RouterLink],
   templateUrl: './can-page.html',
   styleUrl: './can-page.css',
 })
@@ -149,9 +179,13 @@ export class CanPage {
   protected readonly auth = inject(AuthToken);
   protected readonly monitor = inject(CanMonitor);
   protected readonly server = inject(ServerConnection);
+  protected readonly simTime = inject(SimulationTime);
 
   private readonly tableWrapper = viewChild<ElementRef<HTMLElement>>('tableWrapper');
   private lastScrollTop = 0;
+
+  /** 表示ビュー: 時系列 Trace（既定）または ID 別最新値。 */
+  protected readonly viewKind = signal<CanViewKind>('trace');
 
   /** 表示モード: Raw CAN（既定）または J1939。 */
   protected readonly mode = signal<CanTraceMode>('raw');
@@ -181,6 +215,12 @@ export class CanPage {
    * インスペクターの表示は消えない（実行が切り替わったときだけ解除する）。
    */
   protected readonly selectedFrame = linkedSignal<string | null, CanFrame | null>({
+    source: this.monitor.runId,
+    computation: () => null,
+  });
+
+  /** ID 別最新値ビューから選択したときの付随メタデータ（前回データ・変化バイト数・受信回数・間隔）。 */
+  protected readonly selectedLatestMeta = linkedSignal<string | null, SelectedLatestMeta | null>({
     source: this.monitor.runId,
     computation: () => null,
   });
@@ -223,9 +263,8 @@ export class CanPage {
     );
   });
 
-  /** 現在のモードとフィルターに一致するフレーム列（古い順）。 */
-  protected readonly filteredFrames = computed<readonly CanFrame[]>(() => {
-    const frames = this.displayFrames();
+  /** 現在のモードとフィルター条件に一致するかを判定する共通関数。 */
+  private readonly frameMatcher = computed<(frame: CanFrame) => boolean>(() => {
     const mode = this.mode();
     const bus = this.busFilter();
     const data = this.dataFilter();
@@ -233,13 +272,13 @@ export class CanPage {
     if (mode === 'raw') {
       const format = this.formatFilter();
       const idQuery = this.canIdFilter();
-      return frames.filter((frame) => {
+      return (frame) => {
         if (bus && frame.network !== bus) return false;
         if (format === 'std' && frame.extended) return false;
         if (format === 'ext' && !frame.extended) return false;
         if (!matchesRawCanId(frame, idQuery)) return false;
         return matchesDataOrText(frame, data, 'raw');
-      });
+      };
     }
 
     const srcQuery = this.j1939SrcFilter().trim();
@@ -249,7 +288,7 @@ export class CanPage {
     const destAddrParsed = destAddrQuery ? parseHexByte(destAddrQuery, 0xfe) : null;
     const pgnQuery = this.j1939PgnFilter();
 
-    return frames.filter((frame) => {
+    return (frame) => {
       if (!frame.extended || frame.j1939 === null) return false;
       if (bus && frame.network !== bus) return false;
       const j = frame.j1939;
@@ -266,7 +305,59 @@ export class CanPage {
       }
       if (!matchesJ1939Pgn(j.pgn, j.pgnHex, pgnQuery)) return false;
       return matchesDataOrText(frame, data, 'j1939');
-    });
+    };
+  });
+
+  /** 現在のモードとフィルターに一致するフレーム列（古い順）。 */
+  protected readonly filteredFrames = computed<readonly CanFrame[]>(() => {
+    const match = this.frameMatcher();
+    return this.displayFrames().filter(match);
+  });
+
+  /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
+  protected readonly allLatestEntries = this.monitor.displayLatest;
+
+  /** ID 別最新値に集計された総フレーム数（リング押し出しの影響を受けない）。 */
+  protected readonly latestTotalFrames = computed(() => {
+    let total = 0;
+    for (const entry of this.allLatestEntries()) {
+      total += entry.count;
+    }
+    return total;
+  });
+
+  /**
+   * 停滞判定の基準仮想時刻。
+   * 追従を一時停止中は停止時点の時刻（`pausedSimMs` / `displayMaxAtMs`）を保持し、
+   * 追従中は最新の `simMs` と `displayMaxAtMs` の大きい方を使う。
+   */
+  protected readonly staleReferenceTimeMs = computed<number | null>(() => {
+    const maxFrame = this.monitor.displayMaxAtMs();
+    const simMs = this.pausedFollow() ? this.monitor.pausedSimMs() : this.simTime.simMs();
+    const validSim = simMs !== null && Number.isFinite(simMs) ? simMs : null;
+    if (validSim === null) return maxFrame;
+    if (maxFrame === null) return validSim;
+    return Math.max(validSim, maxFrame);
+  });
+
+  /** 現在のモードとフィルターに一致する ID 別最新値行（固定順）。 */
+  protected readonly latestRows = computed<readonly CanLatestRow[]>(() => {
+    const match = this.frameMatcher();
+    const refTime = this.staleReferenceTimeMs();
+    const rows: CanLatestRow[] = [];
+    for (const entry of this.allLatestEntries()) {
+      if (!match(entry.latestFrame)) continue;
+      // 基準時刻は仮想時刻のため、一時停止中は時刻が進まず健全な ID が誤停滞にならない。
+      // すでに仮想時刻上で更新が途絶えていた ID は一時停止・ステップ実行中も停滞のまま維持する。
+      const stale = isCanLatestStale(entry, refTime, false);
+      const status: CanLatestStatus = stale ? 'stale' : entry.hasChanges ? 'changed' : 'active';
+      rows.push({
+        entry,
+        bytes: splitSpacedBytes(entry.latestFrame.dataSpaced),
+        status,
+      });
+    }
+    return rows;
   });
 
   /** DOM に描画する境界付きスライス（最新の `renderWindow()` 件）。 */
@@ -357,18 +448,28 @@ export class CanPage {
     return frame ? formatAsciiPreview(frame.dataHex) : '';
   });
 
+  /** 選択中フレームのバイト配列（最新値ビュー経由の差分強調に使用）。 */
+  protected readonly selectedPayloadBytes = computed<readonly string[]>(() => {
+    const frame = this.selectedFrame();
+    return frame ? splitSpacedBytes(frame.dataSpaced) : [];
+  });
+
+  protected readonly tableRegionLabel = computed(() =>
+    this.viewKind() === 'latest' ? $localize`ID 別最新 CAN 値一覧` : $localize`CAN トレース一覧`,
+  );
+
   protected readonly defaultRenderWindow = DEFAULT_RENDER_WINDOW;
   protected readonly formatTime = formatTimeMs;
   protected readonly formatDelta = formatDeltaMs;
-
-  protected readonly tableRegionLabel = $localize`CAN トレース一覧`;
+  protected readonly formatInterval = formatIntervalMs;
 
   constructor() {
     // この画面が開いている間だけライブ CAN フレーム購読を有効化する（離脱時に自動で unwatch_can）
     this.monitor.watch();
 
-    // 追従中は最新行が見えるようにスクロール位置を末尾へ維持する
+    // 時系列 Trace の追従中だけ最新行が見えるようにスクロール位置を末尾へ維持する
     afterRenderEffect(() => {
+      if (this.viewKind() !== 'trace') return;
       const rows = this.renderedFrames();
       const paused = this.pausedFollow();
       if (paused || rows.length === 0) return;
@@ -379,15 +480,31 @@ export class CanPage {
     });
   }
 
+  protected setViewKind(next: CanViewKind): void {
+    this.viewKind.set(next);
+  }
+
   protected setMode(next: CanTraceMode): void {
     this.mode.set(next);
+  }
+
+  protected setFormatFilter(value: string): void {
+    if (value === 'all' || value === 'std' || value === 'ext') {
+      this.formatFilter.set(value);
+    }
+  }
+
+  protected setJ1939DestMode(value: string): void {
+    if (value === 'all' || value === 'specific' || value === 'global' || value === 'none') {
+      this.j1939DestMode.set(value);
+    }
   }
 
   protected togglePauseFollow(): void {
     if (this.pausedFollow()) {
       this.resumeFollow();
     } else {
-      this.monitor.pauseFollow();
+      this.monitor.pauseFollow(this.simTime.simMs());
     }
   }
 
@@ -422,10 +539,31 @@ export class CanPage {
 
   protected selectFrame(frame: CanFrame): void {
     this.selectedFrame.set(frame);
+    this.selectedLatestMeta.set(null);
+  }
+
+  protected selectLatestRow(row: CanLatestRow): void {
+    this.selectedFrame.set(row.entry.latestFrame);
+    this.selectedLatestMeta.set({
+      key: row.entry.key,
+      prevDataSpaced: row.entry.prevDataSpaced,
+      changedBytes: row.entry.changedBytes,
+      changedByteCount: row.entry.changedBytes.filter(Boolean).length,
+      lengthChanged: row.entry.lengthChanged,
+      count: row.entry.count,
+      lastIntervalMs: row.entry.lastIntervalMs,
+    });
+  }
+
+  protected isLatestRowSelected(row: CanLatestRow): boolean {
+    const meta = this.selectedLatestMeta();
+    if (meta) return meta.key === row.entry.key;
+    return this.selectedFrame()?.seq === row.entry.latestFrame.seq;
   }
 
   protected closeInspector(): void {
     this.selectedFrame.set(null);
+    this.selectedLatestMeta.set(null);
   }
 
   protected onRowKeydown(event: KeyboardEvent, frame: CanFrame): void {
@@ -435,22 +573,40 @@ export class CanPage {
     }
   }
 
+  protected onLatestRowKeydown(event: KeyboardEvent, row: CanLatestRow): void {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      this.selectLatestRow(row);
+    }
+  }
+
   protected onTableScroll(): void {
+    if (this.viewKind() !== 'trace') return;
     const el = this.tableWrapper()?.nativeElement;
     if (!el) return;
     const top = el.scrollTop;
     const nearBottom = el.scrollHeight - el.clientHeight - top < 24;
     if (!nearBottom && top < this.lastScrollTop - 4 && !this.pausedFollow()) {
-      this.monitor.pauseFollow();
+      this.monitor.pauseFollow(this.simTime.simMs());
     }
     this.lastScrollTop = top;
+  }
+
+  protected statusLabel(status: CanLatestStatus): string {
+    switch (status) {
+      case 'changed':
+        return $localize`変化あり`;
+      case 'stale':
+        return $localize`停滞`;
+      case 'active':
+        return $localize`更新中`;
+    }
   }
 
   protected destText(frame: CanFrame): string {
     const j = frame.j1939;
     if (!j) return '—';
-    if (j.daKind === 'global') return $localize`0xFF (グローバル)`;
-    if (j.daKind === 'specific' && j.daHex) return j.daHex;
+    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '0xFF';
     return '—';
   }
 }

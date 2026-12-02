@@ -1,5 +1,5 @@
 import { DestroyRef, Injectable, computed, inject, linkedSignal, signal } from '@angular/core';
-import { CanFrame, CanSnapshot, CanWatchOptions } from '@vehicle-sil/gui-client';
+import { CanFrame, CanLatestEntry, CanSnapshot, CanWatchOptions } from '@vehicle-sil/gui-client';
 import { GUI_CLIENT } from './gui-client';
 import { ServerConnection } from './server-connection';
 
@@ -38,6 +38,24 @@ export class CanMonitor {
     computation: () => null,
   });
 
+  /** 一時停止中に固定表示する ID 別最新値列。実行が切り替わったら即座に解放（null）する。 */
+  private readonly frozenLatest = linkedSignal<string | null, readonly CanLatestEntry[] | null>({
+    source: this.runId,
+    computation: () => null,
+  });
+
+  /** 一時停止時点の最大仮想時刻スナップショット。 */
+  private readonly frozenMaxAtMs = linkedSignal<string | null, number | null>({
+    source: this.runId,
+    computation: () => null,
+  });
+
+  /** UI 追従を一時停止した瞬間の simMs（停滞判定の基準を固定する）。 */
+  private readonly frozenSimMs = linkedSignal<string | null, number | null>({
+    source: this.runId,
+    computation: () => null,
+  });
+
   /** UI 表示の追従を一時停止しているか。実行が切り替わったら追従（false）に戻る。 */
   private readonly pausedState = linkedSignal<string | null, boolean>({
     source: this.runId,
@@ -53,6 +71,23 @@ export class CanMonitor {
       ? (this.frozenFrames() ?? this.liveSnapshot().frames)
       : this.liveSnapshot().frames,
   );
+
+  /**
+   * 画面に表示する ID 別最新値列（トレースリング押し出しと独立した累積状態を保持する）。
+   */
+  readonly displayLatest = computed<readonly CanLatestEntry[]>(() =>
+    this.pausedState()
+      ? (this.frozenLatest() ?? this.liveSnapshot().latest)
+      : this.liveSnapshot().latest,
+  );
+
+  /** 表示中スナップショットの最大仮想時刻（リング押し出しの影響を受けない）。 */
+  readonly displayMaxAtMs = computed<number | null>(() =>
+    this.pausedState() ? this.frozenMaxAtMs() : this.liveSnapshot().maxAtMs,
+  );
+
+  /** 追従一時停止中に固定された基準 simMs（追従中は null）。 */
+  readonly pausedSimMs = this.frozenSimMs.asReadonly();
 
   /** 追従を一時停止している間に新しく届いたフレーム数（追従中は 0）。 */
   readonly newWhilePaused = computed(() => {
@@ -83,10 +118,13 @@ export class CanMonitor {
   }
 
   /** UI の追従のみを一時停止する（シミュレーションや記録は止めない）。 */
-  pauseFollow(): void {
+  pauseFollow(refSimMs: number | null = null): void {
     if (this.pausedState()) return;
     const snap = this.liveSnapshot();
     this.frozenFrames.set(snap.frames);
+    this.frozenLatest.set(snap.latest);
+    this.frozenMaxAtMs.set(snap.maxAtMs);
+    this.frozenSimMs.set(refSimMs !== null && Number.isFinite(refSimMs) ? refSimMs : null);
     this.pausedAtSeq.set(snap.latestSeq);
     this.pausedState.set(true);
   }
@@ -96,6 +134,9 @@ export class CanMonitor {
     if (!this.pausedState()) return;
     this.pausedState.set(false);
     this.frozenFrames.set(null);
+    this.frozenLatest.set(null);
+    this.frozenMaxAtMs.set(null);
+    this.frozenSimMs.set(null);
   }
 
   /** UI の追従一時停止を切り替える。 */
@@ -112,6 +153,9 @@ export class CanMonitor {
     this.client.clear();
     if (this.pausedState()) {
       this.frozenFrames.set([]);
+      this.frozenLatest.set([]);
+      this.frozenMaxAtMs.set(null);
+      this.frozenSimMs.set(null);
       this.pausedAtSeq.set(this.liveSnapshot().latestSeq);
     }
   }

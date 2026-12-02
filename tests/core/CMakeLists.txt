@@ -31,10 +31,11 @@ target_compile_definitions(vehicle_sil_core_tests PRIVATE
 # Every SIL Kit participant configuration that the product and its tests make from a text goes
 # through vehicle-sil's defaults (loopback only for a loopback registry; TCP only on Windows); the
 # check itself must reject a text given directly.
+# Exclude standalone pure-SIL-Kit test fixtures that must not include vehicle_sil/ headers.
 add_test(NAME core.silkit_configuration_defaults
          COMMAND ${CMAKE_COMMAND}
                  -DDIRS=${PROJECT_SOURCE_DIR}/libs,${PROJECT_SOURCE_DIR}/tools,${PROJECT_SOURCE_DIR}/bridges,${PROJECT_SOURCE_DIR}/tests
-                 -DEXCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures
+                 -DEXCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures,${PROJECT_SOURCE_DIR}/tests/launch/standard_silkit_dual_bus_peer
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckSilKitConfiguration.cmake)
 add_test(NAME core.silkit_configuration_check_rejects_a_direct_text
          COMMAND ${CMAKE_COMMAND} -DDIRS=${CMAKE_CURRENT_SOURCE_DIR}/configuration_fixtures/direct

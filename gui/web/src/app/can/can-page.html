@@ -1,23 +1,69 @@
-<div class="page-header">
+<div class="row between gap-b">
   <h1 i18n>CAN モニター</h1>
   @if (!(auth.rejected() && !auth.token())) {
-    <div class="header-controls">
-      <mat-button-toggle-group
-        hideSingleSelectionIndicator
-        [value]="mode()"
-        (change)="setMode($event.value)"
+    <div class="row min0 toolbar-actions">
+      <div
+        class="seg"
+        role="group"
+        aria-label="表示形式"
+        i18n-aria-label
+        data-testid="can-view-toggle"
+      >
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="view-trace"
+          [attr.aria-pressed]="viewKind() === 'trace'"
+          (click)="setViewKind('trace')"
+          i18n
+        >
+          時系列 Trace
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="view-latest"
+          [attr.aria-pressed]="viewKind() === 'latest'"
+          (click)="setViewKind('latest')"
+          i18n
+        >
+          ID 別最新値
+        </button>
+      </div>
+
+      <div
+        class="seg"
+        role="group"
         aria-label="表示モード"
         i18n-aria-label
         data-testid="can-mode-toggle"
       >
-        <mat-button-toggle value="raw" data-testid="mode-raw" i18n>Raw CAN</mat-button-toggle>
-        <mat-button-toggle value="j1939" data-testid="mode-j1939" i18n>J1939</mat-button-toggle>
-      </mat-button-toggle-group>
-
-      <div class="action-buttons">
         <button
-          matButton="outlined"
           type="button"
+          class="seg-btn"
+          data-testid="mode-raw"
+          [attr.aria-pressed]="mode() === 'raw'"
+          (click)="setMode('raw')"
+          i18n
+        >
+          Raw CAN
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="mode-j1939"
+          [attr.aria-pressed]="mode() === 'j1939'"
+          (click)="setMode('j1939')"
+          i18n
+        >
+          J1939
+        </button>
+      </div>
+
+      <div class="row">
+        <button
+          type="button"
+          class="tool-btn"
           data-testid="can-pause-follow"
           [attr.aria-pressed]="pausedFollow()"
           (click)="togglePauseFollow()"
@@ -29,10 +75,15 @@
           }
         </button>
         <button
-          matButton="outlined"
           type="button"
+          class="tool-btn"
           data-testid="can-clear"
-          [disabled]="displayFrames().length === 0 && snapshot().frames.length === 0"
+          [disabled]="
+            displayFrames().length === 0 &&
+            snapshot().frames.length === 0 &&
+            allLatestEntries().length === 0 &&
+            snapshot().latest.length === 0
+          "
           (click)="clearBuffer()"
           i18n
         >
@@ -54,7 +105,7 @@
   </mat-card>
 } @else {
   <!-- 状態サマリー帯 -->
-  <section class="status-strip" data-testid="can-status-bar">
+  <section class="row box pad status-strip" data-testid="can-status-bar">
     <span
       class="state-badge"
       data-testid="can-visibility-badge"
@@ -64,14 +115,14 @@
     </span>
 
     @if (summary(); as s) {
-      <span class="meta-item" data-testid="can-total-frames" i18n
+      <span class="sub tabnum meta-item" data-testid="can-total-frames" i18n
         >総フレーム: <strong>{{ s.total_frames }}</strong></span
       >
-      <span class="meta-item" data-testid="can-buffered-frames" i18n
+      <span class="sub tabnum meta-item" data-testid="can-buffered-frames" i18n
         >保持中: <strong>{{ displayFrames().length }}</strong></span
       >
       @if (availableBuses().length > 0) {
-        <span class="meta-item" data-testid="can-buses">
+        <span class="sub tabnum meta-item" data-testid="can-buses">
           <ng-container i18n>バス:</ng-container>
           <code lang="en">{{ availableBuses().join(', ') }}</code>
         </span>
@@ -81,24 +132,39 @@
 
   <!-- 接続断・可視性バナー（未接続 / 記録オフ / 待機中 / 終了 を「トラフィックなし」と混同しない） -->
   @if (server.connectionState() === 'closed') {
-    <p class="banner warn" role="status" data-testid="can-banner-disconnected" i18n>
+    <p
+      class="row between pad mb2 banner t-err"
+      role="status"
+      data-testid="can-banner-disconnected"
+      i18n
+    >
       サーバーとの接続が切れています。表示中のフレームは古い可能性があります。
     </p>
   } @else if (server.connectionState() === 'connecting') {
-    <p class="banner info" role="status" data-testid="can-banner-connecting" i18n>
+    <p
+      class="row between pad mb2 banner t-sec"
+      role="status"
+      data-testid="can-banner-connecting"
+      i18n
+    >
       サーバーへ接続しています…
     </p>
   } @else {
     @switch (visibility()) {
       @case ('unattached') {
-        <p class="banner info" role="status" data-testid="can-banner-unattached" i18n>
+        <p
+          class="row between pad mb2 banner t-sec"
+          role="status"
+          data-testid="can-banner-unattached"
+          i18n
+        >
           実行が接続されていません。<a routerLink="/">「実行」の画面</a>で「仮想時刻付き CAN
           フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。
         </p>
       }
       @case ('not-recording') {
         <p
-          class="banner warn"
+          class="row between pad mb2 banner t-err"
           role="status"
           data-testid="can-banner-not-recording"
           [attr.data-reason]="summary()?.reason"
@@ -126,12 +192,22 @@
         </p>
       }
       @case ('waiting') {
-        <p class="banner info" role="status" data-testid="can-banner-waiting" i18n>
+        <p
+          class="row between pad mb2 banner t-sec"
+          role="status"
+          data-testid="can-banner-waiting"
+          i18n
+        >
           CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。
         </p>
       }
       @case ('ended') {
-        <p class="banner info" role="status" data-testid="can-banner-ended" i18n>
+        <p
+          class="row between pad mb2 banner t-sec"
+          role="status"
+          data-testid="can-banner-ended"
+          i18n
+        >
           実行は終了しました。記録されたフレームを表示しています。
         </p>
       }
@@ -139,7 +215,7 @@
   }
 
   @if (visibility() === 'waiting' || visibility() === 'recording' || visibility() === 'ended') {
-    <p class="observation-note" data-testid="can-observation-note" i18n>
+    <p class="sub mb2" data-testid="can-observation-note" i18n>
       表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU
       が受信・処理したことを示すものではありません。
     </p>
@@ -147,8 +223,8 @@
 
   <!-- 追従一時停止バナー -->
   @if (pausedFollow()) {
-    <div class="banner paused" role="status" data-testid="can-paused-banner">
-      <span class="paused-text" data-testid="can-paused-badge">
+    <div class="row between pad mb2 banner t-ter" role="status" data-testid="can-paused-banner">
+      <span class="tabnum" data-testid="can-paused-badge">
         @if (newWhilePaused() > 0) {
           <ng-container i18n
             >追従を一時停止中（+{{ newWhilePaused() }} 件の新着）—
@@ -174,11 +250,11 @@
 
   <!-- 欠落警告バナー -->
   @if (totalDropped() > 0) {
-    <div class="banner warn" role="status" data-testid="can-dropped-banner">
-      <div class="drop-summary">
-        <span class="mark" aria-hidden="true">⚠</span>
+    <div class="row between pad mb2 banner t-err" role="status" data-testid="can-dropped-banner">
+      <div class="row">
+        <span aria-hidden="true">⚠</span>
         <strong i18n>{{ totalDropped() }} 件の CAN フレームが欠落しました:</strong>
-        <ul class="drop-list" data-testid="can-dropped-breakdown">
+        <ul class="row m0 tabnum drop-list" data-testid="can-dropped-breakdown">
           @for (item of dropBreakdown(); track item.key) {
             <li [attr.data-drop-kind]="item.key">
               {{ item.label }}: <strong>{{ item.count }}</strong>
@@ -190,55 +266,65 @@
   }
 
   @if (snapshot().clientEvicted > 0) {
-    <p class="hint-note" data-testid="can-client-evicted" i18n>
+    <p class="sub mb2" data-testid="can-client-evicted" i18n>
       表示バッファ上限のため、古いフレーム {{ snapshot().clientEvicted }} 件を押し出しました。
+    </p>
+  }
+  @if (snapshot().latestOverflow > 0) {
+    <p class="sub mb2" data-testid="can-latest-overflow" i18n>
+      ユニーク CAN ID 上限のため、新規 {{ snapshot().latestOverflow }} 件の ID
+      を追加せず維持しています。
     </p>
   }
 
   <!-- J1939 モードでの 11-bit 標準フレーム除外表示 -->
   @if (mode() === 'j1939' && excludedStdCount() > 0) {
-    <p class="banner info" data-testid="can-j1939-excluded" i18n>
+    <p class="row between pad mb2 banner t-sec" data-testid="can-j1939-excluded" i18n>
       11-bit 標準フレーム {{ excludedStdCount() }} 件は J1939 対象外のため除外しています（Raw CAN
       モードで確認できます）。
     </p>
   }
 
   <!-- フィルターバー -->
-  <section class="filters-card" aria-label="フィルター" i18n-aria-label>
-    <div class="filters-row">
-      <mat-form-field subscriptSizing="dynamic" class="filter-bus">
-        <mat-label i18n>バス</mat-label>
-        <mat-select
-          [value]="busFilter()"
-          (valueChange)="busFilter.set($event)"
+  <section class="box filter-bar gap-b" aria-label="フィルター" i18n-aria-label>
+    <div class="row filters-row">
+      <label class="f-ctl">
+        <span class="f-lbl" i18n>バス</span>
+        <select
+          #busSel
+          class="f-in f-sel"
           data-testid="filter-bus"
+          [value]="busFilter()"
+          (change)="busFilter.set(busSel.value)"
         >
-          <mat-option value="" i18n>すべて</mat-option>
+          <option value="" [selected]="busFilter() === ''" i18n>すべて</option>
           @for (bus of availableBuses(); track bus) {
-            <mat-option [value]="bus">{{ bus }}</mat-option>
+            <option [value]="bus" [selected]="busFilter() === bus">{{ bus }}</option>
           }
-        </mat-select>
-      </mat-form-field>
+        </select>
+      </label>
 
       @if (mode() === 'raw') {
-        <mat-form-field subscriptSizing="dynamic" class="filter-format">
-          <mat-label i18n>形式</mat-label>
-          <mat-select
-            [value]="formatFilter()"
-            (valueChange)="formatFilter.set($event)"
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>形式</span>
+          <select
+            #fmtSel
+            class="f-in f-sel"
             data-testid="filter-format"
+            [value]="formatFilter()"
+            (change)="setFormatFilter(fmtSel.value)"
           >
-            <mat-option value="all" i18n>すべて</mat-option>
-            <mat-option value="std" i18n>STD (11-bit)</mat-option>
-            <mat-option value="ext" i18n>EXT (29-bit)</mat-option>
-          </mat-select>
-        </mat-form-field>
+            <option value="all" [selected]="formatFilter() === 'all'" i18n>すべて</option>
+            <option value="std" [selected]="formatFilter() === 'std'" i18n>STD (11-bit)</option>
+            <option value="ext" [selected]="formatFilter() === 'ext'" i18n>EXT (29-bit)</option>
+          </select>
+        </label>
 
-        <mat-form-field subscriptSizing="dynamic" class="filter-id">
-          <mat-label i18n>CAN ID (16進)</mat-label>
+        <label class="f-ctl f-id">
+          <span class="f-lbl" i18n>CAN ID (16進)</span>
           <input
             #rawIdInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0x123 / 0CF0"
             autocomplete="off"
@@ -246,13 +332,13 @@
             [value]="canIdFilter()"
             (input)="canIdFilter.set(rawIdInput.value)"
           />
-        </mat-form-field>
+        </label>
       } @else {
-        <mat-form-field subscriptSizing="dynamic" class="filter-short">
-          <mat-label i18n>Src (16進)</mat-label>
+        <label class="f-ctl f-short">
+          <span class="f-lbl" i18n>Src (16進)</span>
           <input
             #srcInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0x00"
             autocomplete="off"
@@ -260,28 +346,34 @@
             [value]="j1939SrcFilter()"
             (input)="j1939SrcFilter.set(srcInput.value)"
           />
-        </mat-form-field>
+        </label>
 
-        <mat-form-field subscriptSizing="dynamic" class="filter-dest-mode">
-          <mat-label i18n>Dest</mat-label>
-          <mat-select
-            [value]="j1939DestMode()"
-            (valueChange)="j1939DestMode.set($event)"
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>Dest</span>
+          <select
+            #destModeSel
+            class="f-in f-sel"
             data-testid="filter-j1939-dest-mode"
+            [value]="j1939DestMode()"
+            (change)="setJ1939DestMode(destModeSel.value)"
           >
-            <mat-option value="all" i18n>すべて</mat-option>
-            <mat-option value="specific" i18n>個別 (0x00..0xFE)</mat-option>
-            <mat-option value="global" i18n>グローバル (0xFF / PDU1)</mat-option>
-            <mat-option value="none" i18n>なし (PDU2)</mat-option>
-          </mat-select>
-        </mat-form-field>
+            <option value="all" [selected]="j1939DestMode() === 'all'" i18n>すべて</option>
+            <option value="specific" [selected]="j1939DestMode() === 'specific'" i18n>
+              個別 (0x00..0xFE)
+            </option>
+            <option value="global" [selected]="j1939DestMode() === 'global'" i18n>
+              0xFF (PDU1)
+            </option>
+            <option value="none" [selected]="j1939DestMode() === 'none'" i18n>なし (PDU2)</option>
+          </select>
+        </label>
 
         @if (j1939DestMode() === 'specific') {
-          <mat-form-field subscriptSizing="dynamic" class="filter-short">
-            <mat-label i18n>Dest アドレス</mat-label>
+          <label class="f-ctl f-short">
+            <span class="f-lbl" i18n>Dest アドレス</span>
             <input
               #destAddrInput
-              matInput
+              class="f-in pw-mono"
               type="search"
               placeholder="0x21"
               autocomplete="off"
@@ -289,14 +381,14 @@
               [value]="j1939DestAddr()"
               (input)="j1939DestAddr.set(destAddrInput.value)"
             />
-          </mat-form-field>
+          </label>
         }
 
-        <mat-form-field subscriptSizing="dynamic" class="filter-id">
-          <mat-label i18n>PGN (16進)</mat-label>
+        <label class="f-ctl f-id">
+          <span class="f-lbl" i18n>PGN (16進)</span>
           <input
             #pgnInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0xF004"
             autocomplete="off"
@@ -304,14 +396,14 @@
             [value]="j1939PgnFilter()"
             (input)="j1939PgnFilter.set(pgnInput.value)"
           />
-        </mat-form-field>
+        </label>
       }
 
-      <mat-form-field subscriptSizing="dynamic" class="filter-data">
-        <mat-label i18n>データ / 検索</mat-label>
+      <label class="f-ctl f-data">
+        <span class="f-lbl" i18n>データ / 検索</span>
         <input
           #dataInput
-          matInput
+          class="f-in pw-mono"
           type="search"
           placeholder="11 22 / AABB"
           autocomplete="off"
@@ -319,13 +411,12 @@
           [value]="dataFilter()"
           (input)="dataFilter.set(dataInput.value)"
         />
-      </mat-form-field>
+      </label>
 
       @if (hasActiveFilters()) {
         <button
-          matButton="outlined"
+          class="tool-btn"
           type="button"
-          class="clear-filters-btn"
           data-testid="clear-filters"
           (click)="clearFilters()"
           i18n
@@ -335,56 +426,87 @@
       }
     </div>
 
-    <div class="count-bar">
-      <span class="count-text" data-testid="can-match-count">
-        @if (filteredFrames().length !== displayFrames().length) {
-          <ng-container i18n
-            >{{ displayFrames().length }} 件中 {{ filteredFrames().length }} 件を表示</ng-container
-          >
+    <div class="row between sub tabnum count-bar">
+      <span data-testid="can-match-count">
+        @if (viewKind() === 'trace') {
+          @if (filteredFrames().length !== displayFrames().length) {
+            <ng-container i18n
+              >{{ displayFrames().length }} 件中
+              {{ filteredFrames().length }} 件を表示</ng-container
+            >
+          } @else {
+            <ng-container i18n>{{ filteredFrames().length }} 件のフレーム</ng-container>
+          }
         } @else {
-          <ng-container i18n>{{ filteredFrames().length }} 件のフレーム</ng-container>
+          @if (latestRows().length !== allLatestEntries().length) {
+            <ng-container i18n
+              >{{ allLatestEntries().length }} 件の ID 中 {{ latestRows().length }} 件を表示（{{
+                latestTotalFrames()
+              }}
+              フレームから集計）</ng-container
+            >
+          } @else {
+            <ng-container i18n
+              >{{ latestRows().length }} 件の ID（{{
+                latestTotalFrames()
+              }}
+              フレームから集計）</ng-container
+            >
+          }
         }
       </span>
 
-      @if (hiddenEarlierCount() > 0) {
-        <span class="window-controls" data-testid="can-window-controls">
-          <span class="window-note" i18n
-            >最新 {{ renderedFrames().length }} 件を描画中（古い
-            {{ hiddenEarlierCount() }} 件を省略）</span
-          >
+      @if (viewKind() === 'trace') {
+        @if (hiddenEarlierCount() > 0) {
+          <span class="row" data-testid="can-window-controls">
+            <span i18n
+              >最新 {{ renderedFrames().length }} 件を描画中（古い
+              {{ hiddenEarlierCount() }} 件を省略）</span
+            >
+            <button
+              matButton
+              type="button"
+              data-testid="can-load-earlier"
+              (click)="loadEarlier()"
+              i18n
+            >
+              さらに表示
+            </button>
+          </span>
+        } @else if (
+          renderWindow() > defaultRenderWindow && filteredFrames().length > defaultRenderWindow
+        ) {
           <button
             matButton
             type="button"
-            data-testid="can-load-earlier"
-            (click)="loadEarlier()"
+            data-testid="can-reset-window"
+            (click)="resetRenderWindow()"
             i18n
           >
-            さらに表示
+            最新 {{ defaultRenderWindow }} 件に戻す
           </button>
-        </span>
-      } @else if (
-        renderWindow() > defaultRenderWindow && filteredFrames().length > defaultRenderWindow
-      ) {
-        <button
-          matButton
-          type="button"
-          data-testid="can-reset-window"
-          (click)="resetRenderWindow()"
-          i18n
-        >
-          最新 {{ defaultRenderWindow }} 件に戻す
-        </button>
+        }
       }
     </div>
   </section>
 
-  <!-- トレース表 + フレームインスペクター -->
-  <div class="trace-workspace" [class.has-inspector]="selectedFrame() !== null">
-    <div class="trace-pane">
-      @if (displayFrames().length > 0 && filteredFrames().length === 0) {
+  <!-- トレース表 / ID 別最新値表 + フレームインスペクター -->
+  <div class="workspace" [class.has-inspector]="selectedFrame() !== null">
+    <div class="min0">
+      @if (
+        viewKind() === 'trace'
+          ? displayFrames().length > 0 && filteredFrames().length === 0
+          : allLatestEntries().length > 0 && latestRows().length === 0
+      ) {
         <div class="empty-filtered" data-testid="can-filtered-empty">
-          <p i18n>{{ displayFrames().length }} 件中 0 件を表示しています。</p>
-          <div class="empty-actions">
+          @if (viewKind() === 'trace') {
+            <p class="mb2" i18n>{{ displayFrames().length }} 件中 0 件を表示しています。</p>
+          } @else {
+            <p class="mb2" i18n>
+              {{ allLatestEntries().length }} 件の ID 中 0 件を表示しています。
+            </p>
+          }
+          <div class="row empty-actions">
             @if (hasActiveFilters()) {
               <button
                 matButton="tonal"
@@ -409,18 +531,18 @@
             }
           </div>
         </div>
-      } @else if (renderedFrames().length > 0) {
+      } @else if (viewKind() === 'trace' && renderedFrames().length > 0) {
         <div
           #tableWrapper
-          class="table-wrapper"
+          class="box table-wrapper"
           tabindex="0"
           role="region"
-          [attr.aria-label]="tableRegionLabel"
+          [attr.aria-label]="tableRegionLabel()"
           data-scroll-x
           data-testid="can-table-wrapper"
           (scroll)="onTableScroll()"
         >
-          <table class="trace-table" data-testid="can-trace-table" [attr.data-mode]="mode()">
+          <table data-testid="can-trace-table" [attr.data-view]="'trace'" [attr.data-mode]="mode()">
             @if (mode() === 'raw') {
               <thead>
                 <tr>
@@ -436,7 +558,7 @@
               <tbody>
                 @for (frame of renderedFrames(); track frame.seq) {
                   <tr
-                    class="trace-row"
+                    class="tr"
                     tabindex="0"
                     data-testid="can-row"
                     [attr.data-seq]="frame.seq"
@@ -445,10 +567,10 @@
                     (click)="selectFrame(frame)"
                     (keydown)="onRowKeydown($event, frame)"
                   >
-                    <td class="mono num">{{ formatTime(frame.atMs) }}</td>
-                    <td class="mono num muted">{{ formatDelta(frame.deltaMs) }}</td>
-                    <td class="bus" lang="en">{{ frame.network }}</td>
-                    <td class="mono id" lang="en">{{ frame.idHex }}</td>
+                    <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
+                    <td class="pw-mono num muted">{{ formatDelta(frame.deltaMs) }}</td>
+                    <td lang="en">{{ frame.network }}</td>
+                    <td class="pw-mono id" lang="en">{{ frame.idHex }}</td>
                     <td class="fmt">
                       <span class="pill" [attr.data-kind]="frame.extended ? 'ext' : 'std'">
                         {{ frame.extended ? 'EXT' : 'STD' }}
@@ -460,8 +582,8 @@
                         <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
                       }
                     </td>
-                    <td class="mono num">{{ frame.dlc }}</td>
-                    <td class="mono data" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                    <td class="pw-mono num">{{ frame.dlc }}</td>
+                    <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
                   </tr>
                 }
               </tbody>
@@ -482,7 +604,7 @@
                 @for (frame of renderedFrames(); track frame.seq) {
                   @if (frame.j1939; as j) {
                     <tr
-                      class="trace-row"
+                      class="tr"
                       tabindex="0"
                       data-testid="can-row"
                       [attr.data-seq]="frame.seq"
@@ -491,21 +613,207 @@
                       (click)="selectFrame(frame)"
                       (keydown)="onRowKeydown($event, frame)"
                     >
-                      <td class="mono num">{{ formatTime(frame.atMs) }}</td>
-                      <td class="bus" lang="en">{{ frame.network }}</td>
-                      <td class="mono" lang="en">{{ j.saHex }}</td>
-                      <td class="mono" [attr.data-da-kind]="j.daKind">
+                      <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
+                      <td lang="en">{{ frame.network }}</td>
+                      <td class="pw-mono" lang="en">{{ j.saHex }}</td>
+                      <td class="pw-mono" [attr.data-da-kind]="j.daKind">
                         {{ destText(frame) }}
                       </td>
-                      <td class="mono id" lang="en">
+                      <td class="pw-mono id" lang="en">
                         {{ j.pgnHex }}
                         <span class="raw-id-sub" lang="en" [title]="frame.idHex">{{
                           frame.idHex
                         }}</span>
                       </td>
-                      <td class="mono num">{{ j.priority }}</td>
-                      <td class="mono num">{{ frame.dlc }}</td>
-                      <td class="mono data" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                      <td class="pw-mono num">{{ j.priority }}</td>
+                      <td class="pw-mono num">{{ frame.dlc }}</td>
+                      <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                    </tr>
+                  }
+                }
+              </tbody>
+            }
+          </table>
+        </div>
+      } @else if (viewKind() === 'latest' && latestRows().length > 0) {
+        <div
+          #tableWrapper
+          class="box table-wrapper"
+          tabindex="0"
+          role="region"
+          [attr.aria-label]="tableRegionLabel()"
+          data-scroll-x
+          data-testid="can-table-wrapper"
+        >
+          <table
+            data-testid="can-latest-table"
+            [attr.data-view]="'latest'"
+            [attr.data-mode]="mode()"
+          >
+            @if (mode() === 'raw') {
+              <thead>
+                <tr>
+                  <th scope="col" i18n>バス</th>
+                  <th scope="col" i18n>CAN ID</th>
+                  <th scope="col" i18n>形式</th>
+                  <th scope="col" class="num" i18n>DLC</th>
+                  <th scope="col" i18n>最新データ</th>
+                  <th scope="col" class="num" i18n>回数</th>
+                  <th scope="col" class="num" i18n>間隔 (ms)</th>
+                  <th scope="col" class="num" i18n>最終時刻 (ms)</th>
+                  <th scope="col" i18n>状態</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (row of latestRows(); track row.entry.key) {
+                  <tr
+                    class="tr"
+                    tabindex="0"
+                    data-testid="can-latest-row"
+                    [attr.data-key]="row.entry.key"
+                    [attr.data-status]="row.status"
+                    [class.is-stale]="row.status === 'stale'"
+                    [class.selected]="isLatestRowSelected(row)"
+                    [attr.aria-selected]="isLatestRowSelected(row)"
+                    (click)="selectLatestRow(row)"
+                    (keydown)="onLatestRowKeydown($event, row)"
+                  >
+                    <td lang="en">{{ row.entry.latestFrame.network }}</td>
+                    <td class="pw-mono id" lang="en">{{ row.entry.latestFrame.idHex }}</td>
+                    <td class="fmt">
+                      <span
+                        class="pill"
+                        [attr.data-kind]="row.entry.latestFrame.extended ? 'ext' : 'std'"
+                      >
+                        {{ row.entry.latestFrame.extended ? 'EXT' : 'STD' }}
+                      </span>
+                      @if (row.entry.latestFrame.fd) {
+                        <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
+                      }
+                      @if (row.entry.latestFrame.rtr) {
+                        <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
+                      }
+                    </td>
+                    <td class="pw-mono num">
+                      <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
+                        row.entry.latestFrame.dlc
+                      }}</span>
+                    </td>
+                    <td class="pw-mono" lang="en" data-testid="latest-data">
+                      @if (row.bytes.length > 0) {
+                        <span class="byte-list">
+                          @for (byte of row.bytes; track $index) {
+                            <span
+                              class="byte"
+                              [class.byte-changed]="row.entry.changedBytes[$index]"
+                              [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
+                              >{{ byte }}</span
+                            >
+                          }
+                        </span>
+                      } @else {
+                        —
+                      }
+                    </td>
+                    <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
+                    <td class="pw-mono num muted" data-testid="latest-interval">
+                      {{ formatInterval(row.entry.lastIntervalMs) }}
+                    </td>
+                    <td class="pw-mono num" data-testid="latest-time">
+                      {{ formatTime(row.entry.lastAtMs) }}
+                    </td>
+                    <td>
+                      <span
+                        class="pill status-pill"
+                        data-testid="latest-status"
+                        [attr.data-status]="row.status"
+                      >
+                        {{ statusLabel(row.status) }}
+                      </span>
+                    </td>
+                  </tr>
+                }
+              </tbody>
+            } @else {
+              <thead>
+                <tr>
+                  <th scope="col" i18n>バス</th>
+                  <th scope="col" i18n>Src</th>
+                  <th scope="col" i18n>Dest</th>
+                  <th scope="col" i18n>PGN</th>
+                  <th scope="col" class="num" i18n>Pri</th>
+                  <th scope="col" class="num" i18n>DLC</th>
+                  <th scope="col" i18n>最新データ</th>
+                  <th scope="col" class="num" i18n>回数</th>
+                  <th scope="col" class="num" i18n>間隔 (ms)</th>
+                  <th scope="col" class="num" i18n>最終時刻 (ms)</th>
+                  <th scope="col" i18n>状態</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (row of latestRows(); track row.entry.key) {
+                  @if (row.entry.latestFrame.j1939; as j) {
+                    <tr
+                      class="tr"
+                      tabindex="0"
+                      data-testid="can-latest-row"
+                      [attr.data-key]="row.entry.key"
+                      [attr.data-status]="row.status"
+                      [class.is-stale]="row.status === 'stale'"
+                      [class.selected]="isLatestRowSelected(row)"
+                      [attr.aria-selected]="isLatestRowSelected(row)"
+                      (click)="selectLatestRow(row)"
+                      (keydown)="onLatestRowKeydown($event, row)"
+                    >
+                      <td lang="en">{{ row.entry.latestFrame.network }}</td>
+                      <td class="pw-mono" lang="en">{{ j.saHex }}</td>
+                      <td class="pw-mono" [attr.data-da-kind]="j.daKind">
+                        {{ destText(row.entry.latestFrame) }}
+                      </td>
+                      <td class="pw-mono id" lang="en">
+                        {{ j.pgnHex }}
+                        <span class="raw-id-sub" lang="en" [title]="row.entry.latestFrame.idHex">{{
+                          row.entry.latestFrame.idHex
+                        }}</span>
+                      </td>
+                      <td class="pw-mono num">{{ j.priority }}</td>
+                      <td class="pw-mono num">
+                        <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
+                          row.entry.latestFrame.dlc
+                        }}</span>
+                      </td>
+                      <td class="pw-mono" lang="en" data-testid="latest-data">
+                        @if (row.bytes.length > 0) {
+                          <span class="byte-list">
+                            @for (byte of row.bytes; track $index) {
+                              <span
+                                class="byte"
+                                [class.byte-changed]="row.entry.changedBytes[$index]"
+                                [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
+                                >{{ byte }}</span
+                              >
+                            }
+                          </span>
+                        } @else {
+                          —
+                        }
+                      </td>
+                      <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
+                      <td class="pw-mono num muted" data-testid="latest-interval">
+                        {{ formatInterval(row.entry.lastIntervalMs) }}
+                      </td>
+                      <td class="pw-mono num" data-testid="latest-time">
+                        {{ formatTime(row.entry.lastAtMs) }}
+                      </td>
+                      <td>
+                        <span
+                          class="pill status-pill"
+                          data-testid="latest-status"
+                          [attr.data-status]="row.status"
+                        >
+                          {{ statusLabel(row.status) }}
+                        </span>
+                      </td>
                     </tr>
                   }
                 }
@@ -520,12 +828,12 @@
     @if (selectedFrame(); as frame) {
       <mat-card
         appearance="outlined"
-        class="inspector-card"
+        class="min0"
         data-testid="can-inspector"
         aria-label="フレーム詳細"
         i18n-aria-label
       >
-        <mat-card-header class="inspector-header">
+        <mat-card-header class="row between">
           <mat-card-title>
             <h2 i18n>フレーム詳細 #{{ frame.seq }}</h2>
           </mat-card-title>
@@ -540,14 +848,14 @@
           </button>
         </mat-card-header>
         <mat-card-content>
-          <dl class="inspector-dl">
+          <dl class="m0 dl">
             <div>
               <dt i18n>時刻 (ms)</dt>
-              <dd class="mono" data-testid="inspector-time">{{ formatTime(frame.atMs) }}</dd>
+              <dd class="pw-mono" data-testid="inspector-time">{{ formatTime(frame.atMs) }}</dd>
             </div>
             <div>
               <dt i18n>Δt (ms)</dt>
-              <dd class="mono">{{ formatDelta(frame.deltaMs) }}</dd>
+              <dd class="pw-mono">{{ formatDelta(frame.deltaMs) }}</dd>
             </div>
             <div>
               <dt i18n>バス</dt>
@@ -555,7 +863,7 @@
             </div>
             <div>
               <dt i18n>Raw CAN ID</dt>
-              <dd class="mono" lang="en" data-testid="inspector-raw-id">
+              <dd class="pw-mono" lang="en" data-testid="inspector-raw-id">
                 {{ frame.idHex }} ({{ frame.id }})
               </dd>
             </div>
@@ -577,59 +885,108 @@
             </div>
             <div>
               <dt i18n>DLC</dt>
-              <dd class="mono">{{ frame.dlc }}</dd>
+              <dd class="pw-mono">{{ frame.dlc }}</dd>
             </div>
-            <div class="full-span">
+            <div class="full">
               <dt i18n>データ (Hex)</dt>
-              <dd class="mono payload-box" lang="en" data-testid="inspector-data">
-                {{ frame.dataSpaced || '—' }}
+              <dd class="pw-mono payload-box" lang="en" data-testid="inspector-data">
+                @if (selectedLatestMeta(); as meta) {
+                  @if (selectedPayloadBytes().length > 0) {
+                    <span class="byte-list">
+                      @for (byte of selectedPayloadBytes(); track $index) {
+                        <span class="byte" [class.byte-changed]="meta.changedBytes[$index]">{{
+                          byte
+                        }}</span>
+                      }
+                    </span>
+                  } @else {
+                    —
+                  }
+                } @else {
+                  {{ frame.dataSpaced || '—' }}
+                }
               </dd>
             </div>
             @if (selectedAscii()) {
-              <div class="full-span">
+              <div class="full">
                 <dt i18n>データ (ASCII)</dt>
-                <dd class="mono payload-box" lang="en">{{ selectedAscii() }}</dd>
+                <dd class="pw-mono payload-box" lang="en">{{ selectedAscii() }}</dd>
               </div>
             }
           </dl>
 
+          @if (selectedLatestMeta(); as meta) {
+            <div class="insp-sec" data-testid="inspector-latest-meta">
+              <h3 i18n>最新値サマリー</h3>
+              <dl class="m0 dl">
+                <div class="full">
+                  <dt i18n>前回データ (Hex)</dt>
+                  <dd class="pw-mono payload-box" lang="en" data-testid="inspector-prev-data">
+                    {{ meta.prevDataSpaced || '—' }}
+                  </dd>
+                </div>
+                <div>
+                  <dt i18n>変化バイト数</dt>
+                  <dd class="pw-mono" data-testid="inspector-changed-bytes">
+                    {{ meta.changedByteCount }}
+                    @if (meta.lengthChanged) {
+                      <span class="pill status-pill" [attr.data-status]="'changed'" i18n
+                        >DLC 変化</span
+                      >
+                    }
+                  </dd>
+                </div>
+                <div>
+                  <dt i18n>受信回数</dt>
+                  <dd class="pw-mono" data-testid="inspector-count">{{ meta.count }}</dd>
+                </div>
+                <div>
+                  <dt i18n>直近間隔 (ms)</dt>
+                  <dd class="pw-mono" data-testid="inspector-interval">
+                    {{ formatInterval(meta.lastIntervalMs) }}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          }
+
           @if (frame.j1939; as j) {
-            <div class="inspector-j1939" data-testid="inspector-j1939">
+            <div class="insp-sec" data-testid="inspector-j1939">
               <h3 i18n>SAE J1939 解釈（29-bit ID）</h3>
               @if (mode() === 'raw') {
-                <p class="j1939-caveat" i18n>
+                <p class="sub mb2" i18n>
                   Raw CAN モードでは 29-bit 拡張 ID を参考値として表示しています。
                 </p>
               }
-              <dl class="inspector-dl">
+              <dl class="m0 dl">
                 <div>
                   <dt i18n>PGN</dt>
-                  <dd class="mono" lang="en" data-testid="inspector-pgn">
+                  <dd class="pw-mono" lang="en" data-testid="inspector-pgn">
                     {{ j.pgnHex }} ({{ j.pgn }})
                   </dd>
                 </div>
                 <div>
                   <dt i18n>PDU</dt>
-                  <dd class="mono" lang="en">{{ j.pdu1 ? 'PDU1' : 'PDU2' }}</dd>
+                  <dd class="pw-mono" lang="en">{{ j.pdu1 ? 'PDU1' : 'PDU2' }}</dd>
                 </div>
                 <div>
                   <dt i18n>優先度 (Pri)</dt>
-                  <dd class="mono">{{ j.priority }}</dd>
+                  <dd class="pw-mono">{{ j.priority }}</dd>
                 </div>
                 <div>
                   <dt i18n>送信元 (Src)</dt>
-                  <dd class="mono" lang="en" data-testid="inspector-sa">{{ j.saHex }}</dd>
+                  <dd class="pw-mono" lang="en" data-testid="inspector-sa">{{ j.saHex }}</dd>
                 </div>
-                <div class="full-span">
+                <div class="full">
                   <dt i18n>宛先 (Dest)</dt>
-                  <dd class="mono" data-testid="inspector-da">
+                  <dd class="pw-mono" data-testid="inspector-da">
                     @switch (j.daKind) {
                       @case ('specific') {
                         <span lang="en">{{ j.daHex }}</span>
                         <ng-container i18n>（個別 / PDU1）</ng-container>
                       }
                       @case ('global') {
-                        <ng-container i18n>0xFF（グローバル / PDU1）</ng-container>
+                        <ng-container i18n>0xFF（PDU1）</ng-container>
                       }
                       @case ('none') {
                         <ng-container i18n>—（PDU2 グループ拡張）</ng-container>

@@ -6,7 +6,7 @@ import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { CanPage, DEFAULT_RENDER_WINDOW, formatDeltaMs } from './can-page';
+import { CanPage, DEFAULT_RENDER_WINDOW, formatDeltaMs, formatIntervalMs } from './can-page';
 
 describe('CanPage', () => {
   let fake: FakeWebSockets;
@@ -44,6 +44,55 @@ describe('CanPage', () => {
   const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
   const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
   const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+  const latestRows = () => [
+    ...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-latest-row"]'),
+  ];
+  let nextStreamSeq = 10;
+  let nextEventSeq = 10;
+
+  function sendLauncherTime(simMs: number, runId = 'run-1') {
+    fake.last().send({
+      type: 'event',
+      stream_seq: ++nextStreamSeq,
+      run_id: runId,
+      event: {
+        event: 'time',
+        seq: ++nextEventSeq,
+        t_ms: simMs,
+        sim_ms: simMs,
+        actual_speed: 1,
+        late_steps: 0,
+        max_late_ms: 0,
+        slipped_ms: 0,
+        late_ms: 0,
+      },
+    });
+  }
+
+  function sendLauncherState(paused: boolean, pausedAtMs: number | null = null, runId = 'run-1') {
+    fake.last().send({
+      type: 'event',
+      stream_seq: ++nextStreamSeq,
+      run_id: runId,
+      event: {
+        event: 'state',
+        seq: ++nextEventSeq,
+        t_ms: pausedAtMs ?? 0,
+        rev: nextEventSeq,
+        phase: 'running',
+        paused,
+        paused_at_ms: pausedAtMs,
+        holding: false,
+        speed: 'max',
+        allowed: {},
+      },
+    });
+  }
+
+  function switchToLatestView() {
+    byId('view-latest')?.click();
+    TestBed.tick();
+  }
 
   function sentMessages(): Record<string, unknown>[] {
     return fake
@@ -274,17 +323,14 @@ describe('CanPage', () => {
     await advance();
 
     // Switch to J1939 mode
-    const j1939Btn = el().querySelector<HTMLButtonElement>('[data-testid="mode-j1939"] button');
-    j1939Btn?.click();
+    byId('mode-j1939')?.click();
     TestBed.tick();
 
     expect(byId('can-trace-table')?.getAttribute('data-mode')).toBe('j1939');
     expect(text('can-j1939-excluded')).toContain('11-bit 標準フレーム 1 件');
     expect(rows()).toHaveLength(4);
     expect(rows()[0].querySelector('[data-da-kind="none"]')?.textContent?.trim()).toBe('—');
-    expect(rows()[1].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toContain(
-      '0xFF',
-    );
+    expect(rows()[1].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toBe('0xFF');
     expect(rows()[2].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x21');
     expect(rows()[3].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x33');
 
@@ -433,5 +479,223 @@ describe('CanPage', () => {
     expect(formatDeltaMs(0)).toBe('+0.000');
     expect(formatDeltaMs(1.5)).toBe('+1.500');
     expect(formatDeltaMs(-1.5)).toBe('-1.500');
+    expect(formatIntervalMs(null)).toBe('—');
+    expect(formatIntervalMs(12.5)).toBe('12.500');
+  });
+
+  it('aggregates fixed rows in Latest Values view across dual buses, highlights changed bytes on one bus only, and populates inspector metadata', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 10.0, 0, 0x123, 0, 4, '11223344'],
+      [2, 12.0, 1, 0x123, 0, 4, '11223344'],
+      [3, 30.0, 0, 0x123, 0, 4, '11FF33EE'], // CAN_A bytes 1 & 3 changed; interval 20 ms
+      [4, 32.0, 1, 0x123, 0, 4, '11223344'], // CAN_B unchanged; interval 20 ms
+    ]);
+    await advance();
+
+    switchToLatestView();
+    expect(byId('can-latest-table')?.getAttribute('data-mode')).toBe('raw');
+    expect(byId('can-latest-table')?.getAttribute('data-view')).toBe('latest');
+
+    const rowsNow = latestRows();
+    expect(rowsNow).toHaveLength(2);
+    // Fixed first-seen insertion order: CAN_A first, CAN_B second
+    expect(rowsNow[0].textContent).toContain('CAN_A');
+    expect(rowsNow[0].textContent).toContain('0x123');
+    expect(rowsNow[1].textContent).toContain('CAN_B');
+    expect(rowsNow[1].textContent).toContain('0x123');
+
+    // CAN_A row: bytes 1 (FF) and 3 (EE) highlighted; count=2; interval=20.000; status=changed
+    const canAChanged = [
+      ...rowsNow[0].querySelectorAll<HTMLElement>('[data-testid="latest-data"] .byte-changed'),
+    ].map((s) => s.textContent?.trim());
+    expect(canAChanged).toEqual(['FF', 'EE']);
+    expect(rowsNow[0].querySelector('[data-testid="latest-count"]')?.textContent?.trim()).toBe('2');
+    expect(rowsNow[0].querySelector('[data-testid="latest-interval"]')?.textContent?.trim()).toBe(
+      '20.000',
+    );
+    expect(rowsNow[0].querySelector('[data-testid="latest-time"]')?.textContent?.trim()).toBe(
+      '30.000',
+    );
+    expect(
+      rowsNow[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('changed');
+
+    // CAN_B row: 0 changed bytes; count=2; interval=20.000; status=active
+    expect(rowsNow[1].querySelectorAll('[data-testid="latest-data"] .byte-changed')).toHaveLength(
+      0,
+    );
+    expect(
+      rowsNow[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('active');
+
+    // Clicking CAN_A row opens Frame Inspector with snapshotted frame + Latest metadata
+    rowsNow[0].click();
+    TestBed.tick();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(byId('inspector-latest-meta')).not.toBeNull();
+    expect(text('inspector-bus')).toBe('CAN_A');
+    expect(text('inspector-prev-data')).toBe('11 22 33 44');
+    expect(text('inspector-changed-bytes')).toContain('2');
+    expect(text('inspector-count')).toBe('2');
+    expect(text('inspector-interval')).toBe('20.000');
+
+    // Buffer clear keeps snapshotted inspector & metadata intact
+    byId('can-clear')?.click();
+    TestBed.tick();
+    expect(latestRows()).toHaveLength(0);
+    expect(byId('inspector-latest-meta')).not.toBeNull();
+    expect(text('inspector-prev-data')).toBe('11 22 33 44');
+  });
+
+  it('clears Latest Values rows even when UI follow is paused, and shows arriving frames on resume', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 10.0, 0, 0x100, 0, 2, '1122'],
+      [2, 20.0, 0, 0x200, 0, 2, '3344'],
+    ]);
+    await advance();
+
+    switchToLatestView();
+    expect(latestRows()).toHaveLength(2);
+
+    // Pause follow then click Clear display -> Latest rows & Clear button must both reset cleanly
+    byId('can-pause-follow')?.click();
+    TestBed.tick();
+    byId('can-clear')?.click();
+    TestBed.tick();
+
+    expect(latestRows()).toHaveLength(0);
+    expect((byId('can-clear') as HTMLButtonElement).disabled).toBe(true);
+    expect(byId('can-filtered-empty')).toBeNull();
+
+    // Subsequent arriving frames are held behind pause banner until resumed
+    sendFrames([[3, 30.0, 0, 0x300, 0, 2, '5566']]);
+    await advance();
+    expect(latestRows()).toHaveLength(0);
+    expect(text('can-paused-badge')).toContain('+1');
+
+    byId('can-resume-follow')?.click();
+    TestBed.tick();
+    expect(latestRows()).toHaveLength(1);
+    expect(latestRows()[0].textContent).toContain('0x300');
+  });
+
+  it('detects stale IDs as simulation advances, suppresses false stale when paused, and preserves pre-end staleness on ended runs', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendLauncherState(false);
+    sendFrames([
+      [1, 100.0, 0, 0x100, 0, 2, 'AA01'],
+      [2, 120.0, 0, 0x100, 0, 2, 'AA02'], // interval 20ms -> threshold 500ms
+      [3, 120.0, 0, 0x200, 0, 2, 'BB01'],
+    ]);
+    await advance();
+
+    switchToLatestView();
+    expect(latestRows()).toHaveLength(2);
+    expect(
+      latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('changed');
+
+    // Advance virtual time to 700ms (0x100 lastAt=120 -> elapsed 580 > 500 => stale; 0x200 updates at 680 => active/changed)
+    sendFrames([[4, 680.0, 0, 0x200, 0, 2, 'BB02']]);
+    sendLauncherTime(700.0);
+    await advance();
+
+    expect(
+      latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('stale');
+    expect(
+      latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('changed');
+
+    // Pause simulation -> virtual time freezes, so active 0x200 stays non-stale (no false alarm)
+    // while already-silent 0x100 keeps its virtual-time stale status visible for inspection.
+    sendLauncherState(true, 700.0);
+    await advance();
+    expect(
+      latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('stale');
+    expect(
+      latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('changed');
+
+    // Resume simulation -> both keep consistent status
+    sendLauncherState(false);
+    await advance();
+    expect(
+      latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('stale');
+
+    // Pause UI follow -> advancing live simMs in background does NOT falsely mark frozen active row 0x200 as stale
+    byId('can-pause-follow')?.click();
+    TestBed.tick();
+    sendLauncherTime(5000.0);
+    await advance();
+    expect(
+      latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('changed');
+
+    // Resume follow & end run at t=700ms: 0x100 stopped at 120ms before run end so it stays stale; 0x200 was updated at 680ms
+    byId('can-resume-follow')?.click();
+    TestBed.tick();
+    sendHello(baseCanSummary({ state: 'ended', total_frames: 4 }), 'run-ended');
+    sendFrames(
+      [
+        [1, 100.0, 0, 0x100, 0, 2, 'AA01'],
+        [2, 120.0, 0, 0x100, 0, 2, 'AA02'],
+        [3, 680.0, 0, 0x200, 0, 2, 'BB01'],
+      ],
+      { runId: 'run-ended' },
+    );
+    await advance();
+    expect(
+      latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('stale');
+    expect(
+      latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('active');
+  });
+
+  it('keeps J1939 Latest Values rows separated by Dest / Global / PDU2 and shares filters + excluded STD banner', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 0.0, 0, 0x123, 0, 2, '0102'], // STD (excluded in J1939)
+      [2, 5.0, 0, 0x18ef2100, 1, 2, 'AA01'], // PDU1 PGN 0xEF00 -> DA 0x21
+      [3, 10.0, 0, 0x18ef3300, 1, 2, 'BB01'], // PDU1 PGN 0xEF00 -> DA 0x33
+      [4, 15.0, 0, 0x18efff00, 1, 2, 'CC01'], // PDU1 PGN 0xEF00 -> Global 0xFF
+      [5, 20.0, 0, 0x0cf00400, 1, 4, '01020304'], // PDU2 PGN 0xF004 -> None
+      [6, 35.0, 0, 0x18ef2100, 1, 2, 'AA99'], // Update DA 0x21 byte 1
+    ]);
+    await advance();
+
+    switchToLatestView();
+    byId('mode-j1939')?.click();
+    TestBed.tick();
+
+    expect(byId('can-latest-table')?.getAttribute('data-mode')).toBe('j1939');
+    expect(text('can-j1939-excluded')).toContain('11-bit 標準フレーム 1 件');
+
+    const jRows = latestRows();
+    expect(jRows).toHaveLength(4);
+    expect(jRows[0].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x21');
+    expect(jRows[0].querySelector('[data-testid="latest-count"]')?.textContent?.trim()).toBe('2');
+    expect(
+      [...jRows[0].querySelectorAll('.byte-changed')].map((s) => s.textContent?.trim()),
+    ).toEqual(['99']);
+    expect(jRows[1].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x33');
+    expect(jRows[2].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toBe('0xFF');
+    expect(jRows[3].querySelector('[data-da-kind="none"]')?.textContent?.trim()).toBe('—');
+
+    // Filter by PGN 0xEF00 -> 3 rows (DA 0x21, DA 0x33, Global 0xFF)
+    const pgnInput = byId('filter-j1939-pgn') as HTMLInputElement;
+    pgnInput.value = '0xEF00';
+    pgnInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(latestRows()).toHaveLength(3);
   });
 });
