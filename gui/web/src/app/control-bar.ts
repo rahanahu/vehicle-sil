@@ -404,9 +404,10 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      border: 1px solid var(--pw-border);
+      border: 1px solid var(--pw-input-border);
       border-radius: 6px;
-      background: var(--pw-surface-2);
+      background: var(--pw-input-bg);
+      box-shadow: var(--pw-input-shadow);
       padding: 0 6px;
       min-block-size: 27px;
       box-sizing: border-box;

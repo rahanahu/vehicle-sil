@@ -137,7 +137,9 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
       background-size: 12px 8px;
       padding-inline: 10px 26px;
     }
-    :host ::ng-deep select::-ms-expand,
+    :host ::ng-deep select::-ms-expand {
+      display: none;
+    }
     :host ::ng-deep select::picker-icon {
       display: none;
     }
