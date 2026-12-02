@@ -15,6 +15,7 @@ import math
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -32,13 +33,43 @@ pytestmark = pytest.mark.skipif(NODE is None, reason="node is not on PATH (the e
 
 
 @pytest.fixture(scope="module")
-def bundle() -> Path:
-    """Builds the bundle each time (it takes well under a second), so an old one is never tried."""
-    npm = shutil.which("npm")
-    assert npm, "npm is not on PATH: it builds the client library (npm run build:client in gui/web)"
-    out = subprocess.run([npm, "--prefix", str(ROOT / "gui" / "web"), "run", "build:client"],
-                         capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
-    assert out.returncode == 0, f"npm run build:client failed (it needs gui/web/node_modules):\n{out.stdout}{out.stderr}"
+def bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Builds the bundle once per pytest run (safe under pytest-xdist -n), so an old one is never tried."""
+    shared = (
+        tmp_path_factory.getbasetemp().parent
+        if os.environ.get("PYTEST_XDIST_WORKER")
+        else tmp_path_factory.getbasetemp()
+    )
+    done = shared / "example_client_bundle.ok"
+    failed = shared / "example_client_bundle.err"
+    lock = shared / "example_client_bundle.lock"
+    deadline = time.monotonic() + scaled(60)
+    while not done.exists():
+        if failed.exists():
+            pytest.fail(failed.read_text(encoding="utf-8"))
+        try:
+            lock.mkdir()
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                pytest.fail("timed out waiting for another xdist worker to finish npm run build:client")
+            time.sleep(0.05)
+            continue
+        try:
+            if not done.exists():
+                npm = shutil.which("npm")
+                if not npm:
+                    msg = "npm is not on PATH: it builds the client library (npm run build:client in gui/web)"
+                    failed.write_text(msg, encoding="utf-8")
+                    pytest.fail(msg)
+                out = subprocess.run([npm, "--prefix", str(ROOT / "gui" / "web"), "run", "build:client"],
+                                     capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+                if out.returncode != 0:
+                    msg = f"npm run build:client failed (it needs gui/web/node_modules):\n{out.stdout}{out.stderr}"
+                    failed.write_text(msg, encoding="utf-8")
+                    pytest.fail(msg)
+                done.write_text("ok", encoding="utf-8")
+        finally:
+            lock.rmdir()
     return BUNDLE
 
 
@@ -82,7 +113,7 @@ def test_check_uses_the_same_stop_time_as_the_run(shared_gui: Gui, example: str)
 
 @pytest.mark.parametrize("example", ["run.mjs", "run-with-library.mjs", "front.mjs"])
 @pytest.mark.parametrize("value", ["0", "1000000000001", "1.5"])
-def test_stop_time_rejects_out_of_range_values(example: str, value: str) -> None:
+def test_stop_time_rejects_out_of_range_values(bundle: Path, example: str, value: str) -> None:
     out = run_example(example, None, "simulation.yaml", "--stop-at-ms", value)
     assert out.returncode == 2 and "--stop-at-ms needs an integer" in out.stderr
 

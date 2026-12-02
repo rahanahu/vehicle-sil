@@ -24,6 +24,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const FIXTURES = dirname(fileURLToPath(import.meta.url));
@@ -695,6 +696,10 @@ async function runChromiumSmoke(bundles) {
   }
 }
 
+function fmtSec(ms) {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const tgz = findTarball(opts.tgz);
@@ -715,8 +720,10 @@ async function main() {
   }
 
   const stageRoot = mkdtempSync(join(tmpdir(), 'vsil-consumers-'));
+  const phaseTimings = [];
   try {
     // 1. Vanilla TS: install the real .tgz via npm with zero framework packages anywhere in its parent tree.
+    const tVanilla = performance.now();
     const vanillaStage = join(stageRoot, 'vanilla');
     copyFixtureSources(join(FIXTURES, 'vanilla'), vanillaStage);
     runNpm(
@@ -740,11 +747,14 @@ async function main() {
       vanillaStage,
       'vanilla (bundler)',
     );
+    const vanillaMs = performance.now() - tVanilla;
+    phaseTimings.push(`vanilla ${fmtSec(vanillaMs)}`);
     console.log(
-      'verify-consumers: type-check ok (vanilla: nodenext + bundler, skipLibCheck=false)',
+      `verify-consumers: type-check ok (vanilla: nodenext + bundler, skipLibCheck=false; ${fmtSec(vanillaMs)})`,
     );
 
     // 2. Angular (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.
+    const tAngular = performance.now();
     const angularStage = join(stageRoot, 'angular');
     copyFixtureSources(join(FIXTURES, 'angular'), angularStage, null);
     linkNodeModules(
@@ -777,11 +787,14 @@ async function main() {
         ],
       },
     );
+    const angularMs = performance.now() - tAngular;
+    phaseTimings.push(`angular ${fmtSec(angularMs)}`);
     console.log(
-      'verify-consumers: type-check ok (angular: ngc strictTemplates positive + negative)',
+      `verify-consumers: type-check ok (angular: ngc strictTemplates positive + negative; ${fmtSec(angularMs)})`,
     );
 
     // 3. React 18 & React 19 (tsc --noEmit --skipLibCheck false, positive + @ts-expect-error negative).
+    const tReact = performance.now();
     const react18Stage = join(stageRoot, 'react18');
     copyFixtureSources(join(FIXTURES, 'react', 'v18'), react18Stage, null);
     linkNodeModules(
@@ -799,9 +812,14 @@ async function main() {
     );
     installTarballIntoStage(react19Stage, unpackedPkg);
     runNode(tsc, ['-p', join(react19Stage, 'tsconfig.json')], react19Stage, 'react 19');
-    console.log('verify-consumers: type-check ok (react 18 + react 19, skipLibCheck=false)');
+    const reactMs = performance.now() - tReact;
+    phaseTimings.push(`react ${fmtSec(reactMs)}`);
+    console.log(
+      `verify-consumers: type-check ok (react 18 + react 19, skipLibCheck=false; ${fmtSec(reactMs)})`,
+    );
 
     // 4. Vue 3 (vue-tsc --noEmit, positive + negative).
+    const tVue = performance.now();
     const vueStage = join(stageRoot, 'vue');
     const vueFixtureDir = join(FIXTURES, 'vue');
     copyFixtureSources(vueFixtureDir, vueStage);
@@ -832,9 +850,14 @@ async function main() {
         ],
       },
     );
-    console.log('verify-consumers: type-check ok (vue 3: vue-tsc positive + negative)');
+    const vueMs = performance.now() - tVue;
+    phaseTimings.push(`vue ${fmtSec(vueMs)}`);
+    console.log(
+      `verify-consumers: type-check ok (vue 3: vue-tsc positive + negative; ${fmtSec(vueMs)})`,
+    );
 
     // 5. Svelte 5 (svelte-check, positive + negative; --tsconfig is resolved relative to --workspace).
+    const tSvelte = performance.now();
     const svelteStage = join(stageRoot, 'svelte');
     const svelteFixtureDir = join(FIXTURES, 'svelte');
     copyFixtureSources(svelteFixtureDir, svelteStage, join('src', 'runtime'));
@@ -877,9 +900,14 @@ async function main() {
         ],
       },
     );
-    console.log('verify-consumers: type-check ok (svelte 5: svelte-check positive + negative)');
+    const svelteMs = performance.now() - tSvelte;
+    phaseTimings.push(`svelte ${fmtSec(svelteMs)}`);
+    console.log(
+      `verify-consumers: type-check ok (svelte 5: svelte-check positive + negative; ${fmtSec(svelteMs)})`,
+    );
 
     // 6. Real Playwright Chromium runtime mount smoke tests from the real packed .tgz.
+    const tRuntime = performance.now();
     const runtimeOutDir = join(stageRoot, 'runtime');
     mkdirSync(runtimeOutDir, { recursive: true });
     const bundles = [];
@@ -937,9 +965,11 @@ async function main() {
     }
 
     await runChromiumSmoke(bundles);
+    const runtimeMs = performance.now() - tRuntime;
+    phaseTimings.push(`runtime ${fmtSec(runtimeMs)}`);
 
     console.log(
-      `verify-consumers: 5 environments type-checked + ${bundles.length} Chromium runtime mounts passed (${relative(REPO, tgz)})`,
+      `verify-consumers: 5 environments type-checked + ${bundles.length} Chromium runtime mounts passed (${relative(REPO, tgz)}; ${phaseTimings.join(', ')})`,
     );
   } finally {
     rmSync(stageRoot, { recursive: true, force: true });

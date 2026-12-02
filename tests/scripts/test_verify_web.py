@@ -738,7 +738,7 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         self.assertEqual(by_name["contract"].clean_dirs, [])
 
     def test_skip_server_exports_protocol_examples_in_contract_step(self) -> None:
-        code, out, err, ran, _ = self._run_main(["--skip-server", "--no-sync", "--no-wait"])
+        code, out, err, ran, _ = self._run_main(["--skip-server", "--no-sync", "--no-wait", "--workers", "3"])
         self.assertEqual(code, 0, err + out)
         self.assertEqual([name for name, _ in ran], ["web", "contract", "example"])
         by_name = {s.name: s for s in self.ran_steps}
@@ -746,6 +746,7 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         examples_out = protocol_out / "examples"
         contract = by_name["contract"]
         self.assertEqual(len(contract.before), 2)
+        self.assertEqual(contract.command_labels, ["openapi", "examples", "vitest"])
         self.assertIn("vehicle_sil_gui.openapi", contract.before[0])
         self.assertIn("gui/server/tests/test_protocol_examples.py", contract.before[1])
         self.assertEqual(
@@ -756,6 +757,81 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             },
         )
         self.assertEqual(contract.clean_dirs, [examples_out])
+        example_cmd = by_name["example"].command
+        self.assertIn("--durations=10", example_cmd)
+        self.assertEqual(example_cmd[example_cmd.index("-n") + 1], "3")
+
+    def test_skip_web_with_contract_reuses_server_export_and_skips_web_and_example(self) -> None:
+        code, out, err, ran, _ = self._run_main(
+            ["--skip-web", "--with-contract", "--no-sync", "--no-wait", "--json"],
+            has_node=False,
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual([name for name, _ in ran], ["server", "contract"])
+        by_name = {s.name: s for s in self.ran_steps}
+        protocol_out = ROOT / "build" / "gui-protocol"
+        examples_out = protocol_out / "examples"
+        self.assertEqual(by_name["server"].env_overrides, {"VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES": str(examples_out)})
+        self.assertEqual(by_name["server"].clean_dirs, [examples_out])
+        contract = by_name["contract"]
+        self.assertEqual(len(contract.before), 1)
+        self.assertEqual(contract.command_labels, ["openapi", "vitest"])
+        self.assertIn("vehicle_sil_gui.openapi", contract.before[0])
+        self.assertEqual(contract.env_overrides, {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)})
+        self.assertEqual(contract.clean_dirs, [])
+        payload = json.loads(out)
+        skipped_map = {entry["step"]: entry["reason"] for entry in payload.get("skipped", [])}
+        self.assertEqual(set(skipped_map), {"web", "example", "real"})
+
+    def test_skip_server_skip_contract_and_example_workers_flag(self) -> None:
+        code, out, err, ran, _ = self._run_main(
+            ["--skip-server", "--skip-contract", "--no-sync", "--no-wait", "--workers", "1", "--json"]
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual([name for name, _ in ran], ["web", "example"])
+        example_cmd = self.ran_steps[1].command
+        self.assertIn("--durations=10", example_cmd)
+        self.assertNotIn("-n", example_cmd)
+        payload = json.loads(out)
+        skipped_map = {entry["step"]: entry["reason"] for entry in payload.get("skipped", [])}
+        self.assertEqual(skipped_map.get("contract"), "--skip-contract")
+
+    def test_standalone_contract_and_contract_flag_validation(self) -> None:
+        code, out, err, ran, _ = self._run_main(
+            ["--skip-server", "--skip-web", "--with-contract", "--no-sync", "--no-wait", "--workers", "1"],
+            has_node=False,
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual([name for name, _ in ran], ["contract"])
+        contract = self.ran_steps[0]
+        self.assertEqual(contract.command_labels, ["openapi", "examples", "vitest"])
+        self.assertNotIn("-n", contract.before[1])
+
+        for argv in (
+            ["--skip-contract", "--with-contract"],
+            ["--with-contract", "-k", "security"],
+            ["--with-contract", "gui/server/tests/test_availability.py"],
+        ):
+            code, _out, err, ran, _ = self._run_main(argv)
+            self.assertEqual(code, 2, (argv, err))
+            self.assertEqual(ran, [])
+
+    def test_run_step_records_command_timings_in_log_and_json(self) -> None:
+        log_path = self.dir / "contract.log"
+        step = verify_gui_mod.Step(
+            "contract",
+            [sys.executable, "-c", "print('      Tests  4 passed (4)')"],
+            before=[[sys.executable, "-c", "print('openapi done')"]],
+            command_labels=["openapi", "vitest"],
+        )
+        verify_gui_mod.run_step(step, dict(os.environ), log_path)
+        self.assertTrue(step.ok)
+        self.assertEqual([t["name"] for t in step.timings], ["openapi", "vitest"])
+        self.assertEqual(step.to_json()["timings"], step.timings)
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn("# openapi:", log_text)
+        self.assertIn("# vitest:", log_text)
+        self.assertEqual(step.summary, "Tests  4 passed (4)")
 
     def test_stale_launcher_prints_non_fatal_warning(self) -> None:
         fake_root = self.dir / "repo"

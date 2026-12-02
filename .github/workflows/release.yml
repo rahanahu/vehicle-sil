@@ -73,7 +73,7 @@ jobs:
           mkdir -p "$deb_dir"
           ok=false
           if [ "${{ steps.apt-pw.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
-            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
+            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers --auto-deconfigure "$deb_dir"/*.deb &&
                sudo ldconfig &&
                (! command -v fc-cache > /dev/null 2>&1 || sudo fc-cache) &&
                npx playwright install-deps --dry-run chromium > /dev/null 2>&1; then
