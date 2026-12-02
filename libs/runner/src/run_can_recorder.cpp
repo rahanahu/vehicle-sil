@@ -456,6 +456,13 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     {
         return;
     }
+    // When backed by CanRingLog, ring_ends() freezes canonical seq assignment: ignore any
+    // post-ring_ends() shutdown frames (both timed and untimed) so they cannot leak into live
+    // can_batch events with seq == 0 while state.live remains active for final buffer drain.
+    if (state.ring_log != nullptr && !state.ring_active)
+    {
+        return;
+    }
     // Reject untimed frames (event.timestamp < 0, e.g. before the controller's first step) rather
     // than fabricating a virtual timestamp.
     if (event.timestamp.count() < 0)

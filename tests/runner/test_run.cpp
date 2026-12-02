@@ -3008,11 +3008,44 @@ TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_f
         rec.flush_ring_before(SimTime{80ms});
         rec.ring_ends();
 
+        // C10: Post-ring_ends() shutdown frames (both timed and untimed) must NOT leak into live
+        // with seq == 0 while state.live remains active for RunWatch::finish_live_can() drain!
+        rec.feed_for_test(0, make_ev(81, 0x300u));
+        sk::CanFrameEvent untimedEv{};
+        untimedEv.timestamp = std::chrono::nanoseconds{-1};
+        untimedEv.frame.canId = 0x301u;
+        rec.feed_for_test(0, untimedEv);
+
         const auto after_end = ring->summary().retention;
         CHECK_EQ(after_end.total_frames, std::uint64_t{40});
         CHECK_EQ(after_end.retained_frames, std::uint64_t{40});
         CHECK_EQ(after_end.dropped_frames, std::uint64_t{0});
-        CHECK(rec.take_live().empty());
+        CHECK_EQ(after_end.untimed_dropped, std::uint64_t{0});
+        const RunCanRecorder::Taken post_end_live = rec.take_live_and_end();
+        CHECK(post_end_live.empty());
+    }
+
+    // 1b. C10: Valid seq >= 1 frames buffered in live BEFORE ring_ends() are still drained by take_live_and_end(),
+    //     while frames arriving AFTER ring_ends() are ignored (zero seq == 0 frames).
+    {
+        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/true);
+        rec.live_begins();
+
+        rec.feed_for_test(0, make_ev(10, 0x101u));
+        rec.feed_for_test(0, make_ev(20, 0x102u));
+        rec.flush_ring_before(SimTime{30ms});
+        rec.ring_ends();
+        // Post-ring_ends() shutdown burst while live is still open for final drain:
+        rec.feed_for_test(0, make_ev(31, 0x201u));
+        rec.feed_for_test(0, make_ev(32, 0x202u));
+
+        const RunCanRecorder::Taken drained = rec.take_live_and_end();
+        CHECK_EQ(drained.frames.size(), std::size_t{2});
+        CHECK_EQ(drained.frames[0].seq, std::uint64_t{1});
+        CHECK_EQ(drained.frames[1].seq, std::uint64_t{2});
     }
 
     // 2. Handover path: release_ring_gating(true) flushes staged t >= 80 ms frames and resumes direct appends.
