@@ -1255,12 +1255,14 @@ test('real vehicle_sil_launch: virtual-timestamped CAN frames decode J1939 and c
     const timeline = card.getByTestId('timeline-element');
     await expect(timeline).toBeVisible({ timeout: RUN_TIMEOUT });
 
-    // Synchronized CAN Frames table renders J1939 decode (PGN 0xFF10) inside the embedded logic analyzer
+    // Synchronized CAN Frames table renders J1939 decode (PGN 0xFF10) when explicitly switched to J1939 mode
     const rows = timeline.locator('[data-testid="can-frame-row"]');
     await expect(rows.first()).toBeVisible({ timeout: RUN_TIMEOUT });
-    await timeline.locator('[data-testid="can-frames-search"]').fill('0xFF10');
+    await timeline.locator('[data-testid="can-frames-mode-j1939"]').click();
+    await timeline.locator('[data-testid="can-frames-j1939-pgn"]').fill('0xFF10');
     await expect(rows.first()).toBeVisible();
-    await expect(rows.first()).toContainText('PGN 0xFF10');
+    await expect(rows.first()).toContainText('0xFF10');
+    await expect(rows.first().locator('[data-da-kind="none"]')).toHaveText('—');
 
     // Click an engine-speed CAN frame row and verify waveform cursor pins to its virtual time with Δt = 0 ms
     const targetRow = rows.nth(1);
