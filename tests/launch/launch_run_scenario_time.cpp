@@ -294,19 +294,23 @@ void scenario_paused_timeout(const Options& o)
                              "  - at_ms: 100\n"
                              "    expect: { Body.level: 5 }\n";
     const fs::path dir = scenario_ecus(o, "", file);
-    const std::string timeout = std::to_string(scaled_timeout(1200ms).count());
-    const std::vector<std::string> args{"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--timeout-ms", timeout, "sim.yaml"};
-    // Without a pause it is over long before the timeout (as fast as possible).
+    const std::string passTimeout = std::to_string(scaled_timeout(1200ms).count());
+    const std::vector<std::string> passArgs{"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--timeout-ms", passTimeout, "sim.yaml"};
+    // Without a pause it is over long before the timeout (as fast as possible); keep full scaling
+    // here so a slow runner never flakes on the normal-completion case.
     {
-        Live live(o, dir, args);
+        Live live(o, dir, passArgs);
         const auto [status, lines] = live.finish();
         require(status && status->code == 0, "the scenario passes within --timeout-ms, not " + code_text(status));
         require(contains(lines.back(), "\"scenario\":{\"file\":\"s.yaml\",\"name\":\"left paused\",\"status\":\"passed\","),
                 "the scenario passes:\n" + lines.back());
     }
     // Paused and left so: the timeout counts the time it stands still, and ends the run. (The
-    // pause is sent before the simulation runs: it stands still at 0, however slow this computer is.)
-    Live live(o, dir, args);
+    // pause is sent before the simulation runs: it stands still at 0, however slow this computer is,
+    // so cap the intentional timeout rather than burning 4x idle wall time.)
+    const std::string expireTimeout = std::to_string(std::min(scaled_timeout(1200ms), std::chrono::milliseconds(1500)).count());
+    const std::vector<std::string> expireArgs{"serve", "--once", "--stdin-commands", "--scenario", "s.yaml", "--timeout-ms", expireTimeout, "sim.yaml"};
+    Live live(o, dir, expireArgs);
     live.write("{\"command\":\"pause\"}\n");
     static_cast<void>(live.wait_for({"\"event\":\"command\"", "\"command\":\"pause\"", "\"accepted\":true,"}));
     static_cast<void>(live.wait_standing(0));
