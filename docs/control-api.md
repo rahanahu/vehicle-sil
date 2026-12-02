@@ -915,7 +915,7 @@ print(delta["identical"], delta["variables"]["total"])
 | `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | O(log N) zero-order hold scalar lookup for `"sampled"` or `"written"` series; returns `None` when no point exists at or before `at_ms` or when `at_ms` falls in a `limits.dropped` missing interval without an exact recorded point. |
 | `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | Per-variable statistics (`min`/`max` for numeric types, safe handling of `bool`/`enum`/strings, `dropped_gaps`, and `last_change_ms` to tell plateaued signals from still-changing ones). |
 | `events(*, participant=None, level=None, contains=None, from_ms=None, to_ms=None, limit=100)` | Filters structured ECU events by participant, level, substring, and time range. |
-| `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, from_ms=None, to_ms=None, limit=100)`, `decode_j1939_id(can_id)` | Filters recorded CAN frames; `decode_j1939_id()` extracts 29-bit extended ID bit fields (`priority`, `pgn`, `sa`, `da`, `pdu1`). |
+| `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, da_kind=None, from_ms=None, to_ms=None, limit=100)`, `decode_j1939_id(can_id)` | Filters recorded CAN frames (`da_kind` accepts `"specific"`, `"global"`, or `"none"`); `decode_j1939_id()` extracts 29-bit extended ID bit fields (`priority`, `pgn`, `pgn_hex`, `sa`, `sa_hex`, `da`, `da_hex`, `da_kind`, `pdu1`). For PDU1 (`PF < 240`), `da` / `da_hex` hold `PS` with `da_kind` `"specific"` (`DA != 0xFF`) or `"global"` (`DA == 0xFF`); for PDU2 (`PF >= 240`), `da` and `da_hex` are `None` (`null` in JSON) with `da_kind == "none"`, so `da=0xFF` matches only PDU1 Global frames and never PDU2. |
 | `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`, `diff_timelines(before, after, ...)` | Compares two timelines per `(variable, source)` independently (`sampled` and `written` are never merged or cross-compared) over `[0, min(end_a, end_b)]` on the union of timestamps and dropped-gap boundaries using gap-aware zero-order hold and `atol`/`rtol`, reporting `identical`, end-time and step diffs, per-series divergence (`first_divergence_ms`, `max_abs_diff`, `final_before`, `final_after`), added/removed variables, and event/CAN diffs. |
 
 ## CLI
@@ -927,7 +927,7 @@ Pass `address` of the launcher's `control_server` event (in the human-readable o
 - `snapshot [peers...]` reads simulation time and peer values atomically (`--no-builtin` filters built-in variables); `operation <seq>` reads the current status of a write operation.
 - `set` accepts `--apply-late` and `--wait none|queued|done`. When `--wait` is `queued` or `done` and any target ends in a failure status (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `disconnected`), `set` prints the result as usual and exits with code 1.
 - `pause` accepts `--at-ms` and `--wait`; `watch` accepts `--no-values` and `--count`; `stop` accepts `--reason`.
-- `timeline <summary|window|stats|events|can|diff>` analyzes `*.timeline.json` files offline using only the standard library (`python -S` safe, no gRPC packages required).
+- `timeline <summary|window|stats|events|can|diff>` analyzes `*.timeline.json` files offline using only the standard library (`python -S` safe, no gRPC packages required). `timeline can` filters by `--network`, `--id`, `--extended`/`--standard`, `--pgn`, `--sa`, `--da`, `--da-kind specific|global|none`, `--from-ms`, `--to-ms`, and `--limit` (`--da 0xFF` matches only PDU1 Global frames and excludes PDU2; conflicting `--da` and `--da-kind` combinations exit with code 2).
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEHICLE_SIL_CONTROL_ROOT_CERT=server.crt
@@ -948,7 +948,8 @@ python -S -m vehicle_sil_control timeline summary run.timeline.json
 python -S -m vehicle_sil_control timeline window run.timeline.json --around-failure --json
 python -S -m vehicle_sil_control timeline stats run.timeline.json --participant Engine
 python -S -m vehicle_sil_control timeline events run.timeline.json --level error
-python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --json
+python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --da-kind none --json
+python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xEF00 --da 0xFF --json
 python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeline.json --json
 ```
 
