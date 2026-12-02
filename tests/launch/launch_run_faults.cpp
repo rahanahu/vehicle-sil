@@ -30,6 +30,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -692,13 +693,45 @@ void scenario_acceptance(const Options& o)
 
     // --- Condition 4: 5x deterministic repeatability ---
     // Note: StandardPeer is an unmodified libSilKit participant sending untagged CAN frames (id=0x200),
-    // whose VAsio arrival at CanBusSimulator can shift by +/-1 step_sim under CPU load. Verify:
+    // whose VAsio arrival at CanBusSimulator can shift by +/-1 step_sim (5 ms) under CPU load. When
+    // StandardPeer's frame (11-bit standard ID 0x200, 111 bits = 0.222 ms at 500 kbps) lands in the
+    // same 5 ms simulator step as Engine's tagged extended J1939 frame (id=0x18FEF000), 0x200 wins
+    // CAN arbitration and delays Engine's `at_ms` by +0.222 ms within that same 5 ms step slot.
+    // Verify:
     //   (a) On the full 3-participant bench (with StandardPeer), all deterministic timeline sections
-    //       (recorded_to_ms, steps, series, faults, findings, and all Engine extended CAN frames)
-    //       are identical across 5 runs, and StandardPeer continues streaming throughout [300, 750).
+    //       (recorded_to_ms, steps, series, faults, findings, and every Engine extended CAN frame's
+    //       5 ms step slot, network, id, dlc, data with sub-step at_ms in [slot, slot + 1)) are
+    //       identical across 5 runs, and StandardPeer continues streaming throughout [300, 750).
     //   (b) On the tagged 2-ECU bench (sim_auto_step.yaml), the entire timeline.json is byte-for-byte
     //       identical across 5 runs.
     log("verifying 5x deterministic repeatability");
+    auto first_diff_line = [](std::string_view expected, std::string_view actual) -> std::string {
+        std::size_t lineNo = 1;
+        std::size_t posA = 0;
+        std::size_t posB = 0;
+        while (posA < expected.size() || posB < actual.size())
+        {
+            const std::size_t endA = expected.find('\n', posA);
+            const std::size_t endB = actual.find('\n', posB);
+            const std::string_view lineA =
+                posA < expected.size()
+                    ? expected.substr(posA, endA == std::string_view::npos ? std::string_view::npos : endA - posA)
+                    : std::string_view{};
+            const std::string_view lineB =
+                posB < actual.size()
+                    ? actual.substr(posB, endB == std::string_view::npos ? std::string_view::npos : endB - posB)
+                    : std::string_view{};
+            if (lineA != lineB)
+            {
+                return " (line " + std::to_string(lineNo) + ": expected '" + std::string(lineA.substr(0, 120)) +
+                       "', got '" + std::string(lineB.substr(0, 120)) + "')";
+            }
+            posA = endA == std::string_view::npos ? expected.size() : endA + 1;
+            posB = endB == std::string_view::npos ? actual.size() : endB + 1;
+            ++lineNo;
+        }
+        return {};
+    };
     auto extract_deterministic_view = [](const std::string& tlText, std::size_t& peerDuringOut) -> std::string {
         config::detail::YamlDocument doc(tlText);
         const ryml::Tree& t = doc.tree();
@@ -724,13 +757,16 @@ void scenario_acceptance(const Options& o)
             const std::int64_t id = i64_val(t, find_key(t, item, "id"));
             if (ext)
             {
-                // StandardPeer's untagged frames share CAN bus arbitration with Engine and can shift an
-                // Engine frame's sub-ms at_ms by one frame transmission time when they coincide; compare
-                // Engine's deterministic frame identity and payload sequence here (the tagged 2-ECU bench
-                // below verifies full byte-for-byte timeline.json identity including exact at_ms).
-                const ryml::id_type dataNode = find_key(t, item, "data");
-                view += "engine_frame=" + std::to_string(id) + ":" +
-                        (dataNode != ryml::NONE ? ryml::emitrs_json<std::string>(t, dataNode) : std::string{}) + "\n";
+                const double at = num_val(t, find_key(t, item, "at_ms"));
+                const std::string net = str_val(t, find_key(t, item, "network"));
+                const std::int64_t dlc = i64_val(t, find_key(t, item, "dlc"));
+                const std::string data = str_val(t, find_key(t, item, "data"));
+                const auto stepSlotMs = static_cast<std::int64_t>(std::floor(at / 5.0)) * 5;
+                require(at >= static_cast<double>(stepSlotMs) && at < static_cast<double>(stepSlotMs) + 1.0,
+                        "Engine frame at_ms=" + std::to_string(at) + " outside expected [slot, slot+1) for slot " +
+                            std::to_string(stepSlotMs));
+                view += "engine_frame=slot=" + std::to_string(stepSlotMs) + ",net=" + net + ",id=" + std::to_string(id) +
+                        ",ext=1,dlc=" + std::to_string(dlc) + ",data=" + data + "\n";
             }
             else if (id == 0x200)
             {
@@ -757,7 +793,8 @@ void scenario_acceptance(const Options& o)
         std::size_t peerDuring = 0;
         const std::string detView = extract_deterministic_view(read_text(b.sim_dir / outName), peerDuring);
         require(detView == detView0,
-                "repeat run #" + std::to_string(i) + " deterministic timeline view differs from run #0");
+                "repeat run #" + std::to_string(i) + " deterministic timeline view differs from run #0" +
+                    first_diff_line(detView0, detView));
         require(peerDuring >= 14,
                 "repeat run #" + std::to_string(i) + " StandardPeer frames during [300, 750) >= 14, got " +
                     std::to_string(peerDuring));
@@ -780,7 +817,8 @@ void scenario_acceptance(const Options& o)
         expect_code(rep, 0, "tagged repeat run #" + std::to_string(i));
         const std::string repText = read_text(b.sim_dir / outName);
         require(repText == taggedTl0,
-                "tagged repeat run #" + std::to_string(i) + " timeline.json differs from run #0");
+                "tagged repeat run #" + std::to_string(i) + " timeline.json differs from run #0" +
+                    first_diff_line(taggedTl0, repText));
     }
 
     // --- Condition 5: Per-bus directional ECU gate (ecu.bus.<net>.rx) end-to-end via scenario steps ---
