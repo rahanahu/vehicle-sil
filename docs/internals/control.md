@@ -64,7 +64,7 @@ flowchart LR
 
 - The launcher decides when the simulation starts: when the required participants have all joined. With `--start-paused`, it starts with `Resume`, `Step` or `RunUntil`.
 - There is no reset. To start over, restart the processes.
-- The Control API cannot choose what a network is connected to while a run is going. Choose it before the run: `--connect`, the `connect` of a request file, or the GUI (see "[Connecting a bus outside](../simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). The configuration file has no target on purpose, so one file serves a run fully in SIL Kit and a connected run. LIN has no bridge.
+- The Control API cannot choose what a network is connected to while a run is going. Choose it before the run: `--connect`, the `connect` of a request file, or the GUI (see "[Connecting a bus outside (`--connect`, `connections`)](../simulation-connect.md)" in simulation-connect.md). The configuration file has no target on purpose, so one file serves a run fully in SIL Kit and a connected run. LIN has no bridge.
 
 ## Design principles
 
@@ -845,7 +845,7 @@ Only a `vehicle_sil_launch` built with `VEHICLE_SIL_BUILD_CONTROL_SERVER` has it
 | gRPC threads (time control) | `TimeCommands::apply()` (`source` is `control_server`) | Passes the command to the controller's time gate inside the `TimeCommands` mutex |
 | gRPC threads (reading and writing values) | The Hub | The Hub's lock |
 
-The time lock (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](../simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)):
+The time lock (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](../simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)):
 
 - Until the run has given `TimeCommands` its time lock (`set_time_lock()`, called by the thread of the run right after the configuration is read and before any `--describe`), `apply()` decides nothing but a stop. A command that arrives earlier is kept in its order (at most 256) and returned as pending; no event is written.
 - `set_time_lock()` decides the kept commands in that order, inside the mutex, each with its `command` event, before any later command. If the configuration cannot be read, `detach()` does the same, and every kept command is refused.

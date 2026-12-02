@@ -44,6 +44,8 @@ GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.j
 | シナリオリファレンス・テストガイド | [scenario.md](scenario.md)、[シナリオでテストを書く](howto/scenario-tests.md) |
 | シミュレーション構成と `check` | [simulation-config.md](simulation-config.md)、[simulation-check.md](simulation-check.md) |
 | 実行（`run`、`test`、`serve`） | [simulation-run.md](simulation-run.md) |
+| バスを外につなぐ（`--connect`、`connections`） | [simulation-connect.md](simulation-connect.md) |
+| タイムライン記録（`--timeline`）と `vehicle_sil_timeline: 2` 形式 | [timeline.md](timeline.md) |
 | Events v4（`serve [--once]`）、標準入力コマンド、`version --json` | [simulation-events.md](simulation-events.md) |
 | Control API（gRPC）と Python SDK | [control-api.md](control-api.md) |
 | AI コーディングエージェント連携と同梱スキル | [ai-workflow.md](ai-workflow.md) |

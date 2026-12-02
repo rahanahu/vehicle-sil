@@ -11,6 +11,7 @@
 | 条件が見る値 | [値の見え方](#値の見え方) |
 | 書き込みが反映されるステップ | [書き込み](#書き込み) |
 | 波形の種類とキー | [波形で動かす（`wave`）](#波形で動かすwave) |
+| 細かい揺れを重ねる（`dither`） | [細かい揺れを重ねる（`dither`）](#細かい揺れを重ねるdither) |
 | `ramp` と `wave` の横の `expect` | [動かしている間ずっと確認する](#動かしている間ずっと確認する) |
 | 1 つのシナリオを複数の機種、要求、設定ファイルで使う | [シナリオを使い回す](#シナリオを使い回す) |
 | パラメーター、機種、手順のスキップ | [機種とパラメーター](#機種とパラメーター) |
@@ -33,7 +34,7 @@
 - ECU 自身が、実時間や乱数に頼らず、値を自分のステップの中で送ります（そうでなければ、実行は警告 `control-link-late-values` を出します）。時刻の同期の外にあるものの動き（タイムステップのない ECU、`describe: false` の participant、設定ファイルにない participant）は、結果を変えることがあります。このうちランチャーが知っているのは、タイムステップのない ECU だけです（注記 `unsynchronized-time-changed`）。
 - ビルドが同じです。`sine`、`chirp`、`lag` の整数への丸めは、OS やコンパイラーによって 1 ずれることがあります（[値の決まり方](#値の決まり方)）。
 
-controller のタイムステップ（`time_step_ms`）、`incomplete` の実行、`stop_at_ms` で終わった実行には、それぞれ例外があります。[simulation-run.md](simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する（`--timeline`）」を見てください。
+controller のタイムステップ（`time_step_ms`）、`incomplete` の実行、`stop_at_ms` で終わった実行には、それぞれ例外があります。[timeline.md](timeline.md) の「実行を時間の軸で記録する（`--timeline`）」を見てください。
 
 シナリオが使う変数は、`ecu_main` で作った ECU が宣言したものと、どの ECU にもある `ecu.connected` です（[ecu-executable.md](ecu-executable.md) の「変数を公開する」）。名前は `vehicle_sil_launch check --json` の `participants[].variables` でわかります。実行時に追加される `peer.*` および `j1939.<net>.*` 監視変数は Control API とブラウザの GUI 専用であり、`--describe` には含まれず、シナリオからは読むことも書くこともできません（[control-api.md](control-api.md#peer-と変数の情報peerswatch) の「Peer と変数の情報（`peers()`、`watch()`）」）。gRPC は使いません（Control Server のないビルドでも動きます）。
 
@@ -388,12 +389,12 @@ ECU がサンプルを送信する頻度は、Agent の `sample_period` です�
 | 1 つの `set` に、同じ participant の変数が複数ある | 同じステップでまとめて反映されます。 |
 | `ramp` が書く時刻 | 変数ごとに、T、T + ステップ、T + 2 ステップ、…（その ECU のステップ）に、`from` から `to` への直線の上の値を書き、T + `over_ms` に `to` を書きます。 |
 | `ramp` の始まりの値（`from` を省いたとき） | シナリオがその変数に最後に書いた値です。 |
-| シナリオがまだ書いていない変数の始まりの値 | 最新のサンプルの値です。どのサンプルになるか（1 つもないか）は、controller のタイムステップによります（時刻 T の書き込みは、T より前のタイムステップで送るため。[simulation-run.md](simulation-run.md) の「記録の終わり（`recorded_to_ms`）」）。タイムステップによらない結果にするには、`from` を書きます。 |
+| シナリオがまだ書いていない変数の始まりの値 | 最新のサンプルの値です。どのサンプルになるか（1 つもないか）は、controller のタイムステップによります（時刻 T の書き込みは、T より前のタイムステップで送るため。[timeline.md](timeline.md#記録の終わりrecorded_to_ms) の「記録の終わり（`recorded_to_ms`）」）。タイムステップによらない結果にするには、`from` を書きます。 |
 | 書いた値もサンプルもない | 失敗です（`from` を書きます）。 |
 | シナリオが書いた後に、ほかの書き手（ECU 自身など）が値を変えた | 始まりの値は変わりません。 |
 | 書き込みの結果を確認する時点 | 反映する ECU のステップの、次の controller のステップです。 |
 | 反映されなかった書き込み（ECU の setter が拒否した、相手が接続していない、など） | その手順の失敗です。 |
-| いくつもの変数を書く 1 つの `set` で、ECU の setter がそのうちの 1 つを拒否した | その手順の失敗です。**その `set` の中で、拒否された変数より前の変数は、もう書き込まれていて、そのまま残ります。** 拒否された変数とその後ろは書き込まれていません。メッセージがその変数を挙げ、時間の軸のファイルは書き込みごとに印を付けます（[simulation-run.md](simulation-run.md#ファイルの形) の「ファイルの形」）。 |
+| いくつもの変数を書く 1 つの `set` で、ECU の setter がそのうちの 1 つを拒否した | その手順の失敗です。**その `set` の中で、拒否された変数より前の変数は、もう書き込まれていて、そのまま残ります。** 拒否された変数とその後ろは書き込まれていません。メッセージがその変数を挙げ、時間の軸のファイルは書き込みごとに印を付けます（[timeline.md](timeline.md#ファイルの形) の「ファイルの形」）。 |
 | 動きのない間の `dither` の書き込み | 手順のものでない書き込みが、ECU のステップごとに 1 回出ます（[細かい揺れを重ねる](#細かい揺れを重ねるdither)）。同じ時刻・同じ participant の分は、1 つの書き込みにまとめます。断られると、その時点でまだ決まっていない最初の手順の失敗（`scenario-write`）です。1 つの `set` と同じで、その participant の入力のうち、断られたものより前の入力は、もう書き込まれています。 |
 
 書き込みが、書いた時刻のステップに間に合わないことはありません。ランチャーは、時間ゲートで controller の各ステップを止め、次のタイムステップまでの書き込みを ECU に渡し終えてから進めます。時刻 0 の分は、全員が最初のステップの前で待っている間に渡します。
@@ -1147,7 +1148,7 @@ failed: 5 errors, 0 warnings, 0 notes
 
 ## 出力
 
-`run --scenario` に `--timeline <file>` を付けると、シナリオが書いた値と見た値を、仮想時刻の順に JSON のファイルにも書きます（手順の見張りの区間、失敗の値、値の列。[simulation-run.md](simulation-run.md) の「シナリオの実行を時間の軸で記録する（`--timeline`）」）。
+`run --scenario` に `--timeline <file>` を付けると、シナリオが書いた値と見た値を、仮想時刻の順に JSON のファイルにも書きます（手順の見張りの区間、失敗の値、値の列。[timeline.md](timeline.md) の「実行を時間の軸で記録する（`--timeline`）」）。
 
 ### 結果を決める値
 
@@ -1220,7 +1221,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | キー | 意味 |
 |---|---|
 | `inputs[]` | `inputs` に宣言した入力ごとに `variable`、`line`（その入力の行）、`dither`（`shape` と `text`。下の `lines[]` の同じキーと同じ書き方）です。その機種で使わない宣言は入りません。 |
-| `lines[]` | 文面が入力に置くものの一覧です（上の人向けの表と同じ並び。`dither` を置くか外す入力だけ）。`--timeline` のファイルの `lines[]`（[simulation-run.md](simulation-run.md) の「入力の線」。実行で起きたこと）と同じ名前のキーは、同じ意味、同じ書き方です: `variable`、`kind`（`dither`、`set`、`ramp`、`wave`）、`line`、`step`（手順の `index`。`inputs` の宣言は null）、`from_ms`、`to_ms`、`shape`（`set` と `none` は null）、`text`（変数を含む文）。`base` と `base_source` は、実行しないと決まらないのでありません。照合だけのキーは `time_source` と `after_line` です。 |
+| `lines[]` | 文面が入力に置くものの一覧です（上の人向けの表と同じ並び。`dither` を置くか外す入力だけ）。`--timeline` のファイルの `lines[]`（[timeline.md](timeline.md#入力の線lines) の「入力の線（`lines[]`）」。実行で起きたこと）と同じ名前のキーは、同じ意味、同じ書き方です: `variable`、`kind`（`dither`、`set`、`ramp`、`wave`）、`line`、`step`（手順の `index`。`inputs` の宣言は null）、`from_ms`、`to_ms`、`shape`（`set` と `none` は null）、`text`（変数を含む文）。`base` と `base_source` は、実行しないと決まらないのでありません。照合だけのキーは `time_source` と `after_line` です。 |
 | `lines[].time_source` | `from_ms` と `to_ms` がどこから決まるか、文面でわかるかです。`text`: 文面の時刻（`to_ms` が null なのは、終わりのない `dither` だけ。タイムラインと同じ）。`after_wait`: 待つ手順の後ろなので、実行の前にはわからない（両方 null で、`after_line` がその待つ手順の行）。`first_write`: `inputs` に宣言した揺れで、その入力への最初の書き込みから乗る（`from_ms` は null）。 |
 
 ### `run --json` の `scenario`
@@ -1380,7 +1381,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 一時停止、ステップ実行、速度の変更は、だれが（クライアントでも標準入力でも）いつ行っても、シナリオの結果を変えません。
 
 - シナリオは、仮想時間だけで書き込み、判定します。一時停止、ステップ実行、`run_until`、速度の変更が変えるのは、仮想時間がどこで止まり、どの速さで進むかで、ある仮想時刻に何が起きるかではありません。結果のステップ（状態、時刻、メッセージ）とタイムラインのファイル（`--timeline`）は、だれも触らなかった実行と 1 バイトも違いません。CTest の `launch_run.scenario_time_commands_same` がこれを確かめます。
-- これは、すべての参加者が時刻同期に入っている実行での話です。シミュレーションの外につながる実行は、代わりに `--time-policy` に従います（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」）。既定では、これらの呼び出しを理由 `outside-real-time` で拒否します。実時間で動く参加者（ステップのないもの）がいる実行では、これらの呼び出しを受け付け、実行は注記 `unsynchronized-time-changed` を付けて終わります。ほかの参加者が止まっている間もその参加者は動き続けるので、結果が同じになるとは約束しません。
+- これは、すべての参加者が時刻同期に入っている実行での話です。シミュレーションの外につながる実行は、代わりに `--time-policy` に従います（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。既定では、これらの呼び出しを理由 `outside-real-time` で拒否します。実時間で動く参加者（ステップのないもの）がいる実行では、これらの呼び出しを受け付け、実行は注記 `unsynchronized-time-changed` を付けて終わります。ほかの参加者が止まっている間もその参加者は動き続けるので、結果が同じになるとは約束しません。
 - `--timeout-ms` は実時間を数えるので、シミュレーションが止まっている時間も数えます。一時停止のまま `--timeout-ms` が切れたシナリオは、`failed` でなく `incomplete` です。実行そのものは、所見 `timeout` で失敗します（終了コード 1）。`--timeout-ms` がなければ、クライアントが一時停止したままにした実行は、だれかが再開するか止めるまで止まったままです。だれも見ていない実行（CI）には `--timeout-ms` を付けます。
 - 時刻の呼び出しを拒否する理由は、どの実行でも同じものです（たとえば、進んでいるときの `Step` は `not-paused`。[simulation-events.md](simulation-events.md) の「理由のコード」）。
 
@@ -1435,5 +1436,6 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | 設定ファイル、機種、引数と終了コード | [simulation-config.md](simulation-config.md) |
 | 照合（`check`） | [simulation-check.md](simulation-check.md) |
 | 実行（`run`）、シナリオをまとめて実行する `test` | [simulation-run.md](simulation-run.md) |
+| 時間の軸で実行を記録する（`--timeline`）とファイル形式 | [timeline.md](timeline.md) |
 | イベント（`serve [--once]`）と標準入力のコマンド | [simulation-events.md](simulation-events.md) |
 | 実行中に外から値を読む | [control-api.md](control-api.md) |

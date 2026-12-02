@@ -1,0 +1,387 @@
+# 実行を時間の軸で記録する（`--timeline`）
+
+[English](../timeline.md)
+
+このリファレンスは、`--timeline <file>`、`--record`、`--record-events`、`--record-can`、`--record-after-fail-ms`、タイムラインのページ、および `vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）を説明します。
+
+| 探すもの | 見る先 |
+|---|---|
+| ブラウザで時間の軸のファイルを見る | [時間の軸のファイルを見る](#時間の軸のファイルを見る) |
+| 最上位のキー、`watch`、`failed` | [ファイルの形](#ファイルの形) |
+| `series[]`、`columns`、`not_applied_from` | [値の列（`series[]`）](#値の列series) |
+| `lines[]` と `dither` の線 | [入力の線（`lines[]`）](#入力の線lines) |
+| `recorded_to_ms` とタイムステップによる違い | [記録の終わり（`recorded_to_ms`）](#記録の終わりrecorded_to_ms) |
+| 構造化 ECU イベント（`events[]`） | [仮想時刻付き ECU イベント（`events[]`）](#仮想時刻付き-ecu-イベントevents) |
+| 仮想時刻付き CAN フレーム（`can_frames[]`） | [仮想時刻付き CAN フレーム（`can_frames[]`）](#仮想時刻付き-can-フレームcan_frames) |
+| 点・イベント・CAN フレームの上限（`dropped`） | [上限](#上限) |
+
+`run` に `--timeline <file>` を付けると、シナリオ実行（`--scenario`）または `--record`（要求ファイル・`serve` `intent` の `"record"` を含む）を 1 つ以上指定した手動実行、もしくは `--record-events` / `"record_events"` や `--record-can` / `"record_can"` を有効にした手動実行で仮想時刻に沿って記録した値（および有効時は仮想時刻付きの構造化 ECU イベントや CAN フレーム）を、1 つの JSON のファイルに書きます。グラフにする道具や、2 つの実行を比べる道具が読むためのファイルです。`vehicle_sil_launch version --json` の `features` に `timeline` があればシナリオのタイムライン、`manual-timeline` があれば手動実行のタイムライン、`record-events` があれば仮想時刻付き ECU イベント記録、`record-can` があれば仮想時刻付き CAN フレーム記録が使えます。
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
+```
+
+- ファイルは実行の後に書き、標準エラーに `[vehicle_sil_launch] timeline: <file>` の 1 行を出します（`serve [--once]` では `log` のイベント）。`run --json` と `serve [--once]` の結果では、`--scenario` の有無にかかわらず最上位の `timeline` にファイルの名前（引数のとおり、`--timeline` がなければ `null`）が入ります。**`--timeline` を付けない実行の出力は、ほかに何も変わりません。**
+- ファイルは、何かを起動する前に開きます（ディレクトリがなければ作ります）。開けなければエラー `setup`（終了コード 3）で、何も起動しません。実行の後に書けなかったとき（ディスクがいっぱい、など）は、エラー `timeline-write` です。シナリオの結果（`scenario.status`）は変わりませんが、エラーの指摘なので、シナリオが通っていても実行は失敗です（終了コード 1）。
+- 上限で点・ECU イベント・CAN フレームを捨てたとき（または仮想時刻のない CAN フレームを破棄したとき）は、`timeline:` の行に捨てた件数を足し、注記 `timeline-limit` を出します（下の「上限」。終了コードは変わりません）。
+- 実行が通っても、失敗しても、途中で終わっても書きます。照合のエラーで何も起動しなかったときは書きません。
+- `--scenario`、`--record`、`--record-events`、`--record-can` のどれもない `run` に `--timeline` を付けると、引数のエラーです（`check` と `test` には付けられません）。手動実行が既定ですべての信号を記録することはありません。記録対象の participant の `--describe` に `sample-every-step` があるときは、ランチャーがベストエフォートで `--sample-every-step` を有効にします（非対応でもエラーや警告は出しません）。
+- 逆に、`run` の CLI で `--timeline` を付けずに `--record`、`--record-after-fail-ms`、`--record-events`（または `--record-events=true`）、`--record-can`（または `--record-can=true`）を指定すると、記録指定が黙って捨てられないよう使い方の誤り（終了コード 4）になります（`--record-events=false` と `--record-can=false` は該当しません）。有効な記録設定が `--request` ファイルだけから来ており `--timeline` が省略された場合は、`run` を続行して注記 `request-record-unused` を出します（`--strict` でも失敗にならず、`vehicle_sil_launch check` では出力されません）。
+- 形は `schema/timeline.schema.json`（JSON Schema）にあります。改行はどの OS でも LF です。
+
+| オプション | タイムライン JSON に記録されるもの | 必要になる場面 |
+|---|---|---|
+| `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` と `sampled`） | 標準のシナリオのグラフ表示、合否調査、シナリオで使う変数の推移確認 |
+| `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`、`recorded: true`）を追加 | シナリオが読み書きしない ECU 変数を記録したいとき、または `--scenario` なしの手動実行で変数を記録したいとき |
+| `--record-events` | `events[]` を追加: 仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
+| `--record-can` | `can_frames[]` を追加: 設定されたすべての `can` ネットワークの仮想時刻付き CAN フレーム（受動的な受信専用 SIL Kit オブザーバーで記録） | J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: no J1939 counters` のとき） |
+
+## 時間の軸のファイルを見る
+
+時間の軸のページは、時間の軸のファイルを図にします。ブラウザの GUI から始めたシナリオの実行なら、「シナリオ」のカードのリンク「時間の軸」で開きます。GUI サーバーが実行の時間の軸を記録し、ページを GUI と同じ言語で配ります（[gui.md](gui.md#シナリオの実行の時間の軸) の「シナリオの実行の時間の軸」）。
+
+`--timeline` で自分で書いたファイルには、vehicle-sil のリポジトリの `build/gui-timeline/timeline.html`（`npm --prefix gui/web run bundle:timeline` または `npm --prefix gui/web run build` で生成）、またはビルド済みの道具の圧縮ファイルの `python/vehicle_sil_gui/timeline/timeline.html` を使います。ブラウザで開き（ローカルのファイルとして開いてかまいません。隣に `vehicle-sil-timeline.js` と `page.js` が要ります）、時間の軸のファイルをページに落とすか、**Open a file**（日本語では **ファイルを開く**。ボタンなので、キーボードでも押せます）で選びます。ページはファイルをブラウザの中で読み、どこにも送りません。
+
+- シナリオが失敗していれば、ページは失敗の所を開きます。失敗した手順とその時刻、ランチャーの文、成り立たなかった条件とそのとき見た値、書き込みの失敗なら、その時刻の書き込みのうち ECU に入ったもの、入らなかったもの、入ったかどうかを言う結果がないもの（不明）を出します。
+- 図には、手順の段と、変数ごとの段があります。入力（送った値と、条件が読む入力なら見た値）、その後にほかの変数です。帯は、条件が許す値の範囲です（緑は成り立った、赤は成り立たなかった、灰はその条件では決まらなかった手順）。送った値のうち、ECU に入らなかったものは赤の破線、入ったかどうか不明なものはオレンジの点線で描き、どちらも変数がとった値としては描きません。図の上をドラッグすると拡大し、ダブルクリックで実行の全体に戻ります。
+- 図の下の表に、同じ手順、入力の線、指摘があります。
+- ページは英語か日本語です。アドレスの `?lang=en` か `?lang=ja`、なければブラウザの言語、それもなければ英語です。ファイルとランチャーの名前、値、文は、そのまま出します。
+- Web サーバーから配ったページは、`?src=` でファイルのアドレスも受け取ります。同じサーバーのものだけです（`timeline.html?src=runs/throttle_step.timeline.json`）。
+- ページが読むのは、形の版 2 のファイルです。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。
+
+## ファイルの形
+
+時刻は全部、仮想時刻のミリ秒です（小数になりえます）。変数は、どこでも `"<participant>.<名前>"` の文字列で指します。
+
+| キー | 値 |
+|---|---|
+| `vehicle_sil_timeline` | この形式のバージョン（今は 2） |
+| `vehicle_sil` | vehicle-sil のバージョン |
+| `file`、`variant`、`params` | 設定ファイル（引数のとおり）、機種（なければ `null`）、シナリオのパラメーターと効いた値（`check --json` の `scenario.params` と同じ形） |
+| `time_step_ms` | controller のタイムステップ（`run --json` の `timing.time_step_ms` と同じ） |
+| `scenario` | `file`、`name`、省略可能な `case`、`status`、`over_at_ms`、`end_ms`（`run --json` と同じ）。手動実行（`--scenario` なしの `--record`、`--record-events` または `--record-can`）では `null` |
+| `recorded_to_ms` | シナリオ実行・手動実行のいずれでも常に最上位に出力される、記録したタイムラインの右端の仮想時刻（何も記録されなかったときは `null`。下の「記録の終わり」） |
+| `variables[]` | シナリオが使う変数（最初に出た順）と、続けて `--record` / `"record"` で追加指定された変数。`name`、`participant`、`type`、`causality`、`unit`、`min`、`max`、`items`（enum）、`ecu_step_ms`（その ECU のステップ幅）、`written`（シナリオが書く）、`watched`（条件が読む）、省略可能な `recorded`（`--record` / `"record"` で指定されたときだけ `true`、それ以外は省略） |
+| `steps[]` | 手順。`run --json` の `scenario.steps[]` と同じキー（省略可能な `file`、`name`、`call_stack` を含む）に、`lines`、`watch`、`failed` を足したもの |
+| `series[]` | 値の列（下） |
+| `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
+| `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
+| `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレーム（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
+| `findings[]` | 照合と実行の指摘のうち、`code` が `scenario-` で始まるもの（`run --json` と同じ形）。ECU の値が約束より遅れて届いたことを言う指摘 `control-link-late-values` は、`severity` と `code` だけで、ほかのキーは `null`（この指摘のある実行は、記録が実行ごとに違いえます）。実時間の速さの指摘（`behind-real-time`）など、ほかの指摘は入りません |
+| `limits` | 点の数の上限、捨てた点、および（有効なとき）ECU イベントや CAN フレームの上限と破棄記録（下の「上限」） |
+
+読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
+
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
+
+手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
+
+手順の `watch` は、その手順が見る条件です（条件のない手順では `null`）。
+
+| `mode` | 手順 | 見るもの | `to_ms` |
+|---|---|---|---|
+| `at` | その時点の `expect` | `from_ms` の時刻の値 | `null` |
+| `always` | `hold_for_ms` つきの `expect` | `from_ms` の値と、`to_ms` までの全部のサンプル | 手順の時刻 + `hold_for_ms` |
+| `once` | `within_ms` つきの `expect`、`wait_until` | `from_ms` の値と、その後のサンプル。成り立った時刻は手順の `at_ms` | 待つ上限 |
+| `during` | `ramp` と `wave` の横の `expect` | 時刻が `from_ms` から `to_ms` までのサンプルだけ | 終わりの値が ECU に入るステップ（手順の `end_ms` より後のことがある。[scenario.md](scenario.md) の「動かしている間ずっと確認する」） |
+
+- `watch.conditions[]` は変数ごとで、`variable` と `compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`）です。
+- シナリオが届かなかった手順（`not_run`）の `from_ms` と `to_ms` は `null` です。
+
+失敗した手順の `failed` は、失敗の中身を数で持ちます（ほかの手順では `null`。人向けの文は `message`）。
+
+```json
+"failed": {
+  "at_ms": 1340,
+  "code": "scenario-failed",
+  "conditions": [
+    {
+      "condition": 0,
+      "value": 3050,
+      "sample_ms": 1340
+    }
+  ],
+  "writes": [],
+  "write": null
+}
+```
+
+- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`value` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、どちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
+- `writes[]` と `write` は、失敗した書き込みです（下）。書き込みの失敗でない手順では、`writes[]` は空で、`write` は `null` です。
+
+書き込みで失敗した手順では、`writes[]` に、シナリオがその時刻に一緒に送った書き込みが全部入ります。次の例では、1 つの `set` が participant `Body` の 2 つの変数を書き、2 つ目を ECU の setter が断りました。
+
+```json
+"failed": {
+  "at_ms": 20,
+  "code": "scenario-write",
+  "conditions": [],
+  "writes": [
+    {
+      "variable": "Body.mode",
+      "at_ms": 20,
+      "value": 2,
+      "point": 0,
+      "applied": true
+    },
+    {
+      "variable": "Body.level",
+      "at_ms": 20,
+      "value": 13,
+      "point": 1,
+      "applied": false
+    }
+  ],
+  "write": 1
+}
+```
+
+- `writes[]` は、失敗した要求の書き込みを、送った順に並べたものです。`set` ならその変数の全部（participant をまたいで全部）、`ramp` と `wave` なら 1 つ、`dither` ならその時刻に `dither` が出した書き込みです。書き込みの失敗でなければ空です。
+- 動きのない間に `dither` が出す書き込みは、手順のものではありません。同じ時刻・同じ participant の分は、1 つの `set` の変数と同じように、まとめて ECU に届きます。そのため、`applied` の決まりも同じで、断られた入力より前の入力は、もう書き込まれています。
+- `applied` は、その書き込みが ECU に入ったかどうかです。
+
+  | `applied` | 意味 |
+  |---|---|
+  | `true` | ECU に入りました。手順は失敗しましたが、値は ECU に入っています。 |
+  | `false` | ECU に入っていません。ECU かそのエージェントが断った、同じ `set` の中で断られた書き込みより後ろにある、送っていない、のどれかです。 |
+  | `null` | わかりません。結果が来なかったか、ECU の結果からはどの書き込みが入ったかがわかりません。 |
+
+  ECU は、1 つの `set` の書き込みを順に適用し、setter が断った書き込みで止まります。そのため、断られた書き込みより前のものはもう入っていて（`true`）、断られたものとその後ろは入っていません（`false`）。ECU のエージェントが受け取った時点で断ったとき（名前、型、範囲の誤り）は、その `set` のその participant への書き込みは、どれも入っていません。最初のステップの後に `set` がパラメータを書くときも同じで、ECU はその participant への書き込みをまとめて断ります。
+- `point` は、その変数の `written` の系列の `points` の添字（0 から）で、その点がこの書き込みです。何も送っていなければ `null` です。`applied` が `false` か `null` の点は、その系列の `not_applied_from` か、それより後ろにあります。
+- `write` は、失敗の原因になった書き込みの、`writes[]` の添字（0 から）です。ECU かそのエージェントが断るときに指した書き込み（名前ではなく、その participant への書き込みの中での位置で指します）か、断った participant への書き込みが 1 つだけならその書き込みです。原因が 1 つに決まらないとき（participant がいくつもの書き込みを、どれとも指さずにまとめて断った、結果が来なかった）と、書き込みの失敗でない手順では `null` です。
+- 何も送る前に失敗した手順（変数に書けない、`ramp` や `wave` に始まりの値がない）では、`writes[]` はその 1 つの書き込みで、`point` は `null`、`applied` は `false` です。値を計算する前なら、`value` も `null` です。
+
+## 値の列（`series[]`）
+
+```json
+{
+  "variable": "Engine.engine.throttle",
+  "source": "written",
+  "encoding": "all",
+  "columns": ["at_ms", "value"],
+  "samples": null,
+  "first_ms": null,
+  "last_ms": null,
+  "not_applied_from": null,
+  "points": [
+    [0, 50],
+    [500, 50],
+    [510, 47.5]
+  ]
+}
+```
+
+| `source` | 中身 | `encoding` |
+|---|---|---|
+| `written` | シナリオが送った書き込みの全部。点は `[時刻, 値]` で、時刻は、その書き込みが効く時刻。**送った値で、ECU に入ったとは限りません**（下の `not_applied_from`） | `all` |
+| `sampled` | 実行中に観測されたサンプルの値。条件が読む変数と、`--record` / `"record"` で指定された変数に入る | `changes`: 値が変わったサンプルだけが点になる。`samples`（見たサンプルの数）、`first_ms`、`last_ms`（最初と最後のサンプルの時刻）を別に持つ。`written` の系列では、この 3 つは `null` |
+
+- `columns` は、点の列の名前で、`["at_ms", "value"]` です。**シナリオが `dither` を置く入力の `written` の系列は 3 列**で、`["at_ms", "value", "base"]` です。3 列目の `base`（基準）は、揺れを足して型に丸める前の値で、`set` の値か、`ramp` や `wave` のその時刻の値です（[scenario.md](scenario.md) の「細かい揺れを重ねる」）。3 列になるのは、シナリオの文面がその入力に揺れを置くとき（`inputs` の宣言か、その機種で実行する、波形を書いた手順 `dither`）で、揺れを置く前の点も、外した後の点も、全部の点が 3 列です。実行がその手順まで進んだかどうかにはよりません（列の数は controller のタイムステップで変わりません）。読む側は、`columns` の名前で列を取ります。
+
+  ```json
+  {
+    "variable": "Engine.engine.throttle",
+    "source": "written",
+    "encoding": "all",
+    "columns": ["at_ms", "value", "base"],
+    "samples": null,
+    "first_ms": null,
+    "last_ms": null,
+    "not_applied_from": null,
+    "points": [
+      [0, 50, 50],
+      [10, 52, 50],
+      [20, 50, 50]
+    ]
+  }
+  ```
+
+- 記録するのは、シナリオが使う変数と、`--record`（または要求ファイル・`serve` `intent` の `"record"`）で追加指定された変数だけです。シナリオが書く変数に `written` の系列、条件が読む変数または `--record` で指定された変数に `sampled` の系列があります（両方の変数には 2 つ）。`--record` で追加した変数は、シナリオの判定結果やサンプリング警告には影響しません。順は `variables[]` の順で、1 つの変数では `written` が先です。
+- 点は 1 行に 1 つです。時刻は戻りません。同じ時刻の点が続くことがあり（`ramp` の終わりと次の `set`）、順は送った順です。
+- 値は、bool が `true` と `false`、enum が項目の値（名前は `variables[].items`）、数にならない real が `null` です。
+- サンプルは「ステップの終わりの値、時刻はステップの始まり」です（[scenario.md](scenario.md) の「値の見え方」）。`sampled` の値は、点から次の点まで（最後の点は `last_ms` まで）続くものとして読みます。
+- `changes` の「変わった」は、書いた文字が違うことです（`0` と `-0` は別、`null` が続けば同じ）。
+- `written` の系列の `not_applied_from` が `null` でなければ、その添字（0 から）の点から後ろは、送ったが、ECU に入ったことがわかっていません。値が変わったように描かないでください。次の 2 つです。
+  - 失敗した手順の書き込みのうち、`applied` が `false` か `null` のものの点（`failed.writes[]` のその要素の `point`）と、その後ろ。エージェントがすぐ断ったときも、ECU がステップで断ったときも付きます。同じ `set`（または同じ時刻の `dither` の書き込み）の中で ECU に入った書き込み（`applied: true`）には付きません。
+  - 時刻が `scenario.over_at_ms` より後の点（どの ECU もその時刻まで進まなかった）。
+- 失敗した実行と途中で終わった実行では、`not_applied_from` より前の点にも、入ったことをシナリオが確認する前に実行が終わったものがありえます（結果を見る前の書き込み。時刻が `over_at_ms` と同じ点は、ECU がその時刻のステップを動かしたかどうかが実行ごとに違います）。通った実行では、全部の点が入っています。例外は 1 つで、最後の手順と同じ時刻の `dither` の書き込みは、結果がまだ来ていないことがあります（最後の手順が通った時点で、シナリオが終わるためです）。
+
+## 入力の線（`lines[]`）
+
+シナリオが書く変数には、変数ごとに 1 本の線があります。手順は、時刻が来ると、自分のすることを線に置きます。`set` は値を、`ramp` と `wave` は動きを置きます。`lines[]` は、置いたもののうち、書き込みを 1 つでも送ったものを、置いた順に並べたものです（時刻の順。同じ時刻では手順の順、1 つの手順の中では書いた順）。
+
+```json
+{
+  "variable": "Engine.engine.throttle",
+  "kind": "ramp",
+  "line": 9,
+  "step": 2,
+  "from_ms": 500,
+  "to_ms": 1500,
+  "base": 50,
+  "base_source": "line",
+  "shape": {
+    "type": "ramp",
+    "to": 80,
+    "over_ms": 1000
+  },
+  "text": "Engine.engine.throttle to 80 over 1000 ms"
+}
+```
+
+| キー | 値 |
+|---|---|
+| `variable` | 変数 |
+| `kind`、`file`、`line`、`step` | 置いた手順の種類（`set`、`ramp`、`wave`。`dither` は下）、省略可能な元ファイル（元のシナリオと同じファイルなら省略）、そのファイルの行、手順の `index` |
+| `from_ms`、`to_ms` | 手順の時刻と、動きの終わり（文面のとおり: `from_ms` + 長さ）。`set` は同じ値。実行が先に終わったとき、点があるのは `recorded_to_ms` まで |
+| `base` | `set` は書いた値。`ramp` と `wave` は、始まりの値、または振れの中心（[scenario.md](scenario.md) の `from` と `around`）。書き方は系列の点と同じ（手順が書いた数は、そのまま）。値を自分で持つ形（`low` と `high` の `square`、0 ms から始まる `points` など）では `null` |
+| `base_source` | `base` の出どころ（下の表）。`base` が `null` なら `null` |
+| `shape` | `ramp` と `wave` の形: `type`（`ramp`、または波形の名前）と、手順に書いたキーと値（パラメーターを当てた後）。`set` は `null` |
+| `text` | 人向けの 1 行（手順の `text` の、この変数の分） |
+
+| `base_source` | `base` の出どころ |
+|---|---|
+| `written` | 手順に書いた値（`set` の値、`from`、`around`、bool の「もう一方の値」） |
+| `line` | 線の値: その時刻にシナリオがその変数を置いていた値（前の `set` の値、前の動きの終わりの値。整数には丸めた値） |
+| `sample` | シナリオがまだ書いていない変数の、その時点でいちばん新しいサンプル。**どのサンプルになるかは controller のタイムステップによります**（下の「記録の終わり」）。この値に戻って終わる動きの後ろの、`line` の `base` も同じです |
+
+- `shape` にあるのは、手順に書いたキーだけです（省いたキーの既定の値は [scenario.md](scenario.md) の波形の表）。`from` と `around` は `shape` に入れず、`base` にします。`wave` には `for_ms` も入ります（`for_ms` を書く波形）。`shape` は、線を表示するためのものです。値は系列にあるので、`shape` から数え直しません。
+- `base` の意味は `shape.type` で読みます: `ramp`、`lag`、`chatter` は始まりの値、`sine` などの中心のある波形は振れの中心、`pulse` は終わると戻る値です。
+- **`dither` の線**（`kind` が `dither`）は、入力に重ねた揺れです。`inputs` の宣言と、手順 `dither` が置いたものが、それぞれ 1 本です。
+
+  | キー | `dither` の線での値 |
+  |---|---|
+  | `line`、`step` | 手順 `dither` の行と `index`。`inputs` の宣言は、その入力の行と `null` |
+  | `from_ms` | その揺れが乗った最初の書き込みの時刻（基準のない入力に置いた揺れは、最初の `set`、`ramp`、`wave` から） |
+  | `to_ms` | `null`（文面に終わりがない）。**同じ変数の次の `dither` の線の `from_ms` が、この揺れの終わり**です |
+  | `base`、`base_source` | `null` |
+  | `shape` | 揺れの波形。`none`（外す）は `null` |
+
+  並ぶ位置は、その時刻に手順が置いた線の後ろで、最初の書き込みを送った順です。手順 `dither` の `lines` は、その手順が置いた揺れの線の位置です。1 度も書き込みに乗らなかった揺れ（基準のないまま終わった入力、書き込みの前に次の手順が替えた揺れ）は、線になりません。
+- `points` の `shape` は、点の数（`points`）と `interpolate` です。CSV ファイルから読んだ点では、`file`、`value`、`time`、`time_unit` も、書いたとおりに入ります（列の名前だけ。点の値は系列にあります）。
+- 入るのは、`from_ms` が `recorded_to_ms` 以前で、**書き込みを 1 つでも送った線だけ**です（ファイルは起きたことの記録です）。線の最初の書き込みより前にシナリオが失敗したとき、その線は入らず、手順の `lines` にも入りません。例: 1 つの手順がいくつもの変数を動かし、その 1 つの始まりの値が見つからないときの、その変数と、後ろに書いた変数。断られた書き込みは送ったものなので、その線は入ります（系列の点と同じ）。同じタイムステップで、ECU の Agent がすぐに断った書き込みの後に送った書き込みの線も入ります（ランチャーは、タイムステップの書き込みを送ってから Agent の答えを見ます）。例: 同じ時刻の前の手順の `set` がそう断られた後ろの `ramp`。ランチャー自身が送れなかった書き込み（制御リンクがないなど）の後ろは送りません。
+- シナリオが始まらなかった実行では、`lines` は空です。
+
+## 記録の終わり（`recorded_to_ms`）
+
+最上位の `recorded_to_ms` は、シナリオ実行・手動実行のいずれでも、記録の右端の仮想時刻です。系列には、これ以前の点だけが入ります。`lines[]` も、これ以前に置いて、書き込みを送った線だけです。
+
+| シナリオ | `recorded_to_ms` |
+|---|---|
+| 失敗した（`failed`） | 失敗した手順の `at_ms`（すべての手順が通った後に揺れの書き込みが失敗したときはその時刻、`stop_at_ms` で終わった実行では、止まった時刻）。`--record-after-fail-ms <ms>`（または `record_after_fail_ms`）があるときは、通常の判定失敗または待ち時間切れの検知時刻（`over_at_ms`）以降は新たな手順・書き込み・動き・揺れを一切発行せずに、受動的な記録を `at_ms + <ms>` まで延ばします（途中で利用者停止、`stop_at_ms`、`--timeout-ms`、またはテール中の participant 失敗で終わった場合は実際に止まった時刻まで） |
+| 通った（`passed`） | 手順の `at_ms` のうち、いちばん後のもの（`end_ms` があるときは `min(end_ms, now)` まで延びます。`after_scenario: "pause"` では引き継ぎ時点で記録を閉じ、引き継ぎ後の手動操作は記録しません） |
+| 途中で終わった（`incomplete`） | 最後のコントローラー時刻までに観測したサンプルと送信した書き込みのうち、最も遅い時刻（どちらもなければ 0）。書き込みが断られた後で participant の失敗が実行の結果になったときは、その書き込みの時刻（`failed` はどの手順でも `null` ですが、`not_applied_from` は `null` ではありません） |
+| シナリオが始まらなかった（`not_run`。シミュレーションは始まったのにシナリオを始められなかったときは `incomplete`） | `null`（系列は空） |
+| 手動実行（`scenario` が `null`） | `stop_at_ms` に達したときは `stop_at_ms`、それ以外は観測した最後のサンプル・ECU イベント・CAN フレームの時刻（何も記録されなかった、またはシミュレーションが始まらなかったときは `null`） |
+
+- controller はタイムステップごとにしかサンプルを見ないので、シナリオが終わったとわかる時刻（`over_at_ms`）は、ふつう `recorded_to_ms` より後です。その間のサンプルと書き込みは、ファイルに入れません。`over_at_ms` が `recorded_to_ms` 以前になるのは 2 つの場合だけです。1 つはエージェントがすぐ断った書き込みで失敗した実行（`over_at_ms` は断られた時点のタイムステップ、`recorded_to_ms` はその書き込みの時刻）、もう 1 つは `--record-after-fail-ms` を付けた実行（`over_at_ms` は失敗検知時のタイムステップのまま、`recorded_to_ms` が受動的な失敗後テールまで延びます）です。失敗後テールの記録は `--timeline` が有効なときの通常の判定失敗・待ち時間切れ（`scenario-failed` / `scenario-timeout`）にだけ適用され、書き込み失敗（`scenario-write`）、利用不可変数、成功、失敗前の中断ではテールに入りません。失敗検知時刻（`over_at_ms`）以降は新たな手順・書き込み・動き・揺れを発行しませんが、`time_step_ms >= ecu_step_ms` の構成で検知前に `(at_ms, over_at_ms]` 向けに先読み送信済みだった書き込みは ECU に適用済みの場合があり、その場合はタイムラインにそのまま残ります。
+- **同じ実行からは、同じファイルができます。** 入っているのは仮想時刻で決まるものだけです（実時間、プロセス ID、遅れの数は入りません）。速さ（`--speed`）を変えても同じです。対象は、通った実行と、サンプルか待ち時間で失敗した実行です。ECU 自身が実時間や乱数で動くなら、値の列も変わります。
+- 通った実行と、サンプルか待ち時間で失敗した実行では、`over_at_ms` と `time_step_ms` を除いて、controller のタイムステップ（`time_step_ms`）を変えても同じファイルです。ただし、次のものはタイムステップによります（シナリオの結果がタイムステップによる所と同じです。[scenario.md](scenario.md) の「時刻」と「結果」）。
+  - 成り立った待つ手順（`wait_until`、`within_ms` つきの `expect`）の `end_ms` と、その後ろの手順の時刻。
+  - ある手順が失敗した実行での、ほかの手順（失敗した手順より後ろの手順と、進行中だった手順）の `status`（`passed`、`unfinished`、`not_run` のどれにもなりえます）と、`start_ms`、`at_ms`、`end_ms`。失敗がわかる前に controller がどこまで先を送り、どこまで結果を見たかが、タイムステップで決まるためです。このとき、**`at_ms` が `recorded_to_ms` より後の `passed` の手順がありえます。その手順の書き込みの点は、系列にありません**（系列と `recorded_to_ms` は、タイムステップによりません）。
+  - 書き込みが適用されずに終わった実行の全部。`dither` が動きのない間に出す書き込み（手順のものでない書き込み）が断られたときは、失敗する手順（その時点でまだ決まっていない最初の手順）もタイムステップによります。その書き込みが、最後の手順が決まるタイムステップより後に送る分なら、タイムステップによっては送らずに通ります（[scenario.md](scenario.md) の「手順が失敗したとき」）。
+  - シナリオがまだ書いていない変数を、`from` や `around` を省いた `ramp` や `wave` で動かすときの、始まりの値（`lines[]` の `base_source` が `sample` の線の `base`）と、その動きの値。その動きが始まりの値に戻って終わるとき（`around` を省いた `sine` など、中心に戻る波形と、`pulse`）は、後ろに続く、`from` や `around` を省いた動きの `base`（`base_source` は `line`）も、同じサンプルから来るので同じように変わります。controller は、時刻 T の書き込みを、T より前の自分のタイムステップで送ります。始まりの値は、その時までに見たいちばん新しいサンプルなので、タイムステップが粗いと古いサンプルになり、1 つも見る前（T が controller の最初のタイムステップの長さ以下。タイムステップが 30 ms なら、30 ms までの時刻）なら、手順は `scenario-write`（始まりの値がない）で失敗します。タイムステップによらない結果にするには、`from` か `around` を書くか、先に `set` します。
+- `incomplete` の実行と、`stop_at_ms` で終わった実行は、どこまで見たかが実時間で決まることがあるので、同じファイルになるとは限りません。
+
+## 仮想時刻付き ECU イベント（`events[]`）
+
+`--timeline` と一緒に `--record-events`（または要求ファイル・`serve` `intent` の `"record_events": true`）を指定すると、接続中のすべての制御エージェントが `Ecu::log()` / `control::Agent::log()` で発した構造化 ECU イベント（組み込みの J1939 アドレス獲得や `ecu.connected` の切断・再接続イベントを含み、`--record` に変数が含まれない participant の分も対象）をタイムラインへ記録します。`record_events` が `false`（既定）のときは、`events` と `limits.events_*` のキーを完全に省略し、既存のタイムラインファイルとバイト単位で同一にします。
+
+```json
+{
+  "at_ms": 300,
+  "participant": "Engine",
+  "level": "info",
+  "text": "disconnected from its buses (ecu.connected false): what it sends does not leave, what the buses carry does not reach it"
+}
+```
+
+| キー | 値 |
+|---|---|
+| `at_ms` | ECU の `control::Agent` がステップスレッド上で付与した仮想時刻（ms。終了時に `recorded_to_ms` で切り詰めます） |
+| `participant` | イベントを発した participant の名前 |
+| `level` | 重大度の文字列（`"info"`、`"warning"`、`"error"`） |
+| `text` | イベント本文 |
+
+- **仮想時刻に根拠のあるイベントだけ:** ここに記録されるのは、時刻同期された制御リンク経由で運ばれる構造化 `control::Event`（`Ecu::log()` / `control::Agent::log()`）だけです。子プロセスの生の `stdout`/`stderr` パイプは実時間のみ（`--log-dir` や `serve` の `log` イベント）であり、仮想時刻軸には**決して**配置しません。
+- イベントは `(at_ms, participant, 発行順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。
+
+## 仮想時刻付き CAN フレーム（`can_frames[]`）
+
+`--timeline` と一緒に `--record-can`（または要求ファイル・`serve` `intent` の `"record_can": true`）を指定すると、ランチャーは `SimulationController` 上に各 `can` ネットワーク向けの受動的な受信専用 SIL Kit CAN コントローラー（`vehicle_sil_can_tap_<network>`）を接続します。受動オブザーバーは `SetBaudRate()` も `SendFrame()` も一切呼ばないため、`CanBusSimulator` のビットレート競合検知やバス調停タイミングには一切影響しません。`record_can` が `false`（既定）のときは受動 CAN コントローラーを作らず、`can_frames` と `limits.can_*` を完全に省略して既存のタイムラインファイルとバイト単位で同一にします。
+
+```json
+{
+  "at_ms": 260,
+  "network": "J1939_CAN",
+  "id": 217056256,
+  "extended": true,
+  "dlc": 8,
+  "data": "FFFFFF201EFFFFFF"
+}
+```
+
+| キー | 値 |
+|---|---|
+| `at_ms` | SIL Kit の `CanFrameEvent::timestamp` の仮想時刻（ms。時刻同期 participant では直接 SIL Kit CAN の送信ステップ時刻または `CanBusSimulator` の調停完了時刻 `tx.end`、`t >= 0` 以降の非同期送信元では SIL Kit が付与したコントローラーの現在ステップ時刻。終了時に `recorded_to_ms` で切り詰めます） |
+| `network` | `networks:` で定義された CAN ネットワーク名 |
+| `id` | 整数の CAN 調停 ID（`extended` が `false` なら 11 ビット `0..2047`、`true` なら 29 ビット `0..536870911`） |
+| `extended` | 29 ビット拡張 ID（`IDE`）なら `true`、11 ビット標準 ID なら `false` |
+| `dlc` | CAN の Data Length Code（`0..15`） |
+| `data` | ペイロードを大文字 16 進数文字列にしたもの（空または RTR では `""`） |
+| `rtr` | 省略可能: Remote Transmission Request フレームのときだけ `true`、それ以外は省略 |
+| `fd` | 省略可能: CAN FD フレームのときだけ `true`、それ以外は省略 |
+
+- **仮想時刻の根拠と混在実行での挙動:** 根拠のある仮想時刻（直接 SIL Kit CAN での送信ステップ時刻、または `CanBusSimulator` の調停完了時刻 `tx.end`）がそのまま得られるのは、時刻同期された仮想時間 participant のフレームです。`event.timestamp < 0` で届くフレーム（たとえば `SimulationController` の初回ステップ前に届いた非同期送信元からのフレーム）には仮想時刻を捏造せず、破棄してネットワークごとに `limits.can_dropped[].untimed_dropped` で数えます。一方、仮想時刻が動き始めた後（`t >= 0`）は、SIL Kit の時刻同期された受信側（`SimulationController`）が `AddFrameHandler` を呼ぶ前に非同期・実時間の送信元（混在実行の外部ブリッジなど）からのフレームへコントローラーの現在ステップ時刻を付与します（`docs/internals/can.md` と同じ仕様です）。`--record-can` は混在実行の挙動を変えず、ステップ 0 以降にそれらのフレームを区別することはできません。
+- **順序と打ち切り境界:** フレームは `(at_ms, network, 到着順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。厳密な `< p` ゲートによる決定的な打ち切りはシナリオ実行（`end_ms` や、引き継ぎ時点で記録を止める `after_scenario: "pause"` を含む）に適用されます。手動の `--stop-at-ms` 実行では `stop_at_ms` 以下を包含的に記録するため、`t == stop_at_ms` に並行出力されたフレームの収録はベストエフォートになります（`--record` や `--record-events` と同じです）。`CanBusSimulator` を使わない場合、異なる ECU がまったく同じ仮想時刻に送信したフレーム同士は IPC の到着順が実行ごとに変わりえます。`CanBusSimulator` を使うと調停により時刻が直列化され決定的になります。
+
+## 上限
+
+系列の点・ECU イベント・CAN フレームが多すぎるときは、**古い側を捨て、新しい側を残します**（失敗のある終わりの側は、必ず全部残ります）。
+
+- 系列の上限は、系列ごとに 100,000 点、全部の系列を合わせて 1,000,000 点です（残る点の数の上限です）。数えるのは、`sampled` の点と、`written` のうち `ramp` と `wave` の点です。`set` の点は数えず、捨てません。
+- 点の全体の上限を超えたときは、点の多い系列から順に、同じ数になるまで古い側を捨てます。
+- `limits` に、上限（`points_per_series`、`points_total`）と、点を捨てた系列（`dropped[]`）があります。捨てていなければ `dropped` は空です。`sampled` の `samples` と `first_ms` は、捨てた点の分も含みます。
+
+  | `dropped[]` のキー | 値 |
+  |---|---|
+  | `variable`、`source` | どの系列か |
+  | `dropped` | 捨てた点の数 |
+  | `dropped_from_ms` | 捨てた点のうち、いちばん古いものの時刻 |
+  | `dropped_before_ms` | 捨てる対象の点（`sampled` は全部、`written` は `ramp` と `wave` の点）のうち、残ったいちばん古いものの時刻 |
+
+- **`dropped_from_ms` から `dropped_before_ms` の手前までは、値が欠けています。** 描く道具は、この区間をまたいで点をつながないでください。`written` の系列では、`set` の点がこの区間の中や前に残ります（その時刻に送った値としては正しい）が、その点から `dropped_before_ms` までの間の `ramp` と `wave` の値はありません。
+- `--record-events` / `"record_events"` が有効なとき、`limits` には `events_per_participant`（2,000）、`events_total`（5,000）、`events_dropped[]`（破棄がなければ空）も入ります。イベントの全体上限を超えたときは、保持件数の多い participant から古いイベントを捨てます。
+
+  | `events_dropped[]` のキー | 値 |
+  |---|---|
+  | `participant` | イベントを捨てた participant |
+  | `dropped` | タイムライン記録側の上限で古い側から捨てたイベント数 |
+  | `dropped_from_ms` | 捨てたイベントのうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
+  | `dropped_before_ms` | その participant で残ったイベントのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
+  | `agent_dropped` | ランチャーへ届く前に ECU の `control::Agent` 内で捨てられたイベント数（トランスポートが報告する場合。SIL Kit wire v2 では現在 `0` を報告します） |
+
+- `--record-can` / `"record_can"` が有効なとき、`limits` には `can_frames_per_network`（10,000）、`can_frames_total`（20,000）、`can_dropped[]`（上限破棄も時刻なし破棄もなければ空）も入ります。CAN フレームの全体上限を超えたときは、保持件数の多いネットワークから古いフレームを捨てます。
+
+  | `can_dropped[]` のキー | 値 |
+  |---|---|
+  | `network` | フレームを捨てた CAN ネットワーク |
+  | `dropped` | タイムライン記録側の上限で古い側から捨てたフレーム数 |
+  | `dropped_from_ms` | 捨てたフレームのうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
+  | `dropped_before_ms` | そのネットワークで残ったフレームのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
+  | `untimed_dropped` | SIL Kit が `event.timestamp < 0` で渡したため破棄した時刻なしフレーム数（仮想時刻を捏造しません） |
+
+- CAN フレームの上限は変えられません。長い手動の実行（CAN を記録してブラウザの GUI から始めた実行も、同じ上限です）では、新しいフレームだけが残ります。1 秒に 500 フレームが流れるネットワークなら残るのは最後の約 20 秒で、ほかのネットワークと 20,000 フレームを分け合うと、さらに短くなります。各ネットワークの実行全体のフレーム数は、結果の送受信の表にあります（[ネットワークの送受信](simulation-run.md#ネットワークの送受信traffic)）。あるできごとの前後のフレームを残すには、そのできごとの少し後で実行を終えるか（記録は実行とともに終わります）、そのできごとの少し後で終わるシナリオにします（`--record-after-fail-ms` で、失敗の後も記録を続けられます）。ネットワークごとに残ったフレームがどこから始まるかは、`limits.can_dropped[].dropped_before_ms` でわかります。
+
+- 点だけを捨てた実行では、標準エラーの行が `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)` になります。ECU イベントや CAN フレームも（またはそれらだけ）捨てたとき、あるいは時刻なし CAN フレームを破棄したときは標準エラーの行に対応する `limits.*_dropped` と件数も示し、結果に注記 `timeline-limit` が入ります。ファイルを開かなくても、欠けたことがわかります。
+
+## 関連するドキュメント
+
+| ドキュメント | 内容 |
+|---|---|
+| [simulation-run.md](simulation-run.md) | シミュレーションの実行（`run`、`test`、`serve`）、CLI の出力、`--control-metrics` |
+| [scenario.md](scenario.md) | シナリオの YAML 形式、波形、揺れ、機種、手順の結果 |
+| [タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline) | Python 標準ライブラリの `Timeline` と `diff_timelines` API |
+| [ロジックアナライザー](gui.md#ロジックアナライザー) | ブラウザの GUI でシナリオや手動記録のタイムラインを見る |
+| [simulation-events.md](simulation-events.md) | NDJSON イベント（`serve`）とランチャーの `features` 名 |
+| [external-api.md](external-api.md) | スキーマ（`schema/timeline.schema.json`）と外部連携の入口 |

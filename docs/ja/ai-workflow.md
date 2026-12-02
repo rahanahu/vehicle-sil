@@ -164,7 +164,8 @@ python -m vehicle_sil_control operation <seq> --json
 ## 関連するドキュメント
 
 - [simulation-check.md](simulation-check.md) — `check --json` のスキーマと指摘コード
-- [simulation-run.md](simulation-run.md) — `run --json`、`test --json`、`--timeline`、`serve`
+- [simulation-run.md](simulation-run.md) — `run --json`、`test --json`、`serve`、`--request`
+- [timeline.md](timeline.md) — `--timeline`、`--record`、`--record-events`、`--record-can`、タイムライン JSON 形式
 - [scenario.md](scenario.md) — YAML シナリオの構文、テンプレート、variant、case
 - [control-api.md](control-api.md) — gRPC Control API、Python SDK、CLI リファレンス
 - [external-api.md](external-api.md) — 外部 API、OpenAPI、JSON Schema

@@ -11,15 +11,15 @@
 | どんなときに中断するか、タイムアウトの数え方 | [中断する条件とタイムアウト](#中断する条件とタイムアウト) |
 | ECU の変数を読み書きできるか（`control_link`） | [ECU の変数との接続](#ecu-の変数との接続control_link) |
 | `speed` と、実時間からの遅れの数え方 | [速度を指定して動かす](#速度を指定して動かすspeed) |
-| ネットワークを実機のバスにつなぐ、そのブリッジが終わったとき | [バスを外につなぐ](#バスを外につなぐ--connect) |
-| この PC で各ネットワークをどこにつなげるか | [`connections`](#つなげる先の一覧vehicle_sil_launch-connections) |
+| ネットワークを実機のバスにつなぐ、そのブリッジが終わったとき | [simulation-connect.md](simulation-connect.md) |
+| この PC で各ネットワークをどこにつなげるか | [`connections`](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections) |
 | participant を終了させる順序、Ctrl+C | [止め方](#止め方)、[中断（Ctrl+C）](#中断ctrlc) |
 | どのアドレスで待ち受けるか、Windows のファイアウォール | [待ち受けるアドレス](#待ち受けるアドレス) |
 | 標準エラー、ログのファイル、結果の表、指摘の `code` | [出力](#出力) |
 | 終了コード | [終了コード](#終了コード) |
 | `run --json` のキー | [JSON](#jsonrun---json) |
-| シナリオが書いた値と見た値を JSON のファイルに記録する | [`--timeline`](#シナリオの実行を時間の軸で記録する--timeline) |
-| そのファイルを図で見る、シナリオが失敗した理由を見る | [時間の軸のファイルを見る](#時間の軸のファイルを見る) |
+| 値、ECU イベント、CAN フレームをタイムライン JSON に記録する | [`--timeline`](timeline.md) |
+| そのファイルを図で見る、シナリオが失敗した理由を見る | [時間の軸のファイルを見る](timeline.md#時間の軸のファイルを見る) |
 | Control Hub トランスポートの累計カウンターを JSON のファイルに記録する | [`--control-metrics`](#control-hub-トランスポートのメトリクスを記録する--control-metrics) |
 | 全部の機種で、シナリオをまとめて実行する | [`test`](#シナリオをまとめて実行するvehicle_sil_launch-test) |
 | 1 つのランチャープロセスで順に実行を繰り返す | [`serve`](#1-つのランチャーで順に実行するvehicle_sil_launch-serve) |
@@ -43,7 +43,7 @@
 
 手順 3: シミュレーションが待つ participant（このドキュメントでは「必須の participant」）は、無効にしていない `required: true` のものです。controller はタイムステップ（設定または実行時に決定した `time_step_ms`）で時刻同期に参加し、タイムステップの終わりを止めて、速度、一時停止、ステップ実行を決めます。最速のときも同じで、タイムステップごとに同期が 1 回増えます。
 
-手順 4: `--connect` があると、先につなぐネットワークごとのブリッジを起動し、動き出すのを待ちます（[バスを外につなぐ](#バスを外につなぐ--connect)）。`manual` の participant は起動せず、起動するコマンドを書きます。起動する participant の作業ディレクトリは設定ファイルのあるディレクトリで、標準入力は空です。
+手順 4: `--connect` があると、先につなぐネットワークごとのブリッジを起動し、動き出すのを待ちます（[バスを外につなぐ](simulation-connect.md)）。`manual` の participant は起動せず、起動するコマンドを書きます。起動する participant の作業ディレクトリは設定ファイルのあるディレクトリで、標準入力は空です。
 
 手順 5: 始める前に、変数を公開する ECU との接続を待ちます（[ECU の変数との接続](#ecu-の変数との接続control_link)の「始まる前の待ち」。ふつうは待ちません）。`--control` と `--start-paused` を付けたときは、どの participant も時刻 0 のステップを始める前で止まり、`resume`、`step` か `run_until` のコマンドを待ちます（[control-api.md](control-api.md) の「始まる前に書く」）。`stop_at_ms` があれば、仮想時間がそこに達したところで止めます。なければ、participant が止めるか、Ctrl+C まで動きます。
 
@@ -213,7 +213,7 @@ ECU と `vehicle_sil_launch` の間に認証はありません。registry に参
 
 合わせるために待つだけなので、いちばん遅い participant より速くはなりません。最速（`max`）では合わせず、遅れも数えません。
 
-シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、ここで指定した速さが何であっても、速さ 1 で動きます。`--time-policy free` を付ければ別です（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。
+シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、ここで指定した速さが何であっても、速さ 1 で動きます。`--time-policy free` を付ければ別です（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
 
 実時間で動く機器は、シミュレーションを待ちません。シミュレーションが実時間に遅れると、機器から見た結果が変わります。そのため、遅れを次の定義で数えて報告します。
 
@@ -329,331 +329,20 @@ participant が多いと、ほかの ECU を待つ間に CPU が省電力の状�
 
 シナリオつきの実行（`--scenario`）でも、これらのコマンドと呼び出しを受け付けます。シナリオは仮想時間だけで書き込み、判定するので、シナリオの結果は変わりません（[scenario.md](scenario.md) の「実行中に変数を見る」）。`--start-paused` は `--scenario` と一緒に使えません。
 
-`--connect` があると、実機のバスの機器はシミュレーションと一緒に止まらず、速さも変わりません。`--time-policy free` を付けなければ、`--start-paused` と 1 以外の `--speed` は断られます。実行中に止める、ステップで進める、速さを変えるコマンドも同じです（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。
+`--connect` があると、実機のバスの機器はシミュレーションと一緒に止まらず、速さも変わりません。`--time-policy free` を付けなければ、`--start-paused` と 1 以外の `--speed` は断られます。実行中に止める、ステップで進める、速さを変えるコマンドも同じです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
 
 ## バスを外につなぐ（`--connect`）
 
-`run --connect <network>=<target>` は、このリポジトリのブリッジで、ネットワークを実機のバス（Ethernet のアダプターや TAP デバイス、SocketCAN のインターフェース、Vector XL Driver Library の CAN チャンネル）につなぎます。まず、この PC で各ネットワークをどこにつなげるかを見て、出力の `--connect` の行を写します（[つなげる先の一覧](#つなげる先の一覧vehicle_sil_launch-connections)）。
+`--connect`、`--time-policy`、ブリッジの起動と停止、フレーム数（`outside[]`）、リンクとバスの状態、共有デバイス、`vehicle_sil_launch connections`（`connections --json`）の詳細は [simulation-connect.md](simulation-connect.md) に移動しました。
 
-```sh
-vehicle_sil_launch connections simulation.yaml
-vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" simulation.yaml
-```
-
-先は `none` か `[<backend>:]<selector>` です。backend（`packet`、`tap`、`npcap`、`xl`、`socketcan`）はネットワークをつなぐ方式を選び、付けない先は、この OS の既定の方式を取ります（文法と表は、simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。Linux では、`--connect J1939_CAN1=can0` で CAN のネットワークを SocketCAN のインターフェース `can0` に、`--connect ETH_EXT=tap:vsil0` で Ethernet のネットワークを TAP デバイス `vsil0` につなぎます。
-
-`--connect` は、ネットワークをこの PC のバスやアダプターにつなぎます。ほかの PC で動く ECU に `--connect` は要りません。その ECU は registry を通じてシミュレーションに参加します（[複数の PC で動かす](howto/multi-pc.md)）。
-
-照合は、`check --connect` と同じように、ブリッジを探して `--describe` を走らせます（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。照合が通ると、`run` は次のように進めます。
-
-| 順 | `run` がすること |
-|---|---|
-| 1 | つなぐネットワークごとのブリッジを、participant `bridge.<network>` として、ファイルのネットワークの順に起動します。引数は、照合が出すコマンド（`check --json` の `networks[].outside.command`）と、`--name`、`--registry-uri`、`--start-timeout-ms`、`--stats-every-ms 1000` です。 |
-| 2 | 各ブリッジが SIL Kit の中で動き出すのを、`start_timeout_ms` まで待ちます。ブリッジは実時間で動き、足並みをそろえた開始には加わりません。 |
-| 3 | ファイルの participant を、`--connect` がないときと同じように起動します。 |
-| 4 | シミュレーションが終わったら、ほかの `required: false` の participant と一緒に、ブリッジに止まるよう頼みます（[止め方](#止め方)）。 |
-
-ブリッジを先に起動するのは、ブリッジが加わる前に ECU が送ったフレーム（時刻 0 のアドレスの宣言など）が、外のバスに出ないためです。
-
-ブリッジはファイルの participant ではありません。結果（`participants[]` のファイルの participant の後で、`for_network` 付き。`outside[]`）とイベント（`started`、`joined`、`ended`、ブリッジの行）には、ほかの participant と同じように出ます。ただし統計の行は別です（下記）。`--disable`、`--enable`、`--manual` にはその名前を書けません。ネットワークを SIL Kit の中だけで動かすなら、`--connect <network>=none` を渡すか、`--connect` を外します。
-
-| ブリッジに起きたこと | `run` がすること | 指摘 |
-|---|---|---|
-| シミュレーションが始まる前に、起動できない、終わった、シミュレーションから抜けた（手で起動する participant を待つ間と、`--start-paused` と `--control` で最初のステップの前に止まっている間も） | それ以上は起動せず、起動したものを終わらせます。 | `connect-failed` |
-| `start_timeout_ms` の間に SIL Kit の中で動き出さない | 同じです。 | `connect-failed` |
-| シミュレーションの実行中に終わった（終了コード 0 でも、一時停止中でも、`--control` のない `--start-paused` の時刻 0 で止まっている間でも） | すぐにシミュレーションを中断します。 | `connect-lost` |
-| シミュレーションが終わったとき、`run` が止まるよう頼む前に、もう自分で終わっていた | いつもどおり実行を終えます。 | `connect-lost` |
-| ほかの理由でランチャーがシミュレーションを中止した後に、自分で終わった（中止は SIL Kit からブリッジにも届きます） | それ以上は何もしません。理由はほかの指摘が言います。 | なし（`participants[]` に終わり方があります） |
-
-指摘の文は、ブリッジがどう終わったかと、ブリッジが理由を書いた行（`[eth-bridge]` などの札の後が `error:` か `FAIL` で始まる最後の行）を出します。強制終了されたブリッジと、そういう行を書かずに終わったブリッジでは、行を出しません（最後の行は `stopped` など、ほかのことだからです）。`run` はブリッジのプロセスを見ているので、SIL Kit につながる前に終わったブリッジは、`start_timeout_ms` を待たずに、すぐ開始を失敗にします。
-
-実機のバスは仮想時間を待ちません。下の[外につながる実行の時間](#外につながる実行の時間--time-policy)を見てください。
-
-### 外につながる実行の時間（`--time-policy`）
-
-次のどちらかに当てはまる実行は、シミュレーションの外につながっています。
-
-- `--connect` でネットワークをつなぐ（先が `none` でないもの）。
-- ファイルに、有効な `role: bridge` の participant がいる（`describe: false` でも）。無効にした participant（`enabled: false`、`--disable`）は数えません。
-
-外につながる相手は仮想時間を待たないので、こういう実行は、既定で実時間を保ちます。`--time-policy` で選びます。
-
-| `--time-policy` | 実行の速さ | 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` |
-|---|---|---|
-| `realtime`（既定） | 1 です。既定の最速から変更するときは、注記 `outside-speed-set` が知らせます。 | 照合のエラー `outside-real-time` です。何も起動しません（`--start-paused` は `--control` か `--stdin-commands` と一緒に使います。単独では、この照合より先に使い方の誤りで、終了コードは 4 です。`run` の `--after-scenario pause` / `after_scenario: "pause"` も同様です）。 |
-| `free` | ほかの実行と同じです。`--speed`、なければ実行要求の `speed`、それもなければ最速です。 | 受け付けます。注記 `outside-not-real-time` が、実時間でないことを知らせます。 |
-
-- 外につながっていない実行では、`--time-policy` は何もしません。
-- `check`、`run`、`test` で使えます。`check` と `run` は実行要求とコマンドラインの引数を使います。`check --json` の `time_lock` に、この判断があります（[simulation-check.md](simulation-check.md#json--json)）。
-- `test` は各シナリオを最速で実行しますが、ファイルに有効な `role: bridge` の participant がいるときは速さ 1 で実行します（注記 `outside-speed-set`）。このとき `test` の表の後に、注記 `test-speed-set` を全体で 1 回書きます。それでも最速で実行するなら、`--time-policy free` を付けるか、ブリッジを `--disable` します。
-- `free` が変えるのは、時間を操作できるかどうかだけです。ブリッジは両方向にフレームを運び続けます。シミュレーションが止まっている間、外から来たフレームは溜まり、ECU がそれまでに送ったものは送られたままです。
-- 注記は、`--strict` でも実行を失敗にしません。
-- 自分で作った実時間の participant（ステップのない ECU や `role: test` の participant）は、実行を実時間に固定しません。
-
-実行中のコマンド（標準入力、Control Server のクライアント、GUI）も、同じ選択に従います。
-
-| コマンド | `realtime`（既定） | `free` |
-|---|---|---|
-| `pause`、`step`、`run_until`、1 以外の `speed`（`max` も） | 理由 `outside-real-time` で断ります。何も変わりません。 | 受け付けます。実行は、注記 `outside-time-changed` を付けて終わります。 |
-| `resume`、`speed` 1 | 受け付けます（何も変わりません）。 | 受け付けます。 |
-| `stop` | 受け付けます。 | 受け付けます。 |
-
-- 答えは、シナリオがあってもなくても、どの入口からでも同じです。`serve [--once]` の `command` イベントは `accepted: false` と `reason: "outside-real-time"` になり、Control Server のクライアントには、その理由の付いた `FAILED_PRECONDITION` が返ります（[control-api.md](control-api.md) の「外につながる実行」）。`run --stdin-commands` では、断った標準入力の行は標準エラーの 1 行になります。メッセージに、どうすればよいかがあります（`--time-policy free` で始め直すか、外につながずに実行する）。
-- 送る前に、`state` イベントで分かります。`realtime` では、`allowed.pause`、`allowed.step`、`allowed.run_until` が、この理由の `ok: false` になり、`allowed.speed` の `min` と `max` が 1 になります。`free` では `ok: true` で、コード `outside-not-real-time` の `caution` が付きます（[simulation-events.md](simulation-events.md) の「`state` のイベント」）。
-- シナリオつきの実行（`--scenario`）も、標準入力のコマンドと Control Server のクライアントのどちらについても、この表に従います。シナリオを理由に拒否するのは、クライアントの書き込みだけです（理由 `scenario-running`。[control-api.md](control-api.md) の「シナリオの実行中」）。
-- ランチャーが構成ファイルを読む前に届いたコマンドは待たされ、ファイルを読んだ後に答えが出ます。早く送っても、この規則をすり抜けません（[simulation-events.md](simulation-events.md) の「時間のコマンドを受け付ける条件」）。
-- `outside-time-changed` は、実行の終わりに 1 回書きます。受け付けたコマンドのうち、シミュレーションを止めるかステップで進めるか、1 以外の速さにした最初の 1 つについて、コマンドの名前と、どこから来たかと、来たときの仮想時間を書きます（コマンドはどれも `command` イベントにあります）。`resume`、速さ 1、`--start-paused` そのものは数えません。
-
-自分で作った実時間の participant も、シミュレーションが止まっている間、止まりません。そういう participant（`--describe` の出力にステップのない ECU や `role: test` の participant）のいる実行では、最初のそういうコマンドについて、実行の終わりに注記 `unsynchronized-time-changed` を書きます。その participant がそれ以後に送ったものと見たものは仮想時間に合わず、同じコマンドでもう一度実行しても、同じ動きになるとは限りません。`describe: false` の participant と、ファイルにないまま参加した participant は、ランチャーには分からないので、注記は出ません。
-
-### 外のバスとやりとりしたフレームの数
-
-`run` は、つないだネットワークごとに、ブリッジがバスへ送ったフレームと、バスの機器から来たフレームを数えます。数はブリッジの統計の行（`stats ...`。[bridge-contract.md](bridge-contract.md#統計の行) の「統計の行」）から読みます。`--stats-every-ms 1000` で、ブリッジは動いている間もこの行を書きます（数が変わったときに 1 秒に 1 回と、止まるときに 1 回）。
-
-| ネットワーク | `to_outside` | `from_outside` |
-|---|---|---|
-| Ethernet | `silkit_to_ext` | `ext_from_devices`: 送り元がこの PC でないフレーム。ブリッジの絞り込みの前に数える |
-| CAN | `silkit_to_ext` | `ext_from_devices`: バスのほかのノードから来たフレーム |
-
-- 数は結果（`outside[]`。人向けの結果の `outside:` の行、例えば `outside: ETH_EXT -> vEthernet (A) (bridge.ETH_EXT): 152 frames out, 3 from devices`）と、`serve [--once]` では実行中の `outside` イベントに出ます（[simulation-events.md](simulation-events.md#つないだネットワークの数outside) の「つないだネットワークの数（`outside`）」）。`run` と `serve [--once]` のどちらでも同じ数です。
-- 普段の LAN のように、ほかの機器が同じ線にいると、`from_outside` にはその機器のフレーム（ARP など、ブリッジの絞り込みがシミュレーションに入れないもの）も数えられます。シミュレーションに入った数は、ブリッジの最後の統計の行の `ext_to_silkit` です。その場合、相手の機器が答えなくても `connect-nothing-received` は出ません。
-- ブリッジが動いている間に `run` が読んだ統計の行は、ブリッジの行（`[bridge.<network>] ...`）にも `log` イベントにも出しません。ブリッジが終わったら、`run` は最後に読んだ 1 行を、ブリッジの行として 1 回だけ出します。全部の数が載ったブリッジの報告です（例えば、絞り込みで ECU に渡さなかったフレーム `filtered_from_ext`、止めるときに捨てたフレーム `ext_tx_unsent`）。ブリッジが止まるときに書いた行か、それを書かずに終わらされたなら、動いている間の最後の行です。ブリッジの `--log-dir` のファイルには全部の行があります。`run` が読めない行（例えば、これらのキーのない別の版のブリッジの行）は、ふつうの行として出します。
-- 数は最後に読めた行のものです。最後の行を書かずに終わらされたブリッジ（ランチャーが止まるよう頼めなかった Windows）は、動いている間の最後の行の数になります。1 行も読めなければ、どちらも `null` です。
-
-シミュレーションが動き、ブリッジがバスへフレームを送ったのに、実行が終わるまでにそこの機器から 1 つも来なかったら、実行は注意 `connect-nothing-received` で終わります。機器が答えないのは不具合とは限らないので、注意です（`--strict` でも失敗にしません）。実行を失敗させたブリッジ（`connect-failed`、`connect-lost`）と、数が `null` のときは出しません。Ethernet では、この PC がそのアダプターに出すフレーム（例えば、Hyper-V の `vEthernet` のアダプターに OS が出す IPv6 と ARP のフレーム）は数えないので、アダプターがフレームを受け取る限り、ケーブルが抜けていればこの注意が出ます。Windows の Npcap は、ケーブルが抜けたアダプターではフレームをすべて断ります。そのときはフレームが 1 つも送られないので、この注意も下のブリッジのヒントも出ず、警告 `outside-frames-dropped` が、1 つも送れなかったこと（`ext_tx_failures`、`silkit_to_ext=0`）を言います。ブリッジも、動いている間に、最初に送ってから 10 秒たって機器から何も来なければ警告します（[ethernet-bridge.md](ethernet-bridge.md#機器から何も来ないときのヒント) の「機器から何も来ないときのヒント」）。
-
-```text
-network 'ETH_EXT': nothing came from a device on the real bus (vEthernet (A)) before the run ended: bridge.ETH_EXT sent 152 frames there and got none from a device (frames that this computer sent do not count). If a device is meant to answer, check that it is on, its cable, and that --connect names the adapter it is on; a short run can end before a device answers
-```
-
-バスに機器をつないだ自動の試験は、シナリオ 1 つを、速さ 1 と `--strict` で走らせます。`test` は `--connect` を受けません。`test` は、実行を 1 つずつ続けて最速で走らせるためのもので、実際のバスは仮想時間を待たないためです。外につながった実行は入力が毎回違うので、結果が同じになることは約束しません（[シナリオ](scenario.md)の最初を見てください）。
-
-```sh
-vehicle_sil_launch run --scenario <scenario> --speed 1 --strict --connect <network>=<target> <file>
-```
-
-### リンクとバスの状態
-
-走っている間、`run` はブリッジのほかの行も読みます。リンクの行（Ethernet のブリッジの `link link=up|down|unknown`、CAN のブリッジの `link bus=active|passive|bus-off|unknown`。[bridge-contract.md](bridge-contract.md#リンクの行) の「リンクの行」）と、統計の行の `key=N` のすべて（上で数える 2 つだけではありません）です。知らないキーと値は読み飛ばします。リンクの行も、ブリッジの行としては出しません。変わったときは、実行の始まりからの時間を付けたランチャーの 1 行にし、`serve [--once]` では `log` イベントにします。
-
-```text
-outside: ETH_EXT -> enp3s0: link down at 12.40 s
-outside: ETH_EXT -> enp3s0: link up at 15.10 s
-```
-
-ブリッジの最初の行は、正常（`up`、`active`）なら何も言いません。`run` は、トラブルを 3 つに分けます。
-
-| 種類 | `run` がすること | 終わりに |
-|---|---|---|
-| リンクやバスがしばらく落ちていて（`link=down`、`bus=bus-off`）、ブリッジは動いている | 続けます。30 秒続いたら、ブリッジが終わったときと同じに、シミュレーションを中断します。抜いたケーブルの差し直しや機器の再起動は数秒ですが、つなぐつもりの実行が、バスなしで最後まで走ってはいけないからです。 | 警告（`outside-link-down`、`outside-bus-off`。回数と合計の時間）。30 秒のときは誤り `connect-lost`（「link down for 30 s」「bus off for 30 s」） |
-| つながっているが、フレームが失われた | 続けます | 起きた種類ごとの警告（下）。1 フレームでも出します |
-| ブリッジが続けられない | シミュレーションを中断します | 誤り `connect-lost`（上） |
-
-Npcap はリンクの状態を取らないので、リンクが切れても `outside-link-down` にも `connect-lost` にもならず、送れないフレームが `frames-dropped` と、終わりの `outside-frames-dropped` に出ます。
-
-失われた種類は、統計の行の数とリンクの行から見分けます。キーの表はランチャーに 1 つだけあります。
-
-| 所見 | 元 |
-|---|---|
-| `outside-frames-dropped` | 次の数のどれかが 0 でない。`ext_queue_full`、`ext_tx_failures`、`silkit_tx_failures`（どちらのブリッジも）、`ext_overruns`（Ethernet）、`overruns`、`ext_tx_dropped`、`ext_tx_unsent`、`silkit_rejected`、`ext_rejected`（CAN）。文は 0 でない数のそれぞれを挙げます。 |
-| `outside-loop-suspected` | `loop_suspected` が 0 でない。Ethernet のブリッジが両側にある送信元 MAC アドレスを見つけ、それ以後、そのフレームを捨てている。 |
-| `outside-bus-errors` | CAN のブリッジが `bus=passive`（error passive）を報告した。文に合計の時間と `error_frames` を書きます。 |
-
-ほかの数（`own_tx_dropped`、`filtered_to_ext`、`filtered_from_ext`、`mac_unguarded`、`oversize`、`malformed`、`ext_checksum_incomplete`）はブリッジの失った分ではないので、所見にしません。結果には、ブリッジの書いたとおりに入ります。文は、何が起きたか、結果を信じてよいか、何を確かめるかを書きます。例: `network 'ETH_EXT' -> enp3s0: the link was down once, for 2.70 s in all. The run went on, but frames sent meanwhile did not reach the devices, ...`。この所見は、それまでに読んだものから、終わりに作ります。
-
-`serve [--once]` では、実行の間、各 `state` イベントの `outside[]` が、ブリッジごとに同じことを伝えます（`condition` は `ok`、`interrupted`、`degraded`、`reasons` を伴います。[`state` イベント](simulation-events.md#state-のイベント)）。リンクやバスが落ちている、またはバスが bus-off の間は `interrupted`、error passive、落としたフレームや止めたループ（数が増えてから 5 秒）、実行の外のブリッジが同じデバイスを使っている間は `degraded` です。
-
-### 別の実行も使っているデバイス
-
-ブリッジは、開いたデバイスに印を置き、同じデバイスにいるほかの vehicle-sil のブリッジの数を報告します（`shared`。Linux では `peers` にそのプロセス ID。「[別のブリッジが使っているデバイス](bridge-contract.md#別のブリッジが使っているデバイス)」）。1 つのデバイスに 2 つの実行、あるいは前の実行の残りのブリッジがいると、フレームが混ざります。この実行の機器にもう一方向けのフレームが届き、もう一方にはこの実行のフレームが届きます。`run` は、自分の実行のブリッジを数から引くので、この実行の外のブリッジだけが数に入ります。見つけたら、実行の始まりからの時間と、Linux ではプロセス ID を付けて、1 度だけ知らせます。
-
-```text
-outside: CAN1 -> can0: also used by another vehicle-sil bridge (process 4321) at 3.10 s
-```
-
-ブリッジ自身の警告（`warning: ... is also used by another vehicle-sil bridge ...`）は、リンクの行と同じく、実行の出力には出しません。ブリッジのログファイル（`--log-dir`）には残ります。
-
-J1939 では、2 つの実行のノードが互いのアドレスの要求にも加わります。一方の実行のノードがもう一方のノードと同じアドレスにいると、NAME が小さくないほうがアドレスを失います。NAME も同じとき（1 つの構成を 2 回実行したとき）は、後から始まったノードの要求を受けた、先にいたほうが失います。失ったノードは、その実行が終わるまで何も送りません（Cannot Claim。internals/j1939.md の「[Contention](../internals/j1939.md#contention)」）。`run` はこれを知らせません。Control API と GUI には、イベント `j1939.N.node<i>: cannot_claim at address 254` が出ます。両方を走らせるには、ノードに別のアドレスを付けるか（simulation-config.md の「[J1939 のアドレスと NAME を合わせる](simulation-config.md#j1939-のアドレスと-name-を合わせるj1939_nodes)」）、実行ごとに別のデバイスにつなぎます。
-
-| いつ | `--strict` なし | `--strict` あり |
-|---|---|---|
-| ブリッジが起きた時点で、デバイスが共有されている | 実行は続きます。ECU を起こす前に、ブリッジの最初のリンクの行から `run` が言います（ログの行と `outside` の状態。待ち方は `--strict` と同じ） | `run` は ECU を起こさずに実行を終わらせます。誤り `outside-device-shared`、結果は `failed`。各ブリッジの最初のリンクの行（ブリッジのライフサイクルの前に出ます）を 2 秒まで待ちます。その間に書かなかったブリッジは、何も共有していないものとして扱います |
-| シミュレーションの実行中に始まった | 実行は続きます | 3 秒続いたら、ブリッジが終わったときと同じに、`run` がシミュレーションを中断します。誤り `outside-device-shared`。別の実行が起こして、3 秒以内にまたいなくなったブリッジでは止まりません。ECU の前にやめる実行が、もう一方を巻き添えにしないためです |
-| 終わりに | 警告 `outside-device-shared`。プロセス ID と、最初に見つけた時刻 | 同じ警告で、`--strict` はそれを失敗にします。`run` が止めたときは誤り |
-
-文は、何が起きるか（両方のフレームが混ざるので、実行が機器について言うことを信じられない）と、どうするか（実行ごとに別のデバイスにつなぐ、前の実行の残りのブリッジを止める）を言います。
-
-この実行の 2 つのネットワークが、`--connect` の値は違う（それでチェックが見つけられない）のに、ブリッジが同じデバイスを報告したときは、`run` はチェックと同じ形の `connect-target-shared`（「the same device under two names」）で警告します。同じ先を 2 度書いたときはチェックの警告です（[simulation-check.md](simulation-check.md)）。`run` は繰り返しません。
-
-### つなげる先の一覧（`vehicle_sil_launch connections`）
-
-```text
-vehicle_sil_launch connections [--json[=true|false]] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>
-```
-
-`connections` は、ファイルの `can` と `ethernet` のネットワークごとに、この PC でどこにつなげるかを出します。ネットワークのブリッジに一覧を聞き（`vehicle_sil_ethernet_bridge --list-targets --backend <backend> --json`、`vehicle_sil_socketcan_bridge --list-targets --json`、`vehicle_sil_vector_xl_bridge --list-targets --json`）、ブリッジは `--connect` と同じように探します（`vehicle_sil_launch` の隣、次に `PATH` の絶対パスのディレクトリ）。どこにもつなぎません。SIL Kit も participant も起動せず、ブリッジはアダプターもチャンネルも開きません。ネットワークは、この OS で一覧にできる backend ごとに出します（Linux の Ethernet は `packet` と `tap`、CAN は `socketcan`。Windows は `npcap` と `xl`）。同じ種類のネットワークが 2 つあっても、backend ごとにブリッジに聞くのは 1 回です。既定の backend の先は接頭辞なし、ほかの backend の先は接頭辞つきで書くので、`--connect` の行はそのまま写せます。
-
-- `--network <name>` は、そのネットワークだけを出します。ファイルにない名前は使い方の誤りです。
-- ファイルは機種なしで読みます。どの機種もファイルのネットワークを持つからです。`--variant` は使い方の誤りです。
-- `--connect <network>=<target>`（繰り返せます。`--connect=<network>=<target>` も受け付けます）は、`check` や `run` と同じ書き方で、`<network>` の `<target>` がこの PC の一覧にあり使えるかを確かめます。出すのはつなぐネットワークだけなので、ほかのブリッジは起動しません。`--request` や `--network` とも組み合わせられます。コマンドラインの `--connect` はネットワークごとに `--request` を上書きし、既知のネットワークに `<network>=none` を渡すとそのネットワークの接続を外し（`--request` の指定も打ち消し）、ブリッジを起動しません。設定ファイルにないネットワークを `--connect` で明示した場合は、`<unknown>=none` や `--network` で除外される場合も含めて、誤り `connect-network`（終了コード 1）で失敗します。
-- `--request <file>` は、台の[要求ファイル](#要求ファイル--request)が、この PC で使えるかを、走らせる前に確かめます。`connect` が先（`none` 以外で、`--connect` に上書きされていないもの）を書いたネットワークごとに、その先があり、使えるかを答えます。出すのは最終的に接続するネットワークだけなので、ほかのブリッジは起動しません（接続しないネットワークで Npcap の確認も出ません）。`--network` はそのネットワークだけを出し、`--request` も `--connect` もつながないネットワークなら、照らすものはありません。`connections` がファイルから読むのは `connect` だけです。ほかのキーは形を読むだけで使いません。ファイルの `connect` にあって設定ファイルにないネットワークは、`check --request` と同じく、注意 `connect-network-unused` で外します。読めない要求ファイルは使い方の誤り（終了コード 4）で、文は `check --request` と同じです。
-- ファイルの誤りでは、一覧は止まりません。読めたネットワークを出し、その後に、`check` と同じファイルの誤りを出します（終了コード 1）。
-- ランチャーは、各ブリッジを、`--connect` と同じく、ブリッジ自身のディレクトリで起動します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。
-
-Windows で、Vector XL のブリッジが入っていないときの例です。
-
-```text
-simulation.yaml: where each network can be connected on this computer
-ETH_EXT (ethernet; vehicle_sil_ethernet_bridge, npcap: Npcap version 1.80, based on libpcap version 1.10.5):
-  --connect "ETH_EXT=vEthernet (A)"  up, connected; Hyper-V Virtual Ethernet Adapter; \Device\NPF_{0A1B2C3D-0000-1111-2222-333344445555}
-  --connect "ETH_EXT=Ethernet 2"     up, disconnected; Intel(R) Ethernet; \Device\NPF_{4E5F6A7B-0000-1111-2222-333344445555}
-  cannot be used: \Device\NPF_Loopback  (loopback: not an Ethernet adapter)
-J1939_CAN1 (can; vehicle_sil_vector_xl_bridge):
-  cannot list: vehicle_sil_vector_xl_bridge is neither next to vehicle_sil_launch (C:/vsil/bin) nor on PATH: build it with the Vector XL Driver Library (docs/bridges.md) and put it next to vehicle_sil_launch, or its directory on PATH [tool-missing]
-BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
-```
-
-| 行 | 意味 |
-|---|---|
-| `<network> (<kind>; <bridge>, <backend>: <library>):` | ネットワークと、そのブリッジ、ブリッジが言う backend とライブラリーの版です。 |
-| `--connect ...` | ブリッジが使える先です。引数を `check` か `run` に写します。後ろは、名前が違えば先の名前と、ブリッジがその先について言うことです。 |
-| `cannot be used: <target>  (<reason>)` | ブリッジが一覧に出すが使えない先（ループバック）か、`--connect` が受けない先です。`-` で始まる名前、そのほか `connect-target` が断る値です。 |
-| `cannot be connected with --connect: ...` | ネットワークの名前に `=` があるか、`--` で始まるので、`--connect` でそのネットワークを指せません。ネットワークの名前を変えます。 |
-| `note: ...` | ブリッジが足すこと（ネットワークのアダプターを出さない Npcap）か、sh 向けにだけ引用した先（下）です。 |
-| `cannot list: <message> [<code>]` | 一覧を作れませんでした（下の code）。 |
-| `nothing listed: ...` | ブリッジがこの PC で何も出しません。 |
-| `requested in <file>: --connect <network>=<target>  usable` | `--request` があるとき: 要求ファイルの先が一覧にあり、使えます。backend と名前で比べるので、`packet:enp3s0` と `enp3s0` は同じ先です。 |
-| `requested in <file>: ...  not usable: <reason> [<code>]` | `--request` があるとき: 要求ファイルの先はこの PC で使えません。理由に直し方（一覧の中から選ぶか、要求ファイルを直す）を書きます。code は下です。 |
-| `requested: --connect <network>=<target>  usable` | `--connect` があるとき: コマンドラインで指定した先が一覧にあり、使えます。 |
-| `requested: ...  not usable: <reason> [<code>]` | `--connect` があるとき: コマンドラインで指定した先はこの PC で使えません。理由に直し方（一覧の中から選ぶか、`--connect <network>` を直す）を書きます。code は下です。 |
-| `<network> (<kind>): SIL Kit only (<why>)` | そのネットワークのブリッジがありません。LIN のブリッジはありません。 |
-| `<network>: its kind in the file has an error` | 何が誤りかは `check` が言います。 |
-
-`--connect` の行の引数は、sh（bash、zsh）、PowerShell、cmd のどれでも同じに読める書き方です。ASCII の英字、数字、`_ - . : / = +` だけならそのまま、それ以外は二重引用符で囲みます。`"`、`$`、`` ` ``、`%`、`!`、引用符 `“` `”` `„`（U+201C、U+201D、U+201E。PowerShell は `"` と同じに読みます）、制御文字を含む先と、`\` が最後にあるか `"`、`$`、`` ` ``、`\` の前にある先は、全部に通じる書き方がありません。その行は sh 向け（`'...'`）に書き、`note:` の行でそう言います。
-
-`--connect` の引数の後ろの文字は、同じ桁から始まります。引数は Ethernet ブリッジの一覧と同じく、コンソールの桁で数えて同じ幅にそろえます。日本語の Windows の接続名のような全角の文字（日本語、中国語、韓国語、全角の英数字など）は 2 桁と数えます。
-
-#### `connections --json`
-
-```json
-{
-  "vehicle_sil_connections": 1,
-  "vehicle_sil": "<version>",
-  "file": "simulation.yaml",
-  "result": "listed",
-  "networks": [
-    {
-      "name": "ETH_EXT",
-      "kind": "ethernet",
-      "tool": "vehicle_sil_ethernet_bridge",
-      "backend": "npcap",
-      "tool_path": "C:/vsil/bin/vehicle_sil_ethernet_bridge.exe",
-      "list": {
-        "vehicle_sil_targets": 1,
-        "tool": "vehicle_sil_ethernet_bridge",
-        "backend": "npcap",
-        "source": "Npcap version 1.80, based on libpcap version 1.10.5",
-        "targets": [
-          {
-            "value": "vEthernet (A)",
-            "label": "vEthernet (A)",
-            "detail": "up, connected; Hyper-V Virtual Ethernet Adapter; \\Device\\NPF_{0A1B2C3D-0000-1111-2222-333344445555}",
-            "usable": true,
-            "reason": null,
-            "in_use": false,
-            "in_use_by": [],
-            "in_use_count": 0,
-            "ethernet": {
-              "pcap_name": "\\Device\\NPF_{0A1B2C3D-0000-1111-2222-333344445555}",
-              "connection": "vEthernet (A)",
-              "description": "Hyper-V Virtual Ethernet Adapter",
-              "up": true,
-              "connected": true,
-              "loopback": false,
-              "wireless": false
-            }
-          }
-        ],
-        "notes": [],
-        "error": null
-      }
-    },
-    {
-      "name": "J1939_CAN1",
-      "kind": "can",
-      "tool": "vehicle_sil_vector_xl_bridge",
-      "backend": "xl",
-      "tool_path": null,
-      "list": {
-        "vehicle_sil_targets": 1,
-        "tool": "vehicle_sil_vector_xl_bridge",
-        "backend": null,
-        "source": null,
-        "targets": [],
-        "notes": [],
-        "error": {
-          "code": "tool-missing",
-          "message": "vehicle_sil_vector_xl_bridge is neither next to vehicle_sil_launch (C:/vsil/bin) nor on PATH: build it with the Vector XL Driver Library (docs/bridges.md) and put it next to vehicle_sil_launch, or its directory on PATH"
-        }
-      }
-    },
-    {
-      "name": "BODY_LIN",
-      "kind": "lin",
-      "tool": null,
-      "backend": null,
-      "tool_path": null,
-      "list": null
-    }
-  ],
-  "findings": []
-}
-```
-
-| キー | 内容 |
-|---|---|
-| `vehicle_sil_connections` | この形の版です（1）。 |
-| `vehicle_sil` | vehicle-sil の版です。 |
-| `file` | 渡されたとおりのファイルです。 |
-| `result` | `listed`: この PC にあるブリッジは、すべて一覧を作れました（ないブリッジ `tool-missing` は答えの一部です）。`failed`: あるブリッジが一覧を作れなかったか、ファイルに誤りがある（ネットワークの種類の誤りも）か、`--connect` が不明なネットワークを指している（`connect-network`）か、要求した先が使えません。`unreadable`: ファイルを読めません。`usage`: コマンドラインの誤りです。 |
-| `request` | `--request` または `--connect` があるときだけ。`file`: 渡されたとおりの要求ファイル（`--request` を使わないときは `null`）。`connect[]`: 最終的に接続する（`none` 以外）一覧にしたネットワークごとに 1 つ。`network`、書かれたとおりの `target`、`usable`（真偽値）、使えない先には `code` と `reason`（使える先は `null`）。 |
-| `networks[]` | ファイルの順のネットワークです。`--network` があれば、その 1 つです。この PC で一覧にする backend ごとに 1 つずつ、続けて並びます（Linux の Ethernet は `packet` と `tap`）。 |
-| `networks[].name` | ネットワークの名前です。 |
-| `networks[].kind` | `can`、`ethernet`、`lin`。ファイルの種類に誤りがあれば `null` です。 |
-| `networks[].tool` | ブリッジの実行ファイルです。ブリッジがないもの（`lin`）と、種類の分からないものは `null` です。 |
-| `networks[].backend` | その項目の backend（`npcap`、`packet`、`tap`、`xl`、`socketcan`）です。`tool` が `null` のときは `null` です。 |
-| `networks[].tool_path` | ランチャーが見つけた場所です。見つからないとき、ブリッジがないときは `null` です。 |
-| `networks[].list` | ブリッジが書いたとおりの一覧で、キーはすべてそのまま渡します。形は「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」です。一覧を出さないブリッジには、ランチャーが同じ形の一覧を作ります（下）。`tool` が `null` のものは `null` です。 |
-| `findings` | ファイルを読めない理由、使い方の誤り、明示した `--connect` の不明なネットワークの誤り（`connect-network`）、要求ファイルの使われないネットワークの注記（`connect-network-unused`）、ファイルの誤りです（`check --json` と同じ形）。ほかは空です。 |
-
-`usable: true` の先の `value` は、`--connect <network>=<value>` がそのまま受ける値です（プログラムは、シェルを通さずに 1 つの引数として渡します）。ブリッジが一覧にした名前の前に、`--connect` が要るときは `<backend>:` を付けます（この OS の既定でない backend、`none` や backend の語で始まる名前）。ランチャーは、ブリッジ自身の文の代わりにこの値を `value` に書きます。`--connect` が受けない先（上の `cannot be used` と `cannot be connected` の行）は、ランチャーが `usable: false` にして `reason` を入れるので、文と JSON は同じことを言います。ブリッジから一覧を受け取れないときは、ランチャーが、先なしで誤りを入れた一覧を作ります。ブリッジ自身の code（`library-missing`、`permission-denied`、`backend-unavailable`、`driver-missing`、`failed`）は、ブリッジの一覧に入って来ます。
-
-| `error.code` | いつ |
-|---|---|
-| `tool-missing` | ブリッジが `vehicle_sil_launch` の隣にも `PATH` にもありません。これは答えで、失敗ではありません（終了コードは 0 のまま）。 |
-| `tool-cannot-start` | ブリッジを起動できません。Windows では、起動の前に終了状態 `0xC0000135` か `0xC0000139` で終わったときも（DLL がないか、版が違います。Vector XL のブリッジには Vector XL Driver Library の `vxlapi64.dll` が要ります）。 |
-| `tool-timeout` | ブリッジが 30 秒の間に終わりませんでした。 |
-| `tool-bad-output` | ブリッジが、ランチャーの読める一覧を書きませんでした（ほかの vehicle-sil のブリッジ）。64 段より深い入れ子も。文は、ブリッジの標準エラーの、理由を書いた行を引きます。 |
-
-要求した先（`--request` または `--connect`）が使えないときの `code`（`request.connect[].code`）です。
-
-| `code` | いつ |
-|---|---|
-| `target-not-listed` | その先の backend の一覧にない、またはその backend の一覧をこの PC では作りません。一覧の中から選びます。 |
-| `target-unusable` | 一覧にありますが `usable: false` です。理由は一覧のものです。 |
-| `list-failed` | そのネットワークの一覧を作れませんでした（理由に、その error code を書きます）。またはファイルでのネットワークの種類に誤りがあります。 |
-| `target-bad` | この OS の、この種類のネットワークで `--connect` が受ける先ではありません（この OS にない backend を含む）。またはネットワークにブリッジがありません（LIN）。 |
-
-| 終了コード | 場合 |
-|---|---|
-| 0 | この PC にあるブリッジは、すべて一覧を作れました。ないブリッジ（`tool-missing`）と、この PC にブリッジのないネットワーク（LIN、Windows 以外の CAN）は、答えの一部です。 |
-| 1 | あるブリッジが一覧を作れなかった（`tool-cannot-start`、`tool-timeout`、`tool-bad-output`、ブリッジ自身の誤り）か、ファイルに誤りがあるか、`--connect` が不明なネットワークを指している（`connect-network`）か、`--request` や `--connect` で要求した先が使えません。 |
-| 3 | ファイルを読めません。 |
-| 4 | 使い方の誤りです。読めない要求ファイルも。 |
+- ECU より先に `bridge.<network>` として起動し、`connect-failed` / `connect-lost` で中断する仕組み → [simulation-connect.md](simulation-connect.md)
+- 実時間の維持（`realtime`）と仮想時間の解放（`--time-policy free`） → [外につながる実行の時間（`--time-policy`）](simulation-connect.md#外につながる実行の時間--time-policy)
+- この PC でつなげる先を調べる（`vehicle_sil_launch connections`） → [つなげる先の一覧（`vehicle_sil_launch connections`）](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)
+- フレーム数、リンク・バス状態の指摘、共有デバイスの扱い → [外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)、[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)、[別の実行も使っているデバイス](simulation-connect.md#別の実行も使っているデバイス)
 
 ## 要求ファイル（`--request`）
 
-要求ファイルには、何を走らせるかを書きます。機種、シナリオとそのパラメーター、外す participant と手で起動する participant、ネットワークを外のどこにつなぐか、速さです。`check` と `run` が `--request <file>` で読みます。`connections --request <file>` は、走らせる前に、その先がこの PC にあり使えるかを答えます（[つなげる先の一覧](#つなげる先の一覧vehicle_sil_launch-connections)）。1 台の PC や 1 種類の実行でいつも同じものを書き（例: 試験台のアダプター）、設定ファイルは全員で同じものを使います。
+要求ファイルには、何を走らせるかを書きます。機種、シナリオとそのパラメーター、外す participant と手で起動する participant、ネットワークを外のどこにつなぐか、速さです。`check` と `run` が `--request <file>` で読みます。`connections --request <file>` は、走らせる前に、その先がこの PC にあり使えるかを答えます（[つなげる先の一覧](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)）。1 台の PC や 1 種類の実行でいつも同じものを書き（例: 試験台のアダプター）、設定ファイルは全員で同じものを使います。
 
 例として、ネットワーク `ETH_EXT` と `CAN1` を持つ試験台の設定ファイルの場合です（例の設定ファイルのように、どちらも持たない設定ファイルでは、`check` が 2 つとも使われないと注意し、何もつなぎません）。
 
@@ -673,7 +362,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 - 欄ごとに、引数がファイルより優先されます（[引数と要求ファイルを一緒に使う](#引数と要求ファイルを一緒に使う)）。
 - ランチャーが読むのは、`--request` で指定したファイルだけです。設定ファイルの隣、作業ディレクトリ、ホームディレクトリ、環境変数から探すことはありません。
-- `check --request` は、`run --request` と同じ要求を照合します（[時間のロック](#外につながる実行の時間--time-policy)に関わる速さ、`start_paused`、`after_scenario` と、`after_scenario: "pause"` に `scenario` があり `stop_at_ms` がないことも含みます）。先に照合してから実行します。`run` だけが見る規則が 1 つあります。`start_paused` と `after_scenario: "pause"` には `--stdin-commands` か `--control` が要る、という規則です（どちらも `run` だけの引数のため）。
+- `check --request` は、`run --request` と同じ要求を照合します（[時間のロック](simulation-connect.md#外につながる実行の時間--time-policy)に関わる速さ、`start_paused`、`after_scenario` と、`after_scenario: "pause"` に `scenario` があり `stop_at_ms` がないことも含みます）。先に照合してから実行します。`run` だけが見る規則が 1 つあります。`start_paused` と `after_scenario: "pause"` には `--stdin-commands` か `--control` が要る、という規則です（どちらも `run` だけの引数のため）。
 - `test` は、ケース間で共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を含む要求ファイルを受け付けます。一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）は使い方の誤り（終了コード 4）で拒否します。CLI 引数が要求ファイルの欄を上書きします（`--strict=false`、`--time-policy realtime`、`--variant`、`--param`、`--disable`/`--enable`、`--stop-at-ms` を含む）。`--request` 由来の未使用パラメーターは注記 `request-params-unused` を出力します（CLI `--param` の未使用は引き続き使い方の誤りです）。
 - ファイルは JSON で書きます。ランチャーはそれより緩い書き方を読めることがありますが、約束しません。スキーマと、このファイルを読むほかのツールは、JSON だけを受けます。
 - ファイルの間違い（知らないキー、2 回書いたキー、型の違う値、`null`、別の版）は、ファイル名と行を示す使い方の誤り（終了コード 4）で、照合も起動もしません。指定しないキーは書きません。
@@ -735,7 +424,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 `disable`、`enable`、`manual` の participant が設定ファイルにないときは、引数のときと同じく、ファイルから来ても使い方の誤りです。文はキーとファイル名を書きます（`manual Engine in bench.json: …`）。
 
-ファイルから来た値についての文は、引数の名前ではなく、キーとファイル名を書きます（`speed 5 in bench.json is refused`）。ファイルがつなぐネットワークを外して走らせる方法は、ファイルの `connect` から外すか `--connect <network>=none` を渡す、と書きます。ファイルに `"time_policy": "free"` があるときは、注記 `outside-not-real-time` にもファイル名が出ます。そのファイルを使う全員の時間のロックを外すためです（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。
+ファイルから来た値についての文は、引数の名前ではなく、キーとファイル名を書きます（`speed 5 in bench.json is refused`）。ファイルがつなぐネットワークを外して走らせる方法は、ファイルの `connect` から外すか `--connect <network>=none` を渡す、と書きます。ファイルに `"time_policy": "free"` があるときは、注記 `outside-not-real-time` にもファイル名が出ます。そのファイルを使う全員の時間のロックを外すためです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
 
 ## 止め方
 
@@ -1061,7 +750,7 @@ passed: 0 errors, 1 warning, 1 note
 | `unplaced: no control link` | `"no_control_link"` | 実行が終わるまでに、変数の接続がつながらなかった。変数の接続を持たない（ロガー、ブリッジ、ほかのツール、`--no-control`。どの実行でも同じ）か、今回の実行では接続が間に合わなかった（`run` は、`describe: false` の participant の接続を待ちません）かのどちらかです。ランチャーには、この 2 つを区別できません。変数の接続を持つ participant なら、実行を長くすれば居場所がわかります |
 | `unplaced: no J1939 counters` | `"no_counters"` | 変数の接続が、そのネットワークの数を持たない（ネットワークが `-` の行では、設定ファイルのどのネットワークの数も持たない）。その構成では、どの実行でも同じです |
 
-`traffic:` の表は J1939 のカウンターだけを数えるため、生の CAN で使うネットワークは `not counted: no J1939 counters` になります。生の CAN フレームを確認するには、`--timeline <file> --record-can` を付けて実行します（[仮想時刻付き CAN フレーム（`can_frames[]`）](#仮想時刻付き-can-フレームcan_frames)）。
+`traffic:` の表は J1939 のカウンターだけを数えるため、生の CAN で使うネットワークは `not counted: no J1939 counters` になります。生の CAN フレームを確認するには、`--timeline <file> --record-can` を付けて実行します（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）。
 
 ### 実行の指摘（`code`）
 
@@ -1073,14 +762,14 @@ passed: 0 errors, 1 warning, 1 note
 | `not-joined` | エラー | 必須の participant が、プロセスは動いているのに `start_timeout_ms` の間に参加しなかった |
 | `simulation-start` | エラー | 必須の participant がそろったのに、シミュレーションを始められなかった |
 | `participant-failed` | エラー | 実行中に必須の participant が失敗し、シミュレーションを中断した |
-| `connect-failed` | エラー | シミュレーションが始まる前に、`--connect` のブリッジが動き出せなかったので、シミュレーションを始めなかった。ファイルの participant を起動する前の失敗なら、それらも起動しなかった（[バスを外につなぐ](#バスを外につなぐ--connect)） |
-| `connect-lost` | エラー | 実行中に `--connect` のブリッジが終わったので、シミュレーションを中断した。または、シミュレーションが終わったときに、もう終わっていた。または、リンクやバスが 30 秒落ちていた（[リンクとバスの状態](#リンクとバスの状態)） |
-| `outside-time-changed` | 注記 | 外につながる実行を `--time-policy free` で動かし、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、つながっている相手は動いていた（実行に 1 つ。最初のそういうコマンドについて。[外につながる実行の時間](#外につながる実行の時間--time-policy)） |
+| `connect-failed` | エラー | シミュレーションが始まる前に、`--connect` のブリッジが動き出せなかったので、シミュレーションを始めなかった。ファイルの participant を起動する前の失敗なら、それらも起動しなかった（[バスを外につなぐ](simulation-connect.md)） |
+| `connect-lost` | エラー | 実行中に `--connect` のブリッジが終わったので、シミュレーションを中断した。または、シミュレーションが終わったときに、もう終わっていた。または、リンクやバスが 30 秒落ちていた（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
+| `outside-time-changed` | 注記 | 外につながる実行を `--time-policy free` で動かし、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、つながっている相手は動いていた（実行に 1 つ。最初のそういうコマンドについて。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)） |
 | `unsynchronized-time-changed` | 注記 | 実時間で動く participant（ステップがない）のいる実行で、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、その participant は動いていた（実行に 1 つ。最初のそういうコマンドについて） |
-| `connect-nothing-received` | 注意 | `--connect` のある実行で、ネットワークのブリッジが実機のバスへフレームを送ったのに、そこの機器から 1 つも来なかった（そういうネットワークごとに 1 つ。[外のバスとやりとりしたフレームの数](#外のバスとやりとりしたフレームの数)） |
-| `outside-link-down`、`outside-bus-off` | 警告 | シミュレーションの実行中に、つないだネットワークのリンクやバスが落ち、ブリッジは動き続けた。回数と合計の時間（[リンクとバスの状態](#リンクとバスの状態)） |
+| `connect-nothing-received` | 注意 | `--connect` のある実行で、ネットワークのブリッジが実機のバスへフレームを送ったのに、そこの機器から 1 つも来なかった（そういうネットワークごとに 1 つ。[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)） |
+| `outside-link-down`、`outside-bus-off` | 警告 | シミュレーションの実行中に、つないだネットワークのリンクやバスが落ち、ブリッジは動き続けた。回数と合計の時間（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
 | `outside-bus-errors`、`outside-frames-dropped`、`outside-loop-suspected` | 警告 | つないだネットワークのブリッジが error passive になった、フレームを失った（1 つでも）、MAC アドレスのループを止めた（同じ節） |
-| `outside-device-shared` | 警告（`--strict` が止めた、または始めなかったときは誤り） | つないだネットワークのデバイスを、この実行の外の vehicle-sil のブリッジも使っていた。プロセス ID と、最初に見つけた時刻（[別の実行も使っているデバイス](#別の実行も使っているデバイス)） |
+| `outside-device-shared` | 警告（`--strict` が止めた、または始めなかったときは誤り） | つないだネットワークのデバイスを、この実行の外の vehicle-sil のブリッジも使っていた。プロセス ID と、最初に見つけた時刻（[別の実行も使っているデバイス](simulation-connect.md#別の実行も使っているデバイス)） |
 | `connect-target-shared` | 警告 | 実行の 2 つのネットワークの `--connect` の値は違うが、ブリッジが同じデバイスを報告した（チェックが見つけられない場合の、チェックと同じ所見。同じ節） |
 | `exit-code` | エラー（`required: false` は警告） | participant の終了コードが 0 でない、またはシグナルで終わった（上のどれでもないとき） |
 | `did-not-end` | エラー | 必須の participant が、シミュレーションの終わりから `stop_timeout_ms` たっても動いていた |
@@ -1110,7 +799,7 @@ passed: 0 errors, 1 warning, 1 note
 | `code` | 補足 |
 |---|---|
 | `connection-not-closed` | 待った時間を書きます。結果はそろっています。 |
-| `connect-failed`、`connect-lost` | ネットワーク、先、ブリッジがどう終わったかと、ブリッジが理由を書いた行を書きます（[バスを外につなぐ](#バスを外につなぐ--connect)）。ブリッジについては、`start`、`ended-before-start`、`not-joined`、`participant-failed`、`exit-code` の代わりに出ます。`connect-failed` は、各ネットワークのつなげる先を出す `vehicle_sil_launch connections` を挙げます。 |
+| `connect-failed`、`connect-lost` | ネットワーク、先、ブリッジがどう終わったかと、ブリッジが理由を書いた行を書きます（[バスを外につなぐ](simulation-connect.md)）。ブリッジについては、`start`、`ended-before-start`、`not-joined`、`participant-failed`、`exit-code` の代わりに出ます。`connect-failed` は、各ネットワークのつなげる先を出す `vehicle_sil_launch connections` を挙げます。 |
 | `timeout` | manual の必須の participant がいる実行では、始まらなかったときにも出ます（待っていたものを書きます）。 |
 | `control-link-no-hello` | hello が来なかったのか、返事が来なかったのかは、メッセージに書きます（[接続の状態](#接続の状態state)）。 |
 | `control-link-dropped` | 受け付けなかった hello、読めなかったメッセージ、知っている ECU やその変数に合わなかったメッセージの数を書きます。 |
@@ -1121,7 +810,7 @@ passed: 0 errors, 1 warning, 1 note
 | `before-start` | 処理は、`run` を関数として呼ぶ側が渡すものです（内部用）。 |
 | `behind-real-time` | 遅れたタイムステップの数、最大の遅れ、ずれの合計、全体の実際の速度、止まったまま終わったならそのときの遅れを書きます。外につながっていて実時間を保つ実行では、つながっている相手は待たないので、遅れた分だけ相手とずれたことも書きます。 |
 | `coarse-time-step` | ECU のステップが最大で何 ms 遅れてまとまって動くかと、`time_step_ms` に書く値を書きます。 |
-| `timeline-write` | ファイルの中身は途中までなので使いません。シナリオの結果は変わりませんが、この指摘で実行は失敗です（終了コード 1）。空きを作るか、別のファイルを指定して、もう一度実行します（[シナリオの実行を時間の軸で記録する](#シナリオの実行を時間の軸で記録する--timeline)）。 |
+| `timeline-write` | ファイルの中身は途中までなので使いません。シナリオの結果は変わりませんが、この指摘で実行は失敗です（終了コード 1）。空きを作るか、別のファイルを指定して、もう一度実行します（[シナリオの実行を時間の軸で記録する](timeline.md)）。 |
 | `timeline-limit` | 捨てた点の数を書きます。終わりの側の点は全部あります。どの系列のどの時刻かは、ファイルの `limits.dropped` にあります。全部の点が要るなら、シナリオを短くします。 |
 
 `connection-not-closed` は、どの設定でも起きないはずなので、`vehicle_sil_launch` か SIL Kit の不具合です。結果と `run` の出力を添えて報告してください。
@@ -1233,7 +922,7 @@ passed: 0 errors, 1 warning, 1 note
 | `"interrupted"` | 止める要求（Ctrl+C、`stop` コマンドなど）で止めた（どの種類かは `end`） |
 | `"not_started"` | 始まらなかった |
 
-`--scenario` を付けた実行で、`"ended"` がどちらの意味かを見分けるには、`scenario.status` を見ます。`"passed"` か `"failed"` なら、シナリオが終わって止めた実行です（`after_scenario: "pause"` で引き継いだ後は、`scenario.status` はすでに `"passed"` になっているため、後から participant が終了させたときは `"passed"`、停止コマンドで止めたときは `incomplete`（終了コード 5）ではなく `"stopped"`（終了コード 0）になります）。飛ばした手順があれば、`scenario.skipped_steps` にその数があります（`status` は `"passed"` のまま）。飛ばした手順の `at_ms` は null です。`--timeline` を付けた実行では、最上位の `timeline` に時間の軸のファイルの名前（引数のとおり）があります。付けなければ `null` です（[シナリオの実行を時間の軸で記録する](#シナリオの実行を時間の軸で記録する--timeline)）。
+`--scenario` を付けた実行で、`"ended"` がどちらの意味かを見分けるには、`scenario.status` を見ます。`"passed"` か `"failed"` なら、シナリオが終わって止めた実行です（`after_scenario: "pause"` で引き継いだ後は、`scenario.status` はすでに `"passed"` になっているため、後から participant が終了させたときは `"passed"`、停止コマンドで止めたときは `incomplete`（終了コード 5）ではなく `"stopped"`（終了コード 0）になります）。飛ばした手順があれば、`scenario.skipped_steps` にその数があります（`status` は `"passed"` のまま）。飛ばした手順の `at_ms` は null です。`--timeline` を付けた実行では、最上位の `timeline` に時間の軸のファイルの名前（引数のとおり）があります。付けなければ `null` です（[シナリオの実行を時間の軸で記録する](timeline.md)）。
 
 `participants[]` のキー:
 
@@ -1253,7 +942,7 @@ passed: 0 errors, 1 warning, 1 note
 
 シミュレーションが待つのは、`required` と `enabled` がどちらも `true` のものです。`manual` は [participant を自分で起動する](simulation-config.md#participant-を自分で起動するmanual--manual)にあります。
 
-`outside[]` のキー（[バスを外につなぐ](#バスを外につなぐ--connect)）:
+`outside[]` のキー（[バスを外につなぐ](simulation-connect.md)）:
 
 | キー | 値 |
 |---|---|
@@ -1261,7 +950,7 @@ passed: 0 errors, 1 warning, 1 note
 | `target` | つないだ先（`--connect` に渡したとおり） |
 | `participant` | `participants[]` でのブリッジの名前（`bridge.<network>`） |
 | `to_outside` | ブリッジがバスへ送ったフレームの数（どちらも `silkit_to_ext`）。ブリッジの統計の行を 1 つも読めなければ `null` |
-| `from_outside` | バスの機器から来たフレームの数（どちらも `ext_from_devices`）。`null` は `to_outside` と同じ（[外のバスとやりとりしたフレームの数](#外のバスとやりとりしたフレームの数)） |
+| `from_outside` | バスの機器から来たフレームの数（どちらも `ext_from_devices`）。`null` は `to_outside` と同じ（[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)） |
 | `counts` | ブリッジの最後の統計の行の `key=N` のすべて。キーはブリッジのまま（オブジェクト。行を 1 つも読めなければ `{}`） |
 
 `participants[].control_link` のキー（[ECU の変数との接続](#ecu-の変数との接続control_link)）:
@@ -1467,365 +1156,11 @@ passed: 0 errors, 1 warning, 1 note
 
 ## シナリオの実行を時間の軸で記録する（`--timeline`）
 
-`run` に `--timeline <file>` を付けると、シナリオ実行（`--scenario`）または `--record`（要求ファイル・`serve` `intent` の `"record"` を含む）を 1 つ以上指定した手動実行、もしくは `--record-events` / `"record_events"` や `--record-can` / `"record_can"` を有効にした手動実行で仮想時刻に沿って記録した値（および有効時は仮想時刻付きの構造化 ECU イベントや CAN フレーム）を、1 つの JSON のファイルに書きます。グラフにする道具や、2 つの実行を比べる道具が読むためのファイルです。`vehicle_sil_launch version --json` の `features` に `timeline` があればシナリオのタイムライン、`manual-timeline` があれば手動実行のタイムライン、`record-events` があれば仮想時刻付き ECU イベント記録、`record-can` があれば仮想時刻付き CAN フレーム記録が使えます。
+`--timeline <file>`、手動記録（`--record`、`--record-events`、`--record-can`）、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）の詳細は [timeline.md](timeline.md) に移動しました。
 
-```sh
-vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
-```
-
-- ファイルは実行の後に書き、標準エラーに `[vehicle_sil_launch] timeline: <file>` の 1 行を出します（`serve [--once]` では `log` のイベント）。`run --json` と `serve [--once]` の結果では、`--scenario` の有無にかかわらず最上位の `timeline` にファイルの名前（引数のとおり、`--timeline` がなければ `null`）が入ります。**`--timeline` を付けない実行の出力は、ほかに何も変わりません。**
-- ファイルは、何かを起動する前に開きます（ディレクトリがなければ作ります）。開けなければエラー `setup`（終了コード 3）で、何も起動しません。実行の後に書けなかったとき（ディスクがいっぱい、など）は、エラー `timeline-write` です。シナリオの結果（`scenario.status`）は変わりませんが、エラーの指摘なので、シナリオが通っていても実行は失敗です（終了コード 1）。
-- 上限で点・ECU イベント・CAN フレームを捨てたとき（または仮想時刻のない CAN フレームを破棄したとき）は、`timeline:` の行に捨てた件数を足し、注記 `timeline-limit` を出します（下の「上限」。終了コードは変わりません）。
-- 実行が通っても、失敗しても、途中で終わっても書きます。照合のエラーで何も起動しなかったときは書きません。
-- `--scenario`、`--record`、`--record-events`、`--record-can` のどれもない `run` に `--timeline` を付けると、引数のエラーです（`check` と `test` には付けられません）。手動実行が既定ですべての信号を記録することはありません。記録対象の participant の `--describe` に `sample-every-step` があるときは、ランチャーがベストエフォートで `--sample-every-step` を有効にします（非対応でもエラーや警告は出しません）。
-- 逆に、`run` の CLI で `--timeline` を付けずに `--record`、`--record-after-fail-ms`、`--record-events`（または `--record-events=true`）、`--record-can`（または `--record-can=true`）を指定すると、記録指定が黙って捨てられないよう使い方の誤り（終了コード 4）になります（`--record-events=false` と `--record-can=false` は該当しません）。有効な記録設定が `--request` ファイルだけから来ており `--timeline` が省略された場合は、`run` を続行して注記 `request-record-unused` を出します（`--strict` でも失敗にならず、`vehicle_sil_launch check` では出力されません）。
-- 形は `schema/timeline.schema.json`（JSON Schema）にあります。改行はどの OS でも LF です。
-
-| オプション | タイムライン JSON に記録されるもの | 必要になる場面 |
-|---|---|---|
-| `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` と `sampled`） | 標準のシナリオのグラフ表示、合否調査、シナリオで使う変数の推移確認 |
-| `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`、`recorded: true`）を追加 | シナリオが読み書きしない ECU 変数を記録したいとき、または `--scenario` なしの手動実行で変数を記録したいとき |
-| `--record-events` | `events[]` を追加: 仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
-| `--record-can` | `can_frames[]` を追加: 設定されたすべての `can` ネットワークの仮想時刻付き CAN フレーム（受動的な受信専用 SIL Kit オブザーバーで記録） | J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: no J1939 counters` のとき） |
-
-### 時間の軸のファイルを見る
-
-時間の軸のページは、時間の軸のファイルを図にします。ブラウザの GUI から始めたシナリオの実行なら、「シナリオ」のカードのリンク「時間の軸」で開きます。GUI サーバーが実行の時間の軸を記録し、ページを GUI と同じ言語で配ります（[gui.md](gui.md#シナリオの実行の時間の軸) の「シナリオの実行の時間の軸」）。
-
-`--timeline` で自分で書いたファイルには、vehicle-sil のリポジトリの `build/gui-timeline/timeline.html`（`npm --prefix gui/web run bundle:timeline` または `npm --prefix gui/web run build` で生成）、またはビルド済みの道具の圧縮ファイルの `python/vehicle_sil_gui/timeline/timeline.html` を使います。ブラウザで開き（ローカルのファイルとして開いてかまいません。隣に `vehicle-sil-timeline.js` と `page.js` が要ります）、時間の軸のファイルをページに落とすか、**Open a file**（日本語では **ファイルを開く**。ボタンなので、キーボードでも押せます）で選びます。ページはファイルをブラウザの中で読み、どこにも送りません。
-
-- シナリオが失敗していれば、ページは失敗の所を開きます。失敗した手順とその時刻、ランチャーの文、成り立たなかった条件とそのとき見た値、書き込みの失敗なら、その時刻の書き込みのうち ECU に入ったもの、入らなかったもの、入ったかどうかを言う結果がないもの（不明）を出します。
-- 図には、手順の段と、変数ごとの段があります。入力（送った値と、条件が読む入力なら見た値）、その後にほかの変数です。帯は、条件が許す値の範囲です（緑は成り立った、赤は成り立たなかった、灰はその条件では決まらなかった手順）。送った値のうち、ECU に入らなかったものは赤の破線、入ったかどうか不明なものはオレンジの点線で描き、どちらも変数がとった値としては描きません。図の上をドラッグすると拡大し、ダブルクリックで実行の全体に戻ります。
-- 図の下の表に、同じ手順、入力の線、指摘があります。
-- ページは英語か日本語です。アドレスの `?lang=en` か `?lang=ja`、なければブラウザの言語、それもなければ英語です。ファイルとランチャーの名前、値、文は、そのまま出します。
-- Web サーバーから配ったページは、`?src=` でファイルのアドレスも受け取ります。同じサーバーのものだけです（`timeline.html?src=runs/throttle_step.timeline.json`）。
-- ページが読むのは、形の版 2 のファイルです。ほかの版（版 1 を含む）のファイルは、描かずに、表示できないと言います。知らないキーは無視し、知らない値と、変数の型に合わない値は、描かずに段の下に名前を出します。表示できないファイルを開くと、ページは何も出さない状態に戻ります（前のファイルの図を、そのファイルのものと取り違えないため）。表示しているファイルの名前は、上の欄に出ます。
-
-### ファイルの形
-
-時刻は全部、仮想時刻のミリ秒です（小数になりえます）。変数は、どこでも `"<participant>.<名前>"` の文字列で指します。
-
-| キー | 値 |
-|---|---|
-| `vehicle_sil_timeline` | この形式のバージョン（今は 2） |
-| `vehicle_sil` | vehicle-sil のバージョン |
-| `file`、`variant`、`params` | 設定ファイル（引数のとおり）、機種（なければ `null`）、シナリオのパラメーターと効いた値（`check --json` の `scenario.params` と同じ形） |
-| `time_step_ms` | controller のタイムステップ（`run --json` の `timing.time_step_ms` と同じ） |
-| `scenario` | `file`、`name`、省略可能な `case`、`status`、`over_at_ms`、`end_ms`（`run --json` と同じ）。手動実行（`--scenario` なしの `--record`、`--record-events` または `--record-can`）では `null` |
-| `recorded_to_ms` | シナリオ実行・手動実行のいずれでも常に最上位に出力される、記録したタイムラインの右端の仮想時刻（何も記録されなかったときは `null`。下の「記録の終わり」） |
-| `variables[]` | シナリオが使う変数（最初に出た順）と、続けて `--record` / `"record"` で追加指定された変数。`name`、`participant`、`type`、`causality`、`unit`、`min`、`max`、`items`（enum）、`ecu_step_ms`（その ECU のステップ幅）、`written`（シナリオが書く）、`watched`（条件が読む）、省略可能な `recorded`（`--record` / `"record"` で指定されたときだけ `true`、それ以外は省略） |
-| `steps[]` | 手順。`run --json` の `scenario.steps[]` と同じキー（省略可能な `file`、`name`、`call_stack` を含む）に、`lines`、`watch`、`failed` を足したもの |
-| `series[]` | 値の列（下） |
-| `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
-| `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
-| `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレーム（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
-| `findings[]` | 照合と実行の指摘のうち、`code` が `scenario-` で始まるもの（`run --json` と同じ形）。ECU の値が約束より遅れて届いたことを言う指摘 `control-link-late-values` は、`severity` と `code` だけで、ほかのキーは `null`（この指摘のある実行は、記録が実行ごとに違いえます）。実時間の速さの指摘（`behind-real-time`）など、ほかの指摘は入りません |
-| `limits` | 点の数の上限、捨てた点、および（有効なとき）ECU イベントや CAN フレームの上限と破棄記録（下の「上限」） |
-
-読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
-
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
-
-手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
-
-手順の `watch` は、その手順が見る条件です（条件のない手順では `null`）。
-
-| `mode` | 手順 | 見るもの | `to_ms` |
-|---|---|---|---|
-| `at` | その時点の `expect` | `from_ms` の時刻の値 | `null` |
-| `always` | `hold_for_ms` つきの `expect` | `from_ms` の値と、`to_ms` までの全部のサンプル | 手順の時刻 + `hold_for_ms` |
-| `once` | `within_ms` つきの `expect`、`wait_until` | `from_ms` の値と、その後のサンプル。成り立った時刻は手順の `at_ms` | 待つ上限 |
-| `during` | `ramp` と `wave` の横の `expect` | 時刻が `from_ms` から `to_ms` までのサンプルだけ | 終わりの値が ECU に入るステップ（手順の `end_ms` より後のことがある。[scenario.md](scenario.md) の「動かしている間ずっと確認する」） |
-
-- `watch.conditions[]` は変数ごとで、`variable` と `compare[]`（`op` は `eq`、`ne`、`ge`、`le`、`gt`、`lt`、`near`。`value`（変数間比較のときは `value: null` と `"variable": "<participant>.<名前>"`）。`near` には `tolerance`。ほかの `op` では `tolerance` は `null`）です。
-- シナリオが届かなかった手順（`not_run`）の `from_ms` と `to_ms` は `null` です。
-
-失敗した手順の `failed` は、失敗の中身を数で持ちます（ほかの手順では `null`。人向けの文は `message`）。
-
-```json
-"failed": {
-  "at_ms": 1340,
-  "code": "scenario-failed",
-  "conditions": [
-    {
-      "condition": 0,
-      "value": 3050,
-      "sample_ms": 1340
-    }
-  ],
-  "writes": [],
-  "write": null
-}
-```
-
-- `conditions[]` は、成り立たなかった条件の全部です。`condition` は `watch.conditions[]` の添字（0 から）、`value` と `sample_ms` は、そのときの値と、その値のサンプルの時刻です。値がまだなかった条件、非有限値だった条件、`during` の区間にサンプルが 1 つもなかった条件では、どちらも `null` です。その条件の変数間比較が失敗したときは、`compared` に右辺の変数（`{ "variable", "value", "sample_ms" }`。右辺のサンプルが未着・非有限・`during` 区間内で未着のときは `value` と `sample_ms` が `null`）を並べます。
-- `writes[]` と `write` は、失敗した書き込みです（下）。書き込みの失敗でない手順では、`writes[]` は空で、`write` は `null` です。
-
-書き込みで失敗した手順では、`writes[]` に、シナリオがその時刻に一緒に送った書き込みが全部入ります。次の例では、1 つの `set` が participant `Body` の 2 つの変数を書き、2 つ目を ECU の setter が断りました。
-
-```json
-"failed": {
-  "at_ms": 20,
-  "code": "scenario-write",
-  "conditions": [],
-  "writes": [
-    {
-      "variable": "Body.mode",
-      "at_ms": 20,
-      "value": 2,
-      "point": 0,
-      "applied": true
-    },
-    {
-      "variable": "Body.level",
-      "at_ms": 20,
-      "value": 13,
-      "point": 1,
-      "applied": false
-    }
-  ],
-  "write": 1
-}
-```
-
-- `writes[]` は、失敗した要求の書き込みを、送った順に並べたものです。`set` ならその変数の全部（participant をまたいで全部）、`ramp` と `wave` なら 1 つ、`dither` ならその時刻に `dither` が出した書き込みです。書き込みの失敗でなければ空です。
-- 動きのない間に `dither` が出す書き込みは、手順のものではありません。同じ時刻・同じ participant の分は、1 つの `set` の変数と同じように、まとめて ECU に届きます。そのため、`applied` の決まりも同じで、断られた入力より前の入力は、もう書き込まれています。
-- `applied` は、その書き込みが ECU に入ったかどうかです。
-
-  | `applied` | 意味 |
-  |---|---|
-  | `true` | ECU に入りました。手順は失敗しましたが、値は ECU に入っています。 |
-  | `false` | ECU に入っていません。ECU かそのエージェントが断った、同じ `set` の中で断られた書き込みより後ろにある、送っていない、のどれかです。 |
-  | `null` | わかりません。結果が来なかったか、ECU の結果からはどの書き込みが入ったかがわかりません。 |
-
-  ECU は、1 つの `set` の書き込みを順に適用し、setter が断った書き込みで止まります。そのため、断られた書き込みより前のものはもう入っていて（`true`）、断られたものとその後ろは入っていません（`false`）。ECU のエージェントが受け取った時点で断ったとき（名前、型、範囲の誤り）は、その `set` のその participant への書き込みは、どれも入っていません。最初のステップの後に `set` がパラメータを書くときも同じで、ECU はその participant への書き込みをまとめて断ります。
-- `point` は、その変数の `written` の系列の `points` の添字（0 から）で、その点がこの書き込みです。何も送っていなければ `null` です。`applied` が `false` か `null` の点は、その系列の `not_applied_from` か、それより後ろにあります。
-- `write` は、失敗の原因になった書き込みの、`writes[]` の添字（0 から）です。ECU かそのエージェントが断るときに指した書き込み（名前ではなく、その participant への書き込みの中での位置で指します）か、断った participant への書き込みが 1 つだけならその書き込みです。原因が 1 つに決まらないとき（participant がいくつもの書き込みを、どれとも指さずにまとめて断った、結果が来なかった）と、書き込みの失敗でない手順では `null` です。
-- 何も送る前に失敗した手順（変数に書けない、`ramp` や `wave` に始まりの値がない）では、`writes[]` はその 1 つの書き込みで、`point` は `null`、`applied` は `false` です。値を計算する前なら、`value` も `null` です。
-
-### 値の列（`series[]`）
-
-```json
-{
-  "variable": "Engine.engine.throttle",
-  "source": "written",
-  "encoding": "all",
-  "columns": ["at_ms", "value"],
-  "samples": null,
-  "first_ms": null,
-  "last_ms": null,
-  "not_applied_from": null,
-  "points": [
-    [0, 50],
-    [500, 50],
-    [510, 47.5]
-  ]
-}
-```
-
-| `source` | 中身 | `encoding` |
-|---|---|---|
-| `written` | シナリオが送った書き込みの全部。点は `[時刻, 値]` で、時刻は、その書き込みが効く時刻。**送った値で、ECU に入ったとは限りません**（下の `not_applied_from`） | `all` |
-| `sampled` | 実行中に観測されたサンプルの値。条件が読む変数と、`--record` / `"record"` で指定された変数に入る | `changes`: 値が変わったサンプルだけが点になる。`samples`（見たサンプルの数）、`first_ms`、`last_ms`（最初と最後のサンプルの時刻）を別に持つ。`written` の系列では、この 3 つは `null` |
-
-- `columns` は、点の列の名前で、`["at_ms", "value"]` です。**シナリオが `dither` を置く入力の `written` の系列は 3 列**で、`["at_ms", "value", "base"]` です。3 列目の `base`（基準）は、揺れを足して型に丸める前の値で、`set` の値か、`ramp` や `wave` のその時刻の値です（[scenario.md](scenario.md) の「細かい揺れを重ねる」）。3 列になるのは、シナリオの文面がその入力に揺れを置くとき（`inputs` の宣言か、その機種で実行する、波形を書いた手順 `dither`）で、揺れを置く前の点も、外した後の点も、全部の点が 3 列です。実行がその手順まで進んだかどうかにはよりません（列の数は controller のタイムステップで変わりません）。読む側は、`columns` の名前で列を取ります。
-
-  ```json
-  {
-    "variable": "Engine.engine.throttle",
-    "source": "written",
-    "encoding": "all",
-    "columns": ["at_ms", "value", "base"],
-    "samples": null,
-    "first_ms": null,
-    "last_ms": null,
-    "not_applied_from": null,
-    "points": [
-      [0, 50, 50],
-      [10, 52, 50],
-      [20, 50, 50]
-    ]
-  }
-  ```
-
-- 記録するのは、シナリオが使う変数と、`--record`（または要求ファイル・`serve` `intent` の `"record"`）で追加指定された変数だけです。シナリオが書く変数に `written` の系列、条件が読む変数または `--record` で指定された変数に `sampled` の系列があります（両方の変数には 2 つ）。`--record` で追加した変数は、シナリオの判定結果やサンプリング警告には影響しません。順は `variables[]` の順で、1 つの変数では `written` が先です。
-- 点は 1 行に 1 つです。時刻は戻りません。同じ時刻の点が続くことがあり（`ramp` の終わりと次の `set`）、順は送った順です。
-- 値は、bool が `true` と `false`、enum が項目の値（名前は `variables[].items`）、数にならない real が `null` です。
-- サンプルは「ステップの終わりの値、時刻はステップの始まり」です（[scenario.md](scenario.md) の「値の見え方」）。`sampled` の値は、点から次の点まで（最後の点は `last_ms` まで）続くものとして読みます。
-- `changes` の「変わった」は、書いた文字が違うことです（`0` と `-0` は別、`null` が続けば同じ）。
-- `written` の系列の `not_applied_from` が `null` でなければ、その添字（0 から）の点から後ろは、送ったが、ECU に入ったことがわかっていません。値が変わったように描かないでください。次の 2 つです。
-  - 失敗した手順の書き込みのうち、`applied` が `false` か `null` のものの点（`failed.writes[]` のその要素の `point`）と、その後ろ。エージェントがすぐ断ったときも、ECU がステップで断ったときも付きます。同じ `set`（または同じ時刻の `dither` の書き込み）の中で ECU に入った書き込み（`applied: true`）には付きません。
-  - 時刻が `scenario.over_at_ms` より後の点（どの ECU もその時刻まで進まなかった）。
-- 失敗した実行と途中で終わった実行では、`not_applied_from` より前の点にも、入ったことをシナリオが確認する前に実行が終わったものがありえます（結果を見る前の書き込み。時刻が `over_at_ms` と同じ点は、ECU がその時刻のステップを動かしたかどうかが実行ごとに違います）。通った実行では、全部の点が入っています。例外は 1 つで、最後の手順と同じ時刻の `dither` の書き込みは、結果がまだ来ていないことがあります（最後の手順が通った時点で、シナリオが終わるためです）。
-
-### 入力の線（`lines[]`）
-
-シナリオが書く変数には、変数ごとに 1 本の線があります。手順は、時刻が来ると、自分のすることを線に置きます。`set` は値を、`ramp` と `wave` は動きを置きます。`lines[]` は、置いたもののうち、書き込みを 1 つでも送ったものを、置いた順に並べたものです（時刻の順。同じ時刻では手順の順、1 つの手順の中では書いた順）。
-
-```json
-{
-  "variable": "Engine.engine.throttle",
-  "kind": "ramp",
-  "line": 9,
-  "step": 2,
-  "from_ms": 500,
-  "to_ms": 1500,
-  "base": 50,
-  "base_source": "line",
-  "shape": {
-    "type": "ramp",
-    "to": 80,
-    "over_ms": 1000
-  },
-  "text": "Engine.engine.throttle to 80 over 1000 ms"
-}
-```
-
-| キー | 値 |
-|---|---|
-| `variable` | 変数 |
-| `kind`、`file`、`line`、`step` | 置いた手順の種類（`set`、`ramp`、`wave`。`dither` は下）、省略可能な元ファイル（元のシナリオと同じファイルなら省略）、そのファイルの行、手順の `index` |
-| `from_ms`、`to_ms` | 手順の時刻と、動きの終わり（文面のとおり: `from_ms` + 長さ）。`set` は同じ値。実行が先に終わったとき、点があるのは `recorded_to_ms` まで |
-| `base` | `set` は書いた値。`ramp` と `wave` は、始まりの値、または振れの中心（[scenario.md](scenario.md) の `from` と `around`）。書き方は系列の点と同じ（手順が書いた数は、そのまま）。値を自分で持つ形（`low` と `high` の `square`、0 ms から始まる `points` など）では `null` |
-| `base_source` | `base` の出どころ（下の表）。`base` が `null` なら `null` |
-| `shape` | `ramp` と `wave` の形: `type`（`ramp`、または波形の名前）と、手順に書いたキーと値（パラメーターを当てた後）。`set` は `null` |
-| `text` | 人向けの 1 行（手順の `text` の、この変数の分） |
-
-| `base_source` | `base` の出どころ |
-|---|---|
-| `written` | 手順に書いた値（`set` の値、`from`、`around`、bool の「もう一方の値」） |
-| `line` | 線の値: その時刻にシナリオがその変数を置いていた値（前の `set` の値、前の動きの終わりの値。整数には丸めた値） |
-| `sample` | シナリオがまだ書いていない変数の、その時点でいちばん新しいサンプル。**どのサンプルになるかは controller のタイムステップによります**（下の「記録の終わり」）。この値に戻って終わる動きの後ろの、`line` の `base` も同じです |
-
-- `shape` にあるのは、手順に書いたキーだけです（省いたキーの既定の値は [scenario.md](scenario.md) の波形の表）。`from` と `around` は `shape` に入れず、`base` にします。`wave` には `for_ms` も入ります（`for_ms` を書く波形）。`shape` は、線を表示するためのものです。値は系列にあるので、`shape` から数え直しません。
-- `base` の意味は `shape.type` で読みます: `ramp`、`lag`、`chatter` は始まりの値、`sine` などの中心のある波形は振れの中心、`pulse` は終わると戻る値です。
-- **`dither` の線**（`kind` が `dither`）は、入力に重ねた揺れです。`inputs` の宣言と、手順 `dither` が置いたものが、それぞれ 1 本です。
-
-  | キー | `dither` の線での値 |
-  |---|---|
-  | `line`、`step` | 手順 `dither` の行と `index`。`inputs` の宣言は、その入力の行と `null` |
-  | `from_ms` | その揺れが乗った最初の書き込みの時刻（基準のない入力に置いた揺れは、最初の `set`、`ramp`、`wave` から） |
-  | `to_ms` | `null`（文面に終わりがない）。**同じ変数の次の `dither` の線の `from_ms` が、この揺れの終わり**です |
-  | `base`、`base_source` | `null` |
-  | `shape` | 揺れの波形。`none`（外す）は `null` |
-
-  並ぶ位置は、その時刻に手順が置いた線の後ろで、最初の書き込みを送った順です。手順 `dither` の `lines` は、その手順が置いた揺れの線の位置です。1 度も書き込みに乗らなかった揺れ（基準のないまま終わった入力、書き込みの前に次の手順が替えた揺れ）は、線になりません。
-- `points` の `shape` は、点の数（`points`）と `interpolate` です。CSV ファイルから読んだ点では、`file`、`value`、`time`、`time_unit` も、書いたとおりに入ります（列の名前だけ。点の値は系列にあります）。
-- 入るのは、`from_ms` が `recorded_to_ms` 以前で、**書き込みを 1 つでも送った線だけ**です（ファイルは起きたことの記録です）。線の最初の書き込みより前にシナリオが失敗したとき、その線は入らず、手順の `lines` にも入りません。例: 1 つの手順がいくつもの変数を動かし、その 1 つの始まりの値が見つからないときの、その変数と、後ろに書いた変数。断られた書き込みは送ったものなので、その線は入ります（系列の点と同じ）。同じタイムステップで、ECU の Agent がすぐに断った書き込みの後に送った書き込みの線も入ります（ランチャーは、タイムステップの書き込みを送ってから Agent の答えを見ます）。例: 同じ時刻の前の手順の `set` がそう断られた後ろの `ramp`。ランチャー自身が送れなかった書き込み（制御リンクがないなど）の後ろは送りません。
-- シナリオが始まらなかった実行では、`lines` は空です。
-
-### 記録の終わり（`recorded_to_ms`）
-
-最上位の `recorded_to_ms` は、シナリオ実行・手動実行のいずれでも、記録の右端の仮想時刻です。系列には、これ以前の点だけが入ります。`lines[]` も、これ以前に置いて、書き込みを送った線だけです。
-
-| シナリオ | `recorded_to_ms` |
-|---|---|
-| 失敗した（`failed`） | 失敗した手順の `at_ms`（すべての手順が通った後に揺れの書き込みが失敗したときはその時刻、`stop_at_ms` で終わった実行では、止まった時刻）。`--record-after-fail-ms <ms>`（または `record_after_fail_ms`）があるときは、通常の判定失敗または待ち時間切れの検知時刻（`over_at_ms`）以降は新たな手順・書き込み・動き・揺れを一切発行せずに、受動的な記録を `at_ms + <ms>` まで延ばします（途中で利用者停止、`stop_at_ms`、`--timeout-ms`、またはテール中の participant 失敗で終わった場合は実際に止まった時刻まで） |
-| 通った（`passed`） | 手順の `at_ms` のうち、いちばん後のもの（`end_ms` があるときは `min(end_ms, now)` まで延びます。`after_scenario: "pause"` では引き継ぎ時点で記録を閉じ、引き継ぎ後の手動操作は記録しません） |
-| 途中で終わった（`incomplete`） | 最後のコントローラー時刻までに観測したサンプルと送信した書き込みのうち、最も遅い時刻（どちらもなければ 0）。書き込みが断られた後で participant の失敗が実行の結果になったときは、その書き込みの時刻（`failed` はどの手順でも `null` ですが、`not_applied_from` は `null` ではありません） |
-| シナリオが始まらなかった（`not_run`。シミュレーションは始まったのにシナリオを始められなかったときは `incomplete`） | `null`（系列は空） |
-| 手動実行（`scenario` が `null`） | `stop_at_ms` に達したときは `stop_at_ms`、それ以外は観測した最後のサンプル・ECU イベント・CAN フレームの時刻（何も記録されなかった、またはシミュレーションが始まらなかったときは `null`） |
-
-- controller はタイムステップごとにしかサンプルを見ないので、シナリオが終わったとわかる時刻（`over_at_ms`）は、ふつう `recorded_to_ms` より後です。その間のサンプルと書き込みは、ファイルに入れません。`over_at_ms` が `recorded_to_ms` 以前になるのは 2 つの場合だけです。1 つはエージェントがすぐ断った書き込みで失敗した実行（`over_at_ms` は断られた時点のタイムステップ、`recorded_to_ms` はその書き込みの時刻）、もう 1 つは `--record-after-fail-ms` を付けた実行（`over_at_ms` は失敗検知時のタイムステップのまま、`recorded_to_ms` が受動的な失敗後テールまで延びます）です。失敗後テールの記録は `--timeline` が有効なときの通常の判定失敗・待ち時間切れ（`scenario-failed` / `scenario-timeout`）にだけ適用され、書き込み失敗（`scenario-write`）、利用不可変数、成功、失敗前の中断ではテールに入りません。失敗検知時刻（`over_at_ms`）以降は新たな手順・書き込み・動き・揺れを発行しませんが、`time_step_ms >= ecu_step_ms` の構成で検知前に `(at_ms, over_at_ms]` 向けに先読み送信済みだった書き込みは ECU に適用済みの場合があり、その場合はタイムラインにそのまま残ります。
-- **同じ実行からは、同じファイルができます。** 入っているのは仮想時刻で決まるものだけです（実時間、プロセス ID、遅れの数は入りません）。速さ（`--speed`）を変えても同じです。対象は、通った実行と、サンプルか待ち時間で失敗した実行です。ECU 自身が実時間や乱数で動くなら、値の列も変わります。
-- 通った実行と、サンプルか待ち時間で失敗した実行では、`over_at_ms` と `time_step_ms` を除いて、controller のタイムステップ（`time_step_ms`）を変えても同じファイルです。ただし、次のものはタイムステップによります（シナリオの結果がタイムステップによる所と同じです。[scenario.md](scenario.md) の「時刻」と「結果」）。
-  - 成り立った待つ手順（`wait_until`、`within_ms` つきの `expect`）の `end_ms` と、その後ろの手順の時刻。
-  - ある手順が失敗した実行での、ほかの手順（失敗した手順より後ろの手順と、進行中だった手順）の `status`（`passed`、`unfinished`、`not_run` のどれにもなりえます）と、`start_ms`、`at_ms`、`end_ms`。失敗がわかる前に controller がどこまで先を送り、どこまで結果を見たかが、タイムステップで決まるためです。このとき、**`at_ms` が `recorded_to_ms` より後の `passed` の手順がありえます。その手順の書き込みの点は、系列にありません**（系列と `recorded_to_ms` は、タイムステップによりません）。
-  - 書き込みが適用されずに終わった実行の全部。`dither` が動きのない間に出す書き込み（手順のものでない書き込み）が断られたときは、失敗する手順（その時点でまだ決まっていない最初の手順）もタイムステップによります。その書き込みが、最後の手順が決まるタイムステップより後に送る分なら、タイムステップによっては送らずに通ります（[scenario.md](scenario.md) の「手順が失敗したとき」）。
-  - シナリオがまだ書いていない変数を、`from` や `around` を省いた `ramp` や `wave` で動かすときの、始まりの値（`lines[]` の `base_source` が `sample` の線の `base`）と、その動きの値。その動きが始まりの値に戻って終わるとき（`around` を省いた `sine` など、中心に戻る波形と、`pulse`）は、後ろに続く、`from` や `around` を省いた動きの `base`（`base_source` は `line`）も、同じサンプルから来るので同じように変わります。controller は、時刻 T の書き込みを、T より前の自分のタイムステップで送ります。始まりの値は、その時までに見たいちばん新しいサンプルなので、タイムステップが粗いと古いサンプルになり、1 つも見る前（T が controller の最初のタイムステップの長さ以下。タイムステップが 30 ms なら、30 ms までの時刻）なら、手順は `scenario-write`（始まりの値がない）で失敗します。タイムステップによらない結果にするには、`from` か `around` を書くか、先に `set` します。
-- `incomplete` の実行と、`stop_at_ms` で終わった実行は、どこまで見たかが実時間で決まることがあるので、同じファイルになるとは限りません。
-
-### 仮想時刻付き ECU イベント（`events[]`）
-
-`--timeline` と一緒に `--record-events`（または要求ファイル・`serve` `intent` の `"record_events": true`）を指定すると、接続中のすべての制御エージェントが `Ecu::log()` / `control::Agent::log()` で発した構造化 ECU イベント（組み込みの J1939 アドレス獲得や `ecu.connected` の切断・再接続イベントを含み、`--record` に変数が含まれない participant の分も対象）をタイムラインへ記録します。`record_events` が `false`（既定）のときは、`events` と `limits.events_*` のキーを完全に省略し、既存のタイムラインファイルとバイト単位で同一にします。
-
-```json
-{
-  "at_ms": 300,
-  "participant": "Engine",
-  "level": "info",
-  "text": "disconnected from its buses (ecu.connected false): what it sends does not leave, what the buses carry does not reach it"
-}
-```
-
-| キー | 値 |
-|---|---|
-| `at_ms` | ECU の `control::Agent` がステップスレッド上で付与した仮想時刻（ms。終了時に `recorded_to_ms` で切り詰めます） |
-| `participant` | イベントを発した participant の名前 |
-| `level` | 重大度の文字列（`"info"`、`"warning"`、`"error"`） |
-| `text` | イベント本文 |
-
-- **仮想時刻に根拠のあるイベントだけ:** ここに記録されるのは、時刻同期された制御リンク経由で運ばれる構造化 `control::Event`（`Ecu::log()` / `control::Agent::log()`）だけです。子プロセスの生の `stdout`/`stderr` パイプは実時間のみ（`--log-dir` や `serve` の `log` イベント）であり、仮想時刻軸には**決して**配置しません。
-- イベントは `(at_ms, participant, 発行順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。
-
-### 仮想時刻付き CAN フレーム（`can_frames[]`）
-
-`--timeline` と一緒に `--record-can`（または要求ファイル・`serve` `intent` の `"record_can": true`）を指定すると、ランチャーは `SimulationController` 上に各 `can` ネットワーク向けの受動的な受信専用 SIL Kit CAN コントローラー（`vehicle_sil_can_tap_<network>`）を接続します。受動オブザーバーは `SetBaudRate()` も `SendFrame()` も一切呼ばないため、`CanBusSimulator` のビットレート競合検知やバス調停タイミングには一切影響しません。`record_can` が `false`（既定）のときは受動 CAN コントローラーを作らず、`can_frames` と `limits.can_*` を完全に省略して既存のタイムラインファイルとバイト単位で同一にします。
-
-```json
-{
-  "at_ms": 260,
-  "network": "J1939_CAN",
-  "id": 217056256,
-  "extended": true,
-  "dlc": 8,
-  "data": "FFFFFF201EFFFFFF"
-}
-```
-
-| キー | 値 |
-|---|---|
-| `at_ms` | SIL Kit の `CanFrameEvent::timestamp` の仮想時刻（ms。時刻同期 participant では直接 SIL Kit CAN の送信ステップ時刻または `CanBusSimulator` の調停完了時刻 `tx.end`、`t >= 0` 以降の非同期送信元では SIL Kit が付与したコントローラーの現在ステップ時刻。終了時に `recorded_to_ms` で切り詰めます） |
-| `network` | `networks:` で定義された CAN ネットワーク名 |
-| `id` | 整数の CAN 調停 ID（`extended` が `false` なら 11 ビット `0..2047`、`true` なら 29 ビット `0..536870911`） |
-| `extended` | 29 ビット拡張 ID（`IDE`）なら `true`、11 ビット標準 ID なら `false` |
-| `dlc` | CAN の Data Length Code（`0..15`） |
-| `data` | ペイロードを大文字 16 進数文字列にしたもの（空または RTR では `""`） |
-| `rtr` | 省略可能: Remote Transmission Request フレームのときだけ `true`、それ以外は省略 |
-| `fd` | 省略可能: CAN FD フレームのときだけ `true`、それ以外は省略 |
-
-- **仮想時刻の根拠と混在実行での挙動:** 根拠のある仮想時刻（直接 SIL Kit CAN での送信ステップ時刻、または `CanBusSimulator` の調停完了時刻 `tx.end`）がそのまま得られるのは、時刻同期された仮想時間 participant のフレームです。`event.timestamp < 0` で届くフレーム（たとえば `SimulationController` の初回ステップ前に届いた非同期送信元からのフレーム）には仮想時刻を捏造せず、破棄してネットワークごとに `limits.can_dropped[].untimed_dropped` で数えます。一方、仮想時刻が動き始めた後（`t >= 0`）は、SIL Kit の時刻同期された受信側（`SimulationController`）が `AddFrameHandler` を呼ぶ前に非同期・実時間の送信元（混在実行の外部ブリッジなど）からのフレームへコントローラーの現在ステップ時刻を付与します（`docs/internals/can.md` と同じ仕様です）。`--record-can` は混在実行の挙動を変えず、ステップ 0 以降にそれらのフレームを区別することはできません。
-- **順序と打ち切り境界:** フレームは `(at_ms, network, 到着順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。厳密な `< p` ゲートによる決定的な打ち切りはシナリオ実行（`end_ms` や、引き継ぎ時点で記録を止める `after_scenario: "pause"` を含む）に適用されます。手動の `--stop-at-ms` 実行では `stop_at_ms` 以下を包含的に記録するため、`t == stop_at_ms` に並行出力されたフレームの収録はベストエフォートになります（`--record` や `--record-events` と同じです）。`CanBusSimulator` を使わない場合、異なる ECU がまったく同じ仮想時刻に送信したフレーム同士は IPC の到着順が実行ごとに変わりえます。`CanBusSimulator` を使うと調停により時刻が直列化され決定的になります。
-
-### 上限
-
-系列の点・ECU イベント・CAN フレームが多すぎるときは、**古い側を捨て、新しい側を残します**（失敗のある終わりの側は、必ず全部残ります）。
-
-- 系列の上限は、系列ごとに 100,000 点、全部の系列を合わせて 1,000,000 点です（残る点の数の上限です）。数えるのは、`sampled` の点と、`written` のうち `ramp` と `wave` の点です。`set` の点は数えず、捨てません。
-- 点の全体の上限を超えたときは、点の多い系列から順に、同じ数になるまで古い側を捨てます。
-- `limits` に、上限（`points_per_series`、`points_total`）と、点を捨てた系列（`dropped[]`）があります。捨てていなければ `dropped` は空です。`sampled` の `samples` と `first_ms` は、捨てた点の分も含みます。
-
-  | `dropped[]` のキー | 値 |
-  |---|---|
-  | `variable`、`source` | どの系列か |
-  | `dropped` | 捨てた点の数 |
-  | `dropped_from_ms` | 捨てた点のうち、いちばん古いものの時刻 |
-  | `dropped_before_ms` | 捨てる対象の点（`sampled` は全部、`written` は `ramp` と `wave` の点）のうち、残ったいちばん古いものの時刻 |
-
-- **`dropped_from_ms` から `dropped_before_ms` の手前までは、値が欠けています。** 描く道具は、この区間をまたいで点をつながないでください。`written` の系列では、`set` の点がこの区間の中や前に残ります（その時刻に送った値としては正しい）が、その点から `dropped_before_ms` までの間の `ramp` と `wave` の値はありません。
-- `--record-events` / `"record_events"` が有効なとき、`limits` には `events_per_participant`（2,000）、`events_total`（5,000）、`events_dropped[]`（破棄がなければ空）も入ります。イベントの全体上限を超えたときは、保持件数の多い participant から古いイベントを捨てます。
-
-  | `events_dropped[]` のキー | 値 |
-  |---|---|
-  | `participant` | イベントを捨てた participant |
-  | `dropped` | タイムライン記録側の上限で古い側から捨てたイベント数 |
-  | `dropped_from_ms` | 捨てたイベントのうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
-  | `dropped_before_ms` | その participant で残ったイベントのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
-  | `agent_dropped` | ランチャーへ届く前に ECU の `control::Agent` 内で捨てられたイベント数（トランスポートが報告する場合。SIL Kit wire v2 では現在 `0` を報告します） |
-
-- `--record-can` / `"record_can"` が有効なとき、`limits` には `can_frames_per_network`（10,000）、`can_frames_total`（20,000）、`can_dropped[]`（上限破棄も時刻なし破棄もなければ空）も入ります。CAN フレームの全体上限を超えたときは、保持件数の多いネットワークから古いフレームを捨てます。
-
-  | `can_dropped[]` のキー | 値 |
-  |---|---|
-  | `network` | フレームを捨てた CAN ネットワーク |
-  | `dropped` | タイムライン記録側の上限で古い側から捨てたフレーム数 |
-  | `dropped_from_ms` | 捨てたフレームのうち最も古い仮想時刻（`dropped` が 0 のときは `null`） |
-  | `dropped_before_ms` | そのネットワークで残ったフレームのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
-  | `untimed_dropped` | SIL Kit が `event.timestamp < 0` で渡したため破棄した時刻なしフレーム数（仮想時刻を捏造しません） |
-
-- CAN フレームの上限は変えられません。長い手動の実行（CAN を記録してブラウザの GUI から始めた実行も、同じ上限です）では、新しいフレームだけが残ります。1 秒に 500 フレームが流れるネットワークなら残るのは最後の約 20 秒で、ほかのネットワークと 20,000 フレームを分け合うと、さらに短くなります。各ネットワークの実行全体のフレーム数は、結果の送受信の表にあります（[ネットワークの送受信](#ネットワークの送受信traffic)）。あるできごとの前後のフレームを残すには、そのできごとの少し後で実行を終えるか（記録は実行とともに終わります）、そのできごとの少し後で終わるシナリオにします（`--record-after-fail-ms` で、失敗の後も記録を続けられます）。ネットワークごとに残ったフレームがどこから始まるかは、`limits.can_dropped[].dropped_before_ms` でわかります。
-
-- 点だけを捨てた実行では、標準エラーの行が `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)` になります。ECU イベントや CAN フレームも（またはそれらだけ）捨てたとき、あるいは時刻なし CAN フレームを破棄したときは標準エラーの行に対応する `limits.*_dropped` と件数も示し、結果に注記 `timeline-limit` が入ります。ファイルを開かなくても、欠けたことがわかります。
+- シナリオや手動実行をタイムラインに記録する（`--timeline`、`--record`、`--record-events`、`--record-can`） → [timeline.md](timeline.md)
+- ブラウザで時間の軸のファイルを見る → [時間の軸のファイルを見る](timeline.md#時間の軸のファイルを見る)
+- JSON 形式（`series[]`、`lines[]`、`recorded_to_ms`、`events[]`、`can_frames[]`）と上限 → [ファイルの形](timeline.md#ファイルの形)、[上限](timeline.md#上限)
 
 ## Control Hub トランスポートのメトリクスを記録する（`--control-metrics`）
 
@@ -2058,7 +1393,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - 機種のない設定ファイルでは、`variant` の列がありません。
 - 名前付きケースを持つ組が 1 つでもあるときは、`scenario` の後ろに `case` 列が表示されます（ケースなしの行は `-`）。
 
-実行中、`test` は起動する participant を名前だけ（`starting Engine`）で知らせ、`run` が出す長い起動コマンドは出しません。全文が要るときは、下の `run` コマンドで見ます。右の列は 80 文字で切られ、末尾に `...` が付きます。表の下に、失敗した組ごとに、その組だけを実行し直すコマンド（`to see a failed run in full, ...`）が出ます（多いときは 10 組まで。残りは `and N more failed runs` で知らせます）。表でエラーが切られたとき、または複数の組が失敗したときは、コマンドの前の行に、その組（`<variant> <scenario> <case>`）とエラーの全文が出ます。コマンドには、`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。PowerShell も `'...'` をそのままの文字列として扱うので、コマンドはほぼそのまま貼れます。例外は 2 つです。値の中の `'`（`'\''` と表示されます）は `''` と書きます。引用符なしで表示された値のうち、`,` を含むものと `@` で始まるものは `'...'` で囲みます（PowerShell が配列やスプラットとして読むためです）。
+実行中、`test` は起動する participant を名前だけ（`starting Engine`）で知らせ、`run` が出す長い起動コマンドは出しません。全文が要るときは、下の `run` コマンドで見ます。右の列は 80 文字で切られ、末尾に `...` が付きます。表の下に、失敗した組ごとに、その組だけを実行し直すコマンド（`to see a failed run in full, ...`）が出ます（多いときは 10 組まで。残りは `and N more failed runs` で知らせます）。表でエラーが切られたとき、または複数の組が失敗したときは、コマンドの前の行に、その組（`<variant> <scenario> <case>`）とエラーの全文が出ます。コマンドには、`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。設定ファイル名が `-` で始まるときは末尾の `--` の後ろに置き、`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）に貼れるように `'...'` で囲みます。Windows のコマンドプロンプトでは `'` が引用にならないので、`"..."` に書き換えます。PowerShell も `'...'` をそのままの文字列として扱うので、コマンドはほぼそのまま貼れます。例外は 2 つです。値の中の `'`（`'\''` と表示されます）は `''` と書きます。引用符なしで表示された値のうち、`,` を含むものと `@` で始まるものは `'...'` で囲みます（PowerShell が配列やスプラットとして読むためです）。
 
 最後の行は、`passed`、`FAILED`、`interrupted` のどれかと、組の数です。`interrupted` と `not run` の数は、あるときだけ書きます。
 
@@ -2232,6 +1567,8 @@ vehicle_sil_launch run sim.yaml --json --request bench.json --scenario scn.yaml 
 ## 関連するドキュメント
 
 - 設定ファイルの書き方と引数の一覧 → [simulation-config.md](simulation-config.md)
+- バスを外につなぐ（`--connect`、`connections`） → [simulation-connect.md](simulation-connect.md)
+- タイムライン記録（`--timeline`、`--record`、`--record-events`、`--record-can`）と形式 → [timeline.md](timeline.md)
 - 照合と、照合の指摘 → [simulation-check.md](simulation-check.md)
 - `serve [--once]` のイベントと、標準入力のコマンド → [simulation-events.md](simulation-events.md)
 - シナリオの書き方 → [scenario.md](scenario.md)

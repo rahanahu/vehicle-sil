@@ -609,7 +609,7 @@ to see a failed run in full, run it alone: vehicle_sil_launch run simulation.var
 FAILED: 8 runs, 6 passed, 1 failed, 1 skipped
 ```
 
-When a run fails, the remaining runs still run. The command on the `to see a failed run in full` line reruns only the failed run, as `test` ran it (`--speed max`: as fast as possible). If the file has an enabled `role: bridge` participant, `test` runs at speed 1 and the command has no `--speed max` (see [Time of a run that is connected outside](../simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)).
+When a run fails, the remaining runs still run. The command on the `to see a failed run in full` line reruns only the failed run, as `test` ran it (`--speed max`: as fast as possible). If the file has an enabled `role: bridge` participant, `test` runs at speed 1 and the command has no `--speed max` (see [Time of a run that is connected outside](../simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 | Goal | How |
 |---|---|
@@ -685,7 +685,7 @@ Pass `--timeline <file>` to record a virtual-time JSON trace for the timeline vi
 | `--record-events` | Adds `events[]`: virtual-timestamped `Ecu::log()` / `control::Agent::log()` events (including J1939 address-claim and `ecu.connected` events) | Correlating ECU log messages on virtual time |
 | `--record-can` | Adds `can_frames[]`: virtual-timestamped CAN frames across all `can` networks | Inspecting J1939 or raw CAN bus frames |
 
-For the full schema, limits, and manual-run usage, see "[Recording a scenario run on a timeline (`--timeline`)](../simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)" in `simulation-run.md`.
+For the full schema, limits, and manual-run usage, see [timeline.md](../timeline.md).
 
 | To find | See |
 |---|---|

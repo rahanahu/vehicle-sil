@@ -294,7 +294,7 @@ The answer (`{"instance": "...", "run_id": "..."}`) only says that the server re
 
 ## Connect a network outside (optional)
 
-A `can` or `ethernet` network of your configuration file can be connected to a real bus through the launcher's bridge (see "Connecting a bus outside (`--connect`)" in [simulation-run.md](../simulation-run.md#connecting-a-bus-outside---connect)). Two parts do it:
+A `can` or `ethernet` network of your configuration file can be connected to a real bus through the launcher's bridge (see [simulation-connect.md](../simulation-connect.md)). Two parts do it:
 
 ```html
 <label>ETH_EXT <vsil-connect network="ETH_EXT"></vsil-connect></label>

@@ -206,7 +206,7 @@ Unlike every other event, `state` is not history. Only the latest one matters: w
 | `allowed` | For each operation, whether the run accepts it now (see below) |
 | `outside` | One element for each network connected to a real bus (`--connect`), in the order of the bridges; an empty array without `--connect` (see below) |
 
-`outside[]` (see "The state of the link and the bus" in [simulation-run.md](simulation-run.md#the-state-of-the-link-and-the-bus)):
+`outside[]` (see "The state of the link and the bus" in [simulation-connect.md](simulation-connect.md#the-state-of-the-link-and-the-bus)):
 
 | Key | Value |
 |---|---|
@@ -314,7 +314,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 | `scenario-busy` | `run_scenario` sent while another dynamic scenario is already running (nothing is queued) |
 | `scenario-check-failed` | `run_scenario` failed scenario reading, validation (errors, or warnings when `--strict` / `strict: true` is set, including parameter writes or unsupported `samples`), or the virtual-time overflow check at the aligned start time |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
-| `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |
 | `missing-argument` | A client's `run_until` without a time (on stdin it is `invalid-argument`) |
 | `not-a-time-command` | The name is not a time command |
@@ -380,7 +380,7 @@ The first line is `hello` and the last line is `result`. Nothing is written afte
 | `participant` with `disabled` | Right after `check` and before `starting`, in configuration file order |
 | `control_server` | Once only, after `phase` `starting` and before `registry` |
 | `participant` with `manual` | Where `started` would be, in configuration file order |
-| `participant` of a bridge of `--connect` (`bridge.<network>`) | Its `started` and `joined` come before the `started` of any participant of the file (see "Connecting a bus outside" in [simulation-run.md](simulation-run.md#connecting-a-bus-outside---connect)) |
+| `participant` of a bridge of `--connect` (`bridge.<network>`) | Its `started` and `joined` come before the `started` of any participant of the file (see "Connecting a bus outside" in [simulation-connect.md](simulation-connect.md)) |
 | `log` of a participant | After that participant's `started` |
 | `outside` | After the `started` of that network's bridge, and before `result` (see [Counts of a connected network (`outside`)](#counts-of-a-connected-network-outside)) |
 | `participant` with `joined` | Only for participants that join through the SIL Kit lifecycle |
@@ -473,7 +473,7 @@ The `--log-dir` files get the original bytes, before replacement. They contain e
 
 ### Counts of a connected network (`outside`)
 
-With `--connect`, `run` reads the counts of each bridge from its statistics lines (see "Counting the frames to and from the bus" in [simulation-run.md](simulation-run.md#counting-the-frames-to-and-from-the-bus)) and writes them as `outside` events.
+With `--connect`, `run` reads the counts of each bridge from its statistics lines (see "Counting the frames to and from the bus" in [simulation-connect.md](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) and writes them as `outside` events.
 
 | Key | Value |
 |---|---|
@@ -811,17 +811,17 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `scenario-wave` | The scenario step `wave` (see "Waveforms (`wave`)" in [scenario.md](scenario.md#waveforms-wave)) |
 | `scenario-motion-expect` | An `expect` beside a scenario's `ramp` or `wave` (see "Checking values during a ramp or wave" in [scenario.md](scenario.md#checking-values-during-a-ramp-or-wave)) |
 | `scenario-points-file` | The `points` of a scenario's `wave` read from a CSV file (`points: { file, value, time, time_unit }`, see "Reading points from a CSV file" in [scenario.md](scenario.md#reading-points-from-a-csv-file)) |
-| `timeline` | `run --scenario --timeline <file>`, a file that records the scenario run on a timeline (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)) |
-| `timeline-lines` | `lines[]` in the `--timeline` file (the line of each input: the values and motions that steps placed, and the start value of each motion with where it came from), and `writes[]` of the steps (see the same section of [simulation-run.md](simulation-run.md#input-lines-lines)) |
+| `timeline` | `run --scenario --timeline <file>`, a file that records the scenario run on a timeline (see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md)) |
+| `timeline-lines` | `lines[]` in the `--timeline` file (the line of each input: the values and motions that steps placed, and the start value of each motion with where it came from), and `writes[]` of the steps (see the same section of [timeline.md](timeline.md#input-lines-lines)) |
 | `scenario-inputs` | The top-level `inputs` of a scenario (a `dither` overlaid on an input) and the `dither` step (see "Overlaying a dither (`dither`)" in [scenario.md](scenario.md#overlaying-a-dither-dither)) |
 | `network-names` | `network_names` in the configuration file (see "Matching network names (`network_names`)" in [simulation-config.md](simulation-config.md#matching-network-names-network_names)) |
 | `run-traffic` | `traffic` in the run result: the J1939 traffic on each network and `delivered` (see "Network traffic (`traffic:`)" in [simulation-run.md](simulation-run.md#network-traffic-traffic)) |
 | `j1939-nodes` | `j1939_nodes` in the configuration file (see "Matching J1939 addresses and NAMEs (`j1939_nodes`)" in [simulation-config.md](simulation-config.md#matching-j1939-addresses-and-names-j1939_nodes)) |
-| `connect` | `--connect` of `check` and `run`: connecting a network to a real bus through its bridge (see "Connecting a bus outside (`--connect`)" in [simulation-run.md](simulation-run.md#connecting-a-bus-outside---connect)) |
-| `connections` | `vehicle_sil_launch connections`: where each network can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-run.md](simulation-run.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)) |
-| `connect-counts` | The frames that a connected network sent to the real bus and got from a device there (see "Counting the frames to and from the bus" in [simulation-run.md](simulation-run.md#counting-the-frames-to-and-from-the-bus)) |
+| `connect` | `--connect` of `check` and `run`: connecting a network to a real bus through its bridge (see "Connecting a bus outside (`--connect`)" in [simulation-connect.md](simulation-connect.md)) |
+| `connections` | `vehicle_sil_launch connections`: where each network can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-connect.md](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)) |
+| `connect-counts` | The frames that a connected network sent to the real bus and got from a device there (see "Counting the frames to and from the bus" in [simulation-connect.md](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
 | `state` | The event `state`: where the run stands and what it accepts now (see [The `state` event](#the-state-event)) |
-| `time-policy` | `--time-policy` of `check`, `run` and `test`: a run that is connected outside the simulation keeps real time unless `free` is chosen (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `time-policy` | `--time-policy` of `check`, `run` and `test`: a run that is connected outside the simulation keeps real time unless `free` is chosen (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `stdin-run-until` | `run_until` on stdin (see [Stdin commands](#stdin-commands-run---stdin-commands)) |
 | `request` | `--request <file>` of `check` and `run`: what to run, from a request file (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)) |
 | `scenario-samples` | The top-level key `samples` of a scenario, and a sample of every ECU step for the ECUs whose values a scenario reads (see "How often the ECUs send their values" in [scenario.md](scenario.md#how-often-the-ecus-send-their-values-samples)) |
