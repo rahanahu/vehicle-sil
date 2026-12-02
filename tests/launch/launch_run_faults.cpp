@@ -724,7 +724,13 @@ void scenario_acceptance(const Options& o)
             const std::int64_t id = i64_val(t, find_key(t, item, "id"));
             if (ext)
             {
-                view += "engine_frame=" + ryml::emitrs_json<std::string>(t, item) + "\n";
+                // StandardPeer's untagged frames share CAN bus arbitration with Engine and can shift an
+                // Engine frame's sub-ms at_ms by one frame transmission time when they coincide; compare
+                // Engine's deterministic frame identity and payload sequence here (the tagged 2-ECU bench
+                // below verifies full byte-for-byte timeline.json identity including exact at_ms).
+                const ryml::id_type dataNode = find_key(t, item, "data");
+                view += "engine_frame=" + std::to_string(id) + ":" +
+                        (dataNode != ryml::NONE ? ryml::emitrs_json<std::string>(t, dataNode) : std::string{}) + "\n";
             }
             else if (id == 0x200)
             {
