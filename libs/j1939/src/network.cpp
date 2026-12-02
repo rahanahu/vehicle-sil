@@ -740,9 +740,11 @@ void Network::on_port_event(const can::PortEvent& event)
     {
     case can::PortEvent::Kind::TransmitCompleted:
         ++statistics_.frames_transmitted;
+        transport_->on_port_event(event);
         break;
     case can::PortEvent::Kind::TransmitFailed:
         ++statistics_.transmit_failures;
+        transport_->on_port_event(event);
         break;
     case can::PortEvent::Kind::ReceiveOverflow:
         ++statistics_.port_overflow_events;
@@ -756,6 +758,7 @@ void Network::on_port_event(const can::PortEvent& event)
         ++statistics_.error_frames;
         break;
     case can::PortEvent::Kind::EventOverflow:
+        transport_->on_port_event(event);
         break;
     }
     if (observed())
@@ -807,6 +810,7 @@ void Network::process()
             throw std::logic_error("vehicle_sil::j1939::Network: process() is only allowed once, after begin()");
         }
         phase_ = Phase::Processing;
+        transport_->process_port_events();
         // Local loopback after the external frames: for equal times and the same source address,
         // external frames come first.
         for (auto& looped : loopback_)
@@ -1226,9 +1230,10 @@ void Network::flush(can::Port& port)
     });
 }
 
-can::SendResult Network::send_frame(const can::Frame& frame, std::int32_t sender, can::Port& port)
+can::SendResult Network::send_frame(const can::Frame& frame, std::int32_t sender, can::Port& port, std::uint64_t token)
 {
-    const can::SendResult result = port.send(can::TimedFrame{*now_, frame});
+    const can::SendResult result =
+        token != 0 ? port.send(can::TimedFrame{*now_, frame}, token) : port.send(can::TimedFrame{*now_, frame});
     if (observed())
     {
         Event e;
@@ -1300,7 +1305,8 @@ bool Network::flush_queue(Queue& queue, can::Port& port, std::size_t limit, std:
             queue.pop();
             continue;
         }
-        const can::SendResult result = send_frame(out.frame, out.sender, port);
+        const std::uint64_t token = out.session != 0 ? transport_->control_token(out.session, out.generation) : 0;
+        const can::SendResult result = send_frame(out.frame, out.sender, port, token);
         if (result == can::SendResult::QueueFull)
         {
             return false;
@@ -1314,9 +1320,9 @@ bool Network::flush_queue(Queue& queue, can::Port& port, std::size_t limit, std:
         }
         if (session != 0)
         {
-            // Timers counted from sending start now (also if the port failed it: the protocol
-            // then times out).
-            transport_->on_control_sent(session, generation);
+            // Timers counted from sending start now (for RTS/CTS also if the port failed it:
+            // the protocol then times out; for BAM a failed send cancels the session).
+            transport_->on_control_sent(session, generation, result);
         }
     }
     return true;

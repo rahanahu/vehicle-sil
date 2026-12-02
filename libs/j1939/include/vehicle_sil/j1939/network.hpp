@@ -75,9 +75,9 @@ enum class TransferResult : std::uint8_t
     AbortedByPeer, ///< The receiver sent a Connection Abort (TransferEnd::reason).
     Aborted,       ///< This node sent a Connection Abort (TransferEnd::reason).
     Cancelled,     ///< Ended without a frame: the node lost or changed its address, the
-                   ///< destination address was claimed by another NAME or given up, or (rare)
-                   ///< the transfer held during the wait after the claim found the control
-                   ///< queue full when the wait ended.
+                   ///< destination address was claimed by another NAME or given up, a broadcast
+                   ///< (BAM) frame failed to transmit, or (rare) the transfer held during the
+                   ///< wait after the claim found the control queue full when the wait ended.
     Lost,          ///< Receive side only (Observer): a broadcast (BAM) missed a packet or timed
                    ///< out; nothing is sent.
 };
@@ -717,7 +717,8 @@ struct NetworkStatistics
     std::uint64_t transport_bam_replaced = 0;      ///< Received broadcasts ended before their last
                                                    ///< packet by the same sender's next announcement.
     std::uint64_t transport_sessions_cancelled = 0; ///< Sessions closed without a frame because an
-                                                    ///< address changed (also queued responses).
+                                                    ///< address changed or a BAM transmit failed
+                                                    ///< (also queued responses).
     std::uint64_t transport_responses_dropped = 0;  ///< Long responses refused (response queue full).
     std::uint64_t transport_stale_dropped = 0;      ///< Queued TP.CM frames (announcement, RTS, CTS) not
                                                     ///< sent because their session ended or was
@@ -810,8 +811,8 @@ public:
     void start(std::optional<SimDuration> step_size) override;
     void begin(SimTime now) override;
     void receive(const can::TimedFrame& frame) override;
-    /// Counts the port's events (NetworkStatistics) and keeps the latest bus state
-    /// (bus_state()); the protocol does not use them.
+    /// Counts the port's events (NetworkStatistics), keeps the latest bus state (bus_state()),
+    /// and records correlated transmit outcomes for active BAM transmit sessions.
     void on_port_event(const can::PortEvent& event) override;
     void process() override;
     void flush(can::Port& port) override;
@@ -970,8 +971,8 @@ private:
     /// full. false if the port was full. `sent`: the frames the port accepted.
     bool flush_queue(Queue& queue, can::Port& port, std::size_t limit, std::size_t& sent);
     /// Hands one frame of a local node to the port: counts it and keeps it for the local
-    /// loopback if accepted.
-    can::SendResult send_frame(const can::Frame& frame, std::int32_t sender, can::Port& port);
+    /// loopback if accepted. Non-zero `token` is passed to the correlated overload of Port::send().
+    can::SendResult send_frame(const can::Frame& frame, std::int32_t sender, can::Port& port, std::uint64_t token = 0);
 
     /// For add_node(): gives `options` (what the code gave) the values of the entry of
     /// node_overrides that is for it and returns the entry's index; nothing without one. Throws

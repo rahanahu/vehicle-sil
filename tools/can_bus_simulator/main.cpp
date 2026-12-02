@@ -80,7 +80,8 @@ void print_usage(std::FILE* to)
     std::fputs(
         "usage: vehicle_sil_can_bus_simulator [--version] [--help] [--name <participantName>]\n"
         "           [--connect-uri <silkitUri>] [--log <level>] [--participant-configuration <configuration>]\n"
-        "           [--default-bitrate <bit/s>] [--transmit-queue <frames>] [--start-timeout-ms <ms>] <configuration>\n"
+        "           [--default-bitrate <bit/s>] [--transmit-queue <frames>] [--start-timeout-ms <ms>]\n"
+        "           [--fault <net>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>]... <configuration>\n"
         "  -v, --version                   print the version and exit\n"
         "  -h, --help                      print this help and exit\n"
         "  -n, --name <name>               participant name (default: NetworkSimulator)\n"
@@ -95,6 +96,8 @@ void print_usage(std::FILE* to)
         "  --default-bitrate <bit/s>       bit rate of a network until a controller sets one (default: 500000)\n"
         "  --transmit-queue <frames>       frames each controller can have waiting for the bus (default: 64)\n"
         "  --start-timeout-ms <ms>         how long to wait for the simulation to start (default: 86400000)\n"
+        "  --fault <spec>                  suppress CAN delivery in [from_ms, until_ms) (repeatable):\n"
+        "                                  <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>\n"
         "exit codes: 0 simulation shut down normally, 1 error during the simulation, 3 setup failure, 4 usage\n",
         to);
 }
@@ -109,6 +112,7 @@ struct Options
     std::uint32_t default_bitrate = 500'000;
     std::size_t transmit_queue = 64;
     std::chrono::milliseconds start_timeout{std::chrono::hours(24)};
+    std::vector<can::CanFaultRule> faults;
     bool help = false;
     bool version = false;
 };
@@ -123,6 +127,79 @@ std::uint64_t parse_number(std::string_view option, std::string_view text, std::
                               " (got '" + std::string(text) + "')");
     }
     return value;
+}
+
+can::CanFaultRule parse_fault_rule(std::string_view spec)
+{
+    // Format: <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>
+    std::vector<std::string_view> parts;
+    std::size_t pos = 0;
+    while (true)
+    {
+        const std::size_t next = spec.find(':', pos);
+        if (next == std::string_view::npos)
+        {
+            parts.push_back(spec.substr(pos));
+            break;
+        }
+        parts.push_back(spec.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    if (parts.size() != 5)
+    {
+        throw cli::UsageError(
+            "--fault expects <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms> (got '" +
+            std::string(spec) + "')");
+    }
+    can::CanFaultRule rule;
+    rule.network = std::string(parts[0]);
+    if (rule.network.empty())
+    {
+        throw cli::UsageError("--fault network must not be empty (got '" + std::string(spec) + "')");
+    }
+    const std::size_t slash = parts[1].find('/');
+    if (slash == std::string_view::npos)
+    {
+        rule.participant = std::string(parts[1]);
+    }
+    else
+    {
+        rule.participant = std::string(parts[1].substr(0, slash));
+        rule.controller = std::string(parts[1].substr(slash + 1));
+        if (rule.controller.empty())
+        {
+            throw cli::UsageError("--fault controller after '/' must not be empty (got '" + std::string(spec) + "')");
+        }
+    }
+    if (rule.participant.empty())
+    {
+        throw cli::UsageError("--fault participant must not be empty (got '" + std::string(spec) + "')");
+    }
+    if (parts[2] == "tx")
+    {
+        rule.direction = can::CanFaultDirection::Tx;
+    }
+    else if (parts[2] == "rx")
+    {
+        rule.direction = can::CanFaultDirection::Rx;
+    }
+    else if (parts[2] == "both")
+    {
+        rule.direction = can::CanFaultDirection::Both;
+    }
+    else
+    {
+        throw cli::UsageError("--fault direction must be tx, rx or both (got '" + std::string(parts[2]) + "')");
+    }
+    constexpr auto kMaxFaultMs =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(SimDuration::max()).count());
+    rule.from = SimTime{} + std::chrono::milliseconds(parse_number("--fault from_ms", parts[3], 0, kMaxFaultMs));
+    rule.until = SimTime{} + std::chrono::milliseconds(parse_number("--fault until_ms", parts[4], 0, kMaxFaultMs));
+    if (rule.until <= rule.from)
+    {
+        throw cli::UsageError("--fault requires until_ms > from_ms (got '" + std::string(spec) + "')");
+    }
+    return rule;
 }
 
 /// `arguments`: the command line after the program name, as UTF-8.
@@ -179,6 +256,10 @@ Options parse(const std::vector<std::string>& arguments)
         else if (arg == "--start-timeout-ms")
         {
             options.start_timeout = std::chrono::milliseconds(parse_number(arg, value(), 1, 365ull * 24 * 3600 * 1000));
+        }
+        else if (arg == "--fault")
+        {
+            options.faults.push_back(parse_fault_rule(value()));
         }
         else if (arg.size() > 1 && arg[0] == '-')
         {
@@ -294,6 +375,8 @@ int main(int argc, char** argv)
     std::unique_ptr<ParticipantRuntime> runtime;
     try
     {
+        can::CanBusSimulator::validate_fault_rules(networks, options.faults);
+
         ParticipantRuntimeOptions runtimeOptions;
         runtimeOptions.participant_name = options.name;
         runtimeOptions.registry_uri = options.uri;
@@ -307,6 +390,7 @@ int main(int argc, char** argv)
         can::CanBusSimulatorOptions simulatorOptions;
         simulatorOptions.default_bitrate = options.default_bitrate;
         simulatorOptions.transmit_queue_capacity = options.transmit_queue;
+        simulatorOptions.faults = options.faults;
         simulator = std::make_unique<can::CanBusSimulator>(runtime->participant(), networks, simulatorOptions,
                                                            [](can::CanBusSimulator::LogLevel level, std::string_view message) {
                                                                log(level == can::CanBusSimulator::LogLevel::Info ? Level::Info : Level::Warn,
@@ -347,6 +431,7 @@ int main(int argc, char** argv)
     }
     const std::string error = runtime->step_error();
     runtime->stop("vehicle_sil_can_bus_simulator finished");
+    static_cast<void>(simulator->report_unmatched_faults());
 
     for (const auto& network : networks)
     {
@@ -355,7 +440,9 @@ int main(int argc, char** argv)
                              " transmissions=" + std::to_string(s.transmissions) + " untagged=" + std::to_string(s.untagged_requests) +
                              " rejected=" + std::to_string(s.rejected_requests) + " queue_full=" + std::to_string(s.transmit_queue_full) +
                              " inbox_overflows=" + std::to_string(s.inbox_overflows) +
-                             " bitrate_conflicts=" + std::to_string(s.bitrate_conflicts));
+                             " bitrate_conflicts=" + std::to_string(s.bitrate_conflicts) +
+                             " fault_tx_canceled=" + std::to_string(s.fault_tx_canceled) +
+                             " fault_rx_suppressed=" + std::to_string(s.fault_rx_suppressed));
     }
     if (!error.empty())
     {

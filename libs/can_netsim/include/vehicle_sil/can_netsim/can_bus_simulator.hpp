@@ -21,6 +21,39 @@ class IParticipant;
 
 namespace vehicle_sil::can {
 
+/// Direction of a selective CAN communication fault rule.
+enum class CanFaultDirection : std::uint8_t
+{
+    Tx,
+    Rx,
+    Both,
+};
+
+/// Selective communication cutoff on one simulated CAN network over the half-open wire-time
+/// interval [from, until). Suppresses frame delivery while keeping SIL Kit virtual-time
+/// synchronization and controller modes intact (not a CAN error-confinement state change).
+struct CanFaultRule
+{
+    std::string network;      ///< Simulated CAN network name (must be non-empty and simulated).
+    std::string participant;  ///< Target SIL Kit participant name (must be non-empty).
+    std::string controller;   ///< Optional controller name filter (empty matches all controllers of `participant` on `network`).
+    CanFaultDirection direction = CanFaultDirection::Both;
+    SimTime from{};           ///< Inclusive start time T1 (>= SimTime{}).
+    SimTime until{};          ///< Exclusive end time T2 (> from; active iff from <= t < until).
+    bool preserve_tap = true; ///< Keep passive `vehicle_sil_can_tap_*` observers receiving unless `controller` names them explicitly.
+};
+
+/// Metadata resolved by SIL Kit for a simulated CAN controller.
+struct CanSimulatedControllerInfo
+{
+    std::uint64_t descriptor = 0;
+    std::string participant_name;
+    std::string controller_name;
+    std::string network_name;
+    bool metadata_resolved = false;
+    bool discovered_before_step0 = false;
+};
+
 struct CanBusSimulatorOptions
 {
     /// Bit rate of a network until a controller sets one with SetBaudRate() (> 0).
@@ -35,6 +68,8 @@ struct CanBusSimulatorOptions
     /// the simulator's last step is not trusted; the request is handled like one without a send
     /// time.
     SimDuration future_limit{std::chrono::seconds(1)};
+    /// Selective [from, until) wire-time communication fault rules evaluated in step().
+    std::vector<CanFaultRule> faults;
 };
 
 /// What the simulator has done on one network. Counters only grow.
@@ -51,6 +86,8 @@ struct CanBusSimulatorStatistics
     std::uint64_t transmit_queue_full = 0; ///< Requests refused because the controller's queue was full.
     std::uint64_t inbox_overflows = 0;     ///< Requests dropped because the inbox was full.
     std::uint64_t bitrate_conflicts = 0;   ///< SetBaudRate() calls with another rate than the one in use.
+    std::uint64_t fault_tx_canceled = 0;   ///< Requests canceled by an active TX/Both fault rule.
+    std::uint64_t fault_rx_suppressed = 0; ///< Per-receiver RX deliveries suppressed by an active RX/Both fault rule.
 };
 
 /// Simulates CAN networks for a SIL Kit participant with virtual time, in place of SIL Kit's
@@ -123,13 +160,23 @@ public:
     CanBusSimulator(const CanBusSimulator&) = delete;
     CanBusSimulator& operator=(const CanBusSimulator&) = delete;
 
+    /// Validates `faults` against the simulated `networks` (throws std::invalid_argument on
+    /// empty network/participant, unknown network, invalid direction, from < 0, or until <= from).
+    static void validate_fault_rules(const std::vector<std::string>& networks, const std::vector<CanFaultRule>& faults);
+
     /// One step of the simulator at `now` with step size `step` (> 0).
     void step(SimTime now, SimDuration step);
+
+    /// Emits a LogLevel::Warning once for any configured fault rule that matched 0 discovered
+    /// controllers, and returns the total number of 0-match rules across all networks.
+    std::size_t report_unmatched_faults();
 
     /// The networks, in the order given.
     [[nodiscard]] std::vector<std::string> networks() const;
     /// Statistics of `network` (std::invalid_argument if it is not simulated).
     [[nodiscard]] CanBusSimulatorStatistics statistics(std::string_view network) const;
+    /// Discovered controller descriptors and resolved metadata on `network` (std::invalid_argument if not simulated).
+    [[nodiscard]] std::vector<CanSimulatedControllerInfo> controllers(std::string_view network) const;
 
     class Network; // implementation
 

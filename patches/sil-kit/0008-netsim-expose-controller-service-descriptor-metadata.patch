@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rahanahu <rahanahu@gmail.com>
+Date: Wed, 2 Dec 2026 22:57:56 +0900
+Subject: [PATCH] netsim: expose controller service descriptor metadata
+
+Add a read-only, thread-safe lookup on INetworkSimulator and the C API
+to query (participantName, controllerName, networkName) for a
+ControllerDescriptor from NetworkSimulatorInternal without modifying
+the VAsio wire protocol.
+
+Protect _serviceDescriptorByControllerDescriptor with a dedicated mutex
+released before notifying simulated networks, clear outMetadata on
+lookup misses, and use a static SilKitCALL callback in the C++ wrapper
+for Windows SilKitFPTR calling-convention compatibility.
+---
+ .../IntegrationTests/Hourglass/MockCapi.cpp   |  9 ++++
+ .../IntegrationTests/Hourglass/MockCapi.hpp   |  5 ++
+ .../Hourglass/Test_HourglassNetSim.cpp        | 35 ++++++++++++
+ SilKit/include/silkit/capi/NetworkSimulator.h | 12 +++++
+ .../detail/impl/netsim/NetworkSimulator.hpp   | 32 +++++++++++
+ .../experimental/netsim/INetworkSimulator.hpp | 22 ++++++++
+ SilKit/source/capi/CapiNetworkSimulator.cpp   | 25 +++++++++
+ SilKit/source/capi/Test_CapiNetSim.cpp        | 54 +++++++++++++++++++
+ SilKit/source/capi/Test_CapiSymbols.cpp       |  1 +
+ .../netsim/NetworkSimulatorInternal.cpp       | 25 ++++++++-
+ .../netsim/NetworkSimulatorInternal.hpp       |  4 ++
+ 11 files changed, 222 insertions(+), 2 deletions(-)
+
+diff --git a/SilKit/IntegrationTests/Hourglass/MockCapi.cpp b/SilKit/IntegrationTests/Hourglass/MockCapi.cpp
+index ccedbf56..3b4ac4e4 100644
+--- a/SilKit/IntegrationTests/Hourglass/MockCapi.cpp
++++ b/SilKit/IntegrationTests/Hourglass/MockCapi.cpp
+@@ -988,6 +988,15 @@ extern "C"
+         return globalCapi->SilKit_Experimental_NetworkSimulator_Start(networkSimulator);
+     }
+ 
++    SilKit_ReturnCode SilKitCALL SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
++        SilKit_Experimental_NetworkSimulator* networkSimulator,
++        SilKit_Experimental_ControllerDescriptor controllerDescriptor, SilKit_Bool* outFound, void* context,
++        SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback)
++    {
++        return globalCapi->SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
++            networkSimulator, controllerDescriptor, outFound, context, callback);
++    }
++
+     // CanEventProducer
+ 
+     SilKit_ReturnCode SilKitCALL SilKit_Experimental_CanEventProducer_Produce(
+diff --git a/SilKit/IntegrationTests/Hourglass/MockCapi.hpp b/SilKit/IntegrationTests/Hourglass/MockCapi.hpp
+index 1b863ea8..e071f15a 100644
+--- a/SilKit/IntegrationTests/Hourglass/MockCapi.hpp
++++ b/SilKit/IntegrationTests/Hourglass/MockCapi.hpp
+@@ -521,6 +521,11 @@ public:
+     MOCK_METHOD(SilKit_ReturnCode, SilKit_Experimental_NetworkSimulator_Start,
+                 (SilKit_Experimental_NetworkSimulator * networkSimulator));
+ 
++    MOCK_METHOD(SilKit_ReturnCode, SilKit_Experimental_NetworkSimulator_GetControllerMetadata,
++                (SilKit_Experimental_NetworkSimulator * networkSimulator,
++                 SilKit_Experimental_ControllerDescriptor controllerDescriptor, SilKit_Bool* outFound, void* context,
++                 SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback));
++
+     MOCK_METHOD(SilKit_ReturnCode, SilKit_Experimental_NetworkSimulator_SimulateNetwork,
+                 (SilKit_Experimental_NetworkSimulator * networkSimulator, const char* networkName,
+                  SilKit_Experimental_SimulatedNetworkType networkType, void* simulatedNetwork,
+diff --git a/SilKit/IntegrationTests/Hourglass/Test_HourglassNetSim.cpp b/SilKit/IntegrationTests/Hourglass/Test_HourglassNetSim.cpp
+index 2e630c33..716ce0b1 100644
+--- a/SilKit/IntegrationTests/Hourglass/Test_HourglassNetSim.cpp
++++ b/SilKit/IntegrationTests/Hourglass/Test_HourglassNetSim.cpp
+@@ -663,6 +663,41 @@ TEST_F(Test_HourglassNetSim, SilKit_Experimental_NetworkSimulator_Start)
+     netSim.Start();
+ }
+ 
++TEST_F(Test_HourglassNetSim, SilKit_Experimental_NetworkSimulator_GetControllerMetadata)
++{
++    SilKit::DETAIL_SILKIT_DETAIL_NAMESPACE_NAME::Impl::Experimental::NetworkSimulation::NetworkSimulator netSim(
++        nullptr);
++
++    EXPECT_CALL(capi, SilKit_Experimental_NetworkSimulator_GetControllerMetadata(mockNetSim, 7, testing::_, testing::_,
++                                                                                 testing::_))
++        .WillOnce([](SilKit_Experimental_NetworkSimulator*, SilKit_Experimental_ControllerDescriptor,
++                     SilKit_Bool* outFound, void* context,
++                     SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback) {
++            *outFound = SilKit_True;
++            callback(context, "Engine", "CAN1_Ctrl", "CAN1");
++            return SilKit_ReturnCode_SUCCESS;
++        });
++
++    SilKit::Experimental::NetworkSimulation::ControllerMetadata metadata{"staleP", "staleC", "staleN"};
++    EXPECT_TRUE(netSim.GetControllerMetadata(7, metadata));
++    EXPECT_EQ(metadata.participantName, "Engine");
++    EXPECT_EQ(metadata.controllerName, "CAN1_Ctrl");
++    EXPECT_EQ(metadata.networkName, "CAN1");
++
++    EXPECT_CALL(capi, SilKit_Experimental_NetworkSimulator_GetControllerMetadata(mockNetSim, 8, testing::_, testing::_,
++                                                                                 testing::_))
++        .WillOnce([](SilKit_Experimental_NetworkSimulator*, SilKit_Experimental_ControllerDescriptor,
++                     SilKit_Bool* outFound, void*, SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t) {
++            *outFound = SilKit_False;
++            return SilKit_ReturnCode_SUCCESS;
++        });
++
++    EXPECT_FALSE(netSim.GetControllerMetadata(8, metadata));
++    EXPECT_TRUE(metadata.participantName.empty());
++    EXPECT_TRUE(metadata.controllerName.empty());
++    EXPECT_TRUE(metadata.networkName.empty());
++}
++
+ class MockSimulatedCanController : public SilKit::Experimental::NetworkSimulation::Can::ISimulatedCanController
+ {
+ public:
+diff --git a/SilKit/include/silkit/capi/NetworkSimulator.h b/SilKit/include/silkit/capi/NetworkSimulator.h
+index 8c3924bc..38a3ed85 100644
+--- a/SilKit/include/silkit/capi/NetworkSimulator.h
++++ b/SilKit/include/silkit/capi/NetworkSimulator.h
+@@ -284,6 +284,18 @@ SilKit_Experimental_NetworkSimulator_Start(SilKit_Experimental_NetworkSimulator*
+ typedef SilKit_ReturnCode(SilKitFPTR* SilKit_Experimental_NetworkSimulator_Start_t)(
+     SilKit_Experimental_NetworkSimulator* networkSimulator);
+ 
++typedef void(SilKitFPTR* SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t)(
++    void* context, const char* participantName, const char* controllerName, const char* networkName);
++
++SilKitAPI SilKit_ReturnCode SilKitCALL SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
++    SilKit_Experimental_NetworkSimulator* networkSimulator,
++    SilKit_Experimental_ControllerDescriptor controllerDescriptor, SilKit_Bool* outFound, void* context,
++    SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback);
++typedef SilKit_ReturnCode(SilKitFPTR* SilKit_Experimental_NetworkSimulator_GetControllerMetadata_t)(
++    SilKit_Experimental_NetworkSimulator* networkSimulator,
++    SilKit_Experimental_ControllerDescriptor controllerDescriptor, SilKit_Bool* outFound, void* context,
++    SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback);
++
+ SILKIT_END_DECLS
+ 
+ #pragma pack(pop)
+diff --git a/SilKit/include/silkit/detail/impl/netsim/NetworkSimulator.hpp b/SilKit/include/silkit/detail/impl/netsim/NetworkSimulator.hpp
+index 7f7ddf46..4d27cc20 100644
+--- a/SilKit/include/silkit/detail/impl/netsim/NetworkSimulator.hpp
++++ b/SilKit/include/silkit/detail/impl/netsim/NetworkSimulator.hpp
+@@ -318,7 +318,13 @@ public:
+ 
+     inline void Start() override;
+ 
++    inline auto GetControllerMetadata(
++        SilKit::Experimental::NetworkSimulation::ControllerDescriptor controllerDescriptor,
++        SilKit::Experimental::NetworkSimulation::ControllerMetadata& outMetadata) const -> bool override;
++
+ private:
++    inline static void SilKitCALL ControllerMetadataCallback(void* context, const char* participantName,
++                                                             const char* controllerName, const char* networkName);
+     SilKit_Experimental_NetworkSimulator* _networkSimulator{nullptr};
+ 
+     using SimulatedNetworksByNetworkName =
+@@ -407,6 +413,32 @@ void NetworkSimulator::Start()
+     ThrowOnError(returnCode);
+ }
+ 
++void SilKitCALL NetworkSimulator::ControllerMetadataCallback(void* context, const char* participantName,
++                                                             const char* controllerName, const char* networkName)
++{
++    auto* dst = static_cast<SilKit::Experimental::NetworkSimulation::ControllerMetadata*>(context);
++    dst->participantName = participantName ? participantName : "";
++    dst->controllerName = controllerName ? controllerName : "";
++    dst->networkName = networkName ? networkName : "";
++}
++
++auto NetworkSimulator::GetControllerMetadata(
++    SilKit::Experimental::NetworkSimulation::ControllerDescriptor controllerDescriptor,
++    SilKit::Experimental::NetworkSimulation::ControllerMetadata& outMetadata) const -> bool
++{
++    outMetadata = {};
++    SilKit_Bool found = SilKit_False;
++    const auto returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
++        _networkSimulator, controllerDescriptor, &found, &outMetadata, &NetworkSimulator::ControllerMetadataCallback);
++    ThrowOnError(returnCode);
++    if (found != SilKit_True)
++    {
++        outMetadata = {};
++        return false;
++    }
++    return true;
++}
++
+ } // namespace NetworkSimulation
+ } // namespace Experimental
+ } // namespace Impl
+diff --git a/SilKit/include/silkit/experimental/netsim/INetworkSimulator.hpp b/SilKit/include/silkit/experimental/netsim/INetworkSimulator.hpp
+index 5ee508f0..d7625538 100644
+--- a/SilKit/include/silkit/experimental/netsim/INetworkSimulator.hpp
++++ b/SilKit/include/silkit/experimental/netsim/INetworkSimulator.hpp
+@@ -7,6 +7,7 @@
+ #include <unordered_set>
+ #include <memory>
+ #include <functional>
++#include <string>
+ 
+ #include "NetworkSimulatorDatatypes.hpp"
+ 
+@@ -61,6 +62,14 @@ public:
+     virtual void SetEventProducer(std::unique_ptr<IEventProducer> eventProducer) = 0;
+ };
+ 
++//! Read-only metadata describing a discovered controller in the network simulator.
++struct ControllerMetadata
++{
++    std::string participantName;
++    std::string controllerName;
++    std::string networkName;
++};
++
+ //! Network Simulator interface to register simulated networks and to start the network simulation.
+ //! A network simulator object can be obtained via \ref SilKit::Experimental::Participant::CreateNetworkSimulator.
+ //! Note that there can only be one network simulater per participant.
+@@ -90,6 +99,19 @@ public:
+      *         See the documentation for further information about the usage within the SIL Kit Lifecyle in order not to miss any messages on the network simulator.
+      */
+     virtual void Start() = 0;
++
++    /*! \brief Look up read-only metadata for a discovered controller descriptor.
++     *  \param controllerDescriptor The identifier of a remote controller.
++     *  \param outMetadata Populated with participant, controller, and network names when found,
++     *         or cleared when not found.
++     *  \return True if metadata for controllerDescriptor was found, false otherwise.
++     */
++    virtual auto GetControllerMetadata(ControllerDescriptor /*controllerDescriptor*/,
++                                       ControllerMetadata& outMetadata) const -> bool
++    {
++        outMetadata = {};
++        return false;
++    }
+ };
+ 
+ namespace Can {
+diff --git a/SilKit/source/capi/CapiNetworkSimulator.cpp b/SilKit/source/capi/CapiNetworkSimulator.cpp
+index e431876d..fbfa147c 100644
+--- a/SilKit/source/capi/CapiNetworkSimulator.cpp
++++ b/SilKit/source/capi/CapiNetworkSimulator.cpp
+@@ -456,6 +456,31 @@ try
+ }
+ CAPI_CATCH_EXCEPTIONS
+ 
++SilKit_ReturnCode SilKitCALL SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
++    SilKit_Experimental_NetworkSimulator* networkSimulator,
++    SilKit_Experimental_ControllerDescriptor controllerDescriptor, SilKit_Bool* outFound, void* context,
++    SilKit_Experimental_NetworkSimulator_ControllerMetadataCallback_t callback)
++try
++{
++    ASSERT_VALID_POINTER_PARAMETER(networkSimulator);
++    ASSERT_VALID_OUT_PARAMETER(outFound);
++    ASSERT_VALID_POINTER_PARAMETER(callback);
++
++    *outFound = SilKit_False;
++    auto* cppNetworkSimulator =
++        reinterpret_cast<SilKit::Experimental::NetworkSimulation::INetworkSimulator*>(networkSimulator);
++    SilKit::Experimental::NetworkSimulation::ControllerMetadata metadata{};
++    const bool found = cppNetworkSimulator->GetControllerMetadata(controllerDescriptor, metadata);
++    *outFound = found ? SilKit_True : SilKit_False;
++    if (found)
++    {
++        callback(context, metadata.participantName.c_str(), metadata.controllerName.c_str(),
++                 metadata.networkName.c_str());
++    }
++    return SilKit_ReturnCode_SUCCESS;
++}
++CAPI_CATCH_EXCEPTIONS
++
+ // --------------------------------
+ // Can
+ // --------------------------------
+diff --git a/SilKit/source/capi/Test_CapiNetSim.cpp b/SilKit/source/capi/Test_CapiNetSim.cpp
+index d2fabd74..081de785 100644
+--- a/SilKit/source/capi/Test_CapiNetSim.cpp
++++ b/SilKit/source/capi/Test_CapiNetSim.cpp
+@@ -25,6 +25,8 @@ public:
+                  std::unique_ptr<ISimulatedNetwork> simulatedNetwork),
+                 (override));
+     MOCK_METHOD(void, Start, (), (override));
++    MOCK_METHOD(bool, GetControllerMetadata,
++                (ControllerDescriptor controllerDescriptor, ControllerMetadata& outMetadata), (const, override));
+ };
+ 
+ class MockSimulatedNetwork : public SilKit::Experimental::NetworkSimulation::ISimulatedNetwork
+@@ -195,6 +197,22 @@ TEST_F(Test_CapiNetsim, netsim_nullpointer_params)
+     returnCode = SilKit_Experimental_NetworkSimulator_Start(nullptr);
+     EXPECT_EQ(returnCode, SilKit_ReturnCode_BADPARAMETER);
+ 
++    // SilKit_Experimental_NetworkSimulator_GetControllerMetadata
++    SilKit_Bool found = SilKit_False;
++    struct MetadataHelper
++    {
++        static void SilKitCALL Noop(void*, const char*, const char*, const char*) {}
++    };
++    returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(nullptr, 1, &found, nullptr,
++                                                                            &MetadataHelper::Noop);
++    EXPECT_EQ(returnCode, SilKit_ReturnCode_BADPARAMETER);
++    returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(cMockNetworkSimulator, 1, nullptr, nullptr,
++                                                                            &MetadataHelper::Noop);
++    EXPECT_EQ(returnCode, SilKit_ReturnCode_BADPARAMETER);
++    returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(cMockNetworkSimulator, 1, &found, nullptr,
++                                                                            nullptr);
++    EXPECT_EQ(returnCode, SilKit_ReturnCode_BADPARAMETER);
++
+     // SilKit_Experimental_CanEventProducer_Produce
+     returnCode = SilKit_Experimental_CanEventProducer_Produce(nullptr, &canFrameEvent.structHeader, &receivers);
+     EXPECT_EQ(returnCode, SilKit_ReturnCode_BADPARAMETER);
+@@ -263,6 +281,42 @@ TEST_F(Test_CapiNetsim, netsim_function_mapping)
+     EXPECT_CALL(mockNetworkSimulator, Start()).Times(testing::Exactly(1));
+     returnCode = SilKit_Experimental_NetworkSimulator_Start(cMockNetworkSimulator);
+     EXPECT_EQ(returnCode, SilKit_ReturnCode_SUCCESS);
++
++    // SilKit_Experimental_NetworkSimulator_GetControllerMetadata -> GetControllerMetadata
++    ControllerMetadata captured{};
++    SilKit_Bool found = SilKit_False;
++    struct MetadataCapture
++    {
++        static void SilKitCALL Callback(void* context, const char* participantName, const char* controllerName,
++                                        const char* networkName)
++        {
++            auto* dst = static_cast<ControllerMetadata*>(context);
++            dst->participantName = participantName ? participantName : "";
++            dst->controllerName = controllerName ? controllerName : "";
++            dst->networkName = networkName ? networkName : "";
++        }
++    };
++    EXPECT_CALL(mockNetworkSimulator, GetControllerMetadata(42, testing::_))
++        .WillOnce([](ControllerDescriptor, ControllerMetadata& outMetadata) {
++            outMetadata.participantName = "Engine";
++            outMetadata.controllerName = "CAN1_Ctrl";
++            outMetadata.networkName = "CAN1";
++            return true;
++        });
++    returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(cMockNetworkSimulator, 42, &found, &captured,
++                                                                            &MetadataCapture::Callback);
++    EXPECT_EQ(returnCode, SilKit_ReturnCode_SUCCESS);
++    EXPECT_EQ(found, SilKit_True);
++    EXPECT_EQ(captured.participantName, "Engine");
++    EXPECT_EQ(captured.controllerName, "CAN1_Ctrl");
++    EXPECT_EQ(captured.networkName, "CAN1");
++
++    found = SilKit_True;
++    EXPECT_CALL(mockNetworkSimulator, GetControllerMetadata(99, testing::_)).WillOnce(testing::Return(false));
++    returnCode = SilKit_Experimental_NetworkSimulator_GetControllerMetadata(cMockNetworkSimulator, 99, &found, &captured,
++                                                                            &MetadataCapture::Callback);
++    EXPECT_EQ(returnCode, SilKit_ReturnCode_SUCCESS);
++    EXPECT_EQ(found, SilKit_False);
+ }
+ 
+ } // namespace
+diff --git a/SilKit/source/capi/Test_CapiSymbols.cpp b/SilKit/source/capi/Test_CapiSymbols.cpp
+index 8f061240..e08be114 100644
+--- a/SilKit/source/capi/Test_CapiSymbols.cpp
++++ b/SilKit/source/capi/Test_CapiSymbols.cpp
+@@ -127,6 +127,7 @@ TEST(Test_CapiSymbols, DISABLED_link_all_public_symbols)
+     (void)SilKit_GetLastErrorString();
+     (void)SilKit_Experimental_NetworkSimulator_Create(nullptr, nullptr);
+     (void)SilKit_Experimental_NetworkSimulator_Start(nullptr);
++    (void)SilKit_Experimental_NetworkSimulator_GetControllerMetadata(nullptr, 0, nullptr, nullptr, nullptr);
+     (void)SilKit_Experimental_NetworkSimulator_SimulateNetwork(nullptr, "", SilKit_NetworkType_Undefined, nullptr,
+                                                                nullptr);
+ }
+diff --git a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp b/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp
+index 33ce2d94..d2de16b5 100644
+--- a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp
++++ b/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp
+@@ -77,11 +77,28 @@ void NetworkSimulatorInternal::Start()
+     netSimStartBarrier.get_future().wait();
+ }
+ 
++auto NetworkSimulatorInternal::GetControllerMetadata(ControllerDescriptor controllerDescriptor,
++                                                     ControllerMetadata& outMetadata) const -> bool
++{
++    outMetadata = {};
++    std::lock_guard<std::mutex> lock{_serviceDescriptorMutex};
++    auto it = _serviceDescriptorByControllerDescriptor.find(controllerDescriptor);
++    if (it == _serviceDescriptorByControllerDescriptor.end())
++    {
++        return false;
++    }
++    outMetadata.participantName = it->second.GetParticipantName();
++    outMetadata.controllerName = it->second.GetServiceName();
++    outMetadata.networkName = it->second.GetNetworkName();
++    return true;
++}
++
+ // INetworkSimulatorInternal
+ 
+ auto NetworkSimulatorInternal::GetServiceDescriptorString(ControllerDescriptor controllerDescriptor)
+     -> std::string const
+ {
++    std::lock_guard<std::mutex> lock{_serviceDescriptorMutex};
+     auto serviceDescriptor_it = _serviceDescriptorByControllerDescriptor.find(controllerDescriptor);
+     if (serviceDescriptor_it == _serviceDescriptorByControllerDescriptor.end())
+     {
+@@ -255,8 +272,12 @@ void NetworkSimulatorInternal::OnControllerDiscovered(const SilKit::Core::Servic
+     // Bookkeeping of the relation controllerDescriptor <-> serviceDescriptor
+     // Increases the controllerDescriptor even if the network is not simulated
+     auto nextControllerDescriptor = NextControllerDescriptor();
+-    auto insertResult = _serviceDescriptorByControllerDescriptor.insert({nextControllerDescriptor, serviceDescriptor});
+-    if (!insertResult.second)
++    bool inserted = false;
++    {
++        std::lock_guard<std::mutex> lock{_serviceDescriptorMutex};
++        inserted = _serviceDescriptorByControllerDescriptor.insert({nextControllerDescriptor, serviceDescriptor}).second;
++    }
++    if (!inserted)
+     {
+         throw SilKit::SilKitError{"ControllerDescriptor is already associated with a serviceDescriptor"};
+     }
+diff --git a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.hpp b/SilKit/source/experimental/netsim/NetworkSimulatorInternal.hpp
+index cb0ff1e5..14941a7f 100644
+--- a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.hpp
++++ b/SilKit/source/experimental/netsim/NetworkSimulatorInternal.hpp
+@@ -43,6 +43,9 @@ public:
+ 
+     void Start() override;
+ 
++    auto GetControllerMetadata(ControllerDescriptor controllerDescriptor,
++                               ControllerMetadata& outMetadata) const -> bool override;
++
+     // INetworkSimulatorInternal
+     auto GetServiceDescriptorString(ControllerDescriptor controllerDescriptor) -> const std::string override;
+ 
+@@ -83,6 +86,7 @@ private:
+ 
+     std::atomic<bool> _networkSimulatorStarted;
+ 
++    mutable std::mutex _serviceDescriptorMutex;
+     std::unordered_map<ControllerDescriptor, Core::ServiceDescriptor> _serviceDescriptorByControllerDescriptor;
+     std::atomic<uint64_t> _nextControllerDescriptor{0};
+ };
