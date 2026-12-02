@@ -922,6 +922,7 @@ export class RunPage {
   );
 
   constructor() {
+    this.run.setRunPageActive(true);
     this.route?.queryParamMap?.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
     });
@@ -1020,7 +1021,22 @@ export class RunPage {
         onRunPage: true,
       });
     });
+    effect(() => {
+      const file = this.selected();
+      if (file === null || !this.scenarios.hasValue() || this.running()) return;
+      this.run.setScenarioOptions({ file, scenarios: this.scenarios.value().scenarios });
+    });
+    effect(() => {
+      const draft = this.run.draftScenario();
+      if (draft === undefined || this.running()) return;
+      untracked(() => {
+        if (draft !== this.scenarioChoice()) {
+          this.applyScenarioChoice(draft);
+        }
+      });
+    });
     this.destroyRef.onDestroy(() => {
+      this.run.setRunPageActive(false);
       pageIntent.update(CLEARED_PAGE_INTENT);
       this.run.clearPageBlocking();
     });
@@ -1030,6 +1046,7 @@ export class RunPage {
     if (file !== this.selected()) {
       this.paramInvalid.set(false);
       this.run.setDraftSpeed(undefined);
+      this.run.setDraftScenario(undefined);
     }
     this.chosen.set(file);
   }
@@ -1048,6 +1065,11 @@ export class RunPage {
   }
 
   protected selectScenario(scenario: string | null): void {
+    this.applyScenarioChoice(scenario);
+    this.run.setDraftScenario(scenario);
+  }
+
+  private applyScenarioChoice(scenario: string | null): void {
     this.scenarioChoice.set(scenario);
     this.caseChoice.set(null);
     this.paramOverrides.set({});
@@ -1079,7 +1101,7 @@ export class RunPage {
     if (!session?.intent || !this.rerunAllowed()) return;
     this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start({ ...session.intent }, session.file);
+    this.run.start({ ...session.intent }, session.file, { preserveScenario: true });
   }
 
   /** 失敗後の追加記録を付けて同じセッションを再実行する。 */
@@ -1091,7 +1113,9 @@ export class RunPage {
     }
     this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file);
+    this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file, {
+      preserveScenario: true,
+    });
   }
 
   private clearInitialTimelineCursor(): void {

@@ -1,6 +1,11 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import { CheckResult, Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
-import { DraftSpeed, LaunchDraft, RunCommands } from '../core/session/run-commands';
+import {
+  DraftSpeed,
+  LaunchDraft,
+  RunCommands,
+  ScenarioOptionsState,
+} from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
 export type { StopAction } from '@vehicle-sil/gui-client';
@@ -78,8 +83,8 @@ export class RunSession {
   }
 
   /** `file` の実行を `intent` で始める。 */
-  start(intent: Intent, file: string): void {
-    this.commands.start(intent, file);
+  start(intent: Intent, file: string, options?: { preserveScenario?: boolean }): void {
+    this.commands.start(intent, file, options);
   }
 
   /** 確認した停止先が変わっていないか調べる。 */
@@ -106,6 +111,26 @@ export class RunSession {
   /** Update or clear the Tier 2 idle target speed override. */
   setDraftSpeed(speed: DraftSpeed | undefined): void {
     this.commands.setDraftSpeed(speed);
+  }
+
+  /** Available scenarios for the active config file, shared with Tier 2 header. */
+  readonly scenarioOptions = this.commands.scenarioOptions;
+  /** Shared FreeRun / scenario selection from Tier 2 header or RunPage. */
+  readonly draftScenario = this.commands.draftScenario;
+
+  /** Publish scenario list for the active configuration file. */
+  setScenarioOptions(options: ScenarioOptionsState | null): void {
+    this.commands.setScenarioOptions(options);
+  }
+
+  /** Sync FreeRun (null) or scenario path selection with Tier 2 header. */
+  setDraftScenario(scenario: string | null | undefined): void {
+    this.commands.setDraftScenario(scenario);
+  }
+
+  /** Inform RunCommands whether RunPage is mounted. */
+  setRunPageActive(active: boolean): void {
+    this.commands.setRunPageActive(active);
   }
 
   /** Clear transient Run-page validation blocking on route unmount. */

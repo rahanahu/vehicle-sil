@@ -1,9 +1,9 @@
-import { Component, DOCUMENT, computed, inject } from '@angular/core';
+import { Component, DOCUMENT, computed, effect, inject } from '@angular/core';
 import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { numberText } from './core/format/number-text';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands } from './core/session/run-commands';
+import { RunCommands, applyScenarioDraftToIntent } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
@@ -50,6 +50,24 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
           data-testid="header-transport-group"
           [attr.aria-label]="transportLabel"
         >
+          <select
+            class="header-scenario-select f-sel"
+            data-testid="header-scenario"
+            [attr.aria-label]="scenarioModeLabel"
+            [attr.title]="headerScenarioTitle()"
+            [disabled]="scenarioSelectDisabled()"
+            (change)="onHeaderScenarioChange($event)"
+          >
+            <option value="" [selected]="selectedHeaderScenario() === ''">
+              {{ freeRunLabel }}
+            </option>
+            @for (entry of availableScenarios(); track entry.path) {
+              <option [value]="entry.path" [selected]="selectedHeaderScenario() === entry.path">
+                {{ entry.title ? entry.name + ' — ' + entry.title : entry.name }}
+              </option>
+            }
+          </select>
+
           <button
             type="button"
             class="exec-btn exec-primary"
@@ -236,18 +254,17 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
           id="run-outcome"
           class="status-pill"
           role="status"
-          tabindex="-1"
+          tabindex="0"
           data-testid="outcome"
           [attr.data-tone]="outcome().tone"
+          [attr.title]="outcomeFullText()"
         >
-          @if (outcome().mark) {
-            <span class="pill-mark" aria-hidden="true">{{ outcome().mark }}</span>
-          }
-          <span
+          <span class="pill-mark" aria-hidden="true">{{ outcomeGlyph() }}</span><span
+            class="sr-only"
             >{{ outcome().before
             }}<span [attr.lang]="outcome().english ? 'en' : null">{{ outcome().text }}</span
             >{{ outcome().after }}</span
-          >
+          ><span class="status-tooltip" aria-hidden="true">{{ outcomeFullText() }}</span>
         </div>
       </div>
     </div>
@@ -321,8 +338,9 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     }
 
     .exec-btn:hover:not(:disabled):not([aria-disabled='true']),
-    .transport-btn:hover:not(:disabled):not([aria-disabled='true']) {
-      background: var(--pw-surface-muted);
+    .transport-btn:hover:not(:disabled):not([aria-disabled='true']),
+    .header-scenario-select:hover:not(:disabled) {
+      background-color: var(--pw-surface-muted);
     }
 
     .exec-primary {
@@ -350,6 +368,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     .exec-btn[aria-disabled='true'],
     .transport-btn:disabled,
     .transport-btn[aria-disabled='true'],
+    .header-scenario-select:disabled,
     .speed-btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
@@ -357,11 +376,39 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
     .exec-btn:focus-visible,
     .transport-btn:focus-visible,
+    .header-scenario-select:focus-visible,
     .handover-speed-btn:focus-visible,
     .speed-btn:focus-visible,
     .status-pill:focus-visible {
       outline: 2px solid var(--pw-accent);
       outline-offset: -2px;
+    }
+
+    .header-scenario-select {
+      appearance: none;
+      block-size: 27px;
+      inline-size: 10rem;
+      max-inline-size: 10rem;
+      padding: 0 22px 0 8px;
+      border: 1px solid var(--pw-border);
+      border-radius: 6px;
+      background: var(--pw-surface-2) var(--pw-select-chevron) no-repeat right 7px center / 10px 7px;
+      color: var(--pw-text);
+      font: inherit;
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-overflow: ellipsis;
+      cursor: pointer;
+    }
+
+    .header-scenario-select option {
+      background: var(--pw-surface-2);
+      color: var(--pw-text);
+    }
+
+    [dir='rtl'] .header-scenario-select {
+      padding: 0 8px 0 22px;
+      background-position: left 7px center;
     }
 
     .btn-mark,
@@ -547,20 +594,50 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       --pill-bg: var(--pw-surface-2);
       --pill-fg: var(--pw-text-muted);
       --pill-bd: var(--pw-border);
+      position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      justify-content: center;
+      flex: none;
+      inline-size: 28px;
+      block-size: 27px;
       margin-inline-start: auto;
-      padding: 3px 10px;
+      padding: 0;
       border-radius: 999px;
       border: 1px solid var(--pill-bd);
       background: var(--pill-bg);
       color: var(--pill-fg);
-      font-size: 0.72rem;
+      font-size: 0.78rem;
       font-weight: 700;
+      line-height: 1;
+      cursor: default;
+    }
+
+    .status-tooltip {
+      display: none;
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-end: 0;
+      z-index: 50;
+      pointer-events: none;
+      background: var(--pw-surface-raised, var(--pw-surface));
+      color: var(--pw-text);
+      border: 1px solid var(--pw-border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      box-shadow: var(--pw-shadow-md);
+      font-size: 0.72rem;
+      font-weight: 600;
       line-height: 1.35;
-      max-inline-size: 100%;
-      overflow-wrap: anywhere;
+      white-space: normal;
+      inline-size: max-content;
+      max-inline-size: min(26rem, 80vw);
+      text-align: start;
+    }
+
+    .status-pill:hover .status-tooltip,
+    .status-pill:focus-visible .status-tooltip {
+      display: block;
     }
 
     .status-pill[data-tone='good'] {
@@ -624,6 +701,8 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       }
 
       .status-pill,
+      .status-tooltip,
+      .header-scenario-select,
       .exec-btn,
       .transport-btn,
       .handover-warn,
@@ -644,6 +723,8 @@ export class ControlBar {
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
   protected readonly startLabel = $localize`開始`;
+  protected readonly freeRunLabel = $localize`:@@headerScenarioFreeRun:フリーラン`;
+  protected readonly scenarioModeLabel = $localize`:@@headerScenarioModeAria:実行モード・シナリオ`;
   protected readonly targetSpeedLabel = $localize`目標速度`;
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
@@ -663,6 +744,38 @@ export class ControlBar {
     };
   });
 
+  private loadingScenariosFor: string | null = null;
+  private attemptedScenariosFor: string | null = null;
+
+  constructor() {
+    effect(() => {
+      const target = this.launchTarget();
+      const file = target.file;
+      if (this.attemptedScenariosFor !== file) this.attemptedScenariosFor = null;
+      if (!this.info || !file) return;
+      if (this.runCommands.scenarioOptions?.()?.file === file) {
+        this.attemptedScenariosFor = file;
+        return;
+      }
+      if (this.runCommands.runPageActive?.() || target.onRunPage) return;
+      if (this.loadingScenariosFor === file || this.attemptedScenariosFor === file) return;
+      this.loadingScenariosFor = file;
+      void this.info
+        .scenarios(file)
+        .then((list) => {
+          if (this.loadingScenariosFor === file) this.loadingScenariosFor = null;
+          this.attemptedScenariosFor = file;
+          if (this.launchTarget().file === file) {
+            this.runCommands.setScenarioOptions?.({ file, scenarios: list.scenarios });
+          }
+        })
+        .catch(() => {
+          if (this.loadingScenariosFor === file) this.loadingScenariosFor = null;
+          this.attemptedScenariosFor = file;
+        });
+    });
+  }
+
   private readonly launchTarget = computed(() => {
     const draft = this.runCommands.launchDraft?.() ?? null;
     const initialFile = this.info?.app.hasValue() ? this.info.app.value().initial_file : null;
@@ -674,19 +787,51 @@ export class ControlBar {
         ? { ...session.intent }
         : {};
     const draftSpeed = this.runCommands.draftSpeed?.();
-    const intent =
+    let intent =
       draftSpeed !== undefined && baseIntent.speed === undefined
         ? { ...baseIntent, speed: draftSpeed }
         : baseIntent;
+    const draftScenario = this.runCommands.draftScenario?.();
+    intent = applyScenarioDraftToIntent(intent, draftScenario);
+    const sessionDiffersOffRunPage =
+      session !== null &&
+      !isRunActive(session) &&
+      this.runCommands.status().run !== 'starting' &&
+      draftScenario !== undefined &&
+      (session.file !== file || (session.scenario?.file ?? null) !== (intent.scenario ?? null));
     return {
       file,
       intent,
       hasDraftOrServerFile: draft !== null || file !== null || !this.info,
       pageBlocked: draft?.pageBlocked ?? false,
       blockedReason: draft?.blockedReason ?? null,
-      otherSelection: draft?.otherSelection ?? false,
+      otherSelection: (draft?.otherSelection ?? false) || sessionDiffersOffRunPage,
       onRunPage: draft?.onRunPage ?? false,
     };
+  });
+
+  protected readonly availableScenarios = computed(() => {
+    const file = this.launchTarget().file;
+    const options = this.runCommands.scenarioOptions?.() ?? null;
+    return file !== null && options?.file === file ? options.scenarios : [];
+  });
+
+  protected readonly selectedHeaderScenario = computed(() => {
+    const chosen = this.launchTarget().intent.scenario ?? null;
+    if (!chosen) return '';
+    return this.availableScenarios().some((entry) => entry.path === chosen) ? chosen : '';
+  });
+
+  protected readonly scenarioSelectDisabled = computed(
+    () =>
+      this.launchTarget().file === null || this.timeButtonsShown() || this.runCommands.starting(),
+  );
+
+  protected readonly headerScenarioTitle = computed(() => {
+    const selected = this.selectedHeaderScenario();
+    if (!selected) return this.freeRunLabel;
+    const entry = this.availableScenarios().find((item) => item.path === selected);
+    return entry?.title ? `${entry.name} — ${entry.title}` : (entry?.name ?? selected);
   });
 
   protected readonly timeButtonsShown = computed(() => {
@@ -818,6 +963,17 @@ export class ControlBar {
     }),
   );
 
+  protected readonly outcomeFullText = computed(() => {
+    const o = this.outcome();
+    return `${o.before ?? ''}${o.text}${o.after ?? ''}`;
+  });
+
+  protected readonly outcomeGlyph = computed(() => {
+    const { mark, tone } = this.outcome();
+    if (mark) return mark;
+    return tone === 'active' || tone === 'good' || tone === 'warn' || tone === 'bad' ? '●' : '○';
+  });
+
   private timeWhy(op: 'pause' | 'resume'): { text: string; english: boolean } | null {
     if (this.time.waiting?.()) return { text: WAITING_TEXT, english: false };
     const failure = failureLine(
@@ -826,6 +982,11 @@ export class ControlBar {
     );
     if (failure) return failure;
     return controlLine(op, this.time.controls()[op]);
+  }
+
+  protected onHeaderScenarioChange(event: Event): void {
+    const value = (event.target as HTMLSelectElement).value;
+    this.runCommands.setDraftScenario?.(value === '' ? null : value);
   }
 
   protected pressStart(): void {

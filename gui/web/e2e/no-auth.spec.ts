@@ -37,7 +37,7 @@ test.describe('GUI server --no-auth', () => {
       await inSync(page);
       await expect(page.getByTestId('no-token')).toHaveCount(0);
 
-      await page.getByRole('combobox', { name: 'シナリオ' }).click();
+      await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
       await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
       await selectRunTab(page, 'diagnostics');
       await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');

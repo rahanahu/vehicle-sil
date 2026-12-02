@@ -149,4 +149,67 @@ describe('RunSession', () => {
     expect(time.failure()).toMatchObject({ op: 'speed', problem: { code: 'not-running' } });
     expect(run.failure()).toBeNull();
   });
+
+  it('applies and preserves FreeRun draftScenario (null) on start', () => {
+    run.setDraftScenario(null);
+    run.start(
+      {
+        disable: ['B'],
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+        params: { k: 1 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 250,
+      },
+      'a.yaml',
+    );
+    const freeReq = http.expectOne('api/run');
+    expect(freeReq.request.body).toEqual({
+      file: 'a.yaml',
+      disable: ['B'],
+    });
+    expect(run.draftScenario()).toBeNull();
+    freeReq.flush(examples.get('run')?.response as object);
+  });
+
+  it('switches scenario via draftScenario and clears stale scenario fields while preserving draftScenario', () => {
+    run.setDraftScenario('scenarios/b.yaml');
+    run.start(
+      {
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+        params: { k: 1 },
+        start_paused: true,
+      },
+      'a.yaml',
+    );
+    const scenReq = http.expectOne('api/run');
+    expect(scenReq.request.body).toEqual({
+      file: 'a.yaml',
+      disable: [],
+      scenario: 'scenarios/b.yaml',
+    });
+    expect(run.draftScenario()).toBe('scenarios/b.yaml');
+    scenReq.flush(examples.get('run')?.response as object);
+  });
+
+  it('leaves scenario fields untouched when preserveScenario is set', () => {
+    run.setDraftScenario('scenarios/b.yaml');
+    run.start(
+      {
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+      },
+      'a.yaml',
+      { preserveScenario: true },
+    );
+    const preserveReq = http.expectOne('api/run');
+    expect(preserveReq.request.body).toEqual({
+      file: 'a.yaml',
+      disable: [],
+      scenario: 'scenarios/a.yaml',
+      case: 'c1',
+    });
+    preserveReq.flush(examples.get('run')?.response as object);
+  });
 });

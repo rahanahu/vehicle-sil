@@ -181,7 +181,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
         (r.request().postDataJSON() as Record<string, unknown>)['scenario'] ===
           'scenarios/recorded_real.yaml',
     );
-    await page.getByRole('combobox', { name: 'シナリオ' }).click();
+    await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
     await page.getByRole('option', { name: 'recorded_real.yaml', exact: true }).click();
     await replayCheck;
     await selectRunTab(page, 'diagnostics');
@@ -209,7 +209,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await choose(page, 'simulation.yaml');
     await openAdvancedOptions(page);
     await page.getByTestId('stop-at-ms').fill('999');
-    await page.getByRole('combobox', { name: 'シナリオ' }).click();
+    await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
     await page.getByRole('option', { name: 'throttle_step.yaml', exact: true }).click();
     await page.getByTestId('after-scenario-pause').click();
     await expect(page.getByTestId('stop-at-ms')).toBeDisabled();
@@ -266,7 +266,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     // 4. Failing scenario and mid-scenario Stop with handover selected never show handover
     await openRun(page);
     await choose(page, 'simulation.yaml');
-    await page.getByRole('combobox', { name: 'シナリオ' }).click();
+    await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
     await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
     await page.getByTestId('after-scenario-pause').click();
     await page.getByTestId('header-speed-max').click();
@@ -1110,7 +1110,7 @@ test('real vehicle_sil_launch: virtual-timestamped ECU events correlate with wav
         (r.request().postDataJSON() as Record<string, unknown>)['scenario'] ===
           'scenarios/engine_disconnect.yaml',
     );
-    await page.getByRole('combobox', { name: 'シナリオ' }).click();
+    await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
     await page.getByRole('option', { name: 'engine_disconnect.yaml', exact: true }).click();
     await scCheck;
 
@@ -1216,7 +1216,7 @@ test('real vehicle_sil_launch: virtual-timestamped CAN frames decode J1939 and c
         (r.request().postDataJSON() as Record<string, unknown>)['scenario'] ===
           'scenarios/throttle_step.yaml',
     );
-    await page.getByRole('combobox', { name: 'シナリオ' }).click();
+    await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
     await page.getByRole('option', { name: 'throttle_step.yaml', exact: true }).click();
     await scCheck;
 

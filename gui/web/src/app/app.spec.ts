@@ -11,9 +11,15 @@ import {
   Speed,
 } from '@vehicle-sil/gui-client';
 import { App } from './app';
+import { ControlBar } from './control-bar';
 import { Layout, WidthClass } from './core/layout/layout';
-import { RunCommands } from './core/session/run-commands';
+import {
+  RunCommands,
+  ScenarioOptionsState,
+  applyScenarioDraftToIntent,
+} from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
+import { ServerInfo } from './core/session/server-info';
 import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
 import { ACTION_GUARD } from './run/run-outcome';
@@ -609,5 +615,191 @@ describe('App', () => {
     } as unknown as SessionView);
     await fixture.whenStable();
     expect(query(element, 'header-handover-speed-warn')).toBeNull();
+  });
+
+  it('renders #run-outcome as a compact 28px indicator with title and tooltip status text', async () => {
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const pill = () => query(element, 'outcome') as HTMLElement;
+    const tooltip = () => pill().querySelector('.status-tooltip') as HTMLElement;
+    const mark = () => pill().querySelector('.pill-mark') as HTMLElement;
+
+    expect(pill().tabIndex).toBe(0);
+    expect(getComputedStyle(pill()).inlineSize).toBe('28px');
+    expect(getComputedStyle(pill()).blockSize).toBe('27px');
+    expect(mark().textContent).toBe('○');
+    expect(pill().getAttribute('title')).toBe('まだ実行していません。');
+    expect(tooltip().textContent).toBe('まだ実行していません。');
+
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    await fixture.whenStable();
+    expect(pill().getAttribute('data-tone')).toBe('active');
+    expect(mark().textContent).toBe('●');
+    expect(pill().getAttribute('title')).toBe('実行中');
+    expect(tooltip().textContent).toBe('実行中');
+
+    status.set({
+      link: 'online',
+      run: 'ended',
+      file: 'sim.yaml',
+      result: { end: 'completed', scenario: null, ok: true, message: 'passed' },
+      problem: null,
+    });
+    await fixture.whenStable();
+    expect(pill().getAttribute('data-tone')).toBe('good');
+    expect(mark().textContent).toBe('✓');
+    expect(pill().getAttribute('title')).toBe('成功');
+    expect(tooltip().textContent).toBe('成功');
+    expect(getComputedStyle(pill()).inlineSize).toBe('28px');
+  });
+});
+
+describe('ControlBar header scenario selector off /', () => {
+  it('loads scenarios via ServerInfo once, updates launch intent for FreeRun/scenario, and avoids duplicate loads', async () => {
+    const scenarioOptions = signal<ScenarioOptionsState | null>(null);
+    const draftScenario = signal<string | null | undefined>(undefined);
+    const draftSpeed = signal<number | 'max' | undefined>(undefined);
+    const runPageActive = signal(false);
+    const status = signal<FrontStatus>({
+      link: 'online',
+      run: 'none',
+      file: null,
+      result: null,
+      problem: null,
+    });
+    const session = signal<SessionView | null>(null);
+    const startCalls: { intent: Record<string, unknown>; file: string }[] = [];
+    const scenarioFetches: string[] = [];
+    const ok = { ok: true, reason: null, caution: null };
+    const no = { ok: false, reason: null, caution: null };
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 0 },
+        { provide: ServerConnection, useValue: { connectionState: signal('open'), session } },
+        {
+          provide: ServerInfo,
+          useValue: {
+            app: {
+              hasValue: () => true,
+              value: () => ({ initial_file: 'sim.yaml', limits: null }),
+            },
+            scenarios: (file: string) => {
+              scenarioFetches.push(file);
+              return Promise.resolve({
+                file,
+                directory: 'scenarios',
+                found: true,
+                truncated: false,
+                scenarios: [
+                  { path: 'scenarios/a.yaml', name: 'a.yaml', title: 'Alpha' },
+                  { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
+                ],
+              });
+            },
+          },
+        },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(null),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(null),
+            actualSpeed: signal(null),
+            paused: signal(null),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: ok,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+              stop: no,
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status,
+            starting: signal(false),
+            controls: () => ({
+              start: ok,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+              stop: no,
+            }),
+            launchDraft: signal({
+              file: 'sim.yaml',
+              intent: {
+                scenario: 'scenarios/a.yaml',
+                case: 'fast',
+                params: { limit: 10 },
+                after_scenario: 'pause',
+              },
+              pageBlocked: false,
+              onRunPage: false,
+            }),
+            draftSpeed,
+            setDraftSpeed: (s: number | 'max' | undefined) => draftSpeed.set(s),
+            scenarioOptions,
+            setScenarioOptions: (opts: ScenarioOptionsState | null) => scenarioOptions.set(opts),
+            draftScenario,
+            setDraftScenario: (s: string | null | undefined) => draftScenario.set(s),
+            runPageActive,
+            start: (intent: Record<string, unknown>, file: string) => {
+              const effective = applyScenarioDraftToIntent(intent, draftScenario());
+              startCalls.push({ intent: effective as Record<string, unknown>, file });
+            },
+            stop: () => undefined,
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ControlBar);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+    await Promise.resolve();
+    await fixture.whenStable();
+
+    expect(scenarioFetches).toEqual(['sim.yaml']);
+    const select = element.querySelector('[data-testid="header-scenario"]') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    expect([...select.options].map((o) => o.value)).toEqual([
+      '',
+      'scenarios/a.yaml',
+      'scenarios/b.yaml',
+    ]);
+    expect(select.value).toBe('scenarios/a.yaml');
+
+    // Switch to FreeRun from Tier 2 header -> strips scenario fields on start and keeps draftScenario=null
+    select.value = '';
+    select.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(draftScenario()).toBeNull();
+    (element.querySelector('[data-testid="start"]') as HTMLButtonElement).click();
+    expect(startCalls[0]).toEqual({ file: 'sim.yaml', intent: {} });
+    expect(draftScenario()).toBeNull();
+    expect(scenarioFetches).toEqual(['sim.yaml']);
+
+    // Switch to second scenario -> sets new scenario without stale case/params
+    select.value = 'scenarios/b.yaml';
+    select.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(draftScenario()).toBe('scenarios/b.yaml');
+    (element.querySelector('[data-testid="start"]') as HTMLButtonElement).click();
+    expect(startCalls[1]).toEqual({
+      file: 'sim.yaml',
+      intent: { scenario: 'scenarios/b.yaml', after_scenario: 'pause' },
+    });
   });
 });

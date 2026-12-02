@@ -1093,4 +1093,65 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     TestBed.tick();
     expect(page.recordAfterFailMs()).toBe('500');
   });
+
+  it('syncs FreeRun / scenario selection bidirectionally between RunPage and Tier 2 header-scenario', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    const scenariosList = (response('scenarios') as { scenarios: { path: string }[] }).scenarios;
+    const firstScenario = scenariosList[0].path;
+    const secondScenario = scenariosList[1].path;
+    const page = harness.runPage<{
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+    }>(fixture);
+    const headerSelect = (fixture.nativeElement as HTMLElement).querySelector(
+      '[data-testid="header-scenario"]',
+    ) as HTMLSelectElement;
+
+    expect(headerSelect).not.toBeNull();
+    expect([...headerSelect.options].map((o) => o.value)).toEqual([
+      '',
+      ...scenariosList.map((s) => s.path),
+    ]);
+    expect(headerSelect.value).toBe('');
+
+    // Selecting scenario from header-scenario updates RunPage and launch intent
+    headerSelect.value = firstScenario;
+    headerSelect.dispatchEvent(new Event('change'));
+    TestBed.tick();
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(pageIntent.get()).toMatchObject({ scenario: firstScenario });
+    const firstCheck = await checkRequest();
+    expect(firstCheck.request.body).toMatchObject({ scenario: firstScenario });
+    firstCheck.flush(response('check-passed'));
+    await settle();
+
+    // Selecting another scenario in RunPage updates header-scenario
+    page.selectScenario(secondScenario);
+    TestBed.tick();
+    expect(headerSelect.value).toBe(secondScenario);
+    const secondCheck = await checkRequest();
+    expect(secondCheck.request.body).toMatchObject({ scenario: secondScenario });
+    secondCheck.flush(response('check-passed'));
+    await settle();
+
+    // Switching back to FreeRun in header-scenario clears RunPage scenario and omits it from check/run
+    headerSelect.value = '';
+    headerSelect.dispatchEvent(new Event('change'));
+    TestBed.tick();
+    expect(page.scenarioChoice()).toBeNull();
+    expect(pageIntent.get().scenario).toBeUndefined();
+    const freeRunCheck = await checkRequest();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    freeRunCheck.flush(response('check-passed'));
+    await settle();
+
+    await advance(1);
+    await settle();
+    button(fixture, 'start').click();
+    const runReq = harness.http.expectOne('api/run');
+    expect((runReq.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+  });
 });

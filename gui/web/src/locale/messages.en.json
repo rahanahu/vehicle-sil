@@ -614,6 +614,14 @@
       "source": "開始",
       "target": "Start"
     },
+    "headerScenarioFreeRun": {
+      "source": "フリーラン",
+      "target": "FreeRun"
+    },
+    "headerScenarioModeAria": {
+      "source": "実行モード・シナリオ",
+      "target": "Run mode / scenario"
+    },
     "headerTransportGroup": {
       "source": "シミュレーション操作",
       "target": "Simulation controls"

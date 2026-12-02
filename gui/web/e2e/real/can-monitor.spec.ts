@@ -158,7 +158,7 @@ test('Acceptance 2: failing scenario opens CAN replay focused at 50 ms failure w
   page,
 }) => {
   await choose(page, 'simulation.yaml');
-  await page.getByRole('combobox', { name: 'シナリオ' }).click();
+  await page.getByRole('combobox', { name: 'シナリオ', exact: true }).click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
   await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');

@@ -5,11 +5,44 @@ import {
   Intent,
   OperationName,
   RunTarget,
+  ScenarioFile,
   Speed,
 } from '@vehicle-sil/gui-client';
 
 export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
+
+/** Scenario list loaded for a specific configuration file, shared between RunPage and ControlBar. */
+export interface ScenarioOptionsState {
+  readonly file: string;
+  readonly scenarios: readonly ScenarioFile[];
+}
+
+/**
+ * Applies the Tier 2 FreeRun / Scenario draft selection (`undefined` = defer to base intent,
+ * `null` = FreeRun, `string` = scenario path) to a launch intent.
+ */
+export function applyScenarioDraftToIntent(
+  intent: Intent,
+  draftScenario: string | null | undefined,
+): Intent {
+  if (draftScenario === undefined) return intent;
+  if (draftScenario === null) {
+    const next: Intent = { ...intent };
+    delete next.scenario;
+    delete next.case;
+    delete next.params;
+    delete next.after_scenario;
+    delete next.record_after_fail_ms;
+    return next;
+  }
+  if (draftScenario === intent.scenario) return intent;
+  const next: Intent = { ...intent, scenario: draftScenario };
+  delete next.case;
+  delete next.params;
+  delete next.start_paused;
+  return next;
+}
 
 /** Active Run-page launch target and validation state shared with Tier 2 header controls. */
 export interface LaunchDraft {
@@ -51,6 +84,18 @@ export class RunCommands {
   /** Target speed chosen in Tier 2 while idle (controls initial launch speed on and off /). */
   readonly draftSpeed = this.draftSpeedState.asReadonly();
 
+  private readonly scenarioOptionsState = signal<ScenarioOptionsState | null>(null);
+  /** Available scenarios for the active configuration file, shared across routes. */
+  readonly scenarioOptions = this.scenarioOptionsState.asReadonly();
+
+  private readonly draftScenarioState = signal<string | null | undefined>(undefined);
+  /** FreeRun (null) or scenario path chosen in Tier 2 or synced from RunPage; undefined defers to session/draft. */
+  readonly draftScenario = this.draftScenarioState.asReadonly();
+
+  private readonly runPageActiveState = signal(false);
+  /** True while RunPage is mounted and actively managing scenario fetching. */
+  readonly runPageActive = this.runPageActiveState.asReadonly();
+
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`（いつ消えるかは正面の口が決める: 次の
@@ -72,12 +117,15 @@ export class RunCommands {
   }
 
   /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
-  start(intent: Intent, file: string): void {
+  start(intent: Intent, file: string, options: { preserveScenario?: boolean } = {}): void {
     const draftSpeed = this.draftSpeedState();
-    const effective =
+    let effective =
       draftSpeed !== undefined && intent.speed === undefined
         ? { ...intent, speed: draftSpeed }
         : intent;
+    if (!options.preserveScenario) {
+      effective = applyScenarioDraftToIntent(effective, this.draftScenarioState());
+    }
     this.draftSpeedState.set(undefined);
     this.send('start', () => this.front.run.start(effective, { file }));
   }
@@ -100,6 +148,21 @@ export class RunCommands {
   /** Set or clear the Tier 2 idle target speed override used for the next launch. */
   setDraftSpeed(speed: DraftSpeed | undefined): void {
     this.draftSpeedState.set(speed);
+  }
+
+  /** Publish the available scenarios for a configuration file. */
+  setScenarioOptions(options: ScenarioOptionsState | null): void {
+    this.scenarioOptionsState.set(options);
+  }
+
+  /** Set the shared FreeRun (null) / scenario path selection, or undefined to defer to session/draft. */
+  setDraftScenario(scenario: string | null | undefined): void {
+    this.draftScenarioState.set(scenario);
+  }
+
+  /** Mark whether RunPage is mounted so ControlBar avoids duplicate scenario fetches. */
+  setRunPageActive(active: boolean): void {
+    this.runPageActiveState.set(active);
   }
 
   /** Clear transient page-level check/validation blocking when leaving the Run page. */
