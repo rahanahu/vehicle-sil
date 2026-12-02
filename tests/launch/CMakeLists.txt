@@ -37,7 +37,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
        vehicle_sil::j1939 # the networks that the check's reports show (test_check_reports.cpp)
        rapidyaml) # parsing schema/*.json in test_shared_values.cpp
 # Standalone standard SIL Kit dual-bus test fixture (zero vehicle_sil headers or libs).
-add_executable(standard_silkit_dual_bus_peer standard_silkit_dual_bus_peer.cpp)
+add_executable(standard_silkit_dual_bus_peer standard_silkit_dual_bus_peer/main.cpp)
 target_link_libraries(standard_silkit_dual_bus_peer PRIVATE SilKit::SilKit)
 set_target_properties(standard_silkit_dual_bus_peer PROPERTIES
   CXX_STANDARD 17
@@ -49,7 +49,7 @@ vehicle_sil_copy_runtime_dlls(standard_silkit_dual_bus_peer)
 add_test(NAME standard_silkit_dual_bus_peer.no_vehicle_sil_includes
          COMMAND ${CMAKE_COMMAND}
                  -DROOT=${PROJECT_SOURCE_DIR}
-                 -DFILES=tests/launch/standard_silkit_dual_bus_peer.cpp
+                 -DDIR=tests/launch/standard_silkit_dual_bus_peer
                  -DFORBIDDEN_PREFIXES=vehicle_sil/
                  -DONLY_PREFIXES=ON
                  -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
