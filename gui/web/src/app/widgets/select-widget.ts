@@ -34,8 +34,6 @@ import { VariableFrame } from './variable-frame';
     .select {
       display: block;
       max-inline-size: 100%;
-      padding-block: var(--app-space-2);
-      border-block-end: 1px solid var(--mat-sys-outline);
     }
   `,
 })

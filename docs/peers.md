@@ -172,6 +172,7 @@ $B/tools/sim_controller/vehicle_sil_sim_controller --registry-uri $URI --require
 - Running Vector's executable instead (it needs a CANoe license) has not been verified yet.
 - In peers that use `SilKitCanPort`, set `SilKitCanPortOptions::transmit_queue_capacity` to no more than the simulator's `--transmit-queue` (default 64).
 - If the simulator's transmit queue overflows, frames are not sent.
+- To suppress CAN communication selectively in `[from_ms, until_ms)`, pass `--fault <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>` (repeatable) to `vehicle_sil_can_bus_simulator`. This is a selective communication cutoff (not Bus Off) that keeps virtual-time synchronization and passive `vehicle_sil_can_tap_*` observers (`preserve_tap = true`) intact; it suppresses frames whose wire interval `[tx.start, tx.end]` overlaps `[from_ms, until_ms)` (TX/RX boundary symmetry holds per frame, whereas under a pre-`until_ms` multi-frame burst a `tx` cut clears the sender's queue while an unfaulted sender's backlog under an `rx` cut can still deliver frames with `tx.start >= until_ms`). Align `from_ms` and `until_ms` to multiples of `SimulationStepSizeNanoseconds`.
 - For the rules, the assumptions for determinism and the limitations, see "Bus timing (`CanBusModel`)" and "Simple CAN Network Simulator (`vehicle_sil::can_netsim`, `vehicle_sil_can_bus_simulator`)" in [internals/can.md](internals/can.md).
 
 ## See also

@@ -4,7 +4,7 @@ import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
-import { CHECK_DELAY_MS, RunPage } from './run-page';
+import { CHECK_DELAY_MS } from './run-page';
 import { createRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage: scenarios, handover, variants, and parameters', () => {
@@ -52,7 +52,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         },
       };
     };
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithHandover());
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -79,10 +79,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     TestBed.tick();
     expect(disabled(button(fixture, 'start'))).toBe(true);
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectScenario(s: string | null): void;
       selectAfterScenario(v: 'stop' | 'pause'): void;
-    };
+    }>(fixture);
     const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
       .path;
     page.selectScenario(firstScenario);
@@ -287,7 +287,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         },
       },
     };
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithHandover);
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -356,7 +356,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         },
       },
     };
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithHandover);
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -402,11 +402,11 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     ).toBe(false);
 
     // Choose variant + scenario -> case usage check shows calm case guidance
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectVariant(v: string | null): void;
       selectScenario(s: string | null): void;
       selectCase(c: string | null): void;
-    };
+    }>(fixture);
     const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
       .path;
     page.selectVariant('small');
@@ -667,11 +667,11 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     (await checkRequest()).flush(makeCheck('big', null, 40, 'usage'));
     await settle();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectVariant(v: string | null): void;
       selectScenario(s: string | null): void;
       selectCase(c: string | null): void;
-    };
+    }>(fixture);
     const thrInput = () =>
       (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>(
         '[data-testid="param-input-throttle"]',
@@ -812,7 +812,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     const router = TestBed.inject(Router);
     const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -896,11 +896,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     answerScenarios();
     await settle();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       initialTimelineCursor: () => number | null;
       selected: () => string | null;
-      start: () => void;
-    };
+    }>(fixture);
     expect(page.initialTimelineCursor()).toBe(20);
 
     // Rerunning clears initialTimelineCursor and strips ?at= from URL
@@ -914,12 +913,22 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       replaceUrl: true,
     });
 
+    const rerunId = (response('run') as { run_id: string }).run_id;
+    harness.fake.last().send({ type: 'session', stream_seq: 2, session: endedSession(rerunId) });
+    harness.fake.last().send({ type: 'synced', stream_seq: 3, run_id: rerunId, last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    answerScenarios();
+    await settle();
+
     // External session transition while ?at= is set also clears initialTimelineCursor; start() clears ?at= too
     queryParams$.next(convertToParamMap({ at: '35' }));
     TestBed.tick();
     expect(page.initialTimelineCursor()).toBe(35);
-    harness.fake.last().send({ type: 'session', stream_seq: 2, session: endedSession('43') });
-    harness.fake.last().send({ type: 'synced', stream_seq: 3, run_id: '43', last_seq: 1 });
+    harness.fake.last().send({ type: 'session', stream_seq: 4, session: endedSession('43') });
+    harness.fake.last().send({ type: 'synced', stream_seq: 5, run_id: '43', last_seq: 1 });
     await advance(BATCH_MS);
     TestBed.tick();
     await advance(CHECK_DELAY_MS);
@@ -932,8 +941,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     TestBed.tick();
     expect(page.initialTimelineCursor()).toBe(45);
     expect(page.selected()).not.toBeNull();
-    page.start();
+    button(fixture, 'start').click();
+    TestBed.tick();
     harness.http.expectOne('api/run').flush(response('run'));
+    TestBed.tick();
     expect(page.initialTimelineCursor()).toBeNull();
   });
 
@@ -953,7 +964,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     const firstScenario = scenariosBody.scenarios[0].path;
     const secondScenario = scenariosBody.scenarios[1]?.path ?? 'scenarios/other.yaml';
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithTail);
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -1048,10 +1059,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(button(fixture, 'start').textContent).toContain('もう一度実行');
 
     // Switching scenario marks previous result stale across status bar, scenario card, and result card
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectScenario: (s: string | null) => void;
       recordAfterFailMs: () => string;
-    };
+    }>(fixture);
     page.selectScenario(secondScenario);
     TestBed.tick();
     await advance(CHECK_DELAY_MS);

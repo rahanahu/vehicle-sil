@@ -66,6 +66,7 @@ const FRONT_DOOR_HTML = [
 // (an alias must be added to LOW_LEVEL_FIELDS too). A new file that needs one of these is added here with a reason in the PR.
 const DISPLAY_ONLY_FILES = [
   'src/app/run/run-status.ts',
+  'src/app/run/run-outcome.ts',
   'src/app/run/run-session.ts',
   'src/app/core/session/simulation-time.ts',
   'src/app/run/run-page.ts',

@@ -20,6 +20,7 @@ import {
   CanLatestEntry,
   CanVisibilityState,
   isCanLatestStale,
+  isRunActive,
   parseCanHexId,
 } from '@vehicle-sil/gui-client';
 import { EMPTY, Subject, switchMap, takeUntil } from 'rxjs';
@@ -295,8 +296,16 @@ export class CanPage {
   protected readonly snapshot = this.monitor.snapshot;
   protected readonly summary = this.monitor.summary;
   protected readonly visibility = this.monitor.visibility;
-  protected readonly pausedFollow = computed(() =>
-    this.isReplay() ? false : this.monitor.pausedFollow(),
+  /** ライブ実行が進行中かつ記録待ち/記録中であるか（停止済み・終了後は追従一時停止を発火させない）。 */
+  protected readonly isLiveRunning = computed(
+    () =>
+      !this.isReplay() &&
+      isRunActive(this.server.session()) &&
+      this.visibility() !== 'ended' &&
+      this.visibility() !== 'unattached',
+  );
+  protected readonly pausedFollow = computed(
+    () => this.isLiveRunning() && this.monitor.pausedFollow(),
   );
   protected readonly newWhilePaused = this.monitor.newWhilePaused;
 
@@ -610,6 +619,13 @@ export class CanPage {
     // この画面が開いている間だけライブ CAN フレーム購読を有効化する（離脱時に自動で unwatch_can）
     this.monitor.watch();
 
+    // 実行停止・終了後は追従一時停止状態を解除し、「継続中」バナーを残さない
+    effect(() => {
+      if (!this.isLiveRunning() && untracked(() => this.monitor.pausedFollow())) {
+        untracked(() => this.monitor.resumeFollow());
+      }
+    });
+
     // クエリ引数（?timeline=&at=&view=&mode=）からリプレイ表示・フォーカス・表示モードを復元する
     this.route?.queryParamMap
       .pipe(
@@ -704,7 +720,7 @@ export class CanPage {
         return;
       }
 
-      if (this.pausedFollow()) return;
+      if (!this.isLiveRunning() || this.pausedFollow()) return;
       el.scrollTop = el.scrollHeight;
       this.lastScrollTop = el.scrollTop;
     });
@@ -795,6 +811,10 @@ export class CanPage {
   }
 
   protected togglePauseFollow(): void {
+    if (!this.isLiveRunning()) {
+      if (this.monitor.pausedFollow()) this.resumeFollow();
+      return;
+    }
     if (this.pausedFollow()) {
       this.resumeFollow();
     } else {
@@ -875,7 +895,7 @@ export class CanPage {
   }
 
   protected onTableScroll(): void {
-    if (this.isReplay() || this.viewKind() !== 'trace') return;
+    if (!this.isLiveRunning() || this.viewKind() !== 'trace') return;
     const el = this.tableWrapper()?.nativeElement;
     if (!el) return;
     const top = el.scrollTop;

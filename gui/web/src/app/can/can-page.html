@@ -1,5 +1,5 @@
 <div class="row between gap-b">
-  <h1 i18n>CAN モニター</h1>
+  <h1 class="page-title-sr-only" i18n>CAN モニター</h1>
   @if (!(auth.rejected() && !auth.token())) {
     <div class="row min0 toolbar-actions">
       <div
@@ -93,6 +93,7 @@
             type="button"
             class="tool-btn"
             data-testid="can-pause-follow"
+            [disabled]="!isLiveRunning() && !pausedFollow()"
             [attr.aria-pressed]="pausedFollow()"
             (click)="togglePauseFollow()"
           >
@@ -173,20 +174,15 @@
 
   @if (isReplay()) {
     @if (replayLoading()) {
-      <p
-        class="row between pad mb2 banner t-sec"
-        role="status"
-        data-testid="can-replay-loading"
-        i18n
-      >
+      <p class="pad mb2 banner t-sec" role="status" data-testid="can-replay-loading" i18n>
         タイムラインの CAN 記録を読み込んでいます…
       </p>
     } @else if (replayError(); as err) {
-      <p class="row between pad mb2 banner t-err" role="alert" data-testid="can-replay-error">
+      <p class="pad mb2 banner t-err" role="alert" data-testid="can-replay-error">
         {{ err }}
       </p>
     } @else if (replayModel(); as replay) {
-      <div class="row between pad mb2 banner t-sec" role="status" data-testid="can-replay-banner">
+      <div class="pad mb2 banner t-sec" role="status" data-testid="can-replay-banner">
         <div class="row">
           <strong lang="en" data-testid="can-replay-title">{{ replay.title }}</strong>
           @if (replay.durationMs !== null) {
@@ -214,21 +210,11 @@
       </div>
 
       @if (replay.recordingState === 'not-recorded') {
-        <p
-          class="row between pad mb2 banner t-err"
-          role="status"
-          data-testid="can-banner-not-recorded"
-          i18n
-        >
+        <p class="pad mb2 banner t-err" role="status" data-testid="can-banner-not-recorded" i18n>
           このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。
         </p>
       } @else if (replay.recordingState === 'empty') {
-        <p
-          class="row between pad mb2 banner t-sec"
-          role="status"
-          data-testid="can-banner-empty-recorded"
-          i18n
-        >
+        <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-empty-recorded" i18n>
           CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
       }
@@ -243,39 +229,24 @@
   } @else {
     <!-- 接続断・可視性バナー（未接続 / 記録オフ / 待機中 / 終了 を「トラフィックなし」と混同しない） -->
     @if (server.connectionState() === 'closed') {
-      <p
-        class="row between pad mb2 banner t-err"
-        role="status"
-        data-testid="can-banner-disconnected"
-        i18n
-      >
+      <p class="pad mb2 banner t-err" role="status" data-testid="can-banner-disconnected" i18n>
         サーバーとの接続が切れています。表示中のフレームは古い可能性があります。
       </p>
     } @else if (server.connectionState() === 'connecting') {
-      <p
-        class="row between pad mb2 banner t-sec"
-        role="status"
-        data-testid="can-banner-connecting"
-        i18n
-      >
+      <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-connecting" i18n>
         サーバーへ接続しています…
       </p>
     } @else {
       @switch (visibility()) {
         @case ('unattached') {
-          <p
-            class="row between pad mb2 banner t-sec"
-            role="status"
-            data-testid="can-banner-unattached"
-            i18n
-          >
+          <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-unattached" i18n>
             実行が接続されていません。<a routerLink="/">「実行」の画面</a>で「仮想時刻付き CAN
             フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。
           </p>
         }
         @case ('not-recording') {
           <p
-            class="row between pad mb2 banner t-err"
+            class="pad mb2 banner t-err"
             role="status"
             data-testid="can-banner-not-recording"
             [attr.data-reason]="summary()?.reason"
@@ -308,22 +279,12 @@
           </p>
         }
         @case ('waiting') {
-          <p
-            class="row between pad mb2 banner t-sec"
-            role="status"
-            data-testid="can-banner-waiting"
-            i18n
-          >
+          <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-waiting" i18n>
             CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。
           </p>
         }
         @case ('ended') {
-          <p
-            class="row between pad mb2 banner t-sec"
-            role="status"
-            data-testid="can-banner-ended"
-            i18n
-          >
+          <p class="pad mb2 banner t-sec" role="status" data-testid="can-banner-ended" i18n>
             実行は終了しました。記録されたフレームを表示しています。
           </p>
         }
@@ -367,7 +328,7 @@
 
   <!-- 欠落警告バナー -->
   @if (totalDropped() > 0) {
-    <div class="row between pad mb2 banner t-err" role="status" data-testid="can-dropped-banner">
+    <div class="pad mb2 banner t-err" role="status" data-testid="can-dropped-banner">
       <div class="row">
         <span aria-hidden="true">⚠</span>
         <strong i18n>{{ totalDropped() }} 件の CAN フレームが欠落しました:</strong>
@@ -396,7 +357,7 @@
 
   <!-- J1939 モードでの 11-bit 標準フレーム除外表示 -->
   @if (mode() === 'j1939' && excludedStdCount() > 0) {
-    <p class="row between pad mb2 banner t-sec" data-testid="can-j1939-excluded" i18n>
+    <p class="pad mb2 banner t-sec" data-testid="can-j1939-excluded" i18n>
       11-bit 標準フレーム {{ excludedStdCount() }} 件は J1939 対象外のため除外しています（Raw CAN
       モードで確認できます）。
     </p>

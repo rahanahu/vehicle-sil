@@ -699,6 +699,51 @@ describe('CanPage', () => {
     TestBed.tick();
     expect(latestRows()).toHaveLength(3);
   });
+
+  it('does not trigger can-paused-banner when scrolling up after run has ended or stopped, and clears pause on end', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 0.0, 0, 0x123, 0, 2, 'AA01'],
+      [2, 5.0, 0, 0x124, 0, 2, 'BB02'],
+    ]);
+    await advance();
+
+    const wrapper = byId('can-table-wrapper')!;
+    const comp = fixture.componentInstance as unknown as {
+      lastScrollTop: number;
+    };
+    Object.defineProperty(wrapper, 'scrollHeight', { configurable: true, value: 800 });
+    Object.defineProperty(wrapper, 'clientHeight', { configurable: true, value: 300 });
+    let scrollTopVal = 500;
+    Object.defineProperty(wrapper, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopVal,
+      set: (v: number) => {
+        scrollTopVal = v;
+      },
+    });
+
+    // While live run is active, scrolling up pauses UI follow and shows banner
+    comp.lastScrollTop = 500;
+    scrollTopVal = 200;
+    wrapper.dispatchEvent(new Event('scroll'));
+    TestBed.tick();
+    expect(byId('can-paused-banner')).not.toBeNull();
+
+    // Ending the run clears the active pause banner so "simulation and recording continue" does not linger
+    sendHello(baseCanSummary({ state: 'ended', total_frames: 2 }), 'run-1');
+    await advance();
+    expect(byId('can-paused-banner')).toBeNull();
+
+    // Scrolling up further after run ended must NOT re-trigger pause-follow or can-paused-banner
+    comp.lastScrollTop = 200;
+    scrollTopVal = 40;
+    wrapper.dispatchEvent(new Event('scroll'));
+    TestBed.tick();
+    expect(byId('can-paused-banner')).toBeNull();
+    expect((byId('can-pause-follow') as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
 describe('CanPage replay & cross-navigation', () => {

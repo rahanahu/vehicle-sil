@@ -230,6 +230,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0005 | registry | participant が終わった直後に別の participant が参加すると、まれに、5 秒（`Middleware.ConnectTimeoutSeconds`）待ってから「Timeout during connection handshake with the SIL Kit Registry」で失敗する。作り直せば接続できる |
 | 0006 | coordinated の participant（実行の ECU） | 実行が required にしていない participant（`--name` の打ち間違いなど）が、開始の途中で Error から先へ進むことがある。`ParticipantRuntime::start()` は失敗にするが、SIL Kit がその participant の停止を受け付けないことがあり、最大で `shutdown_timeout` の間残って、その間は全 participant の仮想時間が 0 のままになる。まれに、`start()` が戻り、その participant は 1 ステップも実行せず、何も報告しない |
 | 0007 | SIL Kit のヘッダーでコンパイルし、lifecycle を始めるすべてのプログラム（変更はヘッダーだけの C++ API にある）。`vehicle_sil_launch serve` のように participant を次々に作っては破棄するプロセスで問題になる | MinGW では、lifecycle を始めた participant 1 つごとに Win32 の `Event` ハンドルが 1 つ増える（「[MinGW GCC（`winpthreads`）: `std::recursive_mutex` の破棄で Win32 の `Event` ハンドルがリークする](#mingw-gccwinpthreads-stdrecursive_mutex-の破棄で-win32-の-event-ハンドルがリークする)」） |
+| 0008 | ネットワークシミュレーターを作る participant（`vehicle_sil_can_bus_simulator`） | `INetworkSimulator::GetControllerMetadata` がなく、シミュレーターが `ControllerDescriptor` から `(participantName, controllerName, networkName)` を解決できない（participant や controller 名で対象を絞る CAN 遮断ルールが一致しない） |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -275,7 +276,7 @@ Windows（非静的 MinGW ビルド）では `SilKit.dll` が実行ファイル�
 | SIL Kit | CAN | `CreateCanController`、`ICanController::Start/Stop/SendFrame/SetBaudRate`（`SetBaudRate` と `Start` は CommunicationReady のハンドラーから）、`AddFrameHandler`、`AddFrameTransmitHandler`、`AddErrorStateChangeHandler`（ネットワークシミュレーターがいるときだけ通知が来る）、`SendFrame` の userContext に送信時刻を入れる（簡易 CAN Network Simulator との取り決め） |
 | SIL Kit | Ethernet（`vehicle_sil::eth_silkit`、コントローラーを作るのは `vehicle_sil::peer` の `Ecu::ethernet()`） | `CreateEthernetController`、`IEthernetController::Activate/Deactivate/SendFrame`（`Activate` は CommunicationReady のハンドラーから）、`AddFrameHandler`（RX だけ）、`AddFrameTransmitHandler`、`AddStateChangeHandler` |
 | SIL Kit | Ethernet（`vehicle_sil::ethernet_bridge_core`） | `CreateEthernetController`、`IEthernetController::Activate/Deactivate/SendFrame`（`Activate` は CommunicationReady のハンドラーから）、`AddFrameHandler`（RX の向きだけ）、`AddFrameTransmitHandler`（`Transmitted` 以外の確認だけ） |
-| SIL Kit | Network Simulator（experimental、`vehicle_sil::can_netsim`） | `Experimental::Participant::CreateNetworkSimulator`、`INetworkSimulator::SimulateNetwork/Start`、`ISimulatedNetwork`、`Can::ISimulatedCanController`、`Can::ICanEventProducer::Produce`（フレーム、送信確認、状態の変化） |
+| SIL Kit | Network Simulator（experimental、`vehicle_sil::can_netsim`） | `Experimental::Participant::CreateNetworkSimulator`、`INetworkSimulator::SimulateNetwork/Start/GetControllerMetadata`、`ControllerMetadata`、`ISimulatedNetwork`、`Can::ISimulatedCanController`、`Can::ICanEventProducer::Produce`（フレーム、送信確認、状態の変化） |
 | SIL Kit | プロセス内レジストリ（`Simulation`、`vehicle_sil_launch run`） | `Vendor::Vector::CreateSilKitRegistry`、`StartListening` |
 
 ## 実装が前提にしている上流の挙動
@@ -358,7 +359,7 @@ CAN の `SendFrame` の userContext は、ポインタの値（64 ビット）�
 
 ### Network Simulator
 
-Network Simulator API（experimental）: あるネットワークの模擬を引き受ける participant が現れると、そのネットワークの CAN コントローラーは詳細シミュレーションに切り替わり、送信の要求、ボーレート、モードの変更をその participant に送信します。コントローラーの状態（`Started` など）は、シミュレーターが返す状態の変化で初めて変わります。`ControllerDescriptor` は見つけた順の通し番号で、決定的ではありません。
+Network Simulator API（experimental）: あるネットワークの模擬を引き受ける participant が現れると、そのネットワークの CAN コントローラーは詳細シミュレーションに切り替わり、送信の要求、ボーレート、モードの変更をその participant に送信します。コントローラーの状態（`Started` など）は、シミュレーターが返す状態の変化で初めて変わります。`ControllerDescriptor` は見つけた順の通し番号で、決定的ではありません。パッチ 0008 は VAsio のワイヤプロトコルを変えずに `GetControllerMetadata` で `ControllerDescriptor` に対する読み取り専用の `(participantName, controllerName, networkName)` メタデータを公開するため、未改変の `libSilKit` を使う標準 participant とも相互運用できます。
 
 コントローラーがシミュレーターを見つける前に呼んだ `SetBaudRate()` と `Start()` は、trivial simulation で処理され、見つけた後もシミュレーターに送り直されません。すでに見つけているシミュレーターは、コントローラーを作った時点で同じスレッドから通知されます。vehicle-sil のポートは、どちらも CommunicationReady のハンドラーで呼ぶので、coordinated の participant の設定は、起動の順によらずシミュレーターに届きます。autonomous の participant（途中から入るもの、ブリッジ）と、コントローラーを作ってすぐ呼ぶほかのプログラムの設定は、届くとは限りません。そのため、簡易 CAN Network Simulator は、ビットレートが届かなければ `--default-bitrate` を使い、モードを一度も伝えてこないコントローラーを、始めたものとして扱います（送信を止めるのは、`Started` 以外のモードを伝えてきたコントローラーだけです）。シミュレーションが始まった後の送信は、すべてシミュレーターを通ります。Ethernet も同じ作りです（見つける前の `Activate()` は手元の状態だけを LinkUp にし、2 回目の `Activate()` は何もしません）。
 
@@ -518,7 +519,7 @@ required でない coordinated の participant が、この順になります。
 
 ## SIL Kit へのパッチ
 
-`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（固定コミット）に `git format-patch` で作ったもので、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006 と 0007 は上流の単体テストを含みます。
+`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（固定コミット）に `git format-patch` で作ったもので、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008 は上流の単体テストを含みます。
 
 | パッチ | 直すもの |
 |---|---|
@@ -529,8 +530,9 @@ required でない coordinated の participant が、この順になります。
 | [0005](#0005-registry-が接続の閉じた-participant-を通知しない) | registry が、接続の閉じた participant を通知しない |
 | [0006](#0006-開始の待ちが終わったときに-lifecycle-が-error-を離れない) | 開始の待ちが終わったときに、lifecycle が Error を離れない |
 | [0007](#0007-c-api-の-startlifecycle-が始めるスレッドを-join-する) | C++ API の `StartLifecycle()` が始めるスレッドを join する |
+| [0008](#0008-ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する) | ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する |
 
-**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007 は上流の `main` を確認していません）。
+**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008 は上流の `main` を確認していません）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
@@ -601,6 +603,16 @@ required でない coordinated の participant が、この順になります。
 **上流の再現テスト**: `Test_HourglassOrchestration.SilKit_LifecycleService_Destructor_JoinsTheWaiterOfStartLifecycle`（パッチに含む）
 
 **検証**: 上流のテストと、vehicle-sil の `serve.windows`（Windows、MinGW）で確認しています。`serve` のハンドル数は 30 Run でも 100 Run でも変わりません。パッチがなければ 1 Run ごとに 1 つ増え、試験は落ちます。上流のテストは、パッチがなければどのプラットフォームでも落ちます。
+
+### 0008: ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する
+
+**内容**: 読み取り専用でスレッドセーフな検索 API `INetworkSimulator::GetControllerMetadata(ControllerDescriptor, ControllerMetadata&)` と C API `SilKit_Experimental_NetworkSimulator_GetControllerMetadata`（Windows の `SilKitFPTR` 互換のため C++ ラッパーは `static void SilKitCALL` コールバックを使用）を追加し、`NetworkSimulatorInternal::_serviceDescriptorByControllerDescriptor` から `(participantName, controllerName, networkName)` を取得できるようにする。マップは専用の `_serviceDescriptorMutex` で保護し、模擬ネットワークへの通知の前にロックを解放する。検索に失敗したときは `outMetadata` を空にして `false` を返す。VAsio のワイヤプロトコルは変更しないため、未改変の `libSilKit` にリンクした標準 participant とも相互運用できる。
+
+**vehicle-sil が必要とする理由**: `CanBusSimulator` は、発見順の非決定的な `ControllerDescriptor` 番号に頼らず、participant 名と任意の controller 名で CAN 選択遮断ルールを一致させるため、発見した各コントローラーの `(participantName, controllerName, networkName)` を必要とする。
+
+**上流の再現テスト**: `Test_CapiNetSim.netsim_function_mapping`、`Test_CapiNetSim.netsim_nullpointer_params`、`Test_HourglassNetSim.SilKit_Experimental_NetworkSimulator_GetControllerMetadata`（パッチに含む）。
+
+**検証**: 上流の単体テスト（厳格な C11 ヘッダチェックを含む）と vehicle-sil の `can_netsim.*`（並行検索と未改変 `libSilKit` 標準 participant との相互運用を含む）で確認しています。
 
 ## 上流を更新する手順
 

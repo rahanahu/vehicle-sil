@@ -230,6 +230,7 @@ The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied
 | 0005 | Registry | When a participant joins right after another one ended, it rarely fails after waiting 5 seconds (`Middleware.ConnectTimeoutSeconds`) with "Timeout during connection handshake with the SIL Kit Registry". Creating the participant again connects. |
 | 0006 | Coordinated participants (the ECUs of a run) | A participant that the run does not require (a mistyped `--name`, for example) can leave Error again during the start. `ParticipantRuntime::start()` still fails for it, but SIL Kit may not take its stop, so it can stay for up to `shutdown_timeout` and hold the virtual time of all participants at 0 meanwhile. Rarely, `start()` returns and the participant then runs no step and reports nothing. |
 | 0007 | Every program compiled with the SIL Kit headers that starts a lifecycle (the change is in the header-only C++ API). It matters for a process that creates and destroys participants one after the other, such as `vehicle_sil_launch serve` | With MinGW, one Win32 `Event` handle more for each participant that started its lifecycle (see "[MinGW GCC (`winpthreads`): `std::recursive_mutex` leaks a Win32 `Event` handle on destruction](#mingw-gcc-winpthreads-stdrecursive_mutex-leaks-a-win32-event-handle-on-destruction)"). |
+| 0008 | The participant that creates the network simulator (`vehicle_sil_can_bus_simulator`) | `INetworkSimulator::GetControllerMetadata` is unavailable, so the simulator cannot resolve `(participantName, controllerName, networkName)` for a `ControllerDescriptor` (targeted CAN fault rules cannot match controllers by participant or controller name). |
 
 The registry that `vehicle_sil_launch run` starts, and the executables built with vehicle-sil, have all patches applied.
 
@@ -275,7 +276,7 @@ On Windows (non-static MinGW builds), `SilKit.dll` is written to a different dir
 | SIL Kit | CAN | `CreateCanController`, `ICanController::Start/Stop/SendFrame/SetBaudRate` (`SetBaudRate` and `Start` from the CommunicationReady handler), `AddFrameHandler`, `AddFrameTransmitHandler`, `AddErrorStateChangeHandler` (notifications come only when a network simulator is present), the transmission time in the userContext of `SendFrame` (an agreement with the simple CAN Network Simulator) |
 | SIL Kit | Ethernet (`vehicle_sil::eth_silkit`; `Ecu::ethernet()` of `vehicle_sil::peer` creates the controller) | `CreateEthernetController`, `IEthernetController::Activate/Deactivate/SendFrame` (`Activate` from the CommunicationReady handler), `AddFrameHandler` (RX only), `AddFrameTransmitHandler`, `AddStateChangeHandler` |
 | SIL Kit | Ethernet (`vehicle_sil::ethernet_bridge_core`) | `CreateEthernetController`, `IEthernetController::Activate/Deactivate/SendFrame` (`Activate` from the CommunicationReady handler), `AddFrameHandler` (RX direction only), `AddFrameTransmitHandler` (only acknowledgements other than `Transmitted`) |
-| SIL Kit | Network Simulator (experimental, `vehicle_sil::can_netsim`) | `Experimental::Participant::CreateNetworkSimulator`, `INetworkSimulator::SimulateNetwork/Start`, `ISimulatedNetwork`, `Can::ISimulatedCanController`, `Can::ICanEventProducer::Produce` (frames, transmit acknowledgements, state changes) |
+| SIL Kit | Network Simulator (experimental, `vehicle_sil::can_netsim`) | `Experimental::Participant::CreateNetworkSimulator`, `INetworkSimulator::SimulateNetwork/Start/GetControllerMetadata`, `ControllerMetadata`, `ISimulatedNetwork`, `Can::ISimulatedCanController`, `Can::ICanEventProducer::Produce` (frames, transmit acknowledgements, state changes) |
 | SIL Kit | In-process registry (`Simulation`, `vehicle_sil_launch run`) | `Vendor::Vector::CreateSilKitRegistry`, `StartListening` |
 
 ## Upstream behavior the implementation relies on
@@ -358,7 +359,7 @@ The userContext of a CAN `SendFrame` is carried as a pointer value (64 bits). It
 
 ### Network Simulator
 
-Network Simulator API (experimental): when a participant appears that takes over the simulation of a network, the CAN controllers of that network switch to detailed simulation and send transmit requests, baud rate changes and mode changes to that participant. The controller state (`Started` and others) changes only with the state change that the simulator returns. `ControllerDescriptor` is a serial number in order of discovery and is not deterministic.
+Network Simulator API (experimental): when a participant appears that takes over the simulation of a network, the CAN controllers of that network switch to detailed simulation and send transmit requests, baud rate changes and mode changes to that participant. The controller state (`Started` and others) changes only with the state change that the simulator returns. `ControllerDescriptor` is a serial number in order of discovery and is not deterministic. Patch 0008 exposes read-only `(participantName, controllerName, networkName)` metadata for a `ControllerDescriptor` via `GetControllerMetadata` without changing the VAsio wire protocol, so the simulator interoperates with unmodified `libSilKit` standard participants.
 
 `SetBaudRate()` and `Start()` called before the controller discovers the simulator are handled by trivial simulation and are not sent to the simulator again after the discovery. A simulator that is already discovered is notified on the same thread when the controller is created. The ports of vehicle-sil call both in the CommunicationReady handler, so the settings of coordinated participants reach the simulator whatever the start order. The settings of autonomous participants (those that join midway, and bridges) and of other programs that call them right after creating the controller do not necessarily arrive. The simple CAN Network Simulator therefore uses `--default-bitrate` if no bit rate arrives, and treats a controller that never reported a mode as started (it stops transmission only for controllers that reported a mode other than `Started`). After the simulation starts, every transmission goes through the simulator. Ethernet works the same way: an `Activate()` before the discovery sets only the local state to LinkUp, and a second `Activate()` does nothing.
 
@@ -518,7 +519,7 @@ Nothing tells the joining participant that the other one is gone.
 
 ## Patches to SIL Kit
 
-The patches in `patches/sil-kit/` were created with `git format-patch` on the upstream tag `v5.0.8` (the pinned commit) and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006 and 0007 include upstream unit tests.
+The patches in `patches/sil-kit/` were created with `git format-patch` on the upstream tag `v5.0.8` (the pinned commit) and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007 and 0008 include upstream unit tests.
 
 | Patch | What it fixes |
 |---|---|
@@ -529,8 +530,9 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 | [0005](#0005-the-registry-does-not-advertise-a-participant-whose-connection-has-closed) | The registry does not advertise a participant whose connection has closed |
 | [0006](#0006-the-lifecycle-does-not-leave-error-when-a-wait-of-the-start-ends) | The lifecycle does not leave Error when a wait of the start ends |
 | [0007](#0007-join-the-thread-that-startlifecycle-starts-in-the-c-api) | Joins the thread that `StartLifecycle()` starts in the C++ API |
+| [0008](#0008-expose-controller-service-descriptor-metadata-in-the-network-simulator) | Exposes controller service descriptor metadata in the network simulator |
 
-**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006 and 0007, upstream `main` has not been checked).
+**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007 and 0008, upstream `main` has not been checked).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 
@@ -601,6 +603,16 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 **Upstream reproduction test**: `Test_HourglassOrchestration.SilKit_LifecycleService_Destructor_JoinsTheWaiterOfStartLifecycle` (in the patch)
 
 **Verification**: Verified with the upstream tests and with `serve.windows` of vehicle-sil (Windows, MinGW): the handle count of `serve` stays the same over 30 and 100 runs; without the patch it grows by 1 per run and the test fails. The upstream test fails without the patch on every platform.
+
+### 0008: Expose controller service descriptor metadata in the network simulator
+
+**Description**: Adds a read-only, thread-safe lookup `INetworkSimulator::GetControllerMetadata(ControllerDescriptor, ControllerMetadata&)` and the C API `SilKit_Experimental_NetworkSimulator_GetControllerMetadata` (with a `static void SilKitCALL` callback in the C++ wrapper for Windows `SilKitFPTR` compatibility) to read `(participantName, controllerName, networkName)` from `NetworkSimulatorInternal::_serviceDescriptorByControllerDescriptor`. A dedicated `_serviceDescriptorMutex` protects the map and is released before notifying simulated networks, and lookup misses clear `outMetadata` and return `false`. Because it does not alter the VAsio wire protocol, a simulator built with this patch interoperates with standard participants linked against unmodified `libSilKit`.
+
+**Why vehicle-sil needs it**: `CanBusSimulator` needs `(participantName, controllerName, networkName)` for each discovered `ControllerDescriptor` so selective CAN fault rules can target participants and controllers deterministically without relying on non-deterministic discovery-order descriptor numbers.
+
+**Upstream reproduction test**: `Test_CapiNetSim.netsim_function_mapping`, `Test_CapiNetSim.netsim_nullpointer_params`, and `Test_HourglassNetSim.SilKit_Experimental_NetworkSimulator_GetControllerMetadata` (in the patch).
+
+**Verification**: Verified with the upstream unit tests (including strict C11 header checks) and with `can_netsim.*` of vehicle-sil (including concurrent lookup and interoperability with unmodified `libSilKit` standard participants).
 
 ## Updating the upstream version
 

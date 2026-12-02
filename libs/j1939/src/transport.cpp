@@ -22,6 +22,32 @@ using namespace transport_wire;
             static_cast<std::uint8_t>(rawPgn >> 16)};
 }
 
+// Correlation token layout for BamTx frames:
+//   bits 40..63: 1-based session tag (0 means non-BAM)
+//   bits 32..39: packet sequence (0 for TP.CM_BAM, 1..255 for TP.DT)
+//   bits  0..31: session generation
+[[nodiscard]] constexpr std::uint64_t encode_bam_token(std::uint32_t tag, std::uint32_t generation,
+                                                       std::uint8_t seq) noexcept
+{
+    return (static_cast<std::uint64_t>(tag & 0xFFFFFFu) << 40) | (static_cast<std::uint64_t>(seq) << 32) |
+           static_cast<std::uint64_t>(generation);
+}
+
+[[nodiscard]] constexpr std::uint32_t decode_bam_tag(std::uint64_t token) noexcept
+{
+    return static_cast<std::uint32_t>((token >> 40) & 0xFFFFFFu);
+}
+
+[[nodiscard]] constexpr std::uint8_t decode_bam_seq(std::uint64_t token) noexcept
+{
+    return static_cast<std::uint8_t>((token >> 32) & 0xFFu);
+}
+
+[[nodiscard]] constexpr std::uint32_t decode_bam_generation(std::uint64_t token) noexcept
+{
+    return static_cast<std::uint32_t>(token & 0xFFFFFFFFu);
+}
+
 } // namespace
 
 void Transport::Session::on_timer(std::uint32_t /*tag*/) { transport->on_timer(*this); }
@@ -82,6 +108,8 @@ Transport::Session* Transport::allocate(Kind kind) noexcept
             s.retries = 0;
             s.gap = false;
             s.ready = false;
+            s.bam_outcome = Session::BamOutcome::None;
+            s.bam_awaiting_ack = false;
             return &s;
         }
     }
@@ -176,6 +204,8 @@ void Transport::release(Session& session) noexcept
     disarm(session);
     session.state = State::Free;
     session.node = -1;
+    session.bam_outcome = Session::BamOutcome::None;
+    session.bam_awaiting_ack = false;
     ++session.generation;
 }
 
@@ -297,8 +327,11 @@ void Transport::end_receive_released(Session& session, TransferResult result, Ab
 void Transport::finish(Session& session, TransferResult result, AbortReason reason, SimTime time)
 {
     Node& node = node_of(session);
+    const bool allPacketsSent =
+        session.packets > 0 && session.sent_high >= session.packets &&
+        !(session.kind == Kind::BamTx && result != TransferResult::Completed);
     const TransferEnd end{Pgn{session.raw_pgn}, session.destination, session.length, result, reason, time,
-                          TransferId{session.transfer}, session.packets > 0 && session.sent_high >= session.packets};
+                          TransferId{session.transfer}, allPacketsSent};
     release(session);
     if (result == TransferResult::Completed)
     {
@@ -481,9 +514,10 @@ void Transport::close_node_sessions(std::size_t node, SimTime time)
     const std::uint64_t before = next_order_;
     for (auto& s : sessions_)
     {
-        // A broadcast whose last packet left is complete (reported at the next step).
-        if (s.state == State::Free || s.state == State::BamFinished || s.order >= before ||
-            s.node != static_cast<std::int32_t>(node))
+        // A broadcast whose last packet left (or that already failed synchronously) is reported
+        // at the next step (or when its correlated transmit outcome arrives).
+        if (s.state == State::Free || s.state == State::BamFinished || s.state == State::BamFailed ||
+            s.order >= before || s.node != static_cast<std::int32_t>(node))
         {
             continue;
         }
@@ -585,7 +619,17 @@ void Transport::pump_responses()
     }
 }
 
-void Transport::on_control_sent(std::uint32_t tag, std::uint32_t generation)
+std::uint64_t Transport::control_token(std::uint32_t tag, std::uint32_t generation) noexcept
+{
+    const Session* s = find(tag, generation);
+    if (s == nullptr || s->kind != Kind::BamTx)
+    {
+        return 0;
+    }
+    return encode_bam_token(tag, generation, 0);
+}
+
+void Transport::on_control_sent(std::uint32_t tag, std::uint32_t generation, can::SendResult result)
 {
     Session* s = find(tag, generation);
     if (s == nullptr)
@@ -596,9 +640,19 @@ void Transport::on_control_sent(std::uint32_t tag, std::uint32_t generation)
     switch (s->state)
     {
     case State::BamAnnounce:
-        s->state = State::BamSending;
-        s->ready = false;
-        arm(*s, TimerKind::Scheduled, now + options_.bam_packet_interval);
+        if (result == can::SendResult::Failed)
+        {
+            // Ends at the next step: handlers are not called while flushing.
+            s->ready = false;
+            s->state = State::BamFailed;
+            arm(*s, TimerKind::Scheduled, now);
+        }
+        else
+        {
+            s->state = State::BamSending;
+            s->ready = false;
+            arm(*s, TimerKind::Scheduled, now + options_.bam_packet_interval);
+        }
         break;
     case State::RtsSent:
         arm(*s, TimerKind::Timeout, now + options_.timing.t3);
@@ -609,6 +663,63 @@ void Transport::on_control_sent(std::uint32_t tag, std::uint32_t generation)
         break;
     default:
         break;
+    }
+}
+
+void Transport::on_port_event(const can::PortEvent& event)
+{
+    if (event.kind == can::PortEvent::Kind::EventOverflow)
+    {
+        // Correlation was lost for any awaiting BAM finish: never synthesize Completed; cancel
+        // conservatively at max(last_packet_send_time, overflow_time).
+        for (auto& s : sessions_)
+        {
+            if (s.kind == Kind::BamTx && s.state == State::BamFinished && s.bam_awaiting_ack &&
+                s.bam_outcome == Session::BamOutcome::None)
+            {
+                s.bam_outcome = Session::BamOutcome::Failed;
+                arm(s, TimerKind::Scheduled, std::max(s.deadline, event.time));
+            }
+        }
+        return;
+    }
+    if (!event.correlated || event.token == 0)
+    {
+        return;
+    }
+    const std::uint32_t tag = decode_bam_tag(event.token);
+    if (tag == 0)
+    {
+        return;
+    }
+    const std::uint32_t generation = decode_bam_generation(event.token);
+    const std::uint8_t seq = decode_bam_seq(event.token);
+    Session* s = find(tag, generation);
+    if (s == nullptr || s->kind != Kind::BamTx)
+    {
+        return;
+    }
+    if (event.kind == can::PortEvent::Kind::TransmitFailed)
+    {
+        if (s->state == State::BamAnnounce || s->state == State::BamSending || s->state == State::BamFinished)
+        {
+            // TransmitFailed is sticky over Completed and keeps the earliest failure time.
+            if (s->bam_outcome != Session::BamOutcome::Failed || event.time < s->deadline)
+            {
+                s->bam_outcome = Session::BamOutcome::Failed;
+                arm(*s, TimerKind::Scheduled, event.time);
+            }
+        }
+        return;
+    }
+    if (event.kind == can::PortEvent::Kind::TransmitCompleted)
+    {
+        if (s->state == State::BamFinished && s->bam_awaiting_ack && seq == s->packets &&
+            s->bam_outcome == Session::BamOutcome::None)
+        {
+            s->bam_outcome = Session::BamOutcome::Completed;
+            arm(*s, TimerKind::Scheduled, event.time);
+        }
     }
 }
 
@@ -654,18 +765,38 @@ void Transport::flush_data(can::Port& port, std::size_t limit)
                 return;
             }
             const auto sequence = static_cast<std::uint8_t>(s->next);
-            if (network_.send_frame(data_frame(*s, sequence), s->node, port) == can::SendResult::QueueFull)
+            const std::uint64_t token = encode_bam_token(s->index + 1, s->generation, sequence);
+            const can::SendResult result = network_.send_frame(data_frame(*s, sequence), s->node, port, token);
+            if (result == can::SendResult::QueueFull)
             {
                 return;
+            }
+            if (result == can::SendResult::Failed)
+            {
+                // Ends at the next step: handlers are not called while flushing.
+                s->ready = false;
+                s->state = State::BamFailed;
+                arm(*s, TimerKind::Scheduled, now);
+                continue;
             }
             ++sent;
             s->ready = false;
             s->sent_high = s->next;
             if (s->next >= s->packets)
             {
-                // Ends at the next step: handlers are not called while flushing.
+                // Ends at the next step (or on the correlated transmit outcome): handlers are
+                // not called while flushing.
                 s->state = State::BamFinished;
-                arm(*s, TimerKind::Scheduled, now);
+                s->deadline = now;
+                if (port.transmit_capabilities() == can::TransmitCapabilities::Correlated)
+                {
+                    s->bam_awaiting_ack = true;
+                }
+                else
+                {
+                    s->bam_awaiting_ack = false;
+                    arm(*s, TimerKind::Scheduled, now);
+                }
             }
             else
             {
@@ -1113,6 +1244,19 @@ void Transport::on_rts_data(Session& session, const Message& message, std::int32
 void Transport::on_timer(Session& session)
 {
     session.timer = {};
+    if (session.kind == Kind::BamTx && session.bam_outcome != Session::BamOutcome::None)
+    {
+        if (session.bam_outcome == Session::BamOutcome::Failed)
+        {
+            ++network_.statistics_.transport_sessions_cancelled;
+            finish(session, TransferResult::Cancelled, AbortReason::None, session.deadline);
+        }
+        else
+        {
+            finish(session, TransferResult::Completed, AbortReason::None, session.deadline);
+        }
+        return;
+    }
     switch (session.state)
     {
     case State::BamSending:
@@ -1120,6 +1264,10 @@ void Transport::on_timer(Session& session)
         break;
     case State::BamFinished:
         finish(session, TransferResult::Completed, AbortReason::None, session.deadline);
+        break;
+    case State::BamFailed:
+        ++network_.statistics_.transport_sessions_cancelled;
+        finish(session, TransferResult::Cancelled, AbortReason::None, session.deadline);
         break;
     case State::RtsSent:
     case State::WaitCts:
