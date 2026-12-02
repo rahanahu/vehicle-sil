@@ -994,3 +994,184 @@ test('page.js ?at=<ms> deep link pins cursor once on first load and ignores inva
     assert.deepEqual(run.pinned, [], `expected no pinCursor for ${badSearch}`);
   }
 });
+
+test('page.js requests auth token over same-origin BroadcastChannel when sessionStorage is empty', async () => {
+  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
+  const stored = new Map();
+  let posted = null;
+  let closed = false;
+  let listener = null;
+
+  class MockBroadcastChannel {
+    constructor(name) {
+      assert.equal(name, 'vehicle-sil-gui-auth');
+    }
+    addEventListener(type, fn) {
+      if (type === 'message') listener = fn;
+    }
+    postMessage(msg) {
+      posted = msg;
+      // Ignore mismatched nonce, then deliver matching nonce
+      listener?.({ data: { type: 'token', nonce: 'wrong-nonce', token: 'bad' } });
+      listener?.({ data: { type: 'token', nonce: msg.nonce, token: 'bc-secret' } });
+    }
+    close() {
+      closed = true;
+    }
+  }
+
+  const makeEl = (id) => ({
+    id,
+    hidden: false,
+    textContent: '',
+    value: '',
+    dataset: {},
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    replaceChildren() {},
+    click() {},
+  });
+  const byId = new Map(
+    ['load', 'page-error', 'open', 'file', 'timeline-data'].map((id) => [id, makeEl(id)]),
+  );
+  const timeline = {
+    lang: '',
+    messages: null,
+    token: null,
+    src: '',
+    data: null,
+    fileName: '',
+    addEventListener() {},
+    pinCursor() {},
+  };
+  const mockWindow = {
+    VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
+    sessionStorage: {
+      getItem: (k) => stored.get(k) ?? null,
+      setItem: (k, v) => stored.set(k, v),
+    },
+    BroadcastChannel: MockBroadcastChannel,
+    crypto: { randomUUID: () => 'nonce-uuid-1' },
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    addEventListener() {},
+  };
+  const mockDocument = {
+    documentElement: { lang: '' },
+    title: '',
+    body: { textContent: '', classList: { add() {}, remove() {} } },
+    getElementById: (id) => byId.get(id) ?? null,
+    querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
+    querySelectorAll: () => [],
+    createElement: () => ({ textContent: '' }),
+    addEventListener() {},
+  };
+
+  new Function(
+    'window',
+    'document',
+    'location',
+    'customElements',
+    'history',
+    'navigator',
+    'URLSearchParams',
+    pageCode,
+  )(
+    mockWindow,
+    mockDocument,
+    { search: '?src=%2Fapi%2Ftimeline%2Frun2', hash: '', pathname: '/timeline/' },
+    { get: () => true },
+    { state: null, replaceState() {} },
+    { languages: ['en'], language: 'en' },
+    URLSearchParams,
+  );
+
+  await new Promise((r) => globalThis.setTimeout(r, 0));
+  assert.deepEqual(posted, { type: 'need-token', nonce: 'nonce-uuid-1' });
+  assert.equal(closed, true);
+  assert.equal(stored.get('vehicle-sil-gui-token'), 'bc-secret');
+  assert.equal(timeline.token, 'bc-secret');
+  assert.equal(timeline.src, '/api/timeline/run2');
+});
+
+test('page.js loads static non-/api/ ?src= synchronously without waiting on BroadcastChannel', () => {
+  const pageCode = fs.readFileSync(path.join(TIMELINE_DIR, 'page.js'), 'utf8');
+  let channelConstructed = 0;
+
+  class FailIfConstructedChannel {
+    constructor() {
+      channelConstructed += 1;
+    }
+  }
+
+  const makeEl = (id) => ({
+    id,
+    hidden: false,
+    textContent: '',
+    value: '',
+    dataset: {},
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    replaceChildren() {},
+    click() {},
+  });
+  const byId = new Map(
+    ['load', 'page-error', 'open', 'file', 'timeline-data'].map((id) => [id, makeEl(id)]),
+  );
+  const timeline = {
+    lang: '',
+    messages: null,
+    token: null,
+    src: '',
+    data: null,
+    fileName: '',
+    addEventListener() {},
+    pinCursor() {},
+  };
+  const mockWindow = {
+    VehicleSilTimeline: { MESSAGES, LANGUAGES, pickLanguage, text },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    BroadcastChannel: FailIfConstructedChannel,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    addEventListener() {},
+  };
+  const mockDocument = {
+    documentElement: { lang: '' },
+    title: '',
+    body: { textContent: '', classList: { add() {}, remove() {} } },
+    getElementById: (id) => byId.get(id) ?? null,
+    querySelector: (sel) => (sel === 'vehicle-sil-timeline' ? timeline : null),
+    querySelectorAll: () => [],
+    createElement: () => ({ textContent: '' }),
+    addEventListener() {},
+  };
+
+  new Function(
+    'window',
+    'document',
+    'location',
+    'customElements',
+    'history',
+    'navigator',
+    'URLSearchParams',
+    pageCode,
+  )(
+    mockWindow,
+    mockDocument,
+    {
+      href: 'http://127.0.0.1:4173/timeline.html?src=tests%2Ffixtures%2Fdropped_ramp.timeline.json',
+      search: '?src=tests%2Ffixtures%2Fdropped_ramp.timeline.json',
+      hash: '',
+      pathname: '/timeline.html',
+    },
+    { get: () => true },
+    { state: null, replaceState() {} },
+    { languages: ['en'], language: 'en' },
+    URLSearchParams,
+  );
+
+  assert.equal(channelConstructed, 0);
+  assert.equal(timeline.src, 'tests/fixtures/dropped_ramp.timeline.json');
+  assert.equal(timeline.token, null);
+});

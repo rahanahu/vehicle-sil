@@ -258,17 +258,21 @@ def test_the_applied_writes_come_back_as_a_scenario(tmp_path: Path, control_env:
             assert scenario == {"vehicle_sil_scenario": 1, "name": f"recorded from forever.yaml (run {run_id})",
                                 "steps": [{"at_ms": 0, "set": {"Engine.engine.mode": "on", "Engine.engine.demand": 30.0,
                                                                 "Dashboard.ecu.connected": False}},
-                                          {"at_ms": applied, "set": {"Engine.engine.demand": 62.5}}]}
+                                          {"after_ms": applied, "set": {"Engine.engine.demand": 62.5}}]}
             assert '"on"' in r["yaml"]  # an enum's name is quoted: `on` alone would be a bool in YAML 1.1
-            assert "expect:" not in r["yaml"] and "hold_for_ms:" not in r["yaml"]
+            assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                       for step in scenario["steps"])
+            assert "within_ms:" in r["yaml"] and "timeout_ms:" in r["yaml"]
             await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
             got = await ws.until(is_ended)
             end_sim_ms = got[-1]["session"]["result"]["timing"]["sim_ms"]
             _, body = await c.get("api/recording")  # the run that ended last
             r_end = body["recording"]
             assert r_end["state"] == "ended" and r_end["end_ms"] == end_sim_ms
-            assert yaml.safe_load(r_end["yaml"]) == {**scenario, "end_ms": end_sim_ms}
-            assert "expect:" not in r_end["yaml"] and "hold_for_ms:" not in r_end["yaml"]
+            end_scenario = yaml.safe_load(r_end["yaml"])
+            assert end_scenario == {**scenario, "end_ms": end_sim_ms}
+            assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                       for step in end_scenario["steps"])
         run_async(talk, gui)
 
 
@@ -301,15 +305,42 @@ def test_the_yaml_is_safe_for_any_name_and_value() -> None:
     assert (steps, skipped) == (3, 1)
     assert data["name"] == "name: with\nbreak"
     assert data["steps"] == [{"at_ms": 0, "set": {"E.mode": "1"}},  # the last value at one time
-                             {"at_ms": 5, "set": {"E.mode": 3}},  # a name that is not unique: the number
-                             {"at_ms": 9, "set": {"a: b.c\nd": True, "E.mode": 4}}]
+                             {"after_ms": 5, "set": {"E.mode": 3}},  # a name that is not unique: the number
+                             {"after_ms": 4, "set": {"a: b.c\nd": True, "E.mode": 4}}]
     assert "# Left out: 1 values that a scenario cannot hold" in text
+    # Non-zero first step keeps at_ms while step 2+ use relative after_ms deltas so wait steps can be inserted anywhere
+    rel_text, rel_steps, _ = scenario_yaml(
+        [(100, 1, "Engine", "engine.throttle", 20.0),
+         (250, 2, "Engine", "engine.throttle", 50.0),
+         (600, 3, "Engine", "engine.throttle", 10.0)],
+        "relative", {}, 0, 1000,
+    )
+    rel_data = yaml.safe_load(rel_text)
+    assert rel_steps == 3
+    assert rel_data["steps"] == [
+        {"at_ms": 100, "set": {"Engine.engine.throttle": 20.0}},
+        {"after_ms": 150, "set": {"Engine.engine.throttle": 50.0}},
+        {"after_ms": 350, "set": {"Engine.engine.throttle": 10.0}},
+    ]
+    assert all("at_ms" not in step for step in rel_data["steps"][1:])
+    assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+               for step in rel_data["steps"])
+    # Header comment includes uncommentable expect/wait_until examples without auto-generating executable steps
+    example_lines = [line[1:] for line in rel_text.splitlines()
+                     if line.startswith("#  -") or line.startswith("#    ")]
+    parsed_examples = yaml.safe_load("steps:\n" + "\n".join(example_lines) + "\n")["steps"]
+    assert len(parsed_examples) == 2
+    assert "expect" in parsed_examples[0] and "within_ms" in parsed_examples[0]
+    assert "wait_until" in parsed_examples[1] and "timeout_ms" in parsed_examples[1]
+    assert "#   - expect:" not in rel_text and "hold_for_ms:" not in rel_text
     # A participant whose name has a '.' cannot be named in a scenario: left out, and said
     text, steps, skipped = scenario_yaml([(0, 1, "Bench.1", "x", 1), (0, 2, "E", "mode", 1)], "n", enums, 0, 40)
     data = yaml.safe_load(text)
     assert (steps, skipped, data["steps"], data["end_ms"]) == (1, 1, [{"at_ms": 0, "set": {"E.mode": "on"}}], 40)
     assert "# Left out: 1 variables of participants whose name has a '.'" in text and "#   Bench.1.x" in text
-    assert "end_ms: 40\n" in text and "expect:" not in text and "hold_for_ms:" not in text
+    assert "end_ms: 40\n" in text
+    assert all("expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+               for step in data["steps"])
     # Mid-run (end_ms=None) omits end_ms, while end_ms==last (0) emits end_ms: 0
     mid_text, _, _ = scenario_yaml([(0, 1, "E", "mode", 1)], "n", enums, 0, None)
     assert "# No end_ms recorded: this scenario ends at its last step (0 ms)." in mid_text

@@ -936,4 +936,150 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     harness.http.expectOne('api/run').flush(response('run'));
     expect(page.initialTimelineCursor()).toBeNull();
   });
+
+  it('disambiguates stale results with variant/target banners and offers 1-click failure tail rerun CTA', async () => {
+    const appBase = response('app') as { launcher: { version: { features: string[] } } };
+    const appWithTail = {
+      ...appBase,
+      launcher: {
+        ...appBase.launcher,
+        version: {
+          ...appBase.launcher.version,
+          features: [...new Set([...appBase.launcher.version.features, 'record-after-fail'])],
+        },
+      },
+    };
+    const scenariosBody = response('scenarios') as { scenarios: { path: string; name: string }[] };
+    const firstScenario = scenariosBody.scenarios[0].path;
+    const secondScenario = scenariosBody.scenarios[1]?.path ?? 'scenarios/other.yaml';
+
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(appWithTail);
+    harness.http.expectOne('api/configs').flush(response('configs'));
+
+    const ended = server('ws-pass')[3] as { session: Record<string, unknown> };
+    const ok = { ok: true, reason: null, message: null };
+    const failedSession = {
+      ...ended.session,
+      id: '77',
+      file: 'bad-lines.yaml',
+      state: 'ended',
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      intent: {
+        disable: [],
+        manual: [],
+        variant: 'small',
+        scenario: firstScenario,
+        speed: 1,
+        after_scenario: 'stop',
+      },
+      scenario: {
+        file: firstScenario,
+        name: 'fails',
+        case: null,
+        params: [],
+        step_count: 1,
+        steps: [
+          {
+            index: 1,
+            line: 5,
+            kind: 'expect',
+            text: 'expect Engine.rpm ge 100',
+            status: 'failed',
+            start_ms: 10,
+            at_ms: 10,
+            end_ms: 10,
+            code: 'scenario-failed',
+            message: 'failed',
+          },
+        ],
+        steps_omitted: 0,
+        status: 'failed',
+        over_at_ms: 10,
+      },
+      result: {
+        vehicle_sil_run: 3,
+        file: 'bad-lines.yaml',
+        result: 'failed',
+        end: 'completed',
+        ok: false,
+        simulation: 'ended',
+        interrupted_by: null,
+        errors: 1,
+        warnings: 0,
+        notes: 0,
+        participants: [],
+        findings: [],
+        timing: null,
+        scenario: {
+          file: firstScenario,
+          name: 'fails',
+          case: null,
+          params: [],
+          status: 'failed',
+          over_at_ms: 10,
+          steps: [],
+        },
+      },
+    };
+    harness.fake.last().open();
+    harness.fake.last().send({
+      ...(server('ws-pass')[0] as object),
+      session: failedSession,
+    });
+    harness.fake.last().send({ type: 'synced', stream_seq: 1, run_id: '77', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    answerScenarios();
+    await settle();
+
+    // Variant badges shown on both Scenario and Result cards; no stale banners yet
+    expect(text(fixture, 'scenario-variant')).toContain('small');
+    expect(text(fixture, 'result-variant')).toContain('small');
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="stale-scenario-result"]'),
+    ).toBeNull();
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="stale-run-result"]'),
+    ).toBeNull();
+    expect(button(fixture, 'start').textContent).toContain('もう一度実行');
+
+    // Switching scenario marks previous result stale across status bar, scenario card, and result card
+    const page = fixture.componentInstance as unknown as {
+      selectScenario: (s: string | null) => void;
+      recordAfterFailMs: () => string;
+    };
+    page.selectScenario(secondScenario);
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    await settle();
+    expect(text(fixture, 'outcome')).toContain('前の実行:');
+    expect(button(fixture, 'start').textContent).toContain('開始');
+    expect(text(fixture, 'stale-scenario-result')).toContain('bad-lines.yaml (variant: small)');
+    expect(text(fixture, 'stale-scenario-result')).toContain(firstScenario);
+    expect(text(fixture, 'stale-run-result')).toContain(firstScenario);
+
+    // 1-click failure tail rerun sets recordAfterFailMs='500' and starts with record_after_fail_ms: 500
+    const tailBtn = button(fixture, 'rerun-with-tail');
+    expect(tailBtn.textContent).toContain('+500 ms');
+    tailBtn.click();
+    const runReq = harness.http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({
+      file: 'bad-lines.yaml',
+      variant: 'small',
+      scenario: firstScenario,
+      record_after_fail_ms: 500,
+    });
+    runReq.flush(response('run'));
+    expect(page.recordAfterFailMs()).toBe('500');
+
+    // Switching scenarios preserves recordAfterFailMs on the same config file
+    page.selectScenario(firstScenario);
+    TestBed.tick();
+    expect(page.recordAfterFailMs()).toBe('500');
+  });
 });

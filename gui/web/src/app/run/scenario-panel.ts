@@ -76,6 +76,21 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
             >時間の軸</a
           >
         }
+        @if (recordAfterFailRerunMs(); as tailMs) {
+          @if (rerunAllowed() !== null && !running() && s.status === 'failed') {
+            <button
+              matButton="outlined"
+              type="button"
+              class="rerun-tail"
+              data-testid="rerun-with-tail"
+              [disabled]="rerunAllowed() === false"
+              (click)="rerunWithTail.emit(tailMs)"
+              i18n
+            >
+              失敗後も +{{ tailMs }} ms 記録して再実行
+            </button>
+          }
+        }
         @if (rerunAllowed() !== null && !running() && s.status !== null) {
           <button
             matButton="tonal"
@@ -113,6 +128,12 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
       }
       @if (s.case) {
         <span class="case" lang="en" data-testid="scenario-case">[{{ s.case }}]</span>
+      }
+      @if (variant(); as v) {
+        <span class="variant-badge" data-testid="scenario-variant">
+          <ng-container i18n>バリアント:</ng-container>
+          <code lang="en">{{ v }}</code>
+        </span>
       }
     </p>
     @if (s.params && s.params.length > 0) {
@@ -267,6 +288,17 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
       font: var(--mat-sys-label-medium);
       color: var(--mat-sys-on-surface-variant);
     }
+    .variant-badge {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      margin-inline-start: var(--app-space-2);
+      padding: 1px 6px;
+      border-radius: var(--mat-sys-corner-small);
+      background: var(--mat-sys-surface-container-low);
+      font: var(--mat-sys-label-medium);
+      color: var(--mat-sys-on-surface-variant);
+    }
     .applied-params {
       display: flex;
       flex-wrap: wrap;
@@ -378,10 +410,16 @@ export class ScenarioPanel {
   readonly paused = input(false);
   /** ランチャーが異常終了したか。 */
   readonly crashed = input(false);
+  /** 実行に使われたバリアント（なければ null）。 */
+  readonly variant = input<string | null>(null);
   /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
   readonly rerunAllowed = input<boolean | null>(null);
+  /** 失敗後の追加記録を付けて再実行する既定時間（ms。null のときはボタンを出さない）。 */
+  readonly recordAfterFailRerunMs = input<number | null>(null);
   /** 「同じ条件で再実行」が押された。 */
   readonly rerun = output();
+  /** 「失敗後も +N ms 記録して再実行」が押された。 */
+  readonly rerunWithTail = output<number>();
 
   protected readonly handoverBadge = computed(() => {
     const s = this.scenario();

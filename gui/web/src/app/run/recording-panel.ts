@@ -41,15 +41,16 @@ import { ServerInfo } from '../core/session/server-info';
           <p class="hint" data-testid="recording-end-ms" i18n>
             記録元の終了仮想時刻（end_ms: {{ r.end_ms }} ms）まで再現します。
           </p>
-          <p class="hint" i18n>
+          <p class="hint" data-testid="recording-guidance" i18n>
             保存したファイルを構成ファイルの隣の scenarios
             に置くと、「シナリオ」で選んで回せます。記録元の終了時刻（end_ms）まで自動で再現します。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。
           </p>
         } @else {
-          <p class="hint" i18n>
+          <p class="hint" data-testid="recording-guidance" i18n>
             保存したファイルを構成ファイルの隣の scenarios
             に置くと、「シナリオ」で選んで回せます。実行中に保存したため終了仮想時刻（end_ms）はまだ入らず、最後の手順の時刻で止まります（実行が終わってから保存すると
-            end_ms が入ります）。一時停止やステップ送りは入りません。
+            end_ms
+            が入ります）。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。
           </p>
         }
       } @else {

@@ -839,7 +839,7 @@ steps:
 |---|---|---|---|---|
 | 直接手書き | [examples/ecu_main/scenarios/throttle_step.yaml](../../examples/ecu_main/scenarios/throttle_step.yaml) | 標準の `vehicle_sil_scenario: 1` 手順 | 即値または `${name}`、`<participant>.<変数>` の信号 | 単体の試験をそのまま書く |
 | テンプレート＋名前付きケース | [examples/ecu_main/scenarios/throttle_cases.yaml](../../examples/ecu_main/scenarios/throttle_cases.yaml)、[templates/throttle_check.yaml](../../examples/ecu_main/scenarios/templates/throttle_check.yaml)、[throttle_template.yaml](../../examples/ecu_main/scenarios/throttle_template.yaml) | `vehicle_sil_scenario_template: 1` 内も同じ手順＋ `- template:` 呼び出し | `cases.<名前>.params` と `${name}` 引数、`<participant>.<変数>` の信号 | 共通手順を名前付き条件（`--case`）で回す |
-| GUI 記録 | `GET api/recording` で保存（[gui.md](gui.md#操作をシナリオとして保存する)） | 同じ `vehicle_sil_scenario: 1` の `at_ms` ＋ `set:` | `<participant>.<変数>` のキー、列挙値名の引用符付け | 手動操作を保存し、`expect`/`wait_until` 追加やテンプレート化へ繋ぐ |
+| GUI 記録 | `GET api/recording` で保存（[gui.md](gui.md#操作をシナリオとして保存する)） | 同じ `vehicle_sil_scenario: 1` の `at_ms` / `after_ms` ＋ `set:` | `<participant>.<変数>` のキー、列挙値名の引用符付け | 手動操作を保存し、`expect`/`wait_until` 追加やテンプレート化へ繋ぐ |
 
 3 つの書き方を並べた具体例です。
 
@@ -875,7 +875,7 @@ steps:
       timeout_ms: "${wait_timeout_ms}"
 ```
 
-3. **GUI 記録**（GUI サーバーが同じ `vehicle_sil_scenario: 1` ヘッダーと `<participant>.<変数>` の `set` 手順として出力する）:
+3. **GUI 記録**（GUI サーバーが同じ `vehicle_sil_scenario: 1` ヘッダーと `<participant>.<変数>` の `set` 手順として出力する。最初の手順は `at_ms`、2 番目以降は相対時間の `after_ms`）:
 
 ```yaml
 vehicle_sil_scenario: 1
@@ -884,12 +884,12 @@ end_ms: 1000
 steps:
   - at_ms: 0
     set: { Engine.engine.throttle: 40.0 }
-  - at_ms: 350
+  - after_ms: 350
     set: { Engine.engine.throttle: 12.5 }
 ```
 
 - **見た目と意味の区別**: 実行前のパラメーターは常に `${name}` と書きます（`.` は含まず、実行前に `params`、`cases.<名前>.params`、`--param`、またはテンプレートの `parameters` から解決します）。一方、実行中に変わる ECU 信号は常に `<participant>.<変数>` と書きます（`.` で participant と変数名を区切り、`${...}` では囲みません）。
-- **互換性と移行**: `name:`、`template:`、`cases:` は追加機能であるため、既存の `vehicle_sil_scenario: 1` ファイルの時刻や合否の意味は変わりません。GUI で保存したファイルにもそのまま `expect`/`wait_until` を書き足せ、繰り返す手順を `vehicle_sil_scenario_template: 1` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
+- **互換性と移行**: `name:`、`template:`、`cases:` は追加機能であるため、既存の `vehicle_sil_scenario: 1` ファイルの時刻や合否の意味は変わりません。GUI で保存したファイルは 2 番目以降の手順が相対時間の `after_ms` で出力される（先頭コメントに `expect`/`wait_until` の例もある）ため、どの手順の間にも `scenario-time` を起こさずに `expect`/`wait_until` を差し込め、繰り返す手順を `vehicle_sil_scenario_template: 1` と `cases:` へ切り出すときも手順の構文を変える必要はありません。
 - **黙って別解釈しないための保護**:
   - `vehicle_sil_scenario_template: 1` のファイルを直接 `--scenario` に渡すと、空または部分的なシナリオとして実行せず `not-a-scenario` でエラーになります。
   - `cases:` を持つシナリオで `--case <名前>` を付けずに `check` や `run` を呼ぶと、既定ケースを黙って選ばず利用可能なケース一覧を出して終了コード `4`（`usage`）で止まります（`test` は全 `(variant, scenario, case)` の組合せを展開し、`--case` で絞り込めます）。

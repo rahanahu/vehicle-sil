@@ -839,7 +839,7 @@ Direct hand-written scenarios, template + named-case scenarios, and GUI-recorded
 |---|---|---|---|---|
 | Direct hand-written | [examples/ecu_main/scenarios/throttle_step.yaml](../examples/ecu_main/scenarios/throttle_step.yaml) | Standard `vehicle_sil_scenario: 1` steps | Literal values or `${name}`; `<participant>.<variable>` signals | Self-contained single-purpose test |
 | Template + named cases | [examples/ecu_main/scenarios/throttle_cases.yaml](../examples/ecu_main/scenarios/throttle_cases.yaml), [templates/throttle_check.yaml](../examples/ecu_main/scenarios/templates/throttle_check.yaml), [throttle_template.yaml](../examples/ecu_main/scenarios/throttle_template.yaml) | Identical steps inside `vehicle_sil_scenario_template: 1` + `- template:` calls | `cases.<name>.params` + `${name}` args; `<participant>.<variable>` signals | Shared procedures run across named conditions (`--case`) |
-| GUI-recorded | Saved via `GET api/recording` ([gui.md](gui.md#save-your-actions-as-a-scenario)) | Identical `at_ms` + `set:` steps in `vehicle_sil_scenario: 1` | `<participant>.<variable>` keys; quoted enum strings | Capture manual writes, then add `expect`/`wait_until` or extract templates |
+| GUI-recorded | Saved via `GET api/recording` ([gui.md](gui.md#save-your-actions-as-a-scenario)) | Identical `at_ms` / `after_ms` + `set:` steps in `vehicle_sil_scenario: 1` | `<participant>.<variable>` keys; quoted enum strings | Capture manual writes, then add `expect`/`wait_until` or extract templates |
 
 Side-by-side examples of all three forms:
 
@@ -875,7 +875,7 @@ steps:
       timeout_ms: "${wait_timeout_ms}"
 ```
 
-3. **GUI-recorded** (written by the GUI server with the same `vehicle_sil_scenario: 1` header and `<participant>.<variable>` `set` steps):
+3. **GUI-recorded** (written by the GUI server with the same `vehicle_sil_scenario: 1` header and `<participant>.<variable>` `set` steps, using `at_ms` for the first step and relative `after_ms` for later steps):
 
 ```yaml
 vehicle_sil_scenario: 1
@@ -884,12 +884,12 @@ end_ms: 1000
 steps:
   - at_ms: 0
     set: { Engine.engine.throttle: 40.0 }
-  - at_ms: 350
+  - after_ms: 350
     set: { Engine.engine.throttle: 12.5 }
 ```
 
 - **Visual and semantic distinction**: Pre-run parameters are always written `${name}` (never containing `.`, resolved before execution from `params`, `cases.<name>.params`, `--param`, or template `parameters`), whereas runtime ECU signals are always `<participant>.<variable>` (containing `.`, never wrapped in `${...}`).
-- **Compatibility and migration**: Existing `vehicle_sil_scenario: 1` files retain identical timing and pass/fail semantics because `name:`, `template:`, and `cases:` are additive. You can add `expect`/`wait_until` steps directly to a GUI-recorded file, or move repeated steps into a `vehicle_sil_scenario_template: 1` file and `cases:`, without changing step syntax.
+- **Compatibility and migration**: Existing `vehicle_sil_scenario: 1` files retain identical timing and pass/fail semantics because `name:`, `template:`, and `cases:` are additive. Because GUI-recorded files use relative `after_ms` from step 2 onward (and include a commented `expect`/`wait_until` example in the header), you can insert `expect`/`wait_until` steps between any two steps without triggering `scenario-time`, or move repeated steps into a `vehicle_sil_scenario_template: 1` file and `cases:`, without changing step syntax.
 - **Silent-misinterpretation guards**:
   - Passing a `vehicle_sil_scenario_template: 1` file directly to `--scenario` fails with `not-a-scenario` instead of running as an empty or partial scenario.
   - Calling `check` or `run` on a scenario with `cases:` without `--case <name>` fails with exit code `4` (`usage`) listing available cases rather than silently picking a default case (`test` expands all `(variant, scenario, case)` combinations unless filtered by `--case`).

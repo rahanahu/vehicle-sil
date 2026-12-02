@@ -112,10 +112,10 @@ export class RunStatus {
   /** 始められない理由（なければ空）。 */
   readonly blockedBy = input.required<readonly string[]>();
   /**
-   * 前の実行と違う構成ファイルを選んでいる（ランチャーは止まっている）。開始のボタンは「開始」にし、出ている結果は
-   * 前の実行のものだと添える。
+   * 前の実行と違う構成ファイル・バリアント・シナリオ・ケース・パラメータを選んでいる（ランチャーは止まっている）。
+   * 開始のボタンは「開始」にし、出ている結果は前の実行のものだと添える。
    */
-  readonly otherFile = input(false);
+  readonly otherSelection = input(false);
 
   readonly start = output();
   readonly stop = output();
@@ -319,7 +319,7 @@ export class RunStatus {
         const sentence = this.running()
           ? (outcome: string) =>
               $localize`${outcome}:outcome:（ランチャーが終わるのを待っています）`
-          : this.otherFile()
+          : this.otherSelection()
             ? (outcome: string) => $localize`前の実行: ${outcome}:outcome:`
             : (outcome: string) => outcome;
         return { tone, mark: TONE_MARKS[tone], ...around(sentence, line) };
@@ -337,7 +337,7 @@ export class RunStatus {
         return {
           tone: 'bad',
           mark: '✕',
-          text: this.otherFile() ? $localize`前の実行: ${text}:outcome:` : text,
+          text: this.otherSelection() ? $localize`前の実行: ${text}:outcome:` : text,
         };
       }
     }
@@ -423,7 +423,7 @@ export class RunStatus {
   });
 
   protected readonly startText = computed(() =>
-    this.session() && !this.otherFile() ? $localize`もう一度実行` : $localize`開始`,
+    this.session() && !this.otherSelection() ? $localize`もう一度実行` : $localize`開始`,
   );
   protected readonly stopText = computed(() =>
     this.stopInProgress() ? $localize`止めています…` : $localize`停止`,

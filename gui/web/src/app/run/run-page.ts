@@ -57,6 +57,8 @@ import {
   STOP_AT_MS_MAX,
   buildRunIntent,
   carriedFor,
+  diffRunTarget,
+  formatRunTargetSummary,
   isInvalidPositiveInt,
   ownPageIntent,
   readRunChoices,
@@ -75,6 +77,8 @@ import {
   resolveStopAtSource,
   resolveVariantSource,
   sameIntent,
+  selectableConfigPaths,
+  simulationConfigPaths,
 } from './run-choices';
 import {
   LAUNCHER_SOURCE,
@@ -217,10 +221,15 @@ export class RunPage {
   private readonly copiedPath = signal(false);
   protected readonly copied = this.copiedPath.asReadonly();
 
+  /** `simulation: true` の構成ファイル一覧。 */
+  protected readonly simulationConfigs = computed(() =>
+    this.configs.hasValue() ? simulationConfigPaths(this.configs.value().files) : [],
+  );
+
   /** 最初に選んでおくファイル: いまのセッションのもの、起動のときに渡されたもの、一覧の最初、の順。 */
   private readonly preferredFile = computed(() =>
     resolvePreferredFile(
-      this.configs.hasValue() ? this.configs.value().files.map((c) => c.path) : [],
+      this.simulationConfigs(),
       this.session()?.file ?? null,
       this.app.hasValue() ? this.app.value().initial_file : null,
     ),
@@ -232,16 +241,37 @@ export class RunPage {
    * 選んでいる構成ファイル（root からの相対）。利用者が選んだら、後から届いたセッションの知らせなどで変えない。
    */
   protected readonly selected = computed(() => this.chosen() ?? this.preferredFile());
+  /** 構成ファイル選択欄の候補（`simulation: true` + 選択中パスのフォールバック）。 */
+  protected readonly configOptions = computed(() =>
+    this.configs.hasValue()
+      ? selectableConfigPaths(this.configs.value().files, this.selected())
+      : [],
+  );
 
-  /** 前の実行と違う構成ファイルを選んでいる（出ている結果は前の実行のもの。選ぶ、照合を先に並べる）。 */
-  protected readonly otherFile = computed(() => {
+  /** 前の実行と違う実行対象（構成ファイル・バリアント・シナリオ・ケース・パラメータ）を選んでいる。 */
+  protected readonly otherSelection = computed(() => {
     const session = this.session();
+    if (!session || this.running() || this.run.status().run === 'starting') return false;
+    const effectiveVariant =
+      this.variantChoice() ??
+      (this.selected() === session.file ? (this.selectedCheck()?.variant ?? null) : null);
     return (
-      !!session &&
-      !this.running() &&
-      this.run.status().run !== 'starting' &&
-      this.selected() !== session.file
+      diffRunTarget(
+        {
+          file: this.selected(),
+          variant: effectiveVariant,
+          scenario: this.scenarioChoice(),
+          case: this.caseChoice(),
+          params: this.paramOverrides(),
+        },
+        session,
+      ).length > 0
     );
+  });
+  /** 前の実行で実際に動かした対象の短い表示（古い結果バナー用）。 */
+  protected readonly sessionTargetText = computed(() => {
+    const session = this.session();
+    return session ? formatRunTargetSummary(session) : '';
   });
 
   /** 外す participant。ファイルを変えたら、そのファイルのセッションで外したもの（なければ空）に戻す。 */
@@ -440,22 +470,15 @@ export class RunPage {
   });
   protected readonly paramInvalid = signal(false);
 
-  /** 失敗後の追加記録（仮想時間 ms）。空欄で無効。 */
+  /** 失敗後の追加記録（仮想時間 ms）。空欄で無効。構成ファイル切替時のみリセットし、シナリオ切替では維持する。 */
   private readonly recordAfterFailSource = computed(
-    () =>
-      resolveRecordAfterFailSource(
-        this.selected(),
-        this.session(),
-        this.scenarioChoice(),
-        this.carried,
-      ),
+    () => resolveRecordAfterFailSource(this.selected(), this.session(), this.carried),
     {
-      equal: (a, b) =>
-        a.file === b.file && a.id === b.id && a.scenario === b.scenario && a.value === b.value,
+      equal: (a, b) => a.file === b.file && a.id === b.id && a.value === b.value,
     },
   );
   protected readonly recordAfterFailMs = linkedSignal<
-    { file: string | null; id: string | null; scenario: string | null; value: string },
+    { file: string | null; id: string | null; value: string },
     string
   >({
     source: this.recordAfterFailSource,
@@ -713,6 +736,21 @@ export class RunPage {
       this.session()?.scenario != null &&
       this.session()?.intent != null,
   );
+  /** 失敗したシナリオで「失敗後も +500 ms 記録して再実行」を出せるか（出せるときは 500、それ以外は null）。 */
+  protected readonly recordAfterFailRerunMs = computed<number | null>(() => {
+    const session = this.session();
+    if (
+      this.running() ||
+      !this.rerunAllowed() ||
+      session?.scenario?.status !== 'failed' ||
+      session.intent?.record_after_fail_ms != null ||
+      !this.app.hasValue() ||
+      !this.app.value().launcher.features.includes('record-after-fail')
+    ) {
+      return null;
+    }
+    return 500;
+  });
 
   /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
   protected readonly blockedBy = computed<string[]>(() =>
@@ -897,6 +935,18 @@ export class RunPage {
     this.run.start({ ...session.intent }, session.file);
   }
 
+  /** 失敗後の追加記録を付けて同じセッションを再実行する。 */
+  protected rerunSessionWithTail(ms: number): void {
+    const session = this.session();
+    if (!session?.intent || !this.rerunAllowed()) return;
+    if (this.selected() === session.file) {
+      this.recordAfterFailMs.set(String(ms));
+    }
+    this.clearInitialTimelineCursor();
+    this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+    this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file);
+  }
+
   private clearInitialTimelineCursor(): void {
     if (this.initialTimelineCursor() !== null) {
       this.initialTimelineCursor.set(null);
@@ -922,7 +972,22 @@ export class RunPage {
     return !!session && session.scenario === null && !!this.info.variables()?.available;
   });
 
+  /**
+   * 構成ファイルとシナリオの一覧を読み直す。自動選択（`chosen() === null`）のままだった場合は
+   * 先に現在の `selected()` を固定し、先頭へ新しいファイルが割り込んだり一覧再取得が一時失敗したりしても
+   * 現在の選択（構成ファイル・シナリオ・ケース・パラメータ・失敗後記録など）を失わないようにする。
+   */
+  protected refreshLists(): void {
+    const current = this.selected();
+    if (this.chosen() === null && current !== null) {
+      this.chosen.set(current);
+    }
+    this.configs.reload();
+    this.scenarios.reload();
+  }
+
   protected recheck(): void {
+    this.refreshLists();
     this.rechecks.update((n) => n + 1);
   }
 

@@ -23,24 +23,30 @@ function scenario(extra: Partial<ScenarioView> = {}): ScenarioView {
   imports: [ScenarioPanel],
   template: `<app-scenario-panel
     [scenario]="scenario()"
+    [variant]="variant()"
     [timelineUrl]="timelineUrl()"
     [initialCursor]="initialCursor()"
     [running]="running()"
     [paused]="paused()"
     [crashed]="crashed()"
     [rerunAllowed]="rerunAllowed()"
+    [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
     (rerun)="reruns = reruns + 1"
+    (rerunWithTail)="tailReruns.push($event)"
   />`,
 })
 class Host {
   readonly scenario = signal<ScenarioView>(scenario());
+  readonly variant = signal<string | null>(null);
   readonly timelineUrl = signal<string | null>(null);
   readonly initialCursor = signal<number | null>(null);
   readonly running = signal(false);
   readonly paused = signal(false);
   readonly crashed = signal(false);
   readonly rerunAllowed = signal<boolean | null>(null);
+  readonly recordAfterFailRerunMs = signal<number | null>(null);
   reruns = 0;
+  readonly tailReruns: number[] = [];
 }
 
 describe('ScenarioPanel', () => {
@@ -408,13 +414,43 @@ describe('ScenarioPanel', () => {
     expect(stackText).toContain('scenarios/test (cold).yaml:4');
     expect(stackText).toContain('scenarios/templates/outer (stage 1).yaml:5');
   });
+
+  it('displays variant badge and 1-click failure tail rerun CTA when provided', async () => {
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="scenario-variant"]')).toBeNull();
+    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+
+    fixture.componentInstance.variant.set('big');
+    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
+    fixture.componentInstance.rerunAllowed.set(true);
+    fixture.componentInstance.recordAfterFailRerunMs.set(500);
+    await fixture.whenStable();
+
+    expect(root.querySelector('[data-testid="scenario-variant"]')?.textContent).toContain('big');
+    const tailBtn = root.querySelector<HTMLButtonElement>('[data-testid="rerun-with-tail"]');
+    expect(tailBtn).not.toBeNull();
+    expect(tailBtn?.textContent).toContain('+500 ms');
+    tailBtn?.click();
+    expect(fixture.componentInstance.tailReruns).toEqual([500]);
+
+    // Hidden when scenario passed or rerunAllowed is null
+    fixture.componentInstance.scenario.set(scenario({ status: 'passed' }));
+    await fixture.whenStable();
+    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+
+    fixture.componentInstance.scenario.set(scenario({ status: 'failed' }));
+    fixture.componentInstance.rerunAllowed.set(null);
+    await fixture.whenStable();
+    expect(root.querySelector('[data-testid="rerun-with-tail"]')).toBeNull();
+  });
 });
 
 @Component({
   imports: [ResultPanel],
-  template: `<app-result-panel [result]="result()" [outcome]="outcome()" />`,
+  template: `<app-result-panel [result]="result()" [outcome]="outcome()" [variant]="variant()" />`,
 })
 class ResultHost {
+  readonly variant = signal<string | null>(null);
   readonly result = signal<RunResult>({
     file: 'simulation.yaml',
     result: 'failed',
@@ -489,5 +525,16 @@ describe('ResultPanel', () => {
     expect(text).not.toContain('scenarios/templates/inner.yaml:5');
     expect(text).toContain('scenarios/test (cold).yaml:4');
     expect(text).toContain('scenarios/templates/outer (stage 1).yaml:5');
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="result-variant"]'),
+    ).toBeNull();
+
+    fixture.componentInstance.variant.set('small');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="result-variant"]')
+        ?.textContent,
+    ).toContain('small');
   });
 });

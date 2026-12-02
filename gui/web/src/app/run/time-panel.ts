@@ -5,10 +5,12 @@ import { MatInputModule } from '@angular/material/input';
 import { RunTarget, Speed } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
 import { numberText } from '../core/format/number-text';
-import { SimulationTime } from '../core/session/simulation-time';
+import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { controlLine, reasonLine } from '../widgets/control-labels';
 import { failureLine, latenessText, speedLabel } from './labels';
 import { SpeedPicker } from './speed-picker';
+
+export { DEFAULT_STEP_MS };
 
 /**
  * 時刻のカードに見せない理由の code（説明としてボタンには残す）: 接続（`offline`、`connecting`）は帯の 1 行が言う。
@@ -20,9 +22,6 @@ const BAND_SAYS = new Set(['offline', 'connecting']);
  * `not-paused`: 状態の欄が言う）、実行がない（`not-running`）、答えを待っている（`busy`: 帯のボタンの説明が言う）。
  */
 const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-running', 'busy']);
-
-/** ステップ送りの量の最初の値（ミリ秒）。 */
-export const DEFAULT_STEP_MS = 100;
 
 /**
  * 実行中の時刻: 仮想時間、速さ、実際の速さ、一時停止しているか、遅れの数と、ステップ送り、速さの変更。
@@ -281,8 +280,8 @@ export class TimePanel {
     return late ? latenessText(late) : null;
   });
 
-  /** ステップ送りの量の欄の文字（打っている途中もそのまま持つ）。 */
-  protected readonly stepText = signal(String(DEFAULT_STEP_MS));
+  /** ステップ送りの量の欄の文字（SimulationTime と共有し、画面を移っても保つ）。 */
+  protected readonly stepText = this.time.stepText;
   private readonly stepMs = computed(() => {
     const text = numberText(this.stepText());
     const ms = Number(text);

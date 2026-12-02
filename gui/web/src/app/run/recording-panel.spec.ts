@@ -83,6 +83,8 @@ describe('RecordingPanel', () => {
     await settle();
     expect(text('recording-count')).toContain('1 件');
     expect(text('recording-end-ms')).toBeNull();
+    expect(text('recording-guidance')).toContain('expect');
+    expect(text('recording-guidance')).toContain('wait_until');
 
     // Result arrives while launcher may still be running/finishing -> refreshes GET api/recording
     fixture.componentInstance.hasResult.set(true);
