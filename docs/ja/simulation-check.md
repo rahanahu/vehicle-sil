@@ -660,6 +660,45 @@ participants:
           "initial": 0,
           "items": [],
           "builtin": false
+        },
+        {
+          "name": "ecu.bus.J1939_CAN.connected",
+          "type": "bool",
+          "causality": "input",
+          "unit": "",
+          "min": null,
+          "max": null,
+          "step": null,
+          "description": "connected to bus J1939_CAN; false: blocks TX and RX on this bus",
+          "initial": true,
+          "items": [],
+          "builtin": true
+        },
+        {
+          "name": "ecu.bus.J1939_CAN.tx",
+          "type": "bool",
+          "causality": "input",
+          "unit": "",
+          "min": null,
+          "max": null,
+          "step": null,
+          "description": "transmit gate on bus J1939_CAN; false: blocks TX on this bus",
+          "initial": true,
+          "items": [],
+          "builtin": true
+        },
+        {
+          "name": "ecu.bus.J1939_CAN.rx",
+          "type": "bool",
+          "causality": "input",
+          "unit": "",
+          "min": null,
+          "max": null,
+          "step": null,
+          "description": "receive gate on bus J1939_CAN; false: blocks RX on this bus",
+          "initial": true,
+          "items": [],
+          "builtin": true
         }
       ],
       "network_map": null,

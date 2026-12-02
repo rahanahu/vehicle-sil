@@ -576,6 +576,8 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.record_events = runner.plan().record_events;
         input.record_can = runner.plan().record_can;
         input.faults = report.run->faults;
+        input.check = &report.check;
+        input.run_aborted = report.run->end.simulation == runner::SimulationEnd::Aborted;
         input.findings = report.check.findings;
         input.findings.insert(input.findings.end(), report.findings.begin(), report.findings.end());
         if (const std::string error = runner.write_timeline(format_timeline_json(input)); !error.empty())

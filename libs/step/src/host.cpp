@@ -11,7 +11,7 @@ namespace vehicle_sil::step {
 
 void Host::require_not_started(const char* what) const
 {
-    if (last_step_.has_value() || failed_)
+    if (last_step_.has_value() || before_step_ran_at_.has_value() || failed_)
     {
         throw std::logic_error(std::string("vehicle_sil::step::Host: ") + what + " is only allowed before the first step");
     }
@@ -187,6 +187,64 @@ void Host::set_step_size(SimDuration step_size)
     step_size_ = step_size;
 }
 
+void Host::run_before_step(SimTime now)
+{
+    if (failed_)
+    {
+        throw std::logic_error("vehicle_sil::step::Host: the host has failed: " + error_);
+    }
+    if (before_step_ran_at_.has_value() && *before_step_ran_at_ == now)
+    {
+        return;
+    }
+    try
+    {
+        if (in_step_)
+        {
+            throw std::logic_error("vehicle_sil::step::Host: run_before_step() called from inside a step");
+        }
+        if ((last_step_.has_value() && now <= *last_step_) ||
+            (before_step_ran_at_.has_value() && now < *before_step_ran_at_))
+        {
+            throw std::logic_error("vehicle_sil::step::Host: step time must increase (got t=" +
+                                   std::to_string(to_ns(now)) + " ns)");
+        }
+        before_step_ran_at_ = now;
+        if (before_step_)
+        {
+            in_step_ = true;
+            before_step_(now);
+            if (failed_)
+            {
+                throw std::logic_error("vehicle_sil::step::Host: the host failed during the step: " + error_);
+            }
+            in_step_ = false;
+        }
+    }
+    catch (const std::exception& e)
+    {
+        in_step_ = false;
+        if (!failed_.load(std::memory_order_acquire))
+        {
+            error_ = e.what();
+            failed_.store(true, std::memory_order_release);
+        }
+        discard_posted();
+        throw;
+    }
+    catch (...)
+    {
+        in_step_ = false;
+        if (!failed_.load(std::memory_order_acquire))
+        {
+            error_ = "unknown exception";
+            failed_.store(true, std::memory_order_release);
+        }
+        discard_posted();
+        throw;
+    }
+}
+
 void Host::step(SimTime now)
 {
     if (failed_)
@@ -203,6 +261,11 @@ void Host::step(SimTime now)
         {
             throw std::logic_error("vehicle_sil::step::Host: step time must increase (got t=" + std::to_string(to_ns(now)) +
                                    " ns after t=" + std::to_string(to_ns(*last_step_)) + " ns)");
+        }
+        if (before_step_ran_at_.has_value() && now < *before_step_ran_at_)
+        {
+            throw std::logic_error("vehicle_sil::step::Host: step time must increase (got t=" + std::to_string(to_ns(now)) +
+                                   " ns after before_step at t=" + std::to_string(to_ns(*before_step_ran_at_)) + " ns)");
         }
         in_step_ = true;
         const bool first = !last_step_.has_value();
@@ -247,8 +310,9 @@ void Host::step(SimTime now)
 
 void Host::run_step(SimTime now)
 {
-    if (before_step_)
+    if (before_step_ && before_step_ran_at_ != now)
     {
+        before_step_ran_at_ = now;
         before_step_(now);
         if (failed_)
         {

@@ -36,7 +36,7 @@ This holds when:
 
 The controller's time step (`time_step_ms`), an `incomplete` run and a run that ended at `stop_at_ms` have their own exceptions: see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md).
 
-A scenario can use the variables that an ECU built with `ecu_main` declares, and `ecu.connected`, which every ECU has (see "Exposing variables (`--registry-uri`)" in [ecu-executable.md](ecu-executable.md#exposing-variables---registry-uri)). `participants[].variables` in the output of `vehicle_sil_launch check --json` lists their names. Runtime-added `peer.*` and `j1939.<net>.*` monitoring variables are available only through the Control API and the browser GUI (they are not included in `--describe` and can neither be read nor written in scenarios; see "Peers and variable information (`peers()`, `watch()`)" in [control-api.md](control-api.md#peers-and-variable-information-peers-watch)). Scenarios do not use gRPC, so they also work in a build without the Control Server.
+A scenario can use the variables that an ECU built with `ecu_main` declares, together with the built-in bus connection variables `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` (see "Exposing variables (`--registry-uri`)" and "Built-in bus connection variables" in [ecu-executable.md](ecu-executable.md#built-in-bus-connection-variables)). `participants[].variables` in the output of `vehicle_sil_launch check --json` lists their names. Runtime-added `peer.*` and `j1939.<net>.*` monitoring variables are available only through the Control API and the browser GUI (they are not included in `--describe` and can neither be read nor written in scenarios; see "Peers and variable information (`peers()`, `watch()`)" in [control-api.md](control-api.md#peers-and-variable-information-peers-watch)). Scenarios do not use gRPC, so they also work in a build without the Control Server.
 
 On this page, a "step" is one item of the scenario's `steps`. One advance of virtual time by an ECU or by the controller is an "ECU step" or a "controller step" (together, "simulation steps").
 
@@ -126,7 +126,21 @@ steps:
     within_ms: 200
 ```
 
-To suppress CAN traffic selectively by network, participant, controller, and direction (`tx`, `rx`, or `both`) without editing `simulation.yaml`, declare top-level `faults` directly in the scenario file (usable with `check`, `run`, and `test`).
+To disconnect or reconnect a single bus `<net>` (CAN, LIN, or Ethernet) and direction (`connected` for both TX and RX, `tx`, or `rx`) during a run—including conditionally after `wait_until`—write `false` / `true` to `<participant>.ecu.bus.<net>.{connected,tx,rx}` in `steps:` (`set:`), from the Python Control SDK, or from the browser GUI variable controls:
+
+```yaml
+steps:
+  - wait_until: { Dashboard.dashboard.engine_speed: { ge: 1000 } }
+    timeout_ms: 500
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: false }
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 400
+  - set: { Dashboard.ecu.bus.J1939_CAN.rx: true }
+  - expect: { Dashboard.dashboard.engine_lost: false }
+    within_ms: 200
+```
+
+To suppress CAN traffic over fixed virtual-time windows `[from_ms, until_ms)` at the simulated bus without editing `simulation.yaml`, declare top-level `faults` directly in the scenario file (usable with `check`, `run`, and `test`). See "Choosing between bus-level `faults` and ECU-side gates" in [simulation-run.md](simulation-run.md#choosing-between-bus-level-faults-and-ecu-side-gates) for when to use `faults` versus `ecu.bus.<net>.*` / `ecu.connected`, `announce_again()` differences, and `CanBusSimulator` queue caveats.
 
 ## File format
 
@@ -389,7 +403,7 @@ When a Control Peer disconnects (`PeerInfo::connected == false`), its cached las
 
 - `expect`, `wait_until`, `within_ms`, `hold_for_ms`, and `expect` beside `ramp`/`wave` (including variable-to-variable comparisons on either side) never pass on stale cached values from before `t_disc`; failure details report `participant '<name>' disconnected at <t> ms`.
 - Likewise, Control Server `GetSnapshot` and `GetValues` omit stale cached values of disconnected peers (`PeerInfo::connected == false`).
-- **Scope**: This guard applies specifically to **Control Peer disconnection** (`PeerInfo::connected == false`). A live ECU disconnected only from the CAN bus (by `ecu.connected: false` or CAN `faults`) keeps its Control link open and continues reporting its own variables. Scenarios verifying bus loss on live ECUs should therefore assert an explicit timeout or loss-detection state variable on the receiving ECU (such as `Dashboard.dashboard.engine_lost: true`).
+- **Scope**: This guard applies specifically to **Control Peer disconnection** (`PeerInfo::connected == false`). A live ECU disconnected only from a bus (by `ecu.connected: false`, `ecu.bus.<net>.{connected,tx,rx}: false`, or CAN `faults`) keeps its Control link open and continues reporting its own variables. Scenarios verifying bus loss on live ECUs should therefore assert an explicit timeout or loss-detection state variable on the receiving ECU (such as `Dashboard.dashboard.engine_lost: true`).
 
 ## Writes
 

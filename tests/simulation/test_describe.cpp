@@ -135,11 +135,12 @@ TEST_CASE(describe_lists_networks_nodes_and_variables_in_order)
     CHECK(nodes[2].name == std::optional<j1939::Name>(kFlexibleName));
     CHECK(nodes[2].arbitrary_address_capable());
 
-    // ecu.connected first (every ECU has it), then the ECU's own in the order declared.
-    CHECK_EQ(d.variables.size(), 7u);
+    // ecu.connected first (every ECU has it), then the ECU's own in the order declared, then the
+    // per-bus connection gates (J1939_CAN deduplicated across j1939() and can(), LIN2, LIN1, CAN2).
+    CHECK_EQ(d.variables.size(), 19u);
     CHECK(d.variables[0].name == "ecu.connected" && d.variables[0].type == control::ValueType::Bool &&
           d.variables[0].causality == control::Causality::Input);
-    const std::vector<control::VariableInfo> v(d.variables.begin() + 1, d.variables.end());
+    const std::vector<control::VariableInfo> v(d.variables.begin() + 1, d.variables.begin() + 7);
     CHECK(v[0].name == "a.throttle" && v[0].type == control::ValueType::Real && v[0].causality == control::Causality::Input);
     CHECK(v[0].unit == "%" && v[0].min == 0.0 && v[0].max == 100.0 && v[0].step == 0.5 && v[0].description == "pedal");
     CHECK(v[1].name == "b.enabled" && v[1].type == control::ValueType::Bool && v[1].causality == control::Causality::Parameter);
@@ -151,6 +152,21 @@ TEST_CASE(describe_lists_networks_nodes_and_variables_in_order)
     CHECK(v[4].name == "e.state" && v[4].type == control::ValueType::Enum && v[4].causality == control::Causality::Output);
     CHECK(v[5].name == "f.gain" && v[5].type == control::ValueType::Real && v[5].causality == control::Causality::Input);
     CHECK(v[5].min == -1.0 && !v[5].max);
+    const std::vector<std::string> expected_bus_vars{
+        "ecu.bus.J1939_CAN.connected", "ecu.bus.J1939_CAN.tx", "ecu.bus.J1939_CAN.rx",
+        "ecu.bus.LIN2.connected",      "ecu.bus.LIN2.tx",      "ecu.bus.LIN2.rx",
+        "ecu.bus.LIN1.connected",      "ecu.bus.LIN1.tx",      "ecu.bus.LIN1.rx",
+        "ecu.bus.CAN2.connected",      "ecu.bus.CAN2.tx",      "ecu.bus.CAN2.rx",
+    };
+    for (std::size_t i = 0; i < expected_bus_vars.size(); ++i)
+    {
+        const auto& info = d.variables[7 + i];
+        CHECK(info.name == expected_bus_vars[i]);
+        CHECK(info.type == control::ValueType::Bool);
+        CHECK(info.causality == control::Causality::Input);
+        CHECK(info.initial == control::Value{true});
+        CHECK(vehicle_sil::is_builtin_variable(info.name));
+    }
 }
 
 TEST_CASE(describe_is_the_same_on_local_and_silkit_before_and_after_a_run)
@@ -175,7 +191,7 @@ TEST_CASE(describe_is_the_same_on_local_and_silkit_before_and_after_a_run)
         const j1939::Network& net = silkit ? sim.peer("Full").network("J1939_CAN") : sim.local().network("Full", "J1939_CAN");
         CHECK(net.node(2).address() != j1939::kNullAddress);
         CHECK_EQ(net.node(2).requested_address(), j1939::kNullAddress);
-        CHECK(silkit ? ecu.agent().schema().size() > 7u : ecu.agent().schema().size() == 7u);
+        CHECK(silkit ? ecu.agent().schema().size() > 19u : ecu.agent().schema().size() == 19u);
     }
 }
 
@@ -268,13 +284,13 @@ TEST_CASE(describe_leaves_the_declarations_open)
         double a = 0.0;
         double b = 0.0;
         ecu.input("a", &a);
-        CHECK_EQ(ecu.describe().variables.size(), 2u); // ecu.connected and a
+        CHECK_EQ(ecu.describe().variables.size(), 5u); // ecu.connected, a, and CAN's 3 bus gates
         // Still open: one more variable, network and node after describe().
         ecu.output("b", &b);
         static_cast<void>(ecu.can("RAW"));
         static_cast<void>(ecu.j1939("CAN2").add_node({.address = 0x31}));
         const EcuDescription d = ecu.describe();
-        CHECK_EQ(d.variables.size(), 3u);
+        CHECK_EQ(d.variables.size(), 12u); // ecu.connected, a, b, and 3*3 bus gates
         CHECK(d.variables[2].name == "b");
         CHECK(d.variables[2].initial == control::Value{0.0});
         CHECK_EQ(d.networks.size(), 3u);
@@ -290,7 +306,7 @@ TEST_CASE(describe_leaves_the_declarations_open)
         sim.run_for(30ms);
         CHECK(during_step == control::Value{0.0});
         const EcuDescription after = ecu.describe();
-        CHECK_EQ(after.variables.size(), 3u);
+        CHECK_EQ(after.variables.size(), 12u);
         CHECK(after.variables[2].initial == control::Value{0.0});
     }
 }
@@ -300,18 +316,20 @@ TEST_CASE(describe_an_ecu_without_variables)
     Simulation sim;
     Ecu& plain = sim.add_ecu("Plain", 1ms);
     static_cast<void>(plain.can("CAN"));
-    // Only the variable every ECU has, before its agent is made and after.
-    const auto connected_only = [](const EcuDescription& d) {
-        return d.variables.size() == 1 && d.variables[0].name == "ecu.connected";
+    // Built-in variables only (ecu.connected + CAN's 3 bus gates), before its agent is made and after.
+    const auto can_builtins = [](const EcuDescription& d) {
+        return d.variables.size() == 4 && d.variables[0].name == "ecu.connected" &&
+               d.variables[1].name == "ecu.bus.CAN.connected" && d.variables[2].name == "ecu.bus.CAN.tx" &&
+               d.variables[3].name == "ecu.bus.CAN.rx";
     };
-    CHECK(connected_only(plain.describe()));
+    CHECK(can_builtins(plain.describe()));
     const std::string before = to_json(plain.describe());
     static_cast<void>(plain.agent());
-    CHECK(connected_only(plain.describe()));
+    CHECK(can_builtins(plain.describe()));
     CHECK(to_json(plain.describe()) == before);
     Ecu& empty = sim.add_ecu("Empty", 2ms);
     const EcuDescription d = empty.describe();
-    CHECK(d.name == "Empty" && d.networks.empty() && connected_only(d));
+    CHECK(d.name == "Empty" && d.networks.empty() && d.variables.size() == 1 && d.variables[0].name == "ecu.connected");
     CHECK(d.step == std::optional<vehicle_sil::SimDuration>(2ms));
 }
 
@@ -460,6 +478,201 @@ TEST_CASE(describe_gives_the_same_text_on_local_and_silkit)
       "initial": 0,
       "items": [],
       "builtin": false
+    },
+    {
+      "name": "ecu.bus.CAN1.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus CAN1; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN1.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus CAN1; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN1.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus CAN1; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.ETH.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus ETH; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.ETH.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus ETH; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.ETH.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus ETH; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN2.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus LIN2; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN2.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus LIN2; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN2.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus LIN2; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN2.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus CAN2; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN2.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus CAN2; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN2.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus CAN2; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN1.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus LIN1; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN1.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus LIN1; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.LIN1.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus LIN1; false: blocks RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
     }
   ],
   "control": null,
@@ -507,6 +720,45 @@ TEST_CASE(describe_gives_the_text_of_a_real_time_peer)
       "max": null,
       "step": null,
       "description": "on its buses; false: off all of them (CAN, LIN and Ethernet), its steps go on",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN.connected",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "connected to bus CAN; false: blocks TX and RX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN.tx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "transmit gate on bus CAN; false: blocks TX on this bus",
+      "initial": true,
+      "items": [],
+      "builtin": true
+    },
+    {
+      "name": "ecu.bus.CAN.rx",
+      "type": "bool",
+      "causality": "input",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "description": "receive gate on bus CAN; false: blocks RX on this bus",
       "initial": true,
       "items": [],
       "builtin": true
@@ -597,13 +849,13 @@ TEST_CASE(describe_bus_monitoring_prefixes_are_refused_alike)
             "the variable name \"j1939.engine_speed\" starts with \"j1939.\", which is reserved for the monitoring "
             "outputs of a Peer's J1939 networks (\"j1939.<network>.frames_sent\" and the like; PeerOptions::monitor): "
             "choose a name that does not start with it"));
-        CHECK_EQ(ecu.describe().variables.size(), 1u); // ecu.connected
+        CHECK_EQ(ecu.describe().variables.size(), 4u); // ecu.connected + VehicleCAN's 3 bus gates
         // Names that contain a prefix later, or only look alike, are the ECU's; "spy." is not reserved.
         for (const char* name : {"my.j1939.x", "engine.can.speed", "j1939", "can", "canbus.x", "linear.x", "ethernet.x",
                                  "J1939.x", "spy.missed", "spy.mine"})
         {
             ecu.output(name, &x);
         }
-        CHECK_EQ(ecu.describe().variables.size(), 11u);
+        CHECK_EQ(ecu.describe().variables.size(), 14u);
     }
 }

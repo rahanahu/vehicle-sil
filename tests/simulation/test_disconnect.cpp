@@ -498,3 +498,401 @@ TEST_CASE(disconnect_reports_flush_dropped_tx_tokens_for_can_and_ethernet)
         CHECK_EQ(r.eth_stats.outstanding, 0u);
     }
 }
+
+namespace {
+
+void write_var(Ecu& ecu, std::uint64_t seq, std::string name, bool value, std::chrono::milliseconds when)
+{
+    CHECK(ecu.agent().submit({seq, {{std::move(name), value}}, at(when)}).status == control::SubmitStatus::Queued);
+}
+
+} // namespace
+
+TEST_CASE(per_bus_gate_isolates_single_bus_and_skips_j1939_announce_again)
+{
+    // Cut only J1939_CAN on Engine for [300ms, 600ms): J1939_CAN TX & RX are blocked symmetrically
+    // on [300ms, 600ms) with no J1939 announce_again() on reconnect, while RAW, ETH and LIN run
+    // completely uninterrupted. Identical on LocalBench and SIL Kit.
+    const auto run_case = [](std::optional<SilKitOptions> silkit) {
+        Simulation sim(silkit);
+        auto& engine = sim.add<Engine>("Engine", 10ms);
+        auto& dashboard = sim.add<Dashboard>("Dashboard", 5ms);
+        auto& door = sim.add<Door>("Door", 5ms);
+        write_var(sim.ecu("Engine"), 1, "ecu.bus.J1939_CAN.connected", false, 300ms);
+        write_var(sim.ecu("Engine"), 2, "ecu.bus.J1939_CAN.connected", true, 600ms);
+        sim.run_for(800ms);
+        Records out{engine.results,
+                    dashboard.speeds,
+                    dashboard.claims,
+                    dashboard.raw,
+                    engine.heard,
+                    door.frames,
+                    engine.network.statistics().send_failures,
+                    engine.raw.statistics().frames_dropped,
+                    dashboard.eth,
+                    engine.eth_heard,
+                    engine.ethernet.statistics().frames_dropped,
+                    {}};
+        sim.ecu("Engine").agent().drain_results(out.writes);
+        return out;
+    };
+
+    const Records local = run_case(std::nullopt);
+    const Records silkit = run_case(SilKitOptions{});
+    CHECK(same(local, silkit));
+
+    for (const Records& r : {local, silkit})
+    {
+        CHECK_EQ(r.writes.size(), std::size_t{2});
+        CHECK(r.writes[0].status == control::CommandStatus::Applied && r.writes[0].applied_at == std::optional<SimTime>(at(300ms)));
+        CHECK(r.writes[1].status == control::CommandStatus::Applied && r.writes[1].applied_at == std::optional<SimTime>(at(600ms)));
+
+        // J1939_CAN TX blocked on [300, 600): 300, 400, 500 ms dropped.
+        const std::vector<long long> j1939_sent{0, 100, 200, 600, 700};
+        CHECK(r.speeds == j1939_sent);
+        CHECK_EQ(r.send_failures, std::uint64_t{3});
+
+        // J1939_CAN RX blocked at Engine steps [300, 600): Dashboard sends at 0, 10, ..., 790 ms.
+        // At Engine step 290 ms, Dashboard's 280 ms frame arrives; at Engine step 300 ms (pre-step
+        // already applied false), Dashboard's 290 ms frame is dropped; at Engine step 600 ms
+        // (pre-step already applied true), Dashboard's 590 ms frame is received.
+        std::vector<long long> expected_heard;
+        for (long long t = 0; t < 790; t += 10)
+        {
+            if (t < 290 || t >= 590)
+            {
+                expected_heard.push_back(t);
+            }
+        }
+        CHECK(r.heard == expected_heard);
+
+        // No J1939 announce_again() on per-bus reconnect (only initial claim at 0 ms).
+        CHECK(r.claims == (std::vector<long long>{0}));
+
+        // Other buses (RAW, ETH, LIN) are completely uninterrupted!
+        const std::vector<long long> all_sent{0, 100, 200, 300, 400, 500, 600, 700};
+        CHECK(r.raw == all_sent);
+        CHECK(r.eth == all_sent);
+        CHECK_EQ(r.raw_dropped, std::uint64_t{0});
+        CHECK_EQ(r.eth_dropped, std::uint64_t{0});
+        std::vector<long long> all_eth_heard;
+        for (long long t = 0; t < 790; t += 10)
+        {
+            all_eth_heard.push_back(t);
+        }
+        CHECK(r.eth_heard == all_eth_heard);
+        CHECK(!r.results.empty());
+        for (const auto& line : r.results)
+        {
+            CHECK(line.substr(line.size() - 2) == "ok");
+        }
+    }
+}
+
+TEST_CASE(per_bus_gate_symmetric_half_open_tx_rx_and_rx_only_preserves_tx_confirmation)
+{
+    struct Result
+    {
+        std::vector<long long> dash_can_rx;
+        std::vector<long long> dash_eth_rx;
+        std::vector<long long> eng_can_rx_step;
+        std::vector<long long> eng_eth_rx_step;
+        std::vector<long long> eng_can_rx_frame;
+        std::vector<long long> eng_eth_rx_frame;
+        std::vector<can::TransmitEvent> can_tx;
+        std::vector<eth::TransmitEvent> eth_tx;
+        can::RawChannelStatistics can_stats;
+        eth::ChannelStatistics eth_stats;
+    };
+
+    enum class Mode
+    {
+        Both,
+        RxOnly,
+        TxOnly,
+    };
+
+    const auto run_mode = [](std::optional<SilKitOptions> silkit, Mode mode) {
+        Simulation sim(silkit);
+        Ecu& engine = sim.add_ecu("Engine", 10ms);
+        Ecu& dash = sim.add_ecu("Dashboard", 10ms);
+
+        auto& engCan = engine.can("RAW");
+        auto& engEth = engine.ethernet("ETH", {.mac = kEngineMac});
+        auto& dashCan = dash.can("RAW");
+        auto& dashEth = dash.ethernet("ETH", {.mac = kDashMac});
+
+        Result out;
+        std::vector<long long> pendingCanRx;
+        std::vector<long long> pendingEthRx;
+        engCan.on_frame([&](const can::TimedFrame& f) { pendingCanRx.push_back(ms_of(f.time)); });
+        engEth.on_frame([&](const eth::TimedFrame& f) { pendingEthRx.push_back(ms_of(f.time)); });
+        engCan.on_transmit([&](const can::TransmitEvent& ev) { out.can_tx.push_back(ev); });
+        engEth.on_transmit([&](const eth::TransmitEvent& ev) { out.eth_tx.push_back(ev); });
+
+        std::uint64_t tok = 1;
+        engine.on_step([&](SimTime now) {
+            for (const long long t : pendingCanRx)
+            {
+                out.eng_can_rx_step.push_back(ms_of(now));
+                out.eng_can_rx_frame.push_back(t);
+            }
+            for (const long long t : pendingEthRx)
+            {
+                out.eng_eth_rx_step.push_back(ms_of(now));
+                out.eng_eth_rx_frame.push_back(t);
+            }
+            pendingCanRx.clear();
+            pendingEthRx.clear();
+            if (now <= at(60ms))
+            {
+                const std::uint64_t token = tok++;
+                CHECK(engCan.send(can::Frame{0x100, can::IdFormat::Standard, 1, {0x11}}, token) == can::RawSendStatus::Ok);
+                CHECK(engEth.send(eth_frame(kEngineMac, 0x11), token) == eth::SendStatus::Ok);
+            }
+        });
+
+        dashCan.on_frame([&](const can::TimedFrame& f) { out.dash_can_rx.push_back(ms_of(f.time)); });
+        dashEth.on_frame([&](const eth::TimedFrame& f) { out.dash_eth_rx.push_back(ms_of(f.time)); });
+        dash.on_step([&](SimTime now) {
+            if (now <= at(60ms))
+            {
+                CHECK(dashCan.send(can::Frame{0x200, can::IdFormat::Standard, 1, {0x22}}) == can::RawSendStatus::Ok);
+                CHECK(dashEth.send(eth_frame(kDashMac, 0x22)) == eth::SendStatus::Ok);
+            }
+        });
+
+        const char* suffix = mode == Mode::Both ? "connected" : (mode == Mode::RxOnly ? "rx" : "tx");
+        write_var(engine, 1, std::string("ecu.bus.RAW.") + suffix, false, 20ms);
+        write_var(engine, 2, std::string("ecu.bus.ETH.") + suffix, false, 20ms);
+        write_var(engine, 3, std::string("ecu.bus.RAW.") + suffix, true, 50ms);
+        write_var(engine, 4, std::string("ecu.bus.ETH.") + suffix, true, 50ms);
+
+        sim.run_for(80ms);
+        out.can_stats = engCan.statistics();
+        out.eth_stats = engEth.statistics();
+        return out;
+    };
+
+    const std::vector<long long> all_steps{0, 10, 20, 30, 40, 50, 60};
+    const std::vector<long long> tx_with_cut{0, 10, 50, 60};
+    // RX at Engine steps: all steps receiving Dashboard frames are 10, 20, 30, 40, 50, 60, 70
+    // (carrying Dashboard frames stamped 0, 10, 20, 30, 40, 50, 60).
+    // With [20, 50) RX cut: Engine receives at steps 10, 50, 60, 70 (frames stamped 0, 40, 50, 60);
+    // frames stamped 10, 20, 30 were drained and dropped (no burst at 50 ms).
+    const std::vector<long long> rx_steps_all{10, 20, 30, 40, 50, 60, 70};
+    const std::vector<long long> rx_steps_cut{10, 50, 60, 70};
+    const std::vector<long long> rx_frames_cut{0, 40, 50, 60};
+
+    for (const bool silkit : {false, true})
+    {
+        const auto where = silkit ? std::optional<SilKitOptions>(SilKitOptions{}) : std::nullopt;
+
+        // 1. Both (connected): TX and RX both blocked symmetrically on Engine steps [20ms, 50ms).
+        {
+            const Result r = run_mode(where, Mode::Both);
+            CHECK(r.dash_can_rx == tx_with_cut);
+            CHECK(r.dash_eth_rx == tx_with_cut);
+            CHECK(r.eng_can_rx_step == rx_steps_cut);
+            CHECK(r.eng_eth_rx_step == rx_steps_cut);
+            CHECK(r.eng_can_rx_frame == rx_frames_cut);
+            CHECK(r.eng_eth_rx_frame == rx_frames_cut);
+            CHECK_EQ(r.can_stats.frames_sent, 4u);
+            CHECK_EQ(r.can_stats.frames_dropped, 3u);
+            CHECK_EQ(r.can_stats.transmit_completed, 4u);
+            CHECK_EQ(r.can_stats.transmit_failed, 3u);
+            CHECK_EQ(r.can_stats.outstanding, 0u);
+            CHECK_EQ(r.eth_stats.frames_sent, 4u);
+            CHECK_EQ(r.eth_stats.frames_dropped, 3u);
+            CHECK_EQ(r.eth_stats.transmit_completed, 4u);
+            CHECK_EQ(r.eth_stats.transmit_failed, 3u);
+            CHECK_EQ(r.eth_stats.outstanding, 0u);
+        }
+
+        // 2. RX-only: TX unaffected, every TransmitCompleted arrives, outstanding == 0, RX cut on [20ms, 50ms) with no burst.
+        {
+            const Result r = run_mode(where, Mode::RxOnly);
+            CHECK(r.dash_can_rx == all_steps);
+            CHECK(r.dash_eth_rx == all_steps);
+            CHECK(r.eng_can_rx_step == rx_steps_cut);
+            CHECK(r.eng_eth_rx_step == rx_steps_cut);
+            CHECK(r.eng_can_rx_frame == rx_frames_cut);
+            CHECK(r.eng_eth_rx_frame == rx_frames_cut);
+            CHECK_EQ(r.can_tx.size(), 7u);
+            CHECK_EQ(r.eth_tx.size(), 7u);
+            for (std::size_t i = 0; i < 7; ++i)
+            {
+                CHECK(r.can_tx[i].kind == can::TransmitEvent::Kind::Completed);
+                CHECK_EQ(r.can_tx[i].token, static_cast<std::uint64_t>(i + 1));
+                CHECK(r.eth_tx[i].kind == eth::TransmitEvent::Kind::Completed);
+                CHECK_EQ(r.eth_tx[i].token, static_cast<std::uint64_t>(i + 1));
+            }
+            CHECK_EQ(r.can_stats.frames_sent, 7u);
+            CHECK_EQ(r.can_stats.frames_dropped, 0u);
+            CHECK_EQ(r.can_stats.transmit_completed, 7u);
+            CHECK_EQ(r.can_stats.transmit_failed, 0u);
+            CHECK_EQ(r.can_stats.outstanding, 0u);
+            CHECK_EQ(r.eth_stats.frames_sent, 7u);
+            CHECK_EQ(r.eth_stats.frames_dropped, 0u);
+            CHECK_EQ(r.eth_stats.transmit_completed, 7u);
+            CHECK_EQ(r.eth_stats.transmit_failed, 0u);
+            CHECK_EQ(r.eth_stats.outstanding, 0u);
+        }
+
+        // 3. TX-only: TX cut on [20ms, 50ms) with Failed tokens & outstanding == 0, RX completely unaffected.
+        {
+            const Result r = run_mode(where, Mode::TxOnly);
+            CHECK(r.dash_can_rx == tx_with_cut);
+            CHECK(r.dash_eth_rx == tx_with_cut);
+            CHECK(r.eng_can_rx_step == rx_steps_all);
+            CHECK(r.eng_eth_rx_step == rx_steps_all);
+            CHECK(r.eng_can_rx_frame == all_steps);
+            CHECK(r.eng_eth_rx_frame == all_steps);
+            CHECK_EQ(r.can_stats.frames_sent, 4u);
+            CHECK_EQ(r.can_stats.frames_dropped, 3u);
+            CHECK_EQ(r.can_stats.transmit_completed, 4u);
+            CHECK_EQ(r.can_stats.transmit_failed, 3u);
+            CHECK_EQ(r.can_stats.outstanding, 0u);
+            CHECK_EQ(r.eth_stats.frames_sent, 4u);
+            CHECK_EQ(r.eth_stats.frames_dropped, 3u);
+            CHECK_EQ(r.eth_stats.transmit_completed, 4u);
+            CHECK_EQ(r.eth_stats.transmit_failed, 3u);
+            CHECK_EQ(r.eth_stats.outstanding, 0u);
+        }
+    }
+}
+
+TEST_CASE(per_bus_lin_directional_gates_master_rx_and_slave_tx)
+{
+    // Master has ecu.bus.LIN.rx = false on [40ms, 80ms): Master still sends kCommand (Slave receives
+    // it AND Master's own TX completion stays ok), while Master sees NoResponse on kStatus.
+    // Slave has ecu.bus.LIN.tx = false on [120ms, 160ms): Slave still receives kCommand, while
+    // Slave's respond() is blocked so Master sees NoResponse on kStatus.
+    // Verified in both ECU registration orders (door_first true/false) on LocalBench and on SIL Kit.
+    struct LinOut
+    {
+        std::vector<std::string> master_results;
+        std::vector<long long> slave_frames;
+    };
+
+    const auto run_lin = [](std::optional<SilKitOptions> silkit, bool door_first) {
+        Simulation sim(silkit);
+        Door* door = door_first ? &sim.add<Door>("Door", 5ms) : nullptr;
+        auto& engine = sim.add<Engine>("Engine", 10ms);
+        if (door == nullptr)
+        {
+            door = &sim.add<Door>("Door", 5ms);
+        }
+        write_var(sim.ecu("Engine"), 1, "ecu.bus.LIN.rx", false, 40ms);
+        write_var(sim.ecu("Engine"), 2, "ecu.bus.LIN.rx", true, 80ms);
+        write_var(sim.ecu("Door"), 1, "ecu.bus.LIN.tx", false, 120ms);
+        write_var(sim.ecu("Door"), 2, "ecu.bus.LIN.tx", true, 160ms);
+        sim.run_for(220ms);
+        return LinOut{engine.results, door->frames};
+    };
+
+    const LinOut local_door_first = run_lin(std::nullopt, true);
+    const LinOut local_master_first = run_lin(std::nullopt, false);
+    const LinOut silkit_door_first = run_lin(SilKitOptions{}, true);
+    const LinOut silkit_master_first = run_lin(SilKitOptions{}, false);
+    CHECK(local_door_first.master_results == local_master_first.master_results);
+    CHECK(local_door_first.slave_frames == local_master_first.slave_frames);
+    CHECK(local_door_first.master_results == silkit_door_first.master_results);
+    CHECK(local_door_first.slave_frames == silkit_door_first.slave_frames);
+    CHECK(local_master_first.master_results == silkit_master_first.master_results);
+    CHECK(local_master_first.slave_frames == silkit_master_first.slave_frames);
+
+    for (const LinOut& out : {local_door_first, local_master_first, silkit_door_first, silkit_master_first})
+    {
+        // Slave receives kCommand every 20 ms throughout (both Master rx=false and Slave tx=false preserve Master->Slave).
+        for (long long t = 0; t <= 180; t += 20)
+        {
+            CHECK(has(out.slave_frames, t));
+        }
+        // Check BOTH Master's kCommand (always ok, including during Master rx=false!) and kStatus results.
+        for (const auto& line : out.master_results)
+        {
+            const long long t = std::stoll(line);
+            const bool is_status = line.find(" " + std::to_string(kStatus) + " ") != std::string::npos;
+            const bool is_none = line.substr(line.size() - 4) == "none";
+            if (!is_status)
+            {
+                CHECK(!is_none); // Master-published kCommand TX completion must stay ok under rx=false
+                continue;
+            }
+            const bool expected_none = in(t, 40, 80) || in(t, 120, 160);
+            CHECK_EQ(is_none, expected_none);
+        }
+    }
+
+    // Slave ecu.bus.LIN.rx = false on [20ms, 60ms) with Master registered BEFORE Slave:
+    // LocalBench and SIL Kit must match identically at exact boundary timestamps 20 ms and 60 ms.
+    const auto run_slave_rx = [](std::optional<SilKitOptions> silkit) {
+        Simulation sim(silkit);
+        auto& engine = sim.add<Engine>("Engine", 10ms); // Master added FIRST
+        auto& door = sim.add<Door>("Door", 5ms);
+        write_var(sim.ecu("Door"), 1, "ecu.bus.LIN.rx", false, 20ms);
+        write_var(sim.ecu("Door"), 2, "ecu.bus.LIN.rx", true, 60ms);
+        sim.run_for(120ms);
+        return LinOut{engine.results, door.frames};
+    };
+    const LinOut local_rx = run_slave_rx(std::nullopt);
+    const LinOut silkit_rx = run_slave_rx(SilKitOptions{});
+    CHECK(local_rx.master_results == silkit_rx.master_results);
+    CHECK(local_rx.slave_frames == silkit_rx.slave_frames);
+    CHECK((local_rx.slave_frames == std::vector<long long>{0, 60, 80, 100}));
+}
+
+TEST_CASE(per_bus_gate_mixed_command_with_app_input_preserves_half_open_rx_symmetry)
+{
+    // A single Command containing both ecu.bus.RAW.rx and an application input must still apply
+    // ecu.bus.RAW.rx in on_pre_step() so RX stays strictly symmetric on [T1, T2) while app.in
+    // applies in on_step_begin() (receive handlers still observe pre-write app.in).
+    for (const bool silkit : {false, true})
+    {
+        Simulation sim(silkit ? std::optional<SilKitOptions>(SilKitOptions{}) : std::nullopt);
+        Ecu& tx = sim.add_ecu("Tx", 10ms);
+        Ecu& rx = sim.add_ecu("Rx", 10ms);
+        auto& txCan = tx.can("RAW");
+        auto& rxCan = rx.can("RAW");
+        int app_in = 0;
+        rx.input("app.in", &app_in);
+
+        tx.on_step([&](SimTime now) {
+            if (now <= at(60ms))
+            {
+                CHECK(txCan.send(can::Frame{0x123, can::IdFormat::Standard, 1, {0x55}}) == can::RawSendStatus::Ok);
+            }
+        });
+
+        std::vector<long long> rx_steps;
+        std::vector<std::pair<long long, int>> rx_seen_app;
+        std::vector<std::pair<long long, int>> step_seen_app;
+        std::vector<int> pending_rx_app;
+        rxCan.on_frame([&](const can::TimedFrame&) { pending_rx_app.push_back(app_in); });
+        rx.on_step([&](SimTime now) {
+            for (const int seen : pending_rx_app)
+            {
+                rx_steps.push_back(ms_of(now));
+                rx_seen_app.emplace_back(ms_of(now), seen);
+            }
+            pending_rx_app.clear();
+            step_seen_app.emplace_back(ms_of(now), app_in);
+        });
+
+        CHECK(rx.agent().submit({1, {{"ecu.bus.RAW.rx", false}, {"app.in", std::int64_t{1}}}, at(20ms)}).status ==
+              control::SubmitStatus::Queued);
+        CHECK(rx.agent().submit({2, {{"ecu.bus.RAW.rx", true}, {"app.in", std::int64_t{2}}}, at(50ms)}).status ==
+              control::SubmitStatus::Queued);
+
+        sim.run_for(80ms);
+
+        // RX blocked on [20ms, 50ms) -> received at steps 10, 50, 60, 70 ms.
+        CHECK((rx_steps == std::vector<long long>{10, 50, 60, 70}));
+        // Receive handler at 50 ms runs BEFORE on_step_begin(50ms), so it still sees app_in == 1 (pre-write),
+        // while on_step(50ms) sees app_in == 2!
+        CHECK((rx_seen_app == std::vector<std::pair<long long, int>>{{10, 0}, {50, 1}, {60, 2}, {70, 2}}));
+        CHECK((step_seen_app[2] == std::pair<long long, int>{20, 1}));
+        CHECK((step_seen_app[5] == std::pair<long long, int>{50, 2}));
+    }
+}

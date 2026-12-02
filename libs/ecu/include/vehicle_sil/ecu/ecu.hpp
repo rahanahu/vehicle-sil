@@ -70,20 +70,22 @@ inline void refuse_node_overrides(const std::string& call, const j1939::NetworkO
 ///         }
 ///     };
 ///
-/// One step of an ECU at `now`: its networks, raw CAN channels and Ethernet channels receive and
-/// handle what arrived (all of them in the order they were added by j1939(), can() and
-/// ethernet()), then the writes to
-/// its variables whose time has come take effect (control::Agent::on_step_begin()), then the
-/// functions of on_step(), every() and at() run (in the order added), then the LIN nodes'
-/// step(now) (in the order added by lin_master() and lin_slave()), then the variables are sampled
-/// (control::Agent::on_step_end(), every AgentOptions::sample_period), then the networks, raw
-/// channels and Ethernet channels send (in the same order as they received). A handler of one of them may send on
-/// another: the frame leaves in this step. What the application asks of a LIN node in a step
-/// (set_frame_data(), set_response(), request_sleep(), ...) takes effect in that step; what a
-/// LIN node receives is reported in its step, so the application sees it in the next one. A
-/// write to a variable is seen by the application in the step it takes effect in (the J1939
-/// handlers and the parts' timers of that step ran before it); the sample of a step has what
-/// the application and the LIN nodes did in it.
+/// One step of an ECU at `now`: first the pre-step hook runs (`Agent::set_log_time(now)` and
+/// `Agent::on_pre_step(now)` for per-bus connection gates `ecu.bus.<net>.{connected,tx,rx}`), then
+/// its networks, raw CAN channels and Ethernet channels receive and handle what arrived (all of
+/// them in the order they were added by j1939(), can() and ethernet()), then the remaining writes
+/// to its variables whose time has come take effect (`control::Agent::on_step_begin()`, including
+/// `ecu.connected` and application inputs), then the functions of on_step(), every() and at() run
+/// (in the order added), then the LIN nodes' step(now) (in the order added by lin_master() and
+/// lin_slave()), then the variables are sampled (`control::Agent::on_step_end()`, every
+/// AgentOptions::sample_period), then the networks, raw channels and Ethernet channels send (in
+/// the same order as they received). A handler of one of them may send on another: the frame
+/// leaves in this step. What the application asks of a LIN node in a step (set_frame_data(),
+/// set_response(), request_sleep(), ...) takes effect in that step; what a LIN node receives is
+/// reported in its step, so the application sees it in the next one. A write to a regular variable
+/// is seen by the application in the step it takes effect in (the J1939 handlers and the parts'
+/// timers of that step ran before it); the sample of a step has what the pre-step writes, the
+/// application and the LIN nodes did in it.
 ///
 /// Variables (input(), output() and their forms): the ECU's control::Agent (agent()) holds
 /// them, made when first used, at the latest when the run starts. Every agent has the input
@@ -504,6 +506,7 @@ public:
         try
         {
             add(agent);
+            initial_.reset();
         }
         catch (const std::invalid_argument& e)
         {
@@ -555,8 +558,9 @@ public:
     }
     [[nodiscard]] control::Agent* find() const noexcept { return agent_.get(); }
     /// The variables the ECU declared, in order: the agent's schema without what the
-    /// implementation registered after end_declarations(), kConnectedVariable first (also
-    /// without an agent: the agent has it from when it is made). Does not complete the schema.
+    /// implementation registered after end_declarations(), kConnectedVariable first, then the
+    /// ECU's variables, then ecu.bus.<net>.{connected,tx,rx} for each registered bus (also before
+    /// the agent is made or its schema is completed). Does not complete the schema.
     [[nodiscard]] std::vector<control::VariableInfo> variables() const
     {
         if (!agent_)
@@ -564,11 +568,33 @@ public:
             control::Agent described;
             BusConnection unused;
             unused.declare(described);
+            for (const auto& name : connection_.bus_names())
+            {
+                static_cast<void>(unused.register_bus(name));
+            }
+            unused.declare_buses(described);
             return described.schema();
         }
         const auto& schema = agent_->schema();
         const std::size_t n = declared_ ? std::min(*declared_, schema.size()) : schema.size();
-        return {schema.begin(), schema.begin() + static_cast<std::ptrdiff_t>(n)};
+        std::vector<control::VariableInfo> out(schema.begin(), schema.begin() + static_cast<std::ptrdiff_t>(n));
+        if (!buses_declared_ && !declared_)
+        {
+            const auto names = connection_.bus_names();
+            if (!names.empty())
+            {
+                control::Agent described;
+                BusConnection unused;
+                for (const auto& name : names)
+                {
+                    static_cast<void>(unused.register_bus(name));
+                }
+                unused.declare_buses(described);
+                const auto& bus_schema = described.schema();
+                out.insert(out.end(), bus_schema.begin(), bus_schema.end());
+            }
+        }
+        return out;
     }
     /// variables() with the value each one had before the first step (`initial`). Before the first
     /// step, each call refreshes the values from the getters so variables declared after an earlier
@@ -582,7 +608,19 @@ public:
         {
             if (!begun_)
             {
-                initial_ = agent_->read_values();
+                auto values = agent_->read_values();
+                const std::size_t n = declared_ ? std::min(*declared_, values.size()) : values.size();
+                values.resize(n);
+                if (!buses_declared_ && !declared_)
+                {
+                    for (const auto& name : connection_.bus_names())
+                    {
+                        values.emplace_back(connection_.bus_connected(name));
+                        values.emplace_back(connection_.bus_tx(name));
+                        values.emplace_back(connection_.bus_rx(name));
+                    }
+                }
+                initial_ = std::move(values);
             }
             else if (!initial_)
             {
@@ -596,17 +634,48 @@ public:
         }
         else if (!out.empty())
         {
-            // Only the built-in connection variable: its getter needs no agent of ours.
-            control::Agent described;
-            BusConnection unused;
-            unused.declare(described);
-            const auto values = described.read_values();
+            // Only the built-in connection variables: their getters need no agent of ours.
+            std::vector<std::optional<control::Value>> values;
+            values.reserve(out.size());
+            values.emplace_back(connection_.connected());
+            for (const auto& name : connection_.bus_names())
+            {
+                values.emplace_back(connection_.bus_connected(name));
+                values.emplace_back(connection_.bus_tx(name));
+                values.emplace_back(connection_.bus_rx(name));
+            }
+            if (!begun_)
+            {
+                initial_ = values;
+            }
             for (std::size_t i = 0; i < out.size() && i < values.size(); ++i)
             {
                 out[i].initial = values[i];
             }
         }
         return out;
+    }
+    /// Declares ecu.bus.<net>.{connected,tx,rx} for every registered bus on the agent. Idempotent;
+    /// call from the driver's schema-completion function before end_declarations().
+    void declare_bus_variables()
+    {
+        if (agent_ && !buses_declared_)
+        {
+            connection_.declare_buses(*agent_);
+            buses_declared_ = true;
+        }
+    }
+    /// Registers a named bus on connection() and invalidates any cached pre-run initial values
+    /// when a new bus is added. Returns the gate handle (nullptr for an empty name).
+    [[nodiscard]] const BusGate* register_bus(std::string_view network)
+    {
+        bool added = false;
+        const BusGate* gate = connection_.register_bus(network, &added);
+        if (added && !begun_)
+        {
+            initial_.reset();
+        }
+        return gate;
     }
     /// The implementation's completion function (control::Agent::bind_driver()) calls it before
     /// it registers variables of its own (a Peer's monitoring outputs), which variables() then
@@ -634,6 +703,17 @@ public:
         if (agent_)
         {
             agent_->set_log_time(now);
+        }
+    }
+    /// At the start of the step at `now`, before bus receive handlers run: updates the timestamp
+    /// stamped by Ecu::log() and applies due pre-step writes (per-bus connection gates).
+    void before_step(SimTime now)
+    {
+        begun_ = true;
+        if (agent_)
+        {
+            agent_->set_log_time(now);
+            agent_->on_pre_step(now);
         }
     }
     /// Before the application of the step at `now`: applies the writes whose time has come.
@@ -687,6 +767,7 @@ private:
     std::unique_ptr<control::Agent> agent_;
     /// end_declarations(): the number of the ECU's own variables.
     std::optional<std::size_t> declared_;
+    bool buses_declared_ = false;
     /// What the getters returned at the last description before the first step.
     mutable std::optional<std::vector<std::optional<control::Value>>> initial_;
     bool begun_ = false; ///< the first step has begun (begin())

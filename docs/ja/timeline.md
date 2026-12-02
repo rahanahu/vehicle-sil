@@ -67,13 +67,13 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 | `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
 | `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
 | `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレーム（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
-| `faults[]` | 省略可能（Run に選択的な CAN 障害ルールが 1 件以上宣言されているときだけ出力し、それ以外は完全に省略）: 同じ仮想時刻軸上のルール別障害コマンドおよび実効適用実績（下の「CAN 選択通信障害」） |
+| `faults[]` | 省略可能（Run に選択的な CAN 障害ルールが 1 件以上宣言されているとき、またはバス別 ECU ゲート `ecu.bus.<net>.{connected,tx,rx}` の `false` 区間が記録されたときだけ出力し、未発生の正常 Run では完全に省略）: 同じ仮想時刻軸上の障害コマンドおよび実効適用実績（下の「CAN 選択通信障害」） |
 | `findings[]` | 照合と実行の指摘のうち、`code` が `scenario-` で始まるもの（`run --json` と同じ形）。ECU の値が約束より遅れて届いたことを言う指摘 `control-link-late-values` は、`severity` と `code` だけで、ほかのキーは `null`（この指摘のある実行は、記録が実行ごとに違いえます）。実時間の速さの指摘（`behind-real-time`）など、ほかの指摘は入りません |
 | `limits` | 点の数の上限、捨てた点、および（有効なとき）ECU イベントや CAN フレームの上限と破棄記録（下の「上限」） |
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるか、バス別 ECU ゲートが `false` になったときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
 
@@ -339,7 +339,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 
 ## CAN 選択通信障害（`faults[]`）
 
-Run に 1 件以上の CAN 選択通信障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent`）、`vehicle_sil_timeline: 2` は最上位に `faults[]` 配列を含めます。障害ルールが 0 件の Run では `faults` を完全に省略し、正常 Run の出力を変えません。
+Run に 1 件以上の CAN 選択通信障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent`）、または実行中にバス別 ECU ゲート変数（`ecu.bus.<net>.{connected,tx,rx}`）の `false` 区間が発生した場合、`vehicle_sil_timeline: 2` は最上位に `faults[]` 配列を含めます。障害ルールが 0 件かつバス別 ECU ゲートの `false` 区間も未発生の正常 Run では `faults` を完全に省略し、正常 Run の出力を変えません。
 
 `can_frames[]`、`series[]`、`events[]`、`steps[]` と組み合わせることで、同一仮想時刻軸（ms）上の 4 層観測性を提供します。
 
@@ -371,21 +371,22 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
 
 | キー | 値 |
 |---|---|
-| `index` | Run の統合済み決定論的障害リスト（`simulation.yaml`、シナリオ、要求ファイルの順）における 0 始まりのルール添字 |
-| `placement` | シミュレーション構成上で障害が適用された位置（現在は `"can_bus_simulator"`） |
-| `network` | 対象の CAN ネットワーク名 |
+| `index` | 0 始まりの添字: `can_bus_simulator` ルール（`simulation.yaml`、シナリオ、要求ファイルの統合順）の後に、`"ecu_gate"` の各区間が連番で続く |
+| `placement` | シミュレーション構成上で障害が適用された位置: `"can_bus_simulator"`（バス側 `faults` ルール）または `"ecu_gate"`（`<participant>.ecu.bus.<net>.{connected,tx,rx}` の `false` 区間） |
+| `network` | 対象のネットワーク名（`<net>`。`network_names` / `--map-network` で改名されている場合はシミュレーション上のネットワーク名） |
 | `participant` | 対象の SIL Kit participant 名 |
-| `controller` | 省略可能: `participant` 上の対象 SIL Kit CAN コントローラー名。`network` 上の当該 `participant` の全 CAN コントローラーに適用する場合は省略 |
-| `direction` | 遮断するフレーム方向: `"tx"`、`"rx"`、または `"both"` |
+| `controller` | 省略可能: `participant` 上の対象 SIL Kit CAN コントローラー名。`"ecu_gate"` エントリ、および `"can_bus_simulator"` ルールが `network` 上の当該 `participant` の全 CAN コントローラーに適用される場合は省略 |
+| `direction` | 遮断するフレーム方向: `"tx"`、`"rx"`、または `"both"`（`"ecu_gate"` では `tx`・`rx`・`connected` に対応） |
 | `requested_start_ms` | 要求された半開障害区間の開始時刻（仮想ミリ秒、0 以上の整数） |
-| `requested_end_ms` | 省略可能 / nullable: 要求された半開障害区間の終了時刻（仮想ミリ秒、0 以上の整数。終端未指定の障害では `null` または省略） |
-| `effective_start_ms` | 障害ルールが実際に適用された最初の仮想時刻ステップ境界（ms）。一度も適用されなかった場合や `matched_controllers` が `0` の場合は `null` |
-| `effective_end_ms` | 障害ルールの適用が終わった仮想時刻境界（ms。予定終了・解除時刻・Run 終了時刻）。一度も適用されなかった場合は `null` |
-| `end_reason` | 障害ルールの終了理由: `"scheduled_end"`、`"cleared"`、`"run_ended"`、または `"aborted"` |
-| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` のオブジェクト。このルールに一致したコントローラーでキャンセルされた送信要求数と抑止された受信配送数 |
-| `matched_controllers` | Run 中にこのルールと一致した SIL Kit CAN コントローラー数（`0` は未一致を示す） |
+| `requested_end_ms` | 省略可能 / nullable: 要求された半開障害区間の終了時刻（仮想ミリ秒、0 以上の整数。終端未指定の障害、および Run 終了まで `false` のままの `"ecu_gate"` 区間では `null` または省略） |
+| `effective_start_ms` | 障害が実際に適用された最初の仮想時刻ステップ境界（ms）。一度も適用されなかった場合や `matched_controllers` が `0` の場合は `null` |
+| `effective_end_ms` | 障害の適用が終わった仮想時刻境界（ms。予定終了・解除時刻・Run 終了時刻）。一度も適用されなかった場合は `null` |
+| `end_reason` | 障害の終了理由: `"scheduled_end"`（`"can_bus_simulator"` のみ）、`"cleared"`、`"run_ended"`、または `"aborted"` |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` のオブジェクト。`"can_bus_simulator"` がキャンセルした送信要求数と抑止した受信配送数（`"ecu_gate"` では `{ "tx_canceled": 0, "rx_suppressed": 0 }`） |
+| `matched_controllers` | 一致したコントローラー数（`"can_bus_simulator"` の `0` は未一致を示し、`"ecu_gate"` では `1`） |
 
-- **Tap 配置の非対称性**: `can_frames[]` は `vehicle_sil_can_bus_simulator` で保護される受動バスオブザーバー（`vehicle_sil_can_tap_<network>`）が記録します。送信側への `"tx"` または `"both"` 遮断では送信前にフレームがキャンセルされるため、`[effective_start_ms, effective_end_ms)` の間はその送信元のフレームが `can_frames[]` に現れません。一方、受信側のみへの `"rx"` 遮断では送信側がバスへフレームを出し続けるため、対象受信側で `drop_counts.rx_suppressed` が増えていても `can_frames[]` にはそのフレームが記録され続けます。
+- **バス別 ECU ゲート区間（`placement: "ecu_gate"`）**: `<participant>.ecu.bus.<net>.{connected,tx,rx}` で記録された `false` 区間（`true` → `false` で開始）ごとに `"ecu_gate"` エントリが生成されます。Run 中に `false` → `true` へ戻った場合は `end_reason: "cleared"` で終了し、Run 終了まで `false` のまま残った場合は `requested_end_ms: null`、`effective_end_ms: recorded_to_ms`、`end_reason: "run_ended"` または `"aborted"` として記録されます。ゲートが一度も `false` にならなかった正常 Run では `"ecu_gate"` エントリは追加されず、`faults` 自体が省略されます。
+- **Tap 配置の非対称性**: `can_frames[]` は `vehicle_sil_can_bus_simulator` で保護される受動バスオブザーバー（`vehicle_sil_can_tap_<network>`）が記録します。送信側への `"tx"` または `"both"` 遮断では送信前にフレームがキャンセルされるため、`[effective_start_ms, effective_end_ms)` の間はその送信元のフレームが `can_frames[]` に現れません。一方、受信側のみへの `"rx"` 遮断では送信側がバスへフレームを出し続けるため、受信側がフレームを破棄していても（`"can_bus_simulator"` では `drop_counts.rx_suppressed` が増えていても）`can_frames[]` にはそのフレームが記録され続けます。
 
 ## 上限
 

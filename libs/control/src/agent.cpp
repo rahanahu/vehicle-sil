@@ -106,6 +106,7 @@ Agent::Agent(AgentOptions options) :
 {
     check_options(options_);
     waiting_.reserve(options_.max_pending);
+    deferred_.reserve(options_.max_pending);
     due_.reserve(options_.max_pending);
 }
 
@@ -339,6 +340,7 @@ SubmitResult Agent::submit(Command command)
     pending.at = command.at;
     pending.late = command.late;
     pending.writes.resize(command.writes.size());
+    pending.all_pre_step = true;
     for (std::size_t i = 0; i < command.writes.size(); ++i)
     {
         if (auto error = check(command.writes[i], pending.writes[i], pending.writes_parameter))
@@ -347,6 +349,9 @@ SubmitResult Agent::submit(Command command)
             refused.failed_write = static_cast<std::uint32_t>(i);
             return refused;
         }
+        const bool is_pre = variables_[pending.writes[i].first].pre_step;
+        pending.all_pre_step = pending.all_pre_step && is_pre;
+        pending.any_pre_step = pending.any_pre_step || is_pre;
     }
     if (pending.writes_parameter && stepped_.load(std::memory_order_acquire))
     {
@@ -436,17 +441,16 @@ void Agent::set_log_time(SimTime now) noexcept
     log_time_ = now;
 }
 
-void Agent::on_step_begin(SimTime now)
+void Agent::ensure_step_schema(const char* caller)
 {
-    // The profiling trace (docs/internals/trace.md): the commands applied in this step.
-    trace::Span traceBegin("agent.step_begin", to_ns(now));
     if (!completed_.load(std::memory_order_acquire))
     {
         // A driver with a completion function completes the schema before its first step;
         // without one, the first step closes the registration.
         if (complete_)
         {
-            throw std::logic_error("vehicle_sil::control::Agent::on_step_begin(): the schema is not complete; the driver "
+            throw std::logic_error(std::string("vehicle_sil::control::") + caller +
+                                   ": the schema is not complete; the driver "
                                    "that gave bind_driver() a completion function must call complete_schema() before "
                                    "its first step");
         }
@@ -455,14 +459,161 @@ void Agent::on_step_begin(SimTime now)
         complete_schema();
     }
     sealed_.store(true, std::memory_order_release);
-    if (last_step_ && now <= *last_step_)
+}
+
+void Agent::on_pre_step(SimTime now)
+{
+    trace::Span tracePre("agent.pre_step", to_ns(now));
+    ensure_step_schema("Agent::on_pre_step()");
+    if ((last_step_ && now <= *last_step_) || (last_pre_step_ && now <= *last_pre_step_))
     {
-        throw std::logic_error("Agent::on_step_begin(): time must increase");
+        throw std::logic_error("Agent::on_pre_step(): time must increase");
     }
     due_.clear();
     while (auto popped = commands_.try_pop())
     {
         auto& command = *popped;
+        if (command.at && *command.at > now)
+        {
+            waiting_.push_back(std::move(command));
+            continue;
+        }
+        if (!command.any_pre_step)
+        {
+            deferred_.push_back(std::move(command));
+            continue;
+        }
+        const bool late = command.at && last_step_ && *last_step_ >= *command.at;
+        if (late && command.late == LatePolicy::Reject)
+        {
+            if (command.all_pre_step)
+            {
+                stats_.late.fetch_add(1, std::memory_order_relaxed);
+                trace::instant("agent.late", to_ns(now), command.seq);
+                push_result({command.seq, CommandStatus::Late, std::nullopt, true, "its time had passed", 0U});
+            }
+            else
+            {
+                // Mixed late-rejected command: apply nothing here; on_step_begin() emits Late.
+                deferred_.push_back(std::move(command));
+            }
+            continue;
+        }
+        const auto key = command.at.value_or(now);
+        due_.push_back({key, late, std::move(command)});
+    }
+    for (auto it = waiting_.begin(); it != waiting_.end();)
+    {
+        if (*it->at <= now && it->any_pre_step)
+        {
+            const auto at = *it->at;
+            due_.push_back({at, false, std::move(*it)});
+            it = waiting_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    // Sort first by (at, seq), then process in one forward pass so pre-step writes across pure and
+    // mixed commands always run in strict (at, seq) order without transitive inversions.
+    for (std::size_t i = 1; i < due_.size(); ++i)
+    {
+        for (std::size_t j = i; j > 0; --j)
+        {
+            auto& a = due_[j - 1];
+            auto& b = due_[j];
+            const bool before = b.at != a.at ? b.at < a.at : b.command.seq < a.command.seq;
+            if (!before)
+            {
+                break;
+            }
+            std::swap(a, b);
+        }
+    }
+    last_pre_step_ = now;
+    log_time_ = now;
+    tracePre.set_arg(due_.size());
+    for (auto& due : due_)
+    {
+        if (due.command.all_pre_step)
+        {
+            trace::instant("agent.apply", to_ns(now), due.command.seq);
+            apply(due.command, now, due.late);
+            continue;
+        }
+        // Mixed command: validate step-time preconditions (parameter after step 0) before applying
+        // any pre-step write; if invalid, defer untouched so on_step_begin() rejects with 0 writes.
+        if (due.command.writes_parameter && stepped_.load(std::memory_order_relaxed))
+        {
+            deferred_.push_back(std::move(due.command));
+            continue;
+        }
+        std::size_t failing_pos = 0;
+        std::size_t failing_var = 0;
+        bool pre_failed = false;
+        std::string failure_why;
+        try
+        {
+            for (std::size_t pos = 0; pos < due.command.writes.size(); ++pos)
+            {
+                const auto& [var_index, value] = due.command.writes[pos];
+                if (!variables_[var_index].pre_step)
+                {
+                    continue;
+                }
+                failing_pos = pos;
+                failing_var = var_index;
+                variables_[var_index].set(value);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            pre_failed = true;
+            failure_why = std::string("a setter threw: ") + e.what();
+        }
+        catch (...)
+        {
+            pre_failed = true;
+            failure_why = "a setter threw";
+        }
+        if (pre_failed)
+        {
+            // applied_writes denotes a contiguous prefix [0, k); if any non-pre-step write before
+            // failing_pos was skipped, report std::nullopt rather than a misleading prefix count.
+            bool contiguous_prefix = true;
+            for (std::size_t i = 0; i < failing_pos; ++i)
+            {
+                if (!variables_[due.command.writes[i].first].pre_step)
+                {
+                    contiguous_prefix = false;
+                    break;
+                }
+            }
+            stats_.rejected.fetch_add(1, std::memory_order_relaxed);
+            push_result({due.command.seq, CommandStatus::Rejected, std::nullopt, due.late,
+                         infos_[failing_var].name + ": " + failure_why,
+                         contiguous_prefix ? std::optional<std::uint32_t>{static_cast<std::uint32_t>(failing_pos)}
+                                           : std::nullopt});
+            continue;
+        }
+        due.command.pre_step_applied = true;
+        deferred_.push_back(std::move(due.command));
+    }
+    due_.clear();
+}
+
+void Agent::on_step_begin(SimTime now)
+{
+    // The profiling trace (docs/internals/trace.md): the commands applied in this step.
+    trace::Span traceBegin("agent.step_begin", to_ns(now));
+    ensure_step_schema("Agent::on_step_begin()");
+    if ((last_step_ && now <= *last_step_) || (last_pre_step_ && now < *last_pre_step_))
+    {
+        throw std::logic_error("Agent::on_step_begin(): time must increase");
+    }
+    due_.clear();
+    const auto enqueue_command = [&](Pending&& command) {
         if (!command.at || *command.at <= now)
         {
             // Late: a step at or after its time ran before the command arrived.
@@ -472,7 +623,7 @@ void Agent::on_step_begin(SimTime now)
                 stats_.late.fetch_add(1, std::memory_order_relaxed);
                 trace::instant("agent.late", to_ns(now), command.seq);
                 push_result({command.seq, CommandStatus::Late, std::nullopt, true, "its time had passed", 0U});
-                continue;
+                return;
             }
             const auto key = command.at.value_or(now); // a command without a time sorts as the current step
             due_.push_back({key, late, std::move(command)});
@@ -481,6 +632,15 @@ void Agent::on_step_begin(SimTime now)
         {
             waiting_.push_back(std::move(command));
         }
+    };
+    for (auto& command : deferred_)
+    {
+        enqueue_command(std::move(command));
+    }
+    deferred_.clear();
+    while (auto popped = commands_.try_pop())
+    {
+        enqueue_command(std::move(*popped));
     }
     // Waiting commands were not due at any earlier step, so they are never late.
     for (auto it = waiting_.begin(); it != waiting_.end();)
@@ -541,14 +701,32 @@ void Agent::apply(Pending& command, SimTime now, bool late)
     // with the variable's name, as a refusal of submit() does.
     std::size_t at = 0;
     const auto rejected = [&](const std::string& why) {
+        // applied_writes denotes a contiguous prefix [0, k); if pre-step writes after `at` were
+        // already applied in on_pre_step(), the applied set is non-contiguous -> std::nullopt.
+        bool contiguous_prefix = true;
+        if (command.pre_step_applied)
+        {
+            for (std::size_t i = at + 1; i < command.writes.size(); ++i)
+            {
+                if (variables_[command.writes[i].first].pre_step)
+                {
+                    contiguous_prefix = false;
+                    break;
+                }
+            }
+        }
         stats_.rejected.fetch_add(1, std::memory_order_relaxed);
         push_result({command.seq, CommandStatus::Rejected, std::nullopt, late, infos_[command.writes[at].first].name + ": " + why,
-                     static_cast<std::uint32_t>(at)});
+                     contiguous_prefix ? std::optional<std::uint32_t>{static_cast<std::uint32_t>(at)} : std::nullopt});
     };
     try
     {
         for (; at < command.writes.size(); ++at)
         {
+            if (command.pre_step_applied && variables_[command.writes[at].first].pre_step)
+            {
+                continue; // already applied in on_pre_step()
+            }
             variables_[command.writes[at].first].set(command.writes[at].second);
         }
     }
@@ -686,7 +864,8 @@ void Agent::finish()
 {
     const auto cancel = [&](Pending& command) {
         stats_.cancelled.fetch_add(1, std::memory_order_relaxed);
-        push_result({command.seq, CommandStatus::Cancelled, std::nullopt, false, "the simulation ended", 0U});
+        push_result({command.seq, CommandStatus::Cancelled, std::nullopt, false, "the simulation ended",
+                     command.pre_step_applied ? std::nullopt : std::optional<std::uint32_t>{0U}});
     };
     const std::lock_guard lock(finish_mutex_);
     finished_ = true;
@@ -694,6 +873,11 @@ void Agent::finish()
     {
         cancel(*popped);
     }
+    for (auto& command : deferred_)
+    {
+        cancel(command);
+    }
+    deferred_.clear();
     for (auto& command : waiting_)
     {
         cancel(command);

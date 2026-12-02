@@ -58,12 +58,13 @@ Call each of these functions only before the run starts. The rules for network n
 
 | Order | What happens |
 |---|---|
-| 1 | What `j1939()`, `can()` and `ethernet()` created receives and processes, in the order it was added |
-| 2 | Variable writes whose time has come are applied (`Agent::on_step_begin()`) |
-| 3 | The `on_step`, `every` and `at` functions are called, in the order they were added |
-| 4 | `step(now)` of each LIN node is called, in the order the nodes were added |
-| 5 | Variables are read (`Agent::on_step_end()`; every `sample_period`) |
-| 6 | What `j1939()`, `can()` and `ethernet()` created transmits, in the same order as in 1 |
+| 1 | `before_step(now)` applies due `pre_step` variable writes (`Agent::on_pre_step(now)` — the per-bus gates `ecu.bus.<net>.{connected,tx,rx}`) |
+| 2 | What `j1939()`, `can()` and `ethernet()` created receives and processes, in the order it was added |
+| 3 | Remaining variable writes whose time has come (`ecu.connected` and application variables) are applied (`Agent::on_step_begin()`) |
+| 4 | The `on_step`, `every` and `at` functions are called, in the order they were added |
+| 5 | `step(now)` of each LIN node is called, in the order the nodes were added |
+| 6 | Variables are read (`Agent::on_step_end()`; every `sample_period`) |
+| 7 | What `j1939()`, `can()` and `ethernet()` created transmits, in the same order as in 2 |
 
 - A frame sent from a handler of one network to the other network goes out in the same step (a gateway is an ECU with 2 networks).
 - LIN requests that the application makes in a step (`set_frame_data()`, `set_response()`, `request_sleep()` and so on) take effect from that step.
@@ -90,7 +91,7 @@ The ECU's Agent (`agent()`) holds the declarations. An ECU has one Agent, create
 | A variable is declared or `agent()` is called | At the first declaration or `agent()` call |
 | Neither | At the start of the run (`Peer::start()`, the first run of `LocalBench`; for `ecu_main`, right after setup) |
 
-Every ECU has an Agent. When the Agent is created, it gets the input `ecu.connected`, which every ECU has, as its first variable (see "[Disconnecting from the bus](#disconnecting-from-the-bus-ecuconnected)" below). After the start, `agent()` returns the existing Agent.
+Every ECU has an Agent. When the Agent is created, it gets the input `ecu.connected`, which every ECU has, as its first variable, and built-in `pre_step` inputs `ecu.bus.<net>.connected`, `ecu.bus.<net>.tx`, and `ecu.bus.<net>.rx` for each registered bus `<net>` (see "[Disconnecting from the bus](#disconnecting-from-the-bus-ecuconnected)" below). After the start, `agent()` returns the existing Agent.
 
 | Condition | Result |
 |---|---|
@@ -117,7 +118,7 @@ The ECU calls `std::terminate()` so that nothing can use the destroyed Agent. Be
 
 ### When variable writes are applied
 
-A write is applied in the first step at or after `at`, before the application's processing. The network receive processing and the timers of protocol parts in that step run before the write is applied, so they use the new value from the next step on. Variables are read after the application and LIN processing. These points are the same in `Peer` and `LocalBench`.
+A regular write (`ecu.connected` and application variables) is applied in `Agent::on_step_begin()` at the start of the application phase of the first step at or after `at`, after network receive processing and protocol timers in that step. Built-in `pre_step` variables (`ecu.bus.<net>.{connected,tx,rx}`) are applied earlier in `before_step(now)` (`Agent::on_pre_step(now)`), before network receive processing in that step, so both TX and RX see the new gate state starting in that step. Variables are read after the application and LIN processing (`Agent::on_step_end()`). These points are the same in `Peer` and `LocalBench`.
 
 When a `Peer` stops (`stop()` and destruction), it sets the pending writes to `Cancelled` once steps no longer run (`Agent::finish()`; a second call does nothing). A transport stopped after that also sends those results. For an ECU in `LocalBench`, no results are returned for pending writes, because the transport is destroyed before the ECU. Users do not call `finish()`.
 
@@ -201,44 +202,54 @@ Option errors (`eth::Channel::validate()` and, on `Peer`, `eth::SilKitEthPort::v
 
 ### Disconnecting from the bus (`ecu.connected`)
 
-`ecu.connected` is a bool input that every ECU has. The default is true. While it is false, on every bus of that ECU (J1939, raw CAN, LIN, Ethernet), what the ECU sends does not reach the bus, and the ECU receives nothing from the bus. The ECU's steps, timers and variables keep running (the process does not stop).
+Every ECU provides built-in `bool` inputs (default `true`) that gate bus traffic while the ECU's steps, timers, and variables keep running (the process does not stop):
 
-The implementation puts the ECU's ports behind `detail::GatedCanPort`, `detail::GatedLinPort` and `detail::GatedEthPort` (`ecu/detail/bus_connection.hpp`). `TapPort` sits above them, so it records what the stack saw.
+- `ecu.connected`: disconnects all buses of the ECU (J1939, raw CAN, LIN, Ethernet) at once.
+- `ecu.bus.<net>.connected`, `ecu.bus.<net>.tx`, `ecu.bus.<net>.rx`: per-bus directional gates declared automatically for each registered bus `<net>` (CAN, LIN, Ethernet), controlling both directions, TX only, and RX only respectively.
+
+The implementation stores both the whole-ECU state and per-bus directional gate states in `detail::BusConnection` and puts the ECU's ports behind `detail::GatedCanPort`, `detail::GatedLinPort` and `detail::GatedEthPort` (`ecu/detail/bus_connection.hpp`). `TapPort` sits above them, so it records what the stack saw.
+
+Effective gate predicates on bus `<net>`:
+
+- TX: `ecu.connected() && bus.connected && bus.tx`
+- RX: `ecu.connected_for(time) && bus.connected && bus.rx`
 
 #### When it takes effect
 
-Like any other variable, a write is applied at the start of step P (before the application). It takes effect from that step's transmissions.
+- **`ecu.connected`**: Like any regular variable, a write is applied in `Agent::on_step_begin(P)` (after port receive, before the application). It takes effect from that step's transmissions (`[T1, T2)`). For reception, an event at time `t` (a frame, a LIN header and so on) is judged by the `ecu.connected` state last decided in a step before `t` (`(T1, T2]`), so the result does not depend on whether an event at time `P` arrives before or after the ECU's own step `P`.
+- **`ecu.bus.<net>.{connected,tx,rx}`**: `Peer` and `LocalBench::Site` invoke `agent_.before_step(now)` (`set_log_time(now)` + `control::Agent::on_pre_step(now)`) from `host_.set_before_step(...)` before port receive (`release_before(now)`). Setting a per-bus gate to `false` at `T1` and back to `true` at `T2` therefore applies symmetrically over the half-open interval **`[T1, T2)` for both TX and RX**.
 
-For reception, an event at time t (a frame, a LIN header and so on) is judged by the state last decided in a step before t. A change in P takes effect from events with a time after P. The result is the same whether an event at time P comes before or after the ECU's own step P (which depends on SIL Kit, or on the order of ECUs in `LocalBench`).
+A LIN master judges the responses to its own headers by the `ecu.connected` state at the time it sent the header (remembering whether it sent the header of that slot), combined with the per-bus RX gate in `on_response()`.
 
-A LIN master judges the responses to its own headers by the state at the time it sent the header. The gate remembers whether it sent the header of that slot. If the ECU disconnects in a step in the middle of a slot, the response to a header it sent is passed to the ECU whenever it is received.
-
-Writing false and then true in the same step counts as never having been disconnected. Nothing is blocked, and nothing is sent as on reconnection.
+Writing `false` and then `true` to `ecu.connected` in the same step counts as never having been disconnected. Nothing is blocked, and nothing is sent as on reconnection.
 
 #### CAN
 
-`detail::GatedCanPort` forwards `transmit_capabilities()` and 2-arg `send(frame, token)` to the underlying port.
+`detail::GatedCanPort` forwards `transmit_capabilities()` and 2-arg `send(frame, token)` to the underlying port, checking the effective TX gate on `send()` and the effective RX gate on `release_before()`.
 
-| While disconnected | What happens |
+- **Drain-and-discard on RX suppression**: While RX is blocked, `GatedCanPort` still drains `inner_.release_before()` and discards the blocked frames, while always passing `inner_.release_events_before()` straight through. This prevents `SilKitCanPort::inbox_` overflow, post-reconnect frame bursts, and `outstanding` token leaks.
+- **`rx`-only cut**: When `ecu.bus.<net>.rx == false` (with TX gates still `true`), only incoming frames are discarded; the ECU's own `send()`, `TransmitCompleted` (`TxConfirmation`), and `outstanding` tracking are completely unaffected.
+
+| While TX or RX is blocked | What happens |
 |---|---|
-| Sending | The port returns `SendResult::Failed` |
-| J1939 `Network` | Counts the frame in `send_failures` and drops it (frames are not held, so they are not sent all at once on reconnection) |
-| Raw channel | Counts the frame in `frames_dropped` and emits `TransmitEvent::Kind::Failed` (`send_time = T`, `time = T`) in the next step's `process()` instead of leaking the token |
+| Sending (TX blocked) | The port returns `SendResult::Failed` |
+| J1939 `Network` (TX blocked) | Counts the frame in `send_failures` and drops it (frames are not held, so they are not sent all at once on reconnection) |
+| Raw channel (TX blocked) | Counts the frame in `frames_dropped` and emits `TransmitEvent::Kind::Failed` (`send_time = T`, `time = T`) in the next step's `process()` instead of leaking the token |
 | J1939 transport protocol | The peer's responses do not arrive, so the transfer ends by timeout |
-| Sender of a BAM | Ends as `Cancelled` (`all_packets_sent = false`) at the next step when a frame gets `SendResult::Failed` |
+| Sender of a BAM (TX blocked) | Ends as `Cancelled` (`all_packets_sent = false`) at the next step when a frame gets `SendResult::Failed` |
 | Bus state (`bus_state`) | Unchanged |
 
-If the virtual bus has a timing model (`CanBusModel`), frames accepted before the disconnection and still waiting in the transmit queue reach the bus after the disconnection. This differs from disconnecting a controller on real hardware.
+If the virtual bus has a timing model (`CanBusModel`), or when `CanBusSimulator` is active in the same run, frames accepted before the disconnection at `T1` and still waiting in the bus/simulator FIFO can still reach the bus after `T1`. This differs from disconnecting a controller on real hardware.
 
-While `ecu.connected == false` (or under `CanBusSimulator` TX suppression), `RawChannel` and `eth::Channel` emit only `TransmitEvent::Kind::Failed` at the end of the step and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Senders that release transmit mailboxes only on `TxConfirmation` or retry indefinitely can fill their transmit buffer; use an `rx`-only fault on the receiver in `CanBusSimulator` when verifying receiver timeout without stalling the sender.
+While `ecu.connected == false`, `ecu.bus.<net>.{connected,tx} == false`, or under `CanBusSimulator` TX suppression, `RawChannel` and `eth::Channel` emit only `TransmitEvent::Kind::Failed` at the end of the step and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Senders that release transmit mailboxes only on `TxConfirmation` or retry indefinitely can fill their transmit buffer; use an `rx`-only cut on the receiver (`CanBusSimulator` `direction: rx` or `ecu.bus.<net>.rx = false`) when verifying receiver timeout without stalling the sender.
 
 #### Ethernet
 
-`detail::GatedEthPort` forwards `transmit_capabilities()` and 2-arg `send(frame, token)`. The timing rules are the same as for CAN.
+`detail::GatedEthPort` forwards `transmit_capabilities()` and 2-arg `send(frame, token)`. The directional gating, drain-and-discard, `release_events_before()` pass-through, and timing rules are the same as for CAN.
 
-- Sending while disconnected gives the port's `SendResult::Failed`, and the channel counts the frame in `frames_dropped`, drops it, and emits `TransmitEvent::Kind::Failed` (`send_time = T`, `time = T`) in the next step's `process()` so the token is not leaked.
+- Sending while TX is blocked gives the port's `SendResult::Failed`, and the channel counts the frame in `frames_dropped`, drops it, and emits `TransmitEvent::Kind::Failed` (`send_time = T`, `time = T`) in the next step's `process()` so the token is not leaked.
 - Frames are dropped at the end of the step, so `send()` still returns `Ok`.
-- Frames with a time while the ECU is disconnected are not passed to the channel.
+- Frames received while RX is blocked are drained and not passed to the channel; under an `rx`-only cut, the ECU's own sends and `TransmitCompleted` events are unaffected.
 - Nothing is sent on reconnection.
 
 #### Reconnecting on J1939
@@ -254,21 +265,25 @@ With `Announce`, the node's address and state stay as they are, and there is no 
 
 There is no option to restart address claiming from the beginning (including the wait), because there is no public function that restarts a node's claim.
 
-Note the layer difference: `on_reconnect` (`detail::announce_again()`) fires only on `ecu.connected` `false` → `true` inside `Ecu`. Selective CAN fault injection in `CanBusSimulator` (`faults`) operates on the simulated bus while `ecu.connected` stays `true`, so ending a bus fault window does not trigger `announce_again()`.
+Note the layer difference: `on_reconnect` (`detail::announce_again()`) fires **only** on `ecu.connected` `false` → `true` inside `Ecu`. Reconnecting a per-bus directional gate (`ecu.bus.<net>.{connected,tx,rx}` `false` → `true`) and ending a selective CAN fault window in `CanBusSimulator` (`faults`) both leave `ecu.connected == true` and do **not** automatically trigger `announce_again()`.
 
 #### LIN
 
-| Disconnected ECU | What happens |
-|---|---|
-| Master | Keeps running the schedule, but neither the headers nor its own frames reach the bus, and the result of every slot is `NoResponse` |
-| Slave | Receives neither the headers nor the master's frames and answers nothing, so for the master that slot is `NoResponse` |
+`detail::GatedLinPort` enforces the effective TX gate on master sends (`send_frame()` / `send_header()`), slave `respond()`, and sleep/wakeup requests, and enforces the effective RX gate on incoming headers/frames and slave-published responses. On a master, `send_frame()` (master-published frame) checks only the TX gate so its own TX completion is not suppressed by an `rx`-only cut, whereas `send_header()` snapshots the effective TX and per-bus RX gate for that slot so `on_response()` accepts slave responses only when the slot was permitted to receive.
 
-- Sleep and wakeup requests of a disconnected ECU do not reach the bus either.
+| Blocked ECU / direction | What happens |
+|---|---|
+| Master (TX blocked) | Keeps running the schedule, but neither the headers nor its own frames reach the bus, and the result of every slot is `NoResponse` |
+| Master (RX blocked) | Master-published frames (`send_frame()`) still transmit and complete normally; headers for slave-published slots are sent, but incoming slave responses are suppressed so those slots end as `NoResponse` |
+| Slave (RX blocked) | Receives neither headers nor master frames and answers nothing, so for the master that slot is `NoResponse` |
+| Slave (TX blocked) | Receives headers, but `respond()` is suppressed by the TX gate so no response reaches the bus and the master sees `NoResponse` |
+
+- Sleep and wakeup requests of a TX-blocked ECU do not reach the bus either.
 - If the master goes to sleep while disconnected, the SIL Kit controller stays operational and may not match the state of the `LinMaster` (wakeup after that has not been verified).
 
 #### Control Peer disconnection (`PeerDisconnected`)
 
-Disconnecting an ECU from a bus (`ecu.connected == false` or CAN `faults`) leaves its Control link connected. In contrast, when a Control Peer itself disconnects (`PeerInfo::connected` transitions `true` → `false`), `control::Hub` notifies its disconnect tap under `Hub::mutex_` (without re-entering `Hub`, preserving lock order `Hub::mutex_ -> RunSamples::mutex_`). `RunSamples` stamps the event with the controller's lock-free virtual time `now_()`, and `RunScenario::drain(before)` delivers disconnect events with `at < *before` synchronously at virtual-time step boundaries to `ScenarioEngine::peer_disconnected()`. `ScenarioEngine` interleaves disconnects with samples in virtual-time order and treats that participant's variables as unavailable (`PeerDisconnected`) until a newer sample with `t > t_disc` arrives; `Hub::latest_of()`, `GetSnapshot`, and `GetValues` likewise omit stale cached values while `PeerInfo::connected == false`.
+Disconnecting an ECU from a bus (`ecu.connected == false`, `ecu.bus.<net>.{connected,tx,rx} == false`, or CAN `faults`) leaves its Control link connected. In contrast, when a Control Peer itself disconnects (`PeerInfo::connected` transitions `true` → `false`), `control::Hub` notifies its disconnect tap under `Hub::mutex_` (without re-entering `Hub`, preserving lock order `Hub::mutex_ -> RunSamples::mutex_`). `RunSamples` stamps the event with the controller's lock-free virtual time `now_()`, and `RunScenario::drain(before)` delivers disconnect events with `at < *before` synchronously at virtual-time step boundaries to `ScenarioEngine::peer_disconnected()`. `ScenarioEngine` interleaves disconnects with samples in virtual-time order and treats that participant's variables as unavailable (`PeerDisconnected`) until a newer sample with `t > t_disc` arrives; `Hub::latest_of()`, `GetSnapshot`, and `GetValues` likewise omit stale cached values while `PeerInfo::connected == false`.
 
 ### `describe()` output
 
@@ -277,7 +292,7 @@ Disconnecting an ECU from a bus (`ecu.connected == false` or CAN `faults`) leave
 - The ECU's name
 - The step size
 - The networks it connects to (in call order; for J1939 nodes, the values at the time they were added; for Ethernet, the address written in `options.mac`)
-- The variables (`ecu.connected` first, even before the Agent is created)
+- The variables (`ecu.connected` first, even before the Agent is created, then the ECU's declared variables in declaration order, followed by the per-bus built-in `ecu.bus.<net>.{connected,tx,rx}` inputs)
 
 It does not close declarations and can be called at any time. The content is the same in `Peer` and `LocalBench`. `to_json()` turns it into JSON of a fixed form. For the content and format, see [ecu-executable.md](../ecu-executable.md).
 
@@ -444,12 +459,13 @@ Overlapping controller names are refused as follows:
 
 | Order | What happens |
 |---|---|
-| 1 | Each J1939 `Network`, raw CAN channel and Ethernet channel receives and processes, in the order it was added |
-| 2 | Control Agent writes are applied |
-| 3 | The application's processing (`on_step`, `every`, `at`) is called, in the order it was added |
-| 4 | `step(now)` of each LIN node is called, in the order the nodes were added |
-| 5 | Monitoring is recorded, and the Agent reads values |
-| 6 | J1939, raw CAN and Ethernet transmit |
+| 1 | `before_step(now)` applies due `pre_step` Control Agent writes (`Agent::on_pre_step(now)` — the per-bus gates `ecu.bus.<net>.{connected,tx,rx}`) |
+| 2 | Each J1939 `Network`, raw CAN channel and Ethernet channel receives and processes, in the order it was added |
+| 3 | Remaining Control Agent writes (`ecu.connected` and application variables) are applied (`Agent::on_step_begin(now)`) |
+| 4 | The application's processing (`on_step`, `every`, `at`) is called, in the order it was added |
+| 5 | `step(now)` of each LIN node is called, in the order the nodes were added |
+| 6 | Monitoring is recorded, and the Agent reads values (`Agent::on_step_end(now)`) |
+| 7 | J1939, raw CAN and Ethernet transmit |
 
 The Agent's processing before and after the application does not depend on when `on_step` or the variables were added. LIN requests from the application (`set_frame_data()`, `set_response()`) take effect from the same step. What a LIN node receives is reported during that step's LIN processing, so the application reads it in the next step (the same order as in `Ecu`).
 

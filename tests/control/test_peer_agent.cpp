@@ -374,10 +374,13 @@ TEST_CASE(control_peer_agent_monitor_names_must_not_clash)
         CHECK(throws_with<std::invalid_argument>([&] { peer.agent().complete_schema(); }, "PeerOptions::monitor = false"));
         CHECK_EQ(peer.agent().schema().size(), std::size_t{2});
         peer.input("still.open", &x); // the schema stayed open
-        // ... and what was declared after the failed completion is the ECU's (describe()).
+        // ... and what was declared after the failed completion is the ECU's (describe()), followed by CAN's 3 bus gates.
         const auto described = peer.describe().variables;
-        CHECK_EQ(described.size(), std::size_t{3});
-        CHECK(described.back().name == "still.open");
+        CHECK_EQ(described.size(), std::size_t{6});
+        CHECK(described[2].name == "still.open");
+        CHECK(described[3].name == "ecu.bus.CAN.connected");
+        CHECK(described[4].name == "ecu.bus.CAN.tx");
+        CHECK(described[5].name == "ecu.bus.CAN.rx");
     }
     {
         // The same registry may still hold the name of the peer that has just gone: the new peer
@@ -390,7 +393,7 @@ TEST_CASE(control_peer_agent_monitor_names_must_not_clash)
         CHECK(throws<std::invalid_argument>([&] { peer.input("j1939.CAN.bus_state", &x); })); // reserved all the same
         peer.agent().input("j1939.CAN.bus_state", &x); // no monitoring: no clash
         peer.agent().complete_schema();
-        CHECK_EQ(peer.agent().schema().size(), std::size_t{2});
+        CHECK_EQ(peer.agent().schema().size(), std::size_t{5}); // ecu.connected, j1939.CAN.bus_state, ecu.bus.CAN.{connected,tx,rx}
         // The schema is complete: the message names the peer and why.
         CHECK(throws_with<std::logic_error>([&] { peer.input("too.late", &x); }, "\"Clash\""));
         CHECK(throws_with<std::logic_error>([&] { peer.input("too.late", &x); }, "after the schema was complete"));

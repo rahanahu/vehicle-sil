@@ -144,13 +144,19 @@ class LocalBench::Site final : public Ecu
 public:
     Site(LocalBench& owner, std::string ecuName, SimDuration stepSize) :
       // No wakeup: the calling thread runs the steps, in virtual time.
-      agent_(std::string(kWho) + "ECU " + in_quotes(ecuName) + ": ", [](control::Agent& agent) { agent.bind_driver(); }),
+      agent_(std::string(kWho) + "ECU " + in_quotes(ecuName) + ": ",
+             [this](control::Agent& agent) {
+                 agent.bind_driver({}, [this] {
+                     agent_.declare_bus_variables();
+                     agent_.end_declarations();
+                 });
+             }),
       owner_(owner),
       name_(std::move(ecuName)),
       step_(stepSize),
       host_(std::make_unique<can::Host>())
     {
-        host_->set_before_step([this](SimTime now) { agent_.set_log_time(now); });
+        host_->set_before_step([this](SimTime now) { agent_.before_step(now); });
         host_->set_application([this](SimTime now) {
             agent_.begin(now);
             for (std::size_t i = 0; i < applications_.size(); ++i)
@@ -255,8 +261,19 @@ public:
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] SimDuration step() const noexcept { return step_; }
-    /// Makes the control agent if the ECU has none yet (before the first run).
-    void make_agent() { static_cast<void>(agent_.get()); }
+    /// Makes the control agent if the ECU has none yet and completes its schema (before the first run).
+    void make_agent() { agent_.get().complete_schema(); }
+    /// Updates per-bus gates when an unnamed bus gets named by another ECU.
+    void on_bus_named(const NamedBus* bus)
+    {
+        for (const auto& c : channels_)
+        {
+            if (c->bus == bus)
+            {
+                c->gate->set_bus(agent_.register_bus(bus->name));
+            }
+        }
+    }
     [[nodiscard]] can::Host& host() const noexcept { return *host_; }
 
     [[nodiscard]] Channel& channel(std::string_view network) const
@@ -411,6 +428,7 @@ public:
         c->gate = std::make_unique<detail::GatedCanPort>(*c->endpoint, agent_.connection());
         c->tap = std::make_unique<can::TapPort>(*c->gate);
         host_->add(*c->network, *c->tap);
+        c->gate->set_bus(agent_.register_bus(c->bus->name));
         channels_.push_back(std::move(c));
         return *channels_.back()->network;
     }
@@ -487,6 +505,7 @@ private:
         r->endpoint = &r->bus->bus->attach(endpointOptions);
         r->gate = std::make_unique<detail::GatedCanPort>(*r->endpoint, agent_.connection());
         host_->add(*r->channel, *r->gate);
+        r->gate->set_bus(agent_.register_bus(r->bus->name));
         raw_channels_.push_back(std::move(r));
         return *raw_channels_.back()->channel;
     }
@@ -543,6 +562,7 @@ private:
         e->channel = std::make_unique<eth::Channel>(*e->gate, std::move(options));
         host_->add(*e->channel);
         e->order = added_++;
+        e->gate->set_bus(agent_.register_bus(e->network));
         ethernet_.push_back(std::move(e));
         return *ethernet_.back()->channel;
     }
@@ -585,6 +605,7 @@ private:
         {
             node->slave->init();
         }
+        node->gate->set_bus(agent_.register_bus(node->network));
         lin_nodes_.push_back(std::move(node));
     }
 
@@ -803,7 +824,15 @@ LocalBench::NamedBus& LocalBench::use_bus(NamedBus* existing, const std::string&
     }
     if (!network.empty())
     {
+        const bool was_unnamed = existing->name.empty();
         existing->name = network;
+        if (was_unnamed)
+        {
+            for (const auto& s : sites_)
+            {
+                s->on_bus_named(existing);
+            }
+        }
     }
     return *existing;
 }
