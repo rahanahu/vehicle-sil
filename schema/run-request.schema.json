@@ -135,6 +135,53 @@
     "allow_scenarios": {
       "type": "boolean",
       "description": "true: prepare the run to execute dynamic scenarios on demand via run_scenario commands while the simulation runs (--allow-scenarios; enables --sample-every-step on supporting participants and requires --stdin-commands or serve; cannot be combined with scenario, case, after_scenario \"pause\", or record_after_fail_ms). false is as if the key was not written; on the command line, --allow-scenarios=false overrides true."
+    },
+    "faults": {
+      "type": "array",
+      "description": "Selective CAN communication fault rules evaluated by vehicle_sil_can_bus_simulator over half-open virtual-time intervals [from_ms, until_ms).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["network", "participant", "direction", "from_ms", "until_ms"],
+        "description": "One selective CAN communication fault rule active over the half-open virtual-time interval [from_ms, until_ms).",
+        "properties": {
+          "network": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+            "description": "The simulation's CAN network name (a CAN network from networks)."
+          },
+          "participant": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+            "description": "Target SIL Kit participant name whose CAN traffic is suppressed."
+          },
+          "controller": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+            "description": "Optional CAN controller name on the target participant. Omit to match all CAN controllers of the participant on the network."
+          },
+          "direction": {
+            "enum": ["tx", "rx", "both"],
+            "description": "Traffic direction to suppress: \"tx\" (outgoing), \"rx\" (incoming), or \"both\"."
+          },
+          "from_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000000,
+            "description": "Inclusive start time of the fault window in virtual milliseconds."
+          },
+          "until_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000000000,
+            "description": "Exclusive end time of the fault window in virtual milliseconds (must be greater than from_ms)."
+          }
+        }
+      },
+      "examples": [[{ "network": "J1939_CAN", "participant": "Engine", "direction": "both", "from_ms": 100, "until_ms": 500 }]]
     }
   }
 }

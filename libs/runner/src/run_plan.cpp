@@ -130,6 +130,27 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
             plan.can_networks.push_back(net.name);
         }
     }
+    for (std::size_t i = 0; i < check.config->faults.size(); ++i)
+    {
+        plan.faults.push_back(config::FaultEntry{check.config->faults[i], {}, i});
+    }
+    if (const scenario::Scenario* read_faults = plan.scenario(); read_faults != nullptr)
+    {
+        for (std::size_t i = 0; i < read_faults->faults.size(); ++i)
+        {
+            plan.faults.push_back(config::FaultEntry{read_faults->faults[i], plan.scenario_check->file, i});
+        }
+    }
+    for (std::size_t i = 0; i < choices.faults.size(); ++i)
+    {
+        const std::string file =
+            !choices.intent_faults_file.empty() && choices.faults[i].line > 0 ? choices.intent_faults_file : std::string{};
+        plan.faults.push_back(config::FaultEntry{choices.faults[i], file, i});
+    }
+    if (!plan.faults.empty())
+    {
+        plan.can_bus_simulator_executable = choices.can_bus_simulator_executable;
+    }
     if (const scenario::Scenario* read = plan.scenario(); read != nullptr)
     {
         const std::span<const scenario::RecordedVariable> recordedForSampling =

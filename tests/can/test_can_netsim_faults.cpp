@@ -13,6 +13,7 @@
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/process/child_process.hpp"
+#include "vehicle_sil/process/process.hpp"
 
 #include <silkit/SilKit.hpp>
 #include <silkit/capi/NetworkSimulator.h>
@@ -65,7 +66,9 @@ using vehicle_sil::VirtualTimeOptions;
 using vehicle_sil::can::CanBusSimulator;
 using vehicle_sil::can::CanBusSimulatorOptions;
 using vehicle_sil::can::CanFaultDirection;
+using vehicle_sil::can::CanFaultEndReason;
 using vehicle_sil::can::CanFaultRule;
+using vehicle_sil::can::CanFaultRuleReport;
 using vehicle_sil::can::Frame;
 using vehicle_sil::can::Host;
 using vehicle_sil::can::IdFormat;
@@ -344,6 +347,7 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
     CHECK(helpRun.standard_output.find("--fault") != std::string::npos);
     CHECK(helpRun.standard_output.find("<network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>") !=
           std::string::npos);
+    CHECK(helpRun.standard_output.find("--fault-report") != std::string::npos);
 
     const auto configPath = fault_scratch_dir() / "netsim-cli-val.yaml";
     std::ofstream(configPath) << "SchemaVersion: 1\n"
@@ -377,6 +381,24 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
         VEHICLE_SIL_CAN_BUS_SIMULATOR, {"--fault", "TYPO_CAN:Engine:tx:0:100", cfgArg}, capOpts);
     CHECK(unknownNet.exit_code && *unknownNet.exit_code == 3);
     CHECK(unknownNet.standard_output.find("TYPO_CAN") != std::string::npos);
+
+    const auto emptyReport = vehicle_sil::process::run_captured(
+        VEHICLE_SIL_CAN_BUS_SIMULATOR, {"--fault-report", "", cfgArg}, capOpts);
+    CHECK(emptyReport.exit_code && *emptyReport.exit_code == 4);
+
+    const auto missingReportVal = vehicle_sil::process::run_captured(
+        VEHICLE_SIL_CAN_BUS_SIMULATOR, {cfgArg, "--fault-report"}, capOpts);
+    CHECK(missingReportVal.exit_code && *missingReportVal.exit_code == 4);
+
+    // --start-timeout-ms accepts up to 1e12 ms (matching ecu_executable::kMaxMillis) and rejects 1e12 + 1.
+    const auto maxStartTimeoutAccepted = vehicle_sil::process::run_captured(
+        VEHICLE_SIL_CAN_BUS_SIMULATOR,
+        {"--start-timeout-ms", "1000000000000", "--fault", "TYPO_CAN:Engine:tx:0:100", cfgArg}, capOpts);
+    CHECK(maxStartTimeoutAccepted.exit_code && *maxStartTimeoutAccepted.exit_code == 3);
+
+    const auto overMaxStartTimeoutRejected = vehicle_sil::process::run_captured(
+        VEHICLE_SIL_CAN_BUS_SIMULATOR, {"--start-timeout-ms", "1000000000001", cfgArg}, capOpts);
+    CHECK(overMaxStartTimeoutRejected.exit_code && *overMaxStartTimeoutRejected.exit_code == 4);
 }
 
 TEST_CASE(wire_cut_straddling_frame_preserves_fifo_order_zero_tap_leak_and_tx_rx_symmetry)
@@ -1637,4 +1659,535 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_tap_override_mode
     CHECK_EQ(sim->statistics("CAN1").transmissions, 5u);
     CHECK_EQ(sim->statistics("CAN1").fault_rx_suppressed, 2u);
     CHECK_EQ(tapCount, 3u);
+}
+
+TEST_CASE(fault_reports_track_completed_run_ended_unmatched_aborted_and_overlapping_rules)
+{
+    InProcessRegistry reg;
+    constexpr SimTime kStop = SimTime{} + 130ms;
+
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = reg.uri;
+    ctrlOpts.required_participants = {"NetSim", "Engine", "Dashboard"};
+    ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+    SimulationController ctrl(ctrlOpts);
+
+    CanBusSimulatorOptions simOpts;
+    simOpts.default_bitrate = 500'000;
+    // Deliberately interleave CAN2 and CAN1 rules to verify exact input index ordering.
+    // Rule 0: 0-match expired on CAN2.
+    simOpts.faults.push_back({"CAN2", "MissingOnCan2", "", CanFaultDirection::Rx, at(10ms), at(50ms), true});
+    // Rule 1 & Rule 2: overlapping TX rules [30, 70) + [50, 90) on Engine/CAN1_Primary.
+    simOpts.faults.push_back({"CAN1", "Engine", "CAN1_Primary", CanFaultDirection::Tx, at(30ms), at(70ms), true});
+    simOpts.faults.push_back({"CAN1", "Engine", "CAN1_Primary", CanFaultDirection::Tx, at(50ms), at(90ms), true});
+    // Rule 3: RX rule active at shutdown (until = 500 ms > kStop = 130 ms -> RunEnded).
+    simOpts.faults.push_back({"CAN1", "Dashboard", "", CanFaultDirection::Rx, at(100ms), at(500ms), true});
+    // Rule 4: overlapping RX rule completing right at kStop = 130 ms -> Completed.
+    simOpts.faults.push_back({"CAN1", "Dashboard", "", CanFaultDirection::Rx, at(100ms), at(130ms), true});
+    // Rule 5: matched rule whose window [200, 400) starts after kStop = 130 ms -> RunEnded with null effective window.
+    simOpts.faults.push_back({"CAN1", "Engine", "CAN1_Primary", CanFaultDirection::Both, at(200ms), at(400ms), true});
+    // Rule 6: 0-match unexpired on CAN1.
+    simOpts.faults.push_back({"CAN1", "NoSuchPeer", "", CanFaultDirection::Both, at(50ms), at(500ms), true});
+
+    std::unique_ptr<CanBusSimulator> sim;
+    ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+    sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1", "CAN2"}, simOpts);
+    nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
+
+    SilKitCanPortOptions po;
+    po.bitrate = 500'000;
+
+    ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{10ms, std::nullopt, kStop}));
+    auto* engCan = engRt.participant().CreateCanController("CAN1_Primary", "CAN1");
+    SilKitCanPort engPort(*engCan, po);
+    Host engHost;
+    RawChannel engRaw;
+    engHost.add(engRaw, engPort);
+    engHost.set_application([&](SimTime now) {
+        const auto ms = to_ns(now) / 1'000'000;
+        if (ms >= 10 && ms <= 110)
+        {
+            CHECK(engRaw.send(make_seq_frame(0x18FF6000u, static_cast<std::uint8_t>(ms)),
+                              static_cast<std::uint64_t>(ms)) == RawSendStatus::Ok);
+        }
+    });
+    engRt.add_communication_ready_handler([&] { engPort.start(); });
+    bind_host(engRt, engHost);
+
+    ParticipantRuntime dashRt(coordinated_options("Dashboard", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+    auto* dashCan = dashRt.participant().CreateCanController("CAN1", "CAN1");
+    SilKitCanPort dashPort(*dashCan, po);
+    Host dashHost;
+    RawChannel dashRaw;
+    int dashRxCount = 0;
+    dashRaw.on_frame([&](const TimedFrame&) { ++dashRxCount; });
+    dashHost.add(dashRaw, dashPort);
+    dashRt.add_communication_ready_handler([&] { dashPort.start(); });
+    bind_host(dashRt, dashHost);
+
+    std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt};
+    start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
+    for (auto* rt : runtimes)
+    {
+        const auto state = rt->wait_until_finished(scaled_timeout(30s));
+        CHECK(state && *state == orch::ParticipantState::Shutdown);
+    }
+    engPort.close();
+    dashPort.close();
+
+    // Network-level totals remain boolean-union counts (no double counting).
+    const auto stCan1 = sim->statistics("CAN1");
+    CHECK_EQ(stCan1.fault_tx_canceled, 6u);
+    CHECK_EQ(stCan1.fault_rx_suppressed, 2u);
+    CHECK_EQ(dashRxCount, 3); // frames sent at 10, 20, 90 ms
+
+    const auto reports = sim->fault_reports();
+    CHECK_EQ(reports.size(), 7u);
+    if (reports.size() == 7u)
+    {
+        for (std::size_t i = 0; i < reports.size(); ++i)
+        {
+            CHECK_EQ(reports[i].index, i);
+            CHECK(reports[i].rule.network == simOpts.faults[i].network);
+            CHECK(reports[i].rule.participant == simOpts.faults[i].participant);
+            CHECK(reports[i].rule.controller == simOpts.faults[i].controller);
+            CHECK(reports[i].rule.direction == simOpts.faults[i].direction);
+            CHECK(reports[i].rule.from == simOpts.faults[i].from);
+            CHECK(reports[i].rule.until == simOpts.faults[i].until);
+        }
+
+        // Rule 0: 0-match expired on CAN2 (reached until = 50 ms -> ScheduledEnd with matched_controllers == 0).
+        CHECK_EQ(reports[0].matched_controllers, 0u);
+        CHECK_EQ(reports[0].tx_canceled, 0u);
+        CHECK_EQ(reports[0].rx_suppressed, 0u);
+        CHECK(!reports[0].effective_start.has_value());
+        CHECK(!reports[0].effective_end.has_value());
+        CHECK(reports[0].end_reason == CanFaultEndReason::ScheduledEnd);
+
+        // Rule 1: [30, 70) TX completed (frames sent at 30, 40, 50, 60 ms).
+        CHECK_EQ(reports[1].matched_controllers, 1u);
+        CHECK_EQ(reports[1].tx_canceled, 4u);
+        CHECK_EQ(reports[1].rx_suppressed, 0u);
+        CHECK(reports[1].effective_start == at(30ms));
+        CHECK(reports[1].effective_end == at(70ms));
+        CHECK(reports[1].end_reason == CanFaultEndReason::ScheduledEnd);
+
+        // Rule 2: [50, 90) TX completed (frames sent at 50, 60, 70, 80 ms).
+        CHECK_EQ(reports[2].matched_controllers, 1u);
+        CHECK_EQ(reports[2].tx_canceled, 4u);
+        CHECK_EQ(reports[2].rx_suppressed, 0u);
+        CHECK(reports[2].effective_start == at(50ms));
+        CHECK(reports[2].effective_end == at(90ms));
+        CHECK(reports[2].end_reason == CanFaultEndReason::ScheduledEnd);
+
+        // Rule 3: [100, 500) RX ended early at kStop = 130 ms (frames sent at 100, 110 ms).
+        CHECK_EQ(reports[3].matched_controllers, 1u);
+        CHECK_EQ(reports[3].tx_canceled, 0u);
+        CHECK_EQ(reports[3].rx_suppressed, 2u);
+        CHECK(reports[3].effective_start == at(100ms));
+        CHECK(reports[3].effective_end == at(130ms));
+        CHECK(reports[3].end_reason == CanFaultEndReason::RunEnded);
+
+        // Rule 4: [100, 130) RX overlapped with Rule 3 and completed at 130 ms.
+        CHECK_EQ(reports[4].matched_controllers, 1u);
+        CHECK_EQ(reports[4].tx_canceled, 0u);
+        CHECK_EQ(reports[4].rx_suppressed, 2u);
+        CHECK(reports[4].effective_start == at(100ms));
+        CHECK(reports[4].effective_end == at(130ms));
+        CHECK(reports[4].end_reason == CanFaultEndReason::ScheduledEnd);
+
+        // Rule 5: [200, 400) never entered before kStop = 130 ms.
+        CHECK_EQ(reports[5].matched_controllers, 1u);
+        CHECK_EQ(reports[5].tx_canceled, 0u);
+        CHECK_EQ(reports[5].rx_suppressed, 0u);
+        CHECK(!reports[5].effective_start.has_value());
+        CHECK(!reports[5].effective_end.has_value());
+        CHECK(reports[5].end_reason == CanFaultEndReason::RunEnded);
+
+        // Rule 6: 0-match unexpired on CAN1 (until = 500 ms > 130 ms -> RunEnded with matched_controllers == 0).
+        CHECK_EQ(reports[6].matched_controllers, 0u);
+        CHECK_EQ(reports[6].tx_canceled, 0u);
+        CHECK_EQ(reports[6].rx_suppressed, 0u);
+        CHECK(!reports[6].effective_start.has_value());
+        CHECK(!reports[6].effective_end.has_value());
+        CHECK(reports[6].end_reason == CanFaultEndReason::RunEnded);
+    }
+
+    // Marking aborted transitions only incomplete rules (until > last_step_end) to Aborted.
+    sim->mark_aborted();
+    const auto abortedReports = sim->fault_reports();
+    CHECK_EQ(abortedReports.size(), 7u);
+    if (abortedReports.size() == 7u)
+    {
+        CHECK(abortedReports[0].end_reason == CanFaultEndReason::ScheduledEnd);
+        CHECK_EQ(abortedReports[0].matched_controllers, 0u);
+        CHECK(abortedReports[1].end_reason == CanFaultEndReason::ScheduledEnd);
+        CHECK(abortedReports[2].end_reason == CanFaultEndReason::ScheduledEnd);
+        CHECK(abortedReports[3].end_reason == CanFaultEndReason::Aborted);
+        CHECK(abortedReports[3].effective_start == at(100ms));
+        CHECK(abortedReports[3].effective_end == at(130ms));
+        CHECK(abortedReports[4].end_reason == CanFaultEndReason::ScheduledEnd);
+        CHECK(abortedReports[5].end_reason == CanFaultEndReason::Aborted);
+        CHECK(!abortedReports[5].effective_start.has_value());
+        CHECK(abortedReports[6].end_reason == CanFaultEndReason::Aborted);
+        CHECK_EQ(abortedReports[6].matched_controllers, 0u);
+    }
+}
+
+TEST_CASE(standalone_fault_report_writes_deterministic_json_on_shutdown_sigterm_and_fails_on_io_error)
+{
+    const auto dir = fault_scratch_dir();
+    const auto configPath = dir / "netsim-report.yaml";
+    std::ofstream(configPath) << "SchemaVersion: 1\n"
+                                 "SimulationStepSizeNanoseconds: 5000000\n"
+                                 "SimulatedNetworks:\n"
+                                 "  - Name: CAN1\n"
+                                 "    Type: CAN\n";
+    const std::string cfgArg = vehicle_sil::process::utf8_from_path(configPath);
+
+    const auto wait_for_ready = [](const std::filesystem::path& logPath, vehicle_sil::process::ChildProcess& child) {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (true)
+        {
+            std::ifstream log(logPath);
+            const std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+            if (text.find("waiting for the simulation to start") != std::string::npos)
+            {
+                return;
+            }
+            if (child.poll() || std::chrono::steady_clock::now() > deadline)
+            {
+                throw std::runtime_error("vehicle_sil_can_bus_simulator did not start, log: " +
+                                         vehicle_sil::process::utf8_from_path(logPath));
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+
+    // Part A: Normal shutdown writes deterministic per-rule JSON with completed, run_ended, and unmatched entries.
+    {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 130ms;
+        const auto logPath = dir / "report-normal.log";
+        const auto reportPath = dir / "report-normal.json";
+
+        vehicle_sil::process::ChildProcess simChild(
+            VEHICLE_SIL_CAN_BUS_SIMULATOR,
+            std::vector<std::string>{
+                "--connect-uri",
+                reg.uri,
+                "--log",
+                "info",
+                "--start-timeout-ms",
+                "1000000000000",
+                "--default-bitrate",
+                "500000",
+                "--fault",
+                "CAN1:Engine/CAN:tx:40:80",
+                "--fault",
+                "CAN1:Dashboard:rx:100:500",
+                "--fault",
+                "CAN1:MissingPeer:both:10:500",
+                "--fault-report",
+                vehicle_sil::process::utf8_from_path(reportPath),
+                cfgArg,
+            },
+            logPath);
+        wait_for_ready(logPath, simChild);
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetworkSimulator", "Engine", "Dashboard"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 10ms;
+        SimulationController ctrl(ctrlOpts);
+
+        SilKitCanPortOptions po;
+        po.bitrate = 500'000;
+
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{20ms, std::nullopt, kStop}));
+        auto* engCan = engRt.participant().CreateCanController("CAN", "CAN1");
+        SilKitCanPort engPort(*engCan, po);
+        Host engHost;
+        RawChannel engRaw;
+        engHost.add(engRaw, engPort);
+        engHost.set_application([&](SimTime now) {
+            const auto ms = to_ns(now) / 1'000'000;
+            if (ms == 20 || ms == 40 || ms == 60 || ms == 80 || ms == 100)
+            {
+                CHECK(engRaw.send(make_seq_frame(0x18FF7000u, static_cast<std::uint8_t>(ms)),
+                                  static_cast<std::uint64_t>(ms)) == RawSendStatus::Ok);
+            }
+        });
+        engRt.add_communication_ready_handler([&] { engPort.start(); });
+        bind_host(engRt, engHost);
+
+        ParticipantRuntime dashRt(
+            coordinated_options("Dashboard", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+        auto* dashCan = dashRt.participant().CreateCanController("CAN", "CAN1");
+        SilKitCanPort dashPort(*dashCan, po);
+        Host dashHost;
+        RawChannel dashRaw;
+        dashHost.add(dashRaw, dashPort);
+        dashRt.add_communication_ready_handler([&] { dashPort.start(); });
+        bind_host(dashRt, dashHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&engRt, &dashRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        for (auto* rt : runtimes)
+        {
+            const auto state = rt->wait_until_finished(scaled_timeout(30s));
+            CHECK(state && *state == orch::ParticipantState::Shutdown);
+        }
+        engPort.close();
+        dashPort.close();
+
+        const auto exitCode = simChild.wait_for(scaled_timeout(30s));
+        CHECK(exitCode && *exitCode == 0);
+
+        std::ifstream repIn(reportPath, std::ios::binary);
+        CHECK(repIn.good());
+        const std::string json((std::istreambuf_iterator<char>(repIn)), std::istreambuf_iterator<char>());
+
+        // Rule 0: scheduled_end with optional "controller": "CAN".
+        const std::string expectedRule0 =
+            "    {\n"
+            "      \"index\": 0,\n"
+            "      \"placement\": \"can_bus_simulator\",\n"
+            "      \"network\": \"CAN1\",\n"
+            "      \"participant\": \"Engine\",\n"
+            "      \"controller\": \"CAN\",\n"
+            "      \"direction\": \"tx\",\n"
+            "      \"requested_start_ms\": 40,\n"
+            "      \"requested_end_ms\": 80,\n"
+            "      \"effective_start_ms\": 40,\n"
+            "      \"effective_end_ms\": 80,\n"
+            "      \"end_reason\": \"scheduled_end\",\n"
+            "      \"drop_counts\": {\n"
+            "        \"tx_canceled\": 2,\n"
+            "        \"rx_suppressed\": 0\n"
+            "      },\n"
+            "      \"matched_controllers\": 1\n"
+            "    },";
+        CHECK(json.find(expectedRule0) != std::string::npos);
+
+        // Rule 1: run_ended without "controller", effective_start_ms = 100, rx_suppressed = 1.
+        const std::string expectedRule1Prefix =
+            "    {\n"
+            "      \"index\": 1,\n"
+            "      \"placement\": \"can_bus_simulator\",\n"
+            "      \"network\": \"CAN1\",\n"
+            "      \"participant\": \"Dashboard\",\n"
+            "      \"direction\": \"rx\",\n"
+            "      \"requested_start_ms\": 100,\n"
+            "      \"requested_end_ms\": 500,\n"
+            "      \"effective_start_ms\": 100,\n"
+            "      \"effective_end_ms\": ";
+        const std::size_t r1Pos = json.find(expectedRule1Prefix);
+        CHECK(r1Pos != std::string::npos);
+        if (r1Pos != std::string::npos)
+        {
+            const std::size_t numStart = r1Pos + expectedRule1Prefix.size();
+            const std::size_t comma = json.find(',', numStart);
+            CHECK(comma != std::string::npos);
+            if (comma != std::string::npos)
+            {
+                const int effEndMs = std::stoi(json.substr(numStart, comma - numStart));
+                CHECK(effEndMs >= 130 && effEndMs < 500);
+            }
+        }
+        const std::string expectedRule1Suffix =
+            "      \"end_reason\": \"run_ended\",\n"
+            "      \"drop_counts\": {\n"
+            "        \"tx_canceled\": 0,\n"
+            "        \"rx_suppressed\": 1\n"
+            "      },\n"
+            "      \"matched_controllers\": 1\n"
+            "    },";
+        CHECK(json.find(expectedRule1Suffix) != std::string::npos);
+
+        // Rule 2: 0-match rule (matched_controllers = 0, null effective window, end_reason = "run_ended").
+        const std::string expectedRule2 =
+            "    {\n"
+            "      \"index\": 2,\n"
+            "      \"placement\": \"can_bus_simulator\",\n"
+            "      \"network\": \"CAN1\",\n"
+            "      \"participant\": \"MissingPeer\",\n"
+            "      \"direction\": \"both\",\n"
+            "      \"requested_start_ms\": 10,\n"
+            "      \"requested_end_ms\": 500,\n"
+            "      \"effective_start_ms\": null,\n"
+            "      \"effective_end_ms\": null,\n"
+            "      \"end_reason\": \"run_ended\",\n"
+            "      \"drop_counts\": {\n"
+            "        \"tx_canceled\": 0,\n"
+            "        \"rx_suppressed\": 0\n"
+            "      },\n"
+            "      \"matched_controllers\": 0\n"
+            "    }";
+        CHECK(json.find(expectedRule2) != std::string::npos);
+    }
+
+    // Part B: Unwritable --fault-report path logs an error and exits non-zero (exit code 1).
+    {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 20ms;
+        const auto logPath = dir / "report-ioerr.log";
+        const auto badReportPath = dir / "nonexistent_subdir" / "report.json";
+
+        vehicle_sil::process::ChildProcess simChild(
+            VEHICLE_SIL_CAN_BUS_SIMULATOR,
+            std::vector<std::string>{
+                "--connect-uri",
+                reg.uri,
+                "--log",
+                "info",
+                "--start-timeout-ms",
+                "60000",
+                "--fault",
+                "CAN1:Engine:tx:0:10",
+                "--fault-report",
+                vehicle_sil::process::utf8_from_path(badReportPath),
+                cfgArg,
+            },
+            logPath);
+        wait_for_ready(logPath, simChild);
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetworkSimulator", "Engine"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 10ms;
+        SimulationController ctrl(ctrlOpts);
+
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+        auto* engCan = engRt.participant().CreateCanController("CAN", "CAN1");
+        engRt.add_communication_ready_handler([engCan] { engCan->Start(); });
+        engRt.set_step_handler([](SimTime, SimDuration) {});
+
+        std::vector<ParticipantRuntime*> runtimes{&engRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        const auto state = engRt.wait_until_finished(scaled_timeout(30s));
+        CHECK(state && *state == orch::ParticipantState::Shutdown);
+
+        const auto exitCode = simChild.wait_for(scaled_timeout(30s));
+        CHECK(exitCode && *exitCode == 1);
+
+        std::ifstream finalLog(logPath);
+        const std::string logText((std::istreambuf_iterator<char>(finalLog)), std::istreambuf_iterator<char>());
+        CHECK(logText.find("fault report:") != std::string::npos);
+    }
+
+#ifndef _WIN32
+    // Part C: SIGTERM interruption mid-window still writes the --fault-report JSON file.
+    {
+        InProcessRegistry reg;
+        const auto reportPath = dir / "report-sigterm.json";
+
+        std::mutex logMutex;
+        bool simReady = false;
+        vehicle_sil::process::ProcessOptions procOpts;
+        procOpts.on_line = [&](vehicle_sil::process::Stream, std::string_view line) {
+            if (line.find("waiting for the simulation to start") != std::string_view::npos)
+            {
+                const std::lock_guard lk(logMutex);
+                simReady = true;
+            }
+        };
+        vehicle_sil::process::Process simProc(
+            VEHICLE_SIL_CAN_BUS_SIMULATOR,
+            std::vector<std::string>{
+                "--connect-uri",
+                reg.uri,
+                "--log",
+                "info",
+                "--start-timeout-ms",
+                "60000",
+                "--fault",
+                "CAN1:Engine:tx:20:50000",
+                "--fault-report",
+                vehicle_sil::process::utf8_from_path(reportPath),
+                cfgArg,
+            },
+            std::move(procOpts));
+
+        const auto readyDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (true)
+        {
+            {
+                const std::lock_guard lk(logMutex);
+                if (simReady)
+                {
+                    break;
+                }
+            }
+            CHECK(!simProc.poll().has_value());
+            CHECK(std::chrono::steady_clock::now() <= readyDeadline);
+            std::this_thread::sleep_for(10ms);
+        }
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetworkSimulator", "Engine"};
+        ctrlOpts.stop_at = 60s;
+        SimulationController ctrl(ctrlOpts);
+
+        std::atomic<bool> reachedMidWindow{false};
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{5ms, std::nullopt, std::nullopt}));
+        auto* engCan = engRt.participant().CreateCanController("CAN", "CAN1");
+        SilKitCanPortOptions po;
+        po.bitrate = 500'000;
+        SilKitCanPort engPort(*engCan, po);
+        Host engHost;
+        RawChannel engRaw;
+        engHost.add(engRaw, engPort);
+        engHost.set_application([&](SimTime now) {
+            if (now == at(30ms))
+            {
+                CHECK(engRaw.send(make_seq_frame(0x18FF8000u, 1), 1) == RawSendStatus::Ok);
+            }
+            if (now >= at(60ms))
+            {
+                reachedMidWindow.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(10ms);
+            }
+        });
+        engRt.add_communication_ready_handler([&] { engPort.start(); });
+        bind_host(engRt, engHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&engRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+
+        const auto midDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (!reachedMidWindow.load(std::memory_order_acquire))
+        {
+            CHECK(std::chrono::steady_clock::now() <= midDeadline);
+            std::this_thread::sleep_for(5ms);
+        }
+
+        CHECK(simProc.request_stop());
+
+        const auto exitStatus = simProc.wait_for(scaled_timeout(30s));
+        CHECK(exitStatus.has_value());
+        CHECK(!exitStatus || !exitStatus->signal.has_value());
+
+        ctrl.stop("sigterm test finished");
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        engRt.wait_until_finished(scaled_timeout(30s));
+        engPort.close();
+
+        std::ifstream repIn(reportPath, std::ios::binary);
+        CHECK(repIn.good());
+        const std::string json((std::istreambuf_iterator<char>(repIn)), std::istreambuf_iterator<char>());
+        CHECK(json.find("\"placement\": \"can_bus_simulator\"") != std::string::npos);
+        CHECK(json.find("\"participant\": \"Engine\"") != std::string::npos);
+        CHECK(json.find("\"requested_start_ms\": 20") != std::string::npos);
+        CHECK(json.find("\"requested_end_ms\": 50000") != std::string::npos);
+        CHECK(json.find("\"effective_start_ms\": 20") != std::string::npos);
+        CHECK(json.find("\"end_reason\": \"run_ended\"") != std::string::npos);
+        CHECK(json.find("\"tx_canceled\": 1") != std::string::npos);
+        CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
+    }
+#endif
 }

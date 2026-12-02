@@ -396,6 +396,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `record_after_fail_ms` | 通常の判定失敗または待ち時間切れの後に、受動的なサンプル記録を `--timeline` へ続ける仮想時間（1 から 600000 ms の整数）。`scenario` が必須です。 | `--record-after-fail-ms` |
 | `record_events` | `true` か `false`。仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`）を上限付きで `--timeline`（`events[]`）へ記録します。生の `stdout`/`stderr` パイプは実時間のみで含みません。 | `--record-events[=true\|false]` |
 | `record_can` | `true` か `false`。受動的な受信専用の SIL Kit CAN オブザーバーで、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]`）へ記録します。根拠のある仮想時刻は時刻同期 participant に適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、SIL Kit がコントローラーの現在ステップ時刻を付与します。 | `--record-can[=true\|false]` |
+| `faults` | CAN の選択的な通信障害ルールの配列（`network`、`participant`、任意の `controller`、`direction`: `"tx"`/`"rx"`/`"both"`、`from_ms`、`until_ms`）。Run 実行時に `simulation.yaml` およびシナリオファイルの `faults` と統合されます。 | 要求 JSON / `serve` `intent` 専用（CLI 引数なし） |
 
 ### 引数と要求ファイルを一緒に使う
 
@@ -410,7 +411,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `disable`、`enable`、`manual` | ファイルの名前と引数の名前を合わせます。同じ名前で食い違うとき（ファイルの `disable` と `--enable`、ファイルの `enable` や `manual` と `--disable`、ファイルの `disable` と `--manual`）は、引数が勝ちます。 |
 | `record` | ファイルの変数名の後ろに `--record` 引数を結合し、最初に現れた順を保って重複を除きます。 |
 
-ファイルの `scenario` と、`params` のパラメーターを外す引数はありません（`--scenario` と `--param` は置き換えるだけです）。それらのない実行には、それらを書いていない要求ファイルを使います。`late_tolerance_ms` には CLI オプションがなく、要求ファイル（または `serve` `intent`）でのみ設定します。
+ファイルの `scenario` と、`params` のパラメーターを外す引数はありません（`--scenario` と `--param` は置き換えるだけです）。それらのない実行には、それらを書いていない要求ファイルを使います。`late_tolerance_ms` と `faults` には CLI オプションがなく、要求ファイルまたは `serve` `intent` で指定します（`faults` は `simulation.yaml` やシナリオファイルにも書けます）。
 
 要求ファイルが引数と違うところ:
 
@@ -425,6 +426,24 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 `disable`、`enable`、`manual` の participant が設定ファイルにないときは、引数のときと同じく、ファイルから来ても使い方の誤りです。文はキーとファイル名を書きます（`manual Engine in bench.json: …`）。
 
 ファイルから来た値についての文は、引数の名前ではなく、キーとファイル名を書きます（`speed 5 in bench.json is refused`）。ファイルがつなぐネットワークを外して走らせる方法は、ファイルの `connect` から外すか `--connect <network>=none` を渡す、と書きます。ファイルに `"time_policy": "free"` があるときは、注記 `outside-not-real-time` にもファイル名が出ます。そのファイルを使う全員の時間のロックを外すためです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
+
+## CAN 選択通信障害注入
+
+Run に 1 件以上の CAN 障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent` の `faults` を統合）、ランチャーは `vehicle_sil_can_bus_simulator` を Run 単位の協調 participant として自動的に起動・管理し、ルール別の適用実績を `--timeline`（`faults[]`、[timeline.md](timeline.md)）および Events v4（`"fault"` イベント、[simulation-events.md](simulation-events.md)）へ記録します。障害ルールが 0 件の Run では `vehicle_sil_can_bus_simulator` を起動しません。
+
+### 送信完了通知（`TxConfirmation`）と送信バッファ詰まりの使い分け
+
+`ecu.connected = false` または送信側の遮断（`direction: tx` または `both`）のあいだ、`RawChannel` や `eth::Channel` などのチャネル層はステップ末に `TransmitEvent::Failed` のみを返し、`TransmitCompleted`（`TxConfirmation`）を返しません。
+
+- そのため、`TxConfirmation` 待ちで送信メールボックス／スロットを解放する組込み ECU・統合 DLL や、無限リトライを行う送信実装では、TX 遮断中に送信側バッファが詰まり得ます。
+- 送信側バッファを詰まらせずに受信側の通信タイムアウトや途絶検出を検証したい場合は、送信側の `tx` 遮断ではなく、受信側 participant への `rx`-only 遮断（`direction: rx`）を使ってください。
+
+### CAN 選択通信障害の制約事項
+
+- **Tap 配置の非対称性**: 受動的なバス記録（`--record-can` / `can_frames[]`）は模擬バス上の観測であり `can_frames[]` を改変しません。`tx` 遮断でキャンセルされたフレームはバスへ出ない一方、特定の受信側のみを `rx` 遮断したフレームはバス上に現れ、対象外の受信側へ届きます。反対に、ECU 内の `TapPort` は `vehicle_sil_can_bus_simulator` ではなく ECU と SIL Kit ポートの境界に配置されます。
+- **`1 × step_sim` の因果遅延**: `vehicle_sil_can_bus_simulator` は協調 `time_step_ms`（`step_sim`）境界で CAN フレームを解決するため、送信フレームの配送には `1 × step_sim` の因果遅延が生じ、障害区間の境界も `step_sim` に量子化されます。
+- **J1939 `announce_again()` の差異（ECU 切断 vs バス障害）**: ECU 層で `ecu.connected` を `false` → `true` に戻す再接続では J1939 の `announce_again()`（アドレスクレーム再送）が自動で走ります。これに対し、`vehicle_sil_can_bus_simulator` 上の選択障害（`faults`）は `ecu.connected == true` のまま維持されるため、障害区間終了時に `announce_again()` は自動で発火しません。
+- **J1939 TP RTS/CTS（`T2`/`T3`）の継続**: 選択的な CAN 遮断中も、進行中の J1939 Transport Protocol RTS/CTS セッションはシミュレーターによってリセットされず、`T2`/`T3` タイマーは仮想時間に従って進み通常のタイムアウト・中断処理を行います。
 
 ## 止め方
 
@@ -1484,6 +1503,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 - `--log-dir <dir>` を指定すると、実行ごとの participant ログを `<dir>/<Run ID>/` に書きます。
 - `--control-credentials <file>` は実行ごとに読み直すため、呼び出し側は実行ごとにトークンを差し替えられます。
 - 同時に実行できるのは 1 つだけです。実行が終わって `result`（`status.launcher_state` が `ready` または `unprepared` に戻る）が出る前に届いた `run` または `prepare` コマンドは `busy` で拒否され、待ち行列には積みません。
+- **Run 単位の障害状態分離**: CAN の選択障害ルール（`faults`）と `vehicle_sil_can_bus_simulator` 子プロセスは Run 単位に厳密に隔離され、常駐ランチャーの状態へは一切保持しません。障害 Run が完走した後も、`until_ms` より前に途中停止で中断した後も、後続の正常 Run は `vehicle_sil_can_bus_simulator` を起動せず、障害状態を一切持ち越しません。
 - 失敗・タイムアウト・停止で終わった実行を自動で再実行することはありません。
 
 ### `serve` の制限

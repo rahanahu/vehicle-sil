@@ -32,6 +32,8 @@ class Hub;
 
 namespace vehicle_sil::runner {
 
+struct FaultRun;
+
 /// Substring written after `<participant>` in a launcher log line when a manual participant stays
 /// in the simulation past stop_timeout_ms (shared with GUI log detection; schema/shared-constants.json).
 inline constexpr std::string_view kManualStaysLine = " (started by you, manual) has not left the simulation";
@@ -183,6 +185,9 @@ public:
     /// run --connect: what the bridge of `network` has counted so far (the result's
     /// outside[].to_outside and from_outside).
     virtual void outside(const std::string& network, std::uint64_t to_outside, std::uint64_t from_outside) = 0;
+    /// Per-rule selective CAN fault command and effective application telemetry, emitted inside the
+    /// active run window before Phase::Ended.
+    virtual void fault(const FaultRun& /*fault*/) {}
     /// One of the run's findings (`file`: the configuration file).
     virtual void finding(const std::string& file, const config::Finding& finding) = 0;
     /// The simulation's virtual time as the controller sees it, and how it goes.

@@ -1128,3 +1128,268 @@ TEST_CASE(scenario_cross_ecu_multi_rate_same_time_and_skipped_motion_durations)
         CHECK(run.steps[3].at == std::optional<SimTime>(SimTime{750ms}));
     }
 }
+
+TEST_CASE(scenario_peer_disconnected_guards_expect_wait_until_hold_and_recovery)
+{
+    const auto make_snapshot = [](SimTime t, std::uint64_t seq, std::int64_t level, bool lamp = false, double speed = 0.0) {
+        auto s = std::make_shared<control::Snapshot>();
+        s->time = t;
+        s->sequence = seq;
+        // Order of model_variables(): level, gain, mode, lamp, ratio, level_changed_at_ms, gain_at_0, pulse, body.speed
+        s->values = {
+            control::Value{level},
+            control::Value{std::int64_t{0}},
+            control::Value{std::int64_t{0}},
+            control::Value{lamp},
+            control::Value{0.0},
+            control::Value{std::int64_t{-1}},
+            control::Value{std::int64_t{-1}},
+            control::Value{false},
+            control::Value{speed},
+        };
+        return s;
+    };
+
+    const auto connected_peers = [](const Scenario& sc) {
+        std::vector<EnginePeer> peers(sc.participants.size());
+        for (auto& p : peers)
+        {
+            p.connected = true;
+            p.schema = model_variables();
+        }
+        return peers;
+    };
+
+    const auto idx_of = [](const Scenario& sc, const std::string& name) -> std::size_t {
+        for (std::size_t i = 0; i < sc.participants.size(); ++i)
+        {
+            if (sc.participants[i].name == name)
+            {
+                return i;
+            }
+        }
+        throw unit::Failure("missing participant " + name);
+    };
+
+    // 1. Point expect: stale matching value before disconnect must NOT falsely pass after t_disc;
+    //    expect before t_disc passes; sample+disconnect at identical t=20ms is unavailable at 20ms.
+    {
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 10\n    expect: { Body.level: 42 }\n"
+                                 "  - at_ms: 20\n    expect: { Body.level: 42 }\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+
+        eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.sample(body, make_snapshot(at(20ms), 2, 42));
+        eng.peer_disconnected(body, at(20ms)); // ties with 20ms sample -> unavailable from 20ms onward
+
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(!eng.tick(at(20ms))); // evaluates t=10ms -> step 0 passes!
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.tick(at(30ms))); // evaluates t=20ms -> sample then disconnect -> step 1 fails!
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[1].status == StepStatus::Failed);
+        CHECK(eng.run().steps[1].code == "scenario-failed");
+        CHECK(eng.run().steps[1].at == std::optional<SimTime>(at(20ms)));
+        CHECK(eng.run().steps[1].message.find("participant 'Body' disconnected at 20 ms") != std::string::npos);
+        CHECK(eng.run().steps[1].failure.has_value());
+        CHECK(!eng.run().steps[1].failure->conditions.at(0).actual.has_value());
+    }
+
+    // 2. wait_until: stale matching value before disconnect must NOT falsely pass; times out cleanly.
+    {
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 20\n"
+                                 "    wait_until: { Body.level: 42 }\n"
+                                 "    timeout_ms: 30\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+
+        eng.sample(body, make_snapshot(at(0ms), 1, 42));
+        eng.peer_disconnected(body, at(10ms));
+
+        for (std::int64_t ms = 0; ms <= 50; ms += 10)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        CHECK(eng.tick(at(60ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Failed);
+        CHECK(eng.run().steps[0].code == "scenario-timeout");
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(50ms)));
+        CHECK(eng.run().steps[0].message.find("participant 'Body' disconnected at 10 ms") != std::string::npos);
+    }
+
+    // 3. Multi-peer wait_until + recovery: Body reaches 42 then disconnects; Door matches later (no false pass);
+    //    sample at t == t_disc does NOT recover; fresh sample at t > t_disc DOES recover and pass.
+    {
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 0\n"
+                                 "    wait_until: { Body.level: 42, Door.lamp: true }\n"
+                                 "    timeout_ms: 60\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+        const std::size_t door = idx_of(sc, "Door");
+
+        eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.sample(door, make_snapshot(at(10ms), 1, 0, false));
+        eng.peer_disconnected(body, at(20ms));
+        eng.sample(door, make_snapshot(at(30ms), 2, 0, true)); // Door matches while Body is disconnected
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(!eng.tick(at(20ms)));
+        CHECK(!eng.tick(at(30ms)));
+        CHECK(!eng.tick(at(40ms))); // must NOT have falsely passed at 30ms!
+        CHECK(eng.run().steps[0].status == StepStatus::Running);
+
+        // Stray sample with t == t_disc does not heal disconnect.
+        eng.sample(body, make_snapshot(at(20ms), 2, 42));
+        CHECK(!eng.tick(at(50ms)));
+        CHECK(eng.run().steps[0].status == StepStatus::Running);
+
+        // Fresh sample with t > t_disc (50ms > 20ms) recovers Body and passes wait_until at 50ms.
+        eng.sample(body, make_snapshot(at(50ms), 3, 42));
+        CHECK(eng.tick(at(60ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(50ms)));
+    }
+
+    // 4. hold_for_ms: disconnecting mid-hold fails immediately at t_disc (even with zero further samples),
+    //    disconnecting at exact hold end boundary (== until) also fails, while unrelated peer disconnect still passes.
+    {
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 10\n"
+                                 "    expect: { Body.level: 42 }\n"
+                                 "    hold_for_ms: 40\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+
+        eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.peer_disconnected(body, at(30ms));
+
+        CHECK(!eng.tick(at(20ms)));
+        CHECK(!eng.tick(at(30ms)));
+        CHECK(eng.tick(at(40ms))); // t_disc = 30ms < 40ms breaks hold immediately
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Failed);
+        CHECK(eng.run().steps[0].code == "scenario-failed");
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(30ms)));
+        CHECK(eng.run().steps[0].message.find("participant 'Body' disconnected at 30 ms") != std::string::npos);
+    }
+    {
+        // Disconnect at exact hold end boundary (t_disc == until == 50ms): must fail at 50ms, not pass.
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 10\n"
+                                 "    expect: { Body.level: 42 }\n"
+                                 "    hold_for_ms: 40\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+
+        eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.peer_disconnected(body, at(50ms));
+
+        for (std::int64_t ms = 10; ms <= 50; ms += 10)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        CHECK(eng.tick(at(60ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(50ms)));
+    }
+    {
+        // Unrelated peer (Door) disconnecting during Body's hold does not fail Body's hold.
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 0\n    expect: { Door.level: 0 }\n"
+                                 "  - at_ms: 10\n    expect: { Body.level: 42 }\n    hold_for_ms: 40\n");
+        World port;
+        ScenarioEngine eng(sc, 10ms, port);
+        eng.begin(connected_peers(sc));
+        const std::size_t body = idx_of(sc, "Body");
+        const std::size_t door = idx_of(sc, "Door");
+
+        eng.sample(door, make_snapshot(at(0ms), 1, 0));
+        eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.peer_disconnected(door, at(30ms));
+
+        for (std::int64_t ms = 0; ms <= 50; ms += 10)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        CHECK(eng.tick(at(60ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[1].status == StepStatus::Passed);
+    }
+
+    // 5. Variable-to-variable comparison beside ramp + record_after_fail: RHS peer disconnects mid-ramp.
+    {
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 0\n"
+                                 "    ramp: { Body.level: { from: 0, to: 40, over_ms: 40 } }\n"
+                                 "    expect: { Body.level: { ge: { variable: Door.level } } }\n");
+        const std::size_t body = idx_of(sc, "Body");
+        const std::size_t door = idx_of(sc, "Door");
+
+        // Drive writes via a minimal ScenarioPort that immediately marks every write Applied.
+        struct AppliedPort final : ScenarioPort
+        {
+            std::uint64_t next = 0;
+            std::map<std::uint64_t, control::OperationResult> ops;
+            std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at_t) override
+            {
+                const auto id = ++next;
+                control::OperationResult op;
+                op.seq = id;
+                for (const auto& w : writes)
+                {
+                    if (std::none_of(op.targets.begin(), op.targets.end(),
+                                     [&](const auto& t) { return t.peer == w.peer; }))
+                    {
+                        op.targets.push_back(control::TargetResult{w.peer, control::TargetStatus::Applied, at_t, false, ""});
+                    }
+                }
+                ops[id] = std::move(op);
+                return id;
+            }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t ticket) override
+            {
+                const auto it = ops.find(ticket);
+                return it == ops.end() ? std::nullopt : std::optional<control::OperationResult>(it->second);
+            }
+            std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+        } applied_port;
+
+        TimelineRecord rec(sc);
+        ScenarioEngine eng(sc, 10ms, applied_port, {}, &rec, std::nullopt, 20ms);
+        eng.begin(connected_peers(sc));
+        eng.sample(body, make_snapshot(at(0ms), 1, 0));
+        eng.sample(door, make_snapshot(at(0ms), 1, 0));
+        eng.sample(body, make_snapshot(at(10ms), 2, 10));
+        eng.sample(door, make_snapshot(at(10ms), 2, 0));
+        eng.peer_disconnected(door, at(20ms));
+        eng.sample(body, make_snapshot(at(30ms), 3, 30));
+
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(!eng.tick(at(20ms)));
+        CHECK(!eng.tick(at(30ms))); // fails at 20ms, enters FailingTail until 40ms
+        CHECK(eng.in_failing_tail());
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+        CHECK(eng.run().steps[0].message.find("participant 'Door' disconnected at 20 ms") != std::string::npos);
+        CHECK(!eng.tick(at(40ms)));
+        CHECK(eng.tick(at(50ms))); // past tail_end (40ms): finishes cleanly without crashing
+        CHECK(eng.over());
+    }
+}

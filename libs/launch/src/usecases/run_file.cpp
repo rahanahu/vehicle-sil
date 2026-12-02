@@ -18,6 +18,7 @@
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 
+#include "vehicle_sil/process/child_process.hpp"
 #include "vehicle_sil/process/paths.hpp"
 
 #include <filesystem>
@@ -90,6 +91,11 @@ runner::RunChoices run_choices(const RunRequest& request)
     choices.record_events = request.intent.record_events;
     choices.record_can = request.intent.record_can;
     choices.allow_scenarios = request.intent.allow_scenarios;
+    choices.faults = request.intent.faults;
+    if (request.origin.has("faults") && !request.origin.file.empty())
+    {
+        choices.intent_faults_file = request.origin.file;
+    }
     return choices;
 }
 
@@ -380,6 +386,20 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     runner::RunChoices choices = run_choices(request);
     choices.live_can = request.intent.record_can && lent.events != nullptr;
     choices.recorded_variables = report.check.recorded_variables;
+    const bool has_faults =
+        !report.check.config->faults.empty() ||
+        (report.check.scenario && report.check.scenario->scenario && !report.check.scenario->scenario->faults.empty()) ||
+        !request.intent.faults.empty();
+    if (has_faults)
+    {
+        const std::filesystem::path tool_dir = !request.host.tool_directory.empty()
+                                                   ? request.host.tool_directory
+                                                   : process::current_executable().parent_path();
+        if (auto found = find_tool(config::kCanBusSimulatorTool, tool_dir))
+        {
+            choices.can_bus_simulator_executable = std::move(*found);
+        }
+    }
     runner::RunObservers run_observers = observers;
     if (request.intent.allow_scenarios && !run_observers.prepare_dynamic_scenario)
     {
@@ -555,6 +575,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.recorded_variables = runner.plan().recorded_variables;
         input.record_events = runner.plan().record_events;
         input.record_can = runner.plan().record_can;
+        input.faults = report.run->faults;
         input.findings = report.check.findings;
         input.findings.insert(input.findings.end(), report.findings.begin(), report.findings.end());
         if (const std::string error = runner.write_timeline(format_timeline_json(input)); !error.empty())

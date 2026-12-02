@@ -67,12 +67,13 @@ All times are virtual time in ms, and can be fractional. A variable is always re
 | `lines[]` | The line of each input: the values and motions that steps placed (see "Input lines" below) |
 | `events[]` | Optional (emitted only when `--record-events` / `"record_events"` is enabled; omitted completely otherwise): virtual-timestamped structured ECU events (`at_ms`, `participant`, `level`, `text`; see "Virtual-time ECU events" below) |
 | `can_frames[]` | Optional (emitted only when `--record-can` / `"record_can"` is enabled; omitted completely otherwise): virtual-timestamped CAN frames (`at_ms`, `network`, `id`, `extended`, `dlc`, `data`, and optional `rtr` / `fd`; see "Virtual-time CAN frames" below) |
+| `faults[]` | Optional (emitted only when the run declared at least one selective CAN fault rule; omitted completely otherwise): per-rule fault command and effective application telemetry on the same virtual-time axis (see "Selective CAN faults" below) |
 | `findings[]` | The check and run findings whose `code` starts with `scenario-` (the same form as in `run --json`). The finding `control-link-late-values`, which says that ECU values arrived later than guaranteed, appears with its `severity` and `code` only, the other keys `null` (in a run with this finding, the record can differ from run to run). Other findings, such as the real-time speed finding `behind-real-time`, are left out |
 | `limits` | The limits on the number of points, the dropped points, and (when enabled) the limits and drop records for ECU events and CAN frames (see "Limits" below) |
 
 A reader ignores keys it does not know. For a value it does not know (`source` and `encoding` of a series, `mode` of `watch`, `op` of a condition, `kind` of a step, `kind` and `base_source` of a line, `type` of `shape`), it leaves that part undrawn and shows the name and `text`. Keys and values can be added without raising the format version. A step's `status` is not one of them: see [Values that carry the result](scenario.md#values-that-carry-the-result).
 
-Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items) and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), `recorded` on a variable, `expect_skipped`, `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case` on `scenario`, which are emitted only when applicable.
+Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items) and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), top-level `faults` (plus optional `controller` and `requested_end_ms` on fault items, only when the run declared at least one fault rule), `recorded` on a variable, `expect_skipped`, `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case` on `scenario`, which are emitted only when applicable.
 
 The `lines` of a step is an array of the positions (from 0) in the top-level `lines[]` of the lines that the step placed. It is empty for a step that writes nothing, a step whose time is after `recorded_to_ms`, and a step that sent no write.
 
@@ -335,6 +336,56 @@ When `--record-can` (or `"record_can": true` in a request file / `serve` `intent
 - **Virtual-time grounding and mixed-run honesty:** Grounded virtual timestamps (`event.timestamp` = sender step time on direct SIL Kit CAN, or `CanBusSimulator` arbitration end time `tx.end`) apply to time-synchronized virtual-time participants. Frames arriving with `event.timestamp < 0` (such as from unsynchronized senders before `SimulationController`'s first step) are dropped and counted per network in `limits.can_dropped[].untimed_dropped` instead of fabricating a timestamp. Once virtual time is running (`t >= 0`), however, SIL Kit's synchronized receiver (`SimulationController`) stamps frames from unsynchronized/real-time senders (for example, external bridges in mixed runs) with the controller's current virtual step time before `AddFrameHandler` runs (matching `docs/internals/can.md`); `--record-can` does not alter mixed runs and cannot distinguish those frames after step 0.
 - **Ordering and cutoff boundary:** Frames are ordered deterministically by `(at_ms, network, arrival order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail). Deterministic `< p` tick gating applies to scenario runs (including `end_ms` and `after_scenario: "pause"` handover, where recording stops at handover). Manual `--stop-at-ms` runs capture inclusively up to `stop_at_ms`, so concurrent output at `t == stop_at_ms` is best-effort (matching `--record` and `--record-events`). Without `CanBusSimulator`, frames transmitted by different ECUs at the exact same virtual timestamp may arrive in non-deterministic IPC order; with `CanBusSimulator`, arbitration serializes their timestamps deterministically.
 - **J1939 29-bit decoding (offline analysis and CLI):** `Timeline.can_frames()`, `decode_j1939_id()`, and `python -S -m vehicle_sil_control timeline can` extract 29-bit J1939 fields (`priority`, `pgn`, `pgn_hex`, `sa`, `sa_hex`, `da`, `da_hex`, `da_kind`, `pdu1`) directly from `id` when `extended` is `true` without requiring a DBC. For PDU1 (`PF < 240`), `da` / `da_hex` hold the destination address (`PS`) and `da_kind` is `"specific"` (`DA != 0xFF`) or `"global"` (`DA == 0xFF`). For PDU2 (`PF >= 240`), `PS` is a Group Extension rather than a destination address, so `da` and `da_hex` are `null` (`None` in Python) and `da_kind` is `"none"`; `--da 0xFF` matches only PDU1 Global frames and never PDU2, while `--da-kind none` selects PDU2 frames (see [Analyze timelines offline (`Timeline`)](control-api.md#analyze-timelines-offline-timeline)).
+
+## Selective CAN faults (`faults[]`)
+
+When a run declares one or more selective CAN fault rules (from `simulation.yaml`, the scenario file, or the run request / `serve` `intent`), `vehicle_sil_timeline: 2` includes the top-level `faults[]` array. When no fault rules are declared, `faults` is omitted completely so clean runs remain unchanged.
+
+Together with `can_frames[]`, `series[]`, `events[]`, and `steps[]`, `faults[]` provides 4-layer observability on the shared virtual-time axis (ms):
+
+1. **Command**: the requested target, direction, and interval (`network`, `participant`, optional `controller`, `direction`, `requested_start_ms`, optional/nullable `requested_end_ms`).
+2. **Effective Application**: where and when the fault actually took effect, why it ended, and how many deliveries were affected (`placement`, `effective_start_ms`, `effective_end_ms`, `end_reason`, `drop_counts`, `matched_controllers`).
+3. **Bus Observer View (`can_frames[]` unmodified)**: observed bus traffic in `can_frames[]` is never altered or synthesized from `faults[]`.
+4. **ECU Reaction**: ECU state transitions, logs, and scenario verdicts on the same virtual-time axis (`series[]`, `events[]`, `steps[]`).
+
+```json
+{
+  "index": 0,
+  "placement": "can_bus_simulator",
+  "network": "J1939_CAN",
+  "participant": "Engine",
+  "controller": "J1939_CAN",
+  "direction": "tx",
+  "requested_start_ms": 200,
+  "requested_end_ms": 800,
+  "effective_start_ms": 200,
+  "effective_end_ms": 800,
+  "end_reason": "scheduled_end",
+  "drop_counts": {
+    "tx_canceled": 6,
+    "rx_suppressed": 0
+  },
+  "matched_controllers": 1
+}
+```
+
+| Key | Value |
+|---|---|
+| `index` | 0-based rule index in the run's merged deterministic fault list (`simulation.yaml`, then scenario, then run request) |
+| `placement` | Where the fault was applied in the simulation topology (currently `"can_bus_simulator"`) |
+| `network` | Target CAN network name |
+| `participant` | Target SIL Kit participant name |
+| `controller` | Optional target SIL Kit CAN controller name on `participant`; omitted when the rule applies to all CAN controllers of `participant` on `network` |
+| `direction` | Suppressed frame direction: `"tx"`, `"rx"`, or `"both"` |
+| `requested_start_ms` | Requested start of the half-open fault interval in virtual ms (integer `>= 0`) |
+| `requested_end_ms` | Optional/nullable requested end of the half-open fault interval in virtual ms (integer `>= 0`, or `null` / omitted for open-ended faults) |
+| `effective_start_ms` | First virtual-time step boundary (ms) at which the fault rule took effect, or `null` if never active or `matched_controllers` is `0` |
+| `effective_end_ms` | Virtual-time boundary (ms) at which the fault rule ceased to apply (scheduled end, clear time, or run end), or `null` if never applied |
+| `end_reason` | Why the fault rule ended: `"scheduled_end"`, `"cleared"`, `"run_ended"`, or `"aborted"` |
+| `drop_counts` | Object `{ "tx_canceled": <int>, "rx_suppressed": <int> }` counting transmit requests canceled and incoming frame deliveries suppressed for controllers matched by this rule |
+| `matched_controllers` | Number of SIL Kit CAN controllers matched by this rule during the run (`0` indicates an unmatched rule) |
+
+- **Tap placement asymmetry**: `can_frames[]` is captured by a passive bus observer (`vehicle_sil_can_tap_<network>`), which is preserved by `vehicle_sil_can_bus_simulator`. Under a `"tx"` or `"both"` cut on a sender, canceled frames never reach the bus and therefore do not appear in `can_frames[]` during `[effective_start_ms, effective_end_ms)`. Under an `"rx"`-only cut on a receiver, the sender still transmits onto the bus, so `can_frames[]` continues showing those frames even though `drop_counts.rx_suppressed` increases for the suppressed receiver.
 
 ## Limits
 

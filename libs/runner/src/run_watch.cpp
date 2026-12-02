@@ -376,6 +376,16 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 return true;
             }
         }
+        if (fault_sim_.active())
+        {
+            if (const auto fault_exit = fault_sim_.poll_exited())
+            {
+                outcome_.end.failed_participant = std::string(kFaultSimulatorName);
+                outcome_.end.failure_reason = "its process " + exit_text(*fault_exit);
+                processFailed = true;
+                return true;
+            }
+        }
         return false;
     };
     if (ctx_.plan.timeout)

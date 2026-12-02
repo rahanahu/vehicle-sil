@@ -461,7 +461,7 @@ TEST_CASE(serve_prepare_run_applies_request_log_dir_timeline_and_control_binding
     CHECK(prepared.request.intent.start_paused);
     CHECK(prepared.request.intent.speed.has_value());
     CHECK(prepared.request.host.log_dir == dir / "logs" / "deadbeef01234567-3");
-    CHECK(prepared.request.host.tool_directory.empty());
+    CHECK(prepared.request.host.tool_directory == dir / "tools");
     CHECK(prepared.request.host.control.has_value());
     CHECK(prepared.request.host.control->run_id == "deadbeef01234567-3");
     CHECK(prepared.request.host.control->run_id_required);

@@ -320,11 +320,12 @@ public:
             {
                 if (p.participant == request->peer())
                 {
-                    if (const auto latest = hub_.latest(p.participant))
+                    const auto latest = hub_.latest_of({p.participant});
+                    if (!latest.empty() && latest.front().connected && latest.front().snapshot)
                     {
                         reply->set_has_values(true);
-                        reply->set_incarnation(p.incarnation);
-                        detail::to_proto(*latest, *reply->mutable_snapshot());
+                        reply->set_incarnation(latest.front().incarnation);
+                        detail::to_proto(*latest.front().snapshot, *reply->mutable_snapshot());
                     }
                     return grpc::Status::OK;
                 }
@@ -755,7 +756,7 @@ public:
                 auto* out = reply->add_values();
                 out->set_peer(v.participant);
                 out->set_incarnation(v.incarnation);
-                if (v.snapshot)
+                if (v.connected && v.snapshot)
                 {
                     detail::to_proto(*v.snapshot, *out->mutable_snapshot());
                 }

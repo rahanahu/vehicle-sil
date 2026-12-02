@@ -6,11 +6,13 @@
 
 #include "vehicle_sil/core/sim_time.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +43,30 @@ struct CanFaultRule
     SimTime from{};           ///< Inclusive start time T1 (>= SimTime{}).
     SimTime until{};          ///< Exclusive end time T2 (> from; active iff from <= t < until).
     bool preserve_tap = true; ///< Keep passive `vehicle_sil_can_tap_*` observers receiving unless `controller` names them explicitly.
+};
+
+/// Why a selective CAN fault rule ended.
+/// 0-match rules are indicated by `matched_controllers == 0` rather than a separate end reason.
+enum class CanFaultEndReason : std::uint8_t
+{
+    ScheduledEnd, ///< Simulation reached `rule.until`.
+    Cleared,      ///< Rule was explicitly cleared before `rule.until`.
+    RunEnded,     ///< Simulation stopped cleanly before `rule.until`.
+    Aborted,      ///< Simulation aborted before `rule.until`.
+};
+
+/// Per-rule execution telemetry for a configured CanFaultRule, in the order given in
+/// CanBusSimulatorOptions::faults.
+struct CanFaultRuleReport
+{
+    std::size_t index = 0;                  ///< Stable 0-based rule index/ID in CanBusSimulatorOptions::faults.
+    CanFaultRule rule;                      ///< Copy of the configured fault rule.
+    std::uint64_t tx_canceled = 0;          ///< Requests canceled while this rule's TX/Both cut was active.
+    std::uint64_t rx_suppressed = 0;        ///< Per-receiver RX deliveries suppressed while this rule's RX/Both cut overlapped.
+    std::uint64_t matched_controllers = 0;  ///< Number of discovered controllers matched by this rule (0 indicates 0-match).
+    std::optional<SimTime> effective_start; ///< First virtual-time boundary >= rule.from reached while matched (nullopt if never applied).
+    std::optional<SimTime> effective_end;   ///< Effective end virtual time clamped to rule.until (nullopt if never applied).
+    CanFaultEndReason end_reason = CanFaultEndReason::RunEnded;
 };
 
 /// Metadata resolved by SIL Kit for a simulated CAN controller.
@@ -171,6 +197,14 @@ public:
     /// controllers, and returns the total number of 0-match rules across all networks.
     std::size_t report_unmatched_faults();
 
+    /// Marks the simulation as aborted so incomplete fault rules report CanFaultEndReason::Aborted.
+    /// Called automatically if step() throws. Thread-safe.
+    void mark_aborted() noexcept;
+
+    /// Per-rule execution reports in the exact order of CanBusSimulatorOptions::faults.
+    /// May be called from any thread.
+    [[nodiscard]] std::vector<CanFaultRuleReport> fault_reports() const;
+
     /// The networks, in the order given.
     [[nodiscard]] std::vector<std::string> networks() const;
     /// Statistics of `network` (std::invalid_argument if it is not simulated).
@@ -182,6 +216,8 @@ public:
 
 private:
     std::vector<std::shared_ptr<Network>> networks_;
+    std::size_t fault_count_ = 0;
+    std::atomic<bool> aborted_{false};
 };
 
 } // namespace vehicle_sil::can

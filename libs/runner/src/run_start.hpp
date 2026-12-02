@@ -7,6 +7,7 @@
 
 #include "run_context.hpp"
 #include "run_control.hpp"
+#include "run_faults.hpp"
 #include "run_notes.hpp"
 #include "run_output.hpp"
 #include "run_participants.hpp"
@@ -118,7 +119,8 @@ class RunStart
 {
 public:
     RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-             RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants, RunOutcome& outcome);
+             RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
+             RunFaultSimulator& fault_sim, RunOutcome& outcome);
 
     /// The controller's start window (the controller's thread).
     void window(control_silkit::HubTransport& transport, SimulationController& controller, const StartWindow& window)
@@ -187,6 +189,7 @@ private:
     RunNotes& notes_;
     RunScenario& scenario_;
     RunParticipants& participants_;
+    RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's
     StartShared shared_;
     RunStartWindow window_;

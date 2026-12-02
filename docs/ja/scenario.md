@@ -126,6 +126,8 @@ steps:
     within_ms: 200
 ```
 
+`simulation.yaml` を書き換えずにネットワーク・participant・コントローラー・方向（`tx` / `rx` / `both`）単位で選択的に CAN 通信を遮断したいときは、シナリオファイルの最上位キー `faults` に直接記述します（`check`・`run`・`test` のいずれでも使えます）。
+
 ## ファイルの形式
 
 YAML です（`{` で始まれば JSON）。設定ファイルとは別のファイルにします。
@@ -148,6 +150,7 @@ YAML です（`{` で始まれば JSON）。設定ファイルとは別のファ
 | `cases` | いいえ | 名前付きの実行ケース（`<名前>: { params?, only? }`）です。ケースごとにパラメーターを上書きし、必要に応じて `only` を絞り込みます（[名前付きケース](#名前付きケースcases--case)）。 |
 | `inputs` | いいえ | 入力ごとの宣言（変数 → `{ dither: <波形> }`）です。シナリオの始めから、その入力に細かい揺れを重ねます（[細かい揺れを重ねる](#細かい揺れを重ねるdither)）。 |
 | `end_ms` | いいえ | シナリオが終わる仮想時刻（ミリ秒、`0` ～ `10^12`、省略可）。すべての手順が成功したとき、`end_ms` まで進んでから終了します。手順の静的な終了時刻より前にはできません。 |
+| `faults` | いいえ | CAN の選択的な通信障害ルール（`network`、`participant`、任意の `controller`、`direction`: `tx`/`rx`/`both`、`from_ms`、`until_ms`）。`simulation.yaml` を書き換えずにシナリオファイル単体で `check`・`run`・`test` に使えます。[CAN 選択通信障害注入](simulation-config.md#can-選択通信障害注入faults)を参照。 |
 | `steps` | はい | 手順の並び（1 つ以上）で、上から順に進みます。 |
 
 ### 手順のキー
@@ -379,6 +382,14 @@ ECU がサンプルを送信する頻度は、Agent の `sample_period` です�
 ### 対応表（`variables`）のある participant
 
 設定ファイルの participant に `variables`（対応表）があれば、シナリオに書く変数の名前と値は、対応の後のものです（[simulation-config.md](simulation-config.md#変数の名前と値を合わせるvariables)）。実行ファイルごとの名前や単位の違いは設定ファイルが吸収するので、シナリオは 1 つで済みます。一次式で変換した変数は実数になり、書いた値と読んだ値が丸めの分だけ違うことがあるので、`near` と `tolerance` で比べます。
+
+### Control Peer 切断時の stale 値ガード（`PeerDisconnected`）
+
+Control Peer が切断されたとき（`PeerInfo::connected == false`）、その participant の保持していた最後のサンプル値は、仮想時刻ステップ境界で同期配送される切断時刻 `t_disc` で無効化されます。同じ participant が再接続してより新しいサンプル（`t > t_disc`）を送るまで、その変数は未取得（`PeerDisconnected`）として扱われます。
+
+- `expect`、`wait_until`、`within_ms`、`hold_for_ms`、`ramp`/`wave` 併設の `expect`（左右どちらかの変数間比較を含む）は、`t_disc` より前の古い値で偽合格しません。失敗詳細には `participant '<name>' disconnected at <t> ms` を記録します。
+- 同様に、Control Server の `GetSnapshot` と `GetValues` も切断済み Peer（`PeerInfo::connected == false`）の古いキャッシュ値をライブ値として返しません。
+- **適用範囲**: このガードは **Control Peer の切断**（`PeerInfo::connected == false`）に適用されます。`ecu.connected: false` や CAN `faults` でバスからだけ切断されたライブ ECU は Control リンクを維持し続けて自身の変数を送信するため、ライブ ECU のバス断を検証するシナリオは、受信側 ECU の明示的なタイムアウト・途絶検出状態変数（例: `Dashboard.dashboard.engine_lost: true`）で検証してください。
 
 ## 書き込み
 
@@ -1425,6 +1436,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `scenario-variable-compare` | `expect` と `wait_until` での実行時の変数間比較（`{ variable: <participant>.<変数> }`） | 条件の中の `variable` は知らないキーまたは型のエラーです。 |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` による `--timeline` への失敗後受動テール記録 | `--record-after-fail-ms` は引数のエラー、`"record_after_fail_ms"` は知らないキーのエラーです。 |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario`、`scenario_start` / `scenario_result` イベント、および `result.scenarios[]` | `--allow-scenarios` は引数のエラー、`"allow_scenarios"` は知らないキーのエラー、`run_scenario` は知らないコマンドになります。 |
+| `faults` | `simulation.yaml`・シナリオ・要求ファイルの最上位 `faults`、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`timeline.json` の `faults[]`、および Events v4 の `"fault"` イベント | `faults` は知らないキーのエラーです。 |
 
 `features` の名前の全部は、[simulation-events.md](simulation-events.md) にあります。
 

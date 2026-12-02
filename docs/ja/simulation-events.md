@@ -45,6 +45,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `can_batch` | ライブ CAN フレーム（`record_can`）を記録したとき | `networks`、`frames` |
 | `can_dropped` | CAN フレームがキャプチャリング上限、時刻なし、または読む側の遅れで落ちたとき | `count`、`queue`、`stream`、`untimed` |
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
+| `fault` | CAN 選択通信障害ルールのある実行でルール別実績を通知するとき（実行ウィンドウ内、`result` より前） | `index`、`placement`、`network`、`participant`、`controller`（指定時）、`direction`、`requested_start_ms`、`requested_end_ms`、`effective_start_ms`、`effective_end_ms`、`end_reason`、`drop_counts`、`matched_controllers` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
 | `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時） |
 | `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー（`failure` を除く） |
@@ -125,6 +126,22 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `can_dropped` | `queue` | ランチャーの固定長キャプチャリング満杯で上書きされたネットワーク別フレーム数 |
 | `can_dropped` | `stream` | 読む側が遅いために `can_batch` から省かれたネットワーク別フレーム数 |
 | `can_dropped` | `untimed` | SIL Kit の `timestamp < 0` により除外されたネットワーク別フレーム数 |
+
+`fault`（Run に CAN 選択通信障害ルールが宣言されているとき、実行ウィンドウ内で `result` より前に決定論的な `index` 順でルールごとに 1 回出力）:
+
+| キー | 値 |
+|---|---|
+| `index` | Run の統合済み障害リストにおける 0 始まりのルール添字 |
+| `placement` | 障害が適用された位置（`"can_bus_simulator"`） |
+| `network`、`participant`、`controller` | 対象の CAN ネットワーク、participant、任意のコントローラー（`controller` 未指定時は省略） |
+| `direction` | `"tx"`、`"rx"`、または `"both"` |
+| `requested_start_ms`、`requested_end_ms` | 要求された半開障害区間（仮想ミリ秒。`requested_end_ms` は nullable） |
+| `effective_start_ms`、`effective_end_ms` | 実際に適用された仮想時刻ステップ境界（ms。未適用・未一致時は `null`） |
+| `end_reason` | `"scheduled_end"`、`"cleared"`、`"run_ended"`、または `"aborted"` |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` |
+| `matched_controllers` | 一致した SIL Kit CAN コントローラー数（未一致時は `0`） |
+
+各欄の詳細と Tap 配置の非対称性については [CAN 選択通信障害（`faults[]`）](timeline.md#can-選択通信障害faults) を参照してください。
 
 `finding` のキーは、`severity`、`code`、`file`、`line`、`participant`、`network`、`message`、`detail` です。
 
@@ -383,6 +400,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `--connect` のブリッジ（`bridge.<network>`）の `participant` | その `started` と `joined` は、ファイルのどの participant の `started` よりも前（[simulation-connect.md](simulation-connect.md) の「バスを外につなぐ」） |
 | participant の `log` | その participant の `started` より後 |
 | `outside` | そのネットワークのブリッジの `started` より後、`result` より前（[つないだネットワークの数（`outside`）](#つないだネットワークの数outside)） |
+| `fault` | 実行ウィンドウ内、`result` より前にルール `index` 順（Run に CAN 選択通信障害ルールがあるときだけ） |
 | `participant` の `joined` | SIL Kit のライフサイクルで参加する participant だけ |
 | `control_link` | 必須の participant の `joined` がそろった後、`phase` の `running` の前に、設定ファイルの順 |
 | `can_status` | `phase` の `running` の前に `"recording"` または `"no_can_networks"`、ライブ記録が終わったときに `phase` の `stopping` より前に `"ended"` |
@@ -761,7 +779,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "record-events",
     "record-can",
     "dynamic-scenarios",
-    "can-live"
+    "can-live",
+    "faults"
   ]
 }
 ```
@@ -843,6 +862,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `record-can` | `check` と `run` の `--record-can`、要求ファイル・`serve` インライン `intent` の `"record_can"`、および受動的な SIL Kit CAN オブザーバーによる `--timeline` の上限付き仮想時刻付き CAN フレーム（`can_frames[]` と `limits.can_*`） |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario` コマンド、`scenario_start` / `scenario_result` イベント、`scenario_step.scenario_id`、および `result.scenarios[]` |
 | `can-live` | `serve` と `serve --once` で `record_can` が `true` のときに `--timeline` と独立して出力するライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`） |
+| `faults` | CAN の選択的な通信障害ルール（`simulation.yaml`・シナリオ・要求ファイルの `faults`）、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`--timeline` の `faults[]`、および Events v4 の `"fault"` イベント |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -883,6 +903,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `record-can` | `--record-can`、要求ファイルと `serve` `intent` の `"record_can"`、`record_can` が `true` のときの `--scenario` なし `--timeline`、および `--timeline` の省略可能な `can_frames[]`・`limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped[]` |
 | `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`、標準入力 `run_scenario`（`scenario`、`yaml`、`case`、`params`、`cli_params`、`files_beside`）、イベント `scenario_start`・`scenario_result`、`scenario_step.scenario_id`、`result.scenarios[]`、理由コード `scenarios-not-allowed`・`scenario-busy`・`scenario-check-failed` |
 | `can-live` | `serve [--once]` で `record_can` が `true` のときのイベント `can_status`・`can_batch`・`can_dropped`（`timeline` の有無によらず出力）、上限付き `can_batch` ストリームドロップ集約、および `after_scenario: "pause"` 引き継ぎ後も継続するライブ CAN ストリーミング |
+| `faults` | `simulation.yaml`・シナリオ・要求ファイル／`serve` `intent` の最上位 `faults`、照合の指摘 `fault-*`、`--timeline` の省略可能な `faults[]`、および実行ウィンドウ内で `result` より前に出力する `"fault"` イベント |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 

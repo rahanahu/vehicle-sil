@@ -157,6 +157,7 @@ An implementation that keeps returning a past deadline after the step violates t
 - `token` (`std::uint64_t`) is opaque and scoped per channel; `0` is a normal valid token, never a sentinel.
 - Synchronous `RawSendStatus::QueueFull` (`send_capacity` reached in the step) and `RawSendStatus::InvalidFrame` are unaccepted: they increment `sends_rejected`, emit no `TransmitEvent`, and do not change `outstanding`. The caller may retry the same token immediately on a later step without double send or double completion.
 - Once `send()` returns `Ok` on a `TransmitCapabilities::Correlated` backend (`transmit_capabilities()` queries the bound port), the token remains in flight (`outstanding`) until it reaches a terminal outcome: delivered as `TransmitEvent::Kind::Completed` or `Failed`, accounted for by `EventOverflow` (`port_event_overflows`) or `transmit_event_overflows`, or observed remaining in `outstanding` after `close()` / shutdown. Reusing a token before its terminal outcome makes the two in-flight events indistinguishable to the caller.
+- Under `ecu.connected == false` or `CanBusSimulator` TX suppression (`CanTransmitStatus::Canceled`), `RawChannel` emits `TransmitEvent::Kind::Failed` only and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Embedded ECUs or integrated DLLs that hold a transmit mailbox until `TxConfirmation` (or retry indefinitely on failure) can therefore fill their sender-side buffer; use an `Rx`-only fault on the receiver when testing receiver timeout without stalling the sender.
 - On a `TransmitCapabilities::None` backend, `Accepted` port sends do not increment `outstanding` and do not synthesize `Completed` events.
 
 ### Timestamp semantics and intra-step ordering
@@ -633,6 +634,8 @@ The simulator warns only once per controller (it does not warn again, even if th
   - If a controller's metadata cannot be resolved, a warning is emitted and participant/controller fault rules cannot match it.
   - A rule matching 0 discovered controllers emits a `LogLevel::Warning` once at `now >= until` or when `report_unmatched_faults()` is called (including at shutdown in `vehicle_sil_can_bus_simulator`).
   - `CanBusSimulatorStatistics` exposes `fault_tx_canceled` and `fault_rx_suppressed` (also logged at shutdown); `CanBusSimulator::controllers(network)` returns the discovered `CanSimulatedControllerInfo` records.
+  - Per-rule telemetry: `CanBusSimulator::fault_reports()` returns `std::vector<CanFaultRuleReport>` in input rule index order (`index`, `rule`, `tx_canceled`, `rx_suppressed`, `matched_controllers`, `effective_start`, `effective_end`, `end_reason` in `CanFaultEndReason::{ScheduledEnd, Cleared, RunEnded, Aborted}`). `CanBusSimulator::mark_aborted()` records abnormal termination (set automatically if `step()` throws). Unmatched rules keep `matched_controllers == 0` and `effective_start` / `effective_end` unset without overloading `end_reason`.
+  - Standalone `--fault-report <path>` writes deterministic JSON (`{"faults": [...]}` with `index`, `placement: "can_bus_simulator"`, `network`, `participant`, optional `controller`, `direction`, `requested_start_ms`, `requested_end_ms`, `effective_start_ms`, `effective_end_ms`, `end_reason`: `"scheduled_end" | "cleared" | "run_ended" | "aborted"`, `drop_counts: {"tx_canceled", "rx_suppressed"}`, `matched_controllers`) on normal shutdown, `SIGINT`/`SIGTERM`, or step failure; write failure logs an error and exits with code 1.
 
 ### Configuration file and command line
 
@@ -666,7 +669,7 @@ vehicle_sil_can_bus_simulator [--name <participant>] [--connect-uri <uri>] [--lo
 - Relative paths inside the `-c` file are resolved from the current directory at run time.
 - For keys that the `-c` configuration does not set, the vehicle-sil defaults are added (the listen address, TCP on Windows, `Experimental.TimeSynchronization.DynamicSimulationStep: false`).
 - If `ParticipantName` differs from `--name`, `Middleware.RegistryUri` differs from `--connect-uri`, or `DynamicSimulationStep` is `true`, the simulator fails with a setup failure (exit code 3) before it connects, and says how to fix it (see "SIL Kit configuration defaults" in [core.md](core.md#sil-kit-configuration-defaults)).
-- Settings specific to this executable (`--default-bitrate`, `--transmit-queue`, `--start-timeout-ms`, `--fault`) go on the command line, not in the configuration file, so that Vector's simulator can read the same file. Malformed `--fault` syntax (or `until_ms <= from_ms`) fails with a usage error (exit code 4); an unknown network fails with a setup failure (exit code 3).
+- Settings specific to this executable (`--default-bitrate`, `--transmit-queue`, `--start-timeout-ms`, `--fault`, `--fault-report`) go on the command line, not in the configuration file, so that Vector's simulator can read the same file. Malformed `--fault` syntax (or `until_ms <= from_ms`) or an empty `--fault-report` path fails with a usage error (exit code 4); an unknown network fails with a setup failure (exit code 3).
 
 #### Exit codes
 

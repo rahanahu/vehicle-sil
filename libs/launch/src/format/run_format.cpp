@@ -725,6 +725,42 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
         }
         w.end_array();
     }
+    if (report.run && !report.run->faults.empty())
+    {
+        w.begin_array("faults");
+        for (const runner::FaultRun& f : report.run->faults)
+        {
+            w.begin_object();
+            w.unsigned_integer("index", f.index);
+            w.string("placement", f.placement);
+            w.string("network", f.network);
+            w.string("participant", f.participant);
+            if (f.controller && !f.controller->empty())
+            {
+                w.string("controller", *f.controller);
+            }
+            w.string("direction", config::to_string(f.direction));
+            w.integer("requested_start_ms", f.requested_start_ms);
+            if (f.requested_end_ms)
+            {
+                w.integer("requested_end_ms", *f.requested_end_ms);
+            }
+            else
+            {
+                w.null("requested_end_ms");
+            }
+            w.real("effective_start_ms", f.effective_start_ms);
+            w.real("effective_end_ms", f.effective_end_ms);
+            w.string("end_reason", runner::fault_end_reason_name(f.end_reason));
+            w.begin_object("drop_counts");
+            w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled);
+            w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed);
+            w.end_object();
+            w.unsigned_integer("matched_controllers", f.matched_controllers);
+            w.end_object();
+        }
+        w.end_array();
+    }
     if (report.run && !report.run->scenario.timeline.empty())
     {
         w.string("timeline", report.run->scenario.timeline);

@@ -1846,3 +1846,131 @@ TEST_CASE(control_hub_resolves_enum_item_names_and_validates_item_writes)
         CHECK_EQ(gear2, 7);
     }
 }
+
+TEST_CASE(control_hub_disconnect_tap_and_latest_of_stale_guard)
+{
+    Hub hub;
+    std::vector<std::string> disconnects;
+    hub.set_disconnect_tap([&](const std::string& participant, const std::string& incarnation) {
+        disconnects.push_back(participant + "/" + incarnation);
+    });
+
+    FakePeer engine("Engine", "e1", hub);
+    FakePeer body("Body", "b1", hub);
+    engine.connect();
+    body.connect();
+    engine.step(at(10ms));
+    body.step(at(10ms));
+
+    // While connected, latest_of returns live snapshots with connected=true.
+    {
+        const auto all = hub.latest_of({});
+        CHECK_EQ(all.size(), std::size_t{2});
+        CHECK(all[0].participant == "Body" && all[0].connected && all[0].snapshot != nullptr);
+        CHECK(all[1].participant == "Engine" && all[1].connected && all[1].snapshot != nullptr);
+    }
+
+    // Replacing an active connection (same incarnation) without disconnecting does NOT fire the
+    // disconnect tap when the old connection later reports agent_disconnected(), AND clears live
+    // sample status + unread subscriber values until a fresh sample arrives on the new connection.
+    const auto active_sub = hub.subscribe();
+    static_cast<void>(active_sub->poll(0, 0ms)); // drain initial state
+    engine.step(at(12ms));                       // buffer an unread ValuesUpdate on active_sub
+    const auto first_conn = engine.connection;
+    engine.connect();
+    hub.agent_disconnected(first_conn);
+    CHECK(disconnects.empty());
+    CHECK(hub.latest_of({"Engine"}).at(0).connected);
+    CHECK(hub.latest_of({"Engine"}).at(0).snapshot == nullptr);
+    for (const auto& u : active_sub->poll(0, 0ms))
+    {
+        if (const auto* v = std::get_if<ValuesUpdate>(&u))
+        {
+            CHECK(v->peer != "Engine");
+        }
+    }
+    engine.step(at(15ms));
+    CHECK(hub.latest_of({"Engine"}).at(0).snapshot != nullptr);
+    CHECK(hub.latest_of({"Engine"}).at(0).snapshot->time == at(15ms));
+
+    // Existing subscriber with an unread ValuesUpdate must NOT receive that stale ValuesUpdate
+    // after PeerUpdate(connected=false) when the peer disconnects.
+    const auto second_conn = engine.connection;
+    hub.agent_disconnected(second_conn);
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1"}));
+    {
+        bool saw_disconnected_peer = false;
+        for (const auto& u : active_sub->poll(0, 0ms))
+        {
+            if (const auto* p = std::get_if<PeerUpdate>(&u); p != nullptr && p->peer.participant == "Engine")
+            {
+                CHECK(!p->peer.connected);
+                saw_disconnected_peer = true;
+            }
+            if (const auto* v = std::get_if<ValuesUpdate>(&u))
+            {
+                CHECK(v->peer != "Engine");
+            }
+        }
+        CHECK(saw_disconnected_peer);
+    }
+    hub.agent_disconnected(second_conn); // duplicate disconnect: no second notification
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1"}));
+    {
+        const auto all = hub.latest_of({});
+        CHECK_EQ(all.size(), std::size_t{2});
+        CHECK(all[0].participant == "Body" && all[0].connected && all[0].snapshot != nullptr);
+        CHECK(all[1].participant == "Engine" && !all[1].connected && all[1].snapshot == nullptr);
+        const auto named = hub.latest_of({"Engine"});
+        CHECK_EQ(named.size(), std::size_t{1});
+        CHECK(!named[0].connected && named[0].incarnation == "e1" && named[0].snapshot == nullptr);
+        CHECK(hub.latest("Engine") != nullptr); // post-run direct inspection still sees last sample
+        // A new subscription joining after disconnect does not receive stale values for Engine.
+        const auto sub = hub.subscribe();
+        for (const auto& u : sub->poll(0, 0ms))
+        {
+            if (const auto* v = std::get_if<ValuesUpdate>(&u))
+            {
+                CHECK(v->peer != "Engine");
+            }
+        }
+    }
+
+    // Same-incarnation reconnect does not expose stale pre-disconnect snapshot before a fresh sample.
+    engine.connect();
+    {
+        const auto named = hub.latest_of({"Engine"});
+        CHECK(named[0].connected && named[0].snapshot == nullptr);
+    }
+    engine.step(at(20ms));
+    {
+        const auto named = hub.latest_of({"Engine"});
+        CHECK(named[0].connected && named[0].snapshot != nullptr && named[0].snapshot->time == at(20ms));
+    }
+
+    // Direct incarnation replacement (connected "e1" replaced by "e2" before old connection reports
+    // agent_disconnected, as HubTransport::on_hello does) fires disconnect_tap once for "e1".
+    const auto replaced_e1_conn = engine.connection;
+    FakePeer engine_v2("Engine", "e2", hub);
+    engine_v2.connect();
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+    hub.agent_disconnected(replaced_e1_conn); // already replaced: must not fire again
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
+    CHECK(hub.latest_of({"Engine"}).at(0).connected);
+    CHECK(hub.latest_of({"Engine"}).at(0).snapshot == nullptr);
+
+    // agent_ended() fires the disconnect tap once on true -> false; replacing an already
+    // disconnected incarnation with a new incarnation does not fire a second disconnect.
+    hub.agent_ended(body.connection, "participant left");
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1", "Body/b1"}));
+    hub.agent_ended(body.connection, "again");
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1", "Body/b1"}));
+    FakePeer body_v2("Body", "b2", hub);
+    body_v2.connect();
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1", "Body/b1"}));
+
+    // Clearing the tap stops further notifications.
+    hub.set_disconnect_tap({});
+    hub.agent_disconnected(engine_v2.connection);
+    CHECK((disconnects == std::vector<std::string>{"Engine/e1", "Engine/e1", "Body/b1"}));
+}

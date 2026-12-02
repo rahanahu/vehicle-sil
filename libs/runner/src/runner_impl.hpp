@@ -11,6 +11,7 @@
 #include "run_connection.hpp"
 #include "run_context.hpp"
 #include "run_control.hpp"
+#include "run_faults.hpp"
 #include "run_notes.hpp"
 #include "run_output.hpp"
 #include "run_participants.hpp"
@@ -100,9 +101,10 @@ private:
     std::ofstream timeline_file_; ///< run --timeline: open from open_timeline() to write_timeline(); the main thread's
     static constexpr std::chrono::milliseconds kCloseMargin{5000};
     std::chrono::milliseconds close_limit_{0}; ///< close_connection(): how long the SIL Kit objects may take to go
-    // Last, so that it goes first: a Process ends its reader thread, which uses the output (out_),
+    // Last, so that they go first: a Process ends its reader thread, which uses the output (out_),
     // also when run() leaves with an exception.
     RunParticipants participants_;
+    RunFaultSimulator fault_sim_;
 };
 
 } // namespace vehicle_sil::runner::detail

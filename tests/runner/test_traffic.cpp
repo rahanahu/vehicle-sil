@@ -768,3 +768,83 @@ TEST_CASE(run_samples_dynamic_history_seeds_handles_incarnation_change_and_isola
 
     static_cast<void>(samples.finish(50));
 }
+
+TEST_CASE(run_samples_stamps_disconnects_with_virtual_time_and_clears_stale_history)
+{
+    control::Hub hub;
+    TrafficPlan plan;
+    RunSamples samples({"A", "B"}, plan, /*keep_history=*/true);
+    SimTime now = at(10ms);
+    samples.tap(hub, 10ms, [&now] { return now; });
+
+    FakeAgent a(hub, "A", "a1");
+    FakeAgent b(hub, "B", "b1");
+    FakeAgent outsider(hub, "C", "c1");
+
+    a.step(10ms, 1, 0);
+    b.step(10ms, 0, 1);
+
+    // Scenario watches A ("a1") and B ("b1").
+    samples.scenario_begins({"a1", "b1"});
+
+    // Disconnects are stamped with controller virtual time `now_()`, not wall-clock time.
+    now = at(30ms);
+    hub.agent_disconnected(outsider.connection); // unknown to RunSamples: ignored
+    hub.agent_disconnected(a.connection);
+    now = at(40ms);
+    hub.agent_ended(b.connection, "left");
+
+    const auto events = samples.take_disconnects();
+    CHECK_EQ(events.size(), std::size_t{2});
+    CHECK(events[0].participant == 0 && events[0].at == at(30ms));
+    CHECK(events[1].participant == 1 && events[1].at == at(40ms));
+    CHECK(samples.take_disconnects().empty());
+
+    // A restart of A under a different incarnation ("a2") disconnecting does not emit a disconnect
+    // for the scenario bound to "a1".
+    FakeAgent a2(hub, "A", "a2");
+    now = at(50ms);
+    hub.agent_disconnected(a2.connection);
+    CHECK(samples.take_disconnects().empty());
+
+    // Direct incarnation replacement of a connected scenario peer (as HubTransport::on_hello does
+    // before agent_disconnected(old)) emits a virtual-time disconnect event for the dead incarnation.
+    FakeAgent a_live(hub, "A", "a_live");
+    now = at(52ms);
+    a_live.step(52ms, 3, 0);
+    samples.scenario_begins({"a_live", ""});
+    now = at(55ms);
+    FakeAgent a_restarted(hub, "A", "a_restarted"); // replaces connected "a_live" without prior disconnect
+    hub.agent_disconnected(a_live.connection);      // old link reports disconnect after replacement
+    {
+        const auto replaced_events = samples.take_disconnects();
+        CHECK_EQ(replaced_events.size(), std::size_t{1});
+        CHECK(replaced_events[0].participant == 0 && replaced_events[0].at == at(55ms));
+    }
+    hub.agent_disconnected(a_restarted.connection);
+    CHECK(samples.take_disconnects().empty());
+
+    // Disconnecting clears keep_history_ seeds so dynamic_scenario_begins() never seeds stale values.
+    FakeAgent a3(hub, "A", "a3");
+    now = at(60ms);
+    a3.step(60ms, 5, 0);
+    now = at(70ms);
+    hub.agent_disconnected(a3.connection);
+    const auto seeds_after_disc = samples.dynamic_scenario_begins({"a3", ""}, at(80ms));
+    CHECK_EQ(seeds_after_disc.size(), std::size_t{2});
+    CHECK(!seeds_after_disc[0]);
+
+    // scenario_ends() clears unread disconnect events, and untap() removes the hub disconnect tap.
+    FakeAgent b2(hub, "B", "b2");
+    samples.scenario_begins({"", "b2"});
+    now = at(90ms);
+    hub.agent_disconnected(b2.connection);
+    samples.scenario_ends();
+    CHECK(samples.take_disconnects().empty());
+
+    samples.untap();
+    FakeAgent b3(hub, "B", "b3");
+    samples.scenario_begins({"", "b3"});
+    hub.agent_disconnected(b3.connection);
+    CHECK(samples.take_disconnects().empty());
+}

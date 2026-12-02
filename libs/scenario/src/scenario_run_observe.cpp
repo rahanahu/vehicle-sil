@@ -25,9 +25,30 @@ struct TakenSample
     std::shared_ptr<const control::Snapshot> sample;
 };
 
+struct TakenEvent
+{
+    SimTime time;
+    bool is_disconnect = false; ///< samples at time `t` are applied before disconnects at time `t`
+    std::size_t participant = 0;
+    std::shared_ptr<const control::Snapshot> sample{};
+};
+
 bool taken_before(const TakenSample& a, const TakenSample& b) noexcept
 {
     return a.time != b.time ? a.time < b.time : a.participant < b.participant;
+}
+
+bool taken_event_before(const TakenEvent& a, const TakenEvent& b) noexcept
+{
+    if (a.time != b.time)
+    {
+        return a.time < b.time;
+    }
+    if (a.is_disconnect != b.is_disconnect)
+    {
+        return !a.is_disconnect && b.is_disconnect;
+    }
+    return a.participant < b.participant;
 }
 
 std::optional<control::Value> finite_value(const std::optional<control::Value>& val) noexcept
@@ -98,7 +119,8 @@ void ScenarioEngine::close(Watch& watch, SimTime t)
     {
         // A variable whose ECU sent no sample in the time was not looked at: that is no pass.
         const auto seen_in_window = [&](std::size_t v) {
-            return variables_[v].value.has_value() && variables_[v].value_time && *variables_[v].value_time >= watch.from;
+            return !variables_[v].disconnected_at && variables_[v].value.has_value() && variables_[v].value_time &&
+                   *variables_[v].value_time >= watch.from;
         };
         std::vector<std::size_t> unseenVars;
         const auto note_unseen = [&](std::size_t v) {
@@ -200,27 +222,37 @@ void ScenarioEngine::close(Watch& watch, SimTime t)
 
 void ScenarioEngine::observe(SimTime p, bool final_boundary)
 {
-    // The samples of steps before p, by time; within one time in the order of the participants.
-    std::vector<TakenSample> batch;
+    // The samples and peer disconnects before p, by time; at one time samples precede disconnects,
+    // and within each kind entries follow the order of Scenario::participants.
+    std::vector<TakenEvent> batch;
     for (std::size_t i = 0; i < samples_.size(); ++i)
     {
         if (i >= participants_read_.size() || !participants_read_[i])
         {
+            while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
+            {
+                disconnects_[i].pop_front();
+            }
             continue;
         }
         while (!samples_[i].empty() && samples_[i].front()->time < p)
         {
-            batch.push_back(TakenSample{samples_[i].front()->time, i, std::move(samples_[i].front())});
+            batch.push_back(TakenEvent{samples_[i].front()->time, false, i, std::move(samples_[i].front())});
             samples_[i].pop_front();
         }
+        while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
+        {
+            batch.push_back(TakenEvent{disconnects_[i].front(), true, i, {}});
+            disconnects_[i].pop_front();
+        }
     }
-    std::stable_sort(batch.begin(), batch.end(), taken_before);
+    std::stable_sort(batch.begin(), batch.end(), taken_event_before);
     const auto decided = [this](const Watch& w) { return w.step >= run_.steps.size(); };
     std::size_t next = 0;
     while (phase_ == Phase::Running)
     {
         watches_.erase(std::remove_if(watches_.begin(), watches_.end(), decided), watches_.end());
-        // The next moment a watch begins or ends, if the samples up to it are all there.
+        // The next moment a watch begins or ends, if the events up to it are all there.
         std::optional<SimTime> boundary;
         for (const Watch& w : watches_)
         {
@@ -230,17 +262,35 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                 boundary = at;
             }
         }
-        const bool haveSample = next < batch.size();
-        if (!haveSample && !boundary)
+        const bool haveEvent = next < batch.size();
+        if (!haveEvent && !boundary)
         {
             break;
         }
-        if (haveSample && (!boundary || batch[next].time <= *boundary))
+        if (haveEvent && (!boundary || batch[next].time <= *boundary))
         {
             const SimTime t = batch[next].time;
             for (; next < batch.size() && batch[next].time == t; ++next)
             {
-                const TakenSample& taken = batch[next];
+                const TakenEvent& taken = batch[next];
+                if (taken.is_disconnect)
+                {
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant == taken.participant &&
+                            (!variable.value_time || *variable.value_time <= t))
+                        {
+                            variable.value.reset();
+                            variable.value_time.reset();
+                            if (!variable.disconnected_at || t > *variable.disconnected_at)
+                            {
+                                variable.disconnected_at = t;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 last_seen_ = t;
                 for (std::size_t v = 0; v < variables_.size(); ++v)
                 {
@@ -248,11 +298,15 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     if (scenario_.variables[v].participant == taken.participant && variable.index &&
                         *variable.index < taken.sample->values.size())
                     {
-                        variable.value = taken.sample->values[*variable.index];
-                        variable.value_time = t;
+                        if (!variable.disconnected_at || t > *variable.disconnected_at)
+                        {
+                            variable.disconnected_at.reset();
+                            variable.value = taken.sample->values[*variable.index];
+                            variable.value_time = t;
+                        }
                         if (record_ != nullptr)
                         {
-                            record_->sampled(v, t, *variable.value);
+                            record_->sampled(v, t, taken.sample->values[*variable.index]);
                         }
                     }
                 }
@@ -322,8 +376,11 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         // in chronological order so observe_tail() drains them without loss.
         for (std::size_t idx = batch.size(); idx > next; --idx)
         {
-            TakenSample& item = batch[idx - 1];
-            samples_[item.participant].push_front(std::move(item.sample));
+            TakenEvent& item = batch[idx - 1];
+            if (!item.is_disconnect)
+            {
+                samples_[item.participant].push_front(std::move(item.sample));
+            }
         }
     }
     else if (phase_ == Phase::Over && record_ != nullptr && !record_closed_)
@@ -331,7 +388,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         // Taken out of samples_ above and not looked at: for the record, as finish() does.
         for (; next < batch.size(); ++next)
         {
-            left_.emplace_back(batch[next].participant, std::move(batch[next].sample));
+            if (!batch[next].is_disconnect)
+            {
+                left_.emplace_back(batch[next].participant, std::move(batch[next].sample));
+            }
         }
     }
 }

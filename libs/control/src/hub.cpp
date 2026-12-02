@@ -480,48 +480,59 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
+        const bool was_connected = entry.info.connected;
         drop_outbox(entry, "the peer restarted before the command was sent");
         settle_open(hello.participant, entry.info.incarnation, TargetStatus::Unknown, TargetStatus::Unknown,
                     "the peer restarted");
         entry.latest.reset();
+        entry.has_live_sample = false;
         for_subscribers(hello.participant, [&](Subscription& s) { s.drop_values(hello.participant); });
-    }
-    else if (!inserted && hello.open_seqs)
-    {
-        // The same process again: what it no longer holds will not report a result.
-        const auto& open = *hello.open_seqs;
-        for (auto& [seq, op] : operations_)
+        if (was_connected && disconnect_tap_)
         {
-            if (op.finished)
+            disconnect_tap_(entry.info.participant, entry.info.incarnation);
+        }
+    }
+    else if (!inserted)
+    {
+        entry.has_live_sample = false;
+        for_subscribers(hello.participant, [&](Subscription& s) { s.drop_values(hello.participant); });
+        if (hello.open_seqs)
+        {
+            // The same process again: what it no longer holds will not report a result.
+            const auto& open = *hello.open_seqs;
+            for (auto& [seq, op] : operations_)
             {
-                continue;
-            }
-            bool changed = false;
-            for (auto& t : op.targets)
-            {
-                if (t.result.peer != hello.participant || t.incarnation != hello.incarnation || is_final(t.result.status)
-                    || t.handed_to == 0)
+                if (op.finished)
                 {
                     continue;
                 }
-                if (!std::binary_search(open.begin(), open.end(), seq))
+                bool changed = false;
+                for (auto& t : op.targets)
                 {
-                    t.result.status = TargetStatus::Unknown;
-                    t.result.reason = "the agent no longer holds it after the reconnect";
+                    if (t.result.peer != hello.participant || t.incarnation != hello.incarnation || is_final(t.result.status)
+                        || t.handed_to == 0)
+                    {
+                        continue;
+                    }
+                    if (!std::binary_search(open.begin(), open.end(), seq))
+                    {
+                        t.result.status = TargetStatus::Unknown;
+                        t.result.reason = "the agent no longer holds it after the reconnect";
+                    }
+                    else
+                    {
+                        // The agent holds it: queued, and now on the new connection (the end of the
+                        // old one does not touch it).
+                        t.result.status = TargetStatus::Queued;
+                        t.result.reason.clear();
+                        t.handed_to = id;
+                    }
+                    changed = true;
                 }
-                else
+                if (changed)
                 {
-                    // The agent holds it: queued, and now on the new connection (the end of the
-                    // old one does not touch it).
-                    t.result.status = TargetStatus::Queued;
-                    t.result.reason.clear();
-                    t.handed_to = id;
+                    target_changed(op);
                 }
-                changed = true;
-            }
-            if (changed)
-            {
-                target_changed(op);
             }
         }
     }
@@ -619,13 +630,20 @@ void Hub::agent_disconnected(ConnectionId id)
     if (it != peers_.end() && it->second.connection == id)
     {
         auto& entry = it->second;
+        const bool was_connected = entry.info.connected;
         entry.info.connected = false;
+        entry.has_live_sample = false;
         entry.connection = 0;
         old_link = std::move(entry.link);
         drop_outbox(entry, "the link was lost before the command was sent");
         settle_open(conn.participant, conn.incarnation, TargetStatus::Queued, TargetStatus::Disconnected,
                     "the link was lost; the agent may still report the result");
+        for_subscribers(conn.participant, [&](Subscription& s) { s.drop_values(conn.participant); });
         announce_peer(entry);
+        if (was_connected && disconnect_tap_)
+        {
+            disconnect_tap_(entry.info.participant, entry.info.incarnation);
+        }
     }
     forget_finished();
     lock.unlock();
@@ -789,6 +807,7 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
         entry.mapped->to_seen(snapshot); // before anyone sees it: every reader shares this one sample
     }
     entry.latest = std::make_shared<const Snapshot>(std::move(snapshot));
+    entry.has_live_sample = true;
     if (values_tap_)
     {
         values_tap_(entry.info.participant, entry.info.incarnation, entry.latest);
@@ -838,6 +857,12 @@ void Hub::set_events_tap(EventsTap tap)
 {
     const std::lock_guard lock(mutex_);
     events_tap_ = std::move(tap);
+}
+
+void Hub::set_disconnect_tap(DisconnectTap tap)
+{
+    const std::lock_guard lock(mutex_);
+    disconnect_tap_ = std::move(tap);
 }
 
 void Hub::agent_events(ConnectionId id, const std::vector<Event>& events, std::uint64_t agent_dropped)
@@ -905,7 +930,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
         out.reserve(peers_.size());
         for (const auto& [name, entry] : peers_)
         {
-            out.push_back(LatestValues{name, entry.info.incarnation, entry.latest, entry.info.virtual_time});
+            const auto live = entry.info.connected && entry.has_live_sample ? entry.latest : nullptr;
+            out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected});
         }
         return out;
     }
@@ -915,7 +941,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers) 
         if (it != peers_.end())
         {
             values.incarnation = it->second.info.incarnation;
-            values.snapshot = it->second.latest;
+            values.connected = it->second.info.connected;
+            values.snapshot = it->second.info.connected && it->second.has_live_sample ? it->second.latest : nullptr;
             values.virtual_time = it->second.info.virtual_time;
         }
     }
@@ -1284,7 +1311,7 @@ std::shared_ptr<Subscription> Hub::subscribe(SubscriptionOptions options)
         if (sub->wants(name))
         {
             sub->put_peer(entry.info);
-            if (sub->options_.values && entry.latest)
+            if (sub->options_.values && entry.info.connected && entry.has_live_sample && entry.latest)
             {
                 sub->put_values(name, entry.info.incarnation, entry.latest);
             }
