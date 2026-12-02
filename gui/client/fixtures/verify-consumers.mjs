@@ -145,7 +145,7 @@ function findTarball(explicit) {
   return join(distDir, matches.at(-1));
 }
 
-function runCmd(cmd, args, cwd, label, { expectFail = false, expectErrors = [] } = {}) {
+function runCmd(cmd, args, cwd, label, opts = {}) {
   try {
     const out = execFileSync(cmd, args, {
       cwd,
@@ -153,22 +153,11 @@ function runCmd(cmd, args, cwd, label, { expectFail = false, expectErrors = [] }
       stdio: 'pipe',
       shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd),
     });
-    if (expectFail) {
-      fail(`${label}: expected type-check failure, but exited 0\n${out}`);
-    }
-    return out;
+    return checkCmdResult(true, out, label, opts);
   } catch (error) {
+    if (error instanceof ConsumerFailure) throw error;
     const output = `${error.stdout ?? ''}${error.stderr ?? ''}`.trim();
-    if (expectFail) {
-      if (!output) fail(`${label}: exited non-zero without diagnostic output`);
-      for (const pattern of expectErrors) {
-        if (!pattern.test(output)) {
-          fail(`${label}: expected diagnostic matching ${pattern}, got:\n${output}`);
-        }
-      }
-      return output;
-    }
-    fail(`${label}:\n${output}`);
+    return checkCmdResult(false, output, label, opts);
   }
 }
 
@@ -294,7 +283,9 @@ async function svelte5Plugin(svelteFixtureDir, esbuild) {
   const requireSvelte = createRequire(join(svelteFixtureDir, 'package.json'));
   const compilerMod = await import(pathToFileURL(requireSvelte.resolve('svelte/compiler')).href);
   const compile = compilerMod.compile ?? compilerMod.default?.compile;
-  if (typeof compile !== 'function') fail('could not load svelte/compiler compile()');
+  if (typeof compile !== 'function') {
+    throw new ConsumerFailure('could not load svelte/compiler compile()');
+  }
   return {
     name: 'svelte5',
     setup(build) {
@@ -777,341 +768,356 @@ function fmtSec(ms) {
 }
 
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const tgz = findTarball(opts.tgz);
-  const tsc = fromWeb.resolve('typescript/bin/tsc');
-  const ngcPkgPath = fromWeb.resolve('@angular/compiler-cli/package.json');
-  const ngcPkg = JSON.parse(readFileSync(ngcPkgPath, 'utf8'));
-  const ngc = resolve(dirname(ngcPkgPath), ngcPkg.bin.ngc);
-  const esbuild = fromWeb('esbuild');
-
-  // Ensure isolated framework fixture toolsets are installed (never touching gui/web/node_modules).
-  for (const [name, relDir] of [
-    ['react18', join('react', 'v18')],
-    ['react19', join('react', 'v19')],
-    ['vue', 'vue'],
-    ['svelte', 'svelte'],
-  ]) {
-    ensureFixtureInstalled(join(FIXTURES, relDir), name, opts.install);
-  }
-
-  const stageRoot = mkdtempSync(join(tmpdir(), 'vsil-consumers-'));
-  const phaseTimings = [];
   try {
-    // 1. Vanilla TS stage: install the real .tgz via npm with zero framework packages anywhere in its parent tree.
-    const tInstall = performance.now();
-    const vanillaStage = join(stageRoot, 'vanilla');
-    copyFixtureSources(join(FIXTURES, 'vanilla'), vanillaStage);
-    runNpm(
-      ['install', '--offline', '--no-audit', '--no-fund', '--no-package-lock', tgz],
-      vanillaStage,
-      'npm install real .tgz (vanilla)',
-    );
-    const unpackedPkg = join(vanillaStage, 'node_modules', ...PKG_NAME.split('/'));
-    if (!existsSync(join(unpackedPkg, 'package.json'))) {
-      throw new ConsumerFailure(
-        'tarball installation did not populate node_modules/@vehicle-sil/gui-client',
-      );
-    }
-    const installMs = performance.now() - tInstall;
+    const opts = parseArgs(process.argv.slice(2));
+    const tgz = findTarball(opts.tgz);
+    const tsc = fromWeb.resolve('typescript/bin/tsc');
+    const ngcPkgPath = fromWeb.resolve('@angular/compiler-cli/package.json');
+    const ngcPkg = JSON.parse(readFileSync(ngcPkgPath, 'utf8'));
+    const ngc = resolve(dirname(ngcPkgPath), ngcPkg.bin.ngc);
+    const esbuild = fromWeb('esbuild');
 
-    // 2. Angular stage (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.
-    const angularStage = join(stageRoot, 'angular');
-    copyFixtureSources(join(FIXTURES, 'angular'), angularStage, null);
-    linkNodeModules(
-      join(WEB, 'node_modules'),
-      join(angularStage, 'node_modules'),
-      new Set([
-        '@angular',
-        '@angular/core',
-        '@angular/common',
-        '@angular/compiler',
-        '@angular/compiler-cli',
-        '@angular/platform-browser',
-        'rxjs',
-        'tslib',
-        'typescript',
-      ]),
-    );
-    installTarballIntoStage(angularStage, unpackedPkg);
-
-    // 3. React 18 & React 19 stages.
-    const react18Stage = join(stageRoot, 'react18');
-    copyFixtureSources(join(FIXTURES, 'react', 'v18'), react18Stage, null);
-    linkNodeModules(
-      join(FIXTURES, 'react', 'v18', 'node_modules'),
-      join(react18Stage, 'node_modules'),
-    );
-    installTarballIntoStage(react18Stage, unpackedPkg);
-
-    const react19Stage = join(stageRoot, 'react19');
-    copyFixtureSources(join(FIXTURES, 'react', 'v19'), react19Stage);
-    linkNodeModules(
-      join(FIXTURES, 'react', 'v19', 'node_modules'),
-      join(react19Stage, 'node_modules'),
-    );
-    installTarballIntoStage(react19Stage, unpackedPkg);
-
-    // 4. Vue 3 stage.
-    const vueStage = join(stageRoot, 'vue');
-    const vueFixtureDir = join(FIXTURES, 'vue');
-    copyFixtureSources(vueFixtureDir, vueStage);
-    linkNodeModules(join(vueFixtureDir, 'node_modules'), join(vueStage, 'node_modules'));
-    installTarballIntoStage(vueStage, unpackedPkg);
-    const vueTsc = join(vueFixtureDir, 'node_modules', 'vue-tsc', 'bin', 'vue-tsc.js');
-
-    // 5. Svelte 5 stage.
-    const svelteStage = join(stageRoot, 'svelte');
-    const svelteFixtureDir = join(FIXTURES, 'svelte');
-    copyFixtureSources(svelteFixtureDir, svelteStage, join('src', 'runtime'));
-    linkNodeModules(join(svelteFixtureDir, 'node_modules'), join(svelteStage, 'node_modules'));
-    installTarballIntoStage(svelteStage, unpackedPkg);
-    const svelteCheck = join(
-      svelteFixtureDir,
-      'node_modules',
-      'svelte-check',
-      'bin',
-      'svelte-check',
-    );
-
-    // Run all 10 isolated consumer type-checks in a bounded pool (longest-first to minimize tail latency).
-    const groupTimings = new Map([
-      ['vanilla', { totalMs: installMs }],
-      ['angular', { totalMs: 0 }],
-      ['react', { totalMs: 0 }],
-      ['vue', { totalMs: 0 }],
-      ['svelte', { totalMs: 0 }],
-    ]);
-    const checkSpecs = [
-      {
-        group: 'vue',
-        run: () =>
-          runNodeAsync(
-            vueTsc,
-            ['-p', join(vueStage, 'tsconfig.json'), '--noEmit'],
-            vueStage,
-            'vue 3 (positive)',
-          ),
-      },
-      {
-        group: 'vue',
-        run: () =>
-          runNodeAsync(
-            vueTsc,
-            ['-p', join(vueStage, 'tsconfig.negative.json'), '--noEmit'],
-            vueStage,
-            'vue 3 (negative)',
-            {
-              expectFail: true,
-              expectErrors: [
-                /Type 'number' is not assignable to type 'boolean/,
-                /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
-                /Type 'number' is not assignable to type '.*?"en"/,
-                /Argument of type 'number' is not assignable to parameter of type 'string'/,
-                /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
-                /Type '"neon"' is not assignable to type/,
-                /Argument of type 'string' is not assignable to parameter of type 'number'/,
-              ],
-            },
-          ),
-      },
-      {
-        group: 'angular',
-        run: () =>
-          runNodeAsync(
-            ngc,
-            ['-p', join(angularStage, 'tsconfig.json')],
-            angularStage,
-            'angular (positive)',
-          ),
-      },
-      {
-        group: 'angular',
-        run: () =>
-          runNodeAsync(
-            ngc,
-            ['-p', join(angularStage, 'tsconfig.negative.json')],
-            angularStage,
-            'angular (negative)',
-            {
-              expectFail: true,
-              expectErrors: [
-                /Argument of type 'string' is not assignable to parameter of type 'Event'/,
-                /Argument of type 'number' is not assignable to parameter of type 'Event'/,
-              ],
-            },
-          ),
-      },
-      {
-        group: 'svelte',
-        run: () =>
-          runNodeAsync(
-            svelteCheck,
-            [
-              '--workspace',
-              join(svelteStage, 'src', 'positive'),
-              '--tsconfig',
-              '../../tsconfig.json',
-            ],
-            svelteStage,
-            'svelte 5 (positive)',
-          ),
-      },
-      {
-        group: 'svelte',
-        run: () =>
-          runNodeAsync(
-            svelteCheck,
-            [
-              '--workspace',
-              join(svelteStage, 'src', 'negative'),
-              '--tsconfig',
-              '../../tsconfig.negative.json',
-            ],
-            svelteStage,
-            'svelte 5 (negative)',
-            {
-              expectFail: true,
-              expectErrors: [
-                /Type 'number' is not assignable to type 'boolean/,
-                /Type 'false' is not assignable to type/,
-                /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
-                /Type 'number' is not assignable to type '.*?"en"/,
-                /Argument of type 'number' is not assignable to parameter of type 'string'/,
-                /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
-                /Type '"neon"' is not assignable to type/,
-                /Argument of type 'string' is not assignable to parameter of type 'number'/,
-              ],
-            },
-          ),
-      },
-      {
-        group: 'react',
-        run: () =>
-          runNodeAsync(tsc, ['-p', join(react18Stage, 'tsconfig.json')], react18Stage, 'react 18'),
-      },
-      {
-        group: 'react',
-        run: () =>
-          runNodeAsync(tsc, ['-p', join(react19Stage, 'tsconfig.json')], react19Stage, 'react 19'),
-      },
-      {
-        group: 'vanilla',
-        run: () =>
-          runNodeAsync(
-            tsc,
-            ['-p', join(vanillaStage, 'tsconfig.nodenext.json')],
-            vanillaStage,
-            'vanilla (nodenext)',
-          ),
-      },
-      {
-        group: 'vanilla',
-        run: () =>
-          runNodeAsync(
-            tsc,
-            ['-p', join(vanillaStage, 'tsconfig.bundler.json')],
-            vanillaStage,
-            'vanilla (bundler)',
-          ),
-      },
-    ];
-    const concurrency = Math.max(1, Math.min(availableParallelism(), 4));
-    const checkResults = await runBoundedPool(
-      checkSpecs.map((spec) => async () => {
-        const started = performance.now();
-        await spec.run();
-        const elapsed = performance.now() - started;
-        groupTimings.get(spec.group).totalMs += elapsed;
-      }),
-      concurrency,
-    );
-    const firstFailure = checkResults.find((res) => res?.status === 'rejected');
-    if (firstFailure) throw firstFailure.reason;
-
-    for (const [group, detail] of [
-      ['vanilla', 'vanilla: nodenext + bundler, skipLibCheck=false'],
-      ['angular', 'angular: ngc strictTemplates positive + negative'],
-      ['react', 'react 18 + react 19, skipLibCheck=false'],
-      ['vue', 'vue 3: vue-tsc positive + negative'],
-      ['svelte', 'svelte 5: svelte-check positive + negative'],
+    // Ensure isolated framework fixture toolsets are installed (never touching gui/web/node_modules).
+    for (const [name, relDir] of [
+      ['react18', join('react', 'v18')],
+      ['react19', join('react', 'v19')],
+      ['vue', 'vue'],
+      ['svelte', 'svelte'],
     ]) {
-      const ms = groupTimings.get(group).totalMs;
-      phaseTimings.push(`${group} ${fmtSec(ms)}`);
-      console.log(`verify-consumers: type-check ok (${detail}; ${fmtSec(ms)})`);
+      ensureFixtureInstalled(join(FIXTURES, relDir), name, opts.install);
     }
 
-    // 6. Real Playwright Chromium runtime mount smoke tests from the real packed .tgz.
-    const tRuntime = performance.now();
-    const runtimeOutDir = join(stageRoot, 'runtime');
-    mkdirSync(runtimeOutDir, { recursive: true });
-    const sveltePlugin = await svelte5Plugin(svelteFixtureDir, esbuild);
-    const runtimeSpecs = [
-      {
-        name: 'vanilla',
-        stageDir: vanillaStage,
-        entry: join(vanillaStage, 'src', 'runtime.ts'),
-        plugins: [],
-      },
-      {
-        name: 'react19',
-        stageDir: react19Stage,
-        entry: join(react19Stage, 'src', 'runtime.tsx'),
-        plugins: [],
-        extra: { jsx: 'automatic' },
-      },
-      {
-        name: 'vue',
-        stageDir: vueStage,
-        entry: join(vueStage, 'src', 'runtime.ts'),
-        plugins: [vueSfcPlugin(vueFixtureDir)],
-        extra: {
-          define: {
-            __VUE_OPTIONS_API__: 'false',
-            __VUE_PROD_DEVTOOLS__: 'false',
-            __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+    const stageRoot = mkdtempSync(join(tmpdir(), 'vsil-consumers-'));
+    const phaseTimings = [];
+    try {
+      // 1. Vanilla TS stage: install the real .tgz via npm with zero framework packages anywhere in its parent tree.
+      const tInstall = performance.now();
+      const vanillaStage = join(stageRoot, 'vanilla');
+      copyFixtureSources(join(FIXTURES, 'vanilla'), vanillaStage);
+      runNpm(
+        ['install', '--offline', '--no-audit', '--no-fund', '--no-package-lock', tgz],
+        vanillaStage,
+        'npm install real .tgz (vanilla)',
+      );
+      const unpackedPkg = join(vanillaStage, 'node_modules', ...PKG_NAME.split('/'));
+      if (!existsSync(join(unpackedPkg, 'package.json'))) {
+        throw new ConsumerFailure(
+          'tarball installation did not populate node_modules/@vehicle-sil/gui-client',
+        );
+      }
+      const installMs = performance.now() - tInstall;
+
+      // 2. Angular stage (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.
+      const angularStage = join(stageRoot, 'angular');
+      copyFixtureSources(join(FIXTURES, 'angular'), angularStage, null);
+      linkNodeModules(
+        join(WEB, 'node_modules'),
+        join(angularStage, 'node_modules'),
+        new Set([
+          '@angular',
+          '@angular/core',
+          '@angular/common',
+          '@angular/compiler',
+          '@angular/compiler-cli',
+          '@angular/platform-browser',
+          'rxjs',
+          'tslib',
+          'typescript',
+        ]),
+      );
+      installTarballIntoStage(angularStage, unpackedPkg);
+
+      // 3. React 18 & React 19 stages.
+      const react18Stage = join(stageRoot, 'react18');
+      copyFixtureSources(join(FIXTURES, 'react', 'v18'), react18Stage, null);
+      linkNodeModules(
+        join(FIXTURES, 'react', 'v18', 'node_modules'),
+        join(react18Stage, 'node_modules'),
+      );
+      installTarballIntoStage(react18Stage, unpackedPkg);
+
+      const react19Stage = join(stageRoot, 'react19');
+      copyFixtureSources(join(FIXTURES, 'react', 'v19'), react19Stage);
+      linkNodeModules(
+        join(FIXTURES, 'react', 'v19', 'node_modules'),
+        join(react19Stage, 'node_modules'),
+      );
+      installTarballIntoStage(react19Stage, unpackedPkg);
+
+      // 4. Vue 3 stage.
+      const vueStage = join(stageRoot, 'vue');
+      const vueFixtureDir = join(FIXTURES, 'vue');
+      copyFixtureSources(vueFixtureDir, vueStage);
+      linkNodeModules(join(vueFixtureDir, 'node_modules'), join(vueStage, 'node_modules'));
+      installTarballIntoStage(vueStage, unpackedPkg);
+      const vueTsc = join(vueFixtureDir, 'node_modules', 'vue-tsc', 'bin', 'vue-tsc.js');
+
+      // 5. Svelte 5 stage.
+      const svelteStage = join(stageRoot, 'svelte');
+      const svelteFixtureDir = join(FIXTURES, 'svelte');
+      copyFixtureSources(svelteFixtureDir, svelteStage, join('src', 'runtime'));
+      linkNodeModules(join(svelteFixtureDir, 'node_modules'), join(svelteStage, 'node_modules'));
+      installTarballIntoStage(svelteStage, unpackedPkg);
+      const svelteCheck = join(
+        svelteFixtureDir,
+        'node_modules',
+        'svelte-check',
+        'bin',
+        'svelte-check',
+      );
+
+      // Run all 10 isolated consumer type-checks in a bounded pool (longest-first to minimize tail latency).
+      const groupTimings = new Map([
+        ['vanilla', { totalMs: installMs }],
+        ['angular', { totalMs: 0 }],
+        ['react', { totalMs: 0 }],
+        ['vue', { totalMs: 0 }],
+        ['svelte', { totalMs: 0 }],
+      ]);
+      const checkSpecs = [
+        {
+          group: 'vue',
+          run: () =>
+            runNodeAsync(
+              vueTsc,
+              ['-p', join(vueStage, 'tsconfig.json'), '--noEmit'],
+              vueStage,
+              'vue 3 (positive)',
+            ),
+        },
+        {
+          group: 'vue',
+          run: () =>
+            runNodeAsync(
+              vueTsc,
+              ['-p', join(vueStage, 'tsconfig.negative.json'), '--noEmit'],
+              vueStage,
+              'vue 3 (negative)',
+              {
+                expectFail: true,
+                expectErrors: [
+                  /Type 'number' is not assignable to type 'boolean/,
+                  /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
+                  /Type 'number' is not assignable to type '.*?"en"/,
+                  /Argument of type 'number' is not assignable to parameter of type 'string'/,
+                  /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
+                  /Type '"neon"' is not assignable to type/,
+                  /Argument of type 'string' is not assignable to parameter of type 'number'/,
+                ],
+              },
+            ),
+        },
+        {
+          group: 'angular',
+          run: () =>
+            runNodeAsync(
+              ngc,
+              ['-p', join(angularStage, 'tsconfig.json')],
+              angularStage,
+              'angular (positive)',
+            ),
+        },
+        {
+          group: 'angular',
+          run: () =>
+            runNodeAsync(
+              ngc,
+              ['-p', join(angularStage, 'tsconfig.negative.json')],
+              angularStage,
+              'angular (negative)',
+              {
+                expectFail: true,
+                expectErrors: [
+                  /Argument of type 'string' is not assignable to parameter of type 'Event'/,
+                  /Argument of type 'number' is not assignable to parameter of type 'Event'/,
+                ],
+              },
+            ),
+        },
+        {
+          group: 'svelte',
+          run: () =>
+            runNodeAsync(
+              svelteCheck,
+              [
+                '--workspace',
+                join(svelteStage, 'src', 'positive'),
+                '--tsconfig',
+                '../../tsconfig.json',
+              ],
+              svelteStage,
+              'svelte 5 (positive)',
+            ),
+        },
+        {
+          group: 'svelte',
+          run: () =>
+            runNodeAsync(
+              svelteCheck,
+              [
+                '--workspace',
+                join(svelteStage, 'src', 'negative'),
+                '--tsconfig',
+                '../../tsconfig.negative.json',
+              ],
+              svelteStage,
+              'svelte 5 (negative)',
+              {
+                expectFail: true,
+                expectErrors: [
+                  /Type 'number' is not assignable to type 'boolean/,
+                  /Type 'false' is not assignable to type/,
+                  /Type '(?:true|boolean)' is not assignable to type 'string \| number/,
+                  /Type 'number' is not assignable to type '.*?"en"/,
+                  /Argument of type 'number' is not assignable to parameter of type 'string'/,
+                  /Argument of type 'string' is not assignable to parameter of type 'boolean'/,
+                  /Type '"neon"' is not assignable to type/,
+                  /Argument of type 'string' is not assignable to parameter of type 'number'/,
+                ],
+              },
+            ),
+        },
+        {
+          group: 'react',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(react18Stage, 'tsconfig.json')],
+              react18Stage,
+              'react 18',
+            ),
+        },
+        {
+          group: 'react',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(react19Stage, 'tsconfig.json')],
+              react19Stage,
+              'react 19',
+            ),
+        },
+        {
+          group: 'vanilla',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.nodenext.json')],
+              vanillaStage,
+              'vanilla (nodenext)',
+            ),
+        },
+        {
+          group: 'vanilla',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.bundler.json')],
+              vanillaStage,
+              'vanilla (bundler)',
+            ),
+        },
+      ];
+      const concurrency = Math.max(1, Math.min(availableParallelism(), 4));
+      const checkResults = await runBoundedPool(
+        checkSpecs.map((spec) => async () => {
+          const started = performance.now();
+          await spec.run();
+          const elapsed = performance.now() - started;
+          groupTimings.get(spec.group).totalMs += elapsed;
+        }),
+        concurrency,
+      );
+      const firstFailure = checkResults.find((res) => res?.status === 'rejected');
+      if (firstFailure) throw firstFailure.reason;
+
+      for (const [group, detail] of [
+        ['vanilla', 'vanilla: nodenext + bundler, skipLibCheck=false'],
+        ['angular', 'angular: ngc strictTemplates positive + negative'],
+        ['react', 'react 18 + react 19, skipLibCheck=false'],
+        ['vue', 'vue 3: vue-tsc positive + negative'],
+        ['svelte', 'svelte 5: svelte-check positive + negative'],
+      ]) {
+        const ms = groupTimings.get(group).totalMs;
+        phaseTimings.push(`${group} ${fmtSec(ms)}`);
+        console.log(`verify-consumers: type-check ok (${detail}; ${fmtSec(ms)})`);
+      }
+
+      // 6. Real Playwright Chromium runtime mount smoke tests from the real packed .tgz.
+      const tRuntime = performance.now();
+      const runtimeOutDir = join(stageRoot, 'runtime');
+      mkdirSync(runtimeOutDir, { recursive: true });
+      const sveltePlugin = await svelte5Plugin(svelteFixtureDir, esbuild);
+      const runtimeSpecs = [
+        {
+          name: 'vanilla',
+          stageDir: vanillaStage,
+          entry: join(vanillaStage, 'src', 'runtime.ts'),
+          plugins: [],
+        },
+        {
+          name: 'react19',
+          stageDir: react19Stage,
+          entry: join(react19Stage, 'src', 'runtime.tsx'),
+          plugins: [],
+          extra: { jsx: 'automatic' },
+        },
+        {
+          name: 'vue',
+          stageDir: vueStage,
+          entry: join(vueStage, 'src', 'runtime.ts'),
+          plugins: [vueSfcPlugin(vueFixtureDir)],
+          extra: {
+            define: {
+              __VUE_OPTIONS_API__: 'false',
+              __VUE_PROD_DEVTOOLS__: 'false',
+              __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+            },
           },
         },
-      },
-      {
-        name: 'svelte',
-        stageDir: svelteStage,
-        entry: join(svelteStage, 'src', 'runtime', 'runtime.ts'),
-        plugins: [sveltePlugin],
-        extra: { conditions: ['browser'] },
-      },
-    ];
-    const bundles = await Promise.all(
-      runtimeSpecs.map(async (spec) => {
-        const outfile = join(runtimeOutDir, `${spec.name}.bundle.js`);
-        await esbuild.build({
-          absWorkingDir: spec.stageDir,
-          entryPoints: [spec.entry],
-          bundle: true,
-          format: 'esm',
-          platform: 'browser',
-          target: 'es2022',
-          nodePaths: [join(spec.stageDir, 'node_modules')],
-          outfile,
-          plugins: [assertIsolatedPkgPlugin(spec.stageDir), ...spec.plugins],
-          logLevel: 'error',
-          ...(spec.extra ?? {}),
-        });
-        return { name: spec.name, bundlePath: outfile };
-      }),
-    );
+        {
+          name: 'svelte',
+          stageDir: svelteStage,
+          entry: join(svelteStage, 'src', 'runtime', 'runtime.ts'),
+          plugins: [sveltePlugin],
+          extra: { conditions: ['browser'] },
+        },
+      ];
+      const bundles = await Promise.all(
+        runtimeSpecs.map(async (spec) => {
+          const outfile = join(runtimeOutDir, `${spec.name}.bundle.js`);
+          await esbuild.build({
+            absWorkingDir: spec.stageDir,
+            entryPoints: [spec.entry],
+            bundle: true,
+            format: 'esm',
+            platform: 'browser',
+            target: 'es2022',
+            nodePaths: [join(spec.stageDir, 'node_modules')],
+            outfile,
+            plugins: [assertIsolatedPkgPlugin(spec.stageDir), ...spec.plugins],
+            logLevel: 'error',
+            ...(spec.extra ?? {}),
+          });
+          return { name: spec.name, bundlePath: outfile };
+        }),
+      );
 
-    await runChromiumSmoke(bundles);
-    const runtimeMs = performance.now() - tRuntime;
-    phaseTimings.push(`runtime ${fmtSec(runtimeMs)}`);
+      await runChromiumSmoke(bundles);
+      const runtimeMs = performance.now() - tRuntime;
+      phaseTimings.push(`runtime ${fmtSec(runtimeMs)}`);
 
-    console.log(
-      `verify-consumers: 5 environments type-checked + ${bundles.length} Chromium runtime mounts passed (${relative(REPO, tgz)}; ${phaseTimings.join(', ')})`,
-    );
+      console.log(
+        `verify-consumers: 5 environments type-checked + ${bundles.length} Chromium runtime mounts passed (${relative(REPO, tgz)}; ${phaseTimings.join(', ')})`,
+      );
+    } finally {
+      rmSync(stageRoot, { recursive: true, force: true });
+    }
   } catch (error) {
-    fail(error instanceof Error ? error.message : String(error));
-  } finally {
-    rmSync(stageRoot, { recursive: true, force: true });
+    console.error(
+      `verify-consumers: FAILED: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    process.exitCode = 1;
   }
 }
 
