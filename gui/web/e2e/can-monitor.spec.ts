@@ -226,11 +226,18 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
         const parsed = JSON.parse(message) as {
           type?: string;
           event?: { event?: string };
+          session?: { time?: unknown; launcher_state?: unknown } | null;
         };
         if (
           parsed.type === 'event' &&
           (parsed.event?.event === 'time' || parsed.event?.event === 'state')
         ) {
+          return;
+        }
+        if ((parsed.type === 'hello' || parsed.type === 'session') && parsed.session) {
+          parsed.session.time = null;
+          parsed.session.launcher_state = null;
+          ws.send(JSON.stringify(parsed));
           return;
         }
       }
@@ -240,6 +247,9 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
   });
 
   await page.goto(`/can#token=${guiToken()}`);
+  await expect(page.getByTestId('can-visibility-badge')).toBeVisible();
+  await expect(page.getByTestId('can-banner-connecting')).toHaveCount(0);
+  await expect(page.getByTestId('can-banner-disconnected')).toHaveCount(0);
   const runId = await startRunWithCan(page, 'forever.yaml', true);
   await expect(page.getByTestId('can-row')).toHaveCount(3, { timeout: RUN_TIMEOUT });
 
