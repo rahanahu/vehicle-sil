@@ -10,6 +10,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import { Router } from '@angular/router';
 import type {
   VehicleSilTimelineElement,
   VehicleSilTimelineEventMap,
@@ -112,6 +113,20 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
               ピン解除
             </button>
           }
+          @if (hasCanFrames()) {
+            <button
+              type="button"
+              class="nav-btn"
+              data-testid="timeline-open-can"
+              (click)="openCanAt(cursor())"
+            >
+              @if (cursor() !== null) {
+                <ng-container i18n>この時刻の CAN を開く</ng-container>
+              } @else {
+                <ng-container i18n>CAN 記録を開く</ng-container>
+              }
+            </button>
+          }
           <button
             type="button"
             class="nav-btn"
@@ -147,6 +162,17 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
               >
                 失敗時刻へ移動
               </button>
+              @if (f.at !== null && hasCanFrames()) {
+                <button
+                  type="button"
+                  class="nav-btn"
+                  data-testid="timeline-open-can-failure"
+                  (click)="openCanAt(f.at)"
+                  i18n
+                >
+                  失敗時刻の CAN を開く
+                </button>
+              }
               @if (f.at !== null) {
                 <div class="window-group" role="group" [attr.aria-label]="preFailureLabel">
                   <span class="group-label" i18n>失敗前:</span>
@@ -567,6 +593,7 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
 export class TimelineView {
   protected readonly language = inject(LanguageChoice).current;
   protected readonly token = inject(AuthToken).token;
+  private readonly router = inject(Router, { optional: true });
 
   /** サーバーの、実行の時間の軸のファイル（`api/timeline/<id>`。サーバーの根からの相対）。 */
   readonly timelineUrl = input.required<string>();
@@ -574,12 +601,16 @@ export class TimelineView {
   readonly autoExpand = input(false);
   /** 自動展開時にフォーカスする 1 始まりの手順番号（なければ null）。 */
   readonly initialStep = input<number | null>(null);
+  /** 外部画面（`/can` など）から渡された初期カーソル時刻（仮想時間 ms、なければ null）。 */
+  readonly initialCursor = input<number | null>(null);
 
   private readonly timelineEl = viewChild<ElementRef<VehicleSilTimelineElement>>('timelineEl');
   private readonly searchInput = viewChild<ElementRef<HTMLInputElement>>('searchInput');
   private lastUrl: string | null = null;
   private autoExpandedUrl: string | null = null;
   private pendingStep: number | null = null;
+  private pendingCursor: number | null = null;
+  private appliedInitialCursor: number | null = null;
   private pendingAutoFailure = false;
 
   /** 標準 GUI では重複する見出し・要約・操作説明・表・ツールバーを要素側で隠す。 */
@@ -617,6 +648,7 @@ export class TimelineView {
   protected readonly failure = computed<VehicleSilTimelineLoadFailure | null>(
     () => this.meta()?.failure ?? null,
   );
+  protected readonly hasCanFrames = computed(() => (this.meta()?.canFrameCount ?? 0) > 0);
   protected readonly postFailureTailMs = computed<number | null>(() => {
     const m = this.meta();
     const f = m?.failure;
@@ -696,15 +728,18 @@ export class TimelineView {
   constructor() {
     effect(() => {
       const url = this.timelineUrl();
-      const shouldExpand = this.autoExpand();
+      const targetCursor = this.initialCursor();
+      const shouldExpand = this.autoExpand() || targetCursor !== null;
       const targetStep = this.initialStep();
       if (url !== this.lastUrl) {
         this.lastUrl = url;
         this.autoExpandedUrl = null;
         this.pendingStep = null;
-        this.pendingAutoFailure = shouldExpand;
+        this.pendingCursor = targetCursor;
+        this.appliedInitialCursor = targetCursor;
+        this.pendingAutoFailure = shouldExpand && targetCursor === null;
         this.cursor.set(null);
-        this.step.set(shouldExpand ? targetStep : null);
+        this.step.set(shouldExpand && targetCursor === null ? targetStep : null);
         this.meta.set(null);
         this.viewRange.set(null);
         this.searchQuery.set('');
@@ -723,6 +758,26 @@ export class TimelineView {
           this.ensureDefined();
         }
         return;
+      }
+      if (targetCursor !== null && targetCursor !== this.appliedInitialCursor) {
+        this.appliedInitialCursor = targetCursor;
+        this.autoExpandedUrl = url;
+        this.open.set(true);
+        this.mounted.set(true);
+        this.ensureDefined();
+        const el = this.timelineEl()?.nativeElement;
+        if (el && this.meta()) {
+          el.pinCursor(targetCursor);
+          el.scrollIntoView?.({ block: 'nearest' });
+          this.cursor.set(el.cursor ?? targetCursor);
+        } else {
+          this.pendingCursor = targetCursor;
+          this.pendingAutoFailure = false;
+        }
+        return;
+      }
+      if (targetCursor === null) {
+        this.appliedInitialCursor = null;
       }
       if (shouldExpand && this.autoExpandedUrl !== url) {
         this.autoExpandedUrl = url;
@@ -805,6 +860,14 @@ export class TimelineView {
     el.download();
   }
 
+  protected openCanAt(atMs: number | null): void {
+    const queryParams: Record<string, string | number> = { timeline: this.timelineUrl() };
+    if (atMs !== null && Number.isFinite(atMs) && atMs >= 0) {
+      queryParams['at'] = atMs;
+    }
+    void this.router?.navigate(['/can'], { queryParams });
+  }
+
   protected failureHeading(f: VehicleSilTimelineLoadFailure): string {
     const at = f.at !== null ? `${f.at} ms` : '—';
     return f.name ? `${at} (#${f.step} ${f.name})` : `${at} (#${f.step})`;
@@ -880,7 +943,14 @@ export class TimelineView {
     this.meta.set(detail);
     const el = this.timelineEl()?.nativeElement;
     if (!el) return;
-    if (this.pendingStep !== null) {
+    let appliedCursor: number | null = null;
+    if (this.pendingCursor !== null) {
+      const at = this.pendingCursor;
+      this.pendingCursor = null;
+      this.pendingAutoFailure = false;
+      el.pinCursor(at);
+      appliedCursor = at;
+    } else if (this.pendingStep !== null) {
       const idx = this.pendingStep;
       this.pendingStep = null;
       this.pendingAutoFailure = false;
@@ -895,7 +965,7 @@ export class TimelineView {
       }
     }
     this.step.set(el.step);
-    this.cursor.set(el.cursor);
+    this.cursor.set(el.cursor ?? appliedCursor);
     this.viewRange.set(
       el.from !== null && el.to !== null
         ? { from: el.from, to: el.to }

@@ -24,6 +24,7 @@ function scenario(extra: Partial<ScenarioView> = {}): ScenarioView {
   template: `<app-scenario-panel
     [scenario]="scenario()"
     [timelineUrl]="timelineUrl()"
+    [initialCursor]="initialCursor()"
     [running]="running()"
     [paused]="paused()"
     [crashed]="crashed()"
@@ -34,6 +35,7 @@ function scenario(extra: Partial<ScenarioView> = {}): ScenarioView {
 class Host {
   readonly scenario = signal<ScenarioView>(scenario());
   readonly timelineUrl = signal<string | null>(null);
+  readonly initialCursor = signal<number | null>(null);
   readonly running = signal(false);
   readonly paused = signal(false);
   readonly crashed = signal(false);
@@ -69,10 +71,25 @@ describe('ScenarioPanel', () => {
     expect(a?.rel).toBe('opener');
   });
 
-  it('puts no token in the address of the page', () => {
+  it('puts no token in the address of the page and encodes optional at timestamp', () => {
     expect(timelinePageUrl('api/timeline/12', 'en')).toBe(
       'timeline/?src=%2Fapi%2Ftimeline%2F12&lang=en',
     );
+    expect(timelinePageUrl('api/timeline/12', 'ja', 50)).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2F12&at=50&lang=ja',
+    );
+  });
+
+  it('auto-expands embedded timeline when initialCursor is provided even for a passed scenario', async () => {
+    fixture.componentInstance.scenario.set(scenario({ status: 'passed' }));
+    fixture.componentInstance.timelineUrl.set('api/timeline/7');
+    fixture.componentInstance.initialCursor.set(40);
+    await fixture.whenStable();
+
+    const toggle = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
+      '[data-testid="timeline-toggle"]',
+    );
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('shows the handover badge only for an active non-crashed passed handover run', async () => {

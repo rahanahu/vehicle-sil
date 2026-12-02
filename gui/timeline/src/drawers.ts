@@ -1,9 +1,20 @@
-import type { TimelineContext } from './context.ts';
+import type { CanFilterState, TimelineContext } from './context.ts';
 import { h } from './dom.ts';
 import { eventSeverityClass, filterCanFrames, filterEcuEvents } from './events-can.ts';
+import type { CanTraceMode, J1939DestFilterMode } from './events-can.ts';
 import { fmtMs } from './format.ts';
 import { isNum } from './types.ts';
 import type { TimelineModel } from './types.ts';
+
+function canMode(f: CanFilterState): CanTraceMode {
+  return f.mode === 'j1939' ? 'j1939' : 'raw';
+}
+
+function canDestMode(f: CanFilterState): J1939DestFilterMode {
+  return f.destMode === 'specific' || f.destMode === 'global' || f.destMode === 'none'
+    ? f.destMode
+    : 'all';
+}
 
 export const ECU_EVENTS_PAGE_LIMIT = 500;
 export const CAN_FRAMES_PAGE_LIMIT = 500;
@@ -329,7 +340,10 @@ export function renderCanFramesChrome(
   }
   box.hidden = false;
   const f = c.state.canFilter;
+  const mode = canMode(f);
+  const destMode = canDestMode(f);
   const networks = [...new Set(m.canFrames.map((fr) => fr.network).filter(Boolean))].sort();
+  const excludedStdCount = m.canFrames.filter((fr) => !fr.extended || !fr.j1939).length;
 
   const droppedParts: string[] = [];
   for (const d of m.canDropped) {
@@ -362,10 +376,56 @@ export function renderCanFramesChrome(
       )
     : null;
 
+  const excludedBanner =
+    mode === 'j1939' && excludedStdCount > 0
+      ? h('div', {
+          class: 'banner can-j1939-excluded small',
+          role: 'status',
+          'data-testid': 'can-j1939-excluded',
+          text: c.t('can.excludedStd', { count: excludedStdCount }),
+        })
+      : null;
+
   const summaryEl = h('summary', {
     id: 'can-frames-summary',
     text: c.t('can.count', { shown: m.canFrames.length, total: m.canFrames.length }),
   });
+
+  const modeToggle = h(
+    'div',
+    {
+      class: 'can-mode-toggle',
+      role: 'group',
+      'aria-label': c.t('can.modeLabel'),
+      'data-testid': 'can-frames-mode-toggle',
+    },
+    h('button', {
+      type: 'button',
+      class: 'can-mode-btn',
+      'data-testid': 'can-frames-mode-raw',
+      'aria-pressed': mode === 'raw' ? 'true' : 'false',
+      text: c.t('can.modeRaw'),
+      onclick: () => {
+        if (canMode(c.state.canFilter) === 'raw') return;
+        c.state.canFilter.mode = 'raw';
+        c.state.canFilter.showAll = false;
+        renderCanFramesChrome(c, m, onPin);
+      },
+    }),
+    h('button', {
+      type: 'button',
+      class: 'can-mode-btn',
+      'data-testid': 'can-frames-mode-j1939',
+      'aria-pressed': mode === 'j1939' ? 'true' : 'false',
+      text: c.t('can.modeProtocol'),
+      onclick: () => {
+        if (canMode(c.state.canFilter) === 'j1939') return;
+        c.state.canFilter.mode = 'j1939';
+        c.state.canFilter.showAll = false;
+        renderCanFramesChrome(c, m, onPin);
+      },
+    }),
+  );
 
   const networkSelect = h(
     'select',
@@ -384,12 +444,86 @@ export function renderCanFramesChrome(
   );
   networkSelect.value = f.network;
 
+  const j1939Controls: HTMLElement[] = [];
+  if (mode === 'j1939') {
+    const srcInput = h('input', {
+      id: 'can-frames-j1939-src',
+      class: 'can-j1939-input',
+      type: 'search',
+      'data-testid': 'can-frames-j1939-src',
+      'aria-label': c.t('can.filterSrc'),
+      placeholder: c.t('can.srcPlaceholder'),
+      oninput: (e) => {
+        c.state.canFilter.src = (e.target as HTMLInputElement).value;
+        c.state.canFilter.showAll = false;
+        renderCanFramesRows(c, onPin);
+      },
+    });
+    srcInput.value = f.src ?? '';
+
+    const destAddrInput = h('input', {
+      id: 'can-frames-j1939-dest-addr',
+      class: 'can-j1939-input',
+      type: 'search',
+      'data-testid': 'can-frames-j1939-dest-addr',
+      'aria-label': c.t('can.filterDestAddr'),
+      placeholder: c.t('can.destAddrPlaceholder'),
+      hidden: destMode !== 'specific',
+      oninput: (e) => {
+        c.state.canFilter.destAddr = (e.target as HTMLInputElement).value;
+        c.state.canFilter.showAll = false;
+        renderCanFramesRows(c, onPin);
+      },
+    });
+    destAddrInput.value = f.destAddr ?? '';
+
+    const destModeSelect = h(
+      'select',
+      {
+        id: 'can-frames-j1939-dest-mode',
+        'data-testid': 'can-frames-j1939-dest-mode',
+        'aria-label': c.t('can.filterDestMode'),
+        onchange: (e) => {
+          const next = (e.target as HTMLSelectElement).value;
+          const nextMode: J1939DestFilterMode =
+            next === 'specific' || next === 'global' || next === 'none' ? next : 'all';
+          c.state.canFilter.destMode = nextMode;
+          c.state.canFilter.showAll = false;
+          destAddrInput.hidden = nextMode !== 'specific';
+          renderCanFramesRows(c, onPin);
+        },
+      },
+      h('option', { value: 'all', text: c.t('can.destAll') }),
+      h('option', { value: 'specific', text: c.t('can.destSpecific') }),
+      h('option', { value: 'global', text: c.t('can.destGlobal') }),
+      h('option', { value: 'none', text: c.t('can.destNone') }),
+    );
+    destModeSelect.value = destMode;
+
+    const pgnInput = h('input', {
+      id: 'can-frames-j1939-pgn',
+      class: 'can-j1939-input',
+      type: 'search',
+      'data-testid': 'can-frames-j1939-pgn',
+      'aria-label': c.t('can.filterPgn'),
+      placeholder: c.t('can.pgnPlaceholder'),
+      oninput: (e) => {
+        c.state.canFilter.pgn = (e.target as HTMLInputElement).value;
+        c.state.canFilter.showAll = false;
+        renderCanFramesRows(c, onPin);
+      },
+    });
+    pgnInput.value = f.pgn ?? '';
+
+    j1939Controls.push(srcInput, destModeSelect, destAddrInput, pgnInput);
+  }
+
   const searchInput = h('input', {
     id: 'can-frames-search',
     type: 'search',
     'data-testid': 'can-frames-search',
     'aria-label': c.t('can.searchLabel'),
-    placeholder: c.t('can.searchPlaceholder'),
+    placeholder: c.t(mode === 'j1939' ? 'can.searchPlaceholderProtocol' : 'can.searchPlaceholder'),
     oninput: (e) => {
       c.state.canFilter.query = (e.target as HTMLInputElement).value;
       c.state.canFilter.showAll = false;
@@ -415,11 +549,37 @@ export function renderCanFramesChrome(
       ? h(
           'div',
           { class: 'can-frames-controls small', 'data-testid': 'can-frames-controls' },
+          modeToggle,
           networkSelect,
+          ...j1939Controls,
           searchInput,
           h('label', { class: 'can-frames-visible-toggle' }, visibleToggle, c.t('can.visibleOnly')),
         )
       : null;
+
+  const headRow =
+    mode === 'j1939'
+      ? h(
+          'tr',
+          {},
+          h('th', { scope: 'col', text: c.t('can.colTime') }),
+          h('th', { scope: 'col', text: c.t('can.colDelta') }),
+          h('th', { scope: 'col', text: c.t('can.colBus') }),
+          h('th', { scope: 'col', text: c.t('can.colSrc') }),
+          h('th', { scope: 'col', text: c.t('can.colDest') }),
+          h('th', { scope: 'col', text: c.t('can.colPgn') }),
+          h('th', { scope: 'col', text: c.t('can.colData') }),
+        )
+      : h(
+          'tr',
+          {},
+          h('th', { scope: 'col', text: c.t('can.colTime') }),
+          h('th', { scope: 'col', text: c.t('can.colDelta') }),
+          h('th', { scope: 'col', text: c.t('can.colNetwork') }),
+          h('th', { scope: 'col', text: c.t('can.colId') }),
+          h('th', { scope: 'col', text: c.t('can.colDlc') }),
+          h('th', { scope: 'col', text: c.t('can.colData') }),
+        );
 
   const tableWrap =
     m.canFrames.length > 0
@@ -428,21 +588,12 @@ export function renderCanFramesChrome(
           { class: 'table-wrap can-frames-wrap' },
           h(
             'table',
-            { class: 'can-frames-table small', 'data-testid': 'can-frames-table' },
-            h(
-              'thead',
-              {},
-              h(
-                'tr',
-                {},
-                h('th', { scope: 'col', text: c.t('can.colTime') }),
-                h('th', { scope: 'col', text: c.t('can.colDelta') }),
-                h('th', { scope: 'col', text: c.t('can.colNetwork') }),
-                h('th', { scope: 'col', text: c.t('can.colId') }),
-                h('th', { scope: 'col', text: c.t('can.colDlc') }),
-                h('th', { scope: 'col', text: c.t('can.colData') }),
-              ),
-            ),
+            {
+              class: 'can-frames-table small',
+              'data-testid': 'can-frames-table',
+              'data-mode': mode,
+            },
+            h('thead', {}, headRow),
             h('tbody', { id: 'can-frames-body' }),
           ),
         )
@@ -453,6 +604,7 @@ export function renderCanFramesChrome(
     { class: 'can-frames-panel', open: true, 'data-testid': 'can-frames-panel' },
     summaryEl,
     droppedBanner,
+    excludedBanner,
     controls,
     tableWrap,
     h('p', {
@@ -473,9 +625,16 @@ export function renderCanFramesRows(c: TimelineContext, onPin: PinCursorCallback
   const tbody = c.$('can-frames-body');
   if (!m || !tbody) return;
   const f = c.state.canFilter;
+  const mode = canMode(f);
+  const destMode = canDestMode(f);
   const matched = filterCanFrames(m.canFrames, {
+    mode,
     network: f.network,
     query: f.query,
+    src: f.src,
+    destMode,
+    destAddr: f.destAddr,
+    pgn: f.pgn,
     visibleOnly: f.visibleOnly,
     view: c.state.view,
   });
@@ -515,37 +674,55 @@ export function renderCanFramesRows(c: TimelineContext, onPin: PinCursorCallback
       .filter(Boolean)
       .join(' ');
     const pinRow = () => onPin(fr.atMs, { canIndex: fr.index });
+    const rowAttrs = {
+      class: cls,
+      'data-testid': 'can-frame-row',
+      'data-can-index': fr.index,
+      'data-can-at': fr.atMs,
+      'aria-selected': isSelected || isAtCursor ? 'true' : 'false',
+      tabindex: '0',
+      title: c.t('can.pinRow', { at: fmtMs(fr.atMs) }),
+      onclick: pinRow,
+      onkeydown: (e: Event) => {
+        const ke = e as KeyboardEvent;
+        if (ke.key === 'Enter' || ke.key === ' ') {
+          ke.preventDefault();
+          pinRow();
+        }
+      },
+    };
+    if (mode === 'j1939' && fr.j1939) {
+      const j = fr.j1939;
+      const pgnChildren: HTMLElement[] = [
+        h('code', { text: j.pgnHex }),
+        h('span', { class: 'can-raw-id muted', text: fr.idHex }),
+      ];
+      if (fr.rtr) pgnChildren.push(h('span', { class: 'can-flag', text: c.t('can.flagRtr') }));
+      if (fr.fd) pgnChildren.push(h('span', { class: 'can-flag', text: c.t('can.flagFd') }));
+      return h(
+        'tr',
+        rowAttrs,
+        h('td', { class: 'num', text: fmtMs(fr.atMs) }),
+        h('td', { class: 'num can-delta', text: eventDeltaText(c, fr.atMs) }),
+        h('td', {}, h('code', { text: fr.network })),
+        h('td', { class: 'can-j1939-src' }, h('code', { text: j.saHex })),
+        h(
+          'td',
+          { class: 'can-j1939-dest', 'data-da-kind': j.daKind },
+          j.daHex !== null
+            ? h('code', { text: j.daHex })
+            : h('span', { class: 'muted', text: '—' }),
+        ),
+        h('td', { class: 'can-j1939-pgn' }, ...pgnChildren),
+        h('td', { class: 'can-data-cell' }, h('code', { text: fr.dataSpaced || '—' })),
+      );
+    }
     const idChildren: HTMLElement[] = [h('code', { text: fr.idHex })];
     if (fr.rtr) idChildren.push(h('span', { class: 'can-flag', text: c.t('can.flagRtr') }));
     if (fr.fd) idChildren.push(h('span', { class: 'can-flag', text: c.t('can.flagFd') }));
-    if (fr.j1939) {
-      const j = fr.j1939;
-      idChildren.push(
-        h('span', {
-          class: 'can-j1939 muted',
-          text: `P${j.priority} PGN ${j.pgnHex} ${j.saHex}→${j.daHex}`,
-        }),
-      );
-    }
     return h(
       'tr',
-      {
-        class: cls,
-        'data-testid': 'can-frame-row',
-        'data-can-index': fr.index,
-        'data-can-at': fr.atMs,
-        'aria-selected': isSelected || isAtCursor ? 'true' : 'false',
-        tabindex: '0',
-        title: c.t('can.pinRow', { at: fmtMs(fr.atMs) }),
-        onclick: pinRow,
-        onkeydown: (e) => {
-          const ke = e as KeyboardEvent;
-          if (ke.key === 'Enter' || ke.key === ' ') {
-            ke.preventDefault();
-            pinRow();
-          }
-        },
-      },
+      rowAttrs,
       h('td', { class: 'num', text: fmtMs(fr.atMs) }),
       h('td', { class: 'num can-delta', text: eventDeltaText(c, fr.atMs) }),
       h('td', {}, h('code', { text: fr.network })),

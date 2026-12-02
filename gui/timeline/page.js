@@ -108,11 +108,26 @@
   }
   timeline.messages = words;
 
+  const params = new URLSearchParams(location.search);
+  const rawAt = params.get('at');
+  let initialAtMs = null;
+  if (rawAt !== null && rawAt.trim() !== '') {
+    const parsedAt = Number(rawAt);
+    if (Number.isFinite(parsedAt) && parsedAt >= 0) {
+      initialAtMs = parsedAt;
+    }
+  }
+
   timeline.addEventListener('load', (e) => {
     $('load').hidden = true;
     document.title = t('page.titleOf', {
       name: e.detail.scenario ?? (e.detail.manual ? t('manual.title') : t('page.scenario')),
     });
+    if (initialAtMs !== null) {
+      const targetAt = initialAtMs;
+      initialAtMs = null;
+      timeline.pinCursor(targetAt);
+    }
   });
   timeline.addEventListener('error', () => {
     $('load').hidden = false;
@@ -142,7 +157,7 @@
   const token = takeToken();
   if (token) timeline.token = token;
   const embedded = $('timeline-data');
-  const src = new URLSearchParams(location.search).get('src');
+  const src = params.get('src');
   if (embedded && embedded.textContent.trim() !== '') {
     timeline.data = embedded.textContent;
   } else if (src) {

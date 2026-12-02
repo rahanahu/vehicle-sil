@@ -146,6 +146,7 @@
             <app-scenario-panel
               [scenario]="scenario"
               [timelineUrl]="url"
+              [initialCursor]="initialTimelineCursor()"
               [running]="runActive(session) && !session.result"
               [paused]="status.run === 'paused'"
               [crashed]="status.run === 'crashed'"
@@ -172,7 +173,11 @@
           >
         </mat-card-header>
         <mat-card-content>
-          <app-timeline-view [timelineUrl]="url" [autoExpand]="true" />
+          <app-timeline-view
+            [timelineUrl]="url"
+            [autoExpand]="true"
+            [initialCursor]="initialTimelineCursor()"
+          />
         </mat-card-content>
       </mat-card>
     }
@@ -643,6 +648,7 @@
                 <app-scenario-panel
                   [scenario]="scenario"
                   [timelineUrl]="session.timelineUrl"
+                  [initialCursor]="initialTimelineCursor()"
                   [running]="runActive(session) && !session.result"
                   [paused]="status.run === 'paused'"
                   [crashed]="status.run === 'crashed'"

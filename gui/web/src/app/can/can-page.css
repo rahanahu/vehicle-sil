@@ -87,6 +87,7 @@ p,
 
 .t-err,
 [data-visibility='not-recording'],
+[data-visibility='replay-error'],
 [data-kind='rtr'],
 .pill[data-status='stale'] {
   background: var(--mat-sys-error-container);
@@ -94,8 +95,10 @@ p,
 }
 
 .t-ter,
+[data-visibility='replay'],
 [data-kind='fd'],
-.pill[data-status='active'] {
+.pill[data-status='active'],
+.focus-badge {
   background: var(--mat-sys-tertiary-container);
   color: var(--mat-sys-on-tertiary-container);
 }
@@ -198,6 +201,7 @@ th,
   border-radius: 6px;
   background: var(--pw-surface, var(--mat-sys-surface));
   color: var(--mat-sys-on-surface);
+  text-decoration: none;
 }
 
 .tool-btn[aria-pressed='true'] {
@@ -373,6 +377,14 @@ td {
 
 .tr {
   cursor: pointer;
+}
+
+.tr.focus-nearest:not(.selected) td {
+  background: var(--pw-warn-soft, var(--mat-sys-tertiary-container));
+}
+
+.tr.focus-nearest td:first-child {
+  box-shadow: inset 3px 0 0 var(--pw-accent, var(--mat-sys-primary));
 }
 
 .tr.is-stale:not(.selected) td:not(:last-child),

@@ -479,14 +479,17 @@ export interface EcuEventGroup {
   events: EcuEventModel[];
 }
 
+export type J1939DaKind = 'specific' | 'global' | 'none';
+
 export interface J1939Decoded {
   priority: number;
   pgn: number;
   pgnHex: string;
   sa: number;
   saHex: string;
-  da: number;
-  daHex: string;
+  da: number | null;
+  daHex: string | null;
+  daKind: J1939DaKind;
   pdu1: boolean;
 }
 

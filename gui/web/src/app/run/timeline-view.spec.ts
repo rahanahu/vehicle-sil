@@ -1,5 +1,6 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { Router, provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import type {
   VehicleSilTimelineElement,
@@ -102,21 +103,29 @@ function makeLoadDetail(
     [timelineUrl]="url()"
     [autoExpand]="autoExpand()"
     [initialStep]="initialStep()"
+    [initialCursor]="initialCursor()"
   />`,
 })
 class Host {
   readonly url = signal('api/timeline/1');
   readonly autoExpand = signal(true);
   readonly initialStep = signal<number | null>(10);
+  readonly initialCursor = signal<number | null>(null);
 }
 
 describe('TimelineView', () => {
   let fixture: ComponentFixture<Host>;
+  let router: Router;
   const root = () => fixture.nativeElement as HTMLElement;
   const timelineEl = () =>
     root().querySelector<VehicleSilTimelineElement>('[data-testid="timeline-element"]');
 
   beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [Host],
+      providers: [provideRouter([])],
+    }).compileComponents();
+    router = TestBed.inject(Router);
     fixture = TestBed.createComponent(Host);
     await customElements.whenDefined('vehicle-sil-timeline');
     await vi.waitFor(async () => {
@@ -458,5 +467,73 @@ describe('TimelineView', () => {
     root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
     await fixture.whenStable();
     expect(root().querySelector('[data-testid="timeline-download"]')).toBeNull();
+  });
+
+  it('exposes CAN navigation buttons only when canFrameCount > 0 and routes with timeline & timestamp', async () => {
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const el = timelineEl()!;
+    vi.spyOn(el, 'jumpToFailure').mockReturnValue(true);
+
+    // canFrameCount === 0 -> buttons hidden
+    emitLoad(makeLoadDetail({ canFrameCount: 0 }));
+    await fixture.whenStable();
+    expect(root().querySelector('[data-testid="timeline-open-can"]')).toBeNull();
+    expect(root().querySelector('[data-testid="timeline-open-can-failure"]')).toBeNull();
+
+    // canFrameCount > 0 -> buttons appear
+    emitLoad(makeLoadDetail({ canFrameCount: 5 }));
+    await fixture.whenStable();
+
+    const failCanBtn = root().querySelector<HTMLButtonElement>(
+      '[data-testid="timeline-open-can-failure"]',
+    );
+    const navCanBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-open-can"]');
+    expect(failCanBtn).not.toBeNull();
+    expect(navCanBtn).not.toBeNull();
+    expect(navCanBtn?.textContent?.trim()).toBe('CAN 記録を開く');
+
+    failCanBtn!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1', at: 640 },
+    });
+
+    navCanBtn!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1' },
+    });
+
+    // When cursor is pinned, nav button switches label and passes ?at=<cursor>
+    el.dispatchEvent(new CustomEvent('cursorchange', { detail: { cursor: 250 }, bubbles: true }));
+    fixture.detectChanges();
+    expect(navCanBtn?.textContent?.trim()).toBe('この時刻の CAN を開く');
+    navCanBtn!.click();
+    expect(navSpy).toHaveBeenLastCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1', at: 250 },
+    });
+  });
+
+  it('applies initialCursor via pinCursor() on load and when updated after load', async () => {
+    const el = timelineEl()!;
+    const pinSpy = vi.spyOn(el, 'pinCursor').mockReturnValue(true);
+
+    // Run switch with initialCursor set
+    fixture.componentInstance.autoExpand.set(false);
+    fixture.componentInstance.initialCursor.set(125);
+    fixture.componentInstance.url.set('api/timeline/2');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(
+      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
+    ).toBe('true');
+
+    emitLoad(makeLoadDetail({ failure: null, status: 'passed', canFrameCount: 2 }));
+    await fixture.whenStable();
+    expect(pinSpy).toHaveBeenCalledWith(125);
+
+    // Updating initialCursor after load pins immediately
+    fixture.componentInstance.initialCursor.set(340);
+    await fixture.whenStable();
+    expect(pinSpy).toHaveBeenLastCalledWith(340);
   });
 });

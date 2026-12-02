@@ -1,3 +1,4 @@
+import type { CanTraceMode, J1939DestFilterMode } from './events-can.ts';
 import { statusWord as statusWordImpl, text as textImpl } from './i18n.ts';
 import type { MessageArgs, MessagePart } from './messages.ts';
 import type {
@@ -23,8 +24,13 @@ export interface EcuEventFilterState {
 }
 
 export interface CanFilterState {
+  mode?: CanTraceMode;
   network: string;
   query: string;
+  src?: string;
+  destMode?: J1939DestFilterMode;
+  destAddr?: string;
+  pgn?: string;
   visibleOnly: boolean;
   showAll: boolean;
 }
@@ -124,7 +130,17 @@ export function newState(): TimelineState {
     step: null,
     eventFilter: { participant: '', level: '', query: '', visibleOnly: false, showAll: false },
     selectedEventIndex: null,
-    canFilter: { network: '', query: '', visibleOnly: false, showAll: false },
+    canFilter: {
+      mode: 'raw',
+      network: '',
+      query: '',
+      src: '',
+      destMode: 'all',
+      destAddr: '',
+      pgn: '',
+      visibleOnly: false,
+      showAll: false,
+    },
     selectedCanIndex: null,
     readouts: [],
     width: 0,
