@@ -1381,3 +1381,407 @@ TEST_CASE(control_agent_reports_diagnostic_reasons_for_invalid_writes)
         CHECK(r.reason == "unknown variable 'zzzz_unrelated'");
     }
 }
+
+TEST_CASE(control_agent_on_pre_step_applies_pre_step_inputs_before_step_begin)
+{
+    Agent agent(AgentOptions{.sample_period = SimDuration::zero()});
+    bool gate_rx = true;
+    bool gate_tx = true;
+    bool connected = true;
+    int mode = 0;
+    int param = 1;
+    std::vector<std::string> log;
+    agent.input(
+        "ecu.connected", [&] { return connected; },
+        [&](bool v) {
+            connected = v;
+            log.push_back("connected=" + std::string(v ? "1" : "0"));
+        });
+    agent.input(
+        "app.mode", [&] { return mode; },
+        [&](int v) {
+            mode = v;
+            log.push_back("mode=" + std::to_string(v));
+        });
+    agent.input("app.param", &param, {.parameter = true});
+    agent.pre_step_input(
+        "ecu.bus.CAN1.rx", [&] { return gate_rx; },
+        [&](bool v) {
+            gate_rx = v;
+            log.push_back("rx=" + std::string(v ? "1" : "0"));
+            agent.log(EventLevel::Info, "pre_rx=" + std::string(v ? "1" : "0"));
+        });
+    agent.pre_step_input(
+        "ecu.bus.CAN1.tx", [&] { return gate_tx; },
+        [&](bool v) {
+            gate_tx = v;
+            log.push_back("tx=" + std::string(v ? "1" : "0"));
+        });
+
+    // Step 0: pre-step write runs in on_pre_step(0ms) without blocking step-0 parameter write,
+    // while regular writes wait for on_step_begin(0ms).
+    CHECK(agent.submit(Command{1, {{"app.param", std::int64_t{7}}}, std::nullopt}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{2, {{"ecu.bus.CAN1.rx", false}}, at(0ms)}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{3, {{"app.mode", std::int64_t{1}}}, at(0ms)}).status == SubmitStatus::Queued);
+
+    agent.on_pre_step(at(0ms));
+    CHECK(!gate_rx);
+    CHECK_EQ(mode, 0);
+    CHECK_EQ(param, 1);
+    CHECK((log == std::vector<std::string>{"rx=0"}));
+
+    // Parameter writes are still allowed until on_step_begin() finishes step 0.
+    agent.on_step_begin(at(0ms));
+    CHECK_EQ(param, 7);
+    CHECK_EQ(mode, 1);
+    CHECK((log == std::vector<std::string>{"rx=0", "mode=1"}));
+    agent.on_step_end(at(0ms));
+
+    // Snapshot sampled at on_step_end(0ms) reflects the pre-step change (gate_rx == false).
+    const auto snap0 = agent.latest();
+    CHECK(snap0.time == at(0ms));
+    CHECK(std::get<bool>(snap0.values[3]) == false);
+
+    // Step 1 (10 ms): multiple pre-step commands in (at, seq) order + late rejection + regular command.
+    log.clear();
+    CHECK(agent.submit(Command{4, {{"ecu.bus.CAN1.rx", true}}, at(0ms), LatePolicy::Reject}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{6, {{"ecu.bus.CAN1.tx", false}}, at(10ms)}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{5, {{"ecu.bus.CAN1.tx", true}}, at(10ms)}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{7, {{"ecu.bus.CAN1.rx", true}}, at(5ms)}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{8, {{"ecu.connected", false}}, at(10ms)}).status == SubmitStatus::Queued);
+    CHECK(agent.submit(Command{9, {{"ecu.bus.CAN1.tx", true}}, at(20ms)}).status == SubmitStatus::Queued);
+
+    agent.on_pre_step(at(10ms));
+    // Order: seq 7 (at 5ms), seq 5 (at 10ms), seq 6 (at 10ms); seq 4 is Late; seq 8 waits for on_step_begin; seq 9 waits for 20ms.
+    CHECK(gate_rx);
+    CHECK(!gate_tx);
+    CHECK(connected);
+    CHECK((log == std::vector<std::string>{"rx=1", "tx=1", "tx=0"}));
+
+    agent.on_step_begin(at(10ms));
+    CHECK(!connected);
+    CHECK((log == std::vector<std::string>{"rx=1", "tx=1", "tx=0", "connected=0"}));
+    agent.on_step_end(at(10ms));
+
+    // Step 2 (20 ms): waiting pre-step command seq 9 applies in on_pre_step(20ms).
+    log.clear();
+    agent.on_pre_step(at(20ms));
+    CHECK(gate_tx);
+    CHECK((log == std::vector<std::string>{"tx=1"}));
+    agent.on_step_begin(at(20ms));
+    agent.on_step_end(at(20ms));
+
+    std::vector<CommandResult> results;
+    agent.drain_results(results);
+    CHECK_EQ(results.size(), std::size_t{9});
+    const auto by_seq = [&](std::uint64_t s) -> const CommandResult& {
+        for (const auto& r : results)
+        {
+            if (r.seq == s)
+            {
+                return r;
+            }
+        }
+        throw vehicle_sil::unit::Failure("missing seq " + std::to_string(s));
+    };
+    CHECK(by_seq(2).status == CommandStatus::Applied && by_seq(2).applied_at == std::optional<SimTime>(at(0ms)));
+    CHECK(by_seq(4).status == CommandStatus::Late && by_seq(4).late);
+    CHECK(by_seq(5).status == CommandStatus::Applied && by_seq(5).applied_at == std::optional<SimTime>(at(10ms)));
+    CHECK(by_seq(6).status == CommandStatus::Applied && by_seq(6).applied_at == std::optional<SimTime>(at(10ms)));
+    CHECK(by_seq(7).status == CommandStatus::Applied && by_seq(7).applied_at == std::optional<SimTime>(at(10ms)));
+    CHECK(by_seq(8).status == CommandStatus::Applied && by_seq(8).applied_at == std::optional<SimTime>(at(10ms)));
+    CHECK(by_seq(9).status == CommandStatus::Applied && by_seq(9).applied_at == std::optional<SimTime>(at(20ms)));
+
+    // Events logged from pre-step setters stamp the current step time.
+    std::vector<Event> events;
+    agent.drain_events(events);
+    CHECK_EQ(events.size(), std::size_t{2});
+    CHECK(events[0].time == at(0ms) && events[0].text == "pre_rx=0");
+    CHECK(events[1].time == at(10ms) && events[1].text == "pre_rx=1");
+}
+
+TEST_CASE(control_agent_on_pre_step_preserves_mixed_command_order_and_finish_cancels_deferred)
+{
+    // Mixed command (pre-step + regular) applies its pre-step writes immediately in on_pre_step()
+    // in strict (at, seq) order alongside pure pre-step commands (including transitive chains and
+    // commands coming from waiting_), while deferring regular writes and CommandResult to on_step_begin().
+    {
+        Agent agent;
+        bool gate_a = true;
+        bool gate_b = true;
+        int x = 0;
+        std::vector<std::string> order;
+        agent.pre_step_input(
+            "bus.a", [&] { return gate_a; },
+            [&](bool v) {
+                gate_a = v;
+                order.push_back(v ? "a=1" : "a=0");
+            });
+        agent.pre_step_input(
+            "bus.b", [&] { return gate_b; },
+            [&](bool v) {
+                gate_b = v;
+                order.push_back(v ? "b=1" : "b=0");
+            });
+        agent.input(
+            "app.x", [&] { return x; },
+            [&](int v) {
+                x = v;
+                order.push_back("x=" + std::to_string(v));
+            });
+
+        // Put seq 1 (mixed) and seq 3 (pure) into waiting_ via step 0, then submit seq 2 (pure) before step 10ms.
+        CHECK(agent.submit(Command{1, {{"app.x", std::int64_t{42}}, {"bus.a", false}}, at(10ms)}).status ==
+              SubmitStatus::Queued);
+        CHECK(agent.submit(Command{3, {{"bus.b", true}}, at(10ms)}).status == SubmitStatus::Queued);
+        agent.on_pre_step(at(0ms));
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        CHECK(agent.submit(Command{2, {{"bus.a", true}, {"bus.b", false}}, at(10ms)}).status == SubmitStatus::Queued);
+
+        agent.on_pre_step(at(10ms));
+        // Forward pass over sorted (at, seq) [1, 2, 3]:
+        // seq 1 sets a=0 (x deferred); seq 2 sets a=1, b=0; seq 3 sets b=1.
+        CHECK(gate_a);
+        CHECK(gate_b);
+        CHECK_EQ(x, 0);
+        CHECK((order == std::vector<std::string>{"a=0", "a=1", "b=0", "b=1"}));
+
+        agent.on_step_begin(at(10ms));
+        // seq 1 applies only its regular write (x=42) without re-running a=0.
+        CHECK(gate_a);
+        CHECK(gate_b);
+        CHECK_EQ(x, 42);
+        CHECK((order == std::vector<std::string>{"a=0", "a=1", "b=0", "b=1", "x=42"}));
+        agent.on_step_end(at(10ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{3});
+        const auto by_seq = [&](std::uint64_t s) -> const CommandResult& {
+            for (const auto& r : results)
+            {
+                if (r.seq == s)
+                {
+                    return r;
+                }
+            }
+            throw vehicle_sil::unit::Failure("missing seq " + std::to_string(s));
+        };
+        CHECK(by_seq(1).status == CommandStatus::Applied && by_seq(1).applied_writes == std::optional<std::uint32_t>{2U});
+        CHECK(by_seq(2).status == CommandStatus::Applied && by_seq(2).applied_writes == std::optional<std::uint32_t>{2U});
+        CHECK(by_seq(3).status == CommandStatus::Applied && by_seq(3).applied_writes == std::optional<std::uint32_t>{1U});
+    }
+
+    // Mixed command containing a parameter write due after step 0 must not partially apply its
+    // pre-step write in on_pre_step(); on_step_begin() rejects it with applied_writes == 0.
+    {
+        Agent agent;
+        bool rx = true;
+        int param = 1;
+        agent.pre_step_input("bus.rx", &rx);
+        agent.input("app.param", &param, {.parameter = true});
+        CHECK(agent.submit(Command{1, {{"bus.rx", false}, {"app.param", std::int64_t{9}}}, at(10ms)}).status ==
+              SubmitStatus::Queued);
+        agent.on_pre_step(at(0ms));
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        agent.on_pre_step(at(10ms));
+        CHECK(rx); // untouched because the mixed command is invalid after step 0
+        agent.on_step_begin(at(10ms));
+        CHECK(rx);
+        CHECK_EQ(param, 1);
+        agent.on_step_end(at(10ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Rejected);
+        CHECK(results[0].applied_writes == std::optional<std::uint32_t>{0U});
+    }
+
+    // If finish() is called after on_pre_step() before on_step_begin() (e.g. a receive handler threw),
+    // deferred regular commands must still receive Cancelled results.
+    {
+        Agent agent;
+        bool rx = true;
+        int x = 0;
+        agent.pre_step_input("bus.rx", &rx);
+        agent.input("app.x", &x);
+        CHECK(agent.submit(Command{1, {{"bus.rx", false}}, at(0ms)}).status == SubmitStatus::Queued);
+        CHECK(agent.submit(Command{2, {{"app.x", std::int64_t{9}}}, at(0ms)}).status == SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        CHECK(!rx);
+        CHECK_EQ(x, 0);
+        agent.finish();
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{2});
+        CHECK(results[0].seq == 1 && results[0].status == CommandStatus::Applied);
+        CHECK(results[1].seq == 2 && results[1].status == CommandStatus::Cancelled);
+        CHECK(results[1].applied_writes == std::optional<std::uint32_t>{0U});
+    }
+}
+
+TEST_CASE(control_agent_mixed_command_applied_writes_keeps_contiguous_prefix_contract)
+{
+    // Non-contiguous in on_step_begin(): [0: app.bad(throws), 1: pre.rx] -> pre.rx ran in
+    // on_pre_step(), app.bad throws in on_step_begin(); applied set {1} is not a contiguous
+    // prefix [0, k) -> applied_writes == nullopt.
+    {
+        Agent agent;
+        bool rx = true;
+        int bad = 0;
+        agent.input(
+            "app.bad", [&] { return bad; },
+            [&](int v) {
+                if (v < 0)
+                {
+                    throw std::runtime_error("boom");
+                }
+                bad = v;
+            });
+        agent.pre_step_input("pre.rx", &rx);
+        CHECK(agent.submit(Command{1, {{"app.bad", std::int64_t{-1}}, {"pre.rx", false}}, at(0ms)}).status ==
+              SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        CHECK(!rx);
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Rejected);
+        CHECK(results[0].reason == "app.bad: a setter threw: boom");
+        CHECK(!results[0].applied_writes.has_value());
+        CHECK(!rx);
+        CHECK_EQ(bad, 0);
+    }
+
+    // Contiguous prefix in on_step_begin(): [0: pre.rx, 1: app.bad(throws)] -> applied set {0} is
+    // exact contiguous prefix [0, 1) -> applied_writes == 1.
+    {
+        Agent agent;
+        bool rx = true;
+        int bad = 0;
+        agent.pre_step_input("pre.rx", &rx);
+        agent.input(
+            "app.bad", [&] { return bad; },
+            [&](int v) {
+                if (v < 0)
+                {
+                    throw std::runtime_error("boom");
+                }
+                bad = v;
+            });
+        CHECK(agent.submit(Command{1, {{"pre.rx", false}, {"app.bad", std::int64_t{-1}}}, at(0ms)}).status ==
+              SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        CHECK(!rx);
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Rejected);
+        CHECK(results[0].reason == "app.bad: a setter threw: boom");
+        CHECK(results[0].applied_writes == std::optional<std::uint32_t>{1U});
+    }
+
+    // Non-contiguous in on_pre_step(): [0: app.x, 1: pre.bad(throws)] -> app.x was skipped in
+    // on_pre_step() before pre.bad threw at index 1 -> applied_writes == nullopt.
+    {
+        Agent agent;
+        int x = 0;
+        bool pre_bad = true;
+        agent.input("app.x", &x);
+        agent.pre_step_input(
+            "pre.bad", [&] { return pre_bad; },
+            [&](bool v) {
+                if (!v)
+                {
+                    throw std::runtime_error("pre boom");
+                }
+                pre_bad = v;
+            });
+        CHECK(agent.submit(Command{1, {{"app.x", std::int64_t{7}}, {"pre.bad", false}}, at(0ms)}).status ==
+              SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Rejected);
+        CHECK(results[0].reason == "pre.bad: a setter threw: pre boom");
+        CHECK(!results[0].applied_writes.has_value());
+        CHECK_EQ(x, 0);
+    }
+
+    // Contiguous prefix in on_pre_step(): [0: pre.rx, 1: pre.bad(throws), 2: app.x] -> applied set
+    // {0} is exact contiguous prefix [0, 1) -> applied_writes == 1.
+    {
+        Agent agent;
+        bool rx = true;
+        bool pre_bad = true;
+        int x = 0;
+        agent.pre_step_input("pre.rx", &rx);
+        agent.pre_step_input(
+            "pre.bad", [&] { return pre_bad; },
+            [&](bool v) {
+                if (!v)
+                {
+                    throw std::runtime_error("pre boom");
+                }
+                pre_bad = v;
+            });
+        agent.input("app.x", &x);
+        CHECK(agent.submit(Command{1, {{"pre.rx", false}, {"pre.bad", false}, {"app.x", std::int64_t{7}}}, at(0ms)}).status ==
+              SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        agent.on_step_begin(at(0ms));
+        agent.on_step_end(at(0ms));
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Rejected);
+        CHECK(results[0].applied_writes == std::optional<std::uint32_t>{1U});
+        CHECK(!rx);
+        CHECK_EQ(x, 0);
+    }
+
+    // Mixed command cancelled by finish() after on_pre_step() and before on_step_begin()
+    // already applied its pre-step writes -> applied_writes == nullopt (not 0).
+    {
+        Agent agent;
+        bool rx = true;
+        int x = 0;
+        agent.pre_step_input("pre.rx", &rx);
+        agent.input("app.x", &x);
+        CHECK(agent.submit(Command{1, {{"pre.rx", false}, {"app.x", std::int64_t{9}}}, at(0ms)}).status ==
+              SubmitStatus::Queued);
+
+        agent.on_pre_step(at(0ms));
+        CHECK(!rx);
+        CHECK_EQ(x, 0);
+        agent.finish();
+
+        std::vector<CommandResult> results;
+        agent.drain_results(results);
+        CHECK_EQ(results.size(), std::size_t{1});
+        CHECK(results[0].status == CommandStatus::Cancelled);
+        CHECK(!results[0].applied_writes.has_value());
+    }
+}

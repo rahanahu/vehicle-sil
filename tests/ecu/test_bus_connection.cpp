@@ -216,3 +216,310 @@ TEST_CASE(ecu_log_forwards_structured_events_with_step_timestamp)
     CHECK(events[2].level == control::EventLevel::Error);
     CHECK(events[2].text == "fault active");
 }
+
+namespace {
+
+class DrainingCanPort final : public can::Port
+{
+public:
+    [[nodiscard]] can::TimeDomain time_domain() const noexcept override { return can::TimeDomain::Virtual; }
+    [[nodiscard]] can::TransmitCapabilities transmit_capabilities() const noexcept override
+    {
+        return can::TransmitCapabilities::Correlated;
+    }
+    std::size_t release_before(SimTime now, can::FrameSink sink) override
+    {
+        std::size_t count = 0;
+        while (!inbox.empty() && inbox.front().time < now)
+        {
+            sink(inbox.front());
+            inbox.erase(inbox.begin());
+            ++count;
+        }
+        return count;
+    }
+    can::SendResult send(const can::TimedFrame& frame) override { return send(frame, 0); }
+    can::SendResult send(const can::TimedFrame& frame, std::uint64_t token) override
+    {
+        sent.emplace_back(frame.frame.id, token);
+        return can::SendResult::Accepted;
+    }
+    std::size_t release_events_before(SimTime now, can::PortEventSink sink) override
+    {
+        std::size_t count = 0;
+        while (!events.empty() && events.front().time < now)
+        {
+            sink(events.front());
+            events.erase(events.begin());
+            ++count;
+        }
+        return count;
+    }
+
+    std::vector<can::TimedFrame> inbox;
+    std::vector<can::PortEvent> events;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> sent;
+};
+
+class DrainingEthPort final : public eth::Port
+{
+public:
+    [[nodiscard]] eth::TimeDomain time_domain() const noexcept override { return eth::TimeDomain::Virtual; }
+    [[nodiscard]] eth::TransmitCapabilities transmit_capabilities() const noexcept override
+    {
+        return eth::TransmitCapabilities::Correlated;
+    }
+    std::size_t release_before(SimTime now, eth::FrameSink sink) override
+    {
+        std::size_t count = 0;
+        while (!inbox.empty() && inbox.front().time < now)
+        {
+            sink(inbox.front());
+            inbox.erase(inbox.begin());
+            ++count;
+        }
+        return count;
+    }
+    eth::SendResult send(const eth::TimedFrame& frame) override { return send(frame, 0); }
+    eth::SendResult send(const eth::TimedFrame&, std::uint64_t token) override
+    {
+        sent_tokens.push_back(token);
+        return eth::SendResult::Accepted;
+    }
+    std::size_t release_events_before(SimTime now, eth::PortEventSink sink) override
+    {
+        std::size_t count = 0;
+        while (!events.empty() && events.front().time < now)
+        {
+            sink(events.front());
+            events.erase(events.begin());
+            ++count;
+        }
+        return count;
+    }
+
+    std::vector<eth::TimedFrame> inbox;
+    std::vector<eth::PortEvent> events;
+    std::vector<std::uint64_t> sent_tokens;
+};
+
+class RecordingLinPort final : public vehicle_sil::lin::LinPort
+{
+public:
+    void set_listener(vehicle_sil::lin::LinPortListener* l) override { listener = l; }
+    void open() override {}
+    void send_header(SimTime, vehicle_sil::lin::LinId id, std::uint8_t, vehicle_sil::lin::LinChecksumModel) override
+    {
+        headers_sent.push_back(id);
+    }
+    void send_frame(SimTime, const vehicle_sil::lin::LinFrame& frame) override { frames_sent.push_back(frame.id); }
+    void send_go_to_sleep(SimTime) override { ++sleep_sent; }
+    void respond(SimTime, const vehicle_sil::lin::LinFrame& frame) override { responses_sent.push_back(frame.id); }
+    void send_wakeup(SimTime) override { ++wakeups_sent; }
+    void resume() override {}
+
+    vehicle_sil::lin::LinPortListener* listener = nullptr;
+    std::vector<vehicle_sil::lin::LinId> headers_sent;
+    std::vector<vehicle_sil::lin::LinId> frames_sent;
+    std::vector<vehicle_sil::lin::LinId> responses_sent;
+    int sleep_sent = 0;
+    int wakeups_sent = 0;
+};
+
+class RecordingLinListener final : public vehicle_sil::lin::LinPortListener
+{
+public:
+    void on_header(SimTime, vehicle_sil::lin::LinId id) override { headers.push_back(id); }
+    void on_response(SimTime, const vehicle_sil::lin::LinFrame& frame, vehicle_sil::lin::LinResultStatus) override
+    {
+        responses.push_back(frame.id);
+    }
+    void on_go_to_sleep(SimTime) override { ++sleeps; }
+    void on_wakeup(SimTime) override { ++wakeups; }
+
+    std::vector<vehicle_sil::lin::LinId> headers;
+    std::vector<vehicle_sil::lin::LinId> responses;
+    int sleeps = 0;
+    int wakeups = 0;
+};
+
+} // namespace
+
+TEST_CASE(bus_connection_directional_gates_can_and_eth_preserve_tx_and_events_under_rx_block)
+{
+    using namespace std::chrono_literals;
+    BusConnection conn;
+    const auto* can1 = conn.register_bus("CAN1");
+    const auto* can2 = conn.register_bus("CAN2");
+    const auto* eth1 = conn.register_bus("ETH1");
+    CHECK(can1 != nullptr && can2 != nullptr && eth1 != nullptr);
+    CHECK(conn.register_bus("CAN1") == can1); // idempotent
+    CHECK(conn.register_bus("") == nullptr);
+
+    DrainingCanPort rawCan1;
+    DrainingCanPort rawCan2;
+    DrainingEthPort rawEth1;
+    GatedCanPort gateCan1(rawCan1, conn, can1);
+    GatedCanPort gateCan2(rawCan2, conn, can2);
+    GatedEthPort gateEth1(rawEth1, conn, eth1);
+
+    const can::TimedFrame cf{SimTime{10ms}, can::Frame{0x123, can::IdFormat::Standard, 1, {0x42}}};
+    std::array<std::uint8_t, eth::kHeaderBytes> ethBytes{};
+    const eth::TimedFrame ef{SimTime{10ms}, *eth::Frame::from(ethBytes)};
+
+    // RX-only block on CAN1 & ETH1: TX and PortEvents pass; RX frames are drained and dropped; CAN2 unaffected.
+    conn.set_bus_rx("CAN1", false);
+    conn.set_bus_rx("ETH1", false);
+    rawCan1.inbox.push_back(cf);
+    can::PortEvent canEv{};
+    canEv.kind = can::PortEvent::Kind::TransmitCompleted;
+    canEv.time = SimTime{10ms};
+    canEv.id = 0x123;
+    canEv.token = 7;
+    rawCan1.events.push_back(canEv);
+    rawCan2.inbox.push_back(cf);
+    rawEth1.inbox.push_back(ef);
+    eth::PortEvent ethEv{};
+    ethEv.kind = eth::PortEvent::Kind::TransmitCompleted;
+    ethEv.time = SimTime{10ms};
+    ethEv.token = 9;
+    rawEth1.events.push_back(ethEv);
+
+    CHECK(gateCan1.send(cf, 7) == can::SendResult::Accepted);
+    CHECK(gateEth1.send(ef, 9) == eth::SendResult::Accepted);
+    CHECK_EQ(rawCan1.sent.size(), 1u);
+    CHECK_EQ(rawEth1.sent_tokens.size(), 1u);
+
+    std::size_t can1Rx = 0, can2Rx = 0, eth1Rx = 0;
+    std::size_t can1Ev = 0, eth1Ev = 0;
+    CHECK_EQ(gateCan1.release_before(SimTime{20ms}, [&](const can::TimedFrame&) { ++can1Rx; }), 0u);
+    CHECK_EQ(rawCan1.inbox.size(), 0u); // drained and discarded
+    CHECK_EQ(gateCan1.release_events_before(SimTime{20ms}, [&](const can::PortEvent&) { ++can1Ev; }), 1u);
+    CHECK_EQ(can1Rx, 0u);
+    CHECK_EQ(can1Ev, 1u);
+
+    CHECK_EQ(gateCan2.release_before(SimTime{20ms}, [&](const can::TimedFrame&) { ++can2Rx; }), 1u);
+    CHECK_EQ(can2Rx, 1u);
+
+    CHECK_EQ(gateEth1.release_before(SimTime{20ms}, [&](const eth::TimedFrame&) { ++eth1Rx; }), 0u);
+    CHECK_EQ(rawEth1.inbox.size(), 0u); // drained and discarded
+    CHECK_EQ(gateEth1.release_events_before(SimTime{20ms}, [&](const eth::PortEvent&) { ++eth1Ev; }), 1u);
+    CHECK_EQ(eth1Rx, 0u);
+    CHECK_EQ(eth1Ev, 1u);
+
+    // TX-only block on CAN1: send fails, RX passes.
+    conn.set_bus_rx("CAN1", true);
+    conn.set_bus_tx("CAN1", false);
+    rawCan1.inbox.push_back(cf);
+    CHECK(gateCan1.send(cf, 8) == can::SendResult::Failed);
+    CHECK_EQ(gateCan1.release_before(SimTime{20ms}, [&](const can::TimedFrame&) { ++can1Rx; }), 1u);
+    CHECK_EQ(can1Rx, 1u);
+
+    // Global ecu.connected = false overrides per-bus true.
+    conn.set_bus_tx("CAN1", true);
+    conn.begin_step(SimTime{30ms});
+    conn.set(false);
+    CHECK(gateCan1.send(cf, 10) == can::SendResult::Failed);
+    CHECK(gateCan2.send(cf, 10) == can::SendResult::Failed);
+}
+
+TEST_CASE(gated_lin_port_checks_tx_on_respond_and_rx_on_response)
+{
+    using namespace std::chrono_literals;
+    namespace lin = vehicle_sil::lin;
+
+    BusConnection conn;
+    const auto* linBus = conn.register_bus("LIN1");
+
+    // Master port: rx-only block snapshots kNone on send_header() so slave response is dropped,
+    // while send_frame() (master-published frame TX completion) still passes on_response().
+    RecordingLinPort innerMaster;
+    RecordingLinListener masterListener;
+    vehicle_sil::detail::GatedLinPort masterGate(innerMaster, conn, lin::LinRole::Master, linBus);
+    masterGate.set_listener(&masterListener);
+
+    lin::LinFrame frame{};
+    frame.id = 0x11;
+    frame.data_length = 1;
+    lin::LinFrame masterFrame{};
+    masterFrame.id = 0x10;
+    masterFrame.data_length = 1;
+
+    conn.set_bus_rx("LIN1", false);
+    masterGate.send_header(SimTime{10ms}, 0x11, 1, lin::LinChecksumModel::Enhanced);
+    CHECK_EQ(innerMaster.headers_sent.size(), 1u);
+    innerMaster.listener->on_response(SimTime{10ms}, frame, lin::LinResultStatus::Ok);
+    CHECK(masterListener.responses.empty()); // blocked by bus rx gate snapshotted at send_header()
+
+    // Master-published frame while rx == false, tx == true: TX completion passes on_response().
+    masterGate.send_frame(SimTime{15ms}, masterFrame);
+    CHECK_EQ(innerMaster.frames_sent.size(), 1u);
+    innerMaster.listener->on_response(SimTime{15ms}, masterFrame, lin::LinResultStatus::Ok);
+    CHECK_EQ(masterListener.responses.size(), 1u);
+    CHECK_EQ(masterListener.responses[0], static_cast<lin::LinId>(0x10));
+
+    // Re-enable rx, send header, then toggle rx=false mid-slot: response still passes deterministically.
+    conn.set_bus_rx("LIN1", true);
+    masterGate.send_header(SimTime{20ms}, 0x11, 1, lin::LinChecksumModel::Enhanced);
+    conn.set_bus_rx("LIN1", false);
+    innerMaster.listener->on_response(SimTime{20ms}, frame, lin::LinResultStatus::Ok);
+    CHECK_EQ(masterListener.responses.size(), 2u);
+    CHECK_EQ(masterListener.responses[1], static_cast<lin::LinId>(0x11));
+    conn.set_bus_rx("LIN1", true);
+
+    // Slave port: tx-only block allows on_header/on_response, blocks respond() and send_wakeup().
+    RecordingLinPort innerSlave;
+    RecordingLinListener slaveListener;
+    vehicle_sil::detail::GatedLinPort slaveGate(innerSlave, conn, lin::LinRole::Slave, linBus);
+    slaveGate.set_listener(&slaveListener);
+
+    conn.set_bus_tx("LIN1", false);
+    innerSlave.listener->on_header(SimTime{20ms}, 0x11);
+    innerSlave.listener->on_response(SimTime{20ms}, frame, lin::LinResultStatus::Ok);
+    CHECK_EQ(slaveListener.headers.size(), 1u);
+    CHECK_EQ(slaveListener.responses.size(), 1u);
+    slaveGate.respond(SimTime{20ms}, frame);
+    slaveGate.send_wakeup(SimTime{20ms});
+    CHECK(innerSlave.responses_sent.empty());
+    CHECK_EQ(innerSlave.wakeups_sent, 0);
+
+    conn.set_bus_tx("LIN1", true);
+    slaveGate.respond(SimTime{20ms}, frame);
+    CHECK_EQ(innerSlave.responses_sent.size(), 1u);
+}
+
+TEST_CASE(bus_connection_declare_buses_is_atomic_on_direct_agent_name_clash)
+{
+    namespace control = vehicle_sil::control;
+    vehicle_sil::detail::EcuAgent holder("TestEcu: ", [&holder](control::Agent& a) {
+        a.bind_driver({}, [&holder] {
+            holder.declare_bus_variables();
+            holder.end_declarations();
+        });
+    });
+    static_cast<void>(holder.register_bus("CAN1"));
+    bool clash = false;
+    holder.get().input("ecu.bus.CAN1.rx", &clash);
+    CHECK_EQ(holder.get().schema().size(), std::size_t{2}); // ecu.connected + direct ecu.bus.CAN1.rx
+
+    // complete_schema() must fail atomically without partially registering .connected or .tx.
+    CHECK(vehicle_sil::unit::throws<std::invalid_argument>([&] { holder.get().complete_schema(); }));
+    CHECK_EQ(holder.get().schema().size(), std::size_t{2});
+
+    const auto described = holder.described_variables();
+    std::size_t connected_count = 0;
+    std::size_t tx_count = 0;
+    for (const auto& info : described)
+    {
+        if (info.name == "ecu.bus.CAN1.connected")
+        {
+            ++connected_count;
+        }
+        if (info.name == "ecu.bus.CAN1.tx")
+        {
+            ++tx_count;
+        }
+    }
+    CHECK_EQ(connected_count, std::size_t{1});
+    CHECK_EQ(tx_count, std::size_t{1});
+}

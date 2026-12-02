@@ -157,7 +157,7 @@ An implementation that keeps returning a past deadline after the step violates t
 - `token` (`std::uint64_t`) is opaque and scoped per channel; `0` is a normal valid token, never a sentinel.
 - Synchronous `RawSendStatus::QueueFull` (`send_capacity` reached in the step) and `RawSendStatus::InvalidFrame` are unaccepted: they increment `sends_rejected`, emit no `TransmitEvent`, and do not change `outstanding`. The caller may retry the same token immediately on a later step without double send or double completion.
 - Once `send()` returns `Ok` on a `TransmitCapabilities::Correlated` backend (`transmit_capabilities()` queries the bound port), the token remains in flight (`outstanding`) until it reaches a terminal outcome: delivered as `TransmitEvent::Kind::Completed` or `Failed`, accounted for by `EventOverflow` (`port_event_overflows`) or `transmit_event_overflows`, or observed remaining in `outstanding` after `close()` / shutdown. Reusing a token before its terminal outcome makes the two in-flight events indistinguishable to the caller.
-- Under `ecu.connected == false` or `CanBusSimulator` TX suppression (`CanTransmitStatus::Canceled`), `RawChannel` emits `TransmitEvent::Kind::Failed` only and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Embedded ECUs or integrated DLLs that hold a transmit mailbox until `TxConfirmation` (or retry indefinitely on failure) can therefore fill their sender-side buffer; use an `Rx`-only fault on the receiver when testing receiver timeout without stalling the sender.
+- Under `ecu.connected == false`, per-bus TX gate suppression (`ecu.bus.<net>.connected == false` or `ecu.bus.<net>.tx == false`), or `CanBusSimulator` TX suppression (`CanTransmitStatus::Canceled`), `RawChannel` emits `TransmitEvent::Kind::Failed` only and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Embedded ECUs or integrated DLLs that hold a transmit mailbox until `TxConfirmation` (or retry indefinitely on failure) can therefore fill their sender-side buffer; use an `Rx`-only cut on the receiver (`CanBusSimulator` `direction: rx` or `ecu.bus.<net>.rx == false`) when testing receiver timeout without stalling the sender. An `ecu.bus.<net>.rx == false` gate discards only received frames and does not affect `send()`, `TransmitCompleted`, or `outstanding`.
 - On a `TransmitCapabilities::None` backend, `Accepted` port sends do not increment `outstanding` and do not synthesize `Completed` events.
 
 ### Timestamp semantics and intra-step ordering
@@ -168,7 +168,7 @@ An implementation that keeps returning a past deadline after the step violates t
 |---|---|---|
 | Timed bus or network simulator (`VirtualCanBus` with timing, `CanBusSimulator`) | `T` | Bus/simulator completion or failure time (`tx.end` or simulator timestamp) |
 | Timing-less `VirtualCanBus` or SIL Kit trivial simulation | `T` | `T` |
-| `flush()` rejection (`ecu.connected == false`, port `QueueFull`, or port `Failed`) | `T` | `T` |
+| `flush()` rejection (`ecu.connected == false`, `ecu.bus.<net>.{connected,tx} == false`, port `QueueFull`, or port `Failed`) | `T` | `T` |
 
 - `Accepted` (`send() == Ok`) is strictly separated from transmit completion: `on_transmit` is never invoked in step `T` (neither inside `send()` nor inside `flush()`).
 - Frames accepted by `send()` in step `T` that are rejected in `flush()` increment `frames_dropped` and append `TransmitEvent{Failed, token, id, T, T}` to pre-allocated `flush_failed_` storage (capacity `send_capacity`).
@@ -225,11 +225,13 @@ The host holds, in registration order, the pairs of protocol processing (`Steppa
 
 | Phase | What happens |
 |---|---|
-| 1 | `begin(now)` |
+| 1 | `before_step(now)` callback if set (`set_before_step()`), then `begin(now)` |
 | 2 | `on_port_event()` for the events the port releases, and `receive()` for its frames |
 | 3 | `process()` |
 | 4 | The application runs once |
 | 5 | `flush(port)` |
+
+`Peer` and `LocalBench` wire `set_before_step()` to `control::Agent::on_pre_step(now)` so `pre_step` Control variables (the per-bus directional gates `ecu.bus.<net>.{connected,tx,rx}`) take effect before `receive(now)` runs in phase 2, giving symmetric half-open `[T1, T2)` intervals for both TX and RX.
 
 The time of a step must be greater than that of the previous step.
 
@@ -269,7 +271,7 @@ The host's `next_deadline()` is the minimum of the `next_deadline()` of all its 
 ## Driving in virtual time
 
 - `StepDriver` (`vehicle_sil::step`) advances several hosts in virtual time without SIL Kit.
-  - Each host can have its own step size. Steps run in order of (start time, registration order).
+  - Each host can have its own step size. At each virtual time `now`, `StepDriver` first runs `before_step(now)` (idempotent for the same `now`) across all hosts due at `now`, then runs their steps in registration order.
   - This order is one of the orders that SIL Kit time synchronization allows.
 - Shutdown order in a test loop: stop using the `StepDriver` that advances the host → destroy the protocol processing and the host → destroy the ports (owned by the virtual bus).
 - With SIL Kit, use `vehicle_sil::bind_host(runtime, host)` (`vehicle_sil/core/bind_host.hpp`): the step handler of the `ParticipantRuntime` calls `host.step(now)`.

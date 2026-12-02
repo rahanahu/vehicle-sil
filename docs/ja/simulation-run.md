@@ -432,18 +432,32 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 Run に 1 件以上の CAN 障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent` の `faults` を統合）、ランチャーは `vehicle_sil_can_bus_simulator` を Run 単位の協調 participant として自動的に起動・管理し、ルール別の適用実績を `--timeline`（`faults[]`、[timeline.md](timeline.md)）および Events v4（`"fault"` イベント、[simulation-events.md](simulation-events.md)）へ記録します。障害ルールが 0 件の Run では `vehicle_sil_can_bus_simulator` を起動しません。
 
+また、実行中に特定 1 本のバス `<net>`（CAN、LIN、Ethernet）だけを方向別に抜線・再接続したい場合は、シナリオ `steps:` の `set:`（`wait_until` 後の条件連動抜線を含む）、Python Control SDK、またはブラウザ GUI の通常変数操作から、ECU の組み込み Control 変数 `ecu.bus.<net>.connected`（`both`）、`ecu.bus.<net>.tx`、`ecu.bus.<net>.rx` に `false` / `true` を書き込みます（[ecu-executable.md](ecu-executable.md#組み込みのバス接続変数) の「組み込みのバス接続変数」）。
+
+### バス側 `faults` と ECU 側ゲートの使い分け
+
+| 観点 | バス側 `faults`（`vehicle_sil_can_bus_simulator`） | バス別 ECU ゲート（`ecu.bus.<net>.{connected,tx,rx}`） | 全バス一括切断（`ecu.connected`） |
+|---|---|---|---|
+| 対象バス | CAN のみ（ネットワーク・participant・任意コントローラー） | 特定 1 バス `<net>`（CAN、LIN、Ethernet） | ECU の全バス一括 |
+| 発火方法 | 実行前に宣言する固定仮想時刻区間 `[from_ms, until_ms)` | 実行中に動的操作: シナリオ `steps:` の `set:`（`wait_until` 後を含む）、Python SDK、GUI の通常変数操作 | 実行中に動的操作: シナリオ `steps:` の `set:`、Python SDK、GUI の通常変数操作 |
+| `vehicle_sil_can_bus_simulator` 起動 | あり（Run 単位） | なし | なし |
+| `T1` → `T2` の遮断区間 | 模擬ワイヤ時刻上の `[T1, T2)`（`step_sim` 境界） | TX・RX とも対称な `[T1, T2)`（ステップ `T` のポート受信前に適用） | TX: `[T1, T2)`、RX: `(T1, T2]`（ステップ `T` のポート受信後に適用） |
+| 再接続時の J1939 `announce_again()` | なし | なし | あり（`NetworkOptions::on_reconnect` に従う） |
+| 非 `ecu_main` / `--no-control` participant | 対象可 | Control リンクが必要 | Control リンクが必要 |
+
 ### 送信完了通知（`TxConfirmation`）と送信バッファ詰まりの使い分け
 
-`ecu.connected = false` または送信側の遮断（`direction: tx` または `both`）のあいだ、`RawChannel` や `eth::Channel` などのチャネル層はステップ末に `TransmitEvent::Failed` のみを返し、`TransmitCompleted`（`TxConfirmation`）を返しません。
+`ecu.connected = false`、バス別の送信ゲート遮断（`ecu.bus.<net>.connected = false` または `ecu.bus.<net>.tx = false`）、または `vehicle_sil_can_bus_simulator` での送信側遮断（`direction: tx` または `both`）のあいだ、`RawChannel` や `eth::Channel` などのチャネル層はステップ末に `TransmitEvent::Failed` のみを返し、`TransmitCompleted`（`TxConfirmation`）を返しません。
 
 - そのため、`TxConfirmation` 待ちで送信メールボックス／スロットを解放する組込み ECU・統合 DLL や、無限リトライを行う送信実装では、TX 遮断中に送信側バッファが詰まり得ます。
-- 送信側バッファを詰まらせずに受信側の通信タイムアウトや途絶検出を検証したい場合は、送信側の `tx` 遮断ではなく、受信側 participant への `rx`-only 遮断（`direction: rx`）を使ってください。
+- 送信側バッファを詰まらせずに受信側の通信タイムアウトや途絶検出を検証したい場合は、送信側の `tx` 遮断ではなく、受信側 participant への `rx`-only 遮断（`faults` の `direction: rx` または `ecu.bus.<net>.rx = false`）を使ってください。`ecu.bus.<net>.rx = false` は受信フレームだけを破棄し、自 ECU の送信・`TransmitCompleted`（`TxConfirmation`）・`outstanding` 管理には一切影響しません。
 
 ### CAN 選択通信障害の制約事項
 
 - **Tap 配置の非対称性**: 受動的なバス記録（`--record-can` / `can_frames[]`）は模擬バス上の観測であり `can_frames[]` を改変しません。`tx` 遮断でキャンセルされたフレームはバスへ出ない一方、特定の受信側のみを `rx` 遮断したフレームはバス上に現れ、対象外の受信側へ届きます。反対に、ECU 内の `TapPort` は `vehicle_sil_can_bus_simulator` ではなく ECU と SIL Kit ポートの境界に配置されます。
 - **`1 × step_sim` の因果遅延**: `vehicle_sil_can_bus_simulator` は協調 `time_step_ms`（`step_sim`）境界で CAN フレームを解決するため、送信フレームの配送には `1 × step_sim` の因果遅延が生じ、障害区間の境界も `step_sim` に量子化されます。
-- **J1939 `announce_again()` の差異（ECU 切断 vs バス障害）**: ECU 層で `ecu.connected` を `false` → `true` に戻す再接続では J1939 の `announce_again()`（アドレスクレーム再送）が自動で走ります。これに対し、`vehicle_sil_can_bus_simulator` 上の選択障害（`faults`）は `ecu.connected == true` のまま維持されるため、障害区間終了時に `announce_again()` は自動で発火しません。
+- **`CanBusSimulator` と ECU 側ゲートの併用時の注意**: 同じ Run で `vehicle_sil_can_bus_simulator` が動いているときに `T1` で ECU 側の TX ゲート（`ecu.bus.<net>.{connected,tx} = false` または `ecu.connected = false`）を閉じると、`T1` 以降の新たな送信は止まりますが、`T1` より前に送信されて既に `CanBusSimulator` 内の FIFO へ入っているフレームはシミュレーター側に残存し `T1` 以降に配送され得ます。`T1` 時点でシミュレーター内キューや境界またぎフレームも確実にキャンセルしたい場合は、バス側 `faults` ルールを使ってください。
+- **J1939 `announce_again()` の差異**: `ecu.connected` を `false` → `true` に戻す再接続では J1939 の `announce_again()`（アドレスクレーム再送）が自動で走ります。これに対し、バス別ゲート（`ecu.bus.<net>.{connected,tx,rx}` の `false` → `true`）の再接続や `vehicle_sil_can_bus_simulator` 上の選択障害（`faults`）区間終了時には `announce_again()` は自動で発火しません。
 - **J1939 TP RTS/CTS（`T2`/`T3`）の継続**: 選択的な CAN 遮断中も、進行中の J1939 Transport Protocol RTS/CTS セッションはシミュレーターによってリセットされず、`T2`/`T3` タイマーは仮想時間に従って進み通常のタイムアウト・中断処理を行います。
 
 ## 止め方
@@ -1080,7 +1094,7 @@ passed: 0 errors, 1 warning, 1 note
       "log": null,
       "control_link": {
         "state": "connected",
-        "variables": 22,
+        "variables": 25,
         "version": null,
         "late_messages": 0
       }
@@ -1098,7 +1112,7 @@ passed: 0 errors, 1 warning, 1 note
       "log": null,
       "control_link": {
         "state": "connected",
-        "variables": 22,
+        "variables": 25,
         "version": null,
         "late_messages": 0
       }

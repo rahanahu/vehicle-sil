@@ -53,22 +53,35 @@ void StepDriver::run_until(SimTime end)
     }
     while (true)
     {
-        // The first entry with the earliest start time: (start time, registration order).
-        Entry* next = &entries_.front();
-        for (auto& entry : entries_)
+        SimTime earliest = entries_.front().next;
+        for (const auto& entry : entries_)
         {
-            if (entry.next < next->next)
+            if (entry.next < earliest)
             {
-                next = &entry;
+                earliest = entry.next;
             }
         }
-        if (next->next >= end)
+        if (earliest >= end)
         {
             return;
         }
-        const SimTime now = next->next;
-        next->next = now + next->step; // advance first: a failed step is not retried
-        next->host->step(now);
+        // Run before_step(earliest) on every host due at `earliest` before stepping any of them so
+        // synchronous cross-host deliveries (VirtualLinBus) see all due hosts' pre-step state.
+        for (auto& entry : entries_)
+        {
+            if (entry.next == earliest)
+            {
+                entry.host->run_before_step(earliest);
+            }
+        }
+        for (auto& entry : entries_)
+        {
+            if (entry.next == earliest)
+            {
+                entry.next = earliest + entry.step; // advance first: a failed step is not retried
+                entry.host->step(earliest);
+            }
+        }
     }
 }
 

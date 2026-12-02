@@ -214,7 +214,7 @@ Peer::Peer(PeerOptions options) :
         }
     }
     runtime_ = std::make_unique<ParticipantRuntime>(std::move(runtimeOptions));
-    host_.set_before_step([this](SimTime now) { agent_.set_log_time(now); });
+    host_.set_before_step([this](SimTime now) { agent_.before_step(now); });
     host_.set_application([this](SimTime now) { run_application(now); });
     agent_.connection().set_on_reconnect([this] {
         for (const auto& c : channels_)
@@ -562,6 +562,7 @@ j1939::Network& Peer::j1939(std::string network_name, J1939ChannelOptions option
         c.network = std::make_unique<j1939::Network>(std::move(options.network));
         c.j1939_node_entries = std::move(entries);
         host_.add(*c.network, *c.tap);
+        c.gate->set_bus(agent_.register_bus(c.name));
     }
     catch (...)
     {
@@ -604,6 +605,7 @@ j1939::Network& Peer::j1939(std::string name, std::unique_ptr<can::Port> port, j
         c.tap = std::make_unique<can::TapPort>(*c.gate);
         c.network = std::make_unique<j1939::Network>(std::move(options));
         host_.add(*c.network, *c.tap); // std::logic_error for a port of the other time domain
+        c.gate->set_bus(agent_.register_bus(c.name));
     }
     catch (...)
     {
@@ -676,6 +678,7 @@ can::RawChannel& Peer::add_can(const std::string& network, can::RawChannelOption
         r.port = std::make_unique<can::SilKitCanPort>(*canController, portOptions);
         r.gate = std::make_unique<detail::GatedCanPort>(*r.port, agent_.connection());
         host_.add(*r.channel, *r.gate);
+        r.gate->set_bus(agent_.register_bus(r.name));
     }
     catch (...)
     {
@@ -831,6 +834,7 @@ lin::LinMaster& Peer::add_lin_master(const std::string& network, lin::LinSchedul
     try
     {
         node.master = std::make_unique<lin::LinMaster>(*node.gate, std::move(schedule), options_.virtual_time->step, options);
+        node.gate->set_bus(agent_.register_bus(node.name));
     }
     catch (...)
     {
@@ -851,6 +855,7 @@ lin::LinSlave& Peer::add_lin_slave(const std::string& network, lin::LinSlaveOpti
     try
     {
         node.slave = std::make_unique<lin::LinSlave>(*node.gate, std::move(options));
+        node.gate->set_bus(agent_.register_bus(node.name));
     }
     catch (...)
     {
@@ -916,6 +921,7 @@ eth::Channel& Peer::add_ethernet(const std::string& network, eth::ChannelOptions
         e.channel = std::make_unique<eth::Channel>(*e.gate, std::move(options));
         host_.add(*e.channel);
         e.order = added_++;
+        e.gate->set_bus(agent_.register_bus(e.name));
     }
     catch (...)
     {
@@ -967,12 +973,18 @@ void Peer::bind_agent(control::Agent& agent)
         };
     }
     agent.bind_driver(std::move(wakeup), [this, &agent] {
+        const std::string who = "vehicle_sil::Peer \"" + options_.participant + "\": ";
+        if (options_.monitor)
+        {
+            detail::check_peer_monitoring(*this, agent, who);
+        }
+        agent_.declare_bus_variables();
         agent_.end_declarations(); // describe() leaves the monitoring outputs out
         if (options_.monitor)
         {
             try
             {
-                monitor_ = detail::add_peer_monitoring(*this, agent, "vehicle_sil::Peer \"" + options_.participant + "\": ");
+                monitor_ = detail::add_peer_monitoring(*this, agent, who);
             }
             catch (...)
             {

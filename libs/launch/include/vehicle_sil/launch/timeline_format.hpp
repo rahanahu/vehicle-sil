@@ -6,6 +6,7 @@
 // schema/timeline.schema.json.
 #pragma once
 
+#include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/run_outcome.hpp"
 #include "vehicle_sil/scenario/can_log.hpp"
@@ -50,10 +51,21 @@ struct TimelineInput
     bool record_can = false;
     /// Per-rule selective CAN fault command and effective application telemetry (empty = omitted).
     std::vector<runner::FaultRun> faults{};
+    /// Optional check report used to resolve executable bus names (--map-network) to simulation
+    /// network names when synthesizing placement="ecu_gate" fault intervals from recorded series.
+    const config::CheckReport* check = nullptr;
+    /// True when the simulation aborted (open-ended ecu_gate faults end with "aborted" instead of
+    /// "run_ended").
+    bool run_aborted = false;
     /// The findings of the check and of the run; the file takes those of the scenario
     /// (timeline_takes_finding()).
     std::vector<config::Finding> findings{};
 };
+
+/// Synthesizes placement="ecu_gate" FaultRun intervals from `<Participant>.ecu.bus.<net>.{connected|tx|rx}`
+/// transitions recorded in `input.record`, indexed sequentially after `input.faults`.
+/// Returns an empty vector when `input.record` is null or no bus gate ever became false.
+[[nodiscard]] std::vector<runner::FaultRun> synthesize_ecu_gate_faults(const TimelineInput& input);
 
 /// Whether a timeline file has the finding with this code: whole if it is about the scenario
 /// ("scenario-..."); with its code alone (`code_only`: its message has numbers that differ from

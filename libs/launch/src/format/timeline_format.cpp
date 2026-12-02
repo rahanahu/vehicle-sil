@@ -628,6 +628,347 @@ void write_faults(JsonWriter& w, const std::vector<runner::FaultRun>& faults)
     w.end_array();
 }
 
+struct ParsedGateVariable
+{
+    std::string participant;
+    std::string network;
+    config::CanFaultDirection direction = config::CanFaultDirection::Both;
+    SimDuration ecu_step{};
+};
+
+double to_ms_double(SimTime t)
+{
+    const std::int64_t ns = to_ns(t);
+    return ns <= 0 ? 0.0 : static_cast<double>(ns) / kNanosPerMilli;
+}
+
+std::int64_t to_ms_i64(SimTime t)
+{
+    const std::int64_t ns = to_ns(t);
+    return ns <= 0 ? 0 : ns / 1'000'000LL;
+}
+
+SimTime applied_step_time(SimTime at, SimDuration ecu_step)
+{
+    if (ecu_step <= SimDuration::zero())
+    {
+        return at;
+    }
+    const std::int64_t ns = to_ns(at);
+    const std::int64_t step_ns = ecu_step.count();
+    const std::int64_t rem = ns % step_ns;
+    if (rem == 0)
+    {
+        return at;
+    }
+    return at + SimDuration(rem > 0 ? step_ns - rem : -rem);
+}
+
+std::optional<std::string> resolve_executable_variable_name(const config::CheckReport* check,
+                                                            std::string_view participant,
+                                                            std::string_view seen_name)
+{
+    if (check != nullptr && check->config.has_value())
+    {
+        const auto& participants = check->config->participants;
+        for (std::size_t i = 0; i < participants.size(); ++i)
+        {
+            if (participants[i].name != participant)
+            {
+                continue;
+            }
+            if (i < check->participants.size() && check->participants[i].ecu.has_value() &&
+                check->participants[i].ecu->variables_reported)
+            {
+                const control::MappedSchema mapped = config::seen_variables(participants[i], *check->participants[i].ecu);
+                const auto& schema = mapped.schema();
+                const auto& sources = mapped.sources();
+                for (std::size_t j = 0; j < schema.size(); ++j)
+                {
+                    if (schema[j].name == seen_name)
+                    {
+                        if (j < sources.size() && !sources[j].empty())
+                        {
+                            return sources[j];
+                        }
+                        return schema[j].name;
+                    }
+                }
+                return std::nullopt;
+            }
+            for (const control::VariableMapping& m : participants[i].variables)
+            {
+                if (m.name == seen_name)
+                {
+                    if (m.absent)
+                    {
+                        return std::nullopt;
+                    }
+                    return m.from;
+                }
+            }
+            for (const control::VariableMapping& m : participants[i].variables)
+            {
+                if (!m.absent && m.from == seen_name && m.name != seen_name)
+                {
+                    return std::nullopt;
+                }
+            }
+            return std::string(seen_name);
+        }
+    }
+    return std::string(seen_name);
+}
+
+std::optional<ParsedGateVariable> parse_ecu_gate_variable(const TimelineInput& input, std::size_t variable_index)
+{
+    std::string_view participant;
+    std::string_view name;
+    SimDuration ecu_step{};
+
+    const std::size_t scenario_count = input.scenario != nullptr ? input.scenario->variables.size() : 0;
+    if (variable_index < scenario_count)
+    {
+        const scenario::ScenarioVariable& v = input.scenario->variables[variable_index];
+        if (v.participant >= input.scenario->participants.size())
+        {
+            return std::nullopt;
+        }
+        participant = input.scenario->participants[v.participant].name;
+        name = v.name;
+        ecu_step = input.scenario->participants[v.participant].step;
+    }
+    else if (input.record != nullptr)
+    {
+        const std::size_t extra_index = variable_index - scenario_count;
+        const auto& extras = input.record->extra_variables();
+        if (extra_index >= extras.size())
+        {
+            return std::nullopt;
+        }
+        participant = extras[extra_index].participant;
+        name = extras[extra_index].name;
+        ecu_step = extras[extra_index].step;
+    }
+    else
+    {
+        return std::nullopt;
+    }
+
+    if (participant.empty())
+    {
+        return std::nullopt;
+    }
+    const std::optional<std::string> resolved_name = resolve_executable_variable_name(input.check, participant, name);
+    if (!resolved_name)
+    {
+        return std::nullopt;
+    }
+    const std::string_view actual_name = *resolved_name;
+    constexpr std::string_view kPrefix = "ecu.bus.";
+    if (!actual_name.starts_with(kPrefix))
+    {
+        return std::nullopt;
+    }
+    const std::string_view rest = actual_name.substr(kPrefix.size());
+
+    config::CanFaultDirection dir = config::CanFaultDirection::Both;
+    std::string_view suffix;
+    if (rest.ends_with(".connected"))
+    {
+        dir = config::CanFaultDirection::Both;
+        suffix = ".connected";
+    }
+    else if (rest.ends_with(".tx"))
+    {
+        dir = config::CanFaultDirection::Tx;
+        suffix = ".tx";
+    }
+    else if (rest.ends_with(".rx"))
+    {
+        dir = config::CanFaultDirection::Rx;
+        suffix = ".rx";
+    }
+    else
+    {
+        return std::nullopt;
+    }
+
+    const std::string_view net = rest.substr(0, rest.size() - suffix.size());
+    if (net.empty())
+    {
+        return std::nullopt;
+    }
+
+    ParsedGateVariable out;
+    out.participant = std::string(participant);
+    out.network = std::string(net);
+    out.direction = dir;
+    out.ecu_step = ecu_step;
+    return out;
+}
+
+std::string resolve_simulation_network_name(const config::CheckReport* check, std::string_view participant,
+                                            std::string_view executable_network)
+{
+    if (check != nullptr && check->config.has_value())
+    {
+        const auto& participants = check->config->participants;
+        const std::size_t n = std::min(participants.size(), check->participants.size());
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (participants[i].name == participant)
+            {
+                if (check->participants[i].ecu.has_value())
+                {
+                    for (const config::SeenNetwork& sn : config::seen_networks(participants[i], *check->participants[i].ecu))
+                    {
+                        if (sn.executable_name == executable_network)
+                        {
+                            return sn.network.name;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return std::string(executable_network);
+}
+
+void extract_gate_faults_from_series(const TimelineInput& input, const scenario::TimelineRecord::Series& series,
+                                     const ParsedGateVariable& gate, const std::string& resolved_network,
+                                     std::vector<runner::FaultRun>& out)
+{
+    struct GateTransition
+    {
+        SimTime requested_at{};
+        SimTime effective_at{};
+        bool value = true;
+    };
+
+    std::vector<GateTransition> transitions;
+    if (!series.sampled)
+    {
+        const auto not_applied_it = std::find_if(
+            series.written.begin(), series.written.end(), [&](const scenario::TimelineRecord::Written& p) {
+                if (p.refused)
+                {
+                    return true;
+                }
+                const SimTime applied = applied_step_time(p.at, gate.ecu_step);
+                if (input.run != nullptr && input.run->over_at)
+                {
+                    return applied > *input.run->over_at;
+                }
+                return !input.record->recorded_to() || applied > *input.record->recorded_to();
+            });
+        const std::size_t applied_count = static_cast<std::size_t>(not_applied_it - series.written.begin());
+        transitions.reserve(applied_count);
+        for (std::size_t i = 0; i < applied_count; ++i)
+        {
+            const scenario::TimelineRecord::Written& p = series.written[i];
+            const auto* b = std::get_if<bool>(&p.value);
+            if (b == nullptr)
+            {
+                continue;
+            }
+            const SimTime eff = applied_step_time(p.at, gate.ecu_step);
+            if (!transitions.empty() && transitions.back().effective_at == eff)
+            {
+                transitions.back().requested_at = p.at;
+                transitions.back().value = *b;
+            }
+            else
+            {
+                transitions.push_back(GateTransition{p.at, eff, *b});
+            }
+        }
+    }
+    else
+    {
+        transitions.reserve(series.samples.size());
+        for (const scenario::TimelineRecord::Sampled& p : series.samples)
+        {
+            if (p.repeats)
+            {
+                continue;
+            }
+            const auto* b = std::get_if<bool>(&p.value);
+            if (b == nullptr)
+            {
+                continue;
+            }
+            if (!transitions.empty() && transitions.back().effective_at == p.first)
+            {
+                transitions.back().requested_at = p.first;
+                transitions.back().value = *b;
+            }
+            else
+            {
+                transitions.push_back(GateTransition{p.first, p.first, *b});
+            }
+        }
+    }
+
+    bool active = false;
+    SimTime start_req{};
+    SimTime start_eff{};
+
+    for (const GateTransition& tr : transitions)
+    {
+        if (!active && !tr.value)
+        {
+            active = true;
+            start_req = tr.requested_at;
+            start_eff = tr.effective_at;
+        }
+        else if (active && tr.value)
+        {
+            active = false;
+            runner::FaultRun f;
+            f.placement = "ecu_gate";
+            f.network = resolved_network;
+            f.participant = gate.participant;
+            f.direction = gate.direction;
+            f.requested_start_ms = to_ms_i64(start_req);
+            f.requested_end_ms = to_ms_i64(tr.requested_at);
+            f.effective_start_ms = to_ms_double(start_eff);
+            f.effective_end_ms = std::max(*f.effective_start_ms, to_ms_double(tr.effective_at));
+            f.end_reason = runner::FaultEndReason::Cleared;
+            f.drop_counts = {0, 0};
+            f.matched_controllers = 1;
+            out.push_back(std::move(f));
+        }
+    }
+
+    if (active)
+    {
+        runner::FaultRun f;
+        f.placement = "ecu_gate";
+        f.network = resolved_network;
+        f.participant = gate.participant;
+        f.direction = gate.direction;
+        f.requested_start_ms = to_ms_i64(start_req);
+        f.requested_end_ms = std::nullopt;
+        f.effective_start_ms = to_ms_double(start_eff);
+        double end_ms = *f.effective_start_ms;
+        if (input.record->recorded_to().has_value())
+        {
+            end_ms = std::max(end_ms, to_ms_double(*input.record->recorded_to()));
+        }
+        else if (series.sampled && series.last_sample.has_value())
+        {
+            end_ms = std::max(end_ms, to_ms_double(*series.last_sample));
+        }
+        f.effective_end_ms = end_ms;
+        f.end_reason = input.run_aborted ? runner::FaultEndReason::Aborted : runner::FaultEndReason::RunEnded;
+        f.drop_counts = {0, 0};
+        f.matched_controllers = 1;
+        out.push_back(std::move(f));
+    }
+}
+
 void write_limits(JsonWriter& w, const TimelineInput& input, bool include_events, bool include_can)
 {
     const scenario::TimelineLimits limits = input.record != nullptr ? input.record->limits() : scenario::TimelineLimits{};
@@ -705,6 +1046,63 @@ bool timeline_takes_finding(const std::string& code, bool& code_only)
     return code_only || code.rfind("scenario-", 0) == 0 || code.rfind("fault-", 0) == 0;
 }
 
+std::vector<runner::FaultRun> synthesize_ecu_gate_faults(const TimelineInput& input)
+{
+    std::vector<runner::FaultRun> out;
+    if (input.record == nullptr)
+    {
+        return out;
+    }
+
+    // Track variables that have at least one written point so a variable that is both written
+    // and watched/recorded does not emit duplicate fault intervals.
+    std::vector<bool> has_written_points(input.record->variable_count(), false);
+    for (const scenario::TimelineRecord::Series& series : input.record->series())
+    {
+        if (!series.sampled && !series.written.empty() && series.variable < has_written_points.size())
+        {
+            has_written_points[series.variable] = true;
+        }
+    }
+
+    for (const scenario::TimelineRecord::Series& series : input.record->series())
+    {
+        if (series.sampled && series.variable < has_written_points.size() && has_written_points[series.variable])
+        {
+            continue;
+        }
+        const std::optional<ParsedGateVariable> gate = parse_ecu_gate_variable(input, series.variable);
+        if (!gate)
+        {
+            continue;
+        }
+        const std::string resolved_network =
+            resolve_simulation_network_name(input.check, gate->participant, gate->network);
+        extract_gate_faults_from_series(input, series, *gate, resolved_network, out);
+    }
+
+    std::stable_sort(out.begin(), out.end(), [](const runner::FaultRun& a, const runner::FaultRun& b) {
+        const double ea = a.effective_start_ms.value_or(static_cast<double>(a.requested_start_ms));
+        const double eb = b.effective_start_ms.value_or(static_cast<double>(b.requested_start_ms));
+        if (ea != eb)
+        {
+            return ea < eb;
+        }
+        return a.requested_start_ms < b.requested_start_ms;
+    });
+
+    std::size_t next_index = input.faults.size();
+    for (const runner::FaultRun& existing : input.faults)
+    {
+        next_index = std::max(next_index, existing.index + 1);
+    }
+    for (runner::FaultRun& f : out)
+    {
+        f.index = next_index++;
+    }
+    return out;
+}
+
 std::string format_timeline_json(const TimelineInput& input)
 {
     JsonWriter w;
@@ -772,9 +1170,25 @@ std::string format_timeline_json(const TimelineInput& input)
     {
         write_can_frames(w, input);
     }
-    if (!input.faults.empty())
+    const std::vector<runner::FaultRun> synthesized_faults = synthesize_ecu_gate_faults(input);
+    if (!input.faults.empty() || !synthesized_faults.empty())
     {
-        write_faults(w, input.faults);
+        if (synthesized_faults.empty())
+        {
+            write_faults(w, input.faults);
+        }
+        else if (input.faults.empty())
+        {
+            write_faults(w, synthesized_faults);
+        }
+        else
+        {
+            std::vector<runner::FaultRun> merged;
+            merged.reserve(input.faults.size() + synthesized_faults.size());
+            merged.insert(merged.end(), input.faults.begin(), input.faults.end());
+            merged.insert(merged.end(), synthesized_faults.begin(), synthesized_faults.end());
+            write_faults(w, merged);
+        }
     }
     w.begin_array("findings");
     for (const config::Finding& finding : input.findings)

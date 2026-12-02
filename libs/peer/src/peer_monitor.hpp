@@ -47,6 +47,10 @@ struct PeerMonitor
     double speed();
 };
 
+/// Checks that none of the monitoring outputs of `peer` clash with a variable already in `agent`.
+/// std::invalid_argument (starting with `who`) on clash; modifies nothing.
+void check_peer_monitoring(Peer& peer, const control::Agent& agent, const std::string& who);
+
 /// Adds the monitoring outputs of `peer` (its J1939 networks and their nodes as they are now)
 /// to `agent`, after the variables it has. std::invalid_argument (starting with `who`) if a
 /// variable has the name of one of them; nothing is added then.

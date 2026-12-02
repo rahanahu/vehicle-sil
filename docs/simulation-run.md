@@ -432,18 +432,32 @@ A message about a value from the file names the key and the file, not an option:
 
 When a run declares one or more CAN fault rules (combining `faults` from `simulation.yaml`, the scenario file, and the request file / `serve` `intent`), the launcher automatically starts `vehicle_sil_can_bus_simulator` as a per-run coordinated participant and records per-rule results in `--timeline` (`faults[]`, see [timeline.md](timeline.md)) and Events v4 (`"fault"` events, see [simulation-events.md](simulation-events.md)). Runs with no fault rules do not start `vehicle_sil_can_bus_simulator`.
 
+During a run, you can also disconnect or reconnect a single bus `<net>` (CAN, LIN, or Ethernet) and direction on an ECU by writing `false` / `true` to its built-in Control variables `ecu.bus.<net>.connected` (`both`), `ecu.bus.<net>.tx`, or `ecu.bus.<net>.rx` through scenario `steps:` (`set:`, including conditionally after `wait_until`), the Python Control SDK, or the browser GUI's normal variable controls (see "Built-in bus connection variables" in [ecu-executable.md](ecu-executable.md#built-in-bus-connection-variables)).
+
+### Choosing between bus-level `faults` and ECU-side gates
+
+| Aspect | Bus-level `faults` (`vehicle_sil_can_bus_simulator`) | Per-bus ECU gate (`ecu.bus.<net>.{connected,tx,rx}`) | Whole-ECU disconnect (`ecu.connected`) |
+|---|---|---|---|
+| Target buses | CAN only (network, participant, optional controller) | Single bus `<net>` on CAN, LIN, or Ethernet | All buses of the ECU at once |
+| How it is triggered | Fixed virtual-time intervals `[from_ms, until_ms)` declared before the run | Dynamic during the run: scenario `steps:` `set:` (including after `wait_until`), Python SDK, or GUI variable controls | Dynamic during the run: scenario `steps:` `set:`, Python SDK, or GUI variable controls |
+| Starts `vehicle_sil_can_bus_simulator` | Yes (per run) | No | No |
+| Cut interval for `T1` → `T2` | `[T1, T2)` at simulated wire time (`step_sim` boundaries) | Symmetric `[T1, T2)` for both TX and RX (applied before port receive in step `T`) | TX: `[T1, T2)`, RX: `(T1, T2]` (applied after port receive in step `T`) |
+| J1939 `announce_again()` on reconnect | No | No | Yes (controlled by `NetworkOptions::on_reconnect`) |
+| Non-`ecu_main` / `--no-control` participants | Supported | Requires Control link | Requires Control link |
+
 ### TX confirmation and transmit buffer behavior
 
-When an ECU is disconnected with `ecu.connected = false` or its outgoing CAN traffic is suppressed (`direction: tx` or `both`), `RawChannel`, `eth::Channel`, and similar channel layers report only `TransmitEvent::Failed` at the end of the step and do **not** emit `TransmitCompleted` (`TxConfirmation`).
+When an ECU is disconnected with `ecu.connected = false`, its per-bus TX gate is off (`ecu.bus.<net>.connected = false` or `ecu.bus.<net>.tx = false`), or its outgoing CAN traffic is suppressed in `vehicle_sil_can_bus_simulator` (`direction: tx` or `both`), `RawChannel`, `eth::Channel`, and similar channel layers report only `TransmitEvent::Failed` at the end of the step and do **not** emit `TransmitCompleted` (`TxConfirmation`).
 
 - Embedded ECUs, integrated DLLs, or unlimited-retry senders that hold a transmit mailbox until `TxConfirmation` arrives can therefore fill or stall their sender-side transmit buffer while TX is suppressed.
-- To test receiver-side communication timeout or loss detection **without** stalling the sender's transmit buffer, inject an `rx`-only fault (`direction: rx`) on the receiving participant instead of suppressing `tx` on the sender.
+- To test receiver-side communication timeout or loss detection **without** stalling the sender's transmit buffer, inject an `rx`-only cut on the receiving participant—either `direction: rx` in `faults` or `ecu.bus.<net>.rx = false`—instead of suppressing `tx` on the sender. Setting `ecu.bus.<net>.rx = false` discards only received frames and leaves the ECU's own transmissions, `TransmitCompleted` (`TxConfirmation`), and `outstanding` tracking unaffected.
 
 ### Constraints of selective CAN faults
 
 - **Tap placement asymmetry**: Passive bus recording (`--record-can` / `can_frames[]`) observes frames at the simulated bus without mutating `can_frames[]`: frames canceled on `tx` do not appear on the bus, whereas frames suppressed only on `rx` at one receiver still appear on the bus and reach unaffected receivers. Conversely, ECU-local `TapPort` sits between the ECU and its SIL Kit port rather than inside `vehicle_sil_can_bus_simulator`.
 - **`1 × step_sim` causal delay**: Because `vehicle_sil_can_bus_simulator` resolves frames on coordinated `time_step_ms` (`step_sim`) boundaries, simulated CAN delivery incurs a `1 × step_sim` causal latency and fault windows are evaluated on `step_sim` boundaries.
-- **J1939 `announce_again()` difference (ECU disconnect vs bus fault)**: Reconnecting via `ecu.connected` (`false` → `true`) inside the ECU layer triggers an automatic J1939 `announce_again()` address-claim broadcast. Ending a selective CAN bus fault window (`faults`) inside `vehicle_sil_can_bus_simulator` keeps `ecu.connected == true` and does **not** automatically trigger `announce_again()`.
+- **Combining ECU-side gates with `CanBusSimulator`**: When `vehicle_sil_can_bus_simulator` is also active in the same run, closing an ECU-side TX gate (`ecu.bus.<net>.{connected,tx} = false` or `ecu.connected = false`) at `T1` stops new sends from `T1` onward, but frames that the ECU already sent before `T1` and that are already queued inside `CanBusSimulator`'s FIFO can still remain in the simulator and be delivered after `T1`. Use a bus-level `faults` rule when pre-existing simulator-queued or straddling frames must be canceled at `T1`.
+- **J1939 `announce_again()` difference**: Reconnecting via `ecu.connected` (`false` → `true`) triggers an automatic J1939 `announce_again()` address-claim broadcast. Neither reconnecting a per-bus gate (`ecu.bus.<net>.{connected,tx,rx}` `false` → `true`) nor ending a selective CAN bus fault window (`faults`) inside `vehicle_sil_can_bus_simulator` automatically triggers `announce_again()`.
 - **J1939 TP RTS/CTS (`T2`/`T3`) continuation**: Selective CAN suppression does not reset active J1939 Transport Protocol RTS/CTS sessions; their `T2`/`T3` timers continue advancing in virtual time and time out normally.
 
 ## Stopping a run
@@ -1080,7 +1094,7 @@ For a program that decides whether frames arrived, read `delivered` of each netw
       "log": null,
       "control_link": {
         "state": "connected",
-        "variables": 22,
+        "variables": 25,
         "version": null,
         "late_messages": 0
       }
@@ -1098,7 +1112,7 @@ For a program that decides whether frames arrived, read `delivered` of each netw
       "log": null,
       "control_link": {
         "state": "connected",
-        "variables": 22,
+        "variables": 25,
         "version": null,
         "late_messages": 0
       }

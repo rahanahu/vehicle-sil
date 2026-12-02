@@ -161,7 +161,7 @@ double PeerMonitor::speed()
     return result;
 }
 
-std::shared_ptr<PeerMonitor> add_peer_monitoring(Peer& peer, Agent& agent, const std::string& who)
+void check_peer_monitoring(Peer& peer, const Agent& agent, const std::string& who)
 {
     // Checked before anything changes: the outputs must not clash with the ECU's variables.
     for (const auto& name : monitoring_names(peer))
@@ -186,6 +186,11 @@ std::shared_ptr<PeerMonitor> add_peer_monitoring(Peer& peer, Agent& agent, const
             }
         }
     }
+}
+
+std::shared_ptr<PeerMonitor> add_peer_monitoring(Peer& peer, Agent& agent, const std::string& who)
+{
+    check_peer_monitoring(peer, agent, who);
     auto monitor = std::make_shared<PeerMonitor>();
     add_monitoring(peer, agent, monitor); // the names were checked; registration is still open
     return monitor;

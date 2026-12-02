@@ -295,6 +295,26 @@ public:
                      options.parameter ? Causality::Parameter : Causality::Input, std::move(options), {});
     }
 
+    /// Like input(), but due commands whose writes all target pre-step inputs are applied in
+    /// on_pre_step() (before the step's bus receive stage) instead of on_step_begin().
+    template <typename T>
+    void pre_step_input(std::string name, T* value, VariableOptions options = {})
+    {
+        pre_step_input(std::move(name), [value] { return *value; }, [value](T v) { *value = v; }, std::move(options));
+    }
+
+    /// Like input(name, get, set, options), with pre-step scheduling (see pre_step_input(name, value, options)).
+    template <typename Get, typename Set>
+        requires std::is_invocable_v<Get>
+    void pre_step_input(std::string name, Get get, Set set, VariableOptions options = {})
+    {
+        using T = std::decay_t<std::invoke_result_t<Get>>;
+        static_assert(detail::writable_type_v<T>,
+                      "a 64-bit unsigned input does not fit the int64 values; use std::int64_t (outputs may be unsigned)");
+        add_typed<T>(std::move(name), std::function<T()>(std::move(get)), std::function<void(T)>(std::move(set)),
+                     options.parameter ? Causality::Parameter : Causality::Input, std::move(options), {}, false, true);
+    }
+
     /// A writable integer or enum variable that only takes the values of `items` (each within
     /// the type, names and values unique).
     template <typename T>
@@ -406,6 +426,14 @@ public:
     /// writes, advance last_step_ for late-command checks, or mark the first step as started for
     /// parameter-write rejection. Step thread only.
     void set_log_time(SimTime now) noexcept;
+    /// At the start of the step at `now`, before bus receive handlers run: updates log_time_ and
+    /// applies due writes to pre-step inputs (pre_step_input()) in (at, seq) order. Commands whose
+    /// writes all target pre-step inputs are settled here; mixed commands (targeting both pre-step
+    /// and regular inputs) validate first, apply their pre-step writes here, and defer their
+    /// remaining regular writes and CommandResult to on_step_begin(now). Pure regular commands
+    /// stay queued for on_step_begin(now). Does not advance last_step_ or mark the first step as
+    /// started. Step thread only.
+    void on_pre_step(SimTime now);
     /// At the start of the step at `now`, before the application: applies the commands whose
     /// time has come. `now` increases from step to step (std::logic_error otherwise). The first
     /// step closes the registration; std::logic_error if bind_driver() was given a completion
@@ -450,6 +478,7 @@ private:
         std::int64_t int_max = std::numeric_limits<std::int64_t>::max();
         /// Real: the largest finite magnitude of the C++ type.
         double real_max = std::numeric_limits<double>::max();
+        bool pre_step = false; ///< applied in on_pre_step() when all writes of a command target pre-step inputs
     };
     /// A checked command: the writes resolved to variable indices and converted to their type.
     struct Pending
@@ -459,14 +488,20 @@ private:
         LatePolicy late = LatePolicy::Reject;
         std::vector<std::pair<std::size_t, Value>> writes;
         bool writes_parameter = false;
+        bool all_pre_step = false;
+        bool any_pre_step = false;
+        bool pre_step_applied = false; ///< mixed command whose pre-step writes already ran in on_pre_step()
     };
 
     template <typename T>
     void add_typed(std::string name, std::function<T()> get, std::function<void(T)> set, Causality causality,
-                   VariableOptions options, std::vector<EnumItem> items, bool is_enum = false);
+                   VariableOptions options, std::vector<EnumItem> items, bool is_enum = false, bool pre_step = false);
     void add(VariableInfo info, Variable variable);
     /// std::logic_error (naming `what`) once the schema is complete.
     void require_registering(const std::string& what) const;
+    /// Ensures the schema is complete on the step thread (throws if bind_driver() gave a completion
+    /// function that has not run).
+    void ensure_step_schema(const char* caller);
     /// With schema_mutex_ held, once: the registration closes and the availability gets its place.
     void close_schema();
     [[nodiscard]] std::optional<std::string> check(const Write& write, std::pair<std::size_t, Value>& out, bool& parameter) const;
@@ -509,9 +544,11 @@ private:
     SpscRing<Event> events_;
 
     // step thread only
-    std::vector<Pending> waiting_; ///< not yet due; capacity max_pending
-    std::vector<Due> due_;         ///< capacity max_pending
+    std::vector<Pending> waiting_;  ///< not yet due; capacity max_pending
+    std::vector<Pending> deferred_; ///< popped during on_pre_step() for on_step_begin(); capacity max_pending
+    std::vector<Due> due_;          ///< capacity max_pending
     std::optional<SimTime> last_step_;
+    std::optional<SimTime> last_pre_step_;
     std::optional<SimTime> log_time_;
     std::optional<SimTime> next_sample_;
     StepSink step_sink_; ///< set before the first step, then read by the step thread only
@@ -619,7 +656,7 @@ T from_value(const Value& v)
 
 template <typename T>
 void Agent::add_typed(std::string name, std::function<T()> get, std::function<void(T)> set, Causality causality,
-                      VariableOptions options, std::vector<EnumItem> items, bool is_enum)
+                      VariableOptions options, std::vector<EnumItem> items, bool is_enum, bool pre_step)
 {
     VariableInfo info;
     info.name = std::move(name);
@@ -633,6 +670,7 @@ void Agent::add_typed(std::string name, std::function<T()> get, std::function<vo
     info.items = std::move(items);
     info.availability = options.availability;
     Variable variable;
+    variable.pre_step = pre_step;
     variable.get = [g = std::move(get)] { return detail::to_value<T>(g()); };
     if (set)
     {
