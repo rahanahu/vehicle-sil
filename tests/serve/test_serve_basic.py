@@ -185,10 +185,12 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
         norm_req = sf.request("normal", scenario=fscen.name, disable=["Late", "Quick"])
         fx.set_behaviour(sf, "T1", fx.NORMAL)
         fx.set_behaviour(sf, "T2", fx.NORMAL)
+        # Fault cases intentionally expire these timeouts; cap scaling so 4x TSan does not burn idle
+        # wait time while keeping >= 2x base headroom for the normal recovery runs.
         fault_args = [
-            "--timeout-ms", str(int(scaled(800))),
-            "--participant-start-timeout-ms", str(int(scaled(500))),
-            "--participant-stop-timeout-ms", str(int(scaled(300))),
+            "--timeout-ms", str(min(int(scaled(800)), 1500)),
+            "--participant-start-timeout-ms", str(min(int(scaled(500)), 1200)),
+            "--participant-stop-timeout-ms", str(min(int(scaled(300)), 600)),
         ]
         cold_norm = cold(self.launch, fcfg, norm_req, sf.timeline("cold_norm"),
                          arguments=fault_args)

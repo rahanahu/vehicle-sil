@@ -984,6 +984,7 @@ class Launcher:
         self.count = 0
         self._lock = threading.RLock()
         self.scenario_configuration: Path | None = None
+        self.scenario_descriptions: Path | None = None
         # The points file the samples name (points: { file: points.csv }), beside the scenarios.
         (directory / "points.csv").write_text("time,throttle,connected\n0,0,false\n100,50,true\n", encoding="utf-8", newline="\n")
         (directory / "templates").mkdir(exist_ok=True)
@@ -1014,17 +1015,39 @@ class Launcher:
         names = [name for name in variants if not name.startswith("-")] if isinstance(variants, dict) else []
         return errors_of(check(str(self.write(text)), *(["--variant", names[0]] if names else [])))
 
-    def scenario(self, text: str) -> list[dict]:
+    def _ensure_scenario_configuration(self) -> tuple[Path, Path]:
+        """Write SCENARIO_CONFIG once, run live --describe on its real ECUs once, and reuse the saved descriptions."""
         if not EXAMPLE_DIR or not (Path(EXAMPLE_DIR) / "simulation.yaml").is_file():
             raise AssertionError("VEHICLE_SIL_EXAMPLE_DIR must be the directory of the built examples/ecu_main "
                                  f"(simulation.yaml next to its ECUs), not {EXAMPLE_DIR!r}")
         with self._lock:
             if self.scenario_configuration is None:
                 self.scenario_configuration = self.write(SCENARIO_CONFIG.replace("@DIR@", str(Path(EXAMPLE_DIR).resolve())))
-                report = check(str(self.scenario_configuration), "--variant", "small")
+                descriptions = self.directory / "scenario_descriptions.json"
+                report = check(str(self.scenario_configuration), "--variant", "small",
+                               "--write-descriptions", str(descriptions))
                 if errors_of(report):
                     raise AssertionError(f"the configuration the scenarios are checked with has errors: {errors_of(report)}")
-            scenario_configuration = self.scenario_configuration
+                participants = report.get("participants", [])
+                if not participants or any(p.get("status") != "described" for p in participants):
+                    raise AssertionError(f"expected every participant in SCENARIO_CONFIG to be described live: {participants}")
+                if not descriptions.is_file():
+                    raise AssertionError(f"check --write-descriptions did not write {descriptions}")
+                self.scenario_descriptions = descriptions
+            assert self.scenario_descriptions is not None
+            return self.scenario_configuration, self.scenario_descriptions
+
+    @staticmethod
+    def _assert_descriptions_used(report: dict) -> None:
+        unused = [f for f in report["findings"] if f["code"] == "descriptions-not-used"]
+        if unused:
+            raise AssertionError(f"saved --describe cache was not used: {unused}")
+        undescribed = [p["name"] for p in report.get("participants", []) if p.get("status") == "not_described"]
+        if undescribed:
+            raise AssertionError(f"saved --describe cache left participants undescribed: {undescribed}")
+
+    def scenario(self, text: str) -> list[dict]:
+        scenario_configuration, scenario_descriptions = self._ensure_scenario_configuration()
         try:
             data = load(text)
         except yaml.YAMLError:
@@ -1035,21 +1058,16 @@ class Launcher:
                 k for k in data["cases"]
                 if isinstance(k, str) and k and not k.startswith("--") and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in k)
             ]
-        report = check(str(scenario_configuration), "--variant", "small", "--scenario", str(self.write(text)),
+        report = check(str(scenario_configuration), "--variant", "small",
+                       "--descriptions", str(scenario_descriptions),
+                       "--scenario", str(self.write(text)),
                        *(["--case", case_names[0]] if case_names else []))
+        self._assert_descriptions_used(report)
         return errors_of(report)
 
     def template(self, text: str) -> list[dict]:
-        if not EXAMPLE_DIR or not (Path(EXAMPLE_DIR) / "simulation.yaml").is_file():
-            raise AssertionError("VEHICLE_SIL_EXAMPLE_DIR must be the directory of the built examples/ecu_main "
-                                 f"(simulation.yaml next to its ECUs), not {EXAMPLE_DIR!r}")
+        scenario_configuration, scenario_descriptions = self._ensure_scenario_configuration()
         with self._lock:
-            if self.scenario_configuration is None:
-                self.scenario_configuration = self.write(SCENARIO_CONFIG.replace("@DIR@", str(Path(EXAMPLE_DIR).resolve())))
-                report = check(str(self.scenario_configuration), "--variant", "small")
-                if errors_of(report):
-                    raise AssertionError(f"the configuration the scenarios are checked with has errors: {errors_of(report)}")
-            scenario_configuration = self.scenario_configuration
             self.count += 1
             count = self.count
         tpl_path = self.directory / "templates" / f"tpl{count}.yaml"
@@ -1075,7 +1093,10 @@ class Launcher:
         wrapper = {"vehicle_sil_scenario": 1, "steps": [call]}
         wrapper_path = self.directory / f"wrap{count}.yaml"
         wrapper_path.write_text(json.dumps(wrapper), encoding="utf-8", newline="\n")
-        report = check(str(scenario_configuration), "--variant", "small", "--scenario", str(wrapper_path))
+        report = check(str(scenario_configuration), "--variant", "small",
+                       "--descriptions", str(scenario_descriptions),
+                       "--scenario", str(wrapper_path))
+        self._assert_descriptions_used(report)
         return errors_of(report)
 
     def keys_at(self, errors: list[dict]) -> set[str]:

@@ -802,10 +802,12 @@ void events_stalled(const Options& o)
         check_cut_events(lines);
     }
     // --timeout-ms aborts the simulation while the reader does not read. The run has to be under
-    // way and its reader stalled before then (scaled: that takes longer on a slow machine).
+    // way and its reader stalled before then, so allow modest scaling without burning 4x idle wait
+    // on this intentional timeout.
     {
         std::vector<std::string> args = kRun;
-        args.insert(args.begin() + 1, {"--timeout-ms", std::to_string(scaled_timeout(2s).count())});
+        const auto timeout = std::min(scaled_timeout(1500ms), std::chrono::milliseconds(3000));
+        args.insert(args.begin() + 1, {"--timeout-ms", std::to_string(timeout.count())});
         Stalled run(o, args, checks);
         checks.expect(run.participants_gone(60s), "--timeout-ms ends the run while the reader does not read");
         // Gone here includes a process that is ending but that the launcher cannot reap yet (its

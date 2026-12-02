@@ -316,7 +316,10 @@ TEST_CASE(check_parallel_live_mixed_outcomes_match_sequential_byte_for_byte)
                "    command: [" + helper + ", --sleep-ms, \"30\", --out, " + yaml_quote(ecu_json("GoodMedium", 20, "BusA", 2)) + "]\n"
                "    step_ms: 20\n");
 
-    const std::chrono::milliseconds timeout = vehicle_sil::test::scaled_timeout(250ms);
+    // TimedOut intentionally sleeps 60 s and expires 4 times in this test; cap scaling so TSan does
+    // not burn 4 x 1000 ms while leaving generous headroom over GoodSlow (60 ms sleep).
+    const std::chrono::milliseconds timeout =
+        std::min(vehicle_sil::test::scaled_timeout(250ms), std::chrono::milliseconds(500));
     RunRequest request;
     request.host.config = process::utf8_from_path(config_path);
     request.host.describe_timeout = timeout;
