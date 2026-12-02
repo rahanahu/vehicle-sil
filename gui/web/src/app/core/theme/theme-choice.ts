@@ -7,6 +7,7 @@ export type ThemeScheme = 'light' | 'dark';
 export const THEME_STORAGE_KEY = 'vehicle-sil-gui-theme';
 
 const DARK_MEDIA_QUERY = '(prefers-color-scheme: dark)';
+const SWITCHING_CLASS = 'pw-theme-switching';
 
 export function isThemeScheme(value: unknown): value is ThemeScheme {
   return value === 'light' || value === 'dark';
@@ -68,6 +69,8 @@ export class ThemeChoice {
   private readonly window = this.document.defaultView;
   private readonly override = signal<ThemeScheme | null>(readStoredTheme(this.window));
   private readonly systemDark = signal(this.readSystemDark());
+  private switchTimer: number | null = null;
+  private switchRaf: number | null = null;
 
   /** The explicit user override, or null when following the OS preference. */
   readonly stored = this.override.asReadonly();
@@ -83,6 +86,7 @@ export class ThemeChoice {
     applyThemeMeta(this.document, this.override());
 
     const destroyRef = inject(DestroyRef);
+    destroyRef.onDestroy(() => this.clearSwitchSuppression());
     const media = this.window?.matchMedia?.(DARK_MEDIA_QUERY);
     if (media) {
       const onMediaChange = (event: MediaQueryListEvent) => {
@@ -97,6 +101,7 @@ export class ThemeChoice {
       const onStorage = (event: StorageEvent) => {
         if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
         const next = isThemeScheme(event.newValue) ? event.newValue : null;
+        this.suppressTransitionsBriefly();
         this.override.set(next);
         applyThemeMeta(this.document, next);
       };
@@ -110,9 +115,44 @@ export class ThemeChoice {
     const target: ThemeScheme = this.effectiveScheme() === 'dark' ? 'light' : 'dark';
     const system: ThemeScheme = this.systemDark() ? 'dark' : 'light';
     const next: ThemeScheme | null = target === system ? null : target;
+    this.suppressTransitionsBriefly();
     this.override.set(next);
     storeTheme(this.window, next);
     applyThemeMeta(this.document, next);
+  }
+
+  private suppressTransitionsBriefly(): void {
+    const root = this.document.documentElement;
+    if (!root) return;
+    this.clearSwitchSuppression();
+    root.classList.add(SWITCHING_CLASS);
+    const cleanup = () => {
+      this.switchRaf = null;
+      this.switchTimer = null;
+      root.classList.remove(SWITCHING_CLASS);
+    };
+    if (typeof this.window?.requestAnimationFrame === 'function') {
+      this.switchRaf = this.window.requestAnimationFrame(() => {
+        this.switchRaf = this.window?.requestAnimationFrame(cleanup) ?? null;
+        if (this.switchRaf === null) cleanup();
+      });
+    } else if (typeof this.window?.setTimeout === 'function') {
+      this.switchTimer = this.window.setTimeout(cleanup, 0);
+    } else {
+      cleanup();
+    }
+  }
+
+  private clearSwitchSuppression(): void {
+    if (this.switchRaf !== null && typeof this.window?.cancelAnimationFrame === 'function') {
+      this.window.cancelAnimationFrame(this.switchRaf);
+      this.switchRaf = null;
+    }
+    if (this.switchTimer !== null && typeof this.window?.clearTimeout === 'function') {
+      this.window.clearTimeout(this.switchTimer);
+      this.switchTimer = null;
+    }
+    this.document.documentElement?.classList.remove(SWITCHING_CLASS);
   }
 
   private readSystemDark(): boolean {

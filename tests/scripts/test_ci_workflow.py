@@ -397,9 +397,9 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
 
     def test_fast_offline_dpkg_install_retains_verification_and_fallback(self):
         checked = [
-            (JOBS["linux"], "Install Ninja, ccache, ethtool and libpcap", "dpkg -s ninja-build"),
-            (JOBS["linux-tsan"], "Install Ninja, ccache, ethtool and libpcap", "dpkg -s ninja-build"),
-            (JOBS["linux-oldest-cmake"], "Install Ninja, ccache, ethtool and libpcap", "dpkg -s ninja-build"),
+            (JOBS["linux"], "Install Ninja, ccache, lld, ethtool and libpcap", "dpkg -s ninja-build ccache lld ethtool"),
+            (JOBS["linux-tsan"], "Install Ninja, ccache, lld, ethtool and libpcap", "dpkg -s ninja-build ccache lld ethtool"),
+            (JOBS["linux-oldest-cmake"], "Install Ninja, ccache, lld, ethtool and libpcap", "dpkg -s ninja-build ccache lld ethtool"),
             (JOBS["gui"], "Install the browser of the end-to-end tests", "playwright install-deps --dry-run"),
             (RELEASE_WORKFLOW["jobs"]["web"], "Install the browser of the unit tests of the GUI parts", "playwright install-deps --dry-run"),
             (RELEASE_WORKFLOW["jobs"]["build-linux"], "Install GCC 12, Ninja and ccache", "dpkg -s g++-12"),
@@ -510,16 +510,32 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         self.assertIn("linux-clang-asan)", linux_run)
         self.assertIn('-DCMAKE_C_FLAGS_DEBUG=-O1 -g1', linux_run)
         self.assertIn('-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1', linux_run)
+        self.assertIn('--cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld', linux_run)
+        self.assertIn('--cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"', linux_run)
 
         tsan_steps = JOBS["linux-tsan"]["steps"]
         tsan_run = next(s for s in tsan_steps if s.get("name") == "Configure, build and test")["run"]
         self.assertIn('-DCMAKE_C_FLAGS_DEBUG=-O1 -g1', tsan_run)
         self.assertIn('-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1', tsan_run)
+        self.assertIn('--cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld', tsan_run)
+        self.assertIn('--cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"', tsan_run)
 
         warn = next(s for s in tsan_steps if s.get("name") == "Warn on PR TSan failure")
         self.assertEqual(warn["if"], "failure() && github.event_name == 'pull_request'")
         self.assertIn("::warning::linux-clang-tsan failed", warn["run"])
         self.assertIn("GITHUB_STEP_SUMMARY", warn["run"])
+
+    def test_apt_linux_tools_cache_key_and_lld_consistent_across_linux_jobs(self):
+        expected_key = "apt-linux-tools-v2-ubuntu2404-${{ steps.runner-img.outputs.version }}"
+        for job_name in ("linux", "linux-tsan", "linux-oldest-cmake"):
+            steps = JOBS[job_name]["steps"]
+            cache = next(s for s in steps if s.get("id") == "apt-tools")
+            self.assertEqual(cache["with"]["path"], "~/.cache/apt-debs/linux-tools", job_name)
+            self.assertEqual(cache["with"]["key"], expected_key, job_name)
+            install = next(s for s in steps if s.get("name") == "Install Ninja, ccache, lld, ethtool and libpcap")
+            script = install["run"]
+            self.assertIn("dpkg -s ninja-build ccache lld ethtool", script, job_name)
+            self.assertIn("ninja-build ccache lld ethtool libpcap0.8", script, job_name)
 
     def test_python_docs_only_fast_path_and_ctest_filter_wiring(self):
         self.assertEqual(JOBS["changes"]["outputs"]["ctest_filter"], "${{ steps.look.outputs.ctest_filter }}")

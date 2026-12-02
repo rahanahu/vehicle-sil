@@ -11,10 +11,15 @@
 #include "vehicle_sil/process/child_process.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -58,14 +63,125 @@ private:
 #endif
 };
 
+/// Maximum number of concurrent participant processes started by one start_children() call on
+/// platforms where child lifetime does not depend on the spawning thread (Windows Job Objects).
+inline constexpr std::size_t kMaxStartConcurrency = 6;
+
+/// Whether the host platform allows spawning long-lived participant processes on short-lived
+/// worker threads. False on POSIX because Linux Process sets PR_SET_PDEATHSIG(SIGKILL), which fires
+/// when the thread that called fork()/posix_spawn() exits rather than when the launcher exits.
+inline constexpr bool kPlatformAllowsParallelProcessStart =
+#ifdef _WIN32
+    true;
+#else
+    false;
+#endif
+
+/// Number of workers for `task_count` runnable start tasks given `hardware_threads`
+/// (typically std::thread::hardware_concurrency()). Returns `task_count` when `task_count <= 1`.
+[[nodiscard]] std::size_t start_worker_count(std::size_t task_count, unsigned int hardware_threads) noexcept;
+
+/// Per-participant gate between a newly started child's reader thread and RunOutput.
+///
+/// While participant processes start in parallel, each child's reader thread drains stdout and
+/// stderr immediately so a verbose startup does not fill the OS pipe buffer (4 KiB by default on
+/// Windows anonymous pipes). Up to `kMaxBufferedLines` early lines are buffered under `mutex_`
+/// without taking RunOutput's lock; if more arrive before `participant_started` is emitted on the
+/// main thread, the reader thread waits on `cv_` until `release()` or `abandon()`.
+///
+/// Lock order: the main thread holds RunOutput's lock (`RunOutput::Held`), emits
+/// `participant_started`, calls `release()` (taking `mutex_` briefly), and replays the buffered
+/// lines via `RunOutput::Held::on_line()` before releasing RunOutput's lock. The reader thread
+/// always unlocks `mutex_` before calling `forward_` (`RunOutput::on_line()`).
+class ChildOutputGate
+{
+public:
+    static constexpr std::size_t kMaxBufferedLines = 64;
+    using LineSink = std::function<void(std::string_view)>;
+
+    explicit ChildOutputGate(LineSink forward, std::size_t max_buffered_lines = kMaxBufferedLines);
+    ChildOutputGate(const ChildOutputGate&) = delete;
+    ChildOutputGate& operator=(const ChildOutputGate&) = delete;
+
+    /// Called by the child's reader thread for each line read from stdout or stderr.
+    void on_line(std::string_view line);
+
+    /// Marks `participant_started` as emitted, wakes any waiting reader thread, and returns lines
+    /// buffered so far in arrival order. Call while holding RunOutput's lock so replayed lines
+    /// precede any live line forwarded after wakeup.
+    [[nodiscard]] std::vector<std::string> release();
+
+    /// Discards buffered lines and wakes any waiting reader thread without forwarding further
+    /// lines. No-op once `release()` has been called.
+    void abandon() noexcept;
+
+private:
+    enum class State
+    {
+        Buffering,
+        Released,
+        Abandoned,
+    };
+
+    LineSink forward_;
+    std::size_t max_buffered_lines_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    State state_ = State::Buffering;
+    std::vector<std::string> early_lines_;
+};
+
+/// Precomputed launch specification for one managed participant in `start_children()`.
+struct StartTask
+{
+    std::size_t participant_index = 0;
+    bool stops_on_failure = false; ///< required || bridge
+    std::filesystem::path executable{};
+    std::vector<std::string> arguments{};
+    std::filesystem::path working_directory{};
+    std::vector<std::pair<std::string, std::string>> environment{};
+    std::shared_ptr<ChildOutputGate> gate{};
+};
+
+/// Result slot written by one worker in `run_start_tasks()`.
+struct StartSlot
+{
+    long pid = 0;
+    std::string start_error{};
+    bool started = false;
+    bool skipped = true;
+};
+
+/// Spawns `task` (`task_index` in `tasks`) and returns its PID, or throws `process::StartError`
+/// when the child cannot be started.
+using StartTaskSpawner = std::function<long(std::size_t task_index, const StartTask& task)>;
+
+/// Executes `tasks` via `spawn`, writing each task's result into the matching `StartSlot`.
+///
+/// When `allow_parallel` is true and `tasks.size() > 1`, runs across at most `start_worker_count()`
+/// workers (capped at `kMaxStartConcurrency`, or `min(max_workers_override, kMaxStartConcurrency)`
+/// when `max_workers_override > 0`), using the calling thread as worker #0 and joining all worker
+/// threads via RAII before returning. If a task with `stops_on_failure` throws `StartError`, sets
+/// an atomic stop flag so unclaimed tasks stay `skipped = true`. On an unexpected non-`StartError`
+/// exception, joins all workers and abandons every `task.gate` before rethrowing.
+///
+/// When `allow_parallel` is false or `tasks.size() <= 1`, executes sequentially on the calling
+/// thread without spawning threads.
+[[nodiscard]] std::vector<StartSlot> run_start_tasks(const std::vector<StartTask>& tasks,
+                                                     const StartTaskSpawner& spawn,
+                                                     bool allow_parallel,
+                                                     std::size_t max_workers_override = 0);
+
 /// The processes the launcher started, one per participant (none for a disabled one, for one
 /// started by hand and for one that could not be started).
 ///
-/// Threads and locks: the main thread only, for all of it (the processes, and the RunOutcome it
-/// writes: each participant's exit, ending, start_error and what the end found). No lock of its
-/// own. Each Process has a reader thread, which touches nothing here: it calls
-/// RunOutput::on_line(). start_children() holds the output (RunOutput::hold()) while it makes a
-/// process and writes its "started" event, so that the process's lines come after it.
+/// Threads and locks: the main thread owns `children_`, `gates_` and `outcome_`. On Windows,
+/// `start_children()` spawns child processes across bounded worker threads (joined before
+/// folding results); on POSIX, child processes are spawned on the main thread so Linux
+/// `PR_SET_PDEATHSIG(SIGKILL)` stays tied to the main thread's lifetime. Each Process's reader
+/// thread writes through its `ChildOutputGate`, which buffers early lines until the main thread
+/// emits `participant_started` in configuration order under `RunOutput::hold()` and releases the
+/// gate.
 ///
 /// Lifetime: destroyed before the RunOutput (a Process ends its reader thread in its destructor):
 /// the Runner declares it last.
@@ -96,6 +212,13 @@ public:
     /// Starts the participants `which` in their order (for one started by hand: writes how to
     /// start it). false if a required one or a bridge could not be started.
     [[nodiscard]] bool start_children(const std::string& uri, Which which);
+
+    /// Runs the participant startup pipeline using custom `spawn` and `claim` callbacks (used by
+    /// `start_children()` and by OS-independent concurrency tests).
+    [[nodiscard]] bool start_children_with(
+        const std::string& uri, Which which, const StartTaskSpawner& spawn,
+        const std::function<void(std::size_t task_index, std::size_t participant_index)>& claim,
+        bool allow_parallel, std::size_t max_workers_override = 0);
 
     /// Notes the participants whose process has ended since the last look; returns the first
     /// required one or bridge (stops_run()) among them (or -1). With `bridges_only`, it looks at
@@ -153,6 +276,7 @@ private:
     RunOutcome& outcome_; ///< the main thread's
     std::filesystem::path base_;
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
+    std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads
     std::vector<std::unique_ptr<process::Process>> children_;
 };
 

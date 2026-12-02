@@ -2447,3 +2447,91 @@ TEST_CASE(event_stream_formats_fault_events_within_run_window)
               R"("run":"fault-run-1","index":1,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Dashboard","direction":"both","requested_start_ms":500,"requested_end_ms":null,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"run_ended","drop_counts":{"tx_canceled":0,"rx_suppressed":0},"matched_controllers":0})") !=
           std::string::npos);
 }
+
+TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_stalled)
+{
+    // 1. Healthy stream and open window: shutdown() joins both threads cleanly and is idempotent.
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        stream.hello(1, "sim.yaml", {"serve", "sim.yaml"}, "0123456789abcdef");
+        auto win = stream.open_run("0123456789abcdef-1", 1);
+        win->phase(Phase::Running);
+        CHECK(stream.wait_written(vehicle_sil::test::scaled_timeout(10s)));
+        CHECK(win->shutdown());
+        CHECK(stream.shutdown());
+        CHECK(stream.shutdown());
+        // Late emissions after shutdown() are safely ignored without blocking or throwing.
+        win->phase(Phase::Ended);
+        stream.phase(Phase::Ended);
+        win.reset();
+        CHECK_EQ(sink.lines().size(), std::size_t{3});
+    }
+
+    // 2. Broken output pipe: writer and watch finish and join cleanly on shutdown().
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        sink.break_it();
+        stream.phase(Phase::Checking);
+        CHECK_EQ(sink.wait_closed(vehicle_sil::test::scaled_timeout(10s)).size(), std::size_t{1});
+        CHECK(stream.shutdown());
+    }
+
+    // 3. Permanently stalled Write callback: shutdown() bounds the wait to kThreadsEnd (5 s),
+    //    detaches the blocked writer without hanging or calling std::terminate(), ~EventStream()
+    //    does not wait a second time, and the detached writer exits safely once released later.
+    {
+        struct StalledState
+        {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool entered = false;
+            bool release = false;
+            bool returned = false;
+        };
+        auto st = std::make_shared<StalledState>();
+        EventStreamOptions options = Sink::quiet();
+        options.stall_timeout = 60s;
+        auto stream = std::make_unique<EventStream>(
+            [st](std::string_view bytes) {
+                std::unique_lock lock(st->mu);
+                st->entered = true;
+                st->cv.notify_all();
+                st->cv.wait(lock, [&st] { return st->release; });
+                st->returned = true;
+                st->cv.notify_all();
+                EventWrite out;
+                out.bytes = bytes.size();
+                return out;
+            },
+            [](const std::string&) {}, options);
+
+        stream->phase(Phase::Running);
+        {
+            std::unique_lock lock(st->mu);
+            CHECK(st->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&st] { return st->entered; }));
+        }
+
+        bool joined_all = true;
+        const auto shutdown_took = time_of([&] { joined_all = stream->shutdown(); });
+        CHECK(!joined_all);
+        CHECK(shutdown_took >= 4800ms && shutdown_took < vehicle_sil::test::scaled_timeout(15s));
+
+        // Destroying EventStream after shutdown() already timed out returns immediately.
+        const auto dtor_took = time_of([&] { stream.reset(); });
+        CHECK(dtor_took < vehicle_sil::test::scaled_timeout(1s));
+
+        // Release the blocked write after EventStream is gone: shared State keeps it safe.
+        {
+            const std::lock_guard lock(st->mu);
+            st->release = true;
+        }
+        st->cv.notify_all();
+        {
+            std::unique_lock lock(st->mu);
+            CHECK(st->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&st] { return st->returned; }));
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+}

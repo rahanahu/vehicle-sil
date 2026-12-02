@@ -549,7 +549,7 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
     .compact-btn {
       min-inline-size: 0;
       padding-inline: 10px;
-      block-size: 32px;
+      block-size: 30px;
     }
     .search-group {
       position: relative;
@@ -559,11 +559,12 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
     .search-input {
       box-sizing: border-box;
       inline-size: 100%;
-      padding: 3px 24px 3px 8px;
-      border: 1px solid var(--mat-sys-outline);
-      border-radius: var(--mat-sys-corner-small);
-      background: var(--mat-sys-surface);
-      color: var(--mat-sys-on-surface);
+      min-block-size: 30px;
+      padding: 4px 26px 4px 10px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline));
+      border-radius: 6px;
+      background: var(--pw-surface-2, var(--mat-sys-surface));
+      color: var(--pw-text, var(--mat-sys-on-surface));
       font: var(--mat-sys-body-medium);
     }
     .search-clear {
@@ -587,12 +588,13 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
     .nav-btn,
     .chip-btn,
     .restore-chip {
-      border: 1px solid var(--mat-sys-outline-variant);
-      border-radius: 14px;
-      padding: 2px 9px;
-      background: var(--mat-sys-surface);
-      color: var(--mat-sys-on-surface);
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+      border-radius: 5px;
+      padding: 3px 9px;
+      background: var(--pw-surface, var(--mat-sys-surface));
+      color: var(--pw-text, var(--mat-sys-on-surface));
       font: var(--mat-sys-label-medium);
+      font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
     }

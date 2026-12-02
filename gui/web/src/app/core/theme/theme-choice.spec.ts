@@ -31,14 +31,38 @@ describe('ThemeChoice', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     window.matchMedia = originalMatchMedia;
     localStorage.removeItem(THEME_STORAGE_KEY);
     document.querySelector('meta[name="color-scheme"]')?.remove();
+    document.documentElement.classList.remove('pw-theme-switching');
   });
 
   function metaContent(): string | null {
     return document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content ?? null;
   }
+
+  it('temporarily suppresses CSS transitions during theme toggle', () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+
+    TestBed.configureTestingModule({ providers: [{ provide: DOCUMENT, useValue: document }] });
+    const theme = TestBed.inject(ThemeChoice);
+
+    expect(document.documentElement.classList.contains('pw-theme-switching')).toBe(false);
+    theme.toggle();
+    expect(document.documentElement.classList.contains('pw-theme-switching')).toBe(true);
+
+    // Removed after two animation frames once styles settle
+    frames.shift()?.(0);
+    expect(document.documentElement.classList.contains('pw-theme-switching')).toBe(true);
+    frames.shift()?.(16);
+    expect(document.documentElement.classList.contains('pw-theme-switching')).toBe(false);
+  });
 
   it('follows the system preference by default and persists overrides', () => {
     TestBed.configureTestingModule({ providers: [{ provide: DOCUMENT, useValue: document }] });

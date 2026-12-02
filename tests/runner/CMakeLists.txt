@@ -11,6 +11,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_control_rules.cpp
     test_run.cpp
     test_run_controls.cpp
+    test_run_participants_parallel.cpp
     test_stop_requests.cpp
     test_traffic.cpp
   SOURCES
@@ -18,6 +19,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run.cpp
     test_run_controls.cpp
     test_run_outside.cpp
+    test_run_participants_parallel.cpp
     test_run_plan.cpp
     test_stop_requests.cpp
     test_traffic.cpp

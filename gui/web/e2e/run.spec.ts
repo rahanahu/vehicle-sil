@@ -153,7 +153,7 @@ test('started paused: a step, resume, pause, a new speed, stop', async ({ page }
   await card.getByTestId('speed-factor').fill('2');
   await command(page, page.getByTestId('set-speed'), { command: 'speed', value: 2 });
   await expect(page.getByTestId('time-speed')).toHaveText('2 倍');
-  await expect(page.getByTestId('speed')).toHaveText('2 倍');
+  await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('time-state')).toHaveText('一時停止中');
 
   await press(stopButton(page));

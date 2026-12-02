@@ -3,7 +3,7 @@ import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
-import { RunPage, readRunChoices } from './run-page';
+import { readRunChoices } from './run-page';
 import { createRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage: recording options', () => {
@@ -92,7 +92,7 @@ describe('RunPage: recording options', () => {
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -110,10 +110,10 @@ describe('RunPage: recording options', () => {
     // Available for manual runs too (closed and empty by default)
     expect(host.querySelector('[data-testid="record-signals"]')).not.toBeNull();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
-    };
+    }>(fixture);
     page.selectScenario(firstScenario);
     TestBed.tick();
     (await checkRequest()).flush(checkWithVars());
@@ -275,7 +275,7 @@ describe('RunPage: recording options', () => {
     lang.choose('en');
     fixture.destroy();
     await harness.reconfigure([{ provide: PAGE_RELOAD, useValue: vi.fn() }]);
-    const reloaded = TestBed.createComponent(RunPage);
+    const reloaded = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -316,7 +316,7 @@ describe('RunPage: recording options', () => {
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithTail());
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -336,10 +336,10 @@ describe('RunPage: recording options', () => {
     // Hidden without a scenario
     expect(host.querySelector('[data-testid="record-after-fail-ms"]')).toBeNull();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
-    };
+    }>(fixture);
     page.selectScenario(firstScenario);
     TestBed.tick();
     (await checkRequest()).flush(response('check-passed'));
@@ -464,7 +464,7 @@ describe('RunPage: recording options', () => {
     lang.choose('en');
     fixture.destroy();
     await harness.reconfigure([{ provide: PAGE_RELOAD, useValue: vi.fn() }]);
-    const reloaded = TestBed.createComponent(RunPage);
+    const reloaded = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithTail());
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -544,7 +544,7 @@ describe('RunPage: recording options', () => {
       };
     };
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(appWithManualTimeline());
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -635,7 +635,7 @@ describe('RunPage: recording options', () => {
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -652,10 +652,10 @@ describe('RunPage: recording options', () => {
     const host = fixture.nativeElement as HTMLElement;
     expect(host.querySelector('[data-testid="record-events"]')).not.toBeNull();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
-    };
+    }>(fixture);
 
     // Select a scenario -> checkbox remains visible (off by default)
     page.selectScenario(firstScenario);
@@ -772,7 +772,7 @@ describe('RunPage: recording options', () => {
       .path;
     const secondFile = (response('configs') as { files: { path: string }[] }).files[1]?.path;
 
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -789,10 +789,10 @@ describe('RunPage: recording options', () => {
     const host = fixture.nativeElement as HTMLElement;
     expect(host.querySelector('[data-testid="record-can"]')).not.toBeNull();
 
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectFile(f: string): void;
       selectScenario(s: string | null): void;
-    };
+    }>(fixture);
 
     // Select a scenario -> checkbox remains visible (off by default)
     page.selectScenario(firstScenario);
@@ -903,7 +903,7 @@ describe('RunPage: recording options', () => {
   });
 
   it('shows accurate CAN chip text when live CAN is off due to no-can-networks or unsupported (B4)', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));

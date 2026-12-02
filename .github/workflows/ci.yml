@@ -271,10 +271,11 @@ jobs:
         id: apt-tools
         with:
           path: ~/.cache/apt-debs/linux-tools
-          key: apt-linux-tools-ubuntu2404-${{ steps.runner-img.outputs.version }}
+          key: apt-linux-tools-v2-ubuntu2404-${{ steps.runner-img.outputs.version }}
       # ethtool: ethernet_bridge.netns.packet turns an offload off with it.
       # libpcap0.8: ethernet_bridge.netns.pcap loads the library at run time (nothing is built against it).
-      - name: Install Ninja, ccache, ethtool and libpcap
+      # lld: faster linker for Clang sanitizer presets (linux-clang-asan, linux-clang-tsan).
+      - name: Install Ninja, ccache, lld, ethtool and libpcap
         run: |
           deb_dir="$HOME/.cache/apt-debs/linux-tools"
           mkdir -p "$deb_dir"
@@ -282,7 +283,7 @@ jobs:
           if [ "${{ steps.apt-tools.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
             if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
                sudo ldconfig &&
-               dpkg -s ninja-build ccache ethtool > /dev/null 2>&1 &&
+               dpkg -s ninja-build ccache lld ethtool > /dev/null 2>&1 &&
                (dpkg -s libpcap0.8t64 > /dev/null 2>&1 || dpkg -s libpcap0.8 > /dev/null 2>&1); then
               ok=true
             fi
@@ -295,7 +296,7 @@ jobs:
             sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q \
               -o Dir::Cache::archives="$deb_dir" \
               -o APT::Keep-Downloaded-Packages=true \
-              ninja-build ccache ethtool libpcap0.8
+              ninja-build ccache lld ethtool libpcap0.8
             sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
             sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
           fi
@@ -431,7 +432,12 @@ jobs:
               extra+=(--cmake-arg=-DCMAKE_C_FLAGS_DEBUG=-g1 --cmake-arg=-DCMAKE_CXX_FLAGS_DEBUG=-g1)
               ;;
             linux-clang-asan)
-              extra+=(--cmake-arg="-DCMAKE_C_FLAGS_DEBUG=-O1 -g1" --cmake-arg="-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1")
+              extra+=(
+                --cmake-arg="-DCMAKE_C_FLAGS_DEBUG=-O1 -g1"
+                --cmake-arg="-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1"
+                --cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+                --cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"
+              )
               ;;
           esac
           if [ -n "$CTEST_FILTER" ]; then
@@ -565,8 +571,8 @@ jobs:
         id: apt-tools
         with:
           path: ~/.cache/apt-debs/linux-tools
-          key: apt-linux-tools-ubuntu2404-${{ steps.runner-img.outputs.version }}
-      - name: Install Ninja, ccache, ethtool and libpcap
+          key: apt-linux-tools-v2-ubuntu2404-${{ steps.runner-img.outputs.version }}
+      - name: Install Ninja, ccache, lld, ethtool and libpcap
         run: |
           deb_dir="$HOME/.cache/apt-debs/linux-tools"
           mkdir -p "$deb_dir"
@@ -574,7 +580,7 @@ jobs:
           if [ "${{ steps.apt-tools.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
             if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
                sudo ldconfig &&
-               dpkg -s ninja-build ccache ethtool > /dev/null 2>&1 &&
+               dpkg -s ninja-build ccache lld ethtool > /dev/null 2>&1 &&
                (dpkg -s libpcap0.8t64 > /dev/null 2>&1 || dpkg -s libpcap0.8 > /dev/null 2>&1); then
               ok=true
             fi
@@ -587,7 +593,7 @@ jobs:
             sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q \
               -o Dir::Cache::archives="$deb_dir" \
               -o APT::Keep-Downloaded-Packages=true \
-              ninja-build ccache ethtool libpcap0.8
+              ninja-build ccache lld ethtool libpcap0.8
             sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
             sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
           fi
@@ -619,6 +625,8 @@ jobs:
           python3 scripts/verify.py linux-clang-tsan --tag ci
           --cmake-arg="-DCMAKE_C_FLAGS_DEBUG=-O1 -g1"
           --cmake-arg="-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1"
+          --cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+          --cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"
           --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON
       - name: Compiler cache statistics and cleanup
         if: ${{ !cancelled() }}
@@ -677,8 +685,8 @@ jobs:
         id: apt-tools
         with:
           path: ~/.cache/apt-debs/linux-tools
-          key: apt-linux-tools-ubuntu2404-${{ steps.runner-img.outputs.version }}
-      - name: Install Ninja, ccache, ethtool and libpcap
+          key: apt-linux-tools-v2-ubuntu2404-${{ steps.runner-img.outputs.version }}
+      - name: Install Ninja, ccache, lld, ethtool and libpcap
         run: |
           deb_dir="$HOME/.cache/apt-debs/linux-tools"
           mkdir -p "$deb_dir"
@@ -686,7 +694,7 @@ jobs:
           if [ "${{ steps.apt-tools.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
             if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
                sudo ldconfig &&
-               dpkg -s ninja-build ccache ethtool > /dev/null 2>&1 &&
+               dpkg -s ninja-build ccache lld ethtool > /dev/null 2>&1 &&
                (dpkg -s libpcap0.8t64 > /dev/null 2>&1 || dpkg -s libpcap0.8 > /dev/null 2>&1); then
               ok=true
             fi
@@ -699,7 +707,7 @@ jobs:
             sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q \
               -o Dir::Cache::archives="$deb_dir" \
               -o APT::Keep-Downloaded-Packages=true \
-              ninja-build ccache ethtool libpcap0.8
+              ninja-build ccache lld ethtool libpcap0.8
             sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
             sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
           fi

@@ -250,7 +250,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
   expect(checkBody['after_scenario']).toBe('pause');
   expect(checkBody['stop_at_ms']).toBeUndefined();
 
-  await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+  await page.getByTestId('header-speed-max').click();
   const runReqPromise = page.waitForRequest(
     (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
   );
