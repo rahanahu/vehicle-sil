@@ -86,6 +86,31 @@ export async function inSync(page: Page, language: Language = 'ja'): Promise<voi
   ).toHaveCount(0);
 }
 
+/**
+ * mat-select を開いて項目を選び、閉じるアニメーションの完了（overlay の破棄）まで待つ。
+ *
+ * Angular Material 22 の mat-select は popover="inline" で overlay / backdrop をホスト要素の内側に
+ * 描くため、close() 直後（~100ms の _mat-select-exit アニメーション中）に <mat-select> 自体を
+ * 再度 click すると、Playwright は内側の .cdk-overlay-backdrop を対象の子要素とみなして待機せずに
+ * backdrop をクリックしてしまい、open() が呼ばれずに旧 panel の破棄後にハングする。
+ * 開閉前後で .mat-mdc-select-panel の破棄を待ち、popover の兄弟である .mat-mdc-select-trigger を
+ * クリックすることでこの競合を防ぐ。
+ */
+export async function selectOption(
+  page: Page,
+  select: Locator,
+  option: string | RegExp,
+  options?: { exact?: boolean },
+): Promise<void> {
+  const panel = page.locator('.mat-mdc-select-panel');
+  await expect(panel).toHaveCount(0);
+  await select.locator('.mat-mdc-select-trigger').click();
+  await expect(select).toHaveAttribute('aria-expanded', 'true');
+  await expect(panel).toBeVisible();
+  await page.getByRole('option', { name: option, ...options }).click();
+  await expect(panel).toHaveCount(0);
+}
+
 /** 構成ファイルを選び、その照合の結果が出るまで待つ。 */
 export async function choose(page: Page, file: string, language: Language = 'ja'): Promise<void> {
   await inSync(page, language);
@@ -95,8 +120,7 @@ export async function choose(page: Page, file: string, language: Language = 'ja'
     const checked = page.waitForResponse(
       (r) => r.url().endsWith('/api/check') && r.request().postDataJSON().file === file,
     );
-    await select.click();
-    await page.getByRole('option', { name: file, exact: true }).click();
+    await selectOption(page, select, file, { exact: true });
     await checked;
   }
   await expect(chosenFile(page, language)).toHaveText(file);
