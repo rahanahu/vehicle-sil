@@ -92,6 +92,20 @@ test('timeline: a failed scenario run links its timeline, which opens in the GUI
   }
   expect(problems).toEqual([]);
 
+  // Opening the timeline URL in a new tab of the same BrowserContext WITHOUT opener (simulating middle-click,
+  // Ctrl+click, or an opener-stripping WebView) obtains the token from the open GUI tab via BroadcastChannel.
+  const noOpener = await page.context().newPage();
+  try {
+    await noOpener.goto(new URL(href, base).href);
+    await expect(noOpener.locator('html')).toHaveAttribute('lang', 'ja');
+    await expect(noOpener.getByTestId('failure').getByRole('heading', { level: 3 })).toHaveText(
+      /^手順 2 が [\d.]+ ms で失敗しました$/,
+      { timeout: RUN_TIMEOUT },
+    );
+  } finally {
+    await noOpener.close();
+  }
+
   // Without the GUI's tab (no token in this browser), the server refuses the file, and the page says what to do.
   const stranger = await browser.newContext({ locale: 'ja-JP' });
   try {
@@ -153,6 +167,29 @@ test('timeline: the Scenario card shows the timeline on the screen itself, with 
     await card.scrollIntoViewIfNeeded();
     await card.screenshot({ path: `${shots}/element-in-sample-ja.png` });
   }
+  // Same-tab expanded overlay sits in the Top Layer above the shell header: "元に戻す" is unoccluded & clickable,
+  // and Escape unpins a pinned chart cursor before closing the dialog on the next Escape.
+  const expand = card.getByTestId('timeline-expand');
+  const shell = card.getByTestId('timeline-shell');
+  await expect(expand).toHaveText('大きく表示');
+  await expand.click();
+  await expect(shell).toHaveAttribute('role', 'dialog');
+  await expect(expand).toHaveText('元に戻す');
+  await expand.click();
+  await expect(shell).not.toHaveAttribute('role', 'dialog');
+  await expect(expand).toHaveText('大きく表示');
+
+  await expand.click();
+  await expect(shell).toHaveAttribute('role', 'dialog');
+  await timeline.locator('#chart').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(card.getByTestId('timeline-readout')).toContainText(/カーソル: [\d.]+ ms/);
+  await page.keyboard.press('Escape');
+  await expect(shell).toHaveAttribute('role', 'dialog');
+  await page.keyboard.press('Escape');
+  await expect(shell).not.toHaveAttribute('role', 'dialog');
+  await expect(expand).toHaveText('大きく表示');
+
   await toggle.click();
   await expect(timeline).toBeHidden();
   // Clicking "タイムラインで表示" on step 2 re-opens the timeline and focuses step 2

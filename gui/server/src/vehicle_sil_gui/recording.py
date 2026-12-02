@@ -247,7 +247,13 @@ def _build_scenario_yaml(entries: list[tuple[int, int, str, str, object]], name:
              "# Not here: pauses and steps of the time, writes that were not applied (docs/gui.md)."]
     if valid_end is None:
         lines.append(f"# No end_ms recorded: this scenario ends at its last step ({last} ms).")
-    lines.append("# Add expect and wait_until steps to check what the ECUs do (docs/scenario.md).")
+    lines.extend([
+        "# Add expect and wait_until steps to check what the ECUs do (docs/scenario.md), for example:",
+        "#  - expect: { Engine.engine.speed: { ge: 1500 } }",
+        "#    within_ms: 500",
+        "#  - wait_until: { Engine.engine.speed: { ge: 1500 } }",
+        "#    timeout_ms: 500",
+    ])
     if omitted:
         lines.append(f"# {omitted} more applied writes are not here: the record keeps at most {MAX_WRITES}.")
     if dotted:
@@ -264,8 +270,13 @@ def _build_scenario_yaml(entries: list[tuple[int, int, str, str, object]], name:
     if valid_end is not None:
         lines.append(f"end_ms: {valid_end}")
     lines.append("steps:")
+    prev_ms: int | None = None
     for at_ms in sorted(by_time):
-        lines.append(f"  - at_ms: {at_ms}")
+        if prev_ms is None:
+            lines.append(f"  - at_ms: {at_ms}")
+        else:
+            lines.append(f"  - after_ms: {at_ms - prev_ms}")
+        prev_ms = at_ms
         lines.append("    set:")
         lines += [f"      {k}: {v}" for k, v in by_time[at_ms].items()]
     return "\n".join(lines) + "\n", len(by_time), skipped, valid_end
@@ -275,8 +286,8 @@ def scenario_yaml(entries: list[tuple[int, int, str, str, object]], name: str,
                   enums: dict[tuple[str, str], list[dict]], omitted: int,
                   end_ms: int | None = None) -> tuple[str | None, int, int]:
     """(the scenario, its number of steps, values left out): one `set` per time a value was applied, in the order
-    of the time (the order of the writes within one time; a variable written twice at one time keeps its last
-    value). The comments at the top say what was recorded, whether an end time is recorded, and what was left out
-    and why."""
+    of the time (the first step with `at_ms`, later steps with relative `after_ms`; the order of the writes within
+    one time; a variable written twice at one time keeps its last value). The comments at the top say what was
+    recorded, whether an end time is recorded, how to add `expect`/`wait_until` steps, and what was left out and why."""
     text, steps, skipped, _ = _build_scenario_yaml(entries, name, enums, omitted, end_ms)
     return text, steps, skipped

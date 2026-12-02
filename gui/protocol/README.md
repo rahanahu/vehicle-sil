@@ -94,7 +94,7 @@ Every `api/` request has these conditions:
 | `GET api/session` | `{instance, session, allowed, runtime}` (`session` is `null` if none; `allowed` as in "What the server accepts (`allowed`)" below) | `session-*.json` |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: prepares a persistent launcher when eligible (`runtime` updates arrive over WebSocket) | — |
 | `GET api/dashboard?file=<configuration file>` | The dashboard file next to the configuration file: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
-| `GET api/scenarios?file=<configuration file>` | The scenarios in `scenarios` next to the configuration file: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
+| `GET api/scenarios?file=<configuration file>` | The scenarios in `scenarios` next to the configuration file (or `paths.scenarios` in `vehicle-sil.yaml`): `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
 | `GET api/recording` | The applied writes of the current (last) run as scenario YAML: `{recording}` (`null` if there is no run) | `recording.json` |
 | `GET api/timeline/<run_id>` | The timeline file of a run with a recorded timeline, as the launcher wrote it (not wrapped in an object) | — |
 
@@ -740,7 +740,7 @@ The API for using the launcher's `run --scenario` and `check --scenario` ([docs/
 
 ### Scenario list (`api/scenarios`)
 
-`GET api/scenarios?file=<configuration file>` returns the `.yaml` and `.yml` files in the directory `scenarios` next to the configuration file (sorted by name; up to 200). `file` goes through the same checks as for `api/check`.
+`GET api/scenarios?file=<configuration file>` returns the `.yaml` and `.yml` files directly inside `scenarios` next to the configuration file by default, or inside the root-relative directories listed under `paths.scenarios` in `vehicle-sil.yaml` (`vehicle_sil_project: 1`) at `--root` when present (sorted by name per directory; up to 200 in total). `file` goes through the same checks as for `api/check`.
 
 | Field | Contents |
 |---|---|
@@ -804,7 +804,7 @@ The server adds `--timeline <file>` to every run with a scenario, and to every m
 - When the run has ended, the server keeps the file if the launcher wrote a whole one: the file is not empty and the result has no `timeline-write` finding. Then the summary's top-level `timeline_url` is `api/timeline/<run_id>` (`null` until then or for runs without a recorded timeline).
 - `GET api/timeline/<run_id>` returns the file as `application/json`, with `Content-Disposition: inline; filename="<scenario or config stem>.timeline.json"`. It needs the token, as every `api/` request does. A run that has no kept file (a manual run without `record`, `record_events`, or `record_can`, a run that is still running or wrote no whole file, an id the server never gave, a file removed) gets 404 `no-timeline`.
 - The server keeps the files of the last `--keep-runs` runs that wrote one (default 4). When exceeding the limit, it evicts older passing runs ahead of failed ones and never evicts the run that just ended. All of them are removed when the server stops.
-- The page that draws the file is served at `timeline/` without a token (`timeline/`, `timeline/timeline.html`, `timeline/page.js`, and `timeline/vehicle-sil-timeline.js`, the element `<vehicle-sil-timeline>` that screens of the server can load too), with the same `Host` check and headers as the screen's files. It reads the token as the screens do (`#token=` in its URL, else the tab's sessionStorage under the key of `takeToken`) and sends it with `Authorization: Bearer`. Open it as `timeline/?src=/api/timeline/<run_id>`.
+- The page that draws the file is served at `timeline/` without a token (`timeline/`, `timeline/timeline.html`, `timeline/page.js`, and `timeline/vehicle-sil-timeline.js`, the element `<vehicle-sil-timeline>` that screens of the server can load too), with the same `Host` check and headers as the screen's files. It reads the token as the screens do (`#token=` in its URL, else the tab's sessionStorage under the key of `takeToken`, else a same-origin `BroadcastChannel` handoff from an open GUI tab) and sends it with `Authorization: Bearer`. Open it as `timeline/?src=/api/timeline/<run_id>`.
 
 ## Recording actions (`api/recording`)
 
@@ -824,7 +824,7 @@ For each run, the GUI server keeps the writes made through it (`api/write`) that
 
 - The comments at the top of the YAML give the reasons for values left out: either the limit of 2000 values was exceeded, or the participant name contains `.`. In a scenario, everything up to the first `.` is the participant name, so a participant whose name contains `.` cannot be addressed.
 - When `end_ms` is `null` (mid-run, or when no finalized `result.timing.sim_ms` is available), `end_ms` is omitted from the YAML and the top comments note that the scenario ends at its last step (`<last> ms`). Once finalized after the run ends, the YAML includes top-level `end_ms: <end_ms>`, so replaying it runs up to the recorded run's end time without dummy writes or always-true `expect` steps.
-- The YAML has `vehicle_sil_scenario: 1`, `name`, optional `end_ms`, and `steps`; each step has only `at_ms` (the virtual time of the step it was applied in) and `set`. Values applied at the same time go into one `set`; for a second write of the same variable, the last value at that time is kept.
+- The YAML has `vehicle_sil_scenario: 1`, `name`, optional `end_ms`, and `steps`; the first step has `at_ms` (the virtual time of the step it was applied in), each subsequent step has relative `after_ms` (the delta from the previous step, so `expect` / `wait_until` steps can be inserted between steps without triggering `scenario-time`), and each step has `set`. The header comments also include a commented-out example of `expect` (`within_ms`) and `wait_until` (`timeout_ms`). Values applied at the same time go into one `set`; for a second write of the same variable, the last value at that time is kept.
 - Variables are written `<participant>.<variable name>`; enums as the item name (always quoted; the value if the name is ambiguous).
 
 How the YAML is written:

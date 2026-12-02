@@ -7,6 +7,8 @@ import {
   buildRunIntent,
   carriedFor,
   carriedStopFor,
+  diffRunTarget,
+  formatRunTargetSummary,
   isInvalidPositiveInt,
   ownPageIntent,
   readRunChoices,
@@ -17,6 +19,8 @@ import {
   resolveRecordAfterFailSource,
   resolveStopAtSource,
   sameIntent,
+  selectableConfigPaths,
+  simulationConfigPaths,
 } from './run-choices';
 
 function minimalSession(overrides: Partial<SessionView> = {}): SessionView {
@@ -133,12 +137,76 @@ describe('run-choices', () => {
     expect(
       resolveParamOverridesSource('sim.yaml', session, 'scenarios/a.yaml', 'c1', null).value,
     ).toEqual({ throttle: 50 });
-    expect(resolveRecordAfterFailSource('sim.yaml', session, 'scenarios/a.yaml', null).value).toBe(
-      '250',
-    );
+    expect(resolveRecordAfterFailSource('sim.yaml', session, null).value).toBe('250');
+    expect(resolveRecordAfterFailSource('other.yaml', session, null).value).toBe('');
     expect(resolveAfterScenarioSource('sim.yaml', session, 'scenarios/a.yaml', null).value).toBe(
       'pause',
     );
+  });
+
+  it('filters simulation configs and appends an unlisted active fallback path without duplicating', () => {
+    const files = [
+      { path: 'vehicle-sil.yaml', simulation: false },
+      { path: 'sim.yaml', simulation: true },
+      { path: 'other.yaml', simulation: false },
+      { path: 'alt.yaml', simulation: true },
+    ];
+    expect(simulationConfigPaths(files)).toEqual(['sim.yaml', 'alt.yaml']);
+    expect(selectableConfigPaths(files, null)).toEqual(['sim.yaml', 'alt.yaml']);
+    expect(selectableConfigPaths(files, '')).toEqual(['sim.yaml', 'alt.yaml']);
+    expect(selectableConfigPaths(files, 'sim.yaml')).toEqual(['sim.yaml', 'alt.yaml']);
+    expect(selectableConfigPaths(files, 'other.yaml')).toEqual([
+      'sim.yaml',
+      'alt.yaml',
+      'other.yaml',
+    ]);
+    expect(simulationConfigPaths([{ path: 'notes.yaml', simulation: false }])).toEqual([]);
+    expect(selectableConfigPaths([{ path: 'notes.yaml', simulation: false }], null)).toEqual([]);
+  });
+
+  it('diffs run targets across file, variant, scenario, case, and normalized params', () => {
+    const session = minimalSession();
+    const matching = {
+      file: 'sim.yaml',
+      variant: 'v1',
+      scenario: 'scenarios/a.yaml',
+      case: 'c1',
+      params: { throttle: 50 },
+    };
+    expect(diffRunTarget(matching, session)).toEqual([]);
+    expect(diffRunTarget({ ...matching, file: 'other.yaml' }, session)).toEqual(['file']);
+    expect(diffRunTarget({ ...matching, variant: 'v2' }, session)).toEqual(['variant']);
+    expect(diffRunTarget({ ...matching, scenario: 'scenarios/b.yaml' }, session)).toEqual([
+      'scenario',
+    ]);
+    expect(diffRunTarget({ ...matching, case: 'c2' }, session)).toEqual(['case']);
+    expect(diffRunTarget({ ...matching, params: { throttle: 80 } }, session)).toEqual(['params']);
+    expect(diffRunTarget({ ...matching, params: {} }, session)).toEqual(['params']);
+
+    // Empty {} and undefined params are treated as equal; manual runs ignore case/params
+    const manualSession = minimalSession({
+      check: {
+        result: 'passed',
+        errors: 0,
+        warnings: 0,
+        findings: [],
+        participants: [],
+        networks: [],
+        variant: null,
+      } as unknown as SessionView['check'],
+      intent: { disable: [], manual: [] },
+      scenario: null,
+    });
+    expect(
+      diffRunTarget(
+        { file: 'sim.yaml', variant: null, scenario: null, case: 'ignored', params: { a: 1 } },
+        manualSession,
+      ),
+    ).toEqual([]);
+    expect(formatRunTargetSummary(session)).toBe(
+      'sim.yaml (variant: v1) / scenarios/a.yaml [c1] (throttle=50)',
+    );
+    expect(formatRunTargetSummary(manualSession)).toBe('sim.yaml');
   });
 
   it('validates positive integer bounds for stopAt and recordAfterFailMs', () => {

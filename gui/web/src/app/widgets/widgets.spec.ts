@@ -621,20 +621,65 @@ describe('variable widgets', () => {
 
   it('does not let a slider move without a value, nor on a variable without a range', async () => {
     const waiting = await render(SliderWidget, 'engine.demand');
-    expect(text(waiting, 'widget-why')).toBe(
-      '値がまだないので動かせません（値が届くと動かせます）',
+    const hint = element(waiting, '[data-testid="slider-hint"]');
+    expect(hint).not.toBeNull();
+    expect(text(waiting, 'slider-hint')).toBe(
+      '値が届くまでスライダーはロックされます。いまは数値入力から値を設定できます。',
     );
+    expect(text(waiting, 'widget-why')).toBe('');
     expect(text(waiting, 'widget-value')).toBe('— %');
     const thumb = element<HTMLInputElement>(waiting, 'input[type="range"]');
     expect(thumb.disabled).toBe(true);
+    expect(thumb.getAttribute('aria-describedby')).toContain(hint.id);
     thumb.dispatchEvent(new Event('change'));
     expect(writes()).toHaveLength(0);
     await deliver(waiting, values(100, false, { 'engine.demand': 20 }));
+    expect(element(waiting, '[data-testid="slider-hint"]')).toBeNull();
+    expect(thumb.disabled).toBe(false);
     expect(text(waiting, 'widget-why')).toBe('');
     const unbounded = TestBed.createComponent(SliderWidget);
     unbounded.componentRef.setInput('ref', ref('engine.offset'));
     unbounded.detectChanges();
     expect(text(unbounded, 'widget-why')).toMatch(/^範囲（最小と最大）のない変数なので/);
+    expect(element(unbounded, '[data-testid="slider-hint"]')).toBeNull();
+    expect(
+      element<HTMLInputElement>(unbounded, '[data-testid="slider-number-input"]').disabled,
+    ).toBe(true);
+  });
+
+  it('allows numeric entry on a slider at t=0 before a value arrives and unlocks the slider', async () => {
+    const fixture = await render(SliderWidget, 'engine.demand');
+    const thumb = element<HTMLInputElement>(fixture, 'input[type="range"]');
+    const numInput = element<HTMLInputElement>(fixture, '[data-testid="slider-number-input"]');
+    const numSubmit = element<HTMLButtonElement>(fixture, '[data-testid="slider-number-submit"]');
+    expect(thumb.disabled).toBe(true);
+    expect(numInput.disabled).toBe(false);
+    expect(numSubmit.disabled).toBe(false);
+
+    // Out-of-range value is rejected locally and keeps the slider locked
+    numInput.value = '101';
+    numInput.dispatchEvent(new Event('input'));
+    numSubmit.click();
+    fixture.detectChanges();
+    expect(text(fixture, 'widget-error')).toBe('✗ 100 以下にしてください');
+    expect(writes()).toHaveLength(0);
+    expect(thumb.disabled).toBe(true);
+
+    // Valid full-width number writes at t=0, sets pending value, hides hint, and unlocks slider
+    numInput.value = '４２．５';
+    numInput.dispatchEvent(new Event('input'));
+    numInput.form!.requestSubmit();
+    fixture.detectChanges();
+    const [request] = writes();
+    expect(request.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { 'engine.demand': 42.5 } },
+    });
+    expect(text(fixture, 'widget-value')).toBe('42.50 %');
+    expect(element(fixture, '[data-testid="slider-hint"]')).toBeNull();
+    expect(thumb.disabled).toBe(false);
+    request.flush({ run_id: '1', operation: 1 });
   });
 
   it('shows the value read again when a slider cannot be written any more while it is moved', async () => {

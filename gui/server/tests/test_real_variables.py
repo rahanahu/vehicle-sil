@@ -771,7 +771,11 @@ def test_real_recording_mid_run_post_run_end_ms_and_replay_parity(tmp_path: Path
             assert mr["state"] == "running" and mr["end_ms"] is None and mr["writes"] == 1, mr
             mid_doc = yaml.safe_load(mr["yaml"])
             assert "end_ms" not in mid_doc
-            assert "expect:" not in mr["yaml"] and "hold_for_ms:" not in mr["yaml"]
+            assert all(
+                "expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                for step in mid_doc["steps"]
+            )
+            assert "hold_for_ms:" not in mr["yaml"]
 
             # Advance 400 ms more to 500 ms without any further writes
             await c.post("api/time", {"command": "step", "ms": 400, "run_id": sid, "instance": inst})
@@ -788,7 +792,11 @@ def test_real_recording_mid_run_post_run_end_ms_and_replay_parity(tmp_path: Path
             assert er["state"] == "ended" and er["end_ms"] == 500, er
             end_doc = yaml.safe_load(er["yaml"])
             assert end_doc["end_ms"] == 500
-            assert "expect:" not in er["yaml"] and "hold_for_ms:" not in er["yaml"]
+            assert all(
+                "expect" not in step and "wait_until" not in step and "hold_for_ms" not in step
+                for step in end_doc["steps"]
+            )
+            assert "hold_for_ms:" not in er["yaml"]
 
             # Replay the saved YAML without editing: reaches end_ms 500 and matching Dashboard value
             (configs / "scenarios" / "recorded_end.yaml").write_text(er["yaml"], encoding="utf-8")

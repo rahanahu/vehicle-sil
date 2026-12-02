@@ -630,6 +630,110 @@ describe('RunPage', () => {
     expect(text(fixture, 'result-card')).toContain('connect-lost');
     expect(text(fixture, 'result-card')).toContain(lost.message);
   });
+
+  it('filters out simulation: false configs, never auto-selects them, and refreshes lists without losing selections', async () => {
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush({ ...response('app'), initial_file: null });
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+      ],
+      truncated: false,
+    });
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    await settle();
+
+    expect(text(fixture, 'no-simulation-configs')).toContain('vehicle_sil_simulation');
+    harness.http.expectNone('api/check');
+
+    // Explicit refresh reloads configs and discovers newly added simulation.yaml
+    button(fixture, 'refresh-lists').click();
+    TestBed.tick();
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+        { path: 'simulation.yaml', modified: '2026-01-01T00:00:00Z', size: 500, simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="no-simulation-configs"]'),
+    ).toBeNull();
+
+    // Selecting a scenario + recordAfterFailMs on an auto-selected config (chosen === null), then refreshing
+    // when a new config sorts alphabetically before it, preserves selected, scenarioChoice, and recordAfterFailMs
+    const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
+      .path;
+    const page = fixture.componentInstance as unknown as {
+      selected: () => string | null;
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+      recordAfterFailMs: { (): string; set(v: string): void };
+      recheck: () => void;
+    };
+    page.selectScenario(firstScenario);
+    page.recordAfterFailMs.set('500');
+    TestBed.tick();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    button(fixture, 'refresh-lists').click();
+    TestBed.tick();
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        { path: 'aaa-new.yaml', modified: '2026-01-01T00:00:00Z', size: 400, simulation: true },
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+        { path: 'simulation.yaml', modified: '2026-01-01T00:00:00Z', size: 500, simulation: true },
+      ],
+      truncated: false,
+    });
+    harness.http.expectOne((r) => r.url.startsWith('api/scenarios')).flush(response('scenarios'));
+    await settle();
+    expect(page.selected()).toBe('simulation.yaml');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(page.recordAfterFailMs()).toBe('500');
+
+    // Transient api/configs reload error during recheck() also preserves all current selections
+    page.recheck();
+    TestBed.tick();
+    harness.http
+      .expectOne('api/configs')
+      .flush(
+        { error: { code: 'internal', message: 'disk busy', detail: null } },
+        { status: 500, statusText: 'Server Error' },
+      );
+    harness.http.expectOne((r) => r.url.startsWith('api/scenarios')).flush(response('scenarios'));
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(page.selected()).toBe('simulation.yaml');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(page.recordAfterFailMs()).toBe('500');
+  });
 });
 
 describe('readRunChoices', () => {

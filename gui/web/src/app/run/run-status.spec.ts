@@ -32,7 +32,7 @@ const GUARD_MS = 200;
       [stopWhileStarting]="stopWhileStarting()"
       [elapsedMs]="null"
       [blockedBy]="[]"
-      [otherFile]="otherFile()"
+      [otherSelection]="otherSelection()"
       (start)="starts = starts + 1"
       (stop)="stops = stops + 1"
       (forceStop)="forces = forces + 1"
@@ -48,7 +48,7 @@ class Host {
   readonly starting = signal(false);
   readonly stopping = signal<StopAction | null>(null);
   readonly stopWhileStarting = signal(false);
-  readonly otherFile = signal(false);
+  readonly otherSelection = signal(false);
   /** 正面の口の `clock` を、この試験で直に決める（null: セッションの写しから組み立てる）。 */
   readonly clockGiven = signal<FrontClock | null>(null);
   starts = 0;
@@ -560,11 +560,11 @@ describe('RunStatus', () => {
       expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
     }
     // 前の実行の文の中では、英語の部分だけに lang="en"
-    host.otherFile.set(true);
+    host.otherSelection.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain(`前の実行: ${message}`);
     expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
-    host.otherFile.set(false);
+    host.otherSelection.set(false);
     await show(ended({ result: 'passed', end: 'completed', ok: true, message: 'm' }));
     expect(query('outcome')?.getAttribute('data-tone')).toBe('good');
     expect(query('outcome')?.textContent).toContain('✓成功');
@@ -672,7 +672,7 @@ describe('RunStatus', () => {
         }),
       ),
     );
-    host.otherFile.set(true);
+    host.otherSelection.set(true);
     await settle();
     expect(startButton().textContent).toContain('開始');
     expect(startButton().textContent).not.toContain('もう一度');

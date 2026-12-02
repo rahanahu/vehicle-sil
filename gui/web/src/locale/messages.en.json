@@ -1454,10 +1454,6 @@
       "source": " 保存したファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。記録元の終了時刻（end_ms）まで自動で再現します。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。 ",
       "target": " Put the saved file in scenarios next to the configuration file to choose it under Scenario and run it. It automatically replays up to the recorded end time (end_ms). To add steps that check values (expect, wait_until), edit the file; the comments at its top have examples. Pauses and steps are not saved. "
     },
-    "2271003503034263037": {
-      "source": " 保存したファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。実行中に保存したため終了仮想時刻（end_ms）はまだ入らず、最後の手順の時刻で止まります（実行が終わってから保存すると end_ms が入ります）。一時停止やステップ送りは入りません。 ",
-      "target": " Put the saved file in scenarios next to the configuration file to choose it under Scenario and run it. Because this was saved while the run is in progress, the end virtual time (end_ms) is not included yet and replay stops at the last step (save after the run ends to include end_ms). Pauses and steps are not saved. "
-    },
     "1907072433345070030": {
       "source": "まだ保存するものがありません。変数を書いて、反映されると数えます。",
       "target": "Nothing to save yet. Writes to variables count once they are applied."
@@ -1773,10 +1769,6 @@
     "4650179018992621111": {
       "source": "なし（自分で操作する）",
       "target": "None (control the run yourself)"
-    },
-    "4765976640976275428": {
-      "source": " シナリオはありません。構成ファイルの隣の {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} に .yaml を置くと選べます。 ",
-      "target": " No scenarios. Put .yaml files in {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} next to the configuration file to choose them here. "
     },
     "4346371076971379188": {
       "source": "シナリオ終了後",
@@ -2514,22 +2506,6 @@
       "source": "値を読めていません。出している値は最後に読めたもので、古いかもしれません:",
       "target": "Cannot read the values. The values shown are the last ones read and may be out of date:"
     },
-    "554589511785725809": {
-      "source": "最初のステップの前で止まっています。ここで書いた値（パラメーターを含む）は、時刻 0 のステップで反映されます。再開は「実行」の画面で行います。",
-      "target": "Paused before the first step. Values you write now (parameters included) are applied in the step at time 0. Resume on the Run screen."
-    },
-    "424968541046504211": {
-      "source": "シナリオは {$ms} ms で完了し、手動操作のため一時停止しています。変数を書き換えて、「実行」の画面からステップ送りや再開ができます。",
-      "target": "The scenario passed at {$ms} ms and is paused for manual control. You can write variables and step or resume on the Run screen."
-    },
-    "3730838271717777323": {
-      "source": "シナリオが完了し、手動操作のため一時停止しています。変数を書き換えて、「実行」の画面からステップ送りや再開ができます。",
-      "target": "The scenario passed and is paused for manual control. You can write variables and step or resume on the Run screen."
-    },
-    "1469715543654532890": {
-      "source": "一時停止しています。値は止まっている時刻のものです。",
-      "target": "Paused. Values are as of the paused time."
-    },
     "2635400529240095366": {
       "source": "シナリオ完了後、手動操作で実行中です。変数を書き換えられます。",
       "target": "Running under manual control after the scenario passed. You can write variables."
@@ -2937,6 +2913,110 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
+    },
+    "1832778135201381990": {
+      "source": " シナリオはありません。{$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE}（既定では構成ファイルの隣の {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE}、または {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE} の {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE}）に .yaml を置いて一覧を更新すると選べます。 ",
+      "target": " No scenarios found. Place .yaml files in {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} (by default {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE} next to the configuration file, or {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE} in {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE}) and refresh the list. "
+    },
+    "2087017814750198809": {
+      "source": " 一覧を更新 ",
+      "target": " Refresh "
+    },
+    "2767280435993757247": {
+      "source": "元に戻す",
+      "target": "Close"
+    },
+    "3287454081564764144": {
+      "source": " 失敗後も +{$INTERPOLATION} ms 記録して再実行 ",
+      "target": " Rerun with +{$INTERPOLATION} ms after failure "
+    },
+    "4885167114520217489": {
+      "source": "大きく表示",
+      "target": "Expand"
+    },
+    "5289015115047061864": {
+      "source": "時間の軸（拡大表示）",
+      "target": "Timeline (expanded)"
+    },
+    "5718077149610767089": {
+      "source": " シミュレーション構成ファイル（{$START_TAG_CODE}vehicle_sil_simulation{$CLOSE_TAG_CODE} を含む .yaml / .yml）が見つかりません。 ",
+      "target": " No simulation configuration files (.yaml or .yml containing {$START_TAG_CODE}vehicle_sil_simulation{$CLOSE_TAG_CODE}) were found. "
+    },
+    "7960174289672856683": {
+      "source": " 保存したファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。実行中に保存したため終了仮想時刻（end_ms）はまだ入らず、最後の手順の時刻で止まります（実行が終わってから保存すると end_ms が入ります）。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。 ",
+      "target": " Put the saved file in scenarios next to the configuration file to choose it under Scenario and run it. Because this was saved while the run is in progress, the end virtual time (end_ms) is not included yet and replay stops at the last step (save after the run ends to include end_ms). To add checks (expect, wait_until), edit the file (there is an example in the header comment). Pauses and steps are not saved. "
+    },
+    "8272081683521140291": {
+      "source": "前の実行の結果です（現在の選択とは異なります）:",
+      "target": "Result from a previous run (differs from the current selection):"
+    },
+    "headerHandoverSpeed1x": {
+      "source": " 1x に変更 ",
+      "target": " Set 1x "
+    },
+    "headerHandoverSpeed1xAria": {
+      "source": "目標速度を 1x に変更",
+      "target": "Switch target speed to 1x"
+    },
+    "headerHandoverSpeedWarn": {
+      "source": "最速のまま",
+      "target": "Still at Max"
+    },
+    "headerPause": {
+      "source": "一時停止",
+      "target": "Pause"
+    },
+    "headerResume": {
+      "source": "再開",
+      "target": "Resume"
+    },
+    "headerStep": {
+      "source": "ステップ",
+      "target": "Step"
+    },
+    "headerStepMsLabel": {
+      "source": "ステップ送りの量（ms）",
+      "target": "Step by (ms)"
+    },
+    "headerStop": {
+      "source": "停止",
+      "target": "Stop"
+    },
+    "headerTransportGroup": {
+      "source": "シミュレーション操作",
+      "target": "Simulation controls"
+    },
+    "sliderNumberSubmit": {
+      "source": " 書く ",
+      "target": " Write "
+    },
+    "sliderWaitingHint": {
+      "source": " 値が届くまでスライダーはロックされます。いまは数値入力から値を設定できます。 ",
+      "target": " The slider stays locked until a value arrives. You can enter a number now. "
+    },
+    "variablesBeforeStartNotice": {
+      "source": "最初のステップの前で止まっています。ここで書いた値（パラメーターを含む）は、時刻 0 のステップで反映されます。上部のバーからステップ送りや再開ができます。",
+      "target": "Paused before the first step. Values you write now (parameters included) are applied in the step at time 0. You can step or resume from the top bar."
+    },
+    "variablesHandoverMaxSpeedNote": {
+      "source": "目標速度が最速 (Max) のままです。実時間で観察する場合は、再開前に上部のバーで 1x に変更してください。",
+      "target": "Target speed is still Max. Switch to 1x in the top bar before resuming if you want to observe in real time."
+    },
+    "variablesHandoverPausedAtNotice": {
+      "source": "シナリオは {$ms} ms で完了し、手動操作のため一時停止しています。変数を書き換えて、上部のバーからステップ送りや再開ができます。",
+      "target": "The scenario passed at {$ms} ms and is paused for manual control. You can write variables and step or resume from the top bar."
+    },
+    "variablesHandoverPausedNotice": {
+      "source": "シナリオが完了し、手動操作のため一時停止しています。変数を書き換えて、上部のバーからステップ送りや再開ができます。",
+      "target": "The scenario passed and is paused for manual control. You can write variables and step or resume from the top bar."
+    },
+    "variablesNoticeJoin": {
+      "source": "{$first}{$second}",
+      "target": "{$first} {$second}"
+    },
+    "variablesPausedNotice": {
+      "source": "一時停止しています。値は止まっている時刻のものです。上部のバーからステップ送りや再開ができます。",
+      "target": "Paused. Values are as of the paused time. You can step or resume from the top bar."
     }
   }
 }

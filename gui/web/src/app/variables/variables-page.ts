@@ -795,7 +795,7 @@ export class VariablesPage {
         }
         if (this.time.beforeStart()) {
           return {
-            text: $localize`最初のステップの前で止まっています。ここで書いた値（パラメーターを含む）は、時刻 0 のステップで反映されます。再開は「実行」の画面で行います。`,
+            text: $localize`:@@variablesBeforeStartNotice:最初のステップの前で止まっています。ここで書いた値（パラメーターを含む）は、時刻 0 のステップで反映されます。上部のバーからステップ送りや再開ができます。`,
             english: null,
             tone: 'info',
           };
@@ -804,17 +804,24 @@ export class VariablesPage {
           if (isRunActive(session) && !session!.result && isScenarioHandedOver(session)) {
             const overAtMs =
               session!.scenario?.overAtMs ?? session!.launcherState?.scenario_over_at_ms ?? null;
+            const base =
+              overAtMs !== null
+                ? $localize`:@@variablesHandoverPausedAtNotice:シナリオは ${overAtMs}:ms: ms で完了し、手動操作のため一時停止しています。変数を書き換えて、上部のバーからステップ送りや再開ができます。`
+                : $localize`:@@variablesHandoverPausedNotice:シナリオが完了し、手動操作のため一時停止しています。変数を書き換えて、上部のバーからステップ送りや再開ができます。`;
+            const speedControl = this.time.controls().speed;
+            const canSwitchTo1x = speedControl.ok && 1 >= speedControl.min && 1 <= speedControl.max;
+            const text =
+              this.time.speed() === 'max' && canSwitchTo1x
+                ? $localize`:@@variablesNoticeJoin:${base}:first:${$localize`:@@variablesHandoverMaxSpeedNote:目標速度が最速 (Max) のままです。実時間で観察する場合は、再開前に上部のバーで 1x に変更してください。`}:second:`
+                : base;
             return {
-              text:
-                overAtMs !== null
-                  ? $localize`シナリオは ${overAtMs}:ms: ms で完了し、手動操作のため一時停止しています。変数を書き換えて、「実行」の画面からステップ送りや再開ができます。`
-                  : $localize`シナリオが完了し、手動操作のため一時停止しています。変数を書き換えて、「実行」の画面からステップ送りや再開ができます。`,
+              text,
               english: null,
               tone: 'info',
             };
           }
           return {
-            text: $localize`一時停止しています。値は止まっている時刻のものです。`,
+            text: $localize`:@@variablesPausedNotice:一時停止しています。値は止まっている時刻のものです。上部のバーからステップ送りや再開ができます。`,
             english: null,
             tone: 'info',
           };

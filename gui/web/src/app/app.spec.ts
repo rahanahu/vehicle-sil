@@ -12,7 +12,7 @@ import { App } from './app';
 import { Layout, WidthClass } from './core/layout/layout';
 import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
-import { SimulationTime } from './core/session/simulation-time';
+import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
 
 describe('App', () => {
@@ -29,12 +29,24 @@ describe('App', () => {
     slippedMs: number;
     lateMs: number;
   } | null>(null);
+  const stepText = signal(String(DEFAULT_STEP_MS));
+  const notRunning = { code: 'not-running', message: 'not running' } as {
+    code: string;
+    message: string;
+  } | null;
+  const pauseControl = signal({ ok: false, reason: notRunning, caution: null });
+  const resumeControl = signal({ ok: false, reason: notRunning, caution: null });
+  const stepControl = signal({
+    ok: false,
+    reason: notRunning,
+    caution: null,
+    min_ms: 1,
+    max_ms: 60000,
+  });
+  const stopControl = signal({ ok: false, reason: notRunning, caution: null });
   const speedControl = signal({
     ok: false,
-    reason: { code: 'not-running', message: 'not running' } as {
-      code: string;
-      message: string;
-    } | null,
+    reason: notRunning,
     caution: null,
     min: 0.01,
     max: 1000,
@@ -52,6 +64,10 @@ describe('App', () => {
   });
   const starting = signal(false);
   let setSpeedCalls: { value: number | 'max'; target: RunTarget | null | undefined }[];
+  let pauseCalls: (RunTarget | null | undefined)[];
+  let resumeCalls: (RunTarget | null | undefined)[];
+  let stepCalls: { ms: number; target: RunTarget | null | undefined }[];
+  let stopCalls: number;
 
   beforeEach(async () => {
     localStorage.removeItem(THEME_STORAGE_KEY);
@@ -64,9 +80,14 @@ describe('App', () => {
     paced.set(false);
     behind.set(false);
     lateness.set(null);
+    stepText.set(String(DEFAULT_STEP_MS));
+    pauseControl.set({ ok: false, reason: notRunning, caution: null });
+    resumeControl.set({ ok: false, reason: notRunning, caution: null });
+    stepControl.set({ ok: false, reason: notRunning, caution: null, min_ms: 1, max_ms: 60000 });
+    stopControl.set({ ok: false, reason: notRunning, caution: null });
     speedControl.set({
       ok: false,
-      reason: { code: 'not-running', message: 'not running' },
+      reason: notRunning,
       caution: null,
       min: 0.01,
       max: 1000,
@@ -78,9 +99,21 @@ describe('App', () => {
     status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
     starting.set(false);
     setSpeedCalls = [];
+    pauseCalls = [];
+    resumeCalls = [];
+    stepCalls = [];
+    stopCalls = 0;
 
+    const controls = () => ({
+      pause: pauseControl(),
+      resume: resumeControl(),
+      step: stepControl(),
+      speed: speedControl(),
+      stop: stopControl(),
+    });
     const mockTime = {
       target,
+      stepText,
       simMs,
       speed,
       actualSpeed,
@@ -88,13 +121,32 @@ describe('App', () => {
       paced,
       behind,
       lateness,
-      controls: () => ({ speed: speedControl() }),
+      controls,
+      pause: (runTarget?: RunTarget | null) => {
+        pauseCalls.push(runTarget);
+        return Promise.resolve();
+      },
+      resume: (runTarget?: RunTarget | null) => {
+        resumeCalls.push(runTarget);
+        return Promise.resolve();
+      },
+      step: (ms: number, runTarget?: RunTarget | null) => {
+        stepCalls.push({ ms, target: runTarget });
+        return Promise.resolve();
+      },
       setSpeed: (value: number | 'max', runTarget?: RunTarget | null) => {
         setSpeedCalls.push({ value, target: runTarget });
         return Promise.resolve();
       },
     };
-    const mockRunCommands = { status, starting };
+    const mockRunCommands = {
+      status,
+      starting,
+      controls,
+      stop: () => {
+        stopCalls += 1;
+      },
+    };
     const mockServer = { connectionState, session };
 
     await TestBed.configureTestingModule({
@@ -281,5 +333,175 @@ describe('App', () => {
     await fixture.whenStable();
     expect(lag()?.textContent).toContain('9 ms');
     expect(lag()?.getAttribute('data-behind')).toBe('true');
+  });
+
+  it('wires persistent transport controls in ControlBar and avoids data-testid="stop"', async () => {
+    const runTarget = { run_id: 'r2', instance: 'i2' };
+    target.set(runTarget);
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    pauseControl.set({ ok: true, reason: null, caution: null });
+    resumeControl.set({
+      ok: false,
+      reason: { code: 'not-paused', message: 'running' },
+      caution: null,
+    });
+    stepControl.set({
+      ok: false,
+      reason: { code: 'not-paused', message: 'running' },
+      caution: null,
+      min_ms: 5,
+      max_ms: 1000,
+    });
+    stopControl.set({ ok: true, reason: null, caution: null });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    expect(query(element, 'stop')).toBeNull();
+    const pauseBtn = query(element, 'header-pause') as HTMLButtonElement;
+    const resumeBtn = query(element, 'header-resume') as HTMLButtonElement;
+    const stepInput = query(element, 'header-step-ms') as HTMLInputElement;
+    const stepBtn = query(element, 'header-step') as HTMLButtonElement;
+    const stopBtn = query(element, 'header-stop') as HTMLButtonElement;
+
+    expect(pauseBtn.disabled).toBe(false);
+    expect(resumeBtn.disabled).toBe(true);
+    expect(stepBtn.disabled).toBe(true);
+    expect(stopBtn.disabled).toBe(false);
+    expect(stepInput.value).toBe('100');
+
+    pauseBtn.click();
+    expect(pauseCalls).toEqual([runTarget]);
+
+    // Switch to paused state where resume & step are enabled
+    pauseControl.set({ ok: false, reason: { code: 'paused', message: 'paused' }, caution: null });
+    resumeControl.set({ ok: true, reason: null, caution: null });
+    stepControl.set({ ok: true, reason: null, caution: null, min_ms: 5, max_ms: 1000 });
+    await fixture.whenStable();
+
+    expect(pauseBtn.disabled).toBe(true);
+    expect(resumeBtn.disabled).toBe(false);
+    expect(stepBtn.disabled).toBe(false);
+
+    // Invalid step disables submit and does not send
+    stepInput.value = '2';
+    stepInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(stepText()).toBe('2');
+    expect(stepInput.getAttribute('aria-invalid')).toBe('true');
+    expect(stepBtn.disabled).toBe(true);
+    stepInput.form!.requestSubmit();
+    expect(stepCalls).toEqual([]);
+
+    // Full-width digits within min_ms..max_ms submit cleanly and update SimulationTime.stepText
+    stepInput.value = '２５０';
+    stepInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(stepText()).toBe('２５０');
+    expect(stepInput.getAttribute('aria-invalid')).toBe('false');
+    expect(stepBtn.disabled).toBe(false);
+    let prevented = false;
+    stepInput.form!.addEventListener('submit', (e) => (prevented = e.defaultPrevented));
+    stepInput.form!.requestSubmit();
+    expect(prevented).toBe(true);
+    expect(stepCalls).toEqual([{ ms: 250, target: runTarget }]);
+
+    resumeBtn.click();
+    expect(resumeCalls).toEqual([runTarget]);
+
+    stopBtn.click();
+    expect(stopCalls).toBe(1);
+  });
+
+  it('shows handover Max speed warning chip only when handed over + paused + Max and switches to 1x on click without auto-sending', async () => {
+    const runTarget = { run_id: 'r3', instance: 'i3' };
+    target.set(runTarget);
+    status.set({ link: 'online', run: 'paused', file: 'sim.yaml', result: null, problem: null });
+    paused.set(true);
+    speed.set('max');
+    speedControl.set({
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+    const handedOverSession = {
+      id: 'r3',
+      state: 'running',
+      launcher: { running: true },
+      result: null,
+      scenario: {
+        file: 'scenarios/a.yaml',
+        name: 'a',
+        status: 'passed',
+        handedOver: true,
+        overAtMs: 500,
+      },
+      launcherState: {
+        paused: true,
+        handed_over: true,
+        scenario: true,
+      },
+    } as unknown as SessionView;
+    session.set(handedOverSession);
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    // Must not auto-send POST /api/time on mount/state change
+    expect(setSpeedCalls).toEqual([]);
+    expect(query(element, 'header-handover-speed-warn')).not.toBeNull();
+
+    const switchBtn = query(element, 'header-handover-speed-1x') as HTMLButtonElement;
+    expect(switchBtn).not.toBeNull();
+    switchBtn.click();
+    expect(setSpeedCalls).toEqual([{ value: 1, target: runTarget }]);
+
+    // Once speed changes to 1x, warning chip hides
+    speed.set(1);
+    await fixture.whenStable();
+    expect(query(element, 'header-handover-speed-warn')).toBeNull();
+
+    // Back to max, but 1x disabled (min=2): warning chip hides
+    speed.set('max');
+    speedControl.set({
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 2,
+      max: 10,
+      fastest: true,
+    });
+    await fixture.whenStable();
+    expect(query(element, 'header-handover-speed-warn')).toBeNull();
+
+    // Re-enable 1x, then resume (paused=false): warning chip hides
+    speedControl.set({
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+    await fixture.whenStable();
+    expect(query(element, 'header-handover-speed-warn')).not.toBeNull();
+
+    paused.set(false);
+    await fixture.whenStable();
+    expect(query(element, 'header-handover-speed-warn')).toBeNull();
+
+    // Ended session (result non-null) never shows warning chip
+    paused.set(true);
+    session.set({
+      ...handedOverSession,
+      result: { outcome: 'passed', result: 'passed' },
+    } as unknown as SessionView);
+    await fixture.whenStable();
+    expect(query(element, 'header-handover-speed-warn')).toBeNull();
   });
 });
