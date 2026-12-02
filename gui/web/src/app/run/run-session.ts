@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import { CheckResult, Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
-import { RunCommands } from '../core/session/run-commands';
+import { DraftSpeed, LaunchDraft, RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
 export type { StopAction } from '@vehicle-sil/gui-client';
@@ -93,6 +93,24 @@ export class RunSession {
   /** 待たずに止める（participant を強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.commands.forceStop(target);
+  }
+
+  /** Remember the selected launch target so Tier 2 header controls can start/pause/stop cleanly. */
+  setLaunchDraft(draft: LaunchDraft): void {
+    this.commands.setLaunchDraft(draft);
+  }
+
+  /** Idle target speed chosen in Tier 2 header, if any. */
+  readonly draftSpeed = this.commands.draftSpeed;
+
+  /** Update or clear the Tier 2 idle target speed override. */
+  setDraftSpeed(speed: DraftSpeed | undefined): void {
+    this.commands.setDraftSpeed(speed);
+  }
+
+  /** Clear transient Run-page validation blocking on route unmount. */
+  clearPageBlocking(): void {
+    this.commands.clearPageBlocking();
   }
 
   /** 知らせを消す。 */

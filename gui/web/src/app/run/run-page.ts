@@ -94,8 +94,6 @@ import { RunSession } from './run-session';
 import { RunStatus } from './run-status';
 import { ScenarioParamsPanel } from './scenario-params';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
-import { SpeedPicker } from './speed-picker';
-import { TimeButtons } from './time-buttons';
 import { TimePanel } from './time-panel';
 import { TimelineView } from './timeline-view';
 
@@ -155,8 +153,6 @@ const sameStringSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
     RunStatus,
     ScenarioPanel,
     ScenarioParamsPanel,
-    SpeedPicker,
-    TimeButtons,
     TimePanel,
     TimelineView,
   ],
@@ -314,24 +310,20 @@ export class RunPage {
     runtimeNoteText(this.run.runtime()),
   );
 
-  protected readonly timeButtonsShown = computed(() => {
-    const session = this.session();
-    if (this.run.starting()) return true;
-    return isRunActive(session) && !session!.result;
-  });
   /** 「時刻」のカードを出すか: 実行中（結果が出るかランチャーが終わるまで）。 */
   protected readonly timeCardShown = computed(() => {
     const session = this.session();
     return isRunActive(session) && !session!.result;
   });
-  /** 速度。前の実行のもの（なければサーバーの既定）から始める。 */
-  protected readonly speed = linkedSignal<Speed>(() => {
+  /** 速度。Tier 2 ヘッダーの選択（なければ前の実行のものかサーバーの既定）。 */
+  private readonly defaultIdleSpeed = computed<Speed>(() => {
     const session = this.session();
     const carried = carriedFor(this.carried, session?.id ?? null);
     return (carried ? carried.speed : session?.speed) ?? this.speedRange().speed_default;
   });
-  /** 速度の倍率の欄が範囲の外。 */
-  protected readonly speedInvalid = signal(false);
+  protected readonly speed = computed<Speed>(
+    () => this.run.draftSpeed() ?? this.defaultIdleSpeed(),
+  );
   /** 選択中のファイルとセッションを切り替えたら、その実行の上限に戻す。 */
   private readonly stopAtSource = computed(
     () => resolveStopAtSource(this.selected(), this.session(), this.carried),
@@ -756,7 +748,7 @@ export class RunPage {
   protected readonly blockedBy = computed<string[]>(() =>
     blockedByReasons({
       selected: this.selected(),
-      speedInvalid: this.speedInvalid(),
+      speedInvalid: false,
       pauseAfterScenario: this.pauseAfterScenario(),
       stopAtInvalid: this.stopAtInvalid(),
       chosenScenario: this.chosenScenario(),
@@ -869,22 +861,39 @@ export class RunPage {
     effect(() => {
       if (!this.running()) pageIntent.update(own());
     });
-    inject(DestroyRef).onDestroy(() => pageIntent.update(CLEARED_PAGE_INTENT));
+    effect(() => {
+      if (!this.run.starting()) return;
+      untracked(() => {
+        this.clearInitialTimelineCursor();
+        this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+      });
+    });
+    effect(() => {
+      const file = this.selected();
+      if (this.running()) return;
+      const blocked = this.blockedBy();
+      this.run.setLaunchDraft({
+        file,
+        intent: this.intent(),
+        pageBlocked: blocked.length > 0,
+        blockedReason: blocked[0] ?? null,
+        otherSelection: this.otherSelection(),
+        onRunPage: true,
+      });
+    });
+    const destroyRef = inject(DestroyRef);
+    destroyRef.onDestroy(() => {
+      pageIntent.update(CLEARED_PAGE_INTENT);
+      this.run.clearPageBlocking();
+    });
   }
 
   protected selectFile(file: string): void {
     if (file !== this.selected()) {
       this.paramInvalid.set(false);
+      this.run.setDraftSpeed(undefined);
     }
     this.chosen.set(file);
-  }
-
-  protected start(): void {
-    const file = this.selected();
-    if (file === null) return;
-    this.clearInitialTimelineCursor();
-    this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start(this.intent(), file);
   }
 
   protected selectVariant(variant: string | null): void {

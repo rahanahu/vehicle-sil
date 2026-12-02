@@ -225,8 +225,9 @@ import { paramProvenanceLabel } from './labels';
     }
     .badge {
       padding: 1px 6px;
-      border-radius: 999px;
+      border-radius: 4px;
       font: var(--mat-sys-label-small);
+      font-weight: 600;
       background: var(--mat-sys-surface-container-high);
       color: var(--mat-sys-on-surface-variant);
     }

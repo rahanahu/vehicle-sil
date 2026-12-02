@@ -1,12 +1,25 @@
-import { Injectable, computed, inject } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import {
   ActionError,
   CheckResult,
   Intent,
   OperationName,
   RunTarget,
+  Speed,
 } from '@vehicle-sil/gui-client';
+
+export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
+
+/** Active Run-page launch target and validation state shared with Tier 2 header controls. */
+export interface LaunchDraft {
+  readonly file: string | null;
+  readonly intent: Intent;
+  readonly pageBlocked: boolean;
+  readonly blockedReason?: string | null;
+  readonly otherSelection?: boolean;
+  readonly onRunPage?: boolean;
+}
 
 /**
  * 実行の照合と操作（開始、順に止める、待たずに止める）の、Angular の包み。アプリ全体で 1 つ。操作の可否と理由は
@@ -30,6 +43,14 @@ export class RunCommands {
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
 
+  private readonly draftState = signal<LaunchDraft | null>(null);
+  /** Latest configuration file and intent selected on the Run page, if any. */
+  readonly launchDraft = this.draftState.asReadonly();
+
+  private readonly draftSpeedState = signal<DraftSpeed | undefined>(undefined);
+  /** Target speed chosen in Tier 2 while idle (controls initial launch speed on and off /). */
+  readonly draftSpeed = this.draftSpeedState.asReadonly();
+
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`（いつ消えるかは正面の口が決める: 次の
@@ -52,7 +73,13 @@ export class RunCommands {
 
   /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
   start(intent: Intent, file: string): void {
-    this.send('start', () => this.front.run.start(intent, { file }));
+    const draftSpeed = this.draftSpeedState();
+    const effective =
+      draftSpeed !== undefined && intent.speed === undefined
+        ? { ...intent, speed: draftSpeed }
+        : intent;
+    this.draftSpeedState.set(undefined);
+    this.send('start', () => this.front.run.start(effective, { file }));
   }
 
   /** 順に止める（participant の終わりを待つ）。 */
@@ -63,6 +90,23 @@ export class RunCommands {
   /** 待たずに止める（participant を強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.send('force_stop', () => this.front.run.forceStop(target));
+  }
+
+  /** Publish the Run page's selected file, intent, and whether page validation currently blocks start. */
+  setLaunchDraft(draft: LaunchDraft): void {
+    this.draftState.set(draft);
+  }
+
+  /** Set or clear the Tier 2 idle target speed override used for the next launch. */
+  setDraftSpeed(speed: DraftSpeed | undefined): void {
+    this.draftSpeedState.set(speed);
+  }
+
+  /** Clear transient page-level check/validation blocking when leaving the Run page. */
+  clearPageBlocking(): void {
+    this.draftState.update((current) =>
+      current ? { ...current, pageBlocked: false, blockedReason: null, onRunPage: false } : current,
+    );
   }
 
   private send(op: OperationName, operation: () => Promise<void>): void {

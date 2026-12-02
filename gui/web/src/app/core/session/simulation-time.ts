@@ -14,7 +14,7 @@ import { ServerInfo } from './server-info';
 
 export { ANSWER_TIMEOUT } from './gui-client';
 
-/** ステップ送りの量の最初の値（ミリ秒）。 */
+/** Default virtual-time step increment (ms) shared by header and TimePanel step controls. */
 export const DEFAULT_STEP_MS = 100;
 
 /**

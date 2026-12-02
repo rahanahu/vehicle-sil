@@ -1,4 +1,4 @@
-<h1 i18n>実行</h1>
+<h1 class="page-title-sr-only" i18n>実行</h1>
 
 @if (auth.rejected() && !auth.token()) {
   <mat-card appearance="outlined" data-testid="no-token">
@@ -71,23 +71,15 @@
     [currentTarget]="run.currentTarget"
     [status]="run.status()"
     [controls]="run.controls()"
-    [clock]="time.clock()"
     [ready]="run.ready()"
     [starting]="run.starting()"
     [stopping]="run.stopping()"
     [stopWhileStarting]="run.stopWhileStarting()"
     [elapsedMs]="run.elapsedMs()"
     [blockedBy]="blockedBy()"
-    [otherSelection]="otherSelection()"
-    (start)="start()"
-    (stop)="run.stop()"
     (forceStop)="run.forceStop($event)"
     (showDetails)="showDetails()"
-  >
-    @if (timeButtonsShown()) {
-      <app-time-buttons runStatusActions />
-    }
-  </app-run-status>
+  />
   @if (showCanChip()) {
     <div class="can-chip-bar" data-testid="run-can-chip">
       <span class="can-chip-badge" data-testid="run-can-count">
@@ -432,15 +424,7 @@
             つなぐ先が出る。照合は選んだファイルの最後のもの（走行中も替わらない）
           -->
           <app-outside-choice [check]="selectedCheck()" [file]="selected()" [hidden]="running()" />
-          <app-speed-picker
-            class="speed"
-            [min]="speedRange().speed_min"
-            [max]="speedRange().speed_max"
-            [locked]="running()"
-            [(speed)]="speed"
-            [(invalid)]="speedInvalid"
-          />
-          <mat-form-field subscriptSizing="dynamic">
+          <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
             <mat-label i18n>停止時刻（仮想時間 ms、任意）</mat-label>
             <input
               matInput

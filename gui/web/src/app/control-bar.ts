@@ -1,11 +1,16 @@
-import { Component, computed, inject } from '@angular/core';
-import { RunTarget, isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client';
+import { Component, DOCUMENT, computed, inject } from '@angular/core';
+import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { numberText } from './core/format/number-text';
+import { ANSWER_TIMEOUT } from './core/session/gui-client';
 import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
+import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
-import { TONE_MARKS, cutShort, resultTone } from './run/labels';
+import { settledAfter } from './core/streams/stream-signals';
+import { failureLine } from './run/labels';
+import { ACTION_GUARD, computeRunOutcome, stopRequestsOf } from './run/run-outcome';
+import { WAITING_TEXT, controlLine, reasonText } from './widgets/control-labels';
 
 export interface SpeedPreset {
   readonly id: string;
@@ -21,17 +26,10 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
   { id: 'max', value: 'max', label: 'Max' },
 ];
 
-export type RunPillTone = 'muted' | 'active' | 'running' | 'good' | 'warn' | 'bad';
-
-export interface RunPill {
-  readonly tone: RunPillTone;
-  readonly mark: string;
-  readonly text: string;
-}
-
 /**
- * Tier 2 persistent simulation control and telemetry bar.
- * Reads live state from the root SimulationTime, RunCommands, and ServerConnection singletons.
+ * Tier 2 persistent simulation control, telemetry, and status bar.
+ * Single authoritative home for Start/Run again, Stop, Pause, Resume, Step, Target speed,
+ * Virtual time, Actual speed, Lag, and Outcome pill across all routes.
  */
 @Component({
   selector: 'app-control-bar',
@@ -54,29 +52,61 @@ export interface RunPill {
         >
           <button
             type="button"
-            class="transport-btn"
-            data-testid="header-pause"
-            [disabled]="!time.controls().pause.ok"
-            [attr.aria-label]="pauseLabel"
-            [attr.title]="pauseLabel"
-            (click)="pause(target)"
+            class="exec-btn exec-primary"
+            data-testid="start"
+            [attr.data-armed]="startArmed()"
+            [attr.aria-disabled]="startArmed() ? null : 'true'"
+            [attr.aria-describedby]="startDescribedBy()"
+            [attr.title]="startBlocked() ?? startText()"
+            (click)="pressStart()"
           >
-            <span class="btn-mark" aria-hidden="true">‖</span>
-            <span class="btn-label">{{ pauseLabel }}</span>
+            <span class="btn-mark" aria-hidden="true">▶</span>
+            <span>{{ startText() }}</span>
           </button>
 
           <button
             type="button"
-            class="transport-btn"
-            data-testid="header-resume"
-            [disabled]="!time.controls().resume.ok"
-            [attr.aria-label]="resumeLabel"
-            [attr.title]="resumeLabel"
-            (click)="resume(target)"
+            class="exec-btn exec-danger"
+            data-testid="stop"
+            [attr.data-armed]="stopArmed()"
+            [attr.aria-disabled]="stopArmed() ? null : 'true'"
+            [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
+            [attr.title]="stopBlocked() ?? stopText()"
+            (click)="pressStop()"
           >
-            <span class="btn-mark" aria-hidden="true">▶</span>
-            <span class="btn-label">{{ resumeLabel }}</span>
+            <span class="btn-mark" aria-hidden="true">■</span>
+            <span>{{ stopText() }}</span>
           </button>
+
+          @if (timeButtonsShown()) {
+            <button
+              type="button"
+              class="transport-btn"
+              data-testid="pause"
+              [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
+              [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
+              [attr.aria-label]="pauseLabel"
+              [attr.title]="pauseWhy()?.text ?? pauseLabel"
+              (click)="pause(target)"
+            >
+              <span class="btn-mark" aria-hidden="true">‖</span>
+              <span class="btn-label">{{ pauseLabel }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="transport-btn"
+              data-testid="resume"
+              [attr.aria-disabled]="time.controls().resume.ok ? null : 'true'"
+              [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
+              [attr.aria-label]="resumeLabel"
+              [attr.title]="resumeWhy()?.text ?? resumeLabel"
+              (click)="resume(target)"
+            >
+              <span class="btn-mark" aria-hidden="true">▶</span>
+              <span class="btn-label">{{ resumeLabel }}</span>
+            </button>
+          }
 
           @if (showHandoverSpeedWarn()) {
             <span class="handover-warn" data-testid="header-handover-speed-warn" role="status">
@@ -125,28 +155,29 @@ export interface RunPill {
             </button>
           </form>
 
-          <button
-            type="button"
-            class="transport-btn stop-btn"
-            data-testid="header-stop"
-            [disabled]="!runCommands.controls().stop.ok"
-            [attr.aria-label]="stopLabel"
-            [attr.title]="stopLabel"
-            (click)="stop()"
+          <span class="sr-only" id="header-start-why">{{ startBlocked() }}</span>
+          <span
+            class="sr-only"
+            id="header-pause-why"
+            [attr.lang]="pauseWhy()?.english ? 'en' : null"
+            >{{ pauseWhy()?.text }}</span
           >
-            <span class="btn-mark" aria-hidden="true">■</span>
-            <span class="btn-label">{{ stopLabel }}</span>
-          </button>
+          <span
+            class="sr-only"
+            id="header-resume-why"
+            [attr.lang]="resumeWhy()?.english ? 'en' : null"
+            >{{ resumeWhy()?.text }}</span
+          >
         </div>
 
         <div class="speed-section">
-          <span class="bar-label speed-label" i18n>目標速度</span>
           <div
             class="speed-segmented"
             role="group"
             data-testid="header-speed-group"
             [attr.aria-label]="targetSpeedLabel"
           >
+            <span class="bar-label speed-label" i18n>目標速度</span>
             @for (preset of speedPresets; track preset.id) {
               <button
                 type="button"
@@ -186,7 +217,16 @@ export interface RunPill {
             <span class="bar-label" i18n>仮想時刻</span>
             <span class="telemetry-value pw-mono">
               @if (simSeconds() !== null) {
-                <ng-container i18n>{{ simSeconds() | measure: 3 }} s</ng-container>
+                <span data-testid="sim-time" i18n>{{ simSeconds() | measure: 3 }} s</span>
+                @if (timeOmitted(); as omittedText) {
+                  <span
+                    class="omitted"
+                    role="img"
+                    [attr.aria-label]="omittedText"
+                    [title]="omittedText"
+                    >※</span
+                  >
+                }
               } @else {
                 —
               }
@@ -194,9 +234,22 @@ export interface RunPill {
           </div>
         </div>
 
-        <div class="status-pill" data-testid="header-run-status" [attr.data-tone]="runPill().tone">
-          <span class="pill-mark" aria-hidden="true">{{ runPill().mark }}</span>
-          <span class="pill-text">{{ runPill().text }}</span>
+        <div
+          id="run-outcome"
+          class="status-pill"
+          role="status"
+          tabindex="-1"
+          data-testid="outcome"
+          [attr.data-tone]="outcome().tone"
+        >
+          @if (outcome().mark) {
+            <span class="pill-mark" aria-hidden="true">{{ outcome().mark }}</span>
+          }
+          <span
+            >{{ outcome().before
+            }}<span [attr.lang]="outcome().english ? 'en' : null">{{ outcome().text }}</span
+            >{{ outcome().after }}</span
+          >
         </div>
       </div>
     </div>
@@ -207,10 +260,19 @@ export interface RunPill {
       min-inline-size: 0;
     }
 
+    .sr-only {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
     .control-bar {
-      background: var(--pw-control-bg);
+      background: var(--pw-surface);
       color: var(--pw-text);
-      border-block-end: 1px solid var(--pw-border-subtle);
+      border-block-end: 1px solid var(--pw-border);
       padding: 6px var(--app-gutter);
       min-inline-size: 0;
     }
@@ -219,21 +281,24 @@ export interface RunPill {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 6px 14px;
+      gap: 6px 12px;
       max-inline-size: var(--app-content-max);
       margin-inline: auto;
       min-inline-size: 0;
     }
 
-    .transport-section {
+    .transport-section,
+    .speed-section,
+    .telemetry-section {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
       min-inline-size: 0;
       max-inline-size: 100%;
     }
 
+    .exec-btn,
     .transport-btn {
       appearance: none;
       display: inline-flex;
@@ -241,39 +306,69 @@ export interface RunPill {
       gap: 4px;
       border: 1px solid var(--pw-border);
       border-radius: 6px;
-      background: var(--pw-surface-subtle);
+      background: var(--pw-surface-2);
       color: var(--pw-text);
+      font: inherit;
       font-size: 0.75rem;
       font-weight: 600;
       line-height: 1;
-      padding: 4px 8px;
-      min-block-size: 26px;
+      padding: 4px 9px;
+      min-block-size: 27px;
       cursor: pointer;
       white-space: nowrap;
+      transition:
+        opacity 150ms ease-out,
+        background-color 120ms ease,
+        border-color 120ms ease;
     }
 
-    .transport-btn:hover:not(:disabled) {
+    .exec-btn:hover:not(:disabled):not([aria-disabled='true']),
+    .transport-btn:hover:not(:disabled):not([aria-disabled='true']) {
       background: var(--pw-surface-muted);
     }
 
-    .transport-btn.stop-btn:hover:not(:disabled) {
-      border-color: var(--pw-error);
-      color: var(--pw-error);
+    .exec-primary {
+      background: var(--pw-accent);
+      border-color: var(--pw-accent);
+      color: var(--pw-on-accent);
     }
 
-    .transport-btn:disabled {
-      opacity: 0.48;
+    .exec-primary:hover:not([aria-disabled='true']) {
+      background: var(--pw-accent);
+      filter: brightness(1.07);
+    }
+
+    .exec-danger:not([aria-disabled='true']) {
+      color: var(--pw-error);
+      border-color: var(--pw-error-border);
+      background: var(--pw-error-soft);
+    }
+
+    .exec-danger:hover:not([aria-disabled='true']) {
+      background: var(--pw-error-soft);
+      border-color: var(--pw-error);
+    }
+
+    .exec-btn[aria-disabled='true'],
+    .transport-btn:disabled,
+    .transport-btn[aria-disabled='true'],
+    .speed-btn:disabled {
+      opacity: 0.45;
       cursor: not-allowed;
     }
 
+    .exec-btn:focus-visible,
     .transport-btn:focus-visible,
-    .handover-speed-btn:focus-visible {
+    .handover-speed-btn:focus-visible,
+    .speed-btn:focus-visible,
+    .status-pill:focus-visible {
       outline: 2px solid var(--pw-accent);
       outline-offset: -2px;
     }
 
-    .btn-mark {
-      font-size: 0.72rem;
+    .btn-mark,
+    .pill-mark {
+      font-size: 0.7rem;
       line-height: 1;
     }
 
@@ -291,9 +386,9 @@ export interface RunPill {
       gap: 3px;
       border: 1px solid var(--pw-border);
       border-radius: 6px;
-      background: var(--pw-surface);
+      background: var(--pw-surface-2);
       padding: 0 6px;
-      min-block-size: 26px;
+      min-block-size: 27px;
       box-sizing: border-box;
     }
 
@@ -339,7 +434,6 @@ export interface RunPill {
       font-weight: 600;
       line-height: 1.2;
       max-inline-size: 100%;
-      box-sizing: border-box;
     }
 
     .handover-speed-btn {
@@ -360,43 +454,37 @@ export interface RunPill {
       background: var(--pw-surface-muted);
     }
 
-    .speed-section {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      flex: none;
-      max-inline-size: 100%;
-    }
-
     .speed-segmented {
       display: inline-flex;
       align-items: center;
+      padding: 2px;
+      gap: 2px;
       border: 1px solid var(--pw-border);
       border-radius: 6px;
-      background: var(--pw-surface-subtle);
-      overflow: hidden;
+      background: var(--pw-surface-2);
       max-inline-size: 100%;
+    }
+
+    .speed-label {
+      padding-inline: 6px;
+      white-space: nowrap;
     }
 
     .speed-btn {
       appearance: none;
       border: 0;
-      border-inline-end: 1px solid var(--pw-border-subtle);
+      border-radius: 4px;
       background: transparent;
       color: var(--pw-text-muted);
       font-family: var(--app-font-mono);
       font-variant-numeric: tabular-nums;
-      font-size: 0.75rem;
+      font-size: 0.72rem;
       font-weight: 600;
-      line-height: 1;
-      padding: 5px 8px;
-      min-block-size: 26px;
+      line-height: 1.25;
+      padding: 3px 8px;
+      min-block-size: 22px;
       cursor: pointer;
       white-space: nowrap;
-    }
-
-    .speed-btn:last-child {
-      border-inline-end: 0;
     }
 
     .speed-btn:hover:not(:disabled) {
@@ -409,108 +497,90 @@ export interface RunPill {
       color: var(--pw-on-accent);
     }
 
-    .speed-btn:disabled {
-      opacity: 0.48;
-      cursor: not-allowed;
-    }
-
-    .speed-btn:focus-visible {
-      outline: 2px solid var(--pw-accent);
-      outline-offset: -2px;
-    }
-
-    .telemetry-section {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 4px 16px;
-      min-inline-size: 0;
-    }
-
     .telemetry-item {
       display: inline-flex;
       align-items: baseline;
       gap: 6px;
+      padding: 3px 9px;
+      border-radius: 5px;
+      border: 1px solid var(--pw-border);
+      background: var(--pw-surface-2);
       white-space: nowrap;
     }
 
     .bar-label {
-      font-size: 0.72rem;
+      font-size: 0.6875rem;
       font-weight: 600;
       color: var(--pw-text-muted);
-      letter-spacing: 0.02em;
+      letter-spacing: 0.01em;
     }
 
     .telemetry-value {
-      font-size: 0.8125rem;
-      font-weight: 600;
+      font-size: 0.75rem;
+      font-weight: 700;
       color: var(--pw-text);
+    }
+
+    .telemetry-item[data-behind='true'] {
+      border-color: var(--pw-error-border);
+      background: var(--pw-error-soft);
     }
 
     .telemetry-item[data-behind='true'] .telemetry-value {
       color: var(--pw-error);
     }
 
-    .warn-mark {
-      margin-inline-end: 2px;
+    .warn-mark,
+    .omitted {
+      margin-inline-start: 3px;
     }
 
     .status-pill {
-      --pill-bg: var(--pw-surface-subtle);
+      --pill-bg: var(--pw-surface-2);
       --pill-fg: var(--pw-text-muted);
-      --pill-bd: var(--pw-border-subtle);
+      --pill-bd: var(--pw-border);
       display: inline-flex;
       align-items: center;
       gap: 5px;
       margin-inline-start: auto;
-      padding: 2px 10px;
+      padding: 3px 10px;
       border-radius: 999px;
       border: 1px solid var(--pill-bd);
       background: var(--pill-bg);
       color: var(--pill-fg);
-      font-size: 0.75rem;
-      font-weight: 600;
-      line-height: 1.4;
-      white-space: nowrap;
+      font-size: 0.72rem;
+      font-weight: 700;
+      line-height: 1.35;
+      max-inline-size: 100%;
+      overflow-wrap: anywhere;
     }
 
-    .status-pill[data-tone='running'] {
-      --pill-bg: var(--pw-accent-soft);
-      --pill-fg: var(--pw-accent-ink);
-      --pill-bd: var(--pw-accent);
+    .status-pill[data-tone='good'] {
+      --pill-bg: var(--pw-ok-soft);
+      --pill-fg: var(--pw-ok);
+      --pill-bd: var(--pw-ok-border);
     }
 
     .status-pill[data-tone='active'] {
       --pill-bg: var(--pw-accent-soft);
       --pill-fg: var(--pw-accent-ink);
-      --pill-bd: var(--pw-border);
-    }
-
-    .status-pill[data-tone='good'] {
-      --pill-bg: var(--pw-teal-soft);
-      --pill-fg: var(--pw-teal-ink);
-      --pill-bd: var(--pw-teal);
+      --pill-bd: var(--pw-accent);
     }
 
     .status-pill[data-tone='warn'] {
       --pill-bg: var(--pw-warn-soft);
-      --pill-fg: var(--pw-warn-ink);
-      --pill-bd: var(--pw-warn);
+      --pill-fg: var(--pw-warn);
+      --pill-bd: var(--pw-warn-border);
     }
 
     .status-pill[data-tone='bad'] {
       --pill-bg: var(--pw-error-soft);
-      --pill-fg: var(--pw-error-ink);
-      --pill-bd: var(--pw-error);
-    }
-
-    .pill-mark {
-      font-size: 0.7rem;
-      line-height: 1;
+      --pill-fg: var(--pw-error);
+      --pill-bd: var(--pw-error-border);
     }
 
     :host-context([data-width='compact']) .speed-label,
-    :host-context([data-width='compact']) .transport-section .btn-label {
+    :host-context([data-width='compact']) .transport-btn .btn-label {
       position: absolute;
       inline-size: 1px;
       block-size: 1px;
@@ -527,15 +597,11 @@ export interface RunPill {
     }
 
     :host-context([data-width='compact']) .control-bar-inner {
-      gap: 6px 10px;
+      gap: 5px;
     }
 
     :host-context([data-width='compact']) .speed-btn {
-      padding: 5px 6px;
-    }
-
-    :host-context([data-width='compact']) .telemetry-section {
-      gap: 4px 10px;
+      padding: 3px 6px;
     }
 
     :host-context([data-width='compact']) .status-pill {
@@ -543,12 +609,14 @@ export interface RunPill {
     }
 
     @media (forced-colors: active) {
+      .exec-primary:not([aria-disabled='true']),
       .speed-btn[aria-pressed='true'] {
         background: Highlight;
         color: HighlightText;
       }
 
       .status-pill,
+      .exec-btn,
       .transport-btn,
       .handover-warn,
       .handover-speed-btn {
@@ -558,9 +626,12 @@ export interface RunPill {
   `,
 })
 export class ControlBar {
+  private readonly document = inject(DOCUMENT);
   protected readonly time = inject(SimulationTime);
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
+  private readonly info = inject(ServerInfo, { optional: true });
+  private readonly guardMs = inject(ACTION_GUARD);
 
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
@@ -572,6 +643,115 @@ export class ControlBar {
   protected readonly stepMsLabel = $localize`:@@headerStepMsLabel:ステップ送りの量（ms）`;
   protected readonly stopLabel = $localize`:@@headerStop:停止`;
   protected readonly switchTo1xLabel = $localize`:@@headerHandoverSpeed1xAria:目標速度を 1x に変更`;
+
+  private readonly speedRange = computed(() => {
+    const infoLimits = this.info?.app.hasValue() ? this.info.app.value().limits : null;
+    const ctrl = this.time.controls().speed;
+    return {
+      min: infoLimits?.speed_min ?? ctrl.min ?? 0.000001,
+      max: infoLimits?.speed_max ?? ctrl.max ?? 1000000,
+      defaultSpeed: (infoLimits?.speed_default ?? 1) as Speed,
+    };
+  });
+
+  private readonly launchTarget = computed(() => {
+    const draft = this.runCommands.launchDraft?.() ?? null;
+    const initialFile = this.info?.app.hasValue() ? this.info.app.value().initial_file : null;
+    const file = draft ? draft.file : (this.runCommands.status().file ?? initialFile);
+    const session = this.server.session();
+    const baseIntent = draft
+      ? draft.intent
+      : session?.file === file && session?.intent
+        ? { ...session.intent }
+        : {};
+    const draftSpeed = this.runCommands.draftSpeed?.();
+    const intent =
+      draftSpeed !== undefined && baseIntent.speed === undefined
+        ? { ...baseIntent, speed: draftSpeed }
+        : baseIntent;
+    return {
+      file,
+      intent,
+      hasDraftOrServerFile: draft !== null || file !== null || !this.info,
+      pageBlocked: draft?.pageBlocked ?? false,
+      blockedReason: draft?.blockedReason ?? null,
+      otherSelection: draft?.otherSelection ?? false,
+      onRunPage: draft?.onRunPage ?? false,
+    };
+  });
+
+  protected readonly timeButtonsShown = computed(() => {
+    if (this.runCommands.starting()) return true;
+    const session = this.server.session();
+    if (session) return isRunActive(session) && !session.result;
+    const run = this.runCommands.status().run;
+    return (
+      run === 'starting' ||
+      run === 'waiting' ||
+      run === 'running' ||
+      run === 'paused' ||
+      run === 'stopping'
+    );
+  });
+
+  private readonly stopRequestCount = computed(() =>
+    stopRequestsOf(this.server.session(), this.runCommands.controls(), this.runCommands.starting()),
+  );
+
+  protected readonly stopInProgress = computed(
+    () =>
+      (this.timeButtonsShown() || this.runCommands.starting()) &&
+      (this.stopRequestCount() >= 1 ||
+        (this.runCommands.stopping?.() ?? null) !== null ||
+        (this.runCommands.stopWhileStarting?.() ?? false)),
+  );
+
+  protected readonly stopApplies = computed(
+    () => isRunActive(this.server.session()) || this.runCommands.starting(),
+  );
+
+  protected readonly startBlocked = computed<string | null>(() => {
+    const control = this.runCommands.controls().start;
+    if (control.reason) return reasonText('start', control.reason);
+    const target = this.launchTarget();
+    if (target.pageBlocked) return target.blockedReason ?? $localize`設定を確認してください。`;
+    if (target.file === null && target.hasDraftOrServerFile && this.info) {
+      return $localize`実行の画面で構成ファイルを選んでください。`;
+    }
+    return null;
+  });
+
+  protected readonly stopBlocked = computed<string | null>(() => {
+    const reason = this.runCommands.controls().stop.reason;
+    return reason ? reasonText('stop', reason) : null;
+  });
+
+  protected readonly startArmed = settledAfter(
+    computed(() => this.startBlocked() === null),
+    this.guardMs,
+  );
+  protected readonly stopArmed = settledAfter(
+    computed(() => this.stopBlocked() === null),
+    this.guardMs,
+  );
+
+  protected readonly startDescribedBy = computed(() => {
+    if (this.startBlocked() === null) return null;
+    if (this.stopApplies()) return 'run-outcome';
+    return this.launchTarget().onRunPage ? 'run-reason' : 'header-start-why';
+  });
+
+  protected readonly startText = computed(() =>
+    this.server.session() && !this.launchTarget().otherSelection
+      ? $localize`もう一度実行`
+      : $localize`開始`,
+  );
+  protected readonly stopText = computed(() =>
+    this.stopInProgress() ? $localize`止めています…` : this.stopLabel,
+  );
+
+  protected readonly pauseWhy = computed(() => this.timeWhy('pause'));
+  protected readonly resumeWhy = computed(() => this.timeWhy('resume'));
 
   protected readonly stepMs = computed(() => {
     const text = numberText(this.time.stepText());
@@ -606,6 +786,11 @@ export class ControlBar {
     return ms === null ? null : ms / 1000;
   });
 
+  protected readonly timeOmitted = computed(() => {
+    const fields = this.server.session()?.time?.omittedFields ?? [];
+    return fields.length === 0 ? null : $localize`時刻の補足欄の一部を省いています`;
+  });
+
   protected readonly actualSpeedText = computed(() => {
     const value = this.time.actualSpeed();
     return value === null ? '—' : `${formatMeasure(value, 2)}x`;
@@ -616,61 +801,57 @@ export class ControlBar {
   );
   protected readonly isBehind = this.time.behind;
 
-  protected readonly runPill = computed<RunPill>(() => {
-    const connection = this.server.connectionState();
-    const { link, run, result } = this.runCommands.status();
-    if (
-      connection === 'closed' ||
-      link === 'offline' ||
-      link === 'rejected' ||
-      link === 'incompatible'
-    ) {
-      return { tone: 'warn', mark: '○', text: $localize`未接続` };
-    }
-    if (connection !== 'open' || link !== 'online') {
-      return { tone: 'muted', mark: '○', text: $localize`接続中` };
-    }
-    if (this.runCommands.starting()) {
-      return { tone: 'active', mark: '●', text: $localize`起動中` };
-    }
-    const paused = this.time.paused();
-    switch (run) {
-      case 'starting':
-        return { tone: 'active', mark: '●', text: $localize`起動中` };
-      case 'waiting':
-        return { tone: 'active', mark: '●', text: $localize`参加待ち` };
-      case 'stopping':
-        return { tone: 'warn', mark: '●', text: $localize`:@@headerStatusStopping:停止中` };
-      case 'paused':
-        return { tone: 'warn', mark: '‖', text: $localize`一時停止中` };
-      case 'running':
-        return paused === true
-          ? { tone: 'warn', mark: '‖', text: $localize`一時停止中` }
-          : { tone: 'running', mark: '●', text: $localize`実行中` };
-      case 'ended': {
-        if (!result)
-          return { tone: 'muted', mark: '■', text: $localize`:@@headerStatusEnded:終了` };
-        const tone = resultTone(result, cutShort(result, this.server.session()?.result?.result));
-        if (tone === 'good') return { tone: 'good', mark: TONE_MARKS.good, text: $localize`成功` };
-        if (tone === 'bad') return { tone: 'bad', mark: TONE_MARKS.bad, text: $localize`失敗` };
-        return {
-          tone: 'muted',
-          mark: TONE_MARKS.neutral,
-          text: $localize`:@@headerStatusStopped:停止`,
-        };
-      }
-      case 'crashed':
-        return { tone: 'bad', mark: '✕', text: $localize`異常終了` };
-      default:
-        return { tone: 'muted', mark: '○', text: $localize`待機中` };
-    }
-  });
+  protected readonly outcome = computed(() =>
+    computeRunOutcome({
+      connection: this.server.connectionState(),
+      status: this.runCommands.status(),
+      session: this.server.session(),
+      controls: this.runCommands.controls(),
+      starting: this.runCommands.starting(),
+      stopWhileStarting: this.runCommands.stopWhileStarting?.() ?? false,
+      paused: this.time.paused(),
+      otherSelection: this.launchTarget().otherSelection,
+    }),
+  );
+
+  private timeWhy(op: 'pause' | 'resume'): { text: string; english: boolean } | null {
+    if (this.time.waiting?.()) return { text: WAITING_TEXT, english: false };
+    const failure = failureLine(
+      this.time.failure?.() ?? null,
+      this.time.answerTimeoutMs ?? ANSWER_TIMEOUT,
+    );
+    if (failure) return failure;
+    return controlLine(op, this.time.controls()[op]);
+  }
+
+  protected pressStart(): void {
+    if (this.startBlocked() !== null || !this.startArmed()) return;
+    const { file, intent } = this.launchTarget();
+    if (file === null) return;
+    this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
+    this.runCommands.start(intent, file);
+  }
+
+  protected pressStop(): void {
+    if (this.stopBlocked() === null && this.stopArmed()) this.runCommands.stop();
+  }
 
   protected isSpeedSelected(value: number | 'max'): boolean {
-    return this.time.speed() === value;
+    if (this.timeButtonsShown()) return this.time.speed() === value;
+    const draft = this.runCommands.draftSpeed?.();
+    if (draft !== undefined) return draft === value;
+    const draftIntentSpeed = this.runCommands.launchDraft?.()?.intent.speed;
+    if (draftIntentSpeed !== undefined) return draftIntentSpeed === value;
+    return (this.server.session()?.speed ?? this.speedRange().defaultSpeed) === value;
   }
 
   protected isSpeedEnabled(value: number | 'max'): boolean {
+    if (!this.timeButtonsShown()) {
+      if (this.runCommands.status().link !== 'online' || this.runCommands.starting()) return false;
+      if (value === 'max') return true;
+      const { min, max } = this.speedRange();
+      return value >= min && value <= max;
+    }
     const control = this.time.controls().speed;
     if (!control.ok) return false;
     if (value === 'max') return control.fastest;
@@ -682,6 +863,10 @@ export class ControlBar {
     target: RunTarget | null = this.time.target(),
   ): void {
     if (!this.isSpeedEnabled(value)) return;
+    if (!this.timeButtonsShown()) {
+      this.runCommands.setDraftSpeed?.(value);
+      return;
+    }
     void this.time.setSpeed(value, target);
   }
 
@@ -697,9 +882,5 @@ export class ControlBar {
     event.preventDefault();
     const ms = this.stepMs();
     if (ms !== null && this.canStep()) void this.time.step(ms, target);
-  }
-
-  protected stop(): void {
-    if (this.runCommands.controls().stop.ok) this.runCommands.stop();
   }
 }

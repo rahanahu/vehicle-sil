@@ -1102,6 +1102,39 @@ describe('VariablesPage ECU selector and High-Density Workbench', () => {
     expect(qAll('app-dense-variable-row')).toHaveLength(200);
   });
 
+  it('inserts <wbr> break opportunities after dots and underscores in long signal names', async () => {
+    await mount([
+      {
+        name: 'node0',
+        connected: true,
+        variables: [
+          makeVar({
+            name: 'j1939.J1939_CAN.transport_aborts_received',
+            type: 'int',
+            role: 'output',
+            writable: false,
+          }),
+          makeVar({
+            name: 'node0.address_state',
+            type: 'string',
+            role: 'output',
+            writable: false,
+          }),
+        ],
+      },
+    ]);
+    q<HTMLButtonElement>('[data-testid="view-mode-workbench"]')!.click();
+    TestBed.tick();
+
+    const nameEls = qAll<HTMLElement>('[data-testid="dense-name"]');
+    expect(nameEls).toHaveLength(2);
+    expect(nameEls[0].textContent).toBe('j1939.J1939_CAN.transport_aborts_received');
+    expect(nameEls[0].querySelectorAll('wbr').length).toBe(5);
+    expect(nameEls[1].textContent).toBe('node0.address_state');
+    expect(nameEls[1].querySelectorAll('wbr').length).toBe(2);
+    expect(getComputedStyle(nameEls[0]).overflowWrap).toBe('anywhere');
+  });
+
   it('clears changed-from-initial state on server restart with same run_id but preserves it across same-instance reconnect (B1)', async () => {
     localStorage.setItem(VIEW_MODE_STORAGE_KEY, 'workbench');
     const peers = samplePeers();

@@ -1,6 +1,8 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { By } from '@angular/platform-browser';
+import { Router, provideRouter } from '@angular/router';
+import { MatSidenavContent } from '@angular/material/sidenav';
 import {
   ConnectionState,
   FrontStatus,
@@ -14,6 +16,7 @@ import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
+import { ACTION_GUARD } from './run/run-outcome';
 
 describe('App', () => {
   const widthClass = signal<WidthClass>('wide');
@@ -34,6 +37,11 @@ describe('App', () => {
     code: string;
     message: string;
   } | null;
+  const startControl = signal<{
+    ok: boolean;
+    reason: { code: string; message: string } | null;
+    caution: { code: string; message: string } | null;
+  }>({ ok: false, reason: null, caution: null });
   const pauseControl = signal({ ok: false, reason: notRunning, caution: null });
   const resumeControl = signal({ ok: false, reason: notRunning, caution: null });
   const stepControl = signal({
@@ -52,6 +60,12 @@ describe('App', () => {
     max: 1000,
     fastest: true,
   });
+  const launchDraft = signal<{
+    file: string | null;
+    intent: Record<string, unknown>;
+    pageBlocked: boolean;
+  } | null>(null);
+  const draftSpeed = signal<number | 'max' | undefined>(undefined);
   const target = signal<RunTarget | null>(null);
   const connectionState = signal<ConnectionState>('open');
   const session = signal<SessionView | null>(null);
@@ -64,6 +78,7 @@ describe('App', () => {
   });
   const starting = signal(false);
   let setSpeedCalls: { value: number | 'max'; target: RunTarget | null | undefined }[];
+  let startCalls: { intent: Record<string, unknown>; file: string }[];
   let pauseCalls: (RunTarget | null | undefined)[];
   let resumeCalls: (RunTarget | null | undefined)[];
   let stepCalls: { ms: number; target: RunTarget | null | undefined }[];
@@ -81,6 +96,7 @@ describe('App', () => {
     behind.set(false);
     lateness.set(null);
     stepText.set(String(DEFAULT_STEP_MS));
+    startControl.set({ ok: false, reason: null, caution: null });
     pauseControl.set({ ok: false, reason: notRunning, caution: null });
     resumeControl.set({ ok: false, reason: notRunning, caution: null });
     stepControl.set({ ok: false, reason: notRunning, caution: null, min_ms: 1, max_ms: 60000 });
@@ -93,18 +109,22 @@ describe('App', () => {
       max: 1000,
       fastest: true,
     });
+    launchDraft.set(null);
+    draftSpeed.set(undefined);
     target.set(null);
     connectionState.set('open');
     session.set(null);
     status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
     starting.set(false);
     setSpeedCalls = [];
+    startCalls = [];
     pauseCalls = [];
     resumeCalls = [];
     stepCalls = [];
     stopCalls = 0;
 
     const controls = () => ({
+      start: startControl(),
       pause: pauseControl(),
       resume: resumeControl(),
       step: stepControl(),
@@ -122,6 +142,9 @@ describe('App', () => {
       behind,
       lateness,
       controls,
+      waiting: signal(false),
+      failure: signal(null),
+      answerTimeoutMs: 5000,
       pause: (runTarget?: RunTarget | null) => {
         pauseCalls.push(runTarget);
         return Promise.resolve();
@@ -143,6 +166,14 @@ describe('App', () => {
       status,
       starting,
       controls,
+      launchDraft,
+      draftSpeed,
+      setDraftSpeed: (value: number | 'max' | undefined) => {
+        draftSpeed.set(value);
+      },
+      start: (intent: Record<string, unknown>, file: string) => {
+        startCalls.push({ intent, file });
+      },
       stop: () => {
         stopCalls += 1;
       },
@@ -153,6 +184,7 @@ describe('App', () => {
       imports: [App],
       providers: [
         provideRouter([]),
+        { provide: ACTION_GUARD, useValue: 0 },
         { provide: Layout, useValue: { widthClass } },
         { provide: SimulationTime, useValue: mockTime },
         { provide: RunCommands, useValue: mockRunCommands },
@@ -263,11 +295,11 @@ describe('App', () => {
     const element = fixture.nativeElement as HTMLElement;
     await fixture.whenStable();
 
-    expect(query(element, 'header-sim-time')?.textContent).toContain('12.345 s');
+    expect(query(element, 'sim-time')?.textContent).toContain('12.345 s');
     expect(query(element, 'header-actual-speed')?.textContent).toContain('0.98x');
     expect(query(element, 'header-lag')?.textContent).toContain('7 ms');
     expect(query(element, 'header-lag')?.getAttribute('data-behind')).toBe('true');
-    expect(query(element, 'header-run-status')?.textContent).toContain('実行中');
+    expect(query(element, 'outcome')?.textContent).toContain('実行中');
     expect(query(element, 'header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
 
     const speed2Btn = query(element, 'header-speed-2') as HTMLButtonElement;
@@ -280,7 +312,7 @@ describe('App', () => {
     expect(setSpeedCalls[1]).toEqual({ value: 'max', target: runTarget });
   });
 
-  it('gates header-run-status on FrontStatus.link even after WebSocket opens', async () => {
+  it('gates outcome pill on FrontStatus.link even after WebSocket opens', async () => {
     connectionState.set('open');
     status.set({ link: 'connecting', run: 'none', file: null, result: null, problem: null });
 
@@ -288,7 +320,7 @@ describe('App', () => {
     const element = fixture.nativeElement as HTMLElement;
     await fixture.whenStable();
 
-    const pill = () => query(element, 'header-run-status');
+    const pill = () => query(element, 'outcome');
     expect(pill()?.textContent).toContain('接続中');
     expect(pill()?.getAttribute('data-tone')).toBe('muted');
 
@@ -301,7 +333,7 @@ describe('App', () => {
 
     status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
     await fixture.whenStable();
-    expect(pill()?.textContent).toContain('待機中');
+    expect(pill()?.textContent).toContain('まだ実行していません。');
   });
 
   it('gates header-lag display on paced or behind so unpaced Max speed does not show 0 ms', async () => {
@@ -335,10 +367,92 @@ describe('App', () => {
     expect(lag()?.getAttribute('data-behind')).toBe('true');
   });
 
-  it('wires persistent transport controls in ControlBar and avoids data-testid="stop"', async () => {
+  it('resets sidenav-content scrollTop to 0 when navigating between routes without fragment', async () => {
+    const router = TestBed.inject(Router);
+    router.resetConfig([
+      { path: 'run', children: [] },
+      { path: 'variables', children: [] },
+      { path: 'design', children: [] },
+    ]);
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await router.navigateByUrl('/run');
+
+    const contentDebug = fixture.debugElement.query(By.directive(MatSidenavContent));
+    const scrollEl = contentDebug.nativeElement as HTMLElement;
+
+    // Simulate scrolling down on /run, then switching tabs to /variables
+    let mockScrollTop = 240;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => mockScrollTop,
+      set: (v: number) => {
+        mockScrollTop = v;
+      },
+    });
+
+    await router.navigateByUrl('/variables');
+    expect(mockScrollTop).toBe(0);
+
+    // Same-route queryParam update should preserve scroll position
+    mockScrollTop = 180;
+    await router.navigateByUrl('/variables?filter=speed');
+    expect(mockScrollTop).toBe(180);
+
+    // Navigating with a URL fragment should preserve browser/target fragment scroll
+    await router.navigateByUrl('/design#network');
+    expect(mockScrollTop).toBe(180);
+
+    // Navigating to another route without fragment resets scrollTop to 0
+    await router.navigateByUrl('/run');
+    expect(mockScrollTop).toBe(0);
+  });
+
+  it('wires authoritative Tier 2 execution, transport, step input, and idle speed controls', async () => {
     const runTarget = { run_id: 'r2', instance: 'i2' };
     target.set(runTarget);
-    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    launchDraft.set({ file: 'custom.yaml', intent: { variant: 'fast' }, pageBlocked: false });
+    startControl.set({ ok: true, reason: null, caution: null });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const startBtn = () => query(element, 'start') as HTMLButtonElement;
+    const stopBtn = () => query(element, 'stop') as HTMLButtonElement;
+    const pauseBtn = () => query(element, 'pause') as HTMLButtonElement | null;
+    const resumeBtn = () => query(element, 'resume') as HTMLButtonElement | null;
+    const stepInput = () => query(element, 'header-step-ms') as HTMLInputElement;
+    const stepBtn = () => query(element, 'header-step') as HTMLButtonElement;
+
+    // Idle state: Start ready, Stop aria-disabled, Pause/Resume hidden until active run, idle speed updates draftSpeed
+    expect(startBtn().getAttribute('aria-disabled')).not.toBe('true');
+    expect(startBtn().textContent).toContain('開始');
+    expect(stopBtn().getAttribute('aria-disabled')).toBe('true');
+    expect(pauseBtn()).toBeNull();
+    expect(resumeBtn()).toBeNull();
+    expect(stepBtn().disabled).toBe(true);
+    expect(stepInput().value).toBe('100');
+
+    (query(element, 'header-speed-max') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(draftSpeed()).toBe('max');
+    expect(query(element, 'header-speed-max')?.getAttribute('aria-pressed')).toBe('true');
+
+    startBtn().click();
+    expect(startCalls).toEqual([
+      { intent: { variant: 'fast', speed: 'max' }, file: 'custom.yaml' },
+    ]);
+
+    // Running state: Start aria-disabled, Pause and Stop enabled, Resume aria-disabled
+    startControl.set({
+      ok: false,
+      reason: { code: 'already-running', message: 'running' },
+      caution: null,
+    });
+    stopControl.set({ ok: true, reason: null, caution: null });
     pauseControl.set({ ok: true, reason: null, caution: null });
     resumeControl.set({
       ok: false,
@@ -352,65 +466,57 @@ describe('App', () => {
       min_ms: 5,
       max_ms: 1000,
     });
-    stopControl.set({ ok: true, reason: null, caution: null });
-
-    const fixture = TestBed.createComponent(App);
-    const element = fixture.nativeElement as HTMLElement;
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
     await fixture.whenStable();
 
-    expect(query(element, 'stop')).toBeNull();
-    const pauseBtn = query(element, 'header-pause') as HTMLButtonElement;
-    const resumeBtn = query(element, 'header-resume') as HTMLButtonElement;
-    const stepInput = query(element, 'header-step-ms') as HTMLInputElement;
-    const stepBtn = query(element, 'header-step') as HTMLButtonElement;
-    const stopBtn = query(element, 'header-stop') as HTMLButtonElement;
+    expect(startBtn().getAttribute('aria-disabled')).toBe('true');
+    expect(pauseBtn()?.getAttribute('aria-disabled')).not.toBe('true');
+    expect(resumeBtn()?.getAttribute('aria-disabled')).toBe('true');
+    expect(stepBtn().disabled).toBe(true);
+    expect(stopBtn().getAttribute('aria-disabled')).not.toBe('true');
 
-    expect(pauseBtn.disabled).toBe(false);
-    expect(resumeBtn.disabled).toBe(true);
-    expect(stepBtn.disabled).toBe(true);
-    expect(stopBtn.disabled).toBe(false);
-    expect(stepInput.value).toBe('100');
-
-    pauseBtn.click();
+    pauseBtn()!.click();
     expect(pauseCalls).toEqual([runTarget]);
 
     // Switch to paused state where resume & step are enabled
+    paused.set(true);
+    status.set({ link: 'online', run: 'paused', file: 'sim.yaml', result: null, problem: null });
     pauseControl.set({ ok: false, reason: { code: 'paused', message: 'paused' }, caution: null });
     resumeControl.set({ ok: true, reason: null, caution: null });
     stepControl.set({ ok: true, reason: null, caution: null, min_ms: 5, max_ms: 1000 });
     await fixture.whenStable();
 
-    expect(pauseBtn.disabled).toBe(true);
-    expect(resumeBtn.disabled).toBe(false);
-    expect(stepBtn.disabled).toBe(false);
+    expect(pauseBtn()?.getAttribute('aria-disabled')).toBe('true');
+    expect(resumeBtn()?.getAttribute('aria-disabled')).not.toBe('true');
+    expect(stepBtn().disabled).toBe(false);
 
     // Invalid step disables submit and does not send
-    stepInput.value = '2';
-    stepInput.dispatchEvent(new Event('input'));
+    stepInput().value = '2';
+    stepInput().dispatchEvent(new Event('input'));
     await fixture.whenStable();
     expect(stepText()).toBe('2');
-    expect(stepInput.getAttribute('aria-invalid')).toBe('true');
-    expect(stepBtn.disabled).toBe(true);
-    stepInput.form!.requestSubmit();
+    expect(stepInput().getAttribute('aria-invalid')).toBe('true');
+    expect(stepBtn().disabled).toBe(true);
+    stepInput().form!.requestSubmit();
     expect(stepCalls).toEqual([]);
 
     // Full-width digits within min_ms..max_ms submit cleanly and update SimulationTime.stepText
-    stepInput.value = '２５０';
-    stepInput.dispatchEvent(new Event('input'));
+    stepInput().value = '２５０';
+    stepInput().dispatchEvent(new Event('input'));
     await fixture.whenStable();
     expect(stepText()).toBe('２５０');
-    expect(stepInput.getAttribute('aria-invalid')).toBe('false');
-    expect(stepBtn.disabled).toBe(false);
+    expect(stepInput().getAttribute('aria-invalid')).toBe('false');
+    expect(stepBtn().disabled).toBe(false);
     let prevented = false;
-    stepInput.form!.addEventListener('submit', (e) => (prevented = e.defaultPrevented));
-    stepInput.form!.requestSubmit();
+    stepInput().form!.addEventListener('submit', (e) => (prevented = e.defaultPrevented));
+    stepInput().form!.requestSubmit();
     expect(prevented).toBe(true);
     expect(stepCalls).toEqual([{ ms: 250, target: runTarget }]);
 
-    resumeBtn.click();
+    resumeBtn()!.click();
     expect(resumeCalls).toEqual([runTarget]);
 
-    stopBtn.click();
+    stopBtn().click();
     expect(stopCalls).toBe(1);
   });
 

@@ -1,110 +1,3 @@
-<!-- 開始と停止は別のボタンで、いつもこの順に置く（押している最中に、同じ位置のボタンの意味が変わらない） -->
-<div class="actions">
-  <button
-    matButton="filled"
-    type="button"
-    class="start"
-    data-testid="start"
-    [attr.data-armed]="startArmed()"
-    [disabled]="!startArmed()"
-    disabledInteractive
-    [attr.aria-describedby]="
-      startBlocked() === null ? null : stopApplies() ? 'run-outcome' : 'run-reason'
-    "
-    (click)="pressStart()"
-  >
-    {{ startText() }}
-  </button>
-  <button
-    matButton="filled"
-    type="button"
-    class="stop"
-    data-testid="stop"
-    [attr.data-armed]="stopArmed()"
-    [disabled]="!stopArmed()"
-    disabledInteractive
-    [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
-    (click)="pressStop()"
-  >
-    {{ stopText() }}
-  </button>
-  <!--
-    外から足した操作（一時停止と再開など）。開始と停止の後、待たずに止めるの前に置く: 出ても消えても、開始と停止は
-    動かない
-  -->
-  <ng-content select="[runStatusActions]" />
-  @if (canForce()) {
-    <button
-      matButton="outlined"
-      type="button"
-      class="force"
-      data-testid="force-stop"
-      [attr.data-armed]="forceArmed()"
-      [disabled]="!forceArmed()"
-      disabledInteractive
-      (focus)="forceFocus(true)"
-      (blur)="forceFocus(false, $event)"
-      (click)="askForceStop()"
-      i18n
-    >
-      待たずに止める…
-    </button>
-  }
-</div>
-
-<div class="state">
-  <p
-    #outcome
-    id="run-outcome"
-    class="outcome"
-    role="status"
-    tabindex="-1"
-    data-testid="outcome"
-    [attr.data-tone]="summary().tone"
-  >
-    @if (summary().mark) {
-      <span class="mark" aria-hidden="true">{{ summary().mark }}</span>
-    }
-    <span
-      >{{ summary().before
-      }}<span [attr.lang]="summary().english ? 'en' : null">{{ summary().text }}</span
-      >{{ summary().after }}</span
-    >
-  </p>
-  <!-- 読み上げの領域は、中身が変わる前から置いておく -->
-  <p class="silent" role="status" data-testid="silent" [class.shown]="silentSeconds() !== null">
-    @if (silentSeconds(); as seconds) {
-      <ng-container i18n
-        >ランチャーから
-        {{ seconds }} 秒以上、何も届いていません（止まっているかもしれません）。</ng-container
-      >
-    }
-  </p>
-  <!-- 読み上げの領域は、中身が変わる前から置いておく -->
-  <p class="late" data-testid="late" [class.shown]="lateText() !== null">
-    @if (lateText(); as text) {
-      <span class="mark" aria-hidden="true">⚠</span> {{ text }}
-    }
-  </p>
-  <p class="announce" role="status" data-testid="late-announce">{{ lateAnnouncement() }}</p>
-  @if (firstError(); as error) {
-    <p class="first-error" lang="en" data-testid="first-error" [title]="error">{{ error }}</p>
-  }
-  @if (unreadable(); as parts) {
-    <p class="unreadable" data-testid="unreadable" [title]="parts">
-      <ng-container i18n>一部を表示できません:</ng-container> <span lang="en">{{ parts }}</span>
-    </p>
-  }
-  @if (hasDetails()) {
-    <button matButton type="button" class="details" (click)="showDetails.emit()" i18n>
-      詳しく
-    </button>
-  }
-  @if (reason(); as reason) {
-    <p class="blocked" id="run-reason" data-testid="blocked" [title]="reason">{{ reason }}</p>
-  }
-</div>
-
 <div class="progress">
   <ol class="phases" aria-label="段階" i18n-aria-label>
     @for (step of steps(); track step.phase) {
@@ -136,22 +29,57 @@
         }
       </dd>
     </div>
-    @if (speedText(); as speed) {
-      <div class="speed">
-        <dt i18n>速度</dt>
-        <dd data-testid="speed">{{ speed }}</dd>
-      </div>
-    }
-    @if (simSeconds() !== null) {
-      <div>
-        <dt i18n>仮想時刻</dt>
-        <dd data-testid="sim-time">
-          <ng-container i18n>{{ simSeconds() | measure: 3 }} s</ng-container>
-          @if (timeOmitted(); as text) {
-            <span class="omitted" role="img" [attr.aria-label]="text" [title]="text">※</span>
-          }
-        </dd>
-      </div>
-    }
   </dl>
+</div>
+
+<div class="meta">
+  @if (canForce()) {
+    <button
+      matButton="outlined"
+      type="button"
+      class="force"
+      data-testid="force-stop"
+      [attr.data-armed]="forceArmed()"
+      [disabled]="!forceArmed()"
+      disabledInteractive
+      (focus)="forceFocus(true)"
+      (blur)="forceFocus(false, $event)"
+      (click)="askForceStop()"
+      i18n
+    >
+      待たずに止める…
+    </button>
+  }
+  @if (hasDetails()) {
+    <button matButton type="button" class="details" (click)="showDetails.emit()" i18n>
+      詳しく
+    </button>
+  }
+  <!-- 読み上げの領域は、中身が変わる前から置いておく -->
+  <p class="silent" role="status" data-testid="silent" [class.shown]="silentSeconds() !== null">
+    @if (silentSeconds(); as seconds) {
+      <ng-container i18n
+        >ランチャーから
+        {{ seconds }} 秒以上、何も届いていません（止まっているかもしれません）。</ng-container
+      >
+    }
+  </p>
+  <!-- 読み上げの領域は、中身が変わる前から置いておく -->
+  <p class="late" data-testid="late" [class.shown]="lateText() !== null">
+    @if (lateText(); as text) {
+      <span class="mark" aria-hidden="true">⚠</span> {{ text }}
+    }
+  </p>
+  <p class="announce" role="status" data-testid="late-announce">{{ lateAnnouncement() }}</p>
+  @if (firstError(); as error) {
+    <p class="first-error" lang="en" data-testid="first-error" [title]="error">{{ error }}</p>
+  }
+  @if (unreadable(); as parts) {
+    <p class="unreadable" data-testid="unreadable" [title]="parts">
+      <ng-container i18n>一部を表示できません:</ng-container> <span lang="en">{{ parts }}</span>
+    </p>
+  }
+  @if (reason(); as reason) {
+    <p class="blocked" id="run-reason" data-testid="blocked" [title]="reason">{{ reason }}</p>
+  }
 </div>
