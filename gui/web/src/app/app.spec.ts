@@ -427,12 +427,12 @@ describe('App', () => {
     const stepInput = () => query(element, 'header-step-ms') as HTMLInputElement;
     const stepBtn = () => query(element, 'header-step') as HTMLButtonElement;
 
-    // Idle state: Start ready, Stop aria-disabled, Pause/Resume hidden until active run, idle speed updates draftSpeed
+    // Idle state: Start ready, Stop/Pause/Resume aria-disabled, idle speed updates draftSpeed
     expect(startBtn().getAttribute('aria-disabled')).not.toBe('true');
     expect(startBtn().textContent).toContain('開始');
     expect(stopBtn().getAttribute('aria-disabled')).toBe('true');
-    expect(pauseBtn()).toBeNull();
-    expect(resumeBtn()).toBeNull();
+    expect(pauseBtn()?.getAttribute('aria-disabled')).toBe('true');
+    expect(resumeBtn()?.getAttribute('aria-disabled')).toBe('true');
     expect(stepBtn().disabled).toBe(true);
     expect(stepInput().value).toBe('100');
 

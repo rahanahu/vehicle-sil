@@ -55,11 +55,11 @@ test('a run that passes: phases, participants, logs and the result', async ({ pa
   await expect(page.getByTestId('sim-time')).toHaveText(/^\d+\.\d{3} s$/);
   await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible();
-  await expect(startButton(page)).toHaveText(/もう一度実行/);
+  await expect(startButton(page)).toHaveText(/開始/);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
 });
 
-/** 状態の帯の一時停止と再開のボタン（別々のボタンで、実行している間、いつも開始と停止の後にある）。 */
+/** 状態の帯の一時停止と再開のボタン（別々のボタンで、いつも開始と停止の後にある）。 */
 const pauseButton = (page: Page) => page.getByTestId('pause');
 const resumeButton = (page: Page) => page.getByTestId('resume');
 
@@ -177,9 +177,9 @@ test('started paused: a step, resume, pause, a new speed, stop', async ({ page }
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   await expect(stopButton(page)).toHaveText(/停止/);
   await expect(stopButton(page)).not.toHaveText(/止めています/);
-  // 実行が終わったら、一時停止と再開は出さない
-  await expect(pauseButton(page)).toHaveCount(0);
-  await expect(resumeButton(page)).toHaveCount(0);
+  // 実行が終わったら、一時停止と再開は押せないまま残る
+  await expect(pauseButton(page)).toHaveAttribute('aria-disabled', 'true');
+  await expect(resumeButton(page)).toHaveAttribute('aria-disabled', 'true');
 });
 
 test('a command the launcher refuses shows its reason', async ({ page }) => {
@@ -628,7 +628,7 @@ test('a launcher that dies without a result: an abnormal end, and where to look'
   await expect(page.getByTestId('run-subtab-logs')).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('heading', { name: 'ログ' })).toBeFocused();
   await expect(page.getByTestId('log-source')).toContainText('vehicle_sil_launch');
-  await expect(startButton(page)).toHaveText(/もう一度実行/);
+  await expect(startButton(page)).toHaveText(/開始/);
 });
 
 test('a launcher that runs on after its result can still be stopped', async ({ page }) => {
@@ -654,7 +654,10 @@ test('a launcher that runs on after its result can still be stopped', async ({ p
   const stop = page.waitForRequest((r) => r.url().endsWith('/api/stop-session'));
   await press(stopButton(page));
   expect((await stop).postDataJSON()).toEqual({ force: false, run_id: session, instance });
-  await expect(startButton(page)).toHaveText(/もう一度実行/, { timeout: RUN_TIMEOUT });
+  await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(startButton(page)).toHaveText(/開始/);
   await expect(page.getByTestId('outcome')).toContainText('成功');
   await expect(page.getByTestId('finishing')).toHaveCount(0);
 });
@@ -1038,10 +1041,13 @@ for (const language of ['ja', 'en'] as const) {
               }
               await selectRunTab(page, 'overview');
             } else {
-              await expect(startButton(page)).toHaveText(new RegExp(WORDS[language].again), {
+              await expect(page.locator(`[data-session="${session}"]`).first()).toBeVisible({
                 timeout: RUN_TIMEOUT,
               });
-              await expect(page.locator(`[data-session="${session}"]`).first()).toBeVisible();
+              await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+                timeout: RUN_TIMEOUT,
+              });
+              await expect(startButton(page)).toHaveText(new RegExp(WORDS[language].start));
             }
           }
           for (const viewport of VIEWPORTS) {
@@ -1120,8 +1126,14 @@ test.describe('the screen at every width', () => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.setViewportSize({ width: 1024, height: 768 });
     await choose(page, 'participant-crash.yaml');
-    await start(page);
-    await expect(startButton(page)).toHaveText(/もう一度実行/, { timeout: RUN_TIMEOUT });
+    const session = await start(page);
+    await expect(page.locator(`[data-session="${session}"]`).first()).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).toHaveText(/開始/);
     const background = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     const [r, g, b] = (background.match(/\d+/g) ?? []).map(Number);
     expect(r + g + b).toBeLessThan(3 * 80);

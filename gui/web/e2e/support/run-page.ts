@@ -22,7 +22,7 @@ export const WORDS = {
     title: '実行 - vehicle-sil',
     configFile: '構成ファイル',
     recheck: '照合し直す',
-    again: 'もう一度実行',
+    start: '開始',
     syncing: 'サーバーと揃うまで',
     subtabOverview: '実行・シナリオ',
     subtabLogs: 'ログ',
@@ -33,7 +33,7 @@ export const WORDS = {
     title: 'Run - vehicle-sil',
     configFile: 'Configuration file',
     recheck: 'Check again',
-    again: 'Run again',
+    start: 'Start',
     syncing: 'in sync with the server',
     subtabOverview: 'Overview / Scenario',
     subtabLogs: 'Logs',
@@ -51,7 +51,7 @@ export async function openRun(page: Page, language: Language = 'ja'): Promise<vo
   await expect(page).toHaveTitle(WORDS[language].title);
 }
 
-/** 状態の帯の開始のボタン（開始 / もう一度実行）。 */
+/** 状態の帯の開始のボタン。 */
 export function startButton(page: Page) {
   return page.getByTestId('start');
 }

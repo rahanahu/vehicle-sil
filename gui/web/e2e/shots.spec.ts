@@ -36,7 +36,7 @@ const WIDTHS = [360, 1024];
 async function reach(page: Page, state: (typeof STATES)[number]): Promise<void> {
   await choose(page, state.file, language);
   if (state.name === 'chosen') return;
-  await start(page);
+  const session = await start(page);
   if (state.name === 'running' || state.name === 'stopping') {
     await selectRunTab(page, 'logs');
     await expect(page.getByTestId('log-line').nth(5)).toBeVisible({ timeout: RUN_TIMEOUT });
@@ -47,9 +47,13 @@ async function reach(page: Page, state: (typeof STATES)[number]): Promise<void> 
     }
     return;
   }
-  await expect(startButton(page)).toHaveText(new RegExp(WORDS[language].again), {
+  await expect(page.locator(`[data-session="${session}"]`).first()).toBeVisible({
     timeout: RUN_TIMEOUT,
   });
+  await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(startButton(page)).toHaveText(new RegExp(WORDS[language].start));
   await expect(startButton(page)).toHaveAttribute('data-armed', 'true');
 }
 

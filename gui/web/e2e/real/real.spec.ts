@@ -56,7 +56,7 @@ test('a real run that passes', async ({ page }) => {
     page.getByTestId('log-line').filter({ hasText: 'engine speed' }).first(),
   ).toBeAttached();
   await expect(page.getByTestId('problems-card')).toHaveCount(0);
-  await expect(startButton(page)).toHaveText(/もう一度実行/);
+  await expect(startButton(page)).toHaveText(/開始/);
 });
 
 test('a real run with a participant left out', async ({ page }) => {
@@ -161,7 +161,15 @@ async function reach(page: Page, state: string): Promise<void> {
     await page.getByTestId('stop-at-ms').fill('1000');
   }
   await start(page);
-  await expect(startButton(page)).toHaveText(/もう一度実行/, { timeout: RUN_TIMEOUT * 3 });
+  await expect(page.getByTestId('outcome')).toHaveAttribute(
+    'data-tone',
+    state === 'ended' ? 'good' : 'bad',
+    { timeout: RUN_TIMEOUT * 3 },
+  );
+  await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+    timeout: RUN_TIMEOUT * 3,
+  });
+  await expect(startButton(page)).toHaveText(/開始/);
 }
 
 test.describe('screenshots', () => {

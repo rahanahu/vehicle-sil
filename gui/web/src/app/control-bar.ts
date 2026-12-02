@@ -28,7 +28,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
 /**
  * Tier 2 persistent simulation control, telemetry, and status bar.
- * Single authoritative home for Start/Run again, Stop, Pause, Resume, Step, Target speed,
+ * Single authoritative home for Start, Stop, Pause, Resume, Step, Target speed,
  * Virtual time, Actual speed, Lag, and Outcome pill across all routes.
  */
 @Component({
@@ -57,11 +57,11 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             [attr.data-armed]="startArmed()"
             [attr.aria-disabled]="startArmed() ? null : 'true'"
             [attr.aria-describedby]="startDescribedBy()"
-            [attr.title]="startBlocked() ?? startText()"
+            [attr.title]="startBlocked() ?? startLabel"
             (click)="pressStart()"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
-            <span>{{ startText() }}</span>
+            <span>{{ startLabel }}</span>
           </button>
 
           <button
@@ -78,35 +78,33 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             <span>{{ stopText() }}</span>
           </button>
 
-          @if (timeButtonsShown()) {
-            <button
-              type="button"
-              class="transport-btn"
-              data-testid="pause"
-              [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
-              [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
-              [attr.aria-label]="pauseLabel"
-              [attr.title]="pauseWhy()?.text ?? pauseLabel"
-              (click)="pause(target)"
-            >
-              <span class="btn-mark" aria-hidden="true">‖</span>
-              <span class="btn-label">{{ pauseLabel }}</span>
-            </button>
+          <button
+            type="button"
+            class="transport-btn"
+            data-testid="pause"
+            [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
+            [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
+            [attr.aria-label]="pauseLabel"
+            [attr.title]="pauseWhy()?.text ?? pauseLabel"
+            (click)="pause(target)"
+          >
+            <span class="btn-mark" aria-hidden="true">‖</span>
+            <span class="btn-label">{{ pauseLabel }}</span>
+          </button>
 
-            <button
-              type="button"
-              class="transport-btn"
-              data-testid="resume"
-              [attr.aria-disabled]="time.controls().resume.ok ? null : 'true'"
-              [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
-              [attr.aria-label]="resumeLabel"
-              [attr.title]="resumeWhy()?.text ?? resumeLabel"
-              (click)="resume(target)"
-            >
-              <span class="btn-mark" aria-hidden="true">▶</span>
-              <span class="btn-label">{{ resumeLabel }}</span>
-            </button>
-          }
+          <button
+            type="button"
+            class="transport-btn"
+            data-testid="resume"
+            [attr.aria-disabled]="time.controls().resume.ok ? null : 'true'"
+            [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
+            [attr.aria-label]="resumeLabel"
+            [attr.title]="resumeWhy()?.text ?? resumeLabel"
+            (click)="resume(target)"
+          >
+            <span class="btn-mark" aria-hidden="true">▶</span>
+            <span class="btn-label">{{ resumeLabel }}</span>
+          </button>
 
           @if (showHandoverSpeedWarn()) {
             <span class="handover-warn" data-testid="header-handover-speed-warn" role="status">
@@ -519,6 +517,16 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       font-size: 0.75rem;
       font-weight: 700;
       color: var(--pw-text);
+      text-align: end;
+    }
+
+    [data-testid='header-actual-speed'] .telemetry-value,
+    [data-testid='header-lag'] .telemetry-value {
+      min-inline-size: 5ch;
+    }
+
+    [data-testid='header-sim-time'] .telemetry-value {
+      min-inline-size: 7ch;
     }
 
     .telemetry-item[data-behind='true'] {
@@ -635,6 +643,7 @@ export class ControlBar {
 
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
+  protected readonly startLabel = $localize`開始`;
   protected readonly targetSpeedLabel = $localize`目標速度`;
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
@@ -741,11 +750,6 @@ export class ControlBar {
     return this.launchTarget().onRunPage ? 'run-reason' : 'header-start-why';
   });
 
-  protected readonly startText = computed(() =>
-    this.server.session() && !this.launchTarget().otherSelection
-      ? $localize`もう一度実行`
-      : $localize`開始`,
-  );
   protected readonly stopText = computed(() =>
     this.stopInProgress() ? $localize`止めています…` : this.stopLabel,
   );

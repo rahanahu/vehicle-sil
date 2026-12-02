@@ -408,7 +408,7 @@ describe('RunStatus', () => {
     startButton().click();
     expect(host.stops).toBe(0);
     expect(host.starts).toBe(0);
-    expect(startButton().textContent).toContain('もう一度実行');
+    expect(startButton().textContent).toContain('開始');
     await vi.advanceTimersByTimeAsync(GUARD_MS);
     TestBed.tick();
     expect(startButton().getAttribute('aria-disabled')).not.toBe('true');
@@ -783,7 +783,7 @@ describe('RunStatus', () => {
     expect(phases?.querySelector('[aria-current="step"]')?.textContent).toContain('終了');
     expect(phases?.textContent).toContain('実行（中断）');
     expect(phases?.querySelector('.todo')?.textContent).toContain('停止中');
-    expect(startButton().textContent).toContain('もう一度実行');
+    expect(startButton().textContent).toContain('開始');
   });
 
   it('starts, not runs again, when another file is chosen, and says the result is of the run before', async () => {

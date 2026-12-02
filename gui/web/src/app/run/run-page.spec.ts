@@ -267,9 +267,14 @@ describe('RunPage', () => {
     const fixture = await openWithFiles();
     (await checkRequest()).flush(response('check-passed'));
     await settle();
-    // 実行がない間は、一時停止と再開のボタンを出さない（帯を高くしない）
+    // 実行がない間は、一時停止と再開は押せない状態（aria-disabled="true"）で並ぶ
     const element = fixture.nativeElement as HTMLElement;
-    expect(element.querySelector('[data-testid="pause"]')).toBeNull();
+    expect(element.querySelector('[data-testid="pause"]')?.getAttribute('aria-disabled')).toBe(
+      'true',
+    );
+    expect(element.querySelector('[data-testid="resume"]')?.getAttribute('aria-disabled')).toBe(
+      'true',
+    );
     (fixture.nativeElement as HTMLElement)
       .querySelector<HTMLInputElement>('[data-testid="start-paused"] input')
       ?.click();
@@ -387,7 +392,7 @@ describe('RunPage', () => {
     expect(text(fixture, 'result')).toContain('失敗');
     expect(text(fixture, 'result-card')).toContain('participant-failed');
     expect(text(fixture, 'status-Dashboard')).toContain('終了コード 3');
-    expect(button(fixture, 'start').textContent).toContain('もう一度実行');
+    expect(button(fixture, 'start').textContent).toContain('開始');
     expect(text(fixture, 'outcome')).toContain('失敗');
     expect(text(fixture, 'first-error')).toContain('participant-failed');
   });

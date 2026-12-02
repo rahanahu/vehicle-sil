@@ -78,7 +78,7 @@ test('the run screen is in English: words, the status band, findings as they are
   await expect(page.getByTestId('sim-time')).toHaveText(/^\d+\.\d{3} s$/);
   await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-count')).toHaveText(/^\s*\d+ lines?\b/);
-  await expect(startButton(page)).toHaveText(/Run again/);
+  await expect(startButton(page)).toHaveText(/Start/);
   // 日本語の文字が残っていない（participant の名前とログはランチャーのもの）
   const text = (await page.locator('app-run-status').innerText()) ?? '';
   expect(text).not.toMatch(/[぀-ヿ一-鿿]/);
@@ -188,7 +188,7 @@ test('a message without a translation is shown in Japanese, not as an id', async
       translations: Record<string, { source: string; target: string | null }>;
     };
     for (const entry of Object.values(file.translations)) {
-      if (entry.source === '開始' || entry.source === 'もう一度実行') entry.target = null;
+      if (entry.source === '開始') entry.target = null;
       if (entry.source === '構成ファイル') entry.target = '';
     }
     await route.fulfill({ response, json: file });
@@ -196,7 +196,7 @@ test('a message without a translation is shown in Japanese, not as an id', async
   // 読み込み直す（トークンは sessionStorage にある）
   await page.reload();
   await expect(page.getByRole('heading', { level: 1, name: 'Run' })).toBeVisible();
-  await expect(startButton(page)).toHaveText(/開始|もう一度実行/);
+  await expect(startButton(page)).toHaveText(/開始/);
   await expect(page.getByRole('heading', { level: 2, name: '構成ファイル' })).toBeVisible();
   await expect(page.getByTestId('language-menu')).toHaveAccessibleName('Language: English');
 });

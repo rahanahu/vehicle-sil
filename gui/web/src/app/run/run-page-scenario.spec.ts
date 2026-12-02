@@ -1056,7 +1056,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(
       (fixture.nativeElement as HTMLElement).querySelector('[data-testid="stale-run-result"]'),
     ).toBeNull();
-    expect(button(fixture, 'start').textContent).toContain('もう一度実行');
+    expect(button(fixture, 'start').textContent).toContain('開始');
 
     // Switching scenario marks previous result stale across status bar, scenario card, and result card
     const page = harness.runPage<{

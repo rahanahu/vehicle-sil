@@ -610,6 +610,10 @@
       "source": "{$INTERPOLATION} s",
       "target": "{$INTERPOLATION} s"
     },
+    "9016893360605284053": {
+      "source": "開始",
+      "target": "Start"
+    },
     "headerTransportGroup": {
       "source": "シミュレーション操作",
       "target": "Simulation controls"
@@ -645,14 +649,6 @@
     "5274138083243608815": {
       "source": "実行の画面で構成ファイルを選んでください。",
       "target": "Choose a configuration file on the Run page."
-    },
-    "3062228176605332858": {
-      "source": "もう一度実行",
-      "target": "Run again"
-    },
-    "9016893360605284053": {
-      "source": "開始",
-      "target": "Start"
     },
     "4251342305086603066": {
       "source": "止めています…",
@@ -1842,6 +1838,18 @@
       "source": "件の注意・誤り",
       "target": "warnings or errors"
     },
+    "8272081683521140291": {
+      "source": "前の実行の結果です（現在の選択とは異なります）:",
+      "target": "Result from a previous run (differs from the current selection):"
+    },
+    "6150533291622650402": {
+      "source": "時間の軸",
+      "target": "Timeline"
+    },
+    "7320582354976429030": {
+      "source": "記録した信号を時間の軸の図で見る（新しいタブ）",
+      "target": "See the recorded signals on a timeline chart (new tab)"
+    },
     "2087017814750198809": {
       "source": " 一覧を更新 ",
       "target": " Refresh "
@@ -1966,10 +1974,6 @@
       "source": "結果",
       "target": "Result"
     },
-    "8272081683521140291": {
-      "source": "前の実行の結果です（現在の選択とは異なります）:",
-      "target": "Result from a previous run (differs from the current selection):"
-    },
     "1607626622383920310": {
       "source": "異常終了: ランチャーが結果を出さずに終わりました（終了コード {$INTERPOLATION}）。",
       "target": "Ended abnormally: the launcher exited without a result (exit code {$INTERPOLATION})."
@@ -1997,14 +2001,6 @@
     "1344615807426591546": {
       "source": " サーバーの知らせを見る ",
       "target": " Show server messages "
-    },
-    "6150533291622650402": {
-      "source": "時間の軸",
-      "target": "Timeline"
-    },
-    "7320582354976429030": {
-      "source": "記録した信号を時間の軸の図で見る（新しいタブ）",
-      "target": "See the recorded signals on a timeline chart (new tab)"
     },
     "8605946730764086024": {
       "source": " 結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。 ",

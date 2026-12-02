@@ -126,9 +126,13 @@ test('a network is connected outside only when chosen, says so before each start
     await page.setViewportSize({ width: 1200, height: 800 });
 
     // 終わると行は消え、選択は残る。開始のボタンの下に、またつなぐ先が出る
-    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.again), {
+    await expect(page.getByTestId('outcome')).not.toHaveAttribute('data-tone', 'active', {
       timeout: 3 * RUN_TIMEOUT,
     });
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: 3 * RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.start));
     // 行は実行の状態が言う間は残り、ランチャーが終わると消える
     await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('outside-card')).toHaveCount(0, { timeout: RUN_TIMEOUT });
@@ -138,7 +142,7 @@ test('a network is connected outside only when chosen, says so before each start
     await expect(page.getByTestId('connect-summary')).toContainText('ETH_EXT → fake0');
     expect(listed()).toHaveLength(1);
 
-    // 「もう一度実行」は同じ先につなぐ
+    // 再実行しても同じ先につなぐ
     await start(page);
     expect(posted.filter((p) => p.path === '/api/run')[1]).toEqual({
       path: '/api/run',
@@ -147,9 +151,13 @@ test('a network is connected outside only when chosen, says so before each start
     await selectRunTab(page, 'diagnostics');
     await expect(row).toHaveAttribute('data-network', 'ETH_EXT', { timeout: RUN_TIMEOUT });
     // 録りの実行は停止の命令を持たないので、ランチャーが終わるまで待つ
-    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.again), {
+    await expect(page.getByTestId('outcome')).not.toHaveAttribute('data-tone', 'active', {
       timeout: 3 * RUN_TIMEOUT,
     });
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: 3 * RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.start));
     await expect(page.getByTestId('outside-card')).toHaveCount(0, { timeout: RUN_TIMEOUT });
     // 画面と部品は 1 本の接続を使う
     expect(sockets).toBe(1);
