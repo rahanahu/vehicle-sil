@@ -16,7 +16,7 @@
 
 ## 最初の接続
 
-ランチャーを使うなら、自分で registry を起こす必要はありません。`vehicle_sil_launch connections simulation.yaml` でこの PC のチャネルを見て、`vehicle_sil_launch run --connect J1939_CAN1=virtual:1 simulation.yaml` が registry とブリッジを起動します（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。自動停止の時刻を設けない場合は、`--stop-at-ms` を指定しません。以降は、ブリッジを手で起動して Vector Virtual CAN の 1 番目のチャネルに接続する手順で、Windows でだけ動きます。手順 3 には `sil-kit-registry`（SIL Kit のリリース、またはソースからのビルドの `_deps` の下にあります） が要ります。
+ランチャーを使うなら、自分で registry を起こす必要はありません。`vehicle_sil_launch connections simulation.yaml` でこの PC のチャネルを見て、`vehicle_sil_launch run --connect J1939_CAN1=virtual:1 simulation.yaml` が registry とブリッジを起動します（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。自動停止の時刻を設けない場合は、`--stop-at-ms` を指定しません。以降は、ブリッジを手で起動して Vector Virtual CAN の 1 番目のチャネルに接続する手順で、Windows でだけ動きます。手順 3 には `sil-kit-registry`（SIL Kit のリリース、またはソースからのビルドの `_deps` の下にあります） が要ります。
 
 | 手順 | すること | 確認 |
 |---|---|---|
@@ -108,7 +108,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 - `--tx-timeout-ms` と `--bus-off-restart-ms` は、init 権限（`--bitrate`）があるときだけ使います。init 権限がないのに指定すると、ブリッジは起動時に `warning:` を出力します。
 - Windows では、引数をワイド文字のコマンドラインから UTF-8 で読みます。そのため、`--name` と `--network` に ASCII 以外の文字を使えます。
 
-ブリッジを手で起動するときは、チャネルとデバイスをこの CLI で決めます。`vehicle_sil_launch` では、実行の前に `--connect`、要求ファイルの `connect`、GUI のどれかで決めます（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。構成ファイルは、同じファイルを完全 SIL と外部接続の両方で使うために、あえて先を持ちません。Control API では、実行中は選べません。ほかの選ぶ手段を足すときも、CLI と同じモデル（`vehicle_sil::vector_xl::XlTarget` とチャネル番号）を使います。
+ブリッジを手で起動するときは、チャネルとデバイスをこの CLI で決めます。`vehicle_sil_launch` では、実行の前に `--connect`、要求ファイルの `connect`、GUI のどれかで決めます（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。構成ファイルは、同じファイルを完全 SIL と外部接続の両方で使うために、あえて先を持ちません。Control API では、実行中は選べません。ほかの選ぶ手段を足すときも、CLI と同じモデル（`vehicle_sil::vector_xl::XlTarget` とチャネル番号）を使います。
 
 ### チャネルの一覧の JSON（`--json`）
 
@@ -179,7 +179,7 @@ participants:
 - `--describe` のとき、ブリッジは XL ドライバを開きませんが、実行ファイルは `vxlapi64.dll` がないと起動しません。Windows が実行ファイルといっしょに読み込むためです（ビルドは、見つけたときに実行ファイルの隣にコピーします）。それがない PC では、`check` は、要る DLL がなくてブリッジが起動できなかったと `describe-failed` で報告します。その PC では `--disable XlBridge` でブリッジを外します。
 - `required: false`: シミュレーションはブリッジを待たず（「[起動の順序](#起動の順序)」）、実行が終わるとランチャーがブリッジに止める要求を送ります。
 
-ファイルに書かずにランチャーにブリッジを起こさせるなら、`check` と `run` に `--connect <network>=<target>` を渡します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。アダプターやチャンネルは PC ごとに違うので、共有のファイルには書かず、起動するときに渡します。`run` は、ECU より先にブリッジを起こし、動き出すのを待つので、最初のフレームもバスに出ます。ブリッジが終わると実行を失敗にします（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。
+ファイルに書かずにランチャーにブリッジを起こさせるなら、`check` と `run` に `--connect <network>=<target>` を渡します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。アダプターやチャンネルは PC ごとに違うので、共有のファイルには書かず、起動するときに渡します。`run` は、ECU より先にブリッジを起こし、動き出すのを待つので、最初のフレームもバスに出ます。ブリッジが終わると実行を失敗にします（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。
 
 ## 終了コード
 
@@ -237,7 +237,7 @@ nothing has come from a device on XL 'Virtual Channel 1' in the 10 s since the b
 
 ## 物理 CAN と仮想時間
 
-- 物理 CAN に接続するときは、原則として実時間で動かします。`vehicle_sil_launch` は既定でそうします。`--connect` のある実行と、ファイルに有効な `role: bridge` の participant のいる実行は、速さ 1 で動きます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+- 物理 CAN に接続するときは、原則として実時間で動かします。`vehicle_sil_launch` は既定でそうします。`--connect` のある実行と、ファイルに有効な `role: bridge` の participant のいる実行は、速さ 1 で動きます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
 - こういう実行の間、`vehicle_sil_launch` は、止める、ステップで進める、速さを変えるコマンドを断ります（理由 `outside-real-time`）。標準入力、Control Server のクライアント、GUI のどれからでも同じです。`--time-policy free` では受け付けます。その間もブリッジは両方向にフレームを運び続け、実行は注記 `outside-time-changed` を付けて終わります。
 - Vector Virtual CAN も、SIL Kit の仮想時間には自動で同期しないものとして扱います。
 - Vector XL CAN Bridge は、autonomous lifecycle を使い、実時間で動きます。仮想時間のシミュレーションには参加させません。
@@ -363,7 +363,7 @@ VN5620 の XL ドライバは、チャネルを有効にしたままでは、バ
 
 `CanBridge::start()` は、participant の lifecycle を開始する（`ParticipantRuntime::start()`）前に呼びます。ほかの participant は、ブリッジが Running になったのを見た時点で送信を始めます。その前にハンドラとコントローラが動いていないと、最初のフレームが失われます。
 
-ランチャーは、設定ファイルに書いた `required: false` のブリッジがシミュレーションに参加するのを待ちません。ブリッジが参加する前に ECU が送信したフレーム（起動直後のアドレスの要求など）は、物理のバスに出ません。物理のバスの相手と最初からやり取りするテストでは、送信を少し遅らせて始めるか、`--connect` でランチャーにブリッジを起こさせます。ランチャーは、ブリッジが動き出してから ECU を起こします（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。
+ランチャーは、設定ファイルに書いた `required: false` のブリッジがシミュレーションに参加するのを待ちません。ブリッジが参加する前に ECU が送信したフレーム（起動直後のアドレスの要求など）は、物理のバスに出ません。物理のバスの相手と最初からやり取りするテストでは、送信を少し遅らせて始めるか、`--connect` でランチャーにブリッジを起こさせます。ランチャーは、ブリッジが動き出してから ECU を起こします（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。
 
 ### 終了の順序
 

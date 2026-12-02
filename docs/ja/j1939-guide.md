@@ -182,7 +182,7 @@ ecu.every(100ms, [&raw](vehicle_sil::SimTime) {
 ただし、`Peer` の J1939 のネットワークが利用者のポート（`j1939(name, port)`。Vector XL など）の上にあるときは別のバスになり、互いのフレームは受信しません。生の CAN は常に SIL Kit の上にあるためです。
 
 - **1 ステップ内の実行順**: `on_frame()` はステップの段階 1（ネットワークの受信と処理）で変数の書き込み反映や `on_step()`・`every()`・`at()` より前に呼ばれ、`send()` はステップの最後（段階 6）に送信します（[internals/execution.md](../internals/execution.md#order-within-one-step) の「Order within one step」）。
-- **生の CAN の通信量の確認**: `vehicle_sil_launch run` の `traffic:` の表は J1939 のカウンター（`j1939.<ネットワーク名>.frames_sent` と `frames_received`）だけを数えるため、`ecu.can()` だけを使う ECU は `not counted: no J1939 counters`（JSON では `no_counters`。[ネットワークの送受信（`traffic:`）](simulation-run.md#ネットワークの送受信traffic)）と表示されます。生の CAN の通信を確認するには、`--timeline <file> --record-can` でバス上のフレームを記録する（[仮想時刻付き CAN フレーム（`can_frames[]`）](simulation-run.md#仮想時刻付き-can-フレームcan_frames)）か、`ecu.output()` で独自の出力変数を宣言してください。
+- **生の CAN の通信量の確認**: `vehicle_sil_launch run` の `traffic:` の表は J1939 のカウンター（`j1939.<ネットワーク名>.frames_sent` と `frames_received`）だけを数えるため、`ecu.can()` だけを使う ECU は `not counted: no J1939 counters`（JSON では `no_counters`。[ネットワークの送受信（`traffic:`）](simulation-run.md#ネットワークの送受信traffic)）と表示されます。生の CAN の通信を確認するには、`--timeline <file> --record-can` でバス上のフレームを記録する（[仮想時刻付き CAN フレーム（`can_frames[]`）](timeline.md#仮想時刻付き-can-フレームcan_frames)）か、`ecu.output()` で独自の出力変数を宣言してください。
 
 ## メッセージを受信する
 

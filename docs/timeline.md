@@ -1,0 +1,387 @@
+# Recording a run on a timeline (`--timeline`)
+
+[日本語](ja/timeline.md)
+
+This reference describes `--timeline <file>`, `--record`, `--record-events`, `--record-can`, `--record-after-fail-ms`, the timeline viewer, and the `vehicle_sil_timeline: 2` JSON file format (`schema/timeline.schema.json`).
+
+| To find | See |
+|---|---|
+| Viewing a timeline file in a browser | [Viewing a timeline file](#viewing-a-timeline-file) |
+| Top-level keys, `watch`, and `failed` | [File format](#file-format) |
+| `series[]`, `columns`, and `not_applied_from` | [Value series (`series[]`)](#value-series-series) |
+| `lines[]` and `dither` lines | [Input lines (`lines[]`)](#input-lines-lines) |
+| `recorded_to_ms` and time-step determinism | [End of the record (`recorded_to_ms`)](#end-of-the-record-recorded_to_ms) |
+| Structured ECU events (`events[]`) | [Virtual-time ECU events (`events[]`)](#virtual-time-ecu-events-events) |
+| Virtual-time CAN frames (`can_frames[]`) | [Virtual-time CAN frames (`can_frames[]`)](#virtual-time-can-frames-can_frames) |
+| Point, event, and CAN frame limits (`dropped`) | [Limits](#limits) |
+
+With `--timeline <file>`, `run` writes the values (and, when enabled, virtual-timestamped structured ECU events and CAN frames) recorded over virtual time to one JSON file — for a scenario run (`--scenario`), or for a manual run without `--scenario` when at least one variable is requested via `--record` (or `"record"` in a request file / `serve` `intent`), `--record-events` / `"record_events"` is enabled, or `--record-can` / `"record_can"` is enabled. The file is for tools that draw graphs or compare 2 runs. The launcher supports scenario timelines if `features` of `vehicle_sil_launch version --json` contains `timeline`, manual-run timelines if `features` contains `manual-timeline`, virtual-timestamped ECU events if `features` contains `record-events`, and virtual-timestamped CAN frames if `features` contains `record-can`.
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml --timeline throttle_step.timeline.json
+```
+
+- The file is written after the run, and stderr gets the line `[vehicle_sil_launch] timeline: <file>` (a `log` event under `serve [--once]`). In the result of `run --json` and `serve [--once]`, top-level `timeline` holds the file name when `--timeline` wrote a timeline, and `null` otherwise (regardless of whether `--scenario` was passed). **Without `--timeline`, nothing else in the output of a run changes.**
+- The file is opened before anything is started (missing directories are created). If it cannot be opened, the run ends with the error `setup` (exit code 3) and starts nothing. If the file cannot be written after the run (a full disk, for example), the error is `timeline-write`. The scenario result (`scenario.status`) does not change, but the finding is an error, so the run fails even when the scenario passed (exit code 1).
+- If points, ECU events, or CAN frames were dropped (at the limits or because a CAN frame had no virtual timestamp), the `timeline:` line adds the dropped counts, and the run reports the note `timeline-limit` (see "Limits" below). The exit code does not change.
+- The file is written whether the run passes, fails or ends partway. It is not written when a check error kept the run from starting anything.
+- `--timeline` on a `run` with none of `--scenario`, `--record`, `--record-events`, or `--record-can` is a usage error (`check` and `test` do not take `--timeline`). Manual runs never default to recording all signals; for each recorded participant whose `--describe` advertises `sample-every-step`, the launcher enables `--sample-every-step` best-effort (with no error or warning if unsupported).
+- Conversely, passing `--record`, `--record-after-fail-ms`, `--record-events` (or `--record-events=true`), or `--record-can` (or `--record-can=true`) on the `run` CLI without `--timeline` fails with a usage error (exit code 4) so recording requests are not silently discarded (`--record-events=false` and `--record-can=false` do not trigger this error). When effective recording fields come only from a `--request` file and `--timeline` is omitted, `run` proceeds and emits the note `request-record-unused` instead (never fails `--strict`, and never emitted by `vehicle_sil_launch check`).
+- The format is in `schema/timeline.schema.json` (JSON Schema). Line ends are LF on every OS.
+
+| Option(s) | What is recorded in the timeline JSON | When you need it |
+|---|---|---|
+| `--timeline <file>` (plain, with `--scenario`) | Scenario steps, input `lines[]`, scenario `findings[]`, and `series[]` (`written` + `sampled`) only for variables used in the scenario | Default scenario charts, pass/fail inspection, and traces of scenario-used variables |
+| `--record <participant>.<var>` (repeatable) | Adds `series[]` (`sampled`) for the specified variable (`recorded: true`) | Recording ECU variables the scenario does not write or watch, or recording variables in a manual run without `--scenario` |
+| `--record-events` | Adds `events[]`: virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`, including J1939 address-claim and `ecu.connected` events; excludes raw `stdout`/`stderr`) | Correlating ECU log messages with signals on virtual time |
+| `--record-can` | Adds `can_frames[]`: virtual-timestamped CAN frames across all configured `can` networks via a passive RX-only SIL Kit observer | Inspecting J1939 or raw CAN bus frames (especially when `traffic:` shows `not counted: no J1939 counters`) |
+
+## Viewing a timeline file
+
+The timeline page draws a timeline file as a chart. After a scenario run started from the browser GUI, open it with the **Timeline** link of the **Scenario** card: the GUI server records the run's timeline and serves the page in the GUI's language (see "Timeline of a scenario run" in [gui.md](gui.md#timeline-of-a-scenario-run)).
+
+For a file you wrote with `--timeline`, the page is `build/gui-timeline/timeline.html` in the vehicle-sil repository (generated by `npm --prefix gui/web run bundle:timeline` or `npm --prefix gui/web run build`), or `python/vehicle_sil_gui/timeline/timeline.html` in the prebuilt tools archive. Open it in a browser (as a local file is fine; it needs `vehicle-sil-timeline.js` and `page.js` beside it) and drop the timeline file on it, or choose the file with **Open a file** (a button, so the keyboard works too). The page reads the file in the browser and sends nothing anywhere.
+
+- If the scenario failed, the page opens on the failure: the step that failed and when, the launcher's message, each condition that did not hold with the value it saw, and, for a failed write, which writes for that time the ECU applied, which it did not, and for which no result says (not known).
+- The chart has a lane for the steps and one for each variable: the inputs (the values sent, and the values seen when a condition reads them), then the other variables. The bands show the values that each condition allows (green: it held; red: it did not; grey: the step was not decided by it). A value sent that the ECU did not apply is red and dashed, one for which that is not known is orange and dotted; neither is drawn as a value the variable took. Drag across the chart to zoom in; double-click shows the whole run.
+- Below the chart, tables hold the same steps, input lines and findings.
+- The page is in English or Japanese: `?lang=en` or `?lang=ja` in its address, else the browser's language, else English. The names, values and messages of the file and the launcher are shown as they are.
+- Served by a web server, the page also takes the file's address in `?src=`, on the same server only (`timeline.html?src=runs/throttle_step.timeline.json`).
+- The page reads format 2. For another format (including format 1), it says that it cannot show the file instead of drawing it. It ignores keys it does not know, and names the values it does not know, and values that are not of their variable's type, under their lane instead of drawing them. A file it cannot show leaves the page empty, so that nothing of the file before is taken for it; the name of the file shown is in the header.
+
+## File format
+
+All times are virtual time in ms, and can be fractional. A variable is always referred to by the string `"<participant>.<name>"`.
+
+| Key | Value |
+|---|---|
+| `vehicle_sil_timeline` | Version of this format (currently 2) |
+| `vehicle_sil` | The vehicle-sil version |
+| `file`, `variant`, `params` | The configuration file (as given in the arguments), the variant (`null` if none), and the scenario parameters with the values in effect (the same form as `scenario.params` of `check --json`) |
+| `time_step_ms` | The controller's time step (the same as `timing.time_step_ms` of `run --json`) |
+| `scenario` | `file`, `name`, optional `case`, `status`, `over_at_ms` and `end_ms` (as in `run --json`); `null` for a manual run (`--record`, `--record-events` or `--record-can` without `--scenario`) |
+| `recorded_to_ms` | Always emitted at the top level (for both scenario runs and manual runs): the right edge of the recorded timeline in virtual time, or `null` if nothing was recorded (see "End of the record" below) |
+| `variables[]` | The variables that the scenario uses (in order of first use), followed by any extra variables requested with `--record` / `"record"`: `name`, `participant`, `type`, `causality`, `unit`, `min`, `max`, `items` (enum), `ecu_step_ms` (the step size of that ECU), `written` (the scenario writes it), `watched` (a condition reads it), and optional `recorded` (`true` when requested via `--record` / `"record"`, omitted otherwise) |
+| `steps[]` | The steps: the keys of `scenario.steps[]` of `run --json` (including optional `file`, `name`, `call_stack`), plus `lines`, `watch` and `failed` |
+| `series[]` | The value series (see below) |
+| `lines[]` | The line of each input: the values and motions that steps placed (see "Input lines" below) |
+| `events[]` | Optional (emitted only when `--record-events` / `"record_events"` is enabled; omitted completely otherwise): virtual-timestamped structured ECU events (`at_ms`, `participant`, `level`, `text`; see "Virtual-time ECU events" below) |
+| `can_frames[]` | Optional (emitted only when `--record-can` / `"record_can"` is enabled; omitted completely otherwise): virtual-timestamped CAN frames (`at_ms`, `network`, `id`, `extended`, `dlc`, `data`, and optional `rtr` / `fd`; see "Virtual-time CAN frames" below) |
+| `findings[]` | The check and run findings whose `code` starts with `scenario-` (the same form as in `run --json`). The finding `control-link-late-values`, which says that ECU values arrived later than guaranteed, appears with its `severity` and `code` only, the other keys `null` (in a run with this finding, the record can differ from run to run). Other findings, such as the real-time speed finding `behind-real-time`, are left out |
+| `limits` | The limits on the number of points, the dropped points, and (when enabled) the limits and drop records for ECU events and CAN frames (see "Limits" below) |
+
+A reader ignores keys it does not know. For a value it does not know (`source` and `encoding` of a series, `mode` of `watch`, `op` of a condition, `kind` of a step, `kind` and `base_source` of a line, `type` of `shape`), it leaves that part undrawn and shows the name and `text`. Keys and values can be added without raising the format version. A step's `status` is not one of them: see [Values that carry the result](scenario.md#values-that-carry-the-result).
+
+Every key in this section is in every file. A key that does not apply has the value `null`. The exceptions are optional provenance/conditional keys: top-level `events` and `limits.events_per_participant` / `limits.events_total` / `limits.events_dropped` (only when `--record-events` / `"record_events"` is enabled), top-level `can_frames` (plus optional `rtr` / `fd` on frame items) and `limits.can_frames_per_network` / `limits.can_frames_total` / `limits.can_dropped` (only when `--record-can` / `"record_can"` is enabled), `recorded` on a variable, `expect_skipped`, `file`, `name` and `call_stack` on a step, `variable` on `watch.conditions[].compare[]`, `compared` on `failed.conditions[]`, `file` on a line, and `case` on `scenario`, which are emitted only when applicable.
+
+The `lines` of a step is an array of the positions (from 0) in the top-level `lines[]` of the lines that the step placed. It is empty for a step that writes nothing, a step whose time is after `recorded_to_ms`, and a step that sent no write.
+
+The `watch` of a step is the condition that the step checks (`null` for a step without a condition).
+
+| `mode` | Step | What it looks at | `to_ms` |
+|---|---|---|---|
+| `at` | `expect` at one point in time | The value at `from_ms` | `null` |
+| `always` | `expect` with `hold_for_ms` | The value at `from_ms` and every sample up to `to_ms` | The step's time + `hold_for_ms` |
+| `once` | `expect` with `within_ms`, `wait_until` | The value at `from_ms` and the samples after it. The time at which the condition held is the step's `at_ms` | The wait limit |
+| `during` | `expect` beside `ramp` and `wave` | Only the samples with times from `from_ms` to `to_ms` | The ECU step in which the final value enters the ECU (it can be after the step's `end_ms`; see "Checking values during a ramp or wave" in [scenario.md](scenario.md#checking-values-during-a-ramp-or-wave)) |
+
+- `watch.conditions[]` has one entry per variable: `variable` and `compare[]` (`op` is `eq`, `ne`, `ge`, `le`, `gt`, `lt` or `near`; `value`, or `value: null` with `"variable": "<participant>.<name>"` when comparing two variables; `tolerance` for `near`, `null` for the other ops).
+- For a step that the scenario never reached (`not_run`), `from_ms` and `to_ms` are `null`.
+
+The `failed` of a failed step holds what failed, as numbers (`null` for other steps; the text for people is in `message`).
+
+```json
+"failed": {
+  "at_ms": 1340,
+  "code": "scenario-failed",
+  "conditions": [
+    {
+      "condition": 0,
+      "value": 3050,
+      "sample_ms": 1340
+    }
+  ],
+  "writes": [],
+  "write": null
+}
+```
+
+- `conditions[]` lists every condition that did not hold. `condition` is the index (from 0) in `watch.conditions[]`. `value` and `sample_ms` are the value at that moment and the time of the sample it came from. Both are `null` for a condition that had no value yet, was non-finite, or got no sample in its `during` interval. When one or more variable-to-variable comparisons on that condition failed, `compared` lists the right-hand variables (`{ "variable", "value", "sample_ms" }`, with `value` and `sample_ms` `null` when the right-hand variable had no sample yet, was non-finite, or had no sample in a `during` interval).
+- `writes[]` and `write` describe a failed write (below). In a step that did not fail on a write, `writes[]` is empty and `write` is `null`.
+
+For a step that failed on a write, `writes[]` holds every write that the scenario sent together for that time. In this example, one `set` wrote 2 variables of the participant `Body`, and the ECU's setter rejected the second one:
+
+```json
+"failed": {
+  "at_ms": 20,
+  "code": "scenario-write",
+  "conditions": [],
+  "writes": [
+    {
+      "variable": "Body.mode",
+      "at_ms": 20,
+      "value": 2,
+      "point": 0,
+      "applied": true
+    },
+    {
+      "variable": "Body.level",
+      "at_ms": 20,
+      "value": 13,
+      "point": 1,
+      "applied": false
+    }
+  ],
+  "write": 1
+}
+```
+
+- `writes[]` lists the writes of the failed request in the order sent: every variable of the `set` (for all its participants), the one write of a `ramp` or `wave`, or the writes that the `dither`s made for that time. It is empty unless a write failed.
+- The writes that `dither`s make while no motion runs belong to no step. The ones for the same time and the same participant reach the ECU together, like the variables of one `set`, so `applied` follows the same rules: the inputs before the rejected one are already written.
+- `applied` says whether the ECU applied that write:
+
+  | `applied` | Meaning |
+  |---|---|
+  | `true` | The ECU applied it. The value is in the ECU although the step failed. |
+  | `false` | The ECU did not apply it: the ECU or its Agent refused it, it comes after the refused write in the same `set`, or it was never sent. |
+  | `null` | Not known: no result came, or the ECU's result does not say which writes took effect. |
+
+  An ECU applies the writes of one `set` one after the other and stops at the write that its setter rejects. So the writes before the rejected one are already applied (`true`), and the rejected one and the ones after it are not (`false`). When the ECU's Agent refuses a write as it receives it (wrong name, type or range), none of that participant's writes in the `set` is applied. The same holds when the `set` writes a parameter after the first step: the ECU refuses that participant's writes as a whole.
+- `point` is the index (from 0) in the `points` of that variable's `written` series; that point is this write. It is `null` if nothing was sent. A point whose `applied` is `false` or `null` is at or after the `not_applied_from` of its series.
+- `write` is the index (from 0) in `writes[]` of the write that caused the failure: the write that the ECU or its Agent pointed at when it refused (by its position among that participant's writes, not by its name), or the only write for the participant that refused. It is `null` if no single write is known to be the cause (a participant refused several writes together without pointing at one, or no result came), and in a step that did not fail on a write.
+- If the step failed before it sent anything (the variable cannot be written, or a `ramp` or `wave` had no start value), `writes[]` holds that one write with `point: null` and `applied: false`. Its `value` is `null` if the value was never computed.
+
+## Value series (`series[]`)
+
+```json
+{
+  "variable": "Engine.engine.throttle",
+  "source": "written",
+  "encoding": "all",
+  "columns": ["at_ms", "value"],
+  "samples": null,
+  "first_ms": null,
+  "last_ms": null,
+  "not_applied_from": null,
+  "points": [
+    [0, 50],
+    [500, 50],
+    [510, 47.5]
+  ]
+}
+```
+
+| `source` | Contents | `encoding` |
+|---|---|---|
+| `written` | Every write that the scenario sent. A point is `[time, value]`, where the time is when the write takes effect. **These are the values sent; they did not necessarily reach the ECU** (see `not_applied_from` below) | `all` |
+| `sampled` | The sample values seen during the run, for variables that conditions read or that were requested with `--record` / `"record"` | `changes`: only samples whose value changed become points. `samples` (the number of samples seen), `first_ms` and `last_ms` (the times of the first and the last sample) are kept beside the points. They are `null` in a `written` series |
+
+- `columns` names the columns of a point: `["at_ms", "value"]`. **The `written` series of an input on which the scenario places a `dither` has 3 columns**: `["at_ms", "value", "base"]`. The third column, `base`, is the value before the dither is added and the type rounding is applied: the value of a `set`, or the value of a `ramp` or `wave` at that time (see "Overlaying a dither" in [scenario.md](scenario.md#overlaying-a-dither-dither)). A series has 3 columns when the text of the scenario places a dither on that input (a declaration in `inputs`, or a `dither` step with a waveform that runs in the variant). Then every point has 3 columns, also before the dither is placed and after it is removed, whether or not the run reached that step (the number of columns does not change with the controller's time step). A reader takes the columns by the names in `columns`.
+
+  ```json
+  {
+    "variable": "Engine.engine.throttle",
+    "source": "written",
+    "encoding": "all",
+    "columns": ["at_ms", "value", "base"],
+    "samples": null,
+    "first_ms": null,
+    "last_ms": null,
+    "not_applied_from": null,
+    "points": [
+      [0, 50, 50],
+      [10, 52, 50],
+      [20, 50, 50]
+    ]
+  }
+  ```
+
+- Only the variables that the scenario uses and any extra variables requested with `--record` (or `"record"` in a request file / `serve` `intent`) are recorded. A variable that the scenario writes has a `written` series, and a variable that a condition reads or that is requested with `--record` has a `sampled` series (a variable that is both has 2). Extra `--record` variables do not affect scenario verdicts or trigger scenario sampling warnings. The series follow the order of `variables[]`, with `written` first for each variable.
+- Each point is on a line of its own. Times never go back. Several points can share a time (the end of a `ramp` and the next `set`); they are in the order sent.
+- Values: a bool is `true` or `false`, an enum is the item's value (the names are in `variables[].items`), and a real that is not a number is `null`.
+- A sample is the value at the end of an ECU step, with the time of the start of that step (see "Values that conditions see" in [scenario.md](scenario.md#values-that-conditions-see)). Read a `sampled` value as lasting from its point to the next point (the last point lasts until `last_ms`).
+- "Changed" in `changes` means that the written text differs (`0` and `-0` differ; consecutive `null`s are the same).
+- If `not_applied_from` of a `written` series is not `null`, the points from that index (from 0) on were sent but are not known to have reached the ECU. Do not draw them as if the value changed. These are:
+  - The point of a write of the failed step whose `applied` is `false` or `null` (the `point` of that entry in `failed.writes[]`) and the points after it, whether the ECU's Agent refused the write at once or the ECU refused it in its step. A write of the same `set` (or of the same time's `dither` writes) that the ECU did apply (`applied: true`) is not marked.
+  - Points whose time is after `scenario.over_at_ms` (no ECU advanced to that time).
+- In a failed run and in a run that ended partway, some points before `not_applied_from` can also be writes that the scenario had not confirmed when the run ended (it had not yet seen their results; for a point at exactly `over_at_ms`, whether the ECU ran the step at that time differs from run to run). In a run that passed, every point was applied, with one exception: a `dither` write for the time of the last step may not have its result yet, because the scenario is over as soon as its last step passes.
+
+## Input lines (`lines[]`)
+
+Each variable that the scenario writes has one line. When a step's time comes, the step places what it does on the line: a `set` places a value, and a `ramp` or `wave` places a motion. `lines[]` lists the placed items for which at least one write was sent, in the order placed (time order; at the same time, step order; within one step, the order written).
+
+```json
+{
+  "variable": "Engine.engine.throttle",
+  "kind": "ramp",
+  "line": 9,
+  "step": 2,
+  "from_ms": 500,
+  "to_ms": 1500,
+  "base": 50,
+  "base_source": "line",
+  "shape": {
+    "type": "ramp",
+    "to": 80,
+    "over_ms": 1000
+  },
+  "text": "Engine.engine.throttle to 80 over 1000 ms"
+}
+```
+
+| Key | Value |
+|---|---|
+| `variable` | The variable |
+| `kind`, `file`, `line`, `step` | The kind of step that placed it (`set`, `ramp`, `wave`; for `dither`, see below), the optional source file (omitted when it is the root scenario file), the line in that file, and the step's `index` |
+| `from_ms`, `to_ms` | The step's time and the end of the motion as written (`from_ms` + the duration). The same value for `set`. If the run ended first, points exist only up to `recorded_to_ms` |
+| `base` | For `set`, the value written. For `ramp` and `wave`, the start value or the center of the swing (`from` and `around` in [scenario.md](scenario.md)). Written the same way as the series points (a number that the step wrote stays as written). `null` for shapes that carry their own values (`square` with `low` and `high`, `points` that start at 0 ms, and so on) |
+| `base_source` | Where `base` came from (see the table below). `null` if `base` is `null` |
+| `shape` | The shape of `ramp` and `wave`: `type` (`ramp` or the waveform name) and the keys and values written in the step (after parameters are applied). `null` for `set` |
+| `text` | One line for people (this variable's part of the step's `text`) |
+
+| `base_source` | Where `base` came from |
+|---|---|
+| `written` | A value written in the step (the value of `set`, `from`, `around`, or the other value of a bool) |
+| `line` | The line's value: the value that the scenario had placed for the variable at that time (the value of an earlier `set` or the end value of an earlier motion, rounded for integers) |
+| `sample` | The latest sample at that moment, for a variable that the scenario has not written yet. **Which sample it is depends on the controller's time step** (see "End of the record" below). The same holds for `line` bases after a motion that ends by returning to this value |
+
+- `shape` holds only the keys written in the step (for the defaults of omitted keys, see the waveform tables in [scenario.md](scenario.md#waveform-keys)). `from` and `around` are not in `shape`; they become `base`. For `wave`, `shape` also holds `for_ms` (for waveforms that take `for_ms`). `shape` is there to display the line. The values are in the series, so do not compute them again from `shape`.
+- Read the meaning of `base` from `shape.type`: the start value for `ramp`, `lag` and `chatter`, the center of the swing for waveforms with a center such as `sine`, and the value to return to at the end for `pulse`.
+- **A `dither` line** (`kind` is `dither`) is a dither overlaid on an input. Each `inputs` declaration and each item that a `dither` step placed is one line.
+
+  | Key | Value in a `dither` line |
+  |---|---|
+  | `line`, `step` | The line and `index` of the `dither` step. For an `inputs` declaration, the line of that input and `null` |
+  | `from_ms` | The time of the first write that carried this dither (a dither placed on an input without a base starts at the first `set`, `ramp` or `wave`) |
+  | `to_ms` | `null` (the text gives no end). **The `from_ms` of the next `dither` line of the same variable is the end of this dither** |
+  | `base`, `base_source` | `null` |
+  | `shape` | The waveform of the dither. `null` for `none` (removed) |
+
+  A dither line comes after the lines that steps placed at that time, in the order in which the first writes were sent. The `lines` of a `dither` step are the positions of the dither lines that the step placed. A dither that no write ever carried (on an input that never got a base, or replaced by the next step before any write) does not become a line.
+- The `shape` of `points` holds the number of points (`points`) and `interpolate`. For points read from a CSV file, it also holds `file`, `value`, `time` and `time_unit` as written (the column names only; the point values are in the series).
+- The file holds only lines whose `from_ms` is at or before `recorded_to_ms` and **for which at least one write was sent** (the file records what happened). If the scenario failed before the first write of a line, the line is left out, and it is not in the step's `lines` either. Example: when one step moves several variables and the start value of one is not found, that variable and the variables written after it. A refused write was sent, so its line is included (as with the series points). So is the line of a write sent in the same time step after one that an ECU's Agent refused at once (the launcher sends the writes of a time step before it looks at the Agents' answers), for example a `ramp` after such a refused `set` of an earlier step at the same time. A write that the launcher itself could not send (no control link, for example) stops the writes after it.
+- In a run where the scenario did not start, `lines` is empty.
+
+## End of the record (`recorded_to_ms`)
+
+Top-level `recorded_to_ms` is the virtual time at the right edge of the record (for both scenario runs and manual runs). The series hold only points up to this time, and `lines[]` holds only lines placed up to this time for which a write was sent.
+
+| Scenario | `recorded_to_ms` |
+|---|---|
+| Failed (`failed`) | The `at_ms` of the failed step (or of the failed dither write when all steps had already passed; in a run that ended at `stop_at_ms`, the time it stopped). With `--record-after-fail-ms <ms>` (or `record_after_fail_ms`), a normal assertion or wait-timeout failure extends recording passively up to `at_ms + <ms>` (or the actual stop time if stopped earlier by the user, `stop_at_ms`, `--timeout-ms`, or a participant failure during the tail), with no new scenario steps, writes, motions, or dithers issued after failure detection (`over_at_ms`). |
+| Passed (`passed`) | The latest `at_ms` of the steps (extended up to `min(end_ms, now)` when `end_ms` is set; with `after_scenario: "pause"`, the timeline closes at handover and does not record post-handover manual steps) |
+| Ended partway (`incomplete`) | The latest time among observed samples and writes sent through the last controller time (0 if there were none). If a write was refused and then a participant failure became the result of the run, the time of that write (`failed` is `null` for every step, but `not_applied_from` is not `null`) |
+| Did not start (`not_run`; if the simulation started but the scenario could not, `incomplete`) | `null` (the series are empty) |
+| Manual run (`scenario` is `null`) | `stop_at_ms` when the run reached `stop_at_ms`; otherwise the latest sample, ECU event, or CAN frame time seen (`null` if nothing was recorded or the simulation did not start) |
+
+- The controller sees samples only once per time step, so the time at which it knows that the scenario is over (`over_at_ms`) is usually after `recorded_to_ms`. The samples and writes in between are left out of the file. Two exceptions can place `over_at_ms` at or before `recorded_to_ms`: a run that failed on a write that the ECU's Agent refused at once (`over_at_ms` is the time step of the refusal while `recorded_to_ms` is the time of that write), and a run with `--record-after-fail-ms` (where `over_at_ms` stays at the failure detection tick while `recorded_to_ms` extends through the passive post-failure tail). Post-failure tail recording applies only to normal assertion or wait-timeout failures (`scenario-failed` / `scenario-timeout`) when `--timeline` is active; write errors (`scenario-write`), unusable-variable failures, passes, and early stops before failure do not enter the tail. No new scenario steps, writes, motions, or dithers are issued after failure detection (`over_at_ms`), while writes already pipelined for `(at_ms, over_at_ms]` before detection (when `time_step_ms >= ecu_step_ms`) may already have been applied by the ECU and remain visible in the timeline.
+- **The same run gives the same file.** The file holds only what virtual time decides (no real time, process IDs or lateness counts), so a different speed (`--speed`) gives the same file. This holds for runs that passed and for runs that failed on a sample or a wait. If an ECU itself depends on real time or random numbers, its value series change too.
+- For runs that passed and runs that failed on a sample or a wait, a different controller time step (`time_step_ms`) gives the same file, except `over_at_ms` and `time_step_ms`. The following do depend on the time step, in the same places as the scenario result does (see "Timing" in [scenario.md](scenario.md#timing) and "Results" in [scenario.md](scenario.md#results)):
+  - The `end_ms` of a wait step that succeeded (`wait_until`, `expect` with `within_ms`), and the times of the steps after it.
+  - In a run where a step failed, the `status` of the other steps (the steps after the failed one and the steps in progress), which can be `passed`, `unfinished` or `not_run`, and their `start_ms`, `at_ms` and `end_ms`. The time step decides how far ahead the controller had sent and how many results it had seen before the failure was known. **So a `passed` step can have an `at_ms` after `recorded_to_ms`, and the points of that step's writes are not in the series** (the series and `recorded_to_ms` do not depend on the time step).
+  - Everything in a run that ended with a write not applied. When a write that a `dither` makes while no motion runs (a write that belongs to no step) is refused, the step that fails (the first step not yet decided at that moment) also depends on the time step. If that write would be sent after the time step that decides the last step, with some time steps the scenario passes without sending it (see "When a step fails" in [scenario.md](scenario.md#when-a-step-fails)).
+  - The start value of a `ramp` or `wave` without `from` or `around` on a variable that the scenario has not written yet (the `base` of a line whose `base_source` is `sample`), and the values of that motion. When that motion ends by returning to its start value (`pulse`, and waveforms that return to the center, such as `sine` without `around`), the `base` of the following motions without `from` or `around` (`base_source` `line`) comes from the same sample and changes the same way. The controller sends a write for time T in its own time step before T, and the start value is the latest sample seen by then. A coarse time step therefore gives an older sample, and before any sample has been seen (T is at most the length of the controller's first time step: with a 30 ms time step, times up to 30 ms), the step fails with `scenario-write` (no start value). For a result that does not depend on the time step, write `from` or `around`, or `set` the variable first.
+- An `incomplete` run and a run that ended at `stop_at_ms` do not always give the same file, because real time can decide how far the run saw.
+
+## Virtual-time ECU events (`events[]`)
+
+When `--record-events` (or `"record_events": true` in a request file / `serve` `intent`) is set together with `--timeline`, the timeline records structured ECU events emitted through `Ecu::log()` / `control::Agent::log()` from every connected control agent (including built-in J1939 address-claim and `ecu.connected` bus disconnect/reconnect events, and even for participants whose variables are not listed in `--record`). When `record_events` is `false` (the default), `events` and the `limits.events_*` keys are omitted completely so existing timeline files remain byte-for-byte unchanged.
+
+```json
+{
+  "at_ms": 300,
+  "participant": "Engine",
+  "level": "info",
+  "text": "disconnected from its buses (ecu.connected false): what it sends does not leave, what the buses carry does not reach it"
+}
+```
+
+| Key | Value |
+|---|---|
+| `at_ms` | Virtual time in ms stamped by the ECU's `control::Agent` on the step thread (truncated at `recorded_to_ms` on close) |
+| `participant` | Name of the participant that emitted the event |
+| `level` | Severity string (`"info"`, `"warning"`, or `"error"`) |
+| `text` | Event message text |
+
+- **Virtual-time grounding only:** Only structured `control::Event` messages carried over the time-synchronized control link (`Ecu::log()` / `control::Agent::log()`) are recorded here. Raw child process `stdout` and `stderr` pipes carry wall-clock times only (`--log-dir` and `serve` `log` events) and are **never** placed on the virtual-time axis.
+- Events are ordered deterministically by `(at_ms, participant, emission order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail).
+
+## Virtual-time CAN frames (`can_frames[]`)
+
+When `--record-can` (or `"record_can": true` in a request file / `serve` `intent`) is set together with `--timeline`, the launcher attaches a passive RX-only SIL Kit CAN controller (`vehicle_sil_can_tap_<network>`) for each configured `can` network on `SimulationController`. The passive observer never calls `SetBaudRate()` or `SendFrame()`, so it does not affect `CanBusSimulator` bitrate conflict detection or CAN bus arbitration timing. When `record_can` is `false` (the default), no passive CAN controllers are created and `can_frames` and `limits.can_*` are omitted completely so existing timeline files remain byte-for-byte unchanged.
+
+```json
+{
+  "at_ms": 260,
+  "network": "J1939_CAN",
+  "id": 217056256,
+  "extended": true,
+  "dlc": 8,
+  "data": "FFFFFF201EFFFFFF"
+}
+```
+
+| Key | Value |
+|---|---|
+| `at_ms` | SIL Kit `CanFrameEvent::timestamp` in virtual ms (for time-synchronized virtual-time participants: sender step time on direct SIL Kit CAN or exact arbitration end time `tx.end` with `CanBusSimulator`; for unsynchronized senders once `t >= 0`, the controller's current virtual step time stamped by SIL Kit; truncated at `recorded_to_ms` on close) |
+| `network` | Name of the CAN network from `networks:` |
+| `id` | CAN arbitration ID as an integer (`0..2047` when `extended` is `false`; `0..536870911` when `extended` is `true`) |
+| `extended` | `true` for 29-bit extended ID (`IDE`), `false` for 11-bit standard ID |
+| `dlc` | CAN Data Length Code (`0..15`) |
+| `data` | Payload bytes as an uppercase hexadecimal string (`""` when empty or RTR) |
+| `rtr` | Optional: present and `true` only for Remote Transmission Request frames; omitted otherwise |
+| `fd` | Optional: present and `true` only for CAN FD frames; omitted otherwise |
+
+- **Virtual-time grounding and mixed-run honesty:** Grounded virtual timestamps (`event.timestamp` = sender step time on direct SIL Kit CAN, or `CanBusSimulator` arbitration end time `tx.end`) apply to time-synchronized virtual-time participants. Frames arriving with `event.timestamp < 0` (such as from unsynchronized senders before `SimulationController`'s first step) are dropped and counted per network in `limits.can_dropped[].untimed_dropped` instead of fabricating a timestamp. Once virtual time is running (`t >= 0`), however, SIL Kit's synchronized receiver (`SimulationController`) stamps frames from unsynchronized/real-time senders (for example, external bridges in mixed runs) with the controller's current virtual step time before `AddFrameHandler` runs (matching `docs/internals/can.md`); `--record-can` does not alter mixed runs and cannot distinguish those frames after step 0.
+- **Ordering and cutoff boundary:** Frames are ordered deterministically by `(at_ms, network, arrival order)` and truncated at `recorded_to_ms` (including any `--record-after-fail-ms` post-failure tail). Deterministic `< p` tick gating applies to scenario runs (including `end_ms` and `after_scenario: "pause"` handover, where recording stops at handover). Manual `--stop-at-ms` runs capture inclusively up to `stop_at_ms`, so concurrent output at `t == stop_at_ms` is best-effort (matching `--record` and `--record-events`). Without `CanBusSimulator`, frames transmitted by different ECUs at the exact same virtual timestamp may arrive in non-deterministic IPC order; with `CanBusSimulator`, arbitration serializes their timestamps deterministically.
+
+## Limits
+
+When a series, the ECU event buffer, or the CAN frame buffer has too many entries, **the older entries are dropped and the newer ones kept**. The end, where a failure is, is always kept in full.
+
+- The series limits are 100,000 points per series and 1,000,000 points for all series together (limits on the points kept). They count the points of `sampled` and the `ramp` and `wave` points of `written`. `set` points are not counted and never dropped.
+- When the total point limit is exceeded, older points are dropped from the series with the most points first, until those series have the same number of points.
+- `limits` holds the limits (`points_per_series`, `points_total`) and the series that dropped points (`dropped[]`). If nothing was dropped, `dropped` is empty. `samples` and `first_ms` of a `sampled` series include the dropped points.
+
+  | Key of `dropped[]` | Value |
+  |---|---|
+  | `variable`, `source` | Which series |
+  | `dropped` | The number of dropped points |
+  | `dropped_from_ms` | The time of the oldest dropped point |
+  | `dropped_before_ms` | The time of the oldest point kept among those that can be dropped (all points of `sampled`; the `ramp` and `wave` points of `written`) |
+
+- **Values are missing from `dropped_from_ms` up to `dropped_before_ms`.** A tool that draws the file must not join points across this interval. In a `written` series, `set` points remain in and before this interval (they are correct as the values sent at that time), but the `ramp` and `wave` values between such a point and `dropped_before_ms` are missing.
+- When `--record-events` / `"record_events"` is enabled, `limits` also holds `events_per_participant` (2,000), `events_total` (5,000), and `events_dropped[]` (empty when no events were dropped). When the total event limit is exceeded, older events are dropped from the participant with the most kept events first.
+
+  | Key of `events_dropped[]` | Value |
+  |---|---|
+  | `participant` | Participant whose events were dropped |
+  | `dropped` | Number of older events evicted by the timeline recorder |
+  | `dropped_from_ms` | Virtual time of the oldest evicted event (`null` if `dropped` is 0) |
+  | `dropped_before_ms` | Virtual time of the oldest kept event for that participant (`null` if none kept or `dropped` is 0) |
+  | `agent_dropped` | Number of events dropped inside the ECU's `control::Agent` before reaching the launcher, when reported by the transport (SIL Kit wire v2 currently reports `0`) |
+
+- When `--record-can` / `"record_can"` is enabled, `limits` also holds `can_frames_per_network` (10,000), `can_frames_total` (20,000), and `can_dropped[]` (empty when no CAN frames were evicted or rejected as untimed). When the total CAN frame limit is exceeded, older frames are dropped from the network with the most kept frames first.
+
+  | Key of `can_dropped[]` | Value |
+  |---|---|
+  | `network` | CAN network whose frames were dropped |
+  | `dropped` | Number of older frames evicted by the timeline recorder |
+  | `dropped_from_ms` | Virtual time of the oldest evicted frame (`null` if `dropped` is 0) |
+  | `dropped_before_ms` | Virtual time of the oldest kept frame for that network (`null` if none kept or `dropped` is 0) |
+  | `untimed_dropped` | Number of frames rejected because SIL Kit delivered `event.timestamp < 0` (never stamped with fabricated virtual time) |
+
+- The CAN frame limits are fixed. In a long manual run (also one started from the browser GUI with CAN recorded, which uses the same limits), only the newest frames remain: a network that carries 500 frames per second keeps about its last 20 s, and less when other networks share the 20,000 frames. The traffic table of the result gives each network's frame counts over the run (see [Network traffic](simulation-run.md#network-traffic-traffic)). To keep the frames around an event, end the run soon after it (the record ends with the run), or make the event part of a scenario that ends shortly after it (`--record-after-fail-ms` keeps a tail after a failure). `limits.can_dropped[].dropped_before_ms` tells where the kept frames of a network begin.
+
+- In a run that dropped points (and no events or CAN frames), the stderr line is `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)`. When ECU events or CAN frames were also or exclusively dropped (or untimed CAN frames were rejected), the stderr line names the relevant `limits.*_dropped` keys and counts as well, and the result reports the note `timeline-limit`. You can tell that entries are missing without opening the file.
+
+## See also
+
+| Document | Contents |
+|---|---|
+| [simulation-run.md](simulation-run.md) | Running simulations (`run`, `test`, `serve`), CLI output, and `--control-metrics` |
+| [scenario.md](scenario.md) | Scenario YAML format, waveforms, dithers, variants, and step results |
+| [Analyze timelines offline (`Timeline`)](control-api.md#analyze-timelines-offline-timeline) | Python standard-library `Timeline` and `diff_timelines` API |
+| [Logic analyzer](gui.md#logic-analyzer) | Viewing scenario and recorded timelines in the browser GUI |
+| [simulation-events.md](simulation-events.md) | NDJSON events (`serve`) and launcher `features` names |
+| [external-api.md](external-api.md) | Index of schemas (`schema/timeline.schema.json`) and external integrations |

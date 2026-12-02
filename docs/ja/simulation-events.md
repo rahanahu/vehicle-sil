@@ -206,7 +206,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `allowed` | 操作ごとに、いま受け付けるか（下の表） |
 | `outside` | 実物のバスにつないだネットワーク（`--connect`）ごとに 1 つの要素です（ブリッジの順）。`--connect` がなければ空の配列です（下記） |
 
-`outside[]`（[simulation-run.md](simulation-run.md#リンクとバスの状態) の「リンクとバスの状態」）:
+`outside[]`（[simulation-connect.md](simulation-connect.md#リンクとバスの状態) の「リンクとバスの状態」）:
 
 | キー | 値 |
 |---|---|
@@ -314,7 +314,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `scenario-busy` | 別の動的シナリオがすでに実行中のときに `run_scenario` を送りました（キューには入りません） |
 | `scenario-check-failed` | `run_scenario` がシナリオの読み込み・検証（エラー、または `--strict` / `strict: true` 時の警告。パラメーター書き込みや未対応の `samples` を含む）、または整合した開始時刻での仮想時刻オーバーフロー検査に失敗しました |
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
-| `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」） |
+| `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
 | `missing-argument` | クライアントの `run_until` に時刻がありません（標準入力では `invalid-argument`） |
 | `not-a-time-command` | 時間のコマンドの名前ではありません |
@@ -380,7 +380,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `participant` の `disabled` | `check` の直後、`starting` の前に、設定ファイルの順 |
 | `control_server` | `phase` の `starting` の後、`registry` より前に 1 回だけ |
 | `participant` の `manual` | `started` と同じ所に、設定ファイルの順 |
-| `--connect` のブリッジ（`bridge.<network>`）の `participant` | その `started` と `joined` は、ファイルのどの participant の `started` よりも前（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ」） |
+| `--connect` のブリッジ（`bridge.<network>`）の `participant` | その `started` と `joined` は、ファイルのどの participant の `started` よりも前（[simulation-connect.md](simulation-connect.md) の「バスを外につなぐ」） |
 | participant の `log` | その participant の `started` より後 |
 | `outside` | そのネットワークのブリッジの `started` より後、`result` より前（[つないだネットワークの数（`outside`）](#つないだネットワークの数outside)） |
 | `participant` の `joined` | SIL Kit のライフサイクルで参加する participant だけ |
@@ -473,7 +473,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 ### つないだネットワークの数（`outside`）
 
-`--connect` のある実行で、`run` は各ブリッジの数を統計の行から読み（[simulation-run.md](simulation-run.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」）、`outside` イベントに書きます。
+`--connect` のある実行で、`run` は各ブリッジの数を統計の行から読み（[simulation-connect.md](simulation-connect.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」）、`outside` イベントに書きます。
 
 | キー | 値 |
 |---|---|
@@ -811,17 +811,17 @@ participant の `log` の終わりの側には、保証がありません。part
 | `scenario-wave` | シナリオの手順 `wave`（[scenario.md](scenario.md) の「波形で動かす（`wave`）」） |
 | `scenario-motion-expect` | シナリオの `ramp` と `wave` の横に書く `expect`（[scenario.md](scenario.md) の「動かしている間ずっと確認する」） |
 | `scenario-points-file` | シナリオの `wave` の `points` を CSV ファイルから読む（`points: { file, value, time, time_unit }`。[scenario.md](scenario.md) の「点を CSV ファイルから読む」） |
-| `timeline` | `run --scenario --timeline <file>`: シナリオの実行を時間の軸で記録したファイル（[simulation-run.md](simulation-run.md) の「シナリオの実行を時間の軸で記録する（`--timeline`）」） |
+| `timeline` | `run --scenario --timeline <file>`: シナリオの実行を時間の軸で記録したファイル（[timeline.md](timeline.md) の「実行を時間の軸で記録する（`--timeline`）」） |
 | `timeline-lines` | `--timeline` のファイルの `lines[]`（入力ごとの線: 手順が置いた値と動き、動きの始まりの値とその出どころ）と、手順の `writes[]`（[simulation-run.md](simulation-run.md) の同じ節） |
 | `scenario-inputs` | シナリオの最上位の `inputs`（入力に重ねる `dither`）と手順 `dither`（[scenario.md](scenario.md) の「細かい揺れを重ねる（`dither`）」） |
 | `network-names` | 設定ファイルの `network_names`（[simulation-config.md](simulation-config.md) の「ネットワークの名前を合わせる（`network_names`）」） |
 | `run-traffic` | 実行の結果の `traffic`（ネットワークごとの J1939 の送受信の数と `delivered`。[simulation-run.md](simulation-run.md) の「ネットワークの送受信（`traffic:`）」） |
 | `j1939-nodes` | 設定ファイルの `j1939_nodes`（[simulation-config.md](simulation-config.md) の「J1939 のアドレスと NAME を合わせる（`j1939_nodes`）」） |
-| `connect` | `check` と `run` の `--connect`。ネットワークをブリッジで実機のバスにつなぐこと（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ（`--connect`）」） |
-| `connections` | `vehicle_sil_launch connections`: この PC で各ネットワークをどこにつなげるか（[simulation-run.md](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections) の「つなげる先の一覧（`vehicle_sil_launch connections`）」） |
-| `connect-counts` | つないだネットワークが実機のバスへ送ったフレームと、そこの機器から来たフレームの数（[simulation-run.md](simulation-run.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」） |
+| `connect` | `check` と `run` の `--connect`。ネットワークをブリッジで実機のバスにつなぐこと（[simulation-connect.md](simulation-connect.md) の「バスを外につなぐ（`--connect`、`connections`）」） |
+| `connections` | `vehicle_sil_launch connections`: この PC で各ネットワークをどこにつなげるか（[simulation-connect.md](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections) の「つなげる先の一覧（`vehicle_sil_launch connections`）」） |
+| `connect-counts` | つないだネットワークが実機のバスへ送ったフレームと、そこの機器から来たフレームの数（[simulation-connect.md](simulation-connect.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」） |
 | `state` | イベント `state`: 実行がいまどこにいるかと、いま受け付ける操作（[`state` のイベント](#state-のイベント)） |
-| `time-policy` | `check`、`run`、`test` の `--time-policy`。シミュレーションの外につながる実行は、`free` を選ばなければ実時間を保ちます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
+| `time-policy` | `check`、`run`、`test` の `--time-policy`。シミュレーションの外につながる実行は、`free` を選ばなければ実時間を保ちます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
 | `stdin-run-until` | 標準入力の `run_until`（[標準入力のコマンド](#標準入力のコマンドrun---stdin-commands)を見てください） |
 | `request` | `check` と `run` の `--request <file>`。何を走らせるかを要求ファイルから読みます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」） |
 | `scenario-samples` | シナリオの最上位のキー `samples` と、シナリオが値を読む ECU のステップごとのサンプル（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」） |

@@ -164,7 +164,7 @@ Tests:
 
 ### Timeline files
 
-`run --scenario --timeline` (see "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)).
+`run --scenario --timeline` (see "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md)).
 
 Where to change:
 
@@ -190,7 +190,7 @@ Where to change:
 What to update together:
 
 - `schema/timeline.schema.json`
-- "Recording a scenario run on a timeline (`--timeline`)" in [simulation-run.md](simulation-run.md#recording-a-scenario-run-on-a-timeline---timeline)
+- "Recording a run on a timeline (`--timeline`)" in [timeline.md](timeline.md)
 - The reference files `tests/launch/timeline/*.timeline.json`. Do not edit them by hand; the `README.md` in that directory says how to write them again and which keys are not compared.
 - `gui/timeline/src/`, when the page should draw a new key or value. Until then it ignores the key, or names the value without drawing it; another format version makes it refuse the file.
 

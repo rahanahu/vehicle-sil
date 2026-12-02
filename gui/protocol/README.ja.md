@@ -128,7 +128,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 
 ### ネットワークを外につなぐ（`connect`、`time_policy`、`api/connections`）
 
-`can` と `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[docs/simulation-run.md](../../docs/ja/simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ（`--connect`）」）。画面は 3 段で行います。
+`can` と `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[docs/simulation-connect.md](../../docs/ja/simulation-connect.md)）。画面は 3 段で行います。
 
 1. **一覧を取る**: `POST api/connections` `{"file": "simulation.yaml", "network": "ETH_EXT"}` は、ランチャーの `connections --json --network ETH_EXT` を走らせ、`{file, network, exit_code, connections}` を返します。`connections` はランチャーの JSON そのままです（docs/simulation-run.md の「`connections --json`」）。`networks[]` はこの OS の方式（backend）ごとに 1 つずつで、`list.targets[]` に `value`、`label`、`detail`、`usable`、`reason` があります。一覧は、利用者がそのネットワークを開いたときだけ頼みます。そのネットワークのブリッジだけが起動するので、SIL Kit だけを使うコンピューターに Npcap の確認は出ません。`network` は、そのファイルのネットワーク（照合の `networks[].name`）です。ネットワークはどの variant でも同じなので、variant なしで一覧を取ります。ファイルにない名前は、ランチャーの使い方の誤りを 400 `unknown-network` に読み替えます。メッセージにランチャーの文が入り、`detail` は `{network, findings}`（ランチャーの所見）です。一覧は照合と同じ順番を待ちます（`api/check` と同じく 503 `check-busy`）。例: `connections.json`。
 2. **選ぶ**: `api/check` と `api/run` に `connect` `{"<network>": "<target>"}` を、一覧の `value` で送ります。`"none"` はネットワークを SIL Kit だけに置き、一覧は要りません。
@@ -799,7 +799,7 @@ WebSocket 接続は認証後にオプトインできます:
 
 ### シナリオの実行の時間の軸（`api/timeline`）
 
-サーバーはシナリオつきの実行のすべてに `--timeline <ファイル>` を付け、`record` に 1 つ以上の記録対象信号を指定したか `record_events: true` または `record_can: true` を指定した手動実行（`scenario` 省略）にも `--timeline <ファイル>` を付けます。ファイルはサーバーの一時ディレクトリに置きます。実行の結果のトップレベル `result.timeline` と、ランチャーの `log` の行 `timeline: <ファイル>` が、そのファイルを指します（[docs/ja/simulation-run.md](../../docs/ja/simulation-run.md#シナリオの実行を時間の軸で記録する--timeline) の「シナリオの実行を時間の軸で記録する」）。
+サーバーはシナリオつきの実行のすべてに `--timeline <ファイル>` を付け、`record` に 1 つ以上の記録対象信号を指定したか `record_events: true` または `record_can: true` を指定した手動実行（`scenario` 省略）にも `--timeline <ファイル>` を付けます。ファイルはサーバーの一時ディレクトリに置きます。実行の結果のトップレベル `result.timeline` と、ランチャーの `log` の行 `timeline: <ファイル>` が、そのファイルを指します（[docs/ja/timeline.md](../../docs/ja/timeline.md)）。
 
 - 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（それまでや時間の軸のない実行では `null`）。
 - `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。

@@ -294,7 +294,7 @@ rm token.header
 
 ## ネットワークを外につなぐ（任意）
 
-構成ファイルの `can` か `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[simulation-run.md](../simulation-run.md#バスを外につなぐ--connect) の「バスを外につなぐ（`--connect`）」）。部品 2 つで行います。
+構成ファイルの `can` か `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[simulation-connect.md](../simulation-connect.md)）。部品 2 つで行います。
 
 ```html
 <label>ETH_EXT <vsil-connect network="ETH_EXT"></vsil-connect></label>

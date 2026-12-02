@@ -141,7 +141,7 @@ The scenario writes as the client `scenario`: its operations have `client` `scen
 
 ### In a run that is connected outside
 
-A run that is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) keeps real time unless it was started with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)).
+A run that is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) keeps real time unless it was started with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 
 | Call | In a run that keeps real time |
 |---|---|
@@ -493,7 +493,7 @@ ecu.every(100ms, [this, &ecu](vehicle_sil::SimTime) {
 
 | Topic | Details |
 |---|---|
-| Where events go | Over the Control link to the launcher. `Watch` sends them (Python: `watch()` yields `EventInfo` with `peer`, `time`, `level` and `text`), and `--record-events` records them in the timeline (see "Virtual-time ECU events (`events[]`)" in [simulation-run.md](simulation-run.md#virtual-time-ecu-events-events)). |
+| Where events go | Over the Control link to the launcher. `Watch` sends them (Python: `watch()` yields `EventInfo` with `peer`, `time`, `level` and `text`), and `--record-events` records them in the timeline (see "Virtual-time ECU events (`events[]`)" in [timeline.md](timeline.md#virtual-time-ecu-events-events)). |
 | Queue | Up to `AgentOptions::max_events` events wait in the ECU; more are dropped and counted (see [Agent options](#agent-options-set_agent_options)). |
 | Standard output and standard error | Have wall-clock times only, and are not events. |
 
@@ -1011,5 +1011,6 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Connecting from another computer, step by step (including making certificates) | [Run on several computers](howto/multi-pc.md) |
 | Details of the guarantees (when writes are applied, ordering, limits, threads) | [internals/control.md](internals/control.md) |
 | Events and stdin commands | [simulation-events.md](simulation-events.md) |
+| Timeline recording (`--timeline`) and JSON format | [timeline.md](timeline.md) |
 | What clients can do during a scenario | "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control) |
 | Viewing and changing values in a browser | [gui.md](gui.md) |

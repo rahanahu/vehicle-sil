@@ -499,7 +499,7 @@ passed: 0 errors, 0 warnings, 1 note
 
 - 人向けの participant の表では、`ecu` でない participant の名前の後に `(role: test)` のように書きます。
 - `check --json` では、`participants[].role` に出力されます。
-- 有効な `role: bridge` の participant のいる実行は、`--connect` のある実行と同じく実時間を保ちます。速さ 1 で動き、`test` もシナリオを速さ 1 で実行します（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+- 有効な `role: bridge` の participant のいる実行は、`--connect` のある実行と同じく実時間を保ちます。速さ 1 で動き、`test` もシナリオを速さ 1 で実行します（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
 - 機種（`variants`）では変えられません（`describe`、`required` と同じです）。
 
 ### ネットワークを外につなぐ（`external`、`--connect`）
@@ -533,7 +533,7 @@ networks:
 
 #### `--connect`
 
-`--connect <network>=<target>` は、このリポジトリのブリッジで、ネットワークを実機のバスにつなぎます。`check --connect` は、つないで走らせるときの形でファイルを照合します。`run --connect` は、ほかの participant より先にブリッジを起動し、ブリッジが終わると実行を失敗にします（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect)「バスを外につなぐ（`--connect`）」）。`test` は `--connect` を使い方の誤り（終了コード 4）にします。各シナリオをできるだけ速く走らせるためです。
+`--connect <network>=<target>` は、このリポジトリのブリッジで、ネットワークを実機のバスにつなぎます。`check --connect` は、つないで走らせるときの形でファイルを照合します。`run --connect` は、ほかの participant より先にブリッジを起動し、ブリッジが終わると実行を失敗にします（[simulation-connect.md](simulation-connect.md)「バスを外につなぐ（`--connect`）」）。`test` は `--connect` を使い方の誤り（終了コード 4）にします。各シナリオをできるだけ速く走らせるためです。
 
 ```sh
 vehicle_sil_launch check --connect "ETH_EXT=vEthernet (A)" --connect J1939_CAN1=physical:1 simulation.yaml
@@ -556,7 +556,7 @@ vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN
 - その OS にない backend（Windows の `tap:x` や `socketcan:can0`、Linux の `npcap:x`）は、誤り `connect-backend` です。その OS にある backend を並べ、接頭辞なしで書けば既定になることを言います。
 - ランチャーは、Ethernet のネットワークではいつも backend をブリッジに渡す（`--backend`）ので、ブリッジが自分で選ぶことはありません。
 
-`vehicle_sil_launch connections <file>` は、この PC での各ネットワークの先を、写して使える `--connect` の行で出します（simulation-run.md の「[つなげる先の一覧](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)」）。
+`vehicle_sil_launch connections <file>` は、この PC での各ネットワークの先を、写して使える `--connect` の行で出します（simulation-connect.md の「[つなげる先の一覧](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)」）。
 
 - 先を `none` にすると SIL Kit の中だけで、そのネットワークに `--connect` を書かないのと同じです（スクリプトで「つながない」と書くため）。`none` という名前のインターフェースは、backend を付けて `packet:none` と書きます。
 - 1 台の PC の先を、毎回打たずにファイルに置くには、要求ファイルの `"connect"` に書いて `--request <file>` を渡します。そのとき `--connect` は、1 つのネットワークの先を置き換えるか外します（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。
@@ -567,7 +567,7 @@ vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN
 - Vector XL のブリッジは Windows でだけ動きます。Linux で `xl:virtual:1` と書くと、`connect-tool-missing` が、そのネットワークは SIL Kit の中だけで動くと言います（見つかったブリッジ、つまり試験用のビルドがあれば、それを使います）。
 - 照合は、下の引数と `--name bridge.<network>`（ブリッジの participant 名）でブリッジの `--describe` を走らせます。`run` は、同じ引数と `--name bridge.<network> --registry-uri <URI> --start-timeout-ms <start_timeout_ms>` でブリッジを起動します。`bridge.<network>` はファイルの participant ではないので、`--disable`、`--enable`、`--manual` には書けません。`--describe` のブリッジは、アダプターもチャンネルも開きません。引数を受けないブリッジは誤り `connect-tool-failed` で、ブリッジ自身の行を出します。
 - つなぐネットワークでは、ブリッジを participant として数えます（ECU が 1 つでも `single-participant` になりません）。同じネットワークに `role: bridge` の participant がいると、輪です（`connect-loop`）。
-- 実機のバスは仮想時間を待ちません。`--connect` のある実行は、既定では速さ 1 で動きます（注記 `outside-speed-set`）。1 以外の速さを明示するか `--start-paused` を指定すると、エラー `outside-real-time` です。`--time-policy free` で外せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+- 実機のバスは仮想時間を待ちません。`--connect` のある実行は、既定では速さ 1 で動きます（注記 `outside-speed-set`）。1 以外の速さを明示するか `--start-paused` を指定すると、エラー `outside-real-time` です。`--time-policy free` で外せます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
 
 ランチャーがブリッジに渡す引数は、次のとおりです。
 
@@ -918,7 +918,7 @@ vehicle_sil_launch version [--json[=true|false]]
 
 値をとるオプションは `--key value` と `--key=value` の両方を受け付けます（最初の `=` で分割するため、`--param=a=b=c` や `--scenario=--file.yaml` のような値も渡せます）。真偽フラグは `--flag`、`--flag=true`、`--flag=false` を受け付け、`--request` ファイルの設定を双方向に上書きできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`。それ以外の値や `--strict --strict=false` のような重複指定は引数のエラー、終了コード 4 です）。`late_tolerance_ms` は CLI オプションではなく `--request` の JSON ファイル（または `serve` `intent`）で指定します（従来の `--late-tolerance-ms` CLI オプションは廃止されました）。
 
-`connections` は、この PC でファイルの各ネットワークをどこにつなげるかを出します（[simulation-run.md](simulation-run.md#つなげる先の一覧vehicle_sil_launch-connections)「つなげる先の一覧（`vehicle_sil_launch connections`）」）。
+`connections` は、この PC でファイルの各ネットワークをどこにつなげるかを出します（[simulation-connect.md](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)「つなげる先の一覧（`vehicle_sil_launch connections`）」）。
 
 `test` は、機種ごとにシナリオを 1 つずつ実行して、全部の結果を表にします（[simulation-run.md](simulation-run.md#シナリオをまとめて実行するvehicle_sil_launch-test)「シナリオをまとめて実行する」）。
 
@@ -943,7 +943,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--param <name>=<value>` | `--scenario` または `--allow-scenarios` と一緒に | シナリオのパラメーター `${name}` の値です（[シナリオのパラメーター](#シナリオのパラメーターparams--param)）。 |
 | `--after-scenario stop\|pause` | `check` と `run`（`pause` には `--scenario` が必須で、`run` では `--stdin-commands` か `--control` も必要） | シナリオ成功後の動作を選びます。`stop`（既定。`--request` の `"after_scenario": "pause"` も上書きして無効にします）か `pause`（手動制御へ引き継ぐためアトミックに一時停止。`--stop-at-ms` とは併用できません）。 |
 | `--allow-scenarios[=true\|false]` | `check` と `run`（`run` では `--stdin-commands` 必須、`--scenario` とは併用不可） | 自由実行中に標準入力の `run_scenario` コマンドを許可します（`--allow-scenarios=false` は `--request` の `"allow_scenarios": true` を上書きして無効にします）。 |
-| `--timeline <file>` | `run` だけ、`--scenario`、`--record`、`--record-events` または `--record-can` と一緒に | 実行が書いた値・見た値およびオプトインの仮想時刻付き ECU イベント・CAN フレーム（シナリオ実行、または `--record`・`--record-events`・`--record-can` を付けた手動実行）を、仮想時刻の順に JSON のファイルに書きます（[simulation-run.md](simulation-run.md) の「シナリオの実行を時間の軸で記録する（`--timeline`）」）。 |
+| `--timeline <file>` | `run` だけ、`--scenario`、`--record`、`--record-events` または `--record-can` と一緒に | 実行が書いた値・見た値およびオプトインの仮想時刻付き ECU イベント・CAN フレーム（シナリオ実行、または `--record`・`--record-events`・`--record-can` を付けた手動実行）を、仮想時刻の順に JSON のファイルに書きます（[timeline.md](timeline.md) の「実行を時間の軸で記録する（`--timeline`）」）。 |
 | `--record <participant>.<variable>` | `check` と `run`（`run` CLI では `--timeline` 必須） | シナリオの判定に影響せず追加の ECU 変数を `--timeline` にサンプリング記録します（繰り返せます。participant の起動前に検証されます。`run` CLI で `--timeline` なしに指定すると終了コード 4 です）。 |
 | `--record-after-fail-ms <ms>` | `check` と `run`、`--scenario` と一緒にだけ（`run` CLI では `--timeline` 必須） | 通常のシナリオの判定失敗または待ち時間切れの後に、仮想時刻を最大 `<ms>` ms（1 から 600000）受動的に進め、後続の手順・書き込み・揺れを一切行わずに失敗後のサンプルを `--timeline` へ記録します（`run` CLI で `--timeline` なしに指定すると終了コード 4、`--request` 由来のみで `--timeline` がないときは注記 `request-record-unused` を出します）。 |
 | `--record-events[=true\|false]` | `check` と `run`（`run` CLI で有効化時は `--timeline` 必須） | 接続中のすべての制御エージェントから送られる仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`）を上限付きで `--timeline`（`events[]`）へ記録します。子プロセスの生の `stdout`/`stderr` パイプは実時間のみで、仮想時刻軸には配置しません（`--record-events=false` は `--request` の `record_events: true` を上書きします。`run` CLI で `--timeline` なしに有効化すると終了コード 4 です）。 |
@@ -959,7 +959,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--timeout-ms <ms>` | `run` と `test`（1 組ごと） | シミュレーションの開始から終わりまでの実時間の上限です（1 以上の整数。既定は上限なし）。 |
 | `--describe-timeout-ms <ms>` | | 1 つの実行ファイルの `--describe` を待つ時間です（1 以上の整数。既定は 10000）。 |
 | `--connect <network>=<target>` | `check`、`run`、`connections` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。`connections` では `<target>` がこの PC の一覧にあり使えるかを確かめます（ネットワークごとに `--request` を上書きし、`none` はブリッジを起動せず接続を外します）。 |
-| `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
+| `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
 | `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値を受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
 | `--text-from-stdin` | `check` だけ | 構成の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
@@ -1002,7 +1002,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--timeout-ms` | manual の必須の participant がいる実行では、participant を待ち始めた時点から数えます。 |
 | `--timeout-ms` | 超えたら、中断してエラーにします。 |
 | `--manual` | `run` は起動せず、コマンドを表示して待ちます。 |
-| `--connect` | `run` は、ほかの participant より先にブリッジ `bridge.<network>` を起動します（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect)「バスを外につなぐ」）。`test` の CLI では `--connect` を拒否します（試験台共通の接続設定には `--request` の `connect` を使います）。 |
+| `--connect` | `run` は、ほかの participant より先にブリッジ `bridge.<network>` を起動します（[simulation-connect.md](simulation-connect.md)「バスを外につなぐ」）。`test` の CLI では `--connect` を拒否します（試験台共通の接続設定には `--request` の `connect` を使います）。 |
 | `--request` | 読むのは指定したファイルだけです。ランチャーが探すことはありません。 |
 | `--request` | ファイルの `scenario` は、作業ディレクトリからでなく、設定ファイルのディレクトリから読みます。 |
 | `--time-policy` | ファイルに有効な `role: bridge` の participant があるか、`--request` に `connect` が指定されているとき、`test` は各シナリオを速さ 1 で実行します。`--time-policy free` を付ければ、それでも最速で実行します。 |
@@ -1093,5 +1093,7 @@ Windows では、引数をワイド文字のコマンドラインから UTF-8 �
 | ECU の実行ファイルの引数と `--describe` の JSON | [ecu-executable.md](ecu-executable.md) |
 | 照合の順序と指摘のコード | [simulation-check.md](simulation-check.md) |
 | 実行、止め方、結果 | [simulation-run.md](simulation-run.md) |
+| バスを外につなぐ（`--connect`、`connections`） | [simulation-connect.md](simulation-connect.md) |
+| 時間の軸で実行を記録する（`--timeline`） | [timeline.md](timeline.md) |
 | プログラムから `run` を使う（イベント、標準入力のコマンド） | [simulation-events.md](simulation-events.md) |
 | 設定ファイルを書いて ECU を動かす手順 | [複数の ECU をつないで動かす](howto/integrate-ecus.md) |

@@ -250,7 +250,7 @@
 | `test-participant-talks-on-bridged-network` | 指摘の文は、ブリッジが確かにいるのか、いるかもしれないのかと、直し方を言います（[テスト用の participant とブリッジ](simulation-config.md#テスト用の-participant-とブリッジrole)）。 |
 | `test-participant-talks-on-bridged-network` | `--connect` でつなぐネットワークにも、ブリッジがいます。そのときの指摘の文は、その participant を使う実行では `--connect` を外すように言います。 |
 | `single-participant` | `--connect` でつなぐネットワークでは出ません。ブリッジを participant として数えます。`external` があるネットワークをつながない実行では注記になります（その実行では送ったものを誰も受信しないが、つなぐ実行では外の相手が受信するため）。participant のいないつなぐネットワークは、今までどおり `unused-network` です。 |
-| `connect-*` | `--connect` のときだけです（[simulation-config.md](simulation-config.md#ネットワークを外につなぐexternal--connect)「ネットワークを外につなぐ」）。照合だけの誤りと警告で、照合はアダプターもチャンネルも開きません。`run` の照合にもあるので、警告は何かを起こす前に `run --strict` を失敗させます。ブリッジを動かしてからの `run` の指摘は `connect-failed` と `connect-lost` です（[simulation-run.md](simulation-run.md#バスを外につなぐ--connect)「バスを外につなぐ」）。 |
+| `connect-*` | `--connect` のときだけです（[simulation-config.md](simulation-config.md#ネットワークを外につなぐexternal--connect)「ネットワークを外につなぐ」）。照合だけの誤りと警告で、照合はアダプターもチャンネルも開きません。`run` の照合にもあるので、警告は何かを起こす前に `run --strict` を失敗させます。ブリッジを動かしてからの `run` の指摘は `connect-failed` と `connect-lost` です（[simulation-connect.md](simulation-connect.md)「バスを外につなぐ」）。 |
 | `connect-filter` | 説明を読めない participant（`failed`、`skipped`）がいる間は出しません。先にその誤りを直します。無効の participant と、`role: bridge`、`role: test` の participant は数えません。既定の絞り込みが通すのは ECU のフレームだけです。 |
 | `connect-tool-failed` | 指摘の文は、コマンドと、ブリッジの行（`[eth-bridge]` などの札の後が `error:` か `FAIL` で始まる最後の行、なければ最後の行）を出します。別の版を答えるブリッジには、`<tool> was built from vehicle-sil <X>; this launcher is <Y>` と言います（版を答えないブリッジは `unknown`）。比べるのは `--connect` が起こすブリッジだけです。YAML の `role: bridge` の participant は作者のもので、別のリリースで作られていてもかまいません。照合がブリッジを走らせるのは、そのネットワークの `--connect` にほかの誤りがなく、有効な participant の説明をすべて読めたときだけです（読めないと、通すフレームが決まらないため）。終了状態 `0xC0000135`、`0xC0000139`（DLL のために Windows がブリッジを起動しなかった）は、そう言います。`vehicle_sil_vector_xl_bridge` では、文が `vxlapi64.dll` を名指しします。 |
 | `coarse-time-step` | `run` の指摘と同じ文です（[速度を指定して動かす](simulation-run.md#速度を指定して動かすspeed)の「タイムステップと ECU のステップ」）。 |
@@ -531,7 +531,7 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[].kind` | 種類（読めなかったときは `null`） |
 | `networks[].line` | 設定ファイルの行 |
 | `networks[].participants` | ネットワークを使う participant 名（設定ファイルの順。`network_names` を当てた後の名前で数える） |
-| `time_lock.locked` | 実行がシミュレーションの外につながっているために実時間を保つなら `true` です。速さ 1 で動き、照合は 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` を断ります（[simulation-run.md](simulation-run.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。設定ファイルを読めないとき、`time_lock` は `null` です |
+| `time_lock.locked` | 実行がシミュレーションの外につながっているために実時間を保つなら `true` です。速さ 1 で動き、照合は 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` を断ります（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。設定ファイルを読めないとき、`time_lock` は `null` です |
 | `time_lock.because` | 実行を外につなぐもの: `--connect` でつなぐネットワーク（先が `none` でないもの）の名前、その後に有効な `role: bridge` の participant の名前。`--time-policy free` では `locked` が `false` で、名前は同じように並びます。外につなぐものがなければ空です |
 | `networks[].outside` | `--connect` でつなぐネットワークでは、そのブリッジです（下のキー）。ほかのネットワークでは `null` です（ブリッジを探さないので、出力がその PC の道具で変わりません） |
 | `networks[].outside.tool` | ブリッジの実行ファイル（`vehicle_sil_ethernet_bridge`、`vehicle_sil_vector_xl_bridge`） |

@@ -16,7 +16,7 @@ For the Ethernet Bridge (`vehicle_sil_ethernet_bridge`), see [ethernet-bridge.md
 
 ## First connection
 
-With the launcher you need no registry of your own: `vehicle_sil_launch connections simulation.yaml` lists the channels of this computer, and `vehicle_sil_launch run --connect J1939_CAN1=virtual:1 simulation.yaml` starts the registry and the bridge (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). Omit `--stop-at-ms` to run without an automatic virtual-time limit. These steps start the bridge by hand, on Windows only, and connect it to the first channel of Vector Virtual CAN. Step 3 needs `sil-kit-registry` (from a SIL Kit release, or under `_deps` of a build from source).
+With the launcher you need no registry of your own: `vehicle_sil_launch connections simulation.yaml` lists the channels of this computer, and `vehicle_sil_launch run --connect J1939_CAN1=virtual:1 simulation.yaml` starts the registry and the bridge (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md). Omit `--stop-at-ms` to run without an automatic virtual-time limit. These steps start the bridge by hand, on Windows only, and connect it to the first channel of Vector Virtual CAN. Step 3 needs `sil-kit-registry` (from a SIL Kit release, or under `_deps` of a build from source).
 
 | Step | What you do | What you see |
 |---|---|---|
@@ -108,7 +108,7 @@ Notes on the arguments:
 - `--tx-timeout-ms` and `--bus-off-restart-ms` take effect only with init access (`--bitrate`). If you give them without init access, the bridge prints a `warning:` at startup.
 - On Windows, the bridge reads its arguments as UTF-8 from the wide-character command line. `--name` and `--network` can therefore contain non-ASCII characters.
 
-When you start the bridge by hand, you choose the channel and the device on this command line. With `vehicle_sil_launch`, you choose them before the run: `--connect`, the `connect` of a request file or the GUI (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md). The configuration file has no target on purpose, so one file serves a run fully in SIL Kit and a connected run, and the Control API cannot choose it while a run is going. Any other way to choose them uses the same model as the command line (`vehicle_sil::vector_xl::XlTarget` and the channel number).
+When you start the bridge by hand, you choose the channel and the device on this command line. With `vehicle_sil_launch`, you choose them before the run: `--connect`, the `connect` of a request file or the GUI (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md). The configuration file has no target on purpose, so one file serves a run fully in SIL Kit and a connected run, and the Control API cannot choose it while a run is going. Any other way to choose them uses the same model as the command line (`vehicle_sil::vector_xl::XlTarget` and the channel number).
 
 ### The channel list as JSON (`--json`)
 
@@ -179,7 +179,7 @@ The network (`VehicleCAN`) must be in `networks` with `kind: can`.
 - The bridge does not open the XL driver for `--describe`, but the executable needs `vxlapi64.dll` to start at all: Windows loads it with the executable (the build copies it next to the executable when it finds it). On a computer without it, `check` reports `describe-failed`: the bridge could not start because a DLL it needs was not found. Leave the bridge out there with `--disable XlBridge`.
 - `required: false`: the simulation does not wait for the bridge (see "[Startup order](#startup-order)"), and when the run ends, the launcher asks the bridge to stop.
 
-To have the launcher start the bridge without an entry in the file, give `--connect <network>=<target>` to `check` and `run` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). The adapter or channel differs from PC to PC, so it is given when you start, not written in the shared file. `run` then starts the bridge before the ECUs, waits until it runs, so that the first frames reach the bus too, and fails the run if the bridge ends (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+To have the launcher start the bridge without an entry in the file, give `--connect <network>=<target>` to `check` and `run` (see "[`--connect`](simulation-config.md#--connect)" in simulation-config.md). The adapter or channel differs from PC to PC, so it is given when you start, not written in the shared file. `run` then starts the bridge before the ECUs, waits until it runs, so that the first frames reach the bus too, and fails the run if the bridge ends (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md).
 
 ## Exit codes
 
@@ -237,7 +237,7 @@ This bridge places and counts the mark of "[Device in use by another bridge](bri
 
 ## Physical CAN and virtual time
 
-- When you connect to physical CAN, run the simulation in real time as a rule. `vehicle_sil_launch` does so by default: a run with `--connect`, or with an enabled `role: bridge` participant in its file, goes at speed 1 (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-run.md](simulation-run.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- When you connect to physical CAN, run the simulation in real time as a rule. `vehicle_sil_launch` does so by default: a run with `--connect`, or with an enabled `role: bridge` participant in its file, goes at speed 1 (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
 - While such a run lasts, `vehicle_sil_launch` refuses the commands that pause or step it or change its speed (the reason `outside-real-time`), from stdin, a Control Server client and the GUI alike. With `--time-policy free` it accepts them; the bridge still carries frames both ways meanwhile, and the run ends with the note `outside-time-changed`.
 - Treat Vector Virtual CAN, too, as not synchronized automatically with SIL Kit's virtual time.
 - The Vector XL CAN Bridge uses the autonomous lifecycle and runs in real time. Do not make it a participant of a virtual-time simulation.
@@ -363,7 +363,7 @@ The bridge has no forwarding queue of its own.
 
 Call `CanBridge::start()` before the participant lifecycle starts (`ParticipantRuntime::start()`). Other participants start sending as soon as they see the bridge reach Running. If the handlers and the controller are not running by then, the first frames are lost.
 
-The launcher does not wait for a bridge with `required: false` in the configuration file to join the simulation. Frames that ECUs send before the bridge joins (an address claim right after startup, for example) do not reach the physical bus. In a test that talks to a node on the physical bus from the very start, start sending a little later, or let the launcher start the bridge with `--connect`: it waits until the bridge runs before it starts the ECUs (see "[Connecting a bus outside](simulation-run.md#connecting-a-bus-outside---connect)" in simulation-run.md).
+The launcher does not wait for a bridge with `required: false` in the configuration file to join the simulation. Frames that ECUs send before the bridge joins (an address claim right after startup, for example) do not reach the physical bus. In a test that talks to a node on the physical bus from the very start, start sending a little later, or let the launcher start the bridge with `--connect`: it waits until the bridge runs before it starts the ECUs (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md).
 
 ### Shutdown order
 

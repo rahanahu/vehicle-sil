@@ -20,7 +20,7 @@ Vector XL の CAN のブリッジは [bridges.md](bridges.md) にあります。
 
 ## 最初の接続
 
-Linux で、PC の中の TAP デバイスに接続する手順です。先に作った自分が所有者の TAP デバイスなら、外部のライブラリも、実行時の権限も不要です。ランチャーを使うなら、自分で registry を起こす必要はありません。手順 1 の後に、`vehicle_sil_launch connections simulation.yaml` でこの PC のインターフェースを見て、`vehicle_sil_launch run --connect ETH1=tap:vsil0 simulation.yaml` が registry とブリッジを起動します（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。自動停止の時刻を設けない場合は、`--stop-at-ms` を指定しません。以降の手順はブリッジを手で起動するもので、`vehicle_sil_ethernet_bridge` と `sil-kit-registry`（SIL Kit のリリース、またはソースからのビルドの `_deps` の下にあります） には `PATH` が通っているものとします。
+Linux で、PC の中の TAP デバイスに接続する手順です。先に作った自分が所有者の TAP デバイスなら、外部のライブラリも、実行時の権限も不要です。ランチャーを使うなら、自分で registry を起こす必要はありません。手順 1 の後に、`vehicle_sil_launch connections simulation.yaml` でこの PC のインターフェースを見て、`vehicle_sil_launch run --connect ETH1=tap:vsil0 simulation.yaml` が registry とブリッジを起動します（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。自動停止の時刻を設けない場合は、`--stop-at-ms` を指定しません。以降の手順はブリッジを手で起動するもので、`vehicle_sil_ethernet_bridge` と `sil-kit-registry`（SIL Kit のリリース、またはソースからのビルドの `_deps` の下にあります） には `PATH` が通っているものとします。
 
 | 手順 | すること | 確認 |
 |---|---|---|
@@ -158,7 +158,7 @@ Linux では `--backend packet`（か `pcap`）とネットワークインター
 - ランチャーが足す引数と `--describe` が書くものは、bridge-contract.md の「[自作のブリッジを起こす](bridge-contract.md#自作のブリッジを起こすrole-bridge)」と「[`--describe`](bridge-contract.md#--describe)」にあります。このブリッジは、`--describe` のときインターフェースを開かず、pcap のライブラリを読み込まず、SIL Kit にもつながないので、Npcap や libpcap のない PC でも `check` が通ります。
 - `required: false`: シミュレーションはブリッジを待たず、実行が終わるとランチャーがブリッジに止める要求を送ります（ブリッジが参加する前に送られたフレームについては、[bridges.md](bridges.md#起動の順序) の「起動の順序」）。
 
-ファイルに書かずにランチャーにブリッジを起こさせるなら、`check` と `run` に `--connect <network>=<target>` を渡します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。アダプターやチャンネルは PC ごとに違うので、共有のファイルには書かず、起動するときに渡します。`run` は、ECU より先にブリッジを起こし、動き出すのを待つので、最初のフレームもバスに出ます。ブリッジが終わると実行を失敗にします（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。
+ファイルに書かずにランチャーにブリッジを起こさせるなら、`check` と `run` に `--connect <network>=<target>` を渡します（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。アダプターやチャンネルは PC ごとに違うので、共有のファイルには書かず、起動するときに渡します。`run` は、ECU より先にブリッジを起こし、動き出すのを待つので、最初のフレームもバスに出ます。ブリッジが終わると実行を失敗にします（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。
 
 ### 1 台の PC で `run --connect` を試す（Linux）
 
@@ -212,7 +212,7 @@ sudo setcap -r build/<preset>/bridges/ethernet/vehicle_sil_ethernet_bridge
 
 - 手順 2 をしないと、実行は `connect-failed` で失敗し、ブリッジの行が、実行する `setcap` のコマンドを書きます。
 - ここでランチャーがブリッジに渡す backend は、Linux の既定の `packet` です。自分で作った TAP デバイス（[最初の接続](#最初の接続)）をつなぐなら、先に backend を書きます（`--connect ETH=tap:vsil0`）。Windows の既定は `npcap` です（simulation-config.md の「[`--connect`](simulation-config.md#--connect)」）。
-- NIC の先の本物の機器も同じようにつなぎます。`vsil0` の代わりに `--connect ETH=<NIC の名前>` を渡します。機器と一緒に自動で試験するなら、シナリオを `--speed 1 --strict` で実行します（simulation-run.md の「[バスを外につなぐ](simulation-run.md#バスを外につなぐ--connect)」）。
+- NIC の先の本物の機器も同じようにつなぎます。`vsil0` の代わりに `--connect ETH=<NIC の名前>` を渡します。機器と一緒に自動で試験するなら、シナリオを `--speed 1 --strict` で実行します（simulation-connect.md の「[バスを外につなぐ](simulation-connect.md)」）。
 - テスト `ethernet_bridge.netns.launch` は、同じことをネットワークの名前空間の中でします。そこでは `sudo` も `setcap` も要りません（「[`ethernet_bridge.netns.*`](#ethernet_bridgenetns)」）。
 
 ## 終了コード

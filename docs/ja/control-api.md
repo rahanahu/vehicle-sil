@@ -141,7 +141,7 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 
 ### 外につながる実行
 
-シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、`--time-policy free` で始めなければ、実時間を保ちます（[simulation-run.md](simulation-run.md) の「外につながる実行の時間」）。
+シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、`--time-policy free` で始めなければ、実時間を保ちます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
 
 | 呼び出し | 実時間を保つ実行 |
 |---|---|
@@ -493,7 +493,7 @@ ecu.every(100ms, [this, &ecu](vehicle_sil::SimTime) {
 
 | 項目 | 内容 |
 |---|---|
-| イベントの行き先 | Control のつながりでランチャーに届きます。`Watch` が送り（Python では `watch()` が `peer`、`time`、`level`、`text` を持つ `EventInfo` を返します）、`--record-events` でタイムラインに記録されます（[simulation-run.md](simulation-run.md#仮想時刻付き-ecu-イベントevents) の「仮想時刻付き ECU イベント（`events[]`）」）。 |
+| イベントの行き先 | Control のつながりでランチャーに届きます。`Watch` が送り（Python では `watch()` が `peer`、`time`、`level`、`text` を持つ `EventInfo` を返します）、`--record-events` でタイムラインに記録されます（[timeline.md](timeline.md#仮想時刻付き-ecu-イベントevents) の「仮想時刻付き ECU イベント（`events[]`）」）。 |
 | キュー | ECU の中で待てるのは `AgentOptions::max_events` 個までです。それを超えた分は捨てて数えます（[Agent の設定](#agent-の設定set_agent_options)）。 |
 | 標準出力と標準エラー | 実時間の時刻しか持たず、イベントではありません。 |
 
@@ -1011,5 +1011,6 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | ほかの PC から接続する手順（証明書の作り方） | [複数の PC で動かす](howto/multi-pc.md) |
 | 保証の詳細（反映の時刻、順序、上限、スレッド） | [internals/control.md](../internals/control.md) |
 | イベントと標準入力のコマンド | [simulation-events.md](simulation-events.md) |
+| 時間の軸の記録（`--timeline`）と JSON 形式 | [timeline.md](timeline.md) |
 | シナリオの実行中にクライアントができること | [scenario.md](scenario.md) の「実行中に変数を見る」 |
 | ブラウザで値を見て操作する | [gui.md](gui.md) |
