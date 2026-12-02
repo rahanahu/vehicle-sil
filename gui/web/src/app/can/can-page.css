@@ -301,7 +301,10 @@ th,
   box-shadow: none;
 }
 
-.f-ctl select.f-sel::-ms-expand,
+.f-ctl select.f-sel::-ms-expand {
+  display: none;
+}
+
 .f-ctl select.f-sel::picker-icon {
   display: none;
 }

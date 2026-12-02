@@ -9,9 +9,11 @@ import { scaled } from '../support/timeouts';
 import {
   RUN_TIMEOUT,
   choose,
+  openAdvancedOptions,
   openRun,
   press,
   result,
+  selectRunTab,
   start,
   stopButton,
   stopIfRunning,
@@ -182,8 +184,11 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await page.getByRole('combobox', { name: 'シナリオ' }).click();
     await page.getByRole('option', { name: 'recorded_real.yaml', exact: true }).click();
     await replayCheck;
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-scenario')).toContainText('recorded_real.yaml');
+    await selectRunTab(page, 'overview');
     await page.getByTestId('after-scenario-stop').click();
+    await openAdvancedOptions(page);
     await page.getByTestId('stop-at-ms').fill('');
     await page.getByTestId('header-speed-max').click();
     const replayId = await start(page);
@@ -202,6 +207,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     // 3. Handover at speed=max pauses at over_at_ms, clears/omits stop_at_ms, and allows Variables UI write + Step on same run
     await openRun(page);
     await choose(page, 'simulation.yaml');
+    await openAdvancedOptions(page);
     await page.getByTestId('stop-at-ms').fill('999');
     await page.getByRole('combobox', { name: 'シナリオ' }).click();
     await page.getByRole('option', { name: 'throttle_step.yaml', exact: true }).click();
@@ -247,6 +253,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await expect(throttle).toContainText('受け付けました', { timeout: RUN_TIMEOUT });
 
     await openRun(page);
+    await selectRunTab(page, 'diagnostics');
     await page.getByTestId('step-ms').fill('200');
     await page.getByTestId('step').click();
     await expect(page.getByTestId('sim-time')).not.toHaveText(simBefore!, { timeout: RUN_TIMEOUT });
@@ -384,43 +391,53 @@ test('real multi-case scenario: variant/case selection, typed parameter override
   try {
     // 1. Select variants.yaml -> calm variant guidance (not red error count)
     await choose(page, 'variants.yaml');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('バリアントを選んでください。');
     await expect(page.getByTestId('check-outcome')).not.toHaveClass(/failed/);
     await expect(page.getByTestId('blocked')).toContainText('バリアントを選んでください。');
 
     // Choose variant small
+    await selectRunTab(page, 'overview');
     await page.getByTestId('variant-select').click();
     await page.getByRole('option', { name: 'small', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
 
     // 2. Select multi-case scenario -> calm case guidance, big_only disabled with variant reason
+    await selectRunTab(page, 'overview');
     await page.getByTestId('scenario-select').click();
     await page.getByRole('option', { name: 'real_cases_e2e.yaml', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText(
       'シナリオのケースを選んでください。',
       { timeout: RUN_TIMEOUT },
     );
     await expect(page.getByTestId('blocked')).toContainText('シナリオのケースを選んでください。');
 
+    await selectRunTab(page, 'overview');
     await page.getByTestId('case-select').click();
     const bigOpt = page.getByRole('option', { name: /big_only/ });
     await expect(bigOpt).toHaveAttribute('aria-disabled', 'true');
     await expect(bigOpt).toContainText('バリアント big のみ対象');
     await page.getByRole('option', { name: 'rated', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
 
     // 3. Override typed parameters: string "0123" stays string, integer 0 forces tight comparison failure
+    await selectRunTab(page, 'overview');
     await expect(page.getByTestId('scenario-params-panel')).toBeVisible();
     await page.getByTestId('param-input-label').fill('0123');
     await page.getByTestId('param-input-max_lag_rpm').fill('0');
     await expect(page.getByTestId('param-badge-max_lag_rpm')).toHaveText('上書き');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
+    await selectRunTab(page, 'overview');
     await page.getByTestId('header-speed-max').click();
 
     // 4. Start run and verify typed params payload
@@ -593,11 +610,13 @@ test('real extra recorded signal: select unused ECU signal in Run setup, run sce
     await choose(page, 'simulation.yaml');
     await page.getByTestId('scenario-select').click();
     await page.getByRole('option', { name: 'engine_only_record_e2e.yaml', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-scenario')).toContainText('engine_only_record_e2e.yaml', {
       timeout: RUN_TIMEOUT,
     });
 
     // Open Recorded signals disclosure and select Dashboard.dashboard.engine_speed (unused by scenario)
+    await openAdvancedOptions(page);
     const disclosure = page.getByTestId('record-signals');
     await expect(disclosure).toBeVisible();
     await disclosure.locator('summary').click();
@@ -615,9 +634,11 @@ test('real extra recorded signal: select unused ECU signal in Run setup, run sce
       .check();
     await recordCheck;
     await expect(page.getByTestId('record-signals-count')).toContainText('1');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
+    await selectRunTab(page, 'overview');
 
     await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
@@ -729,12 +750,14 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
     await page
       .getByRole('option', { name: 'representative_post_fail_e2e.yaml', exact: true })
       .click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-scenario')).toContainText(
       'representative_post_fail_e2e.yaml',
       { timeout: RUN_TIMEOUT },
     );
 
     // Configure 300 ms post-failure tail recording
+    await openAdvancedOptions(page);
     const tailInput = page.getByTestId('record-after-fail-ms');
     await expect(tailInput).toBeVisible();
     const tailCheck = page.waitForResponse(
@@ -765,9 +788,11 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
       await recordCheck;
     }
     await expect(page.getByTestId('record-signals-count')).toContainText('1');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
+    await selectRunTab(page, 'overview');
 
     await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
@@ -919,6 +944,7 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
     // Ensure Scenario = None (manual run)
     await page.getByTestId('scenario-select').click();
     await page.getByRole('option', { name: 'なし（自分で操作する）', exact: true }).click();
+    await openAdvancedOptions(page);
     await expect(page.getByTestId('record-after-fail-ms')).toHaveCount(0);
 
     // Select Engine.engine.speed and Dashboard.dashboard.engine_speed in Recorded signals
@@ -941,11 +967,13 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
       }
     }
     await expect(page.getByTestId('record-signals-count')).toContainText('2');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
 
     // Start paused at virtual time 0, write throttle changes, step to 600 ms, then stop cleanly
+    await openAdvancedOptions(page);
     await page.getByTestId('start-paused').getByRole('checkbox').check();
     await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
@@ -981,9 +1009,11 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
     });
     expect(w2.status(), await w2.text()).toBe(200);
 
+    await selectRunTab(page, 'diagnostics');
     await page.getByTestId('step-ms').fill('600');
     await page.getByTestId('step').click();
     await expect(page.getByTestId('sim-time')).toContainText('0.600 s', { timeout: RUN_TIMEOUT });
+    await selectRunTab(page, 'overview');
 
     await press(stopButton(page));
     await expect(result(page, runId)).toBeVisible({ timeout: RUN_TIMEOUT });
@@ -1085,6 +1115,7 @@ test('real vehicle_sil_launch: virtual-timestamped ECU events correlate with wav
     await scCheck;
 
     // Opt in to recording virtual-timestamped structured ECU events
+    await openAdvancedOptions(page);
     const recordEventsCb = page.getByTestId('record-events').getByRole('checkbox');
     await expect(recordEventsCb).toBeVisible();
     await expect(recordEventsCb).not.toBeChecked();
@@ -1096,9 +1127,11 @@ test('real vehicle_sil_launch: virtual-timestamped ECU events correlate with wav
     await recordEventsCb.check();
     await evCheck;
 
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
+    await selectRunTab(page, 'overview');
 
     const runReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
@@ -1188,6 +1221,7 @@ test('real vehicle_sil_launch: virtual-timestamped CAN frames decode J1939 and c
     await scCheck;
 
     // Opt in to recording virtual-timestamped CAN frames
+    await openAdvancedOptions(page);
     const recordCanCb = page.getByTestId('record-can').getByRole('checkbox');
     await expect(recordCanCb).toBeVisible();
     await expect(recordCanCb).not.toBeChecked();
@@ -1199,9 +1233,11 @@ test('real vehicle_sil_launch: virtual-timestamped CAN frames decode J1939 and c
     await recordCanCb.check();
     await canCheck;
 
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
+    await selectRunTab(page, 'overview');
 
     const runReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',

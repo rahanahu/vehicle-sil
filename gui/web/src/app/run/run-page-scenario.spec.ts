@@ -1056,7 +1056,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(
       (fixture.nativeElement as HTMLElement).querySelector('[data-testid="stale-run-result"]'),
     ).toBeNull();
-    expect(button(fixture, 'start').textContent).toContain('もう一度実行');
+    expect(button(fixture, 'start').textContent).toContain('開始');
 
     // Switching scenario marks previous result stale across status bar, scenario card, and result card
     const page = harness.runPage<{
@@ -1092,5 +1092,148 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     page.selectScenario(firstScenario);
     TestBed.tick();
     expect(page.recordAfterFailMs()).toBe('500');
+  });
+
+  it('allows Tier 2 header-freerun override to unblock scenario errors and start FreeRun without altering RunPage selection', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    const scenariosList = (response('scenarios') as { scenarios: { path: string }[] }).scenarios;
+    const firstScenario = scenariosList[0].path;
+    const page = harness.runPage<{
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+    }>(fixture);
+    const host = fixture.nativeElement as HTMLElement;
+    const freeRunBtn = button(fixture, 'header-freerun');
+    // Without a scenario selected, header-freerun glows as active FreeRun and is disabled
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(true);
+
+    // Select a scenario and enter an invalid parameter value (Start is blocked on /)
+    const baseCheck = response('check-passed') as { check: Record<string, unknown> };
+    page.selectScenario(firstScenario);
+    TestBed.tick();
+    (await checkRequest()).flush({
+      check: {
+        ...baseCheck.check,
+        result: 'passed',
+        errors: 0,
+        scenario: {
+          file: firstScenario,
+          name: 'fails',
+          case: null,
+          cases: [],
+          steps: 0,
+          params: [{ name: 'throttle', value: 50, from: 'scenario' }],
+          param_meta: [{ name: 'throttle', type: 'integer' }],
+        },
+      },
+    });
+    await settle();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(false);
+    const thrInput = host.querySelector<HTMLInputElement>('[data-testid="param-input-throttle"]')!;
+    thrInput.value = 'abc';
+    thrInput.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(disabled(button(fixture, 'start'))).toBe(true);
+
+    // Enable Tier 2 FreeRun override -> check re-runs without scenario fields, RunPage keeps saved scenario, Start unblocks
+    freeRunBtn.click();
+    TestBed.tick();
+    const freeRunCheck = await checkRequest();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['case']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    freeRunCheck.flush(response('check-passed'));
+    await settle();
+    await advance(1);
+    await settle();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(disabled(button(fixture, 'start'))).toBe(false);
+
+    button(fixture, 'start').click();
+    const runReq = harness.http.expectOne('api/run');
+    expect((runReq.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['case']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['after_scenario']).toBeUndefined();
+    expect(host.querySelector('[data-testid="header-freerun"]')?.getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(page.scenarioChoice()).toBe(firstScenario);
+  });
+
+  it('rechecks FreeRun intent and enables Start when a scenario fails check with missing required params', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    const scenariosList = (response('scenarios') as { scenarios: { path: string }[] }).scenarios;
+    const firstScenario = scenariosList[0].path;
+    const page = harness.runPage<{
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+    }>(fixture);
+    const freeRunBtn = button(fixture, 'header-freerun');
+    const baseCheck = response('check-passed') as { check: Record<string, unknown> };
+
+    page.selectScenario(firstScenario);
+    TestBed.tick();
+    const scenarioCheck = await checkRequest();
+    expect(scenarioCheck.request.body).toMatchObject({ scenario: firstScenario });
+    scenarioCheck.flush({
+      check: {
+        ...baseCheck.check,
+        result: 'failed',
+        errors: 1,
+        findings: [
+          {
+            severity: 'error',
+            code: 'missing-scenario-param',
+            file: firstScenario,
+            line: null,
+            participant: null,
+            network: null,
+            message: 'missing required parameter throttle',
+            detail: null,
+          },
+        ],
+        scenario: {
+          file: firstScenario,
+          name: 'fails',
+          case: null,
+          cases: [],
+          steps: 0,
+          params: [],
+          param_meta: [{ name: 'throttle', type: 'integer', required: true }],
+          missing_params: ['throttle'],
+        },
+      },
+    });
+    await settle();
+    expect(button(fixture, 'start').getAttribute('aria-disabled')).toBe('true');
+
+    freeRunBtn.click();
+    TestBed.tick();
+    const freeRunCheck = await checkRequest();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    freeRunCheck.flush(response('check-passed'));
+    await settle();
+    await advance(1);
+    await settle();
+
+    expect(button(fixture, 'start').getAttribute('aria-disabled')).toBeNull();
+    expect(page.scenarioChoice()).toBe(firstScenario);
+
+    button(fixture, 'start').click();
+    const runReq = harness.http.expectOne('api/run');
+    expect((runReq.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['params']).toBeUndefined();
   });
 });

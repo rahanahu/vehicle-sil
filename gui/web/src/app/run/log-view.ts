@@ -51,6 +51,8 @@ export class LogView {
   readonly sources = input.required<Readonly<Record<string, LogSource>>>();
   /** 絞る出どころ（'' はすべて）。外から選ぶこともある（「ランチャーのログを見る」）。 */
   readonly source = model('');
+  /** 表示中のサブタブがアクティブか（非表示から戻ったときに仮想スクロール寸法を再計測する）。 */
+  readonly active = input(true);
 
   /** 絞る文字（大文字と小文字を区別しない）。 */
   protected readonly text = signal('');
@@ -113,12 +115,13 @@ export class LogView {
   });
 
   constructor() {
-    // 追従しているあいだは、描いた後に末尾へ送る（DOM の操作なので afterRenderEffect）
+    // 追従しているあいだは、描いた後に末尾へ送る（DOM の操作なので afterRenderEffect）。タブ復帰時も寸法を再計測する。
     afterRenderEffect(() => {
+      if (!this.active()) return;
       const count = this.shown().length;
+      const viewport = this.viewport();
+      viewport.checkViewportSize();
       if (this.follow() && count > 0) {
-        const viewport = this.viewport();
-        viewport.checkViewportSize();
         viewport.scrollToIndex(count - 1);
       }
     });

@@ -12,6 +12,54 @@ const SETTLED: ReadonlySet<string> = new Set([
   'failed',
 ]);
 
+export interface ParticipantIssueCounts {
+  errors: number;
+  warnings: number;
+}
+
+function classifyParticipantOutcome(
+  p: ParticipantView,
+  interrupted: boolean,
+  launcherGone: boolean,
+): 'bad' | 'stopped' | 'unknown' | 'good' | 'plain' {
+  if (launcherGone && !SETTLED.has(p.state ?? '')) return 'unknown';
+  const decided = p.failure !== null;
+  const failed =
+    decided ||
+    p.state === 'killed' ||
+    (p.state === 'ended' && (p.exitCode ?? 0) !== 0) ||
+    (p.state === 'not_started' && p.message !== null) ||
+    p.signal !== null;
+  const stopped =
+    failed &&
+    !decided &&
+    (p.stopRequested || (interrupted && !(p.state === 'ended' && (p.exitCode ?? 0) !== 0)));
+  if (stopped) return 'stopped';
+  if (failed) return 'bad';
+  return p.state === 'joined' ? 'good' : 'plain';
+}
+
+/** participant の失敗・不明・制御リンク異常・終了後残留の件数を集計する（サブタブのバッジ用）。 */
+export function countParticipantIssues(
+  participants: readonly ParticipantView[],
+  options: {
+    interrupted: boolean;
+    launcherGone: boolean;
+    stays: ReadonlyMap<string, string>;
+  },
+): ParticipantIssueCounts {
+  let errors = 0;
+  let warnings = 0;
+  for (const p of participants) {
+    const tone = classifyParticipantOutcome(p, options.interrupted, options.launcherGone);
+    if (tone === 'bad') errors++;
+    else if (tone === 'unknown') warnings++;
+    if (p.controlLink && controlLabel(p.controlLink).trouble) warnings++;
+    if (p.manual && options.stays.has(p.name)) warnings++;
+  }
+  return { errors, warnings };
+}
+
 /** 実行中の participant ごとの状態（起動、参加、終了と終了コード）。 */
 @Component({
   selector: 'app-participant-status',
@@ -245,12 +293,13 @@ export class ParticipantStatus {
       const control = p.controlLink
         ? { ...controlLabel(p.controlLink), raw: p.controlLink.state }
         : null;
-      if (this.launcherGone() && !SETTLED.has(p.state ?? '')) {
+      const tone = classifyParticipantOutcome(p, this.interrupted(), this.launcherGone());
+      if (tone === 'unknown') {
         return {
           name: p.name,
           label: $localize`不明`,
           mark: '?',
-          tone: 'unknown',
+          tone,
           exit: null,
           signal: null,
           lastKnown: p.state === null ? null : participantStateLabel(p.state),
@@ -266,20 +315,6 @@ export class ParticipantStatus {
       }
       // ランチャーが失敗と決めた participant は、プロセスが終わる前でもすぐに失敗として出す（後の ended でも残す）
       const decided = p.failure !== null;
-      const failed =
-        decided ||
-        p.state === 'killed' ||
-        (p.state === 'ended' && (p.exitCode ?? 0) !== 0) ||
-        (p.state === 'not_started' && p.message !== null) ||
-        p.signal !== null;
-      // 止めたとき（利用者が止めた、またはランチャーが止まるよう求めた）の SIGTERM などは失敗ではない。
-      // 利用者が止めたのに 0 以外の終了コードで終わったものは失敗のまま
-      const stopped =
-        failed &&
-        !decided &&
-        (p.stopRequested ||
-          (this.interrupted() && !(p.state === 'ended' && (p.exitCode ?? 0) !== 0)));
-      const tone = stopped ? 'stopped' : failed ? 'bad' : p.state === 'joined' ? 'good' : 'plain';
       // 自分で起動する participant: 待っている間は、起動するコマンドを出す（ランチャーのままの文字列。テキストとして出す）
       const waiting = p.manual && p.state === 'manual' && !decided;
       return {
@@ -292,15 +327,16 @@ export class ParticipantStatus {
               ? $localize`参加した（自分で起動）`
               : participantStateLabel(p.state),
         // 色だけで伝えないための形
-        mark: stopped
-          ? '■'
-          : failed
-            ? '✕'
-            : p.state === 'joined'
-              ? '●'
-              : p.state === 'ended'
-                ? '✓'
-                : '○',
+        mark:
+          tone === 'stopped'
+            ? '■'
+            : tone === 'bad'
+              ? '✕'
+              : p.state === 'joined'
+                ? '●'
+                : p.state === 'ended'
+                  ? '✓'
+                  : '○',
         tone,
         exit: p.exitCode,
         signal: p.signal,

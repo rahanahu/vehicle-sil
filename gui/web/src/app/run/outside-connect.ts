@@ -137,7 +137,9 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
       background-size: 12px 8px;
       padding-inline: 10px 26px;
     }
-    :host ::ng-deep select::-ms-expand,
+    :host ::ng-deep select::-ms-expand {
+      display: none;
+    }
     :host ::ng-deep select::picker-icon {
       display: none;
     }
@@ -175,7 +177,9 @@ export class OutsideChoice {
     @if (rows().length > 0) {
       <mat-card appearance="outlined" data-testid="outside-card">
         <mat-card-header>
-          <mat-card-title><h2 i18n>外につないだネットワーク</h2></mat-card-title>
+          <mat-card-title
+            ><h2 id="run-outside" tabindex="-1" i18n>外につないだネットワーク</h2></mat-card-title
+          >
         </mat-card-header>
         <mat-card-content>
           <div [appPart]="'vsil-outside'" data-testid="outside"></div>

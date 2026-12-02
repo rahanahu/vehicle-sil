@@ -431,7 +431,9 @@ export function splitSignalName(name: string): readonly string[] {
       background-size: 10px 7px;
       line-height: 1.3;
     }
-    select.enum-select::-ms-expand,
+    select.enum-select::-ms-expand {
+      display: none;
+    }
     select.enum-select::picker-icon {
       display: none;
     }

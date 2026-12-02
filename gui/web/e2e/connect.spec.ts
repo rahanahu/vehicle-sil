@@ -4,7 +4,16 @@
 import { expect, test } from '@playwright/test';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
 import { VIEWPORTS, findLayoutProblems } from './support/layout';
-import { RUN_TIMEOUT, WORDS, choose, start, startButton, stopButton } from './support/run-page';
+import {
+  RUN_TIMEOUT,
+  WORDS,
+  choose,
+  openAdvancedOptions,
+  selectRunTab,
+  start,
+  startButton,
+  stopButton,
+} from './support/run-page';
 import { stopRun } from './support/variables-page';
 
 test('a network is connected outside only when chosen, says so before each start, and shows its row while it runs', async ({
@@ -37,6 +46,7 @@ test('a network is connected outside only when chosen, says so before each start
     await page.goto(server.url);
     await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
     await choose(page, 'connect.yaml');
+    await openAdvancedOptions(page);
     await page.getByTestId('stop-at-ms').fill('1000');
 
     // 照合の can と ethernet のネットワークごとに選択がある。最初は「つながない」で、開くまで一覧を取らない
@@ -88,6 +98,7 @@ test('a network is connected outside only when chosen, says so before each start
       { path: '/api/run', body: expect.objectContaining({ connect: { ETH_EXT: 'fake0' } }) },
     ]);
     // 走行中: つないだネットワークの行、時刻の操作が使えない理由（ランチャーの文）。停止は押せる
+    await selectRunTab(page, 'diagnostics');
     const row = page.getByTestId('outside').locator('li');
     await expect(row).toHaveAttribute('data-network', 'ETH_EXT', { timeout: RUN_TIMEOUT });
     await expect(row).toContainText('fake0');
@@ -103,6 +114,7 @@ test('a network is connected outside only when chosen, says so before each start
       'この実行で選べる速さは等速だけです。',
     );
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
+    await selectRunTab(page, 'overview');
     // 走行中は選択を隠す（外さないので選択は残る）。開けないので一覧も取らない
     await expect(page.getByTestId('connect-ETH_EXT')).toBeHidden();
     await expect(select).toHaveValue('fake0');
@@ -114,27 +126,38 @@ test('a network is connected outside only when chosen, says so before each start
     await page.setViewportSize({ width: 1200, height: 800 });
 
     // 終わると行は消え、選択は残る。開始のボタンの下に、またつなぐ先が出る
-    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.again), {
+    await expect(page.getByTestId('outcome')).not.toHaveAttribute('data-tone', 'active', {
       timeout: 3 * RUN_TIMEOUT,
     });
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: 3 * RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.start));
     // 行は実行の状態が言う間は残り、ランチャーが終わると消える
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('outside-card')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await selectRunTab(page, 'overview');
     await expect(select).toBeVisible();
     await expect(select).toHaveValue('fake0');
     await expect(page.getByTestId('connect-summary')).toContainText('ETH_EXT → fake0');
     expect(listed()).toHaveLength(1);
 
-    // 「もう一度実行」は同じ先につなぐ
+    // 再実行しても同じ先につなぐ
     await start(page);
     expect(posted.filter((p) => p.path === '/api/run')[1]).toEqual({
       path: '/api/run',
       body: expect.objectContaining({ connect: { ETH_EXT: 'fake0' } }),
     });
+    await selectRunTab(page, 'diagnostics');
     await expect(row).toHaveAttribute('data-network', 'ETH_EXT', { timeout: RUN_TIMEOUT });
     // 録りの実行は停止の命令を持たないので、ランチャーが終わるまで待つ
-    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.again), {
+    await expect(page.getByTestId('outcome')).not.toHaveAttribute('data-tone', 'active', {
       timeout: 3 * RUN_TIMEOUT,
     });
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: 3 * RUN_TIMEOUT,
+    });
+    await expect(startButton(page)).toHaveText(new RegExp(WORDS.ja.start));
     await expect(page.getByTestId('outside-card')).toHaveCount(0, { timeout: RUN_TIMEOUT });
     // 画面と部品は 1 本の接続を使う
     expect(sockets).toBe(1);
@@ -145,7 +168,9 @@ test('a network is connected outside only when chosen, says so before each start
     await page.getByRole('menuitemradio', { name: 'English' }).click();
     await loaded;
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await openAdvancedOptions(page);
     await expect(select).toHaveValue('none');
     await expect(page.getByTestId('connect-summary')).toHaveCount(0);
   } finally {

@@ -14,6 +14,12 @@ export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
 /** 自動停止（仮想時間 ms）の上限。 */
 export const STOP_AT_MS_MAX = 1_000_000_000_000;
 
+/** 実行画面（RunPage）のサブタブ。 */
+export type RunSubTab = 'overview' | 'logs' | 'diagnostics';
+
+const isSubTab = (value: unknown): value is RunSubTab =>
+  value === 'overview' || value === 'logs' || value === 'diagnostics';
+
 /**
  * 言語を変えて読み込み直すときに持ち越す、この画面の選択（サーバーにまだ送っていないもの）。外す participant と
  * 速度は、持ち越したときと同じセッション（なければ、セッションがないまま）の間だけ戻す（次の実行の値は上書きしない）。
@@ -50,6 +56,8 @@ export interface RunChoices {
   afterScenario?: AfterScenario;
   /** 止めた状態で始めるか（古い持ち越しにはない）。 */
   startPaused?: boolean;
+  /** 開いていたサブタブ（古い持ち越しにはない）。 */
+  tab?: RunSubTab;
   logSource: string;
 }
 
@@ -82,6 +90,7 @@ export function readRunChoices(value: unknown): RunChoices | null {
       v['afterScenario'] === 'pause'
     ) ||
     !(v['startPaused'] === undefined || typeof v['startPaused'] === 'boolean') ||
+    !(v['tab'] === undefined || isSubTab(v['tab'])) ||
     !(v['stopAt'] === undefined || typeof v['stopAt'] === 'string') ||
     !(v['stopAtEdited'] === undefined || typeof v['stopAtEdited'] === 'boolean') ||
     !(v['stopSession'] === undefined || v['stopSession'] === null || isText(v['stopSession'])) ||

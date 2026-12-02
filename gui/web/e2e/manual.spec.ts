@@ -6,9 +6,11 @@ import {
   RUN_TIMEOUT,
   choose,
   languageOf,
+  openAdvancedOptions,
   openRun,
   press,
   result,
+  selectRunTab,
   start,
   stopButton,
   stopIfRunning,
@@ -23,6 +25,7 @@ test('a participant switched to be started by the user: the command to type, the
   page,
 }) => {
   await choose(page, 'simulation.yaml');
+  await selectRunTab(page, 'diagnostics');
   const manual = page.getByTestId('manual-Dashboard').getByRole('switch');
   await expect(manual).not.toBeChecked();
   const checked = page.waitForRequest(
@@ -48,7 +51,9 @@ test('a participant switched to be started by the user: the command to type, the
 
   // 参加を待っている間に止める: シミュレーションは始まらない
   await press(stopButton(page));
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'diagnostics');
   await expect(status).toContainText('参加しなかった（自分で起動）');
   await expect(command).toHaveCount(0);
 });
@@ -57,15 +62,19 @@ test('a participant the file says the user starts: it joins later, and stays aft
   page,
 }) => {
   await choose(page, 'manual.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
+  await selectRunTab(page, 'diagnostics');
   const manual = page.getByTestId('manual-Dashboard').getByRole('switch');
   await expect(manual).toBeChecked();
   await expect(manual).toBeDisabled();
   await expect(page.getByTestId('check-participant-Dashboard')).toContainText('manual: true');
 
   const session = await start(page);
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(result(page, session).getByTestId('result')).toContainText('成功');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Dashboard')).toContainText('参加した（自分で起動）');
   await expect(page.getByTestId('manual-stays-Dashboard')).toContainText(
     '自分で終わらせてください',
@@ -77,6 +86,7 @@ test('a registry on the network: the check notes it, and the command comes with 
 }) => {
   // network.yaml: registry_uri は全部のアドレス（ループバックでない）。Dashboard は manual: true で、参加しない
   await choose(page, 'network.yaml');
+  await selectRunTab(page, 'diagnostics');
   const note = page
     .getByTestId('check-card')
     .getByTestId('finding')
@@ -101,6 +111,7 @@ test('a registry on the network: the check notes it, and the command comes with 
   await expect(command.locator('pre')).not.toContainText('VEHICLE_SIL_LISTEN_ON_NETWORK');
 
   await press(stopButton(page));
-  await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(command).toHaveCount(0);
+  await selectRunTab(page, 'overview');
+  await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
 });

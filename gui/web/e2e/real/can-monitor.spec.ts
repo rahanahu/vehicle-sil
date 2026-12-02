@@ -6,9 +6,11 @@ import { guiToken } from '../support/gui-server';
 import {
   RUN_TIMEOUT,
   choose,
+  openAdvancedOptions,
   openRun,
   press,
   result,
+  selectRunTab,
   start,
   stopButton,
   stopIfRunning,
@@ -23,6 +25,7 @@ test('streams real J1939 CAN frames live on /can, supports pause-follow and J193
   page,
 }) => {
   await choose(page, 'forever.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('record-can').getByRole('checkbox').check();
   await expect(page.getByTestId('run-can-chip')).toBeVisible();
 
@@ -88,6 +91,7 @@ test('Acceptance 1: dual-bus standard SIL Kit peer shows bus-specific byte chang
   page,
 }) => {
   await choose(page, 'dual_bus_can.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('800');
   await page.getByTestId('record-can').getByRole('checkbox').check();
   await expect(page.getByTestId('run-can-chip')).toBeVisible();
@@ -156,7 +160,9 @@ test('Acceptance 2: failing scenario opens CAN replay focused at 50 ms failure w
   await choose(page, 'simulation.yaml');
   await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('record-after-fail-ms').fill('50');
   await page.getByTestId('record-can').getByRole('checkbox').check();
 

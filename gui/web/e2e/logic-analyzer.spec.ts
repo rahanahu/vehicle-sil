@@ -7,7 +7,7 @@
 import { Page, expect, test } from '@playwright/test';
 import { CONFIGS, GuiServer, REPLAY_LAUNCHER, launchGuiServer } from './support/gui-server';
 import { findLayoutProblems } from './support/layout';
-import { RUN_TIMEOUT, inSync, start } from './support/run-page';
+import { RUN_TIMEOUT, inSync, openAdvancedOptions, selectRunTab, start } from './support/run-page';
 
 const FAILS = 'scenarios/fails.yaml';
 
@@ -875,15 +875,17 @@ test('logic analyzer: selecting an extra recorded signal in Run setup records an
   const cfgSelect = page.getByTestId('config-select');
   await cfgSelect.click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
   await page.getByTestId('scenario-select').click();
   await page.getByRole('option', { name: 'throttle.yaml', exact: true }).click();
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText('throttle.yaml', {
     timeout: RUN_TIMEOUT,
   });
 
   // Open Recorded signals disclosure and select Dashboard.dashboard.speed (not used by scenario)
+  await openAdvancedOptions(page);
   const disclosure = page.getByTestId('record-signals');
   await expect(disclosure).toBeVisible();
   await disclosure.locator('summary').click();
@@ -945,15 +947,17 @@ test('logic analyzer: post-failure tail recording input sends record_after_fail_
   const cfgSelect = page.getByTestId('config-select');
   await cfgSelect.click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
   await page.getByTestId('scenario-select').click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText('fails.yaml', {
     timeout: RUN_TIMEOUT,
   });
 
   // Set post-failure tail recording to 300 ms and also pick Dashboard.dashboard.speed
+  await openAdvancedOptions(page);
   const tailInput = page.getByTestId('record-after-fail-ms');
   await expect(tailInput).toBeVisible();
   const tailCheck = page.waitForResponse(
@@ -1028,11 +1032,12 @@ test('logic analyzer: manual run with Recorded signals auto-opens clean manual t
   const cfgSelect = page.getByTestId('config-select');
   await cfgSelect.click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
   // Ensure manual run (Scenario = None): Recorded signals is visible and Record after failure is hidden
   await page.getByTestId('scenario-select').click();
   await page.getByRole('option', { name: 'なし（自分で操作する）', exact: true }).click();
+  await openAdvancedOptions(page);
   await expect(page.getByTestId('record-after-fail-ms')).toHaveCount(0);
   const disclosure = page.getByTestId('record-signals');
   await expect(disclosure).toBeVisible();
@@ -1111,13 +1116,14 @@ test('logic analyzer: Record virtual-time ECU events toggle renders severity tic
   const cfgSelect = page.getByTestId('config-select');
   await cfgSelect.click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
   // Select failing scenario and opt in to Record virtual-time ECU events
   await page.getByTestId('scenario-select').click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
+  await openAdvancedOptions(page);
   const recordEventsCb = page.getByTestId('record-events').getByRole('checkbox');
   await expect(recordEventsCb).toBeVisible();
   await expect(recordEventsCb).not.toBeChecked();
@@ -1182,13 +1188,14 @@ test('logic analyzer: Record virtual-time CAN frames toggle renders synchronized
   const cfgSelect = page.getByTestId('config-select');
   await cfgSelect.click();
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
   // Select failing scenario and opt in to Record virtual-time CAN frames
   await page.getByTestId('scenario-select').click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('check-outcome')).toBeAttached({ timeout: RUN_TIMEOUT });
 
+  await openAdvancedOptions(page);
   const recordCanCb = page.getByTestId('record-can').getByRole('checkbox');
   await expect(recordCanCb).toBeVisible();
   await expect(recordCanCb).not.toBeChecked();

@@ -11,8 +11,9 @@ import {
   Speed,
 } from '@vehicle-sil/gui-client';
 import { App } from './app';
+import { ControlBar } from './control-bar';
 import { Layout, WidthClass } from './core/layout/layout';
-import { RunCommands } from './core/session/run-commands';
+import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
@@ -427,12 +428,12 @@ describe('App', () => {
     const stepInput = () => query(element, 'header-step-ms') as HTMLInputElement;
     const stepBtn = () => query(element, 'header-step') as HTMLButtonElement;
 
-    // Idle state: Start ready, Stop aria-disabled, Pause/Resume hidden until active run, idle speed updates draftSpeed
+    // Idle state: Start ready, Stop/Pause/Resume aria-disabled, idle speed updates draftSpeed
     expect(startBtn().getAttribute('aria-disabled')).not.toBe('true');
     expect(startBtn().textContent).toContain('開始');
     expect(stopBtn().getAttribute('aria-disabled')).toBe('true');
-    expect(pauseBtn()).toBeNull();
-    expect(resumeBtn()).toBeNull();
+    expect(pauseBtn()?.getAttribute('aria-disabled')).toBe('true');
+    expect(resumeBtn()?.getAttribute('aria-disabled')).toBe('true');
     expect(stepBtn().disabled).toBe(true);
     expect(stepInput().value).toBe('100');
 
@@ -609,5 +610,225 @@ describe('App', () => {
     } as unknown as SessionView);
     await fixture.whenStable();
     expect(query(element, 'header-handover-speed-warn')).toBeNull();
+  });
+
+  it('renders #run-outcome as a compact 28px indicator with title and tooltip status text', async () => {
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const pill = () => query(element, 'outcome') as HTMLElement;
+    const tooltip = () => pill().querySelector('.status-tooltip') as HTMLElement;
+    const mark = () => pill().querySelector('.pill-mark') as HTMLElement;
+
+    expect(pill().tabIndex).toBe(0);
+    expect(getComputedStyle(pill()).inlineSize).toBe('28px');
+    expect(getComputedStyle(pill()).blockSize).toBe('27px');
+    expect(mark().textContent).toBe('○');
+    expect(pill().getAttribute('title')).toBe('まだ実行していません。');
+    expect(tooltip().textContent).toBe('まだ実行していません。');
+
+    status.set({ link: 'online', run: 'running', file: 'sim.yaml', result: null, problem: null });
+    await fixture.whenStable();
+    expect(pill().getAttribute('data-tone')).toBe('active');
+    expect(mark().textContent).toBe('●');
+    expect(pill().getAttribute('title')).toBe('実行中');
+    expect(tooltip().textContent).toBe('実行中');
+
+    status.set({
+      link: 'online',
+      run: 'ended',
+      file: 'sim.yaml',
+      result: { end: 'completed', scenario: null, ok: true, message: 'passed' },
+      problem: null,
+    });
+    await fixture.whenStable();
+    expect(pill().getAttribute('data-tone')).toBe('good');
+    expect(mark().textContent).toBe('✓');
+    expect(pill().getAttribute('title')).toBe('成功');
+    expect(tooltip().textContent).toBe('成功');
+    expect(getComputedStyle(pill()).inlineSize).toBe('28px');
+  });
+});
+
+describe('ControlBar FreeRun toggle and fixed Stop label', () => {
+  it('toggles FreeRun override to strip scenario fields on Start, disables while running, and keeps Stop label fixed', async () => {
+    const freeRunOverride = signal(false);
+    const draftSpeed = signal<number | 'max' | undefined>(undefined);
+    const stopInProgressReason = signal<{ code: string; message: string } | null>(null);
+    const status = signal<FrontStatus>({
+      link: 'online',
+      run: 'none',
+      file: null,
+      result: null,
+      problem: null,
+    });
+    const session = signal<SessionView | null>(null);
+    const startCalls: { intent: Record<string, unknown>; file: string }[] = [];
+    const launchDraft = signal<{
+      file: string | null;
+      intent: Record<string, unknown>;
+      pageBlocked: boolean;
+      onRunPage: boolean;
+    }>({
+      file: 'sim.yaml',
+      intent: {
+        variant: 'fast',
+        disable: ['Logger'],
+        scenario: 'scenarios/a.yaml',
+        case: 'fast',
+        params: { limit: 10 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 500,
+      },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    const ok = { ok: true, reason: null, caution: null };
+    const no = { ok: false, reason: null, caution: null };
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        { provide: ACTION_GUARD, useValue: 0 },
+        { provide: ServerConnection, useValue: { connectionState: signal('open'), session } },
+        {
+          provide: SimulationTime,
+          useValue: {
+            target: signal(null),
+            stepText: signal('100'),
+            simMs: signal(null),
+            speed: signal(null),
+            actualSpeed: signal(null),
+            paused: signal(null),
+            paced: signal(false),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: () => ({
+              start: ok,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+              stop: { ok: false, reason: stopInProgressReason(), caution: null },
+            }),
+          },
+        },
+        {
+          provide: RunCommands,
+          useValue: {
+            status,
+            starting: signal(false),
+            stopping: signal<'stop' | 'force' | null>(null),
+            controls: () => ({
+              start: ok,
+              pause: no,
+              resume: no,
+              step: { ...no, min_ms: 1, max_ms: 60000 },
+              speed: { ...no, min: 0.1, max: 10, fastest: true },
+              stop: { ok: false, reason: stopInProgressReason(), caution: null },
+            }),
+            launchDraft,
+            draftSpeed,
+            setDraftSpeed: (s: number | 'max' | undefined) => draftSpeed.set(s),
+            freeRunOverride,
+            toggleFreeRunOverride: () => freeRunOverride.update((value) => !value),
+            start: (intent: Record<string, unknown>, file: string) => {
+              const effective = freeRunOverride() ? withoutScenarioFields(intent) : intent;
+              startCalls.push({ intent: effective as Record<string, unknown>, file });
+            },
+            stop: () => undefined,
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ControlBar);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const freeRunBtn = element.querySelector('[data-testid="header-freerun"]') as HTMLButtonElement;
+    const stopBtn = element.querySelector('[data-testid="stop"]') as HTMLButtonElement;
+    const startBtn = element.querySelector('[data-testid="start"]') as HTMLButtonElement;
+
+    expect(freeRunBtn).not.toBeNull();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(false);
+    expect(freeRunBtn.getAttribute('title')).toBe(
+      'シナリオ選択中 — クリックでフリーランに切り替え',
+    );
+
+    // Toggle FreeRun ON -> Start sends variant/disable without scenario-only fields
+    freeRunBtn.click();
+    await fixture.whenStable();
+    expect(freeRunOverride()).toBe(true);
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(false);
+    expect(freeRunBtn.getAttribute('title')).toBe('フリーラン上書き中 — クリックでシナリオに戻す');
+    startBtn.click();
+    expect(startCalls[0]).toEqual({
+      file: 'sim.yaml',
+      intent: { variant: 'fast', disable: ['Logger'] },
+    });
+
+    // While running / stopping in FreeRun: stays lit (aria-pressed=true, opacity=0.95) and Stop label stays fixed 停止
+    status.set({ link: 'online', run: 'stopping', file: 'sim.yaml', result: null, problem: null });
+    stopInProgressReason.set({ code: 'already-stopping', message: 'already stopping' });
+    await fixture.whenStable();
+    expect(freeRunBtn.disabled).toBe(true);
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
+    expect(stopBtn.textContent).toContain('停止');
+    expect(stopBtn.textContent).not.toContain('止めています');
+    expect(stopBtn.getAttribute('title')).toBe('止めるよう頼みました。');
+
+    // Active run with scenario reflects scenario mode (aria-pressed=false)
+    session.set({
+      id: 'run-scn',
+      state: 'running',
+      launcher: { running: true },
+      result: null,
+      scenario: { file: 'scenarios/a.yaml' },
+      intent: { scenario: 'scenarios/a.yaml' },
+    } as unknown as SessionView);
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(true);
+    session.set(null);
+
+    // Toggle FreeRun OFF once idle again -> scenario intent is sent intact
+    stopInProgressReason.set(null);
+    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    await fixture.whenStable();
+    expect(freeRunBtn.disabled).toBe(false);
+    freeRunBtn.click();
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    startBtn.click();
+    expect(startCalls[1]).toEqual({
+      file: 'sim.yaml',
+      intent: {
+        variant: 'fast',
+        disable: ['Logger'],
+        scenario: 'scenarios/a.yaml',
+        case: 'fast',
+        params: { limit: 10 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 500,
+      },
+    });
+
+    // When no scenario is selected at all -> effectiveFreeRun=true, disabled=true, and stays glowing (opacity=0.95)
+    launchDraft.set({
+      file: 'sim.yaml',
+      intent: { variant: 'fast', disable: ['Logger'] },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(true);
+    expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
+    expect(freeRunBtn.getAttribute('title')).toBe('フリーラン（シナリオ未選択）');
   });
 });
