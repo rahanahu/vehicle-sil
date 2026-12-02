@@ -24,6 +24,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { buildElements } from './build-elements.mjs';
 import { buildTimelineEsm, bundle as buildTimelineBundle } from '../timeline/build.mjs';
@@ -426,6 +427,10 @@ function elementsReadme() {
   return [match[1]];
 }
 
+function fmtSec(ms) {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 /** Installs the package as a user would (node_modules/@vehicle-sil/gui-client) and uses it. */
 function check(packageDir, checkDir, tsc) {
   rmSync(checkDir, { recursive: true, force: true });
@@ -440,6 +445,7 @@ function check(packageDir, checkDir, tsc) {
     lib: ['ES2022', 'DOM'],
     types: [],
   };
+  const tTsc = performance.now();
   for (const [mode, settings] of [
     ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
     ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
@@ -458,6 +464,8 @@ function check(packageDir, checkDir, tsc) {
       node(tsc, ['-p', config], checkDir, what);
     }
   }
+  const tscMs = performance.now() - tTsc;
+  const tProbe = performance.now();
   const probe =
     `const m = await import('${NAME}');` +
     "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText']) " +
@@ -493,6 +501,8 @@ function check(packageDir, checkDir, tsc) {
   } catch (error) {
     fail(`importing ${NAME} with Node: ${String(error.stderr ?? error).trim()}`);
   }
+  const probeMs = performance.now() - tProbe;
+  return { tscMs, probeMs };
 }
 
 async function main() {
@@ -502,6 +512,7 @@ async function main() {
   rmSync(packageDir, { recursive: true, force: true });
   mkdirSync(packageDir, { recursive: true });
 
+  const tBuild = performance.now();
   const esbuild = fromWeb('esbuild');
   esbuild.buildSync({
     entryPoints: [join(CLIENT, 'src', 'index.ts')],
@@ -576,11 +587,13 @@ async function main() {
   // README.md links to the Japanese edition, so it goes along.
   stageReadme('README.ja.md', packageDir);
   cpSync(join(REPOSITORY, 'LICENSE'), join(packageDir, 'LICENSE'));
+  const buildMs = performance.now() - tBuild;
 
   const checkDir = join(args.out, 'check');
-  check(packageDir, checkDir, tsc);
+  const { tscMs, probeMs } = check(packageDir, checkDir, tsc);
   rmSync(checkDir, { recursive: true, force: true });
 
+  const tPack = performance.now();
   const npm = process.env['npm_execpath'];
   const packArgs = ['pack', '--json', '--pack-destination', args.out];
   let packed;
@@ -618,11 +631,11 @@ async function main() {
   ]) {
     if (!files.includes(needed)) fail(`the package has no ${needed}`);
   }
+  const packMs = performance.now() - tPack;
   const tgz = join(args.out, packed.filename);
   console.log(
     `pack-client: ${relative(process.cwd(), tgz)} (${NAME} ${version}, ${files.length} files; ` +
-      'imported with Node, the example of examples/gui_starter and the timeline element type-checked with ' +
-      'nodenext and bundler)',
+      `Node + nodenext/bundler checked; build ${fmtSec(buildMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)}, pack ${fmtSec(packMs)})`,
   );
 }
 

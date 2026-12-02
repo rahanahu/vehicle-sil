@@ -37,7 +37,7 @@ export const e2eConfig = (mode: E2eMode) => {
     workers:
       mode === 'static'
         ? process.env['CI']
-          ? 2
+          ? 3
           : Math.min(4, Math.max(2, Math.floor(cpus().length / 2)))
         : 1,
     retries: 0,
