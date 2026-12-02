@@ -17,8 +17,17 @@ import { TimelineView } from './timeline-view';
  * トークンはアドレスに入れない: 新しいタブ（rel="opener"）は、この画面のタブの sessionStorage の写しを持ち、
  * ページはそこからトークンを読む（docs/gui.md の「シナリオの実行の時間の軸」）。
  */
-export const timelinePageUrl = (timelineUrl: string, language: string): string =>
-  `timeline/?src=${encodeURIComponent(`/${timelineUrl}`)}&lang=${encodeURIComponent(language)}`;
+export const timelinePageUrl = (
+  timelineUrl: string,
+  language: string,
+  atMs?: number | null,
+): string => {
+  const atPart =
+    atMs !== null && atMs !== undefined && Number.isFinite(atMs) && atMs >= 0
+      ? `&at=${encodeURIComponent(String(atMs))}`
+      : '';
+  return `timeline/?src=${encodeURIComponent(`/${timelineUrl}`)}${atPart}&lang=${encodeURIComponent(language)}`;
+};
 
 /** テンプレート呼び出しフレーム 1 段分の表示テキスト。 */
 export function formatCallFrame(frame: ScenarioCallFrame): string {
@@ -92,8 +101,9 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
       <app-timeline-view
         #timeline
         [timelineUrl]="url"
-        [autoExpand]="s.status === 'failed'"
+        [autoExpand]="s.status === 'failed' || initialCursor() !== null"
         [initialStep]="failedStepIndex()"
+        [initialCursor]="initialCursor()"
       />
     }
     <p class="file">
@@ -360,6 +370,8 @@ export class ScenarioPanel {
   readonly scenario = input.required<ScenarioView>();
   /** 実行が残したタイムラインのパス（なければ null）。 */
   readonly timelineUrl = input<string | null>(null);
+  /** 外部画面（`/can` など）から渡された初期カーソル時刻（仮想時間 ms、なければ null）。 */
+  readonly initialCursor = input<number | null>(null);
   /** シナリオがまだ動いているか（ランチャーが動いていて、結果がまだ）。 */
   readonly running = input(false);
   /** 実行が一時停止中か。 */

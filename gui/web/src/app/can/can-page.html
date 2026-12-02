@@ -61,34 +61,63 @@
       </div>
 
       <div class="row">
+        <input
+          #fileInput
+          type="file"
+          [accept]="'.json,application/json'"
+          hidden
+          data-testid="can-file-input"
+          (change)="onFileSelected($event)"
+        />
         <button
           type="button"
           class="tool-btn"
-          data-testid="can-pause-follow"
-          [attr.aria-pressed]="pausedFollow()"
-          (click)="togglePauseFollow()"
-        >
-          @if (pausedFollow()) {
-            <ng-container i18n>追従を再開</ng-container>
-          } @else {
-            <ng-container i18n>追従を一時停止</ng-container>
-          }
-        </button>
-        <button
-          type="button"
-          class="tool-btn"
-          data-testid="can-clear"
-          [disabled]="
-            displayFrames().length === 0 &&
-            snapshot().frames.length === 0 &&
-            allLatestEntries().length === 0 &&
-            snapshot().latest.length === 0
-          "
-          (click)="clearBuffer()"
+          data-testid="can-open-file"
+          (click)="openFilePicker()"
           i18n
         >
-          表示をクリア
+          記録を開く
         </button>
+        @if (isReplay()) {
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-back-live"
+            (click)="returnToLive()"
+            i18n
+          >
+            ライブへ戻る
+          </button>
+        } @else {
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-pause-follow"
+            [attr.aria-pressed]="pausedFollow()"
+            (click)="togglePauseFollow()"
+          >
+            @if (pausedFollow()) {
+              <ng-container i18n>追従を再開</ng-container>
+            } @else {
+              <ng-container i18n>追従を一時停止</ng-container>
+            }
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="can-clear"
+            [disabled]="
+              displayFrames().length === 0 &&
+              snapshot().frames.length === 0 &&
+              allLatestEntries().length === 0 &&
+              snapshot().latest.length === 0
+            "
+            (click)="clearBuffer()"
+            i18n
+          >
+            表示をクリア
+          </button>
+        }
       </div>
     </div>
   }
@@ -109,12 +138,24 @@
     <span
       class="state-badge"
       data-testid="can-visibility-badge"
-      [attr.data-visibility]="visibility()"
+      [attr.data-visibility]="badgeVisibility()"
     >
       {{ visibilityLabel() }}
     </span>
 
-    @if (summary(); as s) {
+    @if (isReplay()) {
+      @if (replayModel(); as replay) {
+        <span class="sub tabnum meta-item" data-testid="can-total-frames" i18n
+          >総フレーム: <strong>{{ replay.frames.length }}</strong></span
+        >
+        @if (availableBuses().length > 0) {
+          <span class="sub tabnum meta-item" data-testid="can-buses">
+            <ng-container i18n>バス:</ng-container>
+            <code lang="en">{{ availableBuses().join(', ') }}</code>
+          </span>
+        }
+      }
+    } @else if (summary(); as s) {
       <span class="sub tabnum meta-item" data-testid="can-total-frames" i18n
         >総フレーム: <strong>{{ s.total_frames }}</strong></span
       >
@@ -130,95 +171,171 @@
     }
   </section>
 
-  <!-- 接続断・可視性バナー（未接続 / 記録オフ / 待機中 / 終了 を「トラフィックなし」と混同しない） -->
-  @if (server.connectionState() === 'closed') {
-    <p
-      class="row between pad mb2 banner t-err"
-      role="status"
-      data-testid="can-banner-disconnected"
-      i18n
-    >
-      サーバーとの接続が切れています。表示中のフレームは古い可能性があります。
-    </p>
-  } @else if (server.connectionState() === 'connecting') {
-    <p
-      class="row between pad mb2 banner t-sec"
-      role="status"
-      data-testid="can-banner-connecting"
-      i18n
-    >
-      サーバーへ接続しています…
-    </p>
-  } @else {
-    @switch (visibility()) {
-      @case ('unattached') {
-        <p
-          class="row between pad mb2 banner t-sec"
-          role="status"
-          data-testid="can-banner-unattached"
-          i18n
-        >
-          実行が接続されていません。<a routerLink="/">「実行」の画面</a>で「仮想時刻付き CAN
-          フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。
-        </p>
-      }
-      @case ('not-recording') {
+  @if (isReplay()) {
+    @if (replayLoading()) {
+      <p
+        class="row between pad mb2 banner t-sec"
+        role="status"
+        data-testid="can-replay-loading"
+        i18n
+      >
+        タイムラインの CAN 記録を読み込んでいます…
+      </p>
+    } @else if (replayError(); as err) {
+      <p class="row between pad mb2 banner t-err" role="alert" data-testid="can-replay-error">
+        {{ err }}
+      </p>
+    } @else if (replayModel(); as replay) {
+      <div class="row between pad mb2 banner t-sec" role="status" data-testid="can-replay-banner">
+        <div class="row">
+          <strong lang="en" data-testid="can-replay-title">{{ replay.title }}</strong>
+          @if (replay.durationMs !== null) {
+            <span class="sub tabnum" data-testid="can-replay-duration" i18n
+              >記録時間: {{ formatTime(replay.durationMs) }} ms</span
+            >
+          }
+          @if (replay.failureAtMs !== null) {
+            <button
+              type="button"
+              class="tool-btn"
+              data-testid="can-replay-failure-btn"
+              (click)="focusAtFailure()"
+              i18n
+            >
+              失敗時刻: {{ formatTime(replay.failureAtMs) }} ms
+            </button>
+          }
+          @if (focusAtMs() !== null) {
+            <span class="pill focus-badge" data-testid="can-focus-badge" i18n
+              >フォーカス: {{ formatTime(focusAtMs()) }} ms</span
+            >
+          }
+        </div>
+      </div>
+
+      @if (replay.recordingState === 'not-recorded') {
         <p
           class="row between pad mb2 banner t-err"
           role="status"
-          data-testid="can-banner-not-recording"
-          [attr.data-reason]="summary()?.reason"
+          data-testid="can-banner-not-recorded"
+          i18n
         >
-          @switch (notRecordingReasonKind()) {
-            @case ('not-requested') {
-              <ng-container i18n
-                >この実行では CAN 記録が無効です。<a routerLink="/">「実行」の画面</a
-                >で「仮想時刻付き CAN フレームを記録」を有効にして再実行してください。</ng-container
-              >
-            }
-            @case ('no-can-networks') {
-              <ng-container i18n>この構成には CAN ネットワークが定義されていません。</ng-container>
-            }
-            @case ('unsupported') {
-              <ng-container i18n>このランチャーはライブ CAN 記録に対応していません。</ng-container>
-            }
-            @default {
-              <ng-container i18n>この実行では CAN 記録がオフです:</ng-container>
-              @if (summary()?.reason; as reason) {
-                <span lang="en">{{ reason }}</span>
-              }
-            }
-          }
+          このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。
         </p>
-      }
-      @case ('waiting') {
+      } @else if (replay.recordingState === 'empty') {
         <p
           class="row between pad mb2 banner t-sec"
           role="status"
-          data-testid="can-banner-waiting"
+          data-testid="can-banner-empty-recorded"
           i18n
         >
-          CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。
+          CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。
         </p>
       }
-      @case ('ended') {
-        <p
-          class="row between pad mb2 banner t-sec"
-          role="status"
-          data-testid="can-banner-ended"
-          i18n
-        >
-          実行は終了しました。記録されたフレームを表示しています。
+
+      @if (replay.recordingState === 'recorded' || replay.recordingState === 'empty') {
+        <p class="sub mb2" data-testid="can-observation-note" i18n>
+          表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU
+          が受信・処理したことを示すものではありません。
         </p>
       }
     }
-  }
+  } @else {
+    <!-- 接続断・可視性バナー（未接続 / 記録オフ / 待機中 / 終了 を「トラフィックなし」と混同しない） -->
+    @if (server.connectionState() === 'closed') {
+      <p
+        class="row between pad mb2 banner t-err"
+        role="status"
+        data-testid="can-banner-disconnected"
+        i18n
+      >
+        サーバーとの接続が切れています。表示中のフレームは古い可能性があります。
+      </p>
+    } @else if (server.connectionState() === 'connecting') {
+      <p
+        class="row between pad mb2 banner t-sec"
+        role="status"
+        data-testid="can-banner-connecting"
+        i18n
+      >
+        サーバーへ接続しています…
+      </p>
+    } @else {
+      @switch (visibility()) {
+        @case ('unattached') {
+          <p
+            class="row between pad mb2 banner t-sec"
+            role="status"
+            data-testid="can-banner-unattached"
+            i18n
+          >
+            実行が接続されていません。<a routerLink="/">「実行」の画面</a>で「仮想時刻付き CAN
+            フレームを記録」を有効にして実行を始めると、ここにライブ CAN トレースが表示されます。
+          </p>
+        }
+        @case ('not-recording') {
+          <p
+            class="row between pad mb2 banner t-err"
+            role="status"
+            data-testid="can-banner-not-recording"
+            [attr.data-reason]="summary()?.reason"
+          >
+            @switch (notRecordingReasonKind()) {
+              @case ('not-requested') {
+                <ng-container i18n
+                  >この実行では CAN 記録が無効です。<a routerLink="/">「実行」の画面</a
+                  >で「仮想時刻付き CAN
+                  フレームを記録」を有効にして再実行してください。</ng-container
+                >
+              }
+              @case ('no-can-networks') {
+                <ng-container i18n
+                  >この構成には CAN ネットワークが定義されていません。</ng-container
+                >
+              }
+              @case ('unsupported') {
+                <ng-container i18n
+                  >このランチャーはライブ CAN 記録に対応していません。</ng-container
+                >
+              }
+              @default {
+                <ng-container i18n>この実行では CAN 記録がオフです:</ng-container>
+                @if (summary()?.reason; as reason) {
+                  <span lang="en">{{ reason }}</span>
+                }
+              }
+            }
+          </p>
+        }
+        @case ('waiting') {
+          <p
+            class="row between pad mb2 banner t-sec"
+            role="status"
+            data-testid="can-banner-waiting"
+            i18n
+          >
+            CAN 記録を開始しました。仮想バス上のフレームが届くのを待っています。
+          </p>
+        }
+        @case ('ended') {
+          <p
+            class="row between pad mb2 banner t-sec"
+            role="status"
+            data-testid="can-banner-ended"
+            i18n
+          >
+            実行は終了しました。記録されたフレームを表示しています。
+          </p>
+        }
+      }
+    }
 
-  @if (visibility() === 'waiting' || visibility() === 'recording' || visibility() === 'ended') {
-    <p class="sub mb2" data-testid="can-observation-note" i18n>
-      表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU
-      が受信・処理したことを示すものではありません。
-    </p>
+    @if (visibility() === 'waiting' || visibility() === 'recording' || visibility() === 'ended') {
+      <p class="sub mb2" data-testid="can-observation-note" i18n>
+        表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU
+        が受信・処理したことを示すものではありません。
+      </p>
+    }
   }
 
   <!-- 追従一時停止バナー -->
@@ -265,12 +382,12 @@
     </div>
   }
 
-  @if (snapshot().clientEvicted > 0) {
+  @if (!isReplay() && snapshot().clientEvicted > 0) {
     <p class="sub mb2" data-testid="can-client-evicted" i18n>
       表示バッファ上限のため、古いフレーム {{ snapshot().clientEvicted }} 件を押し出しました。
     </p>
   }
-  @if (snapshot().latestOverflow > 0) {
+  @if (!isReplay() && snapshot().latestOverflow > 0) {
     <p class="sub mb2" data-testid="can-latest-overflow" i18n>
       ユニーク CAN ID 上限のため、新規 {{ snapshot().latestOverflow }} 件の ID
       を追加せず維持しています。
@@ -562,6 +679,8 @@
                     tabindex="0"
                     data-testid="can-row"
                     [attr.data-seq]="frame.seq"
+                    [attr.data-focus-nearest]="isFocusNearest(frame) ? 'true' : null"
+                    [class.focus-nearest]="isFocusNearest(frame)"
                     [class.selected]="selectedFrame()?.seq === frame.seq"
                     [attr.aria-selected]="selectedFrame()?.seq === frame.seq"
                     (click)="selectFrame(frame)"
@@ -608,6 +727,8 @@
                       tabindex="0"
                       data-testid="can-row"
                       [attr.data-seq]="frame.seq"
+                      [attr.data-focus-nearest]="isFocusNearest(frame) ? 'true' : null"
+                      [class.focus-nearest]="isFocusNearest(frame)"
                       [class.selected]="selectedFrame()?.seq === frame.seq"
                       [attr.aria-selected]="selectedFrame()?.seq === frame.seq"
                       (click)="selectFrame(frame)"
@@ -995,6 +1116,36 @@
                   </dd>
                 </div>
               </dl>
+            </div>
+          }
+          @if (frame.atMs !== null && inspectorTimelineUrl()) {
+            <div class="row insp-sec" data-testid="inspector-timeline-actions">
+              @if (canOpenInRunTimeline()) {
+                <button
+                  type="button"
+                  class="tool-btn"
+                  data-testid="can-open-timeline-at"
+                  (click)="openTimelineAt(frame.atMs)"
+                  i18n
+                >
+                  この時刻の Timeline を開く
+                </button>
+              }
+              @if (standaloneTimelineHref(); as href) {
+                <a
+                  class="tool-btn"
+                  [href]="href"
+                  target="_blank"
+                  rel="opener"
+                  data-testid="can-open-timeline-tab"
+                >
+                  @if (canOpenInRunTimeline()) {
+                    <ng-container i18n>別タブで Timeline を開く</ng-container>
+                  } @else {
+                    <ng-container i18n>この時刻の Timeline を開く</ng-container>
+                  }
+                </a>
+              }
             </div>
           }
         </mat-card-content>

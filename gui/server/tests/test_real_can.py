@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from conftest import Client, gui_server, is_ended, run_async, scaled
+from conftest import REPOSITORY, Client, gui_server, is_ended, run_async, scaled
 from real_configs import dual_bus_peer_executable, examples_dir, executables, usable, write
 
 LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
@@ -218,3 +221,86 @@ def test_real_dual_bus_standard_silkit_peer_same_id(tmp_path: Path) -> None:
 
     with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
         run_async(talk, gui)
+
+
+def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -> None:
+    """Acceptance 2: failing scenario records CAN around failure at 50 ms and extracts cleanly via CLI."""
+    assert LAUNCHER is not None and EXAMPLES is not None
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+    saved_timeline = tmp_path / "fail.timeline.json"
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        st, body = await c.post(
+            "api/run",
+            {
+                "file": "simulation.yaml",
+                "scenario": "scenarios/fails.yaml",
+                "speed": "max",
+                "record_can": True,
+                "record_after_fail_ms": 50,
+            },
+        )
+        assert st == 200, body
+        run_id = body["run_id"]
+
+        await ws.until(
+            lambda m: is_ended(m) and m["session"].get("id") == run_id and bool(m["session"].get("timeline_url")),
+            timeout=RUN_TIMEOUT_S,
+        )
+        await ws.close()
+
+        st_tl, timeline_doc = await c.get(f"api/timeline/{run_id}")
+        assert st_tl == 200, timeline_doc
+        saved_timeline.write_text(json.dumps(timeline_doc), encoding="utf-8")
+
+        failed_steps = [s for s in timeline_doc["steps"] if s.get("status") == "failed"]
+        assert len(failed_steps) == 1
+        assert failed_steps[0]["at_ms"] == 50
+
+        frames = timeline_doc.get("can_frames")
+        assert isinstance(frames, list) and len(frames) >= 3
+        assert timeline_doc.get("limits", {}).get("can_dropped") == []
+        j1939_times = [f["at_ms"] for f in frames if f.get("network") == "J1939_CAN"]
+        assert any(t < 50 for t in j1939_times), f"expected pre-failure frames, got {j1939_times}"
+        assert any(t >= 50 for t in j1939_times), f"expected at/post-failure frames, got {j1939_times}"
+
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        run_async(talk, gui)
+
+    env = dict(os.environ)
+    py_dir = str(REPOSITORY / "python")
+    env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else py_dir
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-m",
+            "vehicle_sil_control",
+            "timeline",
+            "can",
+            str(saved_timeline),
+            "--network",
+            "J1939_CAN",
+            "--pgn",
+            "0xFF10",
+            "--from-ms",
+            "0",
+            "--to-ms",
+            "100",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    extracted = json.loads(proc.stdout)
+    assert extracted["total"] >= 2
+    assert len(extracted["items"]) >= 2
+    for fr in extracted["items"]:
+        assert fr["network"] == "J1939_CAN"
+        assert 0.0 <= fr["at_ms"] <= 100.0
+        assert fr["j1939"]["pgn"] == 0xFF10

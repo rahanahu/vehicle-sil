@@ -149,3 +149,70 @@ test('Acceptance 1: dual-bus standard SIL Kit peer shows bus-specific byte chang
     });
   }
 });
+
+test('Acceptance 2: failing scenario opens CAN replay focused at 50 ms failure with before/at/after frames and jumps back to pinned Run Timeline', async ({
+  page,
+}) => {
+  await choose(page, 'simulation.yaml');
+  await page.getByRole('combobox', { name: 'シナリオ' }).click();
+  await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
+  await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');
+  await page.getByTestId('record-after-fail-ms').fill('50');
+  await page.getByTestId('record-can').getByRole('checkbox').check();
+
+  const runId = await start(page);
+  const card = page.getByTestId('scenario-card');
+  await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(card.getByTestId('timeline-failure-strip')).toContainText('50 ms', {
+    timeout: RUN_TIMEOUT,
+  });
+  await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({ timeout: RUN_TIMEOUT });
+
+  // Jump from failure strip to /can replay focused at 50 ms
+  await card.getByTestId('timeline-open-can-failure').click();
+  await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=50$`));
+  await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('can-focus-badge')).toContainText('50.000');
+
+  // Verify ECU CAN frames on J1939_CAN exist before (< 50 ms) and at/after (>= 50 ms) failure
+  const traceRows = page.getByTestId('can-row');
+  await expect
+    .poll(async () => await traceRows.count(), { timeout: RUN_TIMEOUT })
+    .toBeGreaterThanOrEqual(3);
+  const timestamps = await traceRows.evaluateAll((els) =>
+    els.map((tr) => Number(tr.querySelector('td')?.textContent?.trim() ?? 'NaN')),
+  );
+  expect(timestamps.some((t) => t < 50)).toBe(true);
+  expect(timestamps.some((t) => t >= 50)).toBe(true);
+  await expect(page.getByTestId('can-buses')).toContainText('J1939_CAN');
+
+  // Nearest focus highlight and auto-opened Inspector
+  const nearestRows = page.locator('[data-testid="can-row"][data-focus-nearest="true"]');
+  await expect(nearestRows.first()).toBeVisible();
+  await expect(page.getByTestId('can-inspector')).toBeVisible();
+
+  const shotsDir = process.env['VEHICLE_SIL_GUI_SHOTS'];
+  if (shotsDir) {
+    mkdirSync(shotsDir, { recursive: true });
+    await page.screenshot({
+      path: join(shotsDir, 'acceptance2-failure-can-replay.png'),
+      fullPage: true,
+    });
+  }
+
+  // Select a frame at a timestamp distinct from 50 ms (e.g. 100 ms post-failure) and jump back to Run Timeline
+  const chosenIndex = timestamps.findIndex((t) => t > 50);
+  const idx = chosenIndex >= 0 ? chosenIndex : timestamps.length - 1;
+  const chosenMs = timestamps[idx];
+  await traceRows.nth(idx).click();
+  await expect(page.getByTestId('inspector-time')).toHaveText(chosenMs.toFixed(3));
+  await page.getByTestId('can-open-timeline-at').click();
+
+  await expect(page).toHaveURL(new RegExp(`/\\?at=${chosenMs}$`));
+  await expect(page.getByTestId('scenario-card').getByTestId('timeline-readout')).toContainText(
+    `カーソル: ${chosenMs.toFixed(1)} ms`,
+    { timeout: RUN_TIMEOUT },
+  );
+});

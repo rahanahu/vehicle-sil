@@ -82,6 +82,14 @@
       "source": " J1939 ",
       "target": "J1939"
     },
+    "7705066664329599907": {
+      "source": " 記録を開く ",
+      "target": " Open recording "
+    },
+    "1237130941256030675": {
+      "source": " ライブへ戻る ",
+      "target": " Back to live "
+    },
     "6421301387031701512": {
       "source": "追従を再開",
       "target": "Resume follow"
@@ -102,13 +110,41 @@
       "source": "総フレーム: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}",
       "target": "Total frames: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}"
     },
+    "6840559649502106380": {
+      "source": "バス:",
+      "target": "Buses:"
+    },
     "5333796137820838978": {
       "source": "保持中: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}",
       "target": "Buffered: {$START_TAG_STRONG}{$INTERPOLATION}{$CLOSE_TAG_STRONG}"
     },
-    "6840559649502106380": {
-      "source": "バス:",
-      "target": "Buses:"
+    "3316315145716312767": {
+      "source": " タイムラインの CAN 記録を読み込んでいます… ",
+      "target": " Loading CAN recording from timeline… "
+    },
+    "4087682534117243074": {
+      "source": "記録時間: {$INTERPOLATION} ms",
+      "target": "Duration: {$INTERPOLATION} ms"
+    },
+    "5268342088803803570": {
+      "source": " 失敗時刻: {$INTERPOLATION} ms ",
+      "target": " Failure: {$INTERPOLATION} ms "
+    },
+    "5122294374830368773": {
+      "source": "フォーカス: {$INTERPOLATION} ms",
+      "target": "Focus: {$INTERPOLATION} ms"
+    },
+    "179202585638307441": {
+      "source": " このタイムラインには CAN フレームが記録されていません（CAN 記録オフで実行されました）。 ",
+      "target": " No CAN frames were recorded in this timeline (CAN recording was off for this run). "
+    },
+    "2739200716869913821": {
+      "source": " CAN 記録は有効でしたが、記録された CAN フレームは 0 件です。 ",
+      "target": " CAN recording was enabled, but 0 CAN frames were recorded. "
+    },
+    "5552030229163557295": {
+      "source": " 表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU が受信・処理したことを示すものではありません。 ",
+      "target": " Displayed frames are passive observations on the virtual CAN bus and do not confirm reception or processing by a specific ECU. "
     },
     "2273894035185406870": {
       "source": " サーバーとの接続が切れています。表示中のフレームは古い可能性があります。 ",
@@ -145,10 +181,6 @@
     "2944791794095733912": {
       "source": " 実行は終了しました。記録されたフレームを表示しています。 ",
       "target": " The run ended. Showing the recorded frames. "
-    },
-    "5552030229163557295": {
-      "source": " 表示しているフレームは仮想 CAN バス上の受動的な観測記録であり、特定の ECU が受信・処理したことを示すものではありません。 ",
-      "target": " Displayed frames are passive observations on the virtual CAN bus and do not confirm reception or processing by a specific ECU. "
     },
     "7191993769079233810": {
       "source": "追従を一時停止中（+{$INTERPOLATION} 件の新着）— シミュレーションと記録は継続しています。",
@@ -418,6 +450,62 @@
       "source": "—（PDU2 グループ拡張）",
       "target": "— (PDU2 group extension)"
     },
+    "5057221955854540041": {
+      "source": " この時刻の Timeline を開く ",
+      "target": " Open Timeline at this time "
+    },
+    "1096940625350100367": {
+      "source": "別タブで Timeline を開く",
+      "target": "Open Timeline in new tab"
+    },
+    "3555963037137248552": {
+      "source": "この時刻の Timeline を開く",
+      "target": "Open Timeline at this time"
+    },
+    "1421302112652391662": {
+      "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
+      "target": "Invalid timeline URL. Only same-origin api/timeline/<run_id> paths are allowed."
+    },
+    "4229978855844497438": {
+      "source": "認証トークンが必要です。GUI サーバーが示した URL から開き直してください。",
+      "target": "Authentication token required. Open this screen from the URL printed by the GUI server."
+    },
+    "8590926706216447898": {
+      "source": "指定されたタイムラインが見つかりませんでした（HTTP 404）。",
+      "target": "The requested timeline was not found (HTTP 404)."
+    },
+    "8532811863940744631": {
+      "source": "タイムラインの取得に失敗しました（HTTP {$status}）。",
+      "target": "Failed to fetch the timeline (HTTP {$status})."
+    },
+    "2376967149006407419": {
+      "source": "タイムラインファイルを読み込めませんでした。",
+      "target": "Could not read the timeline file."
+    },
+    "770781286811708734": {
+      "source": "JSON として読み込めませんでした。壊れたファイルまたは JSON 形式ではありません。",
+      "target": "Could not parse JSON. The file is corrupted or not valid JSON."
+    },
+    "8340635036292499247": {
+      "source": "vehicle-sil のタイムラインファイル（.timeline.json）ではありません。",
+      "target": "This file is not a vehicle-sil timeline (.timeline.json)."
+    },
+    "6698323658110096561": {
+      "source": "未対応のタイムライン形式（バージョン {$version}）です。形式 2 のみ開けます。",
+      "target": "Unsupported timeline format (version {$version}). Only format 2 is supported."
+    },
+    "3736179730542200223": {
+      "source": "タイムラインファイルの構造が不正です（{$field}）。",
+      "target": "Invalid timeline file structure ({$field})."
+    },
+    "4739631797019767543": {
+      "source": "記録上限超過",
+      "target": "Recording limit exceeded"
+    },
+    "5572276503272732392": {
+      "source": "時刻なし除外",
+      "target": "Untimed excluded"
+    },
     "6485660565677151248": {
       "source": "キュー超過",
       "target": "Queue overflow"
@@ -426,10 +514,6 @@
       "source": "ストリーム欠落",
       "target": "Stream dropped"
     },
-    "5572276503272732392": {
-      "source": "時刻なし除外",
-      "target": "Untimed excluded"
-    },
     "99539236353065190": {
       "source": "サーバーバッファ上限",
       "target": "Server buffer limit"
@@ -437,6 +521,18 @@
     "212377017413824786": {
       "source": "クライアント遅延スキップ",
       "target": "Client slow-consumer skipped"
+    },
+    "3672070838000242601": {
+      "source": "読み込み中",
+      "target": "Loading"
+    },
+    "467372745978955851": {
+      "source": "読み込みエラー",
+      "target": "Load error"
+    },
+    "1303345691963509297": {
+      "source": "リプレイ",
+      "target": "Replay"
     },
     "871108098716324405": {
       "source": "未接続",
@@ -2150,6 +2246,14 @@
       "source": " ピン解除 ",
       "target": " Unpin "
     },
+    "7560142084678256068": {
+      "source": "この時刻の CAN を開く",
+      "target": "Open CAN at this time"
+    },
+    "8793089334101284006": {
+      "source": "CAN 記録を開く",
+      "target": "Open CAN recording"
+    },
     "8617440007788573274": {
       "source": " JSON をダウンロード ",
       "target": " Download JSON "
@@ -2157,6 +2261,10 @@
     "5154664877024693468": {
       "source": " 失敗時刻へ移動 ",
       "target": " Jump to failure "
+    },
+    "6880719229182357053": {
+      "source": " 失敗時刻の CAN を開く ",
+      "target": " Open CAN at failure "
     },
     "6681208731780724550": {
       "source": "失敗前:",
