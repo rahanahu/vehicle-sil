@@ -398,127 +398,178 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
 test('supports post-run Replay from /api/timeline and local .timeline.json, Acceptance 3 J1939 Dest without DBC, and bidirectional Timeline <-> /can roundtrip', async ({
   page,
 }) => {
-  // 1. Run failing scenario with record_can enabled -> bidirectional Timeline -> /can -> Timeline roundtrip
-  await choose(page, 'simulation.yaml');
-  await page.getByRole('combobox', { name: 'シナリオ' }).click();
-  await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
-  await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');
-  await page.getByTestId('record-can').getByRole('checkbox').check();
-  const runId = await start(page);
-
-  const card = page.getByTestId('scenario-card');
-  await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
-    timeout: RUN_TIMEOUT,
+  const freshServer = await launchGuiServer({
+    launcher: REPLAY_LAUNCHER,
+    root: CONFIGS,
+    env: { REPLAY_TICK_MS: '20' },
+    port: 0,
   });
-  await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({ timeout: RUN_TIMEOUT });
-  await expect(card.getByTestId('timeline-open-can')).toBeVisible();
-
-  // Click failure CAN jump -> navigates to /can?timeline=api/timeline/<runId>&at=<failMs>
-  await card.getByTestId('timeline-open-can-failure').click();
-  await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=`));
-  await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
-  await expect(page.getByTestId('can-focus-badge')).toBeVisible();
-  await expect(page.getByTestId('can-row').first()).toBeVisible();
-  await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(1);
-  await expect(page.getByTestId('can-inspector')).toBeVisible();
-
-  // Select frame at 20 ms (2nd row in stub scenario timeline) and jump back to Run Timeline
-  await page.getByTestId('can-row').nth(1).click();
-  await expect(page.getByTestId('inspector-time')).toHaveText('20.000');
-  await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
-    'href',
-    new RegExp(`^timeline/\\?src=%2Fapi%2Ftimeline%2F${runId}&at=20&lang=ja$`),
-  );
-  await page.getByTestId('can-open-timeline-at').click();
-  await expect(page).toHaveURL(/\/\?at=20$/);
-  await expect(page.getByTestId('scenario-card').getByTestId('timeline-readout')).toContainText(
-    'カーソル: 20.0 ms',
-    { timeout: RUN_TIMEOUT },
-  );
-
-  // Return to /can from nav-controls "この時刻の CAN を開く" -> focuses 20 ms
-  await expect(page.getByTestId('timeline-open-can')).toContainText('この時刻の CAN を開く');
-  await page.getByTestId('timeline-open-can').click();
-  await expect(page).toHaveURL(/\/can\?timeline=.*&at=20$/);
-  await expect(page.getByTestId('can-focus-badge')).toContainText('20.000');
-
-  // 2. Reject external/traversal ?timeline= with explicit error banner
-  await page.goto(`/can?timeline=${encodeURIComponent('https://evil.example/api/timeline/1')}`);
-  await expect(page.getByTestId('can-replay-error')).toBeVisible();
-  await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
-
-  // 3. Acceptance 3: Load local .timeline.json with same-PGN Specific 0x21 / 0x33 vs Global 0xFF vs PDU2 — without DBC
-  const acceptance3Timeline = {
-    vehicle_sil_timeline: 2,
-    file: 'simulation.yaml',
-    recorded_to_ms: 100,
-    scenario: { file: 'scenarios/j1939.yaml', name: 'J1939 Acceptance 3', status: 'passed' },
-    variables: [],
-    steps: [],
-    series: [],
-    can_frames: [
-      { at_ms: 0, network: 'J1939_CAN', id: 0x123, extended: false, dlc: 2, data: '0102' },
-      { at_ms: 10, network: 'J1939_CAN', id: 0x18ef2100, extended: true, dlc: 4, data: 'AA112233' },
-      { at_ms: 20, network: 'J1939_CAN', id: 0x18ef3300, extended: true, dlc: 4, data: 'BB445566' },
-      { at_ms: 30, network: 'J1939_CAN', id: 0x18efff00, extended: true, dlc: 4, data: 'CC778899' },
-      {
-        at_ms: 40,
-        network: 'J1939_CAN',
-        id: 0x0cf00400,
-        extended: true,
-        dlc: 8,
-        data: '0000001027000000',
-      },
-      { at_ms: 50, network: 'J1939_CAN', id: 0x18ef2100, extended: true, dlc: 4, data: 'AA992233' },
-    ],
-    limits: { dropped: [], can_dropped: [] },
+  const base = new URL('/', freshServer.url).href;
+  const headers = {
+    Authorization: `Bearer ${freshServer.token}`,
+    Origin: new URL(base).origin,
   };
-  await page.getByTestId('can-file-input').setInputFiles({
-    name: 'acceptance3.timeline.json',
-    mimeType: 'application/json',
-    buffer: Buffer.from(JSON.stringify(acceptance3Timeline)),
-  });
-  await expect(page.getByTestId('can-replay-banner')).toContainText('J1939 Acceptance 3');
-  await expect(page.getByTestId('can-row')).toHaveCount(6);
+  try {
+    // 1. Run failing scenario with record_can enabled -> bidirectional Timeline -> /can -> Timeline roundtrip
+    await page.goto(`${base}#token=${freshServer.token}`);
+    await expect(page.getByRole('heading', { level: 1, name: '実行' })).toBeVisible();
+    const runRes = await page.request.post(new URL('api/run', base).href, {
+      headers,
+      data: { file: 'simulation.yaml', scenario: 'scenarios/fails.yaml', record_can: true },
+    });
+    expect(runRes.status(), await runRes.text()).toBe(200);
+    const { run_id: runId } = (await runRes.json()) as { run_id: string };
 
-  // Switch to explicit J1939 mode
-  await page.getByTestId('mode-j1939').click();
-  await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
-  await expect(page.getByTestId('can-row')).toHaveCount(5);
+    const card = page.getByTestId('scenario-card');
+    await expect(card.getByTestId('scenario-outcome')).toHaveText(/シナリオは失敗しました/, {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(card.getByTestId('timeline-open-can-failure')).toBeVisible({
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(card.getByTestId('timeline-open-can')).toBeVisible();
 
-  // Verify exact Dest rendering: 0x21, 0x33, 0xFF (never "(Global)"), and — (PDU2)
-  await expect(page.getByTestId('can-row').nth(0).locator('[data-da-kind="specific"]')).toHaveText(
-    '0x21',
-  );
-  await expect(page.getByTestId('can-row').nth(1).locator('[data-da-kind="specific"]')).toHaveText(
-    '0x33',
-  );
-  await expect(page.getByTestId('can-row').nth(2).locator('[data-da-kind="global"]')).toHaveText(
-    '0xFF',
-  );
-  await expect(page.getByTestId('can-row').nth(3).locator('[data-da-kind="none"]')).toHaveText('—');
+    // Click failure CAN jump -> navigates to /can?timeline=api/timeline/<runId>&at=<failMs>
+    await card.getByTestId('timeline-open-can-failure').click();
+    await expect(page).toHaveURL(new RegExp(`/can\\?timeline=.*${runId}.*&at=`));
+    await expect(page.getByTestId('can-replay-banner')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('can-focus-badge')).toBeVisible();
+    await expect(page.getByTestId('can-row').first()).toBeVisible();
+    await expect(page.locator('[data-testid="can-row"][data-focus-nearest="true"]')).toHaveCount(1);
+    await expect(page.getByTestId('can-inspector')).toBeVisible();
 
-  // Same PGN 0xEF00: Global (0xFF) excludes PDU2 and Specific
-  await page.getByTestId('filter-j1939-pgn').fill('0xEF00');
-  await page.getByTestId('filter-j1939-dest-mode').selectOption('global');
-  await expect(page.getByTestId('can-row')).toHaveCount(1);
-  await expect(page.getByTestId('can-row').first()).toContainText('0x18EFFF00');
+    // Select frame at 20 ms (2nd row in stub scenario timeline) and jump back to Run Timeline
+    await page.getByTestId('can-row').nth(1).click();
+    await expect(page.getByTestId('inspector-time')).toHaveText('20.000');
+    await expect(page.getByTestId('can-open-timeline-tab')).toHaveAttribute(
+      'href',
+      new RegExp(`^timeline/\\?src=%2Fapi%2Ftimeline%2F${runId}&at=20&lang=ja$`),
+    );
+    await page.getByTestId('can-open-timeline-at').click();
+    await expect(page).toHaveURL(/\/\?at=20$/);
+    await expect(page.getByTestId('scenario-card').getByTestId('timeline-readout')).toContainText(
+      'カーソル: 20.0 ms',
+      { timeout: RUN_TIMEOUT },
+    );
 
-  // Same PGN 0xEF00: Specific 0x33 matches only 0x18EF3300
-  await page.getByTestId('filter-j1939-dest-mode').selectOption('specific');
-  await page.getByTestId('filter-j1939-dest-addr').fill('0x33');
-  await expect(page.getByTestId('can-row')).toHaveCount(1);
-  await expect(page.getByTestId('can-row').first()).toContainText('0x18EF3300');
+    // Return to /can from nav-controls "この時刻の CAN を開く" -> focuses 20 ms
+    await expect(page.getByTestId('timeline-open-can')).toContainText('この時刻の CAN を開く');
+    await page.getByTestId('timeline-open-can').click();
+    await expect(page).toHaveURL(/\/can\?timeline=.*&at=20$/);
+    await expect(page.getByTestId('can-focus-badge')).toContainText('20.000');
 
-  // Clear filters and verify Latest Values in replay keeps 0x21/0x33/0xFF/PDU2 in separate fixed rows
-  await page.getByTestId('clear-filters').click();
-  await page.getByTestId('view-latest').click();
-  await expect(page.getByTestId('can-latest-row')).toHaveCount(4);
+    // 2. Reject external/traversal ?timeline= with explicit error banner
+    await page.goto(
+      `${base}can?timeline=${encodeURIComponent('https://evil.example/api/timeline/1')}`,
+    );
+    await expect(page.getByTestId('can-replay-error')).toBeVisible();
+    await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
 
-  // Return to live mode cleanly
-  await page.getByTestId('can-back-live').click();
-  await expect(page).toHaveURL(/\/can$/);
-  await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
+    // 3. Acceptance 3: Load local .timeline.json with same-PGN Specific 0x21 / 0x33 vs Global 0xFF vs PDU2 — without DBC
+    const acceptance3Timeline = {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 100,
+      scenario: { file: 'scenarios/j1939.yaml', name: 'J1939 Acceptance 3', status: 'passed' },
+      variables: [],
+      steps: [],
+      series: [],
+      can_frames: [
+        { at_ms: 0, network: 'J1939_CAN', id: 0x123, extended: false, dlc: 2, data: '0102' },
+        {
+          at_ms: 10,
+          network: 'J1939_CAN',
+          id: 0x18ef2100,
+          extended: true,
+          dlc: 4,
+          data: 'AA112233',
+        },
+        {
+          at_ms: 20,
+          network: 'J1939_CAN',
+          id: 0x18ef3300,
+          extended: true,
+          dlc: 4,
+          data: 'BB445566',
+        },
+        {
+          at_ms: 30,
+          network: 'J1939_CAN',
+          id: 0x18efff00,
+          extended: true,
+          dlc: 4,
+          data: 'CC778899',
+        },
+        {
+          at_ms: 40,
+          network: 'J1939_CAN',
+          id: 0x0cf00400,
+          extended: true,
+          dlc: 8,
+          data: '0000001027000000',
+        },
+        {
+          at_ms: 50,
+          network: 'J1939_CAN',
+          id: 0x18ef2100,
+          extended: true,
+          dlc: 4,
+          data: 'AA992233',
+        },
+      ],
+      limits: { dropped: [], can_dropped: [] },
+    };
+    await page.getByTestId('can-file-input').setInputFiles({
+      name: 'acceptance3.timeline.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(acceptance3Timeline)),
+    });
+    await expect(page.getByTestId('can-replay-banner')).toContainText('J1939 Acceptance 3');
+    await expect(page.getByTestId('can-row')).toHaveCount(6);
+
+    // Switch to explicit J1939 mode
+    await page.getByTestId('mode-j1939').click();
+    await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
+    await expect(page.getByTestId('can-row')).toHaveCount(5);
+
+    // Verify exact Dest rendering: 0x21, 0x33, 0xFF (never "(Global)"), and — (PDU2)
+    await expect(
+      page.getByTestId('can-row').nth(0).locator('[data-da-kind="specific"]'),
+    ).toHaveText('0x21');
+    await expect(
+      page.getByTestId('can-row').nth(1).locator('[data-da-kind="specific"]'),
+    ).toHaveText('0x33');
+    await expect(page.getByTestId('can-row').nth(2).locator('[data-da-kind="global"]')).toHaveText(
+      '0xFF',
+    );
+    await expect(page.getByTestId('can-row').nth(3).locator('[data-da-kind="none"]')).toHaveText(
+      '—',
+    );
+
+    // Same PGN 0xEF00: Global (0xFF) excludes PDU2 and Specific
+    await page.getByTestId('filter-j1939-pgn').fill('0xEF00');
+    await page.getByTestId('filter-j1939-dest-mode').selectOption('global');
+    await expect(page.getByTestId('can-row')).toHaveCount(1);
+    await expect(page.getByTestId('can-row').first()).toContainText('0x18EFFF00');
+
+    // Same PGN 0xEF00: Specific 0x33 matches only 0x18EF3300
+    await page.getByTestId('filter-j1939-dest-mode').selectOption('specific');
+    await page.getByTestId('filter-j1939-dest-addr').fill('0x33');
+    await expect(page.getByTestId('can-row')).toHaveCount(1);
+    await expect(page.getByTestId('can-row').first()).toContainText('0x18EF3300');
+
+    // Clear filters and verify Latest Values in replay keeps 0x21/0x33/0xFF/PDU2 in separate fixed rows
+    await page.getByTestId('clear-filters').click();
+    await page.getByTestId('view-latest').click();
+    await expect(page.getByTestId('can-latest-row')).toHaveCount(4);
+
+    // Return to live mode cleanly
+    await page.getByTestId('can-back-live').click();
+    await expect(page).toHaveURL(/\/can$/);
+    await expect(page.getByTestId('can-replay-banner')).toHaveCount(0);
+  } finally {
+    await freshServer.stop();
+  }
 });
 
 test.describe('in English', () => {
