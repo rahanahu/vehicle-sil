@@ -19,6 +19,7 @@ Standard library only; also used by the e2e of gui/web (e2e-real/).
   example.yaml             the same as forever.yaml, with the ecu_main example's dashboard file
                            (example.dashboard.yaml, from examples/ecu_main/simulation.dashboard.yaml) and its
                            panel (panels/rpm-bar.js)
+  dual_bus_can.yaml        unmodified standard SIL Kit dual-bus participant (when built next to launcher)
 """
 
 from __future__ import annotations

@@ -633,4 +633,80 @@ describe('ClientCan / CanFeed', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps per-ID latest entries, counts, intervals, and insertion order intact across >10,000-frame ring eviction', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed({
+      send: () => true,
+      onBatch: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+    });
+    emit([makeHelloPayload('inst-1', makeSessionPayload('run-rollover', makeCanSummary()))]);
+    const nets = ['CAN_A', 'CAN_B'];
+    const drops = { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} };
+
+    // 1. Stopped ID (CAN_B 0x201, 3 frames at 0..100ms) + slow periodic ID (CAN_B 0x202 at t=100ms)
+    const batch1: [number, number | null, number, number, number, number, string][] = [
+      [1, 0, 1, 0x201, 0, 4, 'aabbcc00'],
+      [2, 50, 1, 0x201, 0, 4, 'aabbcc01'],
+      [3, 100, 1, 0x201, 0, 4, 'aabbcc02'],
+      [4, 100, 1, 0x202, 0, 2, '0100'],
+    ];
+    // Fill up to seq 9999 with alternating CAN_A 0x200 / CAN_B 0x200, plus second slow frame at seq 9000
+    for (let seq = 5; seq <= 10_500; seq++) {
+      if (seq === 9000) {
+        batch1.push([seq, 9000, 1, 0x202, 0, 2, '01ff']);
+      } else {
+        const netIdx = seq % 2 === 0 ? 0 : 1;
+        batch1.push([seq, seq, netIdx, 0x200, 0, 4, '10203040']);
+      }
+    }
+
+    for (let i = 0; i < batch1.length; i += 1000) {
+      const slice = batch1.slice(i, i + 1000);
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-rollover',
+          networks: nets,
+          frames: slice,
+          dropped: drops,
+          client_dropped: 0,
+          latest_seq: slice[slice.length - 1][0],
+          has_more: i + 1000 < batch1.length,
+        },
+      ]);
+    }
+
+    const snap = feed.state();
+    expect(snap.frames).toHaveLength(MAX_CLIENT_CAN_FRAMES);
+    expect(snap.clientEvicted).toBe(500);
+    expect(snap.maxAtMs).toBe(10_500);
+    expect(snap.latestOverflow).toBe(0);
+    expect(snap.latest.map((e) => `${e.latestFrame.network}:${e.latestFrame.idHex}`)).toEqual([
+      'CAN_B:0x201',
+      'CAN_B:0x202',
+      'CAN_B:0x200',
+      'CAN_A:0x200',
+    ]);
+    // Stopped early ID survived trace eviction with full count & timestamp
+    expect(snap.latest[0]).toMatchObject({ count: 3, lastAtMs: 100, lastIntervalMs: 50 });
+    // Slow periodic ID kept its first frame history despite seq 4 eviction
+    expect(snap.latest[1]).toMatchObject({
+      count: 2,
+      lastIntervalMs: 8900,
+      hasChanges: true,
+      changedBytes: [false, true],
+      lastAtMs: 9000,
+    });
+    // Cumulative counts exceed per-ID share of the 10k ring buffer
+    expect(snap.latest[2].count + snap.latest[3].count).toBe(10_495);
+
+    feed.clear();
+    expect(feed.state().latest).toEqual([]);
+    expect(feed.state().maxAtMs).toBeNull();
+  });
 });

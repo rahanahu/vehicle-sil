@@ -237,6 +237,20 @@ bool parse_args(int argc, char** argv, Options& opt)
     return true;
 }
 
+void send_can_frame(SilKit::Services::Can::ICanController* ctrl, std::uint32_t id, bool extended,
+                    const std::array<std::uint8_t, 4>& payload)
+{
+    SilKit::Services::Can::CanFrame frame{};
+    frame.canId = id;
+    frame.flags = extended
+                      ? static_cast<SilKit::Services::Can::CanFrameFlagMask>(
+                            SilKit::Services::Can::CanFrameFlag::Ide)
+                      : 0u;
+    frame.dlc = static_cast<std::uint16_t>(payload.size());
+    frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+    ctrl->SendFrame(frame);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -319,22 +333,9 @@ int main(int argc, char** argv)
             can_b->Start();
         });
 
-        const auto send_can = [&](SilKit::Services::Can::ICanController* ctrl, std::uint32_t id,
-                                  const std::array<std::uint8_t, 4>& payload) {
-            SilKit::Services::Can::CanFrame frame{};
-            frame.canId = id;
-            frame.flags = opt.extended
-                              ? static_cast<SilKit::Services::Can::CanFrameFlagMask>(
-                                    SilKit::Services::Can::CanFrameFlag::Ide)
-                              : 0u;
-            frame.dlc = static_cast<std::uint16_t>(payload.size());
-            frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
-            ctrl->SendFrame(frame);
-        };
-
         auto* time_sync = lifecycle->CreateTimeSyncService();
         time_sync->SetSimulationStepHandler(
-            [&](std::chrono::nanoseconds now, std::chrono::nanoseconds /*duration*/) {
+            [&, can_a, can_b](std::chrono::nanoseconds now, std::chrono::nanoseconds /*duration*/) {
                 const std::int64_t now_ns = now.count();
                 const std::int64_t now_ms = now_ns / 1'000'000LL;
                 if (!have_first_step)
@@ -350,7 +351,7 @@ int main(int argc, char** argv)
                 if (period_a_ns > 0 && now_ns >= next_a_ns)
                 {
                     const std::array<std::uint8_t, 4> payload{0x10u, 0x20u, 0x30u, 0x40u};
-                    send_can(can_a, opt.can_id, payload);
+                    send_can_frame(can_a, opt.can_id, opt.extended, payload);
                     ++tx_a_total;
                     while (next_a_ns <= now_ns)
                     {
@@ -369,7 +370,7 @@ int main(int argc, char** argv)
                     if (period_b_init_ns > 0 && now_ns >= next_b_ns)
                     {
                         const std::array<std::uint8_t, 4> payload{0x10u, 0x20u, 0x30u, 0x40u};
-                        send_can(can_b, opt.can_id, payload);
+                        send_can_frame(can_b, opt.can_id, opt.extended, payload);
                         ++tx_b_total;
                         while (next_b_ns <= now_ns)
                         {
@@ -385,7 +386,7 @@ int main(int argc, char** argv)
                         const std::uint8_t byte2 =
                             static_cast<std::uint8_t>((0x30u + seq_b_after_change) & 0xFFu);
                         const std::array<std::uint8_t, 4> payload{0x10u, 0x20u, byte2, 0x40u};
-                        send_can(can_b, opt.can_id, payload);
+                        send_can_frame(can_b, opt.can_id, opt.extended, payload);
                         ++tx_b_total;
                         while (next_b_ns <= now_ns)
                         {
@@ -399,7 +400,7 @@ int main(int argc, char** argv)
                 {
                     const std::array<std::uint8_t, 4> payload{
                         0xAAu, 0xBBu, 0xCCu, static_cast<std::uint8_t>(stop_seq & 0xFFu)};
-                    send_can(can_b, static_cast<std::uint32_t>(opt.stop_id), payload);
+                    send_can_frame(can_b, static_cast<std::uint32_t>(opt.stop_id), opt.extended, payload);
                     ++stop_seq;
                     ++tx_stop_total;
                     while (next_stop_ns <= now_ns)
@@ -443,6 +444,12 @@ int main(int argc, char** argv)
                 return 1;
             }
             sout << json.str();
+            sout.flush();
+            if (!sout)
+            {
+                std::cerr << "failed to write summary path: " << opt.summary_path << "\n";
+                return 1;
+            }
         }
         std::cout << json.str() << std::flush;
 

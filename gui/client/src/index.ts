@@ -113,7 +113,12 @@ export type {
 } from './can';
 export { decodeJ1939Id, formatCanDataHex, formatCanIdHex, parseCanHexId } from './can-j1939';
 export type { J1939DaKind, J1939Decoded } from './can-j1939';
-export { aggregateCanLatest, isCanLatestStale } from './can-latest';
+export {
+  CanLatestAccumulator,
+  MAX_CAN_LATEST_KEYS,
+  aggregateCanLatest,
+  isCanLatestStale,
+} from './can-latest';
 export type { CanLatestEntry } from './can-latest';
 
 // Read-only values

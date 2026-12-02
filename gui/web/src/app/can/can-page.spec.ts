@@ -90,7 +90,7 @@ describe('CanPage', () => {
   }
 
   function switchToLatestView() {
-    el().querySelector<HTMLButtonElement>('[data-testid="view-latest"] button')?.click();
+    byId('view-latest')?.click();
     TestBed.tick();
   }
 
@@ -323,17 +323,14 @@ describe('CanPage', () => {
     await advance();
 
     // Switch to J1939 mode
-    const j1939Btn = el().querySelector<HTMLButtonElement>('[data-testid="mode-j1939"] button');
-    j1939Btn?.click();
+    byId('mode-j1939')?.click();
     TestBed.tick();
 
     expect(byId('can-trace-table')?.getAttribute('data-mode')).toBe('j1939');
     expect(text('can-j1939-excluded')).toContain('11-bit 標準フレーム 1 件');
     expect(rows()).toHaveLength(4);
     expect(rows()[0].querySelector('[data-da-kind="none"]')?.textContent?.trim()).toBe('—');
-    expect(rows()[1].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toContain(
-      '0xFF',
-    );
+    expect(rows()[1].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toBe('0xFF');
     expect(rows()[2].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x21');
     expect(rows()[3].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x33');
 
@@ -581,14 +578,18 @@ describe('CanPage', () => {
       latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
     ).toBe('changed');
 
-    // Pause simulation -> stale alarm is suppressed (no false stale on pause)
+    // Pause simulation -> virtual time freezes, so active 0x200 stays non-stale (no false alarm)
+    // while already-silent 0x100 keeps its virtual-time stale status visible for inspection.
     sendLauncherState(true, 700.0);
     await advance();
     expect(
       latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
+    ).toBe('stale');
+    expect(
+      latestRows()[1].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
     ).toBe('changed');
 
-    // Resume simulation -> stale returns immediately
+    // Resume simulation -> both keep consistent status
     sendLauncherState(false);
     await advance();
     expect(
@@ -639,7 +640,7 @@ describe('CanPage', () => {
     await advance();
 
     switchToLatestView();
-    el().querySelector<HTMLButtonElement>('[data-testid="mode-j1939"] button')?.click();
+    byId('mode-j1939')?.click();
     TestBed.tick();
 
     expect(byId('can-latest-table')?.getAttribute('data-mode')).toBe('j1939');
@@ -653,9 +654,7 @@ describe('CanPage', () => {
       [...jRows[0].querySelectorAll('.byte-changed')].map((s) => s.textContent?.trim()),
     ).toEqual(['99']);
     expect(jRows[1].querySelector('[data-da-kind="specific"]')?.textContent?.trim()).toBe('0x33');
-    expect(jRows[2].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toContain(
-      '0xFF',
-    );
+    expect(jRows[2].querySelector('[data-da-kind="global"]')?.textContent?.trim()).toBe('0xFF');
     expect(jRows[3].querySelector('[data-da-kind="none"]')?.textContent?.trim()).toBe('—');
 
     // Filter by PGN 0xEF00 -> 3 rows (DA 0x21, DA 0x33, Global 0xFF)

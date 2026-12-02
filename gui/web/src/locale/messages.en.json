@@ -62,24 +62,24 @@
       "source": "表示形式",
       "target": "View"
     },
-    "5188771873074309708": {
-      "source": "時系列 Trace",
+    "6114205794417172858": {
+      "source": " 時系列 Trace ",
       "target": "Trace"
     },
-    "4746827441564585416": {
-      "source": "ID 別最新値",
+    "8710503034103134157": {
+      "source": " ID 別最新値 ",
       "target": "Latest Values"
     },
     "4278090766447423236": {
       "source": "表示モード",
       "target": "Display mode"
     },
-    "4012825870990913116": {
-      "source": "Raw CAN",
+    "1254963316214720938": {
+      "source": " Raw CAN ",
       "target": "Raw CAN"
     },
-    "5597926600230947379": {
-      "source": "J1939",
+    "8639204971780005066": {
+      "source": " J1939 ",
       "target": "J1939"
     },
     "6421301387031701512": {
@@ -170,6 +170,10 @@
       "source": " 表示バッファ上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。 ",
       "target": " Evicted {$INTERPOLATION} oldest frames from the display buffer due to the buffer limit. "
     },
+    "5548581787898375097": {
+      "source": " ユニーク CAN ID 上限のため、新規 {$INTERPOLATION} 件の ID を追加せず維持しています。 ",
+      "target": "Distinct CAN ID limit reached; skipped {$INTERPOLATION} new ID(s) while preserving existing entries."
+    },
     "3222623208229060475": {
       "source": " 11-bit 標準フレーム {$INTERPOLATION} 件は J1939 対象外のため除外しています（Raw CAN モードで確認できます）。 ",
       "target": " Excluded {$INTERPOLATION} 11-bit standard frames in J1939 mode (switch to Raw CAN mode to view them). "
@@ -210,13 +214,13 @@
       "source": "Dest",
       "target": "Dest"
     },
-    "1890662080663832465": {
-      "source": "個別 (0x00..0xFE)",
+    "3119342418173303285": {
+      "source": " 個別 (0x00..0xFE) ",
       "target": "Specific (0x00..0xFE)"
     },
-    "4784354535786830719": {
-      "source": "グローバル (0xFF / PDU1)",
-      "target": "Global (0xFF / PDU1)"
+    "8829629681652019110": {
+      "source": " 0xFF (PDU1) ",
+      "target": "0xFF (PDU1)"
     },
     "8232554474428947439": {
       "source": "なし (PDU2)",
@@ -406,9 +410,9 @@
       "source": "（個別 / PDU1）",
       "target": " (Specific / PDU1)"
     },
-    "3406104205571820039": {
-      "source": "0xFF（グローバル / PDU1）",
-      "target": "0xFF (Global / PDU1)"
+    "2666797149222966752": {
+      "source": "0xFF（PDU1）",
+      "target": "0xFF (PDU1)"
     },
     "7625864236478365997": {
       "source": "—（PDU2 グループ拡張）",
@@ -473,10 +477,6 @@
     "3543400303505679840": {
       "source": "更新中",
       "target": "Active"
-    },
-    "4046957617045845893": {
-      "source": "0xFF (グローバル)",
-      "target": "0xFF (Global)"
     },
     "7698381377817405864": {
       "source": "シミュレーション制御",

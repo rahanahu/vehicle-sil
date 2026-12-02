@@ -1,39 +1,69 @@
 <div class="row between gap-b">
   <h1 i18n>CAN モニター</h1>
   @if (!(auth.rejected() && !auth.token())) {
-    <div class="row min0">
-      <mat-button-toggle-group
-        hideSingleSelectionIndicator
-        [value]="viewKind()"
-        (change)="setViewKind($event.value)"
+    <div class="row min0 toolbar-actions">
+      <div
+        class="seg"
+        role="group"
         aria-label="表示形式"
         i18n-aria-label
         data-testid="can-view-toggle"
       >
-        <mat-button-toggle value="trace" data-testid="view-trace" i18n
-          >時系列 Trace</mat-button-toggle
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="view-trace"
+          [attr.aria-pressed]="viewKind() === 'trace'"
+          (click)="setViewKind('trace')"
+          i18n
         >
-        <mat-button-toggle value="latest" data-testid="view-latest" i18n
-          >ID 別最新値</mat-button-toggle
+          時系列 Trace
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="view-latest"
+          [attr.aria-pressed]="viewKind() === 'latest'"
+          (click)="setViewKind('latest')"
+          i18n
         >
-      </mat-button-toggle-group>
+          ID 別最新値
+        </button>
+      </div>
 
-      <mat-button-toggle-group
-        hideSingleSelectionIndicator
-        [value]="mode()"
-        (change)="setMode($event.value)"
+      <div
+        class="seg"
+        role="group"
         aria-label="表示モード"
         i18n-aria-label
         data-testid="can-mode-toggle"
       >
-        <mat-button-toggle value="raw" data-testid="mode-raw" i18n>Raw CAN</mat-button-toggle>
-        <mat-button-toggle value="j1939" data-testid="mode-j1939" i18n>J1939</mat-button-toggle>
-      </mat-button-toggle-group>
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="mode-raw"
+          [attr.aria-pressed]="mode() === 'raw'"
+          (click)="setMode('raw')"
+          i18n
+        >
+          Raw CAN
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          data-testid="mode-j1939"
+          [attr.aria-pressed]="mode() === 'j1939'"
+          (click)="setMode('j1939')"
+          i18n
+        >
+          J1939
+        </button>
+      </div>
 
       <div class="row">
         <button
-          matButton="outlined"
           type="button"
+          class="tool-btn"
           data-testid="can-pause-follow"
           [attr.aria-pressed]="pausedFollow()"
           (click)="togglePauseFollow()"
@@ -45,10 +75,14 @@
           }
         </button>
         <button
-          matButton="outlined"
           type="button"
+          class="tool-btn"
           data-testid="can-clear"
-          [disabled]="displayFrames().length === 0 && snapshot().frames.length === 0"
+          [disabled]="
+            displayFrames().length === 0 &&
+            snapshot().frames.length === 0 &&
+            allLatestEntries().length === 0
+          "
           (click)="clearBuffer()"
           i18n
         >
@@ -235,6 +269,12 @@
       表示バッファ上限のため、古いフレーム {{ snapshot().clientEvicted }} 件を押し出しました。
     </p>
   }
+  @if (snapshot().latestOverflow > 0) {
+    <p class="sub mb2" data-testid="can-latest-overflow" i18n>
+      ユニーク CAN ID 上限のため、新規 {{ snapshot().latestOverflow }} 件の ID
+      を追加せず維持しています。
+    </p>
+  }
 
   <!-- J1939 モードでの 11-bit 標準フレーム除外表示 -->
   @if (mode() === 'j1939' && excludedStdCount() > 0) {
@@ -245,41 +285,45 @@
   }
 
   <!-- フィルターバー -->
-  <section class="box pad gap-b" aria-label="フィルター" i18n-aria-label>
+  <section class="box filter-bar gap-b" aria-label="フィルター" i18n-aria-label>
     <div class="row filters-row">
-      <mat-form-field subscriptSizing="dynamic">
-        <mat-label i18n>バス</mat-label>
-        <mat-select
-          [value]="busFilter()"
-          (valueChange)="busFilter.set($event)"
+      <label class="f-ctl">
+        <span class="f-lbl" i18n>バス</span>
+        <select
+          #busSel
+          class="f-in f-sel"
           data-testid="filter-bus"
+          [value]="busFilter()"
+          (change)="busFilter.set(busSel.value)"
         >
-          <mat-option value="" i18n>すべて</mat-option>
+          <option value="" [selected]="busFilter() === ''" i18n>すべて</option>
           @for (bus of availableBuses(); track bus) {
-            <mat-option [value]="bus">{{ bus }}</mat-option>
+            <option [value]="bus" [selected]="busFilter() === bus">{{ bus }}</option>
           }
-        </mat-select>
-      </mat-form-field>
+        </select>
+      </label>
 
       @if (mode() === 'raw') {
-        <mat-form-field subscriptSizing="dynamic">
-          <mat-label i18n>形式</mat-label>
-          <mat-select
-            [value]="formatFilter()"
-            (valueChange)="formatFilter.set($event)"
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>形式</span>
+          <select
+            #fmtSel
+            class="f-in f-sel"
             data-testid="filter-format"
+            [value]="formatFilter()"
+            (change)="setFormatFilter(fmtSel.value)"
           >
-            <mat-option value="all" i18n>すべて</mat-option>
-            <mat-option value="std" i18n>STD (11-bit)</mat-option>
-            <mat-option value="ext" i18n>EXT (29-bit)</mat-option>
-          </mat-select>
-        </mat-form-field>
+            <option value="all" [selected]="formatFilter() === 'all'" i18n>すべて</option>
+            <option value="std" [selected]="formatFilter() === 'std'" i18n>STD (11-bit)</option>
+            <option value="ext" [selected]="formatFilter() === 'ext'" i18n>EXT (29-bit)</option>
+          </select>
+        </label>
 
-        <mat-form-field subscriptSizing="dynamic">
-          <mat-label i18n>CAN ID (16進)</mat-label>
+        <label class="f-ctl f-id">
+          <span class="f-lbl" i18n>CAN ID (16進)</span>
           <input
             #rawIdInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0x123 / 0CF0"
             autocomplete="off"
@@ -287,13 +331,13 @@
             [value]="canIdFilter()"
             (input)="canIdFilter.set(rawIdInput.value)"
           />
-        </mat-form-field>
+        </label>
       } @else {
-        <mat-form-field subscriptSizing="dynamic" class="f-short">
-          <mat-label i18n>Src (16進)</mat-label>
+        <label class="f-ctl f-short">
+          <span class="f-lbl" i18n>Src (16進)</span>
           <input
             #srcInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0x00"
             autocomplete="off"
@@ -301,28 +345,34 @@
             [value]="j1939SrcFilter()"
             (input)="j1939SrcFilter.set(srcInput.value)"
           />
-        </mat-form-field>
+        </label>
 
-        <mat-form-field subscriptSizing="dynamic" class="f-dest">
-          <mat-label i18n>Dest</mat-label>
-          <mat-select
-            [value]="j1939DestMode()"
-            (valueChange)="j1939DestMode.set($event)"
+        <label class="f-ctl">
+          <span class="f-lbl" i18n>Dest</span>
+          <select
+            #destModeSel
+            class="f-in f-sel"
             data-testid="filter-j1939-dest-mode"
+            [value]="j1939DestMode()"
+            (change)="setJ1939DestMode(destModeSel.value)"
           >
-            <mat-option value="all" i18n>すべて</mat-option>
-            <mat-option value="specific" i18n>個別 (0x00..0xFE)</mat-option>
-            <mat-option value="global" i18n>グローバル (0xFF / PDU1)</mat-option>
-            <mat-option value="none" i18n>なし (PDU2)</mat-option>
-          </mat-select>
-        </mat-form-field>
+            <option value="all" [selected]="j1939DestMode() === 'all'" i18n>すべて</option>
+            <option value="specific" [selected]="j1939DestMode() === 'specific'" i18n>
+              個別 (0x00..0xFE)
+            </option>
+            <option value="global" [selected]="j1939DestMode() === 'global'" i18n>
+              0xFF (PDU1)
+            </option>
+            <option value="none" [selected]="j1939DestMode() === 'none'" i18n>なし (PDU2)</option>
+          </select>
+        </label>
 
         @if (j1939DestMode() === 'specific') {
-          <mat-form-field subscriptSizing="dynamic" class="f-short">
-            <mat-label i18n>Dest アドレス</mat-label>
+          <label class="f-ctl f-short">
+            <span class="f-lbl" i18n>Dest アドレス</span>
             <input
               #destAddrInput
-              matInput
+              class="f-in pw-mono"
               type="search"
               placeholder="0x21"
               autocomplete="off"
@@ -330,14 +380,14 @@
               [value]="j1939DestAddr()"
               (input)="j1939DestAddr.set(destAddrInput.value)"
             />
-          </mat-form-field>
+          </label>
         }
 
-        <mat-form-field subscriptSizing="dynamic">
-          <mat-label i18n>PGN (16進)</mat-label>
+        <label class="f-ctl f-id">
+          <span class="f-lbl" i18n>PGN (16進)</span>
           <input
             #pgnInput
-            matInput
+            class="f-in pw-mono"
             type="search"
             placeholder="0xF004"
             autocomplete="off"
@@ -345,14 +395,14 @@
             [value]="j1939PgnFilter()"
             (input)="j1939PgnFilter.set(pgnInput.value)"
           />
-        </mat-form-field>
+        </label>
       }
 
-      <mat-form-field subscriptSizing="dynamic" class="f-data">
-        <mat-label i18n>データ / 検索</mat-label>
+      <label class="f-ctl f-data">
+        <span class="f-lbl" i18n>データ / 検索</span>
         <input
           #dataInput
-          matInput
+          class="f-in pw-mono"
           type="search"
           placeholder="11 22 / AABB"
           autocomplete="off"
@@ -360,11 +410,11 @@
           [value]="dataFilter()"
           (input)="dataFilter.set(dataInput.value)"
         />
-      </mat-form-field>
+      </label>
 
       @if (hasActiveFilters()) {
         <button
-          matButton="outlined"
+          class="tool-btn"
           type="button"
           data-testid="clear-filters"
           (click)="clearFilters()"
@@ -689,6 +739,7 @@
                   <th scope="col" i18n>Src</th>
                   <th scope="col" i18n>Dest</th>
                   <th scope="col" i18n>PGN</th>
+                  <th scope="col" class="num" i18n>Pri</th>
                   <th scope="col" class="num" i18n>DLC</th>
                   <th scope="col" i18n>最新データ</th>
                   <th scope="col" class="num" i18n>回数</th>
@@ -723,6 +774,7 @@
                           row.entry.latestFrame.idHex
                         }}</span>
                       </td>
+                      <td class="pw-mono num">{{ j.priority }}</td>
                       <td class="pw-mono num">
                         <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
                           row.entry.latestFrame.dlc
@@ -932,7 +984,7 @@
                         <ng-container i18n>（個別 / PDU1）</ng-container>
                       }
                       @case ('global') {
-                        <ng-container i18n>0xFF（グローバル / PDU1）</ng-container>
+                        <ng-container i18n>0xFF（PDU1）</ng-container>
                       }
                       @case ('none') {
                         <ng-container i18n>—（PDU2 グループ拡張）</ng-container>

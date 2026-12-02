@@ -97,10 +97,10 @@ test('Acceptance 1: dual-bus standard SIL Kit peer shows bus-specific byte chang
   await expect(page).toHaveURL(/\/can$/);
 
   await page.getByTestId('view-latest').click();
-  await expect(page.getByTestId('can-latest-table')).toBeVisible();
   await expect(page.getByTestId('can-visibility-badge')).toContainText('終了', {
     timeout: RUN_TIMEOUT,
   });
+  await expect(page.getByTestId('can-latest-table')).toBeVisible({ timeout: RUN_TIMEOUT });
 
   const rows = page.getByTestId('can-latest-row');
   await expect(rows).toHaveCount(3);

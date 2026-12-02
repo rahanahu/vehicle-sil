@@ -10,17 +10,12 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatCardModule } from '@angular/material/card';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { MatSelectModule } from '@angular/material/select';
 import { RouterLink } from '@angular/router';
 import {
   CanFrame,
   CanLatestEntry,
   CanVisibilityState,
-  aggregateCanLatest,
   isCanLatestStale,
   parseCanHexId,
 } from '@vehicle-sil/gui-client';
@@ -176,15 +171,7 @@ export interface DropBreakdownItem {
 @Component({
   selector: 'app-can-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [
-    MatButtonModule,
-    MatButtonToggleModule,
-    MatCardModule,
-    MatFormFieldModule,
-    MatInputModule,
-    MatSelectModule,
-    RouterLink,
-  ],
+  imports: [MatButtonModule, MatCardModule, RouterLink],
   templateUrl: './can-page.html',
   styleUrl: './can-page.css',
 })
@@ -327,47 +314,33 @@ export class CanPage {
     return this.displayFrames().filter(match);
   });
 
-  /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧。 */
-  protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() =>
-    aggregateCanLatest(this.displayFrames()),
-  );
-
-  /** 表示中フレーム列の最大仮想時刻（時刻付きフレームがなければ null）。 */
-  protected readonly maxDisplayAtMs = computed<number | null>(() => {
-    let max: number | null = null;
-    for (const frame of this.displayFrames()) {
-      if (frame.atMs !== null && Number.isFinite(frame.atMs)) {
-        if (max === null || frame.atMs > max) max = frame.atMs;
-      }
-    }
-    return max;
-  });
+  /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
+  protected readonly allLatestEntries = this.monitor.displayLatest;
 
   /**
    * 停滞判定の基準仮想時刻。
-   * 追従を一時停止中は凍結したフレーム群の最大時刻のみを使い、追従中は `simMs` との大きい方を使う。
+   * 追従を一時停止中は停止時点の時刻（`pausedSimMs` / `displayMaxAtMs`）を保持し、
+   * 追従中は最新の `simMs` と `displayMaxAtMs` の大きい方を使う。
    */
   protected readonly staleReferenceTimeMs = computed<number | null>(() => {
-    const maxFrame = this.maxDisplayAtMs();
-    const simMs = this.pausedFollow() ? null : this.simTime.simMs();
+    const maxFrame = this.monitor.displayMaxAtMs();
+    const simMs = this.pausedFollow() ? this.monitor.pausedSimMs() : this.simTime.simMs();
     const validSim = simMs !== null && Number.isFinite(simMs) ? simMs : null;
     if (validSim === null) return maxFrame;
     if (maxFrame === null) return validSim;
     return Math.max(validSim, maxFrame);
   });
 
-  /** シミュレーション自体が一時停止中か（一時停止中は停滞アラームを抑止する）。 */
-  protected readonly isSimPaused = computed(() => this.simTime.paused() === true);
-
   /** 現在のモードとフィルターに一致する ID 別最新値行（固定順）。 */
   protected readonly latestRows = computed<readonly CanLatestRow[]>(() => {
     const match = this.frameMatcher();
     const refTime = this.staleReferenceTimeMs();
-    const paused = this.isSimPaused();
     const rows: CanLatestRow[] = [];
     for (const entry of this.allLatestEntries()) {
       if (!match(entry.latestFrame)) continue;
-      const stale = isCanLatestStale(entry, refTime, paused);
+      // 基準時刻は仮想時刻のため、一時停止中は時刻が進まず健全な ID が誤停滞にならない。
+      // すでに仮想時刻上で更新が途絶えていた ID は一時停止・ステップ実行中も停滞のまま維持する。
+      const stale = isCanLatestStale(entry, refTime, false);
       const status: CanLatestStatus = stale ? 'stale' : entry.hasChanges ? 'changed' : 'active';
       rows.push({
         entry,
@@ -506,11 +479,23 @@ export class CanPage {
     this.mode.set(next);
   }
 
+  protected setFormatFilter(value: string): void {
+    if (value === 'all' || value === 'std' || value === 'ext') {
+      this.formatFilter.set(value);
+    }
+  }
+
+  protected setJ1939DestMode(value: string): void {
+    if (value === 'all' || value === 'specific' || value === 'global' || value === 'none') {
+      this.j1939DestMode.set(value);
+    }
+  }
+
   protected togglePauseFollow(): void {
     if (this.pausedFollow()) {
       this.resumeFollow();
     } else {
-      this.monitor.pauseFollow();
+      this.monitor.pauseFollow(this.simTime.simMs());
     }
   }
 
@@ -593,7 +578,7 @@ export class CanPage {
     const top = el.scrollTop;
     const nearBottom = el.scrollHeight - el.clientHeight - top < 24;
     if (!nearBottom && top < this.lastScrollTop - 4 && !this.pausedFollow()) {
-      this.monitor.pauseFollow();
+      this.monitor.pauseFollow(this.simTime.simMs());
     }
     this.lastScrollTop = top;
   }
@@ -612,8 +597,7 @@ export class CanPage {
   protected destText(frame: CanFrame): string {
     const j = frame.j1939;
     if (!j) return '—';
-    if (j.daKind === 'global') return $localize`0xFF (グローバル)`;
-    if (j.daKind === 'specific' && j.daHex) return j.daHex;
+    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '0xFF';
     return '—';
   }
 }

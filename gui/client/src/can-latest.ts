@@ -13,6 +13,9 @@ const MIN_STALE_THRESHOLD_MS = 500;
 /** Multiplier applied to `lastIntervalMs` when computing the stale threshold. */
 const STALE_INTERVAL_MULTIPLIER = 3;
 
+/** Maximum distinct `(network, extended, id)` entries tracked incrementally per run. */
+export const MAX_CAN_LATEST_KEYS = 4096;
+
 /** Aggregated fixed-row entry for a single `(network, id, extended)` stream. */
 export interface CanLatestEntry {
   /** Stable key `${network}\0${extended ? 'ext' : 'std'}\0${id}`. */
@@ -75,19 +78,31 @@ function splitHexBytes(dataHex: string): string[] {
 }
 
 /**
- * Aggregates chronological CAN frames into fixed-row per-`(network, id, extended)` entries,
- * preserving first-seen insertion order.
+ * Incremental per-`(network, extended, id)` latest-value accumulator.
+ *
+ * Preserves first-seen row order across the entire run independently of trace ring eviction,
+ * tracks byte-level changes + DLC changes (including RTR), and bounds distinct keys via
+ * `maxKeys` without evicting existing entries.
  */
-export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLatestEntry[] {
-  const byKey = new Map<string, MutableLatestState>();
+export class CanLatestAccumulator {
+  private readonly byKey = new Map<string, MutableLatestState>();
+  private entriesCache: readonly CanLatestEntry[] | null = null;
+  private overflow = 0;
 
-  for (const frame of frames) {
+  constructor(private readonly maxKeys: number = MAX_CAN_LATEST_KEYS) {}
+
+  push(frame: CanFrame): void {
     const key = latestKey(frame);
     const currBytes = splitHexBytes(frame.dataHex);
-    const existing = byKey.get(key);
+    const finiteAtMs = frame.atMs !== null && Number.isFinite(frame.atMs) ? frame.atMs : null;
+    const existing = this.byKey.get(key);
 
     if (!existing) {
-      byKey.set(key, {
+      if (this.byKey.size >= this.maxKeys) {
+        this.overflow += 1;
+        return;
+      }
+      this.byKey.set(key, {
         key,
         latestFrame: frame,
         prevDataHex: null,
@@ -98,9 +113,10 @@ export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLat
         hasChanges: false,
         count: 1,
         lastIntervalMs: null,
-        lastAtMs: frame.atMs,
+        lastAtMs: finiteAtMs,
       });
-      continue;
+      this.entriesCache = null;
+      return;
     }
 
     const prevBytes = existing.prevBytes;
@@ -111,7 +127,8 @@ export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLat
       changedBytes[i] = changed;
       if (changed) anyByteChanged = true;
     }
-    const lengthChanged = currBytes.length !== prevBytes.length;
+    const lengthChanged =
+      currBytes.length !== prevBytes.length || frame.dlc !== existing.latestFrame.dlc;
 
     existing.prevDataHex = existing.latestFrame.dataHex;
     existing.prevDataSpaced = existing.latestFrame.dataSpaced;
@@ -122,30 +139,60 @@ export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLat
     existing.hasChanges = anyByteChanged || lengthChanged;
     existing.count += 1;
 
-    if (frame.atMs !== null) {
+    if (finiteAtMs !== null) {
       if (existing.lastAtMs !== null) {
-        existing.lastIntervalMs = frame.atMs - existing.lastAtMs;
+        existing.lastIntervalMs = finiteAtMs - existing.lastAtMs;
       }
-      existing.lastAtMs = frame.atMs;
+      existing.lastAtMs = finiteAtMs;
     }
+    this.entriesCache = null;
   }
 
-  const result: CanLatestEntry[] = [];
-  for (const state of byKey.values()) {
-    result.push({
-      key: state.key,
-      latestFrame: state.latestFrame,
-      prevDataHex: state.prevDataHex,
-      prevDataSpaced: state.prevDataSpaced,
-      changedBytes: state.changedBytes,
-      lengthChanged: state.lengthChanged,
-      hasChanges: state.hasChanges,
-      count: state.count,
-      lastIntervalMs: state.lastIntervalMs,
-      lastAtMs: state.lastAtMs,
-    });
+  entries(): readonly CanLatestEntry[] {
+    if (this.entriesCache !== null) {
+      return this.entriesCache;
+    }
+    const result: CanLatestEntry[] = [];
+    for (const state of this.byKey.values()) {
+      result.push({
+        key: state.key,
+        latestFrame: state.latestFrame,
+        prevDataHex: state.prevDataHex,
+        prevDataSpaced: state.prevDataSpaced,
+        changedBytes: state.changedBytes,
+        lengthChanged: state.lengthChanged,
+        hasChanges: state.hasChanges,
+        count: state.count,
+        lastIntervalMs: state.lastIntervalMs,
+        lastAtMs: state.lastAtMs,
+      });
+    }
+    this.entriesCache = result;
+    return result;
   }
-  return result;
+
+  overflowCount(): number {
+    return this.overflow;
+  }
+
+  reset(): void {
+    this.byKey.clear();
+    this.entriesCache = [];
+    this.overflow = 0;
+  }
+}
+
+/**
+ * Aggregates chronological CAN frames into fixed-row per-`(network, id, extended)` entries,
+ * preserving first-seen insertion order.
+ */
+export function aggregateCanLatest(frames: readonly CanFrame[]): readonly CanLatestEntry[] {
+  if (frames.length === 0) return [];
+  const accumulator = new CanLatestAccumulator(Number.MAX_SAFE_INTEGER);
+  for (const frame of frames) {
+    accumulator.push(frame);
+  }
+  return accumulator.entries();
 }
 
 /**

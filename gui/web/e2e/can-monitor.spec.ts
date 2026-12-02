@@ -126,22 +126,19 @@ test('supports explicit J1939 mode, excluded STD count, Dest filters (Specific v
   await expect(page.getByTestId('can-j1939-excluded')).toContainText('11-bit 標準フレーム 1 件');
   await expect(page.getByTestId('can-row')).toHaveCount(4);
 
-  // Dest = Global (0xFF / PDU1) -> PDU1 Global のみ（PDU2 は含まれない）
-  await page.getByTestId('filter-j1939-dest-mode').click();
-  await page.getByRole('option', { name: 'グローバル (0xFF / PDU1)' }).click();
+  // Dest = 0xFF (PDU1) -> PDU1 Global のみ（PDU2 は含まれない）
+  await page.getByTestId('filter-j1939-dest-mode').selectOption('global');
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   await expect(page.getByTestId('can-row').first()).toContainText('0xEA00');
 
   // Dest = None (PDU2) -> PDU2 のみ
-  await page.getByTestId('filter-j1939-dest-mode').click();
-  await page.getByRole('option', { name: 'なし (PDU2)' }).click();
+  await page.getByTestId('filter-j1939-dest-mode').selectOption('none');
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   await expect(page.getByTestId('can-row').first()).toContainText('0xF004');
 
   // 同一 PGN (0xEF00) で個別 Dest = 0x33 に絞り込み -> 0x18EF3300 のみ一致
   await page.getByTestId('filter-j1939-pgn').fill('0xEF00');
-  await page.getByTestId('filter-j1939-dest-mode').click();
-  await page.getByRole('option', { name: '個別 (0x00..0xFE)' }).click();
+  await page.getByTestId('filter-j1939-dest-mode').selectOption('specific');
   await page.getByTestId('filter-j1939-dest-addr').fill('0x33');
   await expect(page.getByTestId('can-row')).toHaveCount(1);
   await expect(page.getByTestId('can-row').first()).toContainText('0x18EF3300');
@@ -305,7 +302,19 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
   await expect(page.getByTestId('inspector-count')).toHaveText('2');
   await expect(page.getByTestId('inspector-interval')).toHaveText('20.000');
 
-  // 仮想時刻が進むと更新されない ID は Stale になる
+  // CAN_B だけ t=780ms まで更新し、仮想時刻を 800ms に進めると CAN_A のみ Stale になる
+  wsRoute?.send(
+    JSON.stringify({
+      type: 'can_frames',
+      run_id: runId,
+      networks: ['CAN_A', 'CAN_B'],
+      frames: [[11, 780.0, 1, 0x123, 0, 4, '11223344']],
+      latest_seq: 11,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    }),
+  );
   wsRoute?.send(
     JSON.stringify({
       type: 'event',
@@ -344,8 +353,9 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
     }),
   );
   await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'stale');
+  await expect(canBRow.getByTestId('latest-status')).toHaveAttribute('data-status', 'active');
 
-  // シミュレーション一時停止中は停滞アラームを抑止（誤った Stale を出さない）
+  // シミュレーション一時停止中は仮想時刻が止まるため、健全な ID は誤停滞にならず、すでに途絶えた ID は停滞を維持する
   wsRoute?.send(
     JSON.stringify({
       type: 'event',
@@ -365,7 +375,8 @@ test('supports Latest Values view with dual-bus byte highlights, intervals, stal
       },
     }),
   );
-  await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'changed');
+  await expect(canARow.getByTestId('latest-status')).toHaveAttribute('data-status', 'stale');
+  await expect(canBRow.getByTestId('latest-status')).toHaveAttribute('data-status', 'active');
 
   // J1939 モードの固定行: 同一 PGN (0xEF00) の異なる Dest (0x21 / 0x33) と PDU1 Global / PDU2 が別行に分かれる
   await page.getByTestId('mode-j1939').click();

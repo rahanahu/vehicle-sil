@@ -1,6 +1,6 @@
 import type { CanFrame } from './can';
 import { decodeJ1939Id, formatCanDataHex, formatCanIdHex } from './can-j1939';
-import { aggregateCanLatest, isCanLatestStale } from './can-latest';
+import { CanLatestAccumulator, aggregateCanLatest, isCanLatestStale } from './can-latest';
 
 function makeFrame(
   overrides: Partial<CanFrame> & Pick<CanFrame, 'seq' | 'network' | 'id'>,
@@ -178,6 +178,62 @@ describe('can-latest', () => {
       lastIntervalMs: 10,
       lastAtMs: 15,
     });
+
+    const rtrDlcChanged = makeFrame({
+      seq: 3,
+      atMs: 25,
+      network: 'CAN_A',
+      id: 0x300,
+      rtr: true,
+      dlc: 8,
+      dataHex: '',
+    });
+    expect(aggregateCanLatest([rtr1, rtr2, rtrDlcChanged])[0]).toMatchObject({
+      changedBytes: [],
+      lengthChanged: true,
+      hasChanges: true,
+      count: 3,
+      lastIntervalMs: 10,
+      lastAtMs: 25,
+    });
+  });
+
+  it('ignores non-finite timestamps (NaN / Infinity) without poisoning intervals or lastAtMs', () => {
+    const frames: CanFrame[] = [
+      makeFrame({ seq: 1, atMs: 100, network: 'CAN_A', id: 0x102, dataHex: '01' }),
+      makeFrame({ seq: 2, atMs: Number.NaN, network: 'CAN_A', id: 0x102, dataHex: '02' }),
+      makeFrame({
+        seq: 3,
+        atMs: Number.POSITIVE_INFINITY,
+        network: 'CAN_A',
+        id: 0x102,
+        dataHex: '03',
+      }),
+      makeFrame({ seq: 4, atMs: 120, network: 'CAN_A', id: 0x102, dataHex: '04' }),
+    ];
+
+    expect(aggregateCanLatest(frames)[0]).toMatchObject({
+      lastIntervalMs: 20,
+      lastAtMs: 120,
+      count: 4,
+    });
+  });
+
+  it('caps distinct keys without evicting existing entries and resets cleanly', () => {
+    const acc = new CanLatestAccumulator(2);
+    acc.push(makeFrame({ seq: 1, atMs: 10, network: 'CAN_A', id: 0x10, dataHex: '01' }));
+    acc.push(makeFrame({ seq: 2, atMs: 20, network: 'CAN_A', id: 0x20, dataHex: '02' }));
+    acc.push(makeFrame({ seq: 3, atMs: 30, network: 'CAN_A', id: 0x30, dataHex: '03' })); // ignored (overflow)
+    acc.push(makeFrame({ seq: 4, atMs: 40, network: 'CAN_A', id: 0x10, dataHex: '99' })); // updates existing
+
+    expect(acc.overflowCount()).toBe(1);
+    expect(acc.entries()).toHaveLength(2);
+    expect(acc.entries().map((e) => e.latestFrame.id)).toEqual([0x10, 0x20]);
+    expect(acc.entries()[0]).toMatchObject({ count: 2, lastIntervalMs: 30, hasChanges: true });
+
+    acc.reset();
+    expect(acc.overflowCount()).toBe(0);
+    expect(acc.entries()).toEqual([]);
   });
 
   it('tracks inter-frame intervals across timed frames and preserves previous interval across untimed frames', () => {
