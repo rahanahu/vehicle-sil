@@ -835,9 +835,13 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             unused_record.emplace_back("record_events");
         }
-        if (intent.record_can && !options.live_can && request.origin.has("record_can"))
+        if (intent.record_can && !options.live_can && !host.control && request.origin.has("record_can"))
         {
             unused_record.emplace_back("record_can");
+        }
+        if (intent.can_max_bytes && !options.live_can && !host.control && request.origin.has("can_max_bytes"))
+        {
+            unused_record.emplace_back("can_max_bytes");
         }
         if (!unused_record.empty())
         {

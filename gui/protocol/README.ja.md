@@ -82,11 +82,11 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/app` | サーバーとランチャーの情報、変数を読み書きできるか、上限 | `app.json` |
 | `GET api/configs` | root の下の `.yaml` / `.yml` の一覧 | `configs.json` |
 | `GET api/config?file=<configuration file>` | ファイルの文と、そのバイト列の SHA-256: `{file, text, stamp}`（下の「構成ファイルの文」） | `config.json` |
-| `POST api/check` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{file, disable, manual, scenario, exit_code, check}` | `check-*.json` |
+| `POST api/check` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{file, disable, manual, scenario, exit_code, check}` | `check-*.json` |
 | `POST api/check` `{file, text, variant, strict}` | ファイルの保存していない文の照合。プロセスを起動しない。レスポンスは上と同じ | `check-text.json` |
 | `POST api/describe` `{file, variant}` | `{file, variant, exit_code, check}`: 保存したファイルを照合し、実行ファイルの説明を取り直す（文の照合のため） | `describe.json` |
 | `POST api/config` `{file, text, stamp}` | `{file, stamp}`: 文をそのファイルとして保存する。既定では、実行されるコマンドを変えない編集だけ（下の「文を保存する（`POST api/config`）」） | `save-config.json`、`error-commands-changed.json` |
-| `POST api/run` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{instance, run_id}`（始めた実行の識別子。要約は WebSocket で届く）。または、所見つきの 422 `check-failed`（下の「照合と開始」） | `run.json`、`run-connect.json`、`error-check-failed.json` |
+| `POST api/run` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{instance, run_id}`（始めた実行の識別子。要約は WebSocket で届く）。または、所見つきの 422 `check-failed`（下の「照合と開始」） | `run.json`、`run-connect.json`、`error-check-failed.json` |
 | `POST api/connections` `{file, network}` | `{file, network, exit_code, connections}`: そのネットワークを、このコンピューターでどこにつなげるか（下の「ネットワークを外につなぐ」） | `connections.json` |
 | `POST api/stop-session` `{run_id, instance, force}` | 対象の `{instance, run_id}`、または 409 `session-changed` | `stop*.json` |
 | `POST api/time` `{command, ms, at_ms, value, id, run_id, instance}` | `{run_id, command}`（ランチャーに送ったコマンド。`id` があればそれも） | `time.json` |
@@ -97,6 +97,9 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
 | `GET api/recording` | いまの（最後の）実行の、反映された書き込みをシナリオの YAML にしたもの: `{recording}`（実行がなければ `null`） | `recording.json` |
 | `GET api/timeline/<run_id>` | 時間の軸を記録した実行のファイル。ランチャーが書いたそのまま（オブジェクトで包まない） | — |
+| `GET api/runs/<run_id>/can/summary` | 実行中または保持中の実行の CAN 記録保持要約とネットワーク別破棄数（下の「CAN 履歴の照会」） | — |
+| `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
+| `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
 
 - `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
@@ -286,8 +289,8 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 504 | `check-timeout` | 照合（または `api/connections` の一覧）が時間の上限までに終わらなかった（止めた） |
 | 504 | `write-timeout` | `api/write`: `limits.write_timeout_s` 以内に Control Server の応答または全対象 ECU のキュー投入が完了しなかった（操作番号の確定後は `detail` に `{operation, state: "sent"}`）。反映される可能性がある（送り直さない） |
 
-- `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
-- `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
+- `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
+- `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
 - `unsupported` の対象: `control-server` を持たないのに `api/write` を送った。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
 
 例のファイルは次のとおりです。ほかのコードは、GUI サーバーのテストの中で確認します。
@@ -734,6 +737,16 @@ WebSocket 接続は認証後にオプトインできます:
 - **遅いクライアントの隔離**: `can_frames` は `stream_seq` の外で、接続の送信キューが空いたときにだけ共有リングバッファから遅延生成されます。購読ごとに O(1) のカーソルしか持たないため、遅いクライアントでもサーバー上でフレームを複製・蓄積せず、`resync` も起こしません。
 - **`client_dropped` の意味**: 接続のカーソルが `oldest_seq - 1` より後ろに遅れた場合、すでにサーバーのリングバッファから追い出されたフレーム（`dropped.buffer` に計上済み）はスキップして先へ進みます。そのうえでリングバッファ内に残っている生存保持フレームが接続ごとの滞留上限（`limits.can.ws_batch_frames * 8`、既定 `4096`）を超えている分だけを読み飛ばして `client_dropped` に数えるため、`client_dropped` と `dropped.buffer` は厳密に排他で重複計上しません。
 
+### CAN 履歴の照会（`api/runs/<run_id>/can/*`）
+
+3 つの読み取り専用 CAN 照会エンドポイントは、リクエストごとに自動選択される 3 層のデータソース上で単一の正規化レスポンスモデルを共有します: (1) 実行中は Control Server gRPC（`GetCanSummary`、`QueryCanFrames`、`GetCanBuckets`）経由でランチャーの C++ `CanRingLog` を直接参照、(2) 実行終了後はタイムラインと並んで `--keep-runs` 分保持される `.canlog` v1 バイナリファイルを直接参照、(3) gRPC も `.canlog` も無い場合はメモリ上の `CanTraceStore` ライブ末尾 / インライン `Timeline` JSON にフォールバックします。
+
+| エンドポイント | クエリパラメーター | レスポンスの形 |
+|---|---|---|
+| `GET api/runs/<run_id>/can/summary` | なし | `{format, retention, networks}`（`retention`: `available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`、`networks`: ネットワークごとの `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_*`、`dropped_before_*`） |
+| `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
+| `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
+
 ## シナリオ
 
 ランチャーの `run --scenario` と `check --scenario`（[docs/scenario.md](../../docs/ja/scenario.md)）を、画面から使う API です。ランチャーに feature `request` が要ります（このサーバーのどのリクエストも同じです）。例は `scenarios.json`、`check-scenario.json`、`ws-scenario.json`、`error-scenario-not-listed.json`、`error-scenario-running.json` です。
@@ -761,7 +774,7 @@ WebSocket 接続は認証後にオプトインできます:
 - 任意の `after_scenario`（`"stop"` または `"pause"`、省略時は `"stop"`）は、シナリオが `passed` で完了した後の挙動を選びます。`"pause"` には `scenario` の指定と `stop_at_ms` の省略が必要です（反する場合は 400 `invalid-field`）。`"pause"` でシナリオが通ると、ランチャーは `handed_over: true` と `scenario_over_at_ms` を含む `state` イベントを出し、同じ実行のままその仮想時刻で一時停止して（`speed: "max"` でも `step` か `resume` まで進みません）、`scenario-running` 拒否を解除します（`launcher_state.allowed.write.ok: true`）。失敗・停止・`stop_at_ms` 到達・未完了の実行では決して引き継がれません（`handed_over` は `false` のままです）。
 - 任意の `record_after_fail_ms`（整数 `1`〜`600000`、省略時は無効）は、通常のシナリオ条件失敗または待機タイムアウトの後にシナリオからの追加書き込みを行わず、指定した仮想時間だけサンプリング記録を継続してタイムラインへ出力します。
 - 任意の `record_events`（真偽値、省略または `false` で無効）は、`Ecu::log()` / `control::Agent::log()` による仮想時刻付き構造化 ECU イベントを上限付きでタイムラインファイルの `events` 配列に記録します。生の `stdout`/`stderr` パイプ出力は仮想時刻軸には載りません。
-- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で上限付きの受動 CAN フレーム観測を有効にします。`POST api/run` では、ランチャーが `can-live` に対応していれば、タイムラインを書くかどうかにかかわらず GUI サーバーがライブの `can_status` 更新と `watch_can` 購読者向けの `can_frames` バッチ（上の「ライブ CAN トレース」）を配信します。また、タイムラインを書き出す実行（シナリオ実行、および `record`・`record_events: true`・`record_can: true` を指定した手動実行）では、タイムラインファイルの `can_frames` と `limits.can_*` にも仮想時刻付きフレームを上限付きで記録します。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `dropped.untimed`（ライブ）および `limits.can_dropped[].untimed_dropped`（タイムライン）に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
+- 任意の `record_can`（真偽値、省略または `false` で無効）は、構成された `can` ネットワーク上で上限付きの受動 CAN フレーム観測を有効にします。あわせて任意の `can_max_bytes`（整数 `65536..4294967296`、既定 `67108864` = 64 MiB。`record_can: true` が必須）で C++ CAN リングバッファおよび併設 `.canlog` ファイルの容量を指定できます。`POST api/run` では、ランチャーが `can-live` に対応していれば、タイムラインを書くかどうかにかかわらず GUI サーバーがライブの `can_status` 更新と `watch_can` 購読者向けの `can_frames` バッチ（上の「ライブ CAN トレース」）を配信します。また、タイムラインを書き出す実行（シナリオ実行、および `record`・`record_events: true`・`record_can: true` を指定した手動実行）では、タイムラインファイルの `can_frames` と `limits.can_*` にも仮想時刻付きフレームを上限付きで記録し、併せて完全な `.canlog` リングログを出力します。実測の仮想時刻は仮想時間同期 participant に適用され、`timestamp < 0` で届いたフレーム（ステップ 0 より前など）は `dropped.untimed`（ライブ）および `limits.can_dropped[].untimed_dropped`（タイムライン）に計上します。仮想時間の進行開始後（`t >= 0`）に非同期・外部ブリッジ送信元から届くフレームには、SIL Kit 自身がコントローラーのステップ時刻を付与します。
 
 シナリオを実行している間にできることは、次のとおりです。
 
@@ -971,9 +984,9 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 | 対象 | 上限 | 超えたとき |
 |---|---|---|
-| 1 実行あたりに保持するフレーム（`max_frames`） | 20000 | 全体から古い順に追い出し（`dropped.buffer`） |
-| 1 ネットワークあたりに保持するフレーム（`max_frames_per_network`） | 10000 | そのネットワークの古い順に追い出し（`dropped.buffer`） |
-| リングバッファのメモリ上限（`max_bytes`） | 8 MiB（8388608） | 全体から古い順に追い出し（`dropped.buffer`） |
+| 1 実行あたりに保持するフレーム（`max_frames`） | 4000 | サーバーのライブ末尾バッファから古い順に追い出し（`dropped.buffer`） |
+| 1 ネットワークあたりに保持するフレーム（`max_frames_per_network`） | 4000 | ライブ末尾バッファのそのネットワークの古い順に追い出し（`dropped.buffer`） |
+| ライブ末尾リングバッファのメモリ上限（`max_bytes`） | 2 MiB（2097152） | ライブ末尾バッファから古い順に追い出し（`dropped.buffer`。`can_max_bytes` 既定 64 MiB までの全履歴は C++ `CanRingLog` と `.canlog` に保持） |
 | `can_frames` 1 通あたりのフレーム数（`ws_batch_frames`） | 512 | 残りは後続バッチで送信（`has_more: true`）。接続ごとの滞留上限は `ws_batch_frames * 8`（4096。超過した生存保持フレームは `client_dropped` に計上） |
 | `watch_can` の配信間隔（`ws_period_ms_min`〜`ws_period_ms_max`、既定 `ws_period_ms_default`） | 50 ms から 5000 ms（既定 100 ms） | `[ws_period_ms_min, ws_period_ms_max]` に丸める |
 

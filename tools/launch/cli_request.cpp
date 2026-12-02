@@ -10,9 +10,11 @@
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <system_error>
 
 namespace vehicle_sil::launch_cli {
 
@@ -285,6 +287,22 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     intent.strict = args.flag("strict");
     intent.record_events = args.flag("record-events");
     intent.record_can = args.flag("record-can");
+    if (args.has("can-max-bytes"))
+    {
+        const std::string raw = args.str("can-max-bytes", "");
+        std::uint64_t parsed = 0;
+        const char* const begin = raw.data();
+        const char* const end = begin + raw.size();
+        const auto res = std::from_chars(begin, end, parsed);
+        if (raw.empty() || res.ec != std::errc{} || res.ptr != end || parsed < launch::kMinCanMaxBytes ||
+            parsed > launch::kMaxCanMaxBytes)
+        {
+            throw cli::UsageError("--can-max-bytes must be an integer between " +
+                                  std::to_string(launch::kMinCanMaxBytes) + " and " +
+                                  std::to_string(launch::kMaxCanMaxBytes) + " bytes, not '" + raw + "'");
+        }
+        intent.can_max_bytes = parsed;
+    }
     if (command == launch::RequestCommand::Run)
     {
         host.stdin_commands = args.flag("stdin-commands");
@@ -505,7 +523,7 @@ ParsedRun build_run_request(const cli::Args& args, const RequestEnv& env)
         {
             record_opts.emplace_back("--record-events");
         }
-        if (args.flag("record-can"))
+        if (args.flag("record-can") && !request.host.control.has_value())
         {
             record_opts.emplace_back("--record-can");
         }

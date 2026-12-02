@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MIT
+//
+// Long-duration binary chunked CAN recording ring buffer, query engine, and `.canlog` v1 file
+// codec (vehicle_sil::scenario). Pure library (no SIL Kit, no process, no gRPC): shared as the
+// single source of truth by the runner (passive CAN capture), control server (live RPC queries),
+// timeline formatter (bounded JSON preview + sidecar metadata), and offline tools.
+#pragma once
+
+#include "vehicle_sil/core/sim_time.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vehicle_sil::scenario {
+
+class TimelineRecord;
+
+// ---- binary format constants (.canlog v1) ------------------------------------------------------
+
+inline constexpr std::array<char, 8> kCanLogFileMagic{'V', 'S', 'L', 'C', 'A', 'N', '0', '1'};
+inline constexpr std::array<char, 8> kCanLogFooterMagic{'V', 'S', 'L', 'E', 'N', 'D', '0', '1'};
+inline constexpr std::array<char, 4> kCanLogChunkMagic{'C', 'H', 'N', 'K'};
+
+inline constexpr std::uint16_t kCanLogFormatVersion = 1;
+inline constexpr std::size_t kCanLogFileHeaderBytes = 64;
+inline constexpr std::size_t kCanLogChunkHeaderBytes = 192;
+inline constexpr std::size_t kCanLogDropEntryBytes = 40;
+inline constexpr std::size_t kCanLogFileFooterBytes = 64;
+
+inline constexpr std::uint32_t kCanLogFileFlagLittleEndian = 1u << 0;
+inline constexpr std::uint32_t kCanLogFooterFlagCleanClose = 1u << 0;
+
+inline constexpr std::uint8_t kCanLogCodecNone = 0;
+inline constexpr std::uint8_t kCanLogCodecLz4Block = 1;     ///< reserved for future use
+inline constexpr std::uint8_t kCanLogCodecZlibDeflate = 2;  ///< reserved for future use
+
+inline constexpr std::uint8_t kCanChunkFlagHasStd = 1u << 0;
+inline constexpr std::uint8_t kCanChunkFlagHasExt = 1u << 1;
+inline constexpr std::uint8_t kCanChunkFlagHasRtr = 1u << 2;
+inline constexpr std::uint8_t kCanChunkFlagHasFd = 1u << 3;
+inline constexpr std::uint8_t kCanChunkFlagHighNetIdx = 1u << 4;
+
+inline constexpr std::uint8_t kCanFrameFlagExtended = 1u << 0;
+inline constexpr std::uint8_t kCanFrameFlagRtr = 1u << 1;
+inline constexpr std::uint8_t kCanFrameFlagFd = 1u << 2;
+
+inline constexpr std::uint64_t kDefaultCanMaxBytes = std::uint64_t{64} * 1024 * 1024;
+inline constexpr std::uint64_t kMinCanMaxBytes = std::uint64_t{64} * 1024;
+inline constexpr std::uint64_t kMaxCanMaxBytes = std::uint64_t{4} * 1024 * 1024 * 1024;
+inline constexpr std::uint32_t kDefaultCanChunkTargetBytes = 65536;
+inline constexpr std::uint32_t kMinCanChunkTargetBytes = 256;
+
+inline constexpr std::uint32_t kDefaultCanQueryLimit = 500;
+inline constexpr std::uint32_t kMaxCanQueryLimit = 2000;
+inline constexpr std::uint32_t kDefaultCanScanLimitChunks = 64;
+inline constexpr std::uint32_t kMaxCanScanLimitChunks = 256;
+inline constexpr std::uint32_t kDefaultCanBucketCount = 120;
+inline constexpr std::uint32_t kMaxCanBucketCount = 500;
+
+/// Derives the deterministic sibling `.canlog` path for a `--timeline` file path: replaces a
+/// trailing `.json` suffix (case-insensitive) with `.canlog`, otherwise appends `.canlog`.
+[[nodiscard]] std::filesystem::path can_log_path_for(const std::filesystem::path& timeline_path);
+
+/// Deterministic SplitMix64 mixing function used identically by C++ and Python Bloom filters.
+[[nodiscard]] constexpr std::uint64_t can_log_splitmix64(std::uint64_t x) noexcept
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+/// Canonical 29-bit J1939 PGN extraction (matching Python decode_j1939_id).
+[[nodiscard]] constexpr std::uint32_t can_j1939_pgn(std::uint32_t extended_id) noexcept
+{
+    const std::uint32_t r_dp = (extended_id >> 24) & 0x3u;
+    const std::uint32_t pf = (extended_id >> 16) & 0xFFu;
+    const std::uint32_t ps = (extended_id >> 8) & 0xFFu;
+    return (r_dp << 16) | (pf << 8) | (pf < 240u ? 0u : ps);
+}
+
+/// IEEE 802.3 CRC-32 (matches Python `zlib.crc32(data) & 0xFFFFFFFF`).
+[[nodiscard]] std::uint32_t can_log_crc32(std::span<const std::uint8_t> data) noexcept;
+
+// ---- data types --------------------------------------------------------------------------------
+
+struct CanRingOptions
+{
+    std::uint64_t max_bytes = kDefaultCanMaxBytes;
+    std::uint32_t chunk_target_bytes = kDefaultCanChunkTargetBytes;
+};
+
+/// Deterministic scenario cutoff applied on close / offline persistence / timeline preview.
+/// Admits frames with `(!max_at_ns || at_ns <= *max_at_ns) && (!strict_before_ns || at_ns < *strict_before_ns)`.
+struct CanCutoff
+{
+    std::optional<std::int64_t> max_at_ns{};
+    std::optional<std::int64_t> strict_before_ns{};
+
+    [[nodiscard]] constexpr bool admits(std::int64_t at_ns) const noexcept
+    {
+        if (max_at_ns && at_ns > *max_at_ns)
+        {
+            return false;
+        }
+        if (strict_before_ns && at_ns >= *strict_before_ns)
+        {
+            return false;
+        }
+        return true;
+    }
+};
+
+struct CanChunkHeader
+{
+    std::uint8_t codec = kCanLogCodecNone;
+    std::uint8_t chunk_flags = 0;
+    std::uint64_t first_seq = 0;
+    std::uint32_t frame_count = 0;
+    std::uint32_t payload_size = 0;
+    std::uint32_t uncompressed_size = 0;
+    std::uint32_t payload_crc32 = 0;
+    std::int64_t min_at_ns = 0;
+    std::int64_t max_at_ns = 0;
+    std::uint64_t net_mask = 0;
+    std::uint64_t file_offset = 0;
+    std::array<std::uint64_t, 8> id_bloom{};
+    std::array<std::uint64_t, 4> pgn_bloom{};
+    std::array<std::uint64_t, 4> sa_bitmap{};
+
+    [[nodiscard]] constexpr std::uint64_t last_seq() const noexcept
+    {
+        return frame_count == 0 ? 0 : (first_seq + frame_count - 1);
+    }
+};
+
+/// Immutable sealed chunk (held via shared_ptr<const CanChunk> so readers operate lock-free).
+struct CanChunk
+{
+    CanChunkHeader header{};
+    std::vector<std::uint8_t> payload{};
+    /// In-memory per-network frame counts and min timestamps for O(networks) eviction accounting.
+    std::vector<std::uint32_t> net_counts{};
+    std::vector<std::int64_t> net_min_at_ns{};
+
+    [[nodiscard]] std::size_t stored_bytes() const noexcept
+    {
+        return kCanLogChunkHeaderBytes + payload.size();
+    }
+};
+
+struct CanFrameRecord
+{
+    std::uint64_t seq = 0;
+    std::int64_t at_ns = 0;
+    std::uint16_t net_idx = 0;
+    std::uint32_t id = 0;
+    std::uint8_t flags = 0; ///< kCanFrameFlag*
+    std::uint8_t dlc = 0;
+    std::uint8_t data_len = 0;
+    std::array<std::uint8_t, 64> data{};
+
+    [[nodiscard]] constexpr bool extended() const noexcept { return (flags & kCanFrameFlagExtended) != 0; }
+    [[nodiscard]] constexpr bool rtr() const noexcept { return (flags & kCanFrameFlagRtr) != 0; }
+    [[nodiscard]] constexpr bool fd() const noexcept { return (flags & kCanFrameFlagFd) != 0; }
+};
+
+struct CanNetworkSummary
+{
+    std::string name{};
+    std::uint64_t total_frames = 0;
+    std::uint64_t dropped_frames = 0;
+    std::uint64_t untimed_dropped = 0;
+    std::optional<std::int64_t> dropped_from_ns{};
+    std::optional<std::int64_t> dropped_before_ns{};
+};
+
+struct CanRetention
+{
+    bool available = true;
+    bool recording = false;
+    bool closed = false;
+    bool clean_close = true;
+    std::uint64_t max_bytes = kDefaultCanMaxBytes;
+    std::uint64_t retained_bytes = 0;
+    std::uint32_t chunk_count = 0;
+    std::uint32_t chunk_target_bytes = kDefaultCanChunkTargetBytes;
+    std::uint64_t total_frames = 0;
+    std::uint64_t retained_frames = 0;
+    std::uint64_t dropped_frames = 0;
+    std::uint64_t untimed_dropped = 0;
+    std::uint64_t oldest_seq = 0;
+    std::uint64_t latest_seq = 0;
+    std::optional<std::int64_t> oldest_at_ns{};
+    std::optional<std::int64_t> latest_at_ns{};
+};
+
+struct CanSummaryResult
+{
+    CanRetention retention{};
+    std::vector<CanNetworkSummary> can_networks{};
+};
+
+enum class CanDaKind
+{
+    Specific, ///< PDU1 (PF < 240) with DA != 0xFF
+    Global,   ///< PDU1 (PF < 240) with DA == 0xFF
+    None,     ///< PDU2 (PF >= 240)
+};
+
+enum class CanScanDirection
+{
+    Forward,  ///< oldest -> newest starting after after_seq
+    Backward, ///< newest -> oldest starting before before_seq (items returned ascending)
+};
+
+struct CanFilter
+{
+    std::vector<std::string> can_networks{};
+    std::vector<std::uint32_t> can_ids{};
+    std::optional<bool> extended{};
+    std::optional<bool> rtr{};
+    std::optional<bool> fd{};
+    std::vector<std::uint32_t> pgns{};
+    std::vector<std::uint8_t> sas{};
+    std::vector<std::uint8_t> das{};
+    std::optional<CanDaKind> da_kind{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+
+    [[nodiscard]] bool has_frame_filter() const noexcept
+    {
+        return !can_networks.empty() || !can_ids.empty() || extended.has_value() || rtr.has_value() || fd.has_value() ||
+               !pgns.empty() || !sas.empty() || !das.empty() || da_kind.has_value();
+    }
+};
+
+struct CanQueryRequest
+{
+    CanFilter filter{};
+    CanScanDirection direction = CanScanDirection::Forward;
+    std::optional<std::uint64_t> after_seq{};
+    std::optional<std::uint64_t> before_seq{};
+    std::uint32_t limit = kDefaultCanQueryLimit;
+    std::uint32_t scan_limit_chunks = kDefaultCanScanLimitChunks;
+};
+
+struct CanQueryResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    std::vector<CanFrameRecord> items{}; ///< Always in ascending frame_seq order.
+    bool has_more = false;
+    bool scan_limited = false;
+    std::optional<std::uint64_t> cursor_seq{};
+    std::uint32_t scanned_chunks = 0;
+    std::uint32_t skipped_chunks = 0;
+    std::uint32_t total_chunks_in_range = 0;
+    bool requested_evicted = false;
+};
+
+struct CanBucketsRequest
+{
+    CanFilter filter{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+    std::uint32_t bucket_count = kDefaultCanBucketCount;
+    std::uint32_t scan_limit_chunks = kMaxCanScanLimitChunks;
+    std::optional<std::uint64_t> after_seq{};
+    bool exact = false;
+};
+
+struct CanBucket
+{
+    std::int64_t from_ns = 0;
+    std::int64_t to_ns = 0;
+    std::uint64_t count = 0;
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+};
+
+struct CanBucketsResult
+{
+    CanRetention retention{};
+    std::vector<CanBucket> buckets{};
+    bool approximate = false;
+    bool complete = true;
+    std::optional<std::uint64_t> cursor_seq{};
+    std::uint32_t scanned_chunks = 0;
+    std::uint32_t skipped_chunks = 0;
+};
+
+// ---- in-memory chunked ring buffer -------------------------------------------------------------
+
+/// Thread-safe, byte-budgeted binary chunked ring buffer for CAN frames.
+///
+/// Concurrency contract:
+/// - `mutex_` is strictly a leaf lock (never invokes callbacks, never acquires another lock, never
+///   performs disk I/O).
+/// - `append()` and `note_untimed_dropped()` hold `mutex_` only for O(1) buffer appends (plus
+///   chunk seal/eviction once per ~2,730 frames).
+/// - `query()` and `buckets()` hold `mutex_` ONLY to copy metadata and bump `shared_ptr<const CanChunk>`
+///   refcounts (plus copying the small active chunk if non-empty), then release `mutex_` before any
+///   Bloom check, frame decoding, filtering, or bucket aggregation.
+class CanRingLog
+{
+public:
+    explicit CanRingLog(std::vector<std::string> networks, CanRingOptions options = {});
+
+    /// Appends one timed CAN frame and returns its canonical 1-based monotonic `frame_seq` (0 if closed
+    /// or `net_idx` is out of range).
+    std::uint64_t append(SimTime at, std::uint16_t net_idx, std::uint32_t id, bool extended, bool rtr, bool fd,
+                         std::uint8_t dlc, std::span<const std::uint8_t> data) noexcept;
+
+    /// Records `count` untimed frames rejected because SIL Kit delivered `timestamp < 0`.
+    void note_untimed_dropped(std::uint16_t net_idx, std::uint64_t count = 1) noexcept;
+
+    /// Seals any trailing uncommitted active chunk, optionally applies a deterministic scenario
+    /// cutoff, and transitions the ring to read-only closed state. Idempotent.
+    void close(std::optional<CanCutoff> cutoff = std::nullopt);
+
+    [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
+    [[nodiscard]] std::uint64_t max_bytes() const noexcept { return max_bytes_; }
+    [[nodiscard]] std::uint32_t chunk_target_bytes() const noexcept { return chunk_target_bytes_; }
+
+    [[nodiscard]] CanSummaryResult summary() const;
+    [[nodiscard]] CanQueryResult query(const CanQueryRequest& request) const;
+    [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
+
+    /// Writes the retained chunks (with optional cutoff) to a versioned `.canlog` file.
+    /// Returns an empty string on success, or an error description on failure.
+    [[nodiscard]] std::string write_file(const std::filesystem::path& path,
+                                         std::optional<CanCutoff> cutoff = std::nullopt) const;
+
+    /// Populates `record`'s bounded JSON preview (`can_frames[]` + untimed/dropped accounting)
+    /// from the newest retained frames satisfying `cutoff`.
+    void populate_timeline_preview(TimelineRecord& record, std::optional<CanCutoff> cutoff = std::nullopt) const;
+
+private:
+    struct NetStats
+    {
+        std::uint64_t total_frames = 0;
+        std::uint64_t dropped_frames = 0;
+        std::uint64_t untimed_dropped = 0;
+        std::optional<std::int64_t> dropped_from_ns{};
+    };
+
+    struct Snapshot
+    {
+        CanRetention retention{};
+        std::vector<CanNetworkSummary> network_summaries{};
+        std::vector<std::shared_ptr<const CanChunk>> chunks{};
+    };
+
+    void reset_active_locked();
+    void seal_active_locked();
+    void evict_locked() noexcept;
+    [[nodiscard]] Snapshot take_snapshot_locked(std::optional<CanCutoff> cutoff) const;
+    [[nodiscard]] std::optional<std::int64_t> oldest_kept_for_net_locked(std::size_t net_idx,
+                                                                         const CanChunk* active_opt) const noexcept;
+
+    std::vector<std::string> networks_{};
+    std::uint64_t max_bytes_ = kDefaultCanMaxBytes;
+    std::uint32_t chunk_target_bytes_ = kDefaultCanChunkTargetBytes;
+
+    mutable std::mutex mutex_;
+    bool closed_ = false;
+    std::uint64_t next_seq_ = 1;
+    std::uint64_t total_frames_ = 0;
+    std::uint64_t retained_frames_ = 0;
+    std::uint64_t dropped_frames_ = 0;
+    std::uint64_t untimed_dropped_ = 0;
+    std::uint64_t retained_sealed_bytes_ = 0;
+    std::vector<NetStats> net_stats_{};
+    std::deque<std::shared_ptr<const CanChunk>> sealed_chunks_{};
+    std::unique_ptr<CanChunk> active_chunk_{};
+};
+
+// ---- offline .canlog v1 file reader ------------------------------------------------------------
+
+/// Offline reader for `.canlog` v1 binary files implementing exact query/summary/buckets parity
+/// with `CanRingLog`. Reads only header, network table, chunk index, drop table, and footer on
+/// open; decodes only chunks that pass metadata/Bloom filters during queries.
+class CanLogFileReader
+{
+public:
+    CanLogFileReader() = default;
+
+    /// Opens `path`, validating header/footer/index (falling back to forward chunk recovery if the
+    /// footer is missing/truncated, reporting `retention.clean_close = false`).
+    /// Returns empty string on success, or an error description on failure.
+    [[nodiscard]] std::string open(const std::filesystem::path& path);
+
+    [[nodiscard]] bool is_open() const noexcept { return open_; }
+    [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
+    [[nodiscard]] CanSummaryResult summary() const;
+    [[nodiscard]] CanQueryResult query(const CanQueryRequest& request) const;
+    [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
+
+private:
+    bool open_ = false;
+    std::filesystem::path path_{};
+    std::vector<std::string> networks_{};
+    CanRetention retention_{};
+    std::vector<CanNetworkSummary> network_summaries_{};
+    std::vector<CanChunkHeader> chunk_index_{};
+};
+
+} // namespace vehicle_sil::scenario

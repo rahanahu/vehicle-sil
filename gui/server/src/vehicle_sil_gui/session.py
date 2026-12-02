@@ -334,10 +334,18 @@ class Session:
                 st.items.append((st.next_order(), ("event", event, size)))
             return []
         if kind == "can_status":
-            self.can_trace.on_status(event["state"], event["networks"])
+            self.can_trace.on_status(
+                event["state"],
+                event["networks"],
+                max_bytes=event.get("max_bytes"),
+            )
             return [{"type": "can_status", "run_id": self.id, "can": self.can_trace.summary()}]
         if kind == "can_batch":
-            if self.can_trace.add_batch(event["networks"], event["frames"]):
+            if self.can_trace.add_batch(
+                event["networks"],
+                event["frames"],
+                seqs=event.get("seqs"),
+            ):
                 return [{"type": "can_status", "run_id": self.id, "can": self.can_trace.summary()}]
             return []
         if kind == "can_dropped":

@@ -1312,18 +1312,100 @@ void timeline_can(const Options& o)
                 require(contains(optTl, "\"network\": \"J1939_CAN\","), "optional run recorded CAN frames:\n" + optTl);
             }
 
-            // --record-can refused on test, serve, connections, and duplicate --record-can refused (exit 4).
+            // Binary .canlog sidecar verification + --can-max-bytes (CLI and request file):
+            // 1. Sibling .canlog files exist for recorded runs (including failing tail and stdin stop),
+            //    carry valid VSLCAN01 header and VSLEND01 clean-close footer, and match timeline.json "can_log".
+            // 2. Baseline without --record-can writes no .canlog sidecar and no "can_log" metadata.
+            {
+                const auto read_le32 = [](const std::string& bytes, std::size_t off) -> std::uint32_t {
+                    return static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off])) |
+                           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 1])) << 8u) |
+                           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 2])) << 16u) |
+                           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 3])) << 24u);
+                };
+                const auto read_le64 = [&](const std::string& bytes, std::size_t off) -> std::uint64_t {
+                    return static_cast<std::uint64_t>(read_le32(bytes, off)) |
+                           (static_cast<std::uint64_t>(read_le32(bytes, off + 4)) << 32u);
+                };
+                const auto check_canlog = [&](const fs::path& canlogPath, std::uint64_t expectedMaxBytes,
+                                              const std::string& timelineText, const std::string& label) {
+                    require(fs::exists(canlogPath), label + ": sibling .canlog missing: " + canlogPath.string());
+                    std::ifstream in(canlogPath, std::ios::binary);
+                    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    require(raw.size() >= 128, label + ": .canlog too small: " + std::to_string(raw.size()));
+                    require(raw.compare(0, 8, "VSLCAN01") == 0, label + ": bad .canlog header magic");
+                    const std::uint64_t hdrMaxBytes = read_le64(raw, 16);
+                    require(hdrMaxBytes == expectedMaxBytes,
+                            label + ": header max_bytes=" + std::to_string(hdrMaxBytes) +
+                                " != " + std::to_string(expectedMaxBytes));
+                    const std::size_t foff = raw.size() - 64;
+                    require(raw.compare(foff + 56, 8, "VSLEND01") == 0, label + ": bad .canlog footer magic");
+                    const std::uint32_t footerFlags = read_le32(raw, foff + 20);
+                    const std::uint64_t totalRecorded = read_le64(raw, foff + 24);
+                    const std::uint64_t retained = read_le64(raw, foff + 32);
+                    const std::uint64_t oldestSeq = read_le64(raw, foff + 40);
+                    const std::uint64_t latestSeq = read_le64(raw, foff + 48);
+                    require(totalRecorded > 0 && retained == totalRecorded && oldestSeq == 1 &&
+                                latestSeq == totalRecorded && (footerFlags & 1u) != 0,
+                            label + ": unexpected footer counts/flags (total=" + std::to_string(totalRecorded) +
+                                ", retained=" + std::to_string(retained) + ", oldest=" + std::to_string(oldestSeq) +
+                                ", latest=" + std::to_string(latestSeq) + ", flags=" + std::to_string(footerFlags) + ")");
+                    require(contains(timelineText, "  \"can_log\": {\n"
+                                                   "    \"format\": 1,\n"
+                                                   "    \"max_bytes\": " + std::to_string(expectedMaxBytes) + ",\n"
+                                                   "    \"total_frames\": " + std::to_string(totalRecorded) + ",\n"
+                                                   "    \"retained_frames\": " + std::to_string(retained) + ",\n"),
+                            label + ": timeline.json can_log block mismatch:\n" + timelineText);
+                };
+
+                require(!fs::exists(exDir / "disc_base.canlog"), "baseline without --record-can must not write .canlog");
+                require(!contains(baseDiscText, "\"can_log\""), "baseline timeline must omit can_log");
+                check_canlog(exDir / "disc_can_max.canlog", 67108864u, canMaxText, "disc_can_max");
+                check_canlog(exDir / "end_can_max.canlog", 67108864u, canEndMaxText, "end_can_max");
+                check_canlog(exDir / "fail_can_tail.canlog", 67108864u, failCanTailText, "fail_can_tail");
+                check_canlog(exDir / "manual_can.canlog", 67108864u, manualCanText, "manual_can");
+                require(fs::exists(exDir / "manual_can_stop.canlog"), "manual_can_stop must flush sibling .canlog");
+
+                const Captured budgetCli = launch(
+                    o,
+                    {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                     "--record-can", "--can-max-bytes", "65536", "--timeline", "budget_cli.json"},
+                    exDir);
+                expect_code(budgetCli, 0, "run --record-can --can-max-bytes 65536");
+                check_canlog(exDir / "budget_cli.canlog", 65536u, read_text(exDir / "budget_cli.json"), "budget_cli");
+
+                write_file(exDir / "req_can_budget.json",
+                           "{\n"
+                           "  \"vehicle_sil_run_request\": 1,\n"
+                           "  \"scenario\": \"end_at_claim.yaml\",\n"
+                           "  \"record_can\": true,\n"
+                           "  \"can_max_bytes\": 65536\n"
+                           "}\n");
+                const Captured budgetReq = launch(
+                    o,
+                    {"run", "simulation.yaml", "--request", "req_can_budget.json", "--timeline", "budget_req.json"},
+                    exDir);
+                expect_code(budgetReq, 0, "run --request with record_can + can_max_bytes");
+                expect_text(read_text(exDir / "budget_req.json"), read_text(exDir / "budget_cli.json"),
+                            "request file can_max_bytes timeline parity with CLI");
+                check_canlog(exDir / "budget_req.canlog", 65536u, read_text(exDir / "budget_req.json"), "budget_req");
+            }
+
+            // --record-can / --can-max-bytes refused on unsupported subcommands or invalid combinations (exit 4).
             vehicle_sil::process::CaptureOptions rawOpts;
             rawOpts.timeout = scaled_timeout(30s);
             rawOpts.working_directory = exDir;
             for (const std::vector<std::string>& badArgs : std::vector<std::vector<std::string>>{
                      {"test", "simulation.yaml", "--record-can", "scenarios/engine_disconnect.yaml"},
+                     {"test", "simulation.yaml", "--can-max-bytes", "65536", "scenarios/engine_disconnect.yaml"},
                      {"serve", "simulation.yaml", "--record-can"},
                      {"connections", "simulation.yaml", "--record-can"},
-                     {"run", "simulation.yaml", "--record-can", "--record-can"}})
+                     {"run", "simulation.yaml", "--record-can", "--record-can"},
+                     {"run", "simulation.yaml", "--can-max-bytes", "65536", "--timeline", "bad.json"},
+                     {"run", "simulation.yaml", "--record-can", "--can-max-bytes", "1024", "--timeline", "bad.json"}})
             {
                 const Captured bad = vehicle_sil::process::run_captured(o.launch, badArgs, rawOpts);
-                expect_code(bad, 4, "refuse --record-can on unsupported subcommand or duplicate");
+                expect_code(bad, 4, "refuse --record-can / --can-max-bytes on unsupported subcommand or invalid usage");
             }
         }
 }

@@ -1,6 +1,8 @@
+import { CdkVirtualScrollViewport, ScrollingModule } from '@angular/cdk/scrolling';
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   ElementRef,
   afterRenderEffect,
   computed,
@@ -16,9 +18,13 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
+  CanFilterParams,
   CanFrame,
   CanLatestEntry,
+  CanQueryState,
   CanVisibilityState,
+  MAX_WINDOW_ROWS,
+  createCanQueryController,
   isCanLatestStale,
   isRunActive,
   parseCanHexId,
@@ -27,8 +33,10 @@ import { EMPTY, Subject, switchMap, takeUntil } from 'rxjs';
 import { AuthToken } from '../core/auth/auth-token';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
+import { GUI_CLIENT } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
+import { CanDensityBar } from './can-density-bar';
 import {
   CanReplayLoadResult,
   CanReplayLoader,
@@ -74,10 +82,25 @@ export interface SelectedLatestMeta {
   lastIntervalMs: number | null;
 }
 
-/** 既定で DOM に描画する最新フレーム件数の上限（10,000 件保持しても描画を軽く保つ）。 */
+/** 既定で DOM に描画する最新フレーム件数の上限（仮想スクロールと併用して古い範囲を段階表示）。 */
 export const DEFAULT_RENDER_WINDOW = 300;
 /** 「さらに表示」で広げる件数。 */
 export const RENDER_WINDOW_STEP = 500;
+/** 仮想スクロール 1 行あたりの固定高さ（px）。CSS の `.tr` / `td` と一致させる。 */
+export const CAN_TRACE_ROW_PX = 28;
+/** 仮想スクロール表ヘッダーの目安高さ（px）。 */
+const CAN_TRACE_HEADER_PX = 34;
+/** ライブ追従中の WS `can_frames` バーストを UI シグナルへ反映する最小間隔（10 Hz）。 */
+export const LIVE_UPDATE_THROTTLE_MS = 100;
+/** サーバー検索フィルターのデバウンス間隔（ms）。 */
+const SERVER_FILTER_DEBOUNCE_MS = 150;
+
+interface LiveDisplaySlice {
+  readonly runId: string | null;
+  readonly frames: readonly CanFrame[];
+  readonly latest: readonly CanLatestEntry[];
+  readonly maxAtMs: number | null;
+}
 
 const HEX_DIGITS_RE = /^(?:0[xX])?([0-9a-fA-F]+)$/;
 
@@ -213,7 +236,7 @@ export interface DropBreakdownItem {
 @Component({
   selector: 'app-can-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatButtonModule, MatCardModule, RouterLink],
+  imports: [CanDensityBar, MatButtonModule, MatCardModule, RouterLink, ScrollingModule],
   templateUrl: './can-page.html',
   styleUrl: './can-page.css',
 })
@@ -222,18 +245,49 @@ export class CanPage {
   protected readonly monitor = inject(CanMonitor);
   protected readonly server = inject(ServerConnection);
   protected readonly simTime = inject(SimulationTime);
+  private readonly guiClient = inject(GUI_CLIENT);
+  private readonly destroyRef = inject(DestroyRef);
   private readonly language = inject(LanguageChoice);
   private readonly replayLoader = inject(CanReplayLoader);
   private readonly route = inject(ActivatedRoute, { optional: true });
   private readonly router = inject(Router, { optional: true });
+  private readonly queryController = createCanQueryController(this.guiClient);
 
-  private readonly tableWrapper = viewChild<ElementRef<HTMLElement>>('tableWrapper');
+  private readonly traceViewport = viewChild<CdkVirtualScrollViewport>('traceViewport');
+  private readonly latestViewport = viewChild<CdkVirtualScrollViewport>('latestViewport');
   private readonly fileInput = viewChild<ElementRef<HTMLInputElement>>('fileInput');
   private readonly cancelUrlLoad$ = new Subject<void>();
   private lastScrollTop = 0;
   private fileLoadSeq = 0;
   private focusAppliedKey: string | null = null;
   private pendingFocusScroll = false;
+  private liveThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverFilterTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastLiveFlushAt = Number.NEGATIVE_INFINITY;
+  private lastObservedRunId: string | null = this.monitor.runId();
+  private lastObservedPaused = this.monitor.pausedFollow();
+  private lastFetchedOverviewKey: string | null = null;
+  private lastServerFilterKey = '';
+  private pendingLiveSlice: LiveDisplaySlice | null = null;
+
+  protected readonly queryState = signal<CanQueryState>(this.queryController.state());
+
+  protected readonly traceRowPx = CAN_TRACE_ROW_PX;
+  protected readonly traceMinBufferPx = CAN_TRACE_ROW_PX * 5;
+  protected readonly traceMaxBufferPx = CAN_TRACE_ROW_PX * 10;
+  protected readonly traceHeaderOffsetPx = signal(0);
+  protected readonly latestHeaderOffsetPx = signal(0);
+  private readonly traceRangeTick = signal(0);
+  protected readonly trackFrameBySeq = (_index: number, frame: CanFrame) => frame.seq;
+  protected readonly trackLatestRow = (_index: number, row: CanLatestRow) => row.entry.key;
+
+  /** ライブ追従中の WS バーストを最大 10 Hz に間引いて反映する表示スライス。 */
+  private readonly throttledLive = signal<LiveDisplaySlice>({
+    runId: this.monitor.runId(),
+    frames: this.monitor.displayFrames(),
+    latest: this.monitor.displayLatest(),
+    maxAtMs: this.monitor.displayMaxAtMs(),
+  });
 
   /** リプレイのソース種別（null はライブモード）。 */
   protected readonly replaySourceKind = signal<'url' | 'file' | null>(null);
@@ -309,27 +363,161 @@ export class CanPage {
   );
   protected readonly newWhilePaused = this.monitor.newWhilePaused;
 
-  /** 表示中のフレーム列（リプレイ時はリプレイモデル、ライブ時は CanMonitor）。 */
-  protected readonly displayFrames = computed<readonly CanFrame[]>(() =>
-    this.isReplay() ? (this.replayModel()?.frames ?? []) : this.monitor.displayFrames(),
+  /** サーバー履歴（scrollback）を表示中か。 */
+  protected readonly isScrollback = computed(
+    () => !this.isReplay() && this.queryState().mode === 'scrollback',
   );
 
-  /** 選択可能なバス一覧（サーバー要約/リプレイのネットワーク + 表示中フレームに現れたネットワーク）。 */
+  /** サーバーから取得した最新の保持・押し出しメタデータ（リプレイ時は null）。 */
+  protected readonly serverRetention = computed(() =>
+    this.isReplay() ? null : this.queryState().retention,
+  );
+
+  /** サーバーリングバッファに残っている最古時刻（ms）。 */
+  protected readonly retentionOldestMs = computed<number | null>(() => {
+    const r = this.serverRetention();
+    if (!r) return null;
+    if (r.oldest_ms !== null && Number.isFinite(r.oldest_ms)) return r.oldest_ms;
+    if (r.oldest_at_ns !== null && Number.isFinite(r.oldest_at_ns)) return r.oldest_at_ns / 1e6;
+    return null;
+  });
+
+  /** 現在の UI フィルターからサーバー REST クエリへそのまま渡せる正確なフィルター条件。 */
+  protected readonly serverFilterParams = computed<CanFilterParams>(() => {
+    const params: CanFilterParams = {};
+    const bus = this.busFilter();
+    if (bus) params.networks = [bus];
+
+    if (this.mode() === 'raw') {
+      const format = this.formatFilter();
+      if (format === 'std') params.extended = false;
+      else if (format === 'ext') params.extended = true;
+
+      const idRaw = this.canIdFilter().trim();
+      const idHex = normalizeHexQuery(idRaw);
+      const idParsed = idRaw ? parseCanHexId(idRaw) : null;
+      if (
+        idParsed !== null &&
+        idHex !== null &&
+        ((format !== 'ext' && idHex.length === 3 && idParsed <= 0x7ff) || idHex.length === 8)
+      ) {
+        params.can_ids = [idParsed];
+      }
+      return params;
+    }
+
+    params.extended = true;
+    const srcRaw = this.j1939SrcFilter().trim();
+    const srcParsed = srcRaw ? parseHexByte(srcRaw, 0xff) : null;
+    if (srcParsed !== null) params.sas = [srcParsed];
+
+    const destMode = this.j1939DestMode();
+    if (destMode !== 'all') params.da_kind = destMode;
+    if (destMode === 'specific') {
+      const destRaw = this.j1939DestAddr().trim();
+      const destParsed = destRaw ? parseHexByte(destRaw, 0xfe) : null;
+      if (destParsed !== null) params.das = [destParsed];
+    }
+
+    const pgnRaw = this.j1939PgnFilter().trim();
+    const pgnHex = normalizeHexQuery(pgnRaw);
+    const pgnParsed = pgnRaw ? parseCanHexId(pgnRaw) : null;
+    if (pgnParsed !== null && pgnHex !== null && pgnHex.length >= 4 && pgnParsed <= 0x3ffff) {
+      params.pgns = [pgnParsed];
+    }
+    return params;
+  });
+
+  /** 表示中のフレーム列（リプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
+  protected readonly displayFrames = computed<readonly CanFrame[]>(() => {
+    if (this.isReplay()) return this.replayModel()?.frames ?? [];
+    if (this.queryState().mode === 'scrollback') return this.queryState().frames;
+    return this.throttledLive().frames;
+  });
+
+  /** サーバー側に現在の表示ウィンドウより古いフレームが存在し得るか。 */
+  protected readonly hasServerOlder = computed(() => {
+    if (this.isReplay()) return false;
+    const runId = this.monitor.runId();
+    const v = this.visibility();
+    if (!runId || (v !== 'recording' && v !== 'ended')) return false;
+    const qs = this.queryState();
+    if (qs.mode === 'scrollback') return qs.hasOlder;
+    const liveFrames = this.throttledLive().frames;
+    const oldestAvailable = Math.max(1, qs.retention?.oldest_seq ?? 1);
+    if (liveFrames.length > 0 && liveFrames[0].seq > oldestAvailable) return true;
+    if (this.snapshot().clientEvicted > 0) return true;
+    return (qs.retention?.retained_frames ?? 0) > liveFrames.length;
+  });
+
+  /** サーバー履歴表示中に新しい側のページがさらに残っているか。 */
+  protected readonly hasServerNewer = computed(
+    () => this.isScrollback() && this.queryState().hasNewer,
+  );
+
+  /** クライアント 4,000 件ウィンドウを超える履歴がサーバーに存在し、フィルター時にサーバー検索すべきか。 */
+  protected readonly hasDeepServerHistory = computed(() => {
+    if (this.isReplay()) return false;
+    const runId = this.monitor.runId();
+    const v = this.visibility();
+    if (!runId || (v !== 'recording' && v !== 'ended')) return false;
+    if (this.isScrollback()) return true;
+    if (this.snapshot().clientEvicted > 0) return true;
+    const retention = this.serverRetention();
+    return retention !== null && retention.retained_frames > this.throttledLive().frames.length;
+  });
+
+  /** 表示中ウィンドウの時刻範囲（密度バーのハイライト用）。 */
+  protected readonly activeTimeSpanMs = computed<{
+    readonly fromMs: number | null;
+    readonly toMs: number | null;
+  }>(() => {
+    const frames = this.renderedFrames();
+    let fromMs: number | null = null;
+    let toMs: number | null = null;
+    for (const frame of frames) {
+      const at = frame.atMs;
+      if (at !== null && Number.isFinite(at)) {
+        fromMs = at;
+        break;
+      }
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const at = frames[i].atMs;
+      if (at !== null && Number.isFinite(at)) {
+        toMs = at;
+        break;
+      }
+    }
+    return { fromMs, toMs };
+  });
+
+  /** 選択可能なバス一覧（サーバー要約/リプレイのネットワーク + 最新値エントリ/表示フレームに現れたネットワーク）。 */
   protected readonly availableBuses = computed<readonly string[]>(() => {
     const names = new Set<string>(
       this.isReplay() ? (this.replayModel()?.networks ?? []) : (this.summary()?.networks ?? []),
     );
-    for (const frame of this.displayFrames()) {
-      if (frame.network) names.add(frame.network);
+    if (!this.isReplay()) {
+      for (const net of this.queryState().networkSummaries) {
+        if (net.name) names.add(net.name);
+      }
+    }
+    for (const entry of this.allLatestEntries()) {
+      if (entry.latestFrame.network) names.add(entry.latestFrame.network);
+    }
+    if (!this.isReplay() && this.snapshot().latestOverflow > 0) {
+      for (const frame of this.displayFrames()) {
+        if (frame.network) names.add(frame.network);
+      }
     }
     return [...names].sort();
   });
 
-  /** J1939 モードで除外された 11-bit 標準フレーム件数。 */
+  /** J1939 モードで除外された 11-bit 標準フレーム件数（遅延デコードを避けて extended フラグのみ検査）。 */
   protected readonly excludedStdCount = computed(() => {
     let count = 0;
     for (const frame of this.displayFrames()) {
-      if (!frame.extended || frame.j1939 === null) count += 1;
+      if (!frame.extended) count += 1;
     }
     return count;
   });
@@ -392,10 +580,14 @@ export class CanPage {
     };
   });
 
-  /** 現在のモードとフィルターに一致するフレーム列（古い順）。 */
+  /** 現在のモードとフィルターに一致するフレーム列（古い順）。Raw 無絞り込み時はコピーせず O(1) で返す。 */
   protected readonly filteredFrames = computed<readonly CanFrame[]>(() => {
+    const frames = this.displayFrames();
+    if (this.mode() === 'raw' && !this.hasActiveFilters()) {
+      return frames;
+    }
     const match = this.frameMatcher();
-    return this.displayFrames().filter(match);
+    return frames.filter(match);
   });
 
   /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合。 */
@@ -405,7 +597,7 @@ export class CanPage {
 
   /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
   protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() =>
-    this.isReplay() ? (this.replayModel()?.latest ?? []) : this.monitor.displayLatest(),
+    this.isReplay() ? (this.replayModel()?.latest ?? []) : this.throttledLive().latest,
   );
 
   /** ID 別最新値に集計された総フレーム数（リング押し出しの影響を受けない）。 */
@@ -426,7 +618,7 @@ export class CanPage {
       const m = this.replayModel();
       return m ? (m.durationMs ?? m.maxAtMs) : null;
     }
-    const maxFrame = this.monitor.displayMaxAtMs();
+    const maxFrame = this.throttledLive().maxAtMs;
     const simMs = this.pausedFollow() ? this.monitor.pausedSimMs() : this.simTime.simMs();
     const validSim = simMs !== null && Number.isFinite(simMs) ? simMs : null;
     if (validSim === null) return maxFrame;
@@ -618,6 +810,115 @@ export class CanPage {
   constructor() {
     // この画面が開いている間だけライブ CAN フレーム購読を有効化する（離脱時に自動で unwatch_can）
     this.monitor.watch();
+    const stopQuerySub = this.queryController.subscribe((next) => this.queryState.set(next));
+    this.destroyRef.onDestroy(() => {
+      stopQuerySub();
+      this.clearLiveThrottleTimer();
+      this.clearServerFilterTimer();
+      this.queryController.dispose();
+    });
+
+    // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ時は停止）
+    effect(() => {
+      if (this.isReplay()) {
+        this.clearServerFilterTimer();
+        this.lastFetchedOverviewKey = null;
+        this.queryController.dispose();
+        return;
+      }
+      const runId = this.monitor.runId();
+      const vis = this.visibility();
+      this.queryController.setRun(runId);
+      if (!runId || (vis !== 'recording' && vis !== 'ended')) {
+        this.lastFetchedOverviewKey = null;
+        return;
+      }
+      const overviewKey = `${runId}:${vis}`;
+      if (overviewKey !== this.lastFetchedOverviewKey) {
+        this.lastFetchedOverviewKey = overviewKey;
+        const filter = untracked(() => this.serverFilterParams());
+        void this.queryController.refreshSummary();
+        void this.queryController.loadBuckets(filter);
+      }
+    });
+
+    // クライアント保持上限を超える長期記録でフィルターが変わったらサーバー側クエリと密度バーを更新する
+    effect(() => {
+      const deep = this.hasDeepServerHistory();
+      const filter = this.serverFilterParams();
+      const activeFilters = this.hasActiveFilters();
+      const key = JSON.stringify(filter);
+      if (!deep) {
+        this.clearServerFilterTimer();
+        this.lastServerFilterKey = key;
+        return;
+      }
+      if (key === this.lastServerFilterKey) return;
+      this.lastServerFilterKey = key;
+      if (!activeFilters && !untracked(() => this.isScrollback())) return;
+
+      this.clearServerFilterTimer();
+      this.serverFilterTimer = setTimeout(() => {
+        this.serverFilterTimer = null;
+        if (this.isLiveRunning() && !this.pausedFollow()) {
+          this.monitor.pauseFollow(this.simTime.simMs());
+        }
+        this.renderWindow.set(MAX_WINDOW_ROWS);
+        void this.queryController.queryLatest(filter);
+        void this.queryController.loadBuckets(filter);
+      }, SERVER_FILTER_DEBOUNCE_MS);
+    });
+
+    // ライブ追従中の WS バーストを最大 10 Hz（100 ms 間隔）に集約する。
+    // 一時停止・再開・クリア・実行切替・終了は即時反映し操作の応答性を損なわない。
+    effect(() => {
+      const runId = this.monitor.runId();
+      const frames = this.monitor.displayFrames();
+      const latest = this.monitor.displayLatest();
+      const maxAtMs = this.monitor.displayMaxAtMs();
+      const paused = this.monitor.pausedFollow();
+      const running = this.isLiveRunning();
+      const next: LiveDisplaySlice = { runId, frames, latest, maxAtMs };
+
+      const runSwitched = runId !== this.lastObservedRunId;
+      const pauseToggled = paused !== this.lastObservedPaused;
+      const cleared = frames.length === 0 && latest.length === 0;
+      this.lastObservedRunId = runId;
+      this.lastObservedPaused = paused;
+
+      if (!running || paused || runSwitched || pauseToggled || cleared) {
+        this.clearLiveThrottleTimer();
+        this.pendingLiveSlice = null;
+        this.lastLiveFlushAt =
+          running && !paused && frames.length > 0 ? Date.now() : Number.NEGATIVE_INFINITY;
+        untracked(() => this.throttledLive.set(next));
+        return;
+      }
+
+      const now = Date.now();
+      const elapsed = now - this.lastLiveFlushAt;
+      if (elapsed >= LIVE_UPDATE_THROTTLE_MS) {
+        this.clearLiveThrottleTimer();
+        this.pendingLiveSlice = null;
+        this.lastLiveFlushAt = now;
+        untracked(() => this.throttledLive.set(next));
+        return;
+      }
+
+      this.pendingLiveSlice = next;
+      if (this.liveThrottleTimer === null) {
+        const delay = Math.max(1, LIVE_UPDATE_THROTTLE_MS - elapsed);
+        this.liveThrottleTimer = setTimeout(() => {
+          this.liveThrottleTimer = null;
+          const pending = this.pendingLiveSlice;
+          this.pendingLiveSlice = null;
+          this.lastLiveFlushAt = Date.now();
+          if (pending !== null) {
+            this.throttledLive.set(pending);
+          }
+        }, delay);
+      }
+    });
 
     // 実行停止・終了後は追従一時停止状態を解除し、「継続中」バナーを残さない
     effect(() => {
@@ -698,31 +999,87 @@ export class CanPage {
       }
     });
 
-    // ライブ追従中は末尾へ、リプレイのフォーカス時は最寄り行へスクロールする
+    // 仮想スクロールの描画範囲更新（初回アタッチ含む）に合わせてヘッダー位置とスクロール追従を同期する
+    effect((onCleanup) => {
+      const viewport = this.traceViewport();
+      if (!viewport) return;
+      const sub = viewport.renderedRangeStream.subscribe(() => {
+        this.syncTraceHeaderOffset();
+        this.traceRangeTick.update((v) => v + 1);
+      });
+      onCleanup(() => sub.unsubscribe());
+    });
+
+    effect((onCleanup) => {
+      const viewport = this.latestViewport();
+      if (!viewport) return;
+      const sub = viewport.renderedRangeStream.subscribe(() => {
+        this.syncLatestHeaderOffset();
+      });
+      onCleanup(() => sub.unsubscribe());
+    });
+
+    // ライブ追従中は末尾へ、リプレイのフォーカス時は最寄り行へ仮想スクロールする
     afterRenderEffect(() => {
-      if (this.viewKind() !== 'trace') return;
+      if (this.viewKind() === 'latest') {
+        const count = this.latestRows().length;
+        const viewport = this.latestViewport();
+        if (viewport && count > 0) {
+          viewport.checkViewportSize();
+          this.syncLatestHeaderOffset();
+        }
+        return;
+      }
+
       const rows = this.renderedFrames();
-      const el = this.tableWrapper()?.nativeElement;
-      if (!el || rows.length === 0) return;
+      const viewport = this.traceViewport();
+      this.traceRangeTick();
+      if (!viewport || rows.length === 0) return;
+
+      viewport.checkViewportSize();
+      const vpSize = viewport.getViewportSize();
 
       if (this.isReplay()) {
         // focusMatch() と focusRequestSeq() を購読し、フォーカス更新後に最寄り行を中央へスクロールする
-        this.focusMatch();
+        const match = this.focusMatch();
         this.focusRequestSeq();
-        if (!this.pendingFocusScroll) return;
-        const target = el.querySelector<HTMLElement>(
-          '[data-testid="can-row"][data-focus-nearest="true"]',
-        );
-        if (target) {
-          target.scrollIntoView?.({ block: 'center' });
+        if (!this.pendingFocusScroll || !match) {
+          this.syncTraceHeaderOffset();
+          return;
+        }
+        if (vpSize <= 0 || viewport.getDataLength() !== rows.length) {
+          return;
+        }
+        const filtered = this.filteredFrames();
+        const sliceStart = filtered.length - rows.length;
+        const renderedIdx = match.primaryIndex - sliceStart;
+        if (renderedIdx >= 0 && renderedIdx < rows.length) {
+          const targetOffset = Math.max(
+            0,
+            renderedIdx * CAN_TRACE_ROW_PX - Math.max(0, (vpSize - CAN_TRACE_ROW_PX) / 2),
+          );
+          viewport.scrollToOffset(targetOffset);
+          this.syncTraceHeaderOffset();
           this.pendingFocusScroll = false;
         }
         return;
       }
 
-      if (!this.isLiveRunning() || this.pausedFollow()) return;
-      el.scrollTop = el.scrollHeight;
+      if (!this.isLiveRunning() || this.pausedFollow() || this.isScrollback()) {
+        this.syncTraceHeaderOffset();
+        return;
+      }
+      const el = viewport.elementRef.nativeElement;
+      const targetBottom = Math.max(
+        0,
+        el.scrollHeight - el.clientHeight,
+        rows.length * CAN_TRACE_ROW_PX + CAN_TRACE_HEADER_PX - el.clientHeight,
+      );
+      if (targetBottom > 0) {
+        viewport.scrollToOffset(targetBottom);
+      }
       this.lastScrollTop = el.scrollTop;
+      this.syncTraceHeaderOffset();
     });
   }
 
@@ -823,11 +1180,24 @@ export class CanPage {
   }
 
   protected resumeFollow(): void {
+    this.clearServerFilterTimer();
+    this.queryController.returnToLive();
     this.renderWindow.set(DEFAULT_RENDER_WINDOW);
     this.monitor.resumeFollow();
   }
 
+  protected returnToLiveTail(): void {
+    this.clearServerFilterTimer();
+    this.queryController.returnToLive();
+    this.renderWindow.set(DEFAULT_RENDER_WINDOW);
+    if (this.monitor.pausedFollow()) {
+      this.monitor.resumeFollow();
+    }
+  }
+
   protected clearBuffer(): void {
+    this.clearServerFilterTimer();
+    this.queryController.returnToLive();
     this.renderWindow.set(DEFAULT_RENDER_WINDOW);
     this.monitor.clear();
   }
@@ -844,7 +1214,33 @@ export class CanPage {
   }
 
   protected loadEarlier(): void {
-    this.renderWindow.update((n) => n + RENDER_WINDOW_STEP);
+    if (this.hiddenEarlierCount() > 0) {
+      this.renderWindow.update((n) => n + RENDER_WINDOW_STEP);
+      return;
+    }
+    if (this.hasServerOlder() && !this.queryState().loading) {
+      this.triggerServerLoadOlder();
+    }
+  }
+
+  protected loadNewer(): void {
+    if (this.hasServerNewer() && !this.queryState().loading) {
+      void this.queryController.loadNewer();
+    }
+  }
+
+  protected jumpToBucketMs(targetMs: number): void {
+    if (this.isReplay()) return;
+    if (this.isLiveRunning() && !this.pausedFollow()) {
+      this.monitor.pauseFollow(this.simTime.simMs());
+    }
+    this.viewKind.set('trace');
+    this.renderWindow.set(MAX_WINDOW_ROWS);
+    void this.queryController.jumpToTime(targetMs, { filter: this.serverFilterParams() });
+  }
+
+  protected cancelScan(): void {
+    this.queryController.cancel();
   }
 
   protected resetRenderWindow(): void {
@@ -895,15 +1291,63 @@ export class CanPage {
   }
 
   protected onTableScroll(): void {
-    if (!this.isLiveRunning() || this.viewKind() !== 'trace') return;
-    const el = this.tableWrapper()?.nativeElement;
+    this.syncTraceHeaderOffset();
+    if (this.viewKind() !== 'trace') return;
+    const el = this.traceViewport()?.elementRef.nativeElement;
     if (!el) return;
     const top = el.scrollTop;
     const nearBottom = el.scrollHeight - el.clientHeight - top < 24;
-    if (!nearBottom && top < this.lastScrollTop - 4 && !this.pausedFollow()) {
+    const scrolledUp = top < this.lastScrollTop - 4;
+    if (this.isLiveRunning() && !nearBottom && scrolledUp && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
+    if (
+      !this.isReplay() &&
+      top <= 8 &&
+      scrolledUp &&
+      this.hiddenEarlierCount() === 0 &&
+      this.hasServerOlder() &&
+      !this.queryState().loading
+    ) {
+      this.triggerServerLoadOlder();
+    }
     this.lastScrollTop = top;
+  }
+
+  private triggerServerLoadOlder(): void {
+    if (this.isLiveRunning() && !this.pausedFollow()) {
+      this.monitor.pauseFollow(this.simTime.simMs());
+    }
+    this.renderWindow.set(MAX_WINDOW_ROWS);
+    void this.queryController.loadOlder(this.throttledLive().frames);
+  }
+
+  protected syncTraceHeaderOffset(): void {
+    const offset = this.traceViewport()?.getOffsetToRenderedContentStart() ?? 0;
+    if (offset !== untracked(() => this.traceHeaderOffsetPx())) {
+      this.traceHeaderOffsetPx.set(offset);
+    }
+  }
+
+  protected syncLatestHeaderOffset(): void {
+    const offset = this.latestViewport()?.getOffsetToRenderedContentStart() ?? 0;
+    if (offset !== untracked(() => this.latestHeaderOffsetPx())) {
+      this.latestHeaderOffsetPx.set(offset);
+    }
+  }
+
+  private clearLiveThrottleTimer(): void {
+    if (this.liveThrottleTimer !== null) {
+      clearTimeout(this.liveThrottleTimer);
+      this.liveThrottleTimer = null;
+    }
+  }
+
+  private clearServerFilterTimer(): void {
+    if (this.serverFilterTimer !== null) {
+      clearTimeout(this.serverFilterTimer);
+      this.serverFilterTimer = null;
+    }
   }
 
   protected statusLabel(status: CanLatestStatus): string {

@@ -2,7 +2,7 @@
 
 [English](../timeline.md)
 
-このリファレンスは、`--timeline <file>`、`--record`、`--record-events`、`--record-can`、`--record-after-fail-ms`、タイムラインのページ、および `vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）を説明します。
+このリファレンスは、`--timeline <file>`、`--record`、`--record-events`、`--record-can`、`--can-max-bytes`、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）、および併設される `.canlog` バイナリ CAN リングログ形式を説明します。
 
 | 探すもの | 見る先 |
 |---|---|
@@ -12,7 +12,8 @@
 | `lines[]` と `dither` の線 | [入力の線（`lines[]`）](#入力の線lines) |
 | `recorded_to_ms` とタイムステップによる違い | [記録の終わり（`recorded_to_ms`）](#記録の終わりrecorded_to_ms) |
 | 構造化 ECU イベント（`events[]`） | [仮想時刻付き ECU イベント（`events[]`）](#仮想時刻付き-ecu-イベントevents) |
-| 仮想時刻付き CAN フレーム（`can_frames[]`） | [仮想時刻付き CAN フレーム（`can_frames[]`）](#仮想時刻付き-can-フレームcan_frames) |
+| 仮想時刻付き CAN フレーム（`can_frames[]` と `.canlog`） | [仮想時刻付き CAN フレーム（`can_frames[]`）](#仮想時刻付き-can-フレームcan_frames) |
+| バイナリ CAN リングログ（`.canlog`、形式 1） | [バイナリ CAN リングログ（`.canlog`、形式 1）](#バイナリ-can-リングログcanlog形式-1) |
 | 点・イベント・CAN フレームの上限（`dropped`） | [上限](#上限) |
 
 `run` に `--timeline <file>` を付けると、シナリオ実行（`--scenario`）または `--record`（要求ファイル・`serve` `intent` の `"record"` を含む）を 1 つ以上指定した手動実行、もしくは `--record-events` / `"record_events"` や `--record-can` / `"record_can"` を有効にした手動実行で仮想時刻に沿って記録した値（および有効時は仮想時刻付きの構造化 ECU イベントや CAN フレーム）を、1 つの JSON のファイルに書きます。グラフにする道具や、2 つの実行を比べる道具が読むためのファイルです。`vehicle_sil_launch version --json` の `features` に `timeline` があればシナリオのタイムライン、`manual-timeline` があれば手動実行のタイムライン、`record-events` があれば仮想時刻付き ECU イベント記録、`record-can` があれば仮想時刻付き CAN フレーム記録が使えます。
@@ -34,7 +35,8 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 | `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` と `sampled`） | 標準のシナリオのグラフ表示、合否調査、シナリオで使う変数の推移確認 |
 | `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`、`recorded: true`）を追加 | シナリオが読み書きしない ECU 変数を記録したいとき、または `--scenario` なしの手動実行で変数を記録したいとき |
 | `--record-events` | `events[]` を追加: 仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
-| `--record-can` | `can_frames[]` を追加: 設定されたすべての `can` ネットワークの仮想時刻付き CAN フレーム（受動的な受信専用 SIL Kit オブザーバーで記録） | J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: no J1939 counters` のとき） |
+| `--record-can` | `can_frames[]`（上限付き JSON プレビュー）を追加し、バイト予算付きの完全なリングログを `<timeline>.canlog` へ書き出す（あわせて最上位の `can_log` 要約メタデータを出力）。設定されたすべての `can` ネットワークの仮想時刻付き CAN フレームを受動的な受信専用 SIL Kit オブザーバーで記録 | 短時間から 15 分以上の実行まで J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: no J1939 counters` のとき） |
+| `--can-max-bytes <bytes>` | C++ CAN リングバッファおよび併設 `.canlog` ファイルのバイト予算（`65536..4294967296`、既定 `67108864` = 64 MiB）を設定（`--record-can` / `"record_can": true` が必須） | 長時間実行でより多くの履歴（最大 4 GiB）またはより少ない履歴を保持したいとき |
 
 ## 時間の軸のファイルを見る
 
@@ -66,13 +68,14 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 | `series[]` | 値の列（下） |
 | `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
 | `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
-| `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレーム（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
+| `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレームの上限付き JSON プレビュー（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
 | `findings[]` | 照合と実行の指摘のうち、`code` が `scenario-` で始まるもの（`run --json` と同じ形）。ECU の値が約束より遅れて届いたことを言う指摘 `control-link-late-values` は、`severity` と `code` だけで、ほかのキーは `null`（この指摘のある実行は、記録が実行ごとに違いえます）。実時間の速さの指摘（`behind-real-time`）など、ほかの指摘は入りません |
 | `limits` | 点の数の上限、捨てた点、および（有効なとき）ECU イベントや CAN フレームの上限と破棄記録（下の「上限」） |
+| `can_log` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は省略）: 併設される `.canlog` バイナリファイルの要約メタデータ（`format`、`max_bytes`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_ms`、`latest_ms`。ファイル名を含まないため同一実行は出力パスによらずバイト一致します。[バイナリ CAN リングログ（`.canlog`、形式 1）](#バイナリ-can-リングログcanlog形式-1)） |
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
 
@@ -336,6 +339,33 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 - **順序と打ち切り境界:** フレームは `(at_ms, network, 到着順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。厳密な `< p` ゲートによる決定的な打ち切りはシナリオ実行（`end_ms` や、引き継ぎ時点で記録を止める `after_scenario: "pause"` を含む）に適用されます。手動の `--stop-at-ms` 実行では `stop_at_ms` 以下を包含的に記録するため、`t == stop_at_ms` に並行出力されたフレームの収録はベストエフォートになります（`--record` や `--record-events` と同じです）。`CanBusSimulator` を使わない場合、異なる ECU がまったく同じ仮想時刻に送信したフレーム同士は IPC の到着順が実行ごとに変わりえます。`CanBusSimulator` を使うと調停により時刻が直列化され決定的になります。
 - **J1939 29 ビットデコード（オフライン解析・CLI）:** `Timeline.can_frames()`、`decode_j1939_id()`、および `python -S -m vehicle_sil_control timeline can` は、`extended` が `true` のフレームについて DBC なしで `id` から直接 29 ビット J1939 フィールド（`priority`、`pgn`、`pgn_hex`、`sa`、`sa_hex`、`da`、`da_hex`、`da_kind`、`pdu1`）を抽出します。PDU1（`PF < 240`）では `da` / `da_hex` に宛先アドレス（`PS`）が入り、`da_kind` は `"specific"`（`DA != 0xFF`）または `"global"`（`DA == 0xFF`）になります。PDU2（`PF >= 240`）では `PS` が宛先アドレスではなく Group Extension であるため、`da` と `da_hex` は `null`（Python では `None`）、`da_kind` は `"none"` になります。`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 には一致せず、PDU2 フレームの絞り込みには `--da-kind none` を使います（[タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline)）。
 
+### バイナリ CAN リングログ（`.canlog`、形式 1）
+
+`--record-can`（または `"record_can": true`）が有効なとき、ランチャーは時刻付き CAN フレームをすべてバイト予算付きの C++ チャンク化リングバッファ（`CanRingLog`）へ記録し、`--timeline <file>` 指定時には `timeline.json` の隣にバイナリ `.canlog` ファイルを書き出します。`timeline.json` 内のインライン `can_frames[]` はプレビューとしてネットワークあたり `10,000` フレーム（合計 `20,000`）の上限を保ちつつ、数百万フレームを JSON に展開することなく保持分全体を `.canlog` サイドカーに格納します。
+
+- **サイドカーパスの規則（`can_log_path_for`）:** 末尾の `.json`（C++ 側では大文字・小文字を区別せず）を `.canlog` に置き換え、それ以外は末尾に `.canlog` を付けます（例: `brake.timeline.json` -> `brake.timeline.canlog`）。ランチャーは participant を起動する前に `--timeline` と並んで `.canlog` パスの書き込み可能性を検証・事前オープンし、書き込めなければ `setup`（終了コード 3）で即座に失敗します。
+- **バイト予算（`--can-max-bytes` / `"can_max_bytes"`）:** 既定値は `67,108,864` バイト（64 MiB）で、`65,536`（64 KiB）から `4,294,967,296`（4 GiB）まで指定できます。フレームは目標サイズ `65,536` バイトのチャンク内に `16 + data_len` バイトのコンパクトなリトルエンディアン形式で詰められ（8 バイト標準 CAN で 24 バイト、64 バイト CAN FD で最大 80 バイト）、既定の 64 MiB で 250 kbps / バス負荷 80% のトラフィックを 15 分以上保持します。予算を超えると最も古い確定済みチャンクから破棄され、ネットワーク別の破棄数と欠落区間が更新されます。
+- **終了・失敗・停止時のフラッシュと打ち切り:** 正常終了、シナリオ失敗、タイムアウト、停止、割り込みのいずれでも `CanRingLog::close()` が未確定の末尾チャンクを確定・フラッシュして末尾フレームを失わないようにし、`timeline.json` より前に `.canlog` を書き出します。シナリオ実行では決定的な `< p` かつ `<= recorded_to_ms` の打ち切りを適用します（ただし `after_scenario: "pause"` で引き継いだ場合は、`timeline.json` はシナリオ打ち切りを保ち、`.canlog` には実行終了までの全フレームをフラッシュします）。`stop_at_ms` に達した手動の `--stop-at-ms` 実行では `at_ns <= stop_at_ms` を含めます。
+- **`timeline.json` の `can_log` メタデータ:** `.canlog` が書き出されるとき最上位の `limits` の後に出力されます（`record_can` が `false` のときは省略）。出力ファイルパスが異なる同一実行がバイト単位で決定的になるよう、ファイル名は含みません。
+
+  | キー | 値 |
+  |---|---|
+  | `format` | バイナリ `.canlog` 形式のバージョン（`1`） |
+  | `max_bytes` | 設定されたリングバッファのバイト予算 |
+  | `total_frames` | 記録された時刻付き CAN フレーム総数（破棄分を含む） |
+  | `retained_frames` | 併設 `.canlog` ファイルに保持されたフレーム数 |
+  | `dropped_frames` | `max_bytes` 到達によりリングバッファから破棄されたフレーム数 |
+  | `untimed_dropped` | SIL Kit が `event.timestamp < 0` で渡したため除外されたフレーム数 |
+  | `oldest_seq`、`latest_seq` | 保持されている最古・最新フレームの 1 始まり単調増加 `frame_seq`（空なら `0`） |
+  | `oldest_ms`、`latest_ms` | 保持されている最古・最新フレームの仮想時刻（ms。空なら `null`） |
+
+- **バイナリ構造（`.canlog` v1、複数バイト整数はすべてリトルエンディアン）:**
+  - `0..63`: 64 バイトファイルヘッダー（`magic = "VSLCAN01"`、`format_version = 1`、`header_size = 64`、`file_flags`、`max_bytes`、`chunk_target_bytes`、`network_count`、`network_table_offset = 64`、`chunks_offset`）。
+  - Network Table: `uint16 name_len` + UTF-8 ネットワーク名の列（8 バイト境界までゼロパディング）。
+  - チャンク列（各チャンク先頭 8 バイト境界整列）: 192 バイトチャンクヘッダー（`magic = "CHNK"`、`codec = 0` 無圧縮・`1 = LZ4_BLOCK` と `2 = ZLIB_DEFLATE` は予約済み、`chunk_flags`、`first_seq`、`frame_count`、`payload_size`、`uncompressed_size`、IEEE `payload_crc32`、`min_at_ns`、`max_at_ns`、`net_mask`、`file_offset`、SplitMix64 512 ビット `id_bloom`、256 ビット `pgn_bloom`、256 ビット厳密 `sa_bitmap`）に続けて `payload_size` 分のフレームレコード（`int64 at_ns`、`uint32 id`、`uint16 net_idx`、`uint8 flags_dlc`、`uint8 data_len`、`uint8[data_len] data`）。
+  - EOF Chunk Index Table（`chunk_count × 192` バイト）、Per-Network Drop Table（`network_count × 40` バイト: `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_ns`、`dropped_before_ns`）、および 64 バイトファイルフッター（`index_offset`、`drop_table_offset`、`chunk_count`、ビット `0` に `clean_close` を持つ `footer_flags`、`total_frames`、`retained_frames`、`oldest_seq`、`latest_seq`、`magic = "VSLEND01"`）。フッター書き込み前に異常終了して切り詰められたファイルでも、リーダーは先頭から健全なチャンクを順方向リカバリし `clean_close: false` として報告します。
+- **オフラインのカーソルページング・要約・密度バケット:** `Timeline.load(path)` は併設 `.canlog` が存在すれば遅延 `CanLogReader` を自動接続します（`Timeline.can_summary()`、`Timeline.can_frames(...)`、`Timeline.can_buckets(...)`。終了時は `Timeline.close()` または `with Timeline.load(...) as tl:` を使用）。`Timeline` と `python -S -m vehicle_sil_control timeline can <file>`（`*.timeline.json` と `*.canlog` の両方を受理）は、単調増加 `frame_seq` によるカーソルページング（`--after-seq`、`--before-seq`、`--direction forward|backward`。返却 `items` は常に `seq` 昇順）、チャンク走査上限付き継続カーソル（`--scan-limit-chunks`、応答に `scan_limited` と `cursor_seq`）、破棄範囲の警告（`requested_evicted`）、`--summary`、`--buckets <N>` を備えています（[タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline)）。
+
 ## 上限
 
 系列の点・ECU イベント・CAN フレームが多すぎるときは、**古い側を捨て、新しい側を残します**（失敗のある終わりの側は、必ず全部残ります）。
@@ -372,7 +402,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
   | `dropped_before_ms` | そのネットワークで残ったフレームのうち最も古い仮想時刻（残りが 0 件または `dropped` が 0 のときは `null`） |
   | `untimed_dropped` | SIL Kit が `event.timestamp < 0` で渡したため破棄した時刻なしフレーム数（仮想時刻を捏造しません） |
 
-- CAN フレームの上限は変えられません。長い手動の実行（CAN を記録してブラウザの GUI から始めた実行も、同じ上限です）では、新しいフレームだけが残ります。1 秒に 500 フレームが流れるネットワークなら残るのは最後の約 20 秒で、ほかのネットワークと 20,000 フレームを分け合うと、さらに短くなります。各ネットワークの実行全体のフレーム数は、結果の送受信の表にあります（[ネットワークの送受信](simulation-run.md#ネットワークの送受信traffic)）。あるできごとの前後のフレームを残すには、そのできごとの少し後で実行を終えるか（記録は実行とともに終わります）、そのできごとの少し後で終わるシナリオにします（`--record-after-fail-ms` で、失敗の後も記録を続けられます）。ネットワークごとに残ったフレームがどこから始まるかは、`limits.can_dropped[].dropped_before_ms` でわかります。
+- `timeline.json` 内のインライン `can_frames[]` は JSON ファイルを肥大化させないよう固定プレビュー上限（ネットワークごとに `10,000` フレーム、合計 `20,000`）を持ちます。長時間実行では併設される `.canlog` バイナリリングログ（既定 `64 MiB`、`--can-max-bytes` / `"can_max_bytes"` で最大 `4 GiB` まで変更可能）を使ってください。既定容量で 250 kbps / 80% バス負荷のトラフィックを 15 分以上保持でき、破棄が生じた場合は `can_log` と `limits.can_dropped[].dropped_before_ms` に報告されます。結果の送受信の表にも各ネットワークの J1939 フレーム数が示されます（[ネットワークの送受信](simulation-run.md#ネットワークの送受信traffic)）。
 
 - 点だけを捨てた実行では、標準エラーの行が `[vehicle_sil_launch] timeline: <file> (without <N> older points, dropped at its limits: limits.dropped in the file)` になります。ECU イベントや CAN フレームも（またはそれらだけ）捨てたとき、あるいは時刻なし CAN フレームを破棄したときは標準エラーの行に対応する `limits.*_dropped` と件数も示し、結果に注記 `timeline-limit` が入ります。ファイルを開かなくても、欠けたことがわかります。
 

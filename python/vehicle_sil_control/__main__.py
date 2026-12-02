@@ -392,13 +392,59 @@ def _print_timeline_events(data: dict[str, Any]) -> None:
 
 
 def _print_timeline_can(data: dict[str, Any]) -> None:
-    trunc = f" (showing {len(data['items'])}/{data['total']})" if data.get("truncated") else ""
-    print(f"can_frames ({data['total']}){trunc}:")
-    for fr in data.get("items", []):
+    items = data.get("items", [])
+    total = data.get("total")
+    if total is not None:
+        trunc = f" (showing {len(items)}/{total})" if data.get("truncated") else ""
+        print(f"can_frames ({total}){trunc}:")
+    else:
+        meta_parts: list[str] = [f"showing {len(items)}"]
+        if data.get("has_more"):
+            meta_parts.append("more available")
+        if data.get("scan_limited"):
+            meta_parts.append("scan_limited")
+        if data.get("cursor_seq") is not None:
+            meta_parts.append(f"cursor_seq={data['cursor_seq']}")
+        print(f"can_frames ({', '.join(meta_parts)}):")
+    if data.get("requested_evicted"):
+        print("  WARNING: requested range overlaps evicted frames")
+    for fr in items:
         j_info = _fmt_j1939(fr.get("j1939"))
         j_s = f"\t{j_info}" if j_info else ""
         flags = (" FD" if fr.get("fd") else "") + (" RTR" if fr.get("rtr") else "")
         print(f"  {_fmt_num_ms(fr['at_ms'])}\t{fr['network']}\t{fr['id_hex']}{flags}\tdlc={fr['dlc']}\t{fr['data']}{j_s}")
+
+
+def _print_timeline_can_summary(data: dict[str, Any]) -> None:
+    ret = data.get("retention", {})
+    span = f"{_fmt_num_ms(ret.get('oldest_ms'))}..{_fmt_num_ms(ret.get('latest_ms'))}"
+    print(
+        f"can_summary: retained={ret.get('retained_frames', 0)}/{ret.get('total_frames', 0)} "
+        f"dropped={ret.get('dropped_frames', 0)} untimed_dropped={ret.get('untimed_dropped', 0)} "
+        f"seq={ret.get('oldest_seq', 0)}..{ret.get('latest_seq', 0)} time={span} "
+        f"bytes={ret.get('retained_bytes', 0)}/{ret.get('max_bytes', 0)} chunks={ret.get('chunk_count', 0)}"
+    )
+    if not ret.get("clean_close", True):
+        print("  WARNING: unclean close (recovered forward from intact chunks)")
+    for net in data.get("networks", []):
+        print(
+            f"  {net['name']}\ttotal={net['total_frames']} dropped={net['dropped_frames']} "
+            f"untimed={net['untimed_dropped']}"
+        )
+
+
+def _print_timeline_can_buckets(data: dict[str, Any]) -> None:
+    buckets = data.get("buckets", [])
+    status = "complete" if data.get("complete", True) else f"partial (cursor_seq={data.get('cursor_seq')})"
+    print(
+        f"can_buckets ({len(buckets)}, {_fmt_num_ms(data.get('from_ms'))}..{_fmt_num_ms(data.get('to_ms'))}, {status}):"
+    )
+    for b in buckets:
+        if b["count"] > 0:
+            print(
+                f"  {_fmt_num_ms(b['from_ms'])}..{_fmt_num_ms(b['to_ms'])}\t"
+                f"count={b['count']}\tseq={b['first_seq']}..{b['last_seq']}"
+            )
 
 
 def _print_timeline_diff(data: dict[str, Any]) -> None:
@@ -593,7 +639,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json_flag(tp)
 
     tp = tl_sub.add_parser("can", help="filter recorded CAN frames")
-    tp.add_argument("file", help="path to a *.timeline.json file")
+    tp.add_argument("file", help="path to a *.timeline.json or *.canlog file")
     tp.add_argument("--network", action="append", default=None)
     tp.add_argument("--id", dest="can_id", default=None, help="CAN ID (decimal or 0x hex)")
     ext_grp = tp.add_mutually_exclusive_group()
@@ -610,7 +656,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     tp.add_argument("--from-ms", type=float, default=None)
     tp.add_argument("--to-ms", type=float, default=None)
+    tp.add_argument("--after-seq", type=int, default=None, help="return frames strictly after this 1-based seq")
+    tp.add_argument("--before-seq", type=int, default=None, help="return frames strictly before this 1-based seq")
+    tp.add_argument(
+        "--direction",
+        choices=("forward", "backward"),
+        default="forward",
+        help="scan direction (items are always returned in ascending seq order)",
+    )
+    tp.add_argument(
+        "--scan-limit-chunks",
+        type=int,
+        default=None,
+        help="max decoded chunks per call before returning a continuation cursor",
+    )
     tp.add_argument("--limit", type=int, default=100)
+    mode_grp = tp.add_mutually_exclusive_group()
+    mode_grp.add_argument("--summary", action="store_true", default=False, help="show CAN retention summary")
+    mode_grp.add_argument(
+        "--buckets",
+        type=int,
+        default=None,
+        metavar="N",
+        help="aggregate matching CAN frames into N time buckets (1..500)",
+    )
     _add_json_flag(tp)
 
     tp = tl_sub.add_parser("diff", help="compare two timeline files over their common time range")
@@ -628,64 +697,75 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_can_log_file(path_str: str) -> bool:
+    if path_str.endswith(".canlog"):
+        return True
+    try:
+        with open(path_str, "rb") as fp:
+            return fp.read(8) == b"VSLCAN01"
+    except OSError:
+        return False
+
+
 def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
+    from .can_log import CanLogError, CanLogReader
     from .timeline import Timeline, TimelineError, diff_timelines
 
     try:
         cmd = args.timeline_command
         if cmd == "summary":
-            tl = Timeline.load(args.file)
-            result = tl.summary(
-                max_variables=args.max_variables,
-                max_events=args.max_events,
-                max_can_ids=args.max_can_ids,
-            )
+            with Timeline.load(args.file) as tl:
+                result = tl.summary(
+                    max_variables=args.max_variables,
+                    max_events=args.max_events,
+                    max_can_ids=args.max_can_ids,
+                )
             if use_json:
                 _dump_json(result)
             else:
                 _print_timeline_summary(result)
         elif cmd == "window":
-            tl = Timeline.load(args.file)
-            result = tl.window(
-                from_ms=args.from_ms,
-                to_ms=args.to_ms,
-                around_failure=args.around_failure,
-                before_ms=args.before_ms,
-                after_ms=args.after_ms,
-                variables=args.var,
-                participants=args.participant,
-                include_events=not args.no_events,
-                include_can=args.can,
-                include_not_applied=args.include_not_applied,
-                limit=args.limit,
-            )
+            with Timeline.load(args.file) as tl:
+                result = tl.window(
+                    from_ms=args.from_ms,
+                    to_ms=args.to_ms,
+                    around_failure=args.around_failure,
+                    before_ms=args.before_ms,
+                    after_ms=args.after_ms,
+                    variables=args.var,
+                    participants=args.participant,
+                    include_events=not args.no_events,
+                    include_can=args.can,
+                    include_not_applied=args.include_not_applied,
+                    limit=args.limit,
+                )
             if use_json:
                 _dump_json(result)
             else:
                 _print_timeline_window(result)
         elif cmd == "stats":
-            tl = Timeline.load(args.file)
-            result = tl.stats(
-                variables=args.var,
-                participants=args.participant,
-                from_ms=args.from_ms,
-                to_ms=args.to_ms,
-                limit=args.limit,
-            )
+            with Timeline.load(args.file) as tl:
+                result = tl.stats(
+                    variables=args.var,
+                    participants=args.participant,
+                    from_ms=args.from_ms,
+                    to_ms=args.to_ms,
+                    limit=args.limit,
+                )
             if use_json:
                 _dump_json(result)
             else:
                 _print_timeline_stats(result)
         elif cmd == "events":
-            tl = Timeline.load(args.file)
-            result = tl.events(
-                participant=args.participant,
-                level=args.level,
-                contains=args.contains,
-                from_ms=args.from_ms,
-                to_ms=args.to_ms,
-                limit=args.limit,
-            )
+            with Timeline.load(args.file) as tl:
+                result = tl.events(
+                    participant=args.participant,
+                    level=args.level,
+                    contains=args.contains,
+                    from_ms=args.from_ms,
+                    to_ms=args.to_ms,
+                    limit=args.limit,
+                )
             if use_json:
                 _dump_json(result)
             else:
@@ -708,21 +788,91 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                         f"--da-kind global only matches destination address 0xFF (conflicts with --da {args.da})"
                     )
             extended: bool | None = True if args.extended else (False if args.standard else None)
-            tl = Timeline.load(args.file)
-            result = tl.can_frames(
-                network=args.network,
-                can_id=can_id,
-                extended=extended,
-                pgn=pgn,
-                sa=sa,
-                da=da,
-                da_kind=da_kind,
-                from_ms=args.from_ms,
-                to_ms=args.to_ms,
-                limit=args.limit,
-            )
+            if _is_can_log_file(args.file):
+                with CanLogReader(args.file) as reader:
+                    if args.summary:
+                        result = reader.summary()
+                    elif args.buckets is not None:
+                        result = reader.buckets(
+                            network=args.network,
+                            can_id=can_id,
+                            extended=extended,
+                            pgn=pgn,
+                            sa=sa,
+                            da=da,
+                            da_kind=da_kind,
+                            from_ms=args.from_ms,
+                            to_ms=args.to_ms,
+                            bucket_count=args.buckets,
+                            scan_limit_chunks=args.scan_limit_chunks,
+                            after_seq=args.after_seq,
+                        )
+                    else:
+                        result = reader.query(
+                            network=args.network,
+                            can_id=can_id,
+                            extended=extended,
+                            pgn=pgn,
+                            sa=sa,
+                            da=da,
+                            da_kind=da_kind,
+                            from_ms=args.from_ms,
+                            to_ms=args.to_ms,
+                            direction=args.direction,
+                            after_seq=args.after_seq,
+                            before_seq=args.before_seq,
+                            limit=args.limit,
+                            scan_limit_chunks=args.scan_limit_chunks,
+                        )
+                        result["limit"] = args.limit
+                        result["truncated"] = bool(result["has_more"])
+                        result["total"] = (
+                            len(result["items"])
+                            if not result["has_more"] and args.after_seq is None and args.before_seq is None
+                            else None
+                        )
+            else:
+                with Timeline.load(args.file) as tl:
+                    if args.summary:
+                        result = tl.can_summary()
+                    elif args.buckets is not None:
+                        result = tl.can_buckets(
+                            network=args.network,
+                            can_id=can_id,
+                            extended=extended,
+                            pgn=pgn,
+                            sa=sa,
+                            da=da,
+                            da_kind=da_kind,
+                            from_ms=args.from_ms,
+                            to_ms=args.to_ms,
+                            bucket_count=args.buckets,
+                            scan_limit_chunks=args.scan_limit_chunks,
+                            after_seq=args.after_seq,
+                        )
+                    else:
+                        result = tl.can_frames(
+                            network=args.network,
+                            can_id=can_id,
+                            extended=extended,
+                            pgn=pgn,
+                            sa=sa,
+                            da=da,
+                            da_kind=da_kind,
+                            from_ms=args.from_ms,
+                            to_ms=args.to_ms,
+                            after_seq=args.after_seq,
+                            before_seq=args.before_seq,
+                            direction=args.direction,
+                            scan_limit_chunks=args.scan_limit_chunks,
+                            limit=args.limit,
+                        )
             if use_json:
                 _dump_json(result)
+            elif args.summary:
+                _print_timeline_can_summary(result)
+            elif args.buckets is not None:
+                _print_timeline_can_buckets(result)
             else:
                 _print_timeline_can(result)
         elif cmd == "diff":
@@ -744,7 +894,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
         else:
             print(f"error: unknown timeline command {cmd!r}", file=sys.stderr)
             return 2
-    except TimelineError as exc:
+    except (TimelineError, CanLogError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except ValueError as exc:

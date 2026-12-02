@@ -1,12 +1,18 @@
 /**
  * Live CAN trace client (`client.can` / `front.can`).
  *
- * Opt-in over WebSocket (`watch_can` / `unwatch_can`), maintains a bounded client-side ring buffer
- * (`MAX_CLIENT_CAN_FRAMES = 10_000`), automatically re-subscribes across reconnects and run switches,
- * and exposes a framework-independent `state()` / `subscribe()` snapshot.
+ * Opt-in over WebSocket (`watch_can` / `unwatch_can`), maintains a bounded client-side sliding
+ * window (`MAX_WINDOW_ROWS = 4_000`) of compact raw frame records with lazy formatting,
+ * automatically re-subscribes across reconnects and run switches, and exposes a
+ * framework-independent `state()` / `subscribe()` snapshot.
  */
 
-import { J1939Decoded, decodeJ1939Id, formatCanDataHex, formatCanIdHex } from './can-j1939';
+import {
+  J1939Decoded,
+  decodeJ1939Cached,
+  formatCanDataHex,
+  formatCanIdHexCached,
+} from './can-j1939';
 import { CanLatestAccumulator, CanLatestEntry, MAX_CAN_LATEST_KEYS } from './can-latest';
 import type { ConnectionState } from './connection';
 import {
@@ -24,16 +30,56 @@ import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 
 export type { CanDropCounts, CanNetworkDrops, CanState, CanSummary };
 
-/** Maximum number of CAN frames retained in the client-side ring buffer per run. */
-export const MAX_CLIENT_CAN_FRAMES = 10_000;
+/** Default maximum number of CAN frames retained in the client-side sliding window per run. */
+export const MAX_WINDOW_ROWS = 4_000;
+
+/**
+ * Backward-compatible alias for `MAX_WINDOW_ROWS` (maximum number of CAN frames retained in the
+ * client-side sliding window per run).
+ */
+export const MAX_CLIENT_CAN_FRAMES = MAX_WINDOW_ROWS;
 
 /** Default WebSocket batching period requested by `watch()` when omitted (ms). */
 export const CAN_WATCH_PERIOD_MS = 100;
 
+/** Bitmask flag for 29-bit extended CAN frames (`flags & 1`). */
+export const CAN_FLAG_EXTENDED = 1;
+/** Bitmask flag for remote transmission request frames (`flags & 2`). */
+export const CAN_FLAG_RTR = 2;
+/** Bitmask flag for CAN FD frames (`flags & 4`). */
+export const CAN_FLAG_FD = 4;
+
 const DEFAULT_CAN_PERIOD_MIN = 50;
 const DEFAULT_CAN_PERIOD_MAX = 5000;
+const RING_CHUNK_MAX = 256;
+const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
+const EMPTY_FRAMES_GETTER: () => readonly CanFrame[] = () => EMPTY_FRAMES;
 
-/** Decoded live CAN frame held in `CanSnapshot.frames`. */
+/** Compact raw CAN frame record stored in the sliding window without eager string/J1939 allocation. */
+export interface CanRawFrame {
+  /** Monotonic 1-based server frame sequence number within the current run. */
+  readonly seq: number;
+  /** Virtual timestamp in milliseconds, or `null` when the frame has no virtual timestamp. */
+  readonly atMs: number | null;
+  /**
+   * Sequential virtual-time delta in milliseconds (`atMs - prevAtMs`) relative to the previous timed
+   * frame received in this client buffer; `null` for the first timed frame (or after `clear()`) and
+   * for untimed frames (`atMs === null`).
+   */
+  readonly deltaMs: number | null;
+  /** Index into the run's interned network table. */
+  readonly netIdx: number;
+  /** Raw CAN arbitration identifier (11-bit standard or 29-bit extended). */
+  readonly id: number;
+  /** Raw bitmask flags (`1 = extended`, `2 = rtr`, `4 = fd`). */
+  readonly flags: number;
+  /** Payload length / DLC (`0..64`). */
+  readonly dlc: number;
+  /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
+  readonly dataHex: string;
+}
+
+/** Live or replayed CAN frame held in `CanSnapshot.frames` (computed display fields are lazy). */
 export interface CanFrame {
   /** Monotonic 1-based server frame sequence number within the current run. */
   seq: number;
@@ -67,6 +113,177 @@ export interface CanFrame {
   j1939: J1939Decoded | null;
 }
 
+/** Returns true if a compact raw CAN frame has the extended (29-bit) flag set. */
+export function isCanFrameExtended(frame: Pick<CanRawFrame, 'flags'>): boolean {
+  return (frame.flags & CAN_FLAG_EXTENDED) !== 0;
+}
+
+/** Returns true if a compact raw CAN frame has the RTR flag set. */
+export function isCanFrameRtr(frame: Pick<CanRawFrame, 'flags'>): boolean {
+  return (frame.flags & CAN_FLAG_RTR) !== 0;
+}
+
+/** Returns true if a compact raw CAN frame has the CAN FD flag set. */
+export function isCanFrameFd(frame: Pick<CanRawFrame, 'flags'>): boolean {
+  return (frame.flags & CAN_FLAG_FD) !== 0;
+}
+
+/** Lazily formats a compact raw CAN frame's identifier using the memoized hex cache. */
+export function formatCanRawFrameId(frame: Pick<CanRawFrame, 'id' | 'flags'>): string {
+  return formatCanIdHexCached(frame.id, (frame.flags & CAN_FLAG_EXTENDED) !== 0);
+}
+
+/** Lazily formats a compact raw CAN frame's hex payload as uppercase space-separated bytes. */
+export function formatCanRawFrameData(frame: Pick<CanRawFrame, 'dataHex'>): string {
+  return formatCanDataHex(frame.dataHex);
+}
+
+/** Lazily decodes a compact raw CAN frame's J1939 fields using the bounded LRU cache (`null` for 11-bit). */
+export function decodeCanRawFrameJ1939(
+  frame: Pick<CanRawFrame, 'id' | 'flags'>,
+): J1939Decoded | null {
+  return (frame.flags & CAN_FLAG_EXTENDED) !== 0 ? decodeJ1939Cached(frame.id) : null;
+}
+
+/**
+ * Compact `CanFrame` view storing only raw wire fields (`seq`, `atMs`, `deltaMs`, `netIdx`, `id`,
+ * `flags`, `dlc`, `dataHex`) and computing `idHex`, `dataSpaced`, and `j1939` lazily on access.
+ */
+class LazyCanFrame implements CanFrame, CanRawFrame {
+  constructor(
+    readonly seq: number,
+    readonly atMs: number | null,
+    readonly deltaMs: number | null,
+    readonly netIdx: number,
+    readonly id: number,
+    readonly flags: number,
+    readonly dlc: number,
+    readonly dataHex: string,
+    private readonly networks: readonly string[],
+  ) {}
+
+  get network(): string {
+    return this.networks[this.netIdx] ?? '';
+  }
+
+  get extended(): boolean {
+    return (this.flags & CAN_FLAG_EXTENDED) !== 0;
+  }
+
+  get rtr(): boolean {
+    return (this.flags & CAN_FLAG_RTR) !== 0;
+  }
+
+  get fd(): boolean {
+    return (this.flags & CAN_FLAG_FD) !== 0;
+  }
+
+  get idHex(): string {
+    return formatCanIdHexCached(this.id, (this.flags & CAN_FLAG_EXTENDED) !== 0);
+  }
+
+  get dataSpaced(): string {
+    return formatCanDataHex(this.dataHex);
+  }
+
+  get j1939(): J1939Decoded | null {
+    return (this.flags & CAN_FLAG_EXTENDED) !== 0 ? decodeJ1939Cached(this.id) : null;
+  }
+}
+
+/** Wraps a compact raw CAN record + network table as a lazy `CanFrame`. */
+export function createLazyCanFrame(raw: CanRawFrame, networks: readonly string[]): CanFrame {
+  return new LazyCanFrame(
+    raw.seq,
+    raw.atMs,
+    raw.deltaMs,
+    raw.netIdx,
+    raw.id,
+    raw.flags,
+    raw.dlc,
+    raw.dataHex,
+    networks,
+  );
+}
+
+/**
+ * Append-only chunked sliding window ring buffer.
+ *
+ * Each chunk is append-only up to `chunkSize` (default 256) and existing elements are never
+ * overwritten, so taking a snapshot copies only the tiny chunk-pointer list (~17 elements for
+ * 4,000 rows) in O(N / chunkSize) and materializes a flat `readonly CanFrame[]` at most once
+ * if and when a consumer reads `snapshot.frames`.
+ */
+class CanFrameRing {
+  private chunks: CanFrame[][] = [];
+  private headOffset = 0;
+  private count = 0;
+  private readonly chunkSize: number;
+
+  constructor(private readonly capacity: number) {
+    this.chunkSize = Math.min(RING_CHUNK_MAX, Math.max(16, capacity));
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  push(frame: CanFrame): number {
+    if (this.capacity <= 0) return 1;
+    let tail = this.chunks.length > 0 ? this.chunks[this.chunks.length - 1] : undefined;
+    if (!tail || tail.length >= this.chunkSize) {
+      tail = [frame];
+      this.chunks.push(tail);
+    } else {
+      tail.push(frame);
+    }
+    this.count += 1;
+    if (this.count > this.capacity) {
+      this.headOffset += 1;
+      this.count -= 1;
+      if (this.headOffset >= this.chunks[0].length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+      return 1;
+    }
+    return 0;
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.headOffset = 0;
+    this.count = 0;
+  }
+
+  snapshot(): () => readonly CanFrame[] {
+    if (this.count === 0) return EMPTY_FRAMES_GETTER;
+    let capturedChunks: (readonly CanFrame[])[] | null = this.chunks.slice();
+    const headOffset = this.headOffset;
+    const total = this.count;
+    let materialized: readonly CanFrame[] | null = null;
+    return () => {
+      if (materialized !== null) return materialized;
+      const chunks = capturedChunks!;
+      const out = new Array<CanFrame>(total);
+      let dst = 0;
+      let remaining = total;
+      for (let ci = 0; ci < chunks.length && remaining > 0; ci++) {
+        const chunk = chunks[ci];
+        const start = ci === 0 ? headOffset : 0;
+        const take = Math.min(chunk.length - start, remaining);
+        for (let i = 0; i < take; i++) {
+          out[dst++] = chunk[start + i];
+        }
+        remaining -= take;
+      }
+      capturedChunks = null;
+      materialized = out;
+      return materialized;
+    };
+  }
+}
+
 /** Options passed to `ClientCan.watch()`. */
 export interface CanWatchOptions {
   /** Requested server batching interval in milliseconds (clamped to server `limits.can.ws_period_ms_min..max`). */
@@ -86,7 +303,7 @@ export interface CanSnapshot {
   visibility: CanVisibilityState;
   /** Latest server CAN trace summary for the run (`null` when no session exists). */
   summary: CanSummary | null;
-  /** Bounded ring of received CAN frames (newest last, at most `MAX_CLIENT_CAN_FRAMES`). */
+  /** Bounded sliding window of received CAN frames (newest last, at most `MAX_WINDOW_ROWS`). */
   frames: readonly CanFrame[];
   /** Incremental per-`(network, extended, id)` latest entries decoupled from ring eviction. */
   latest: readonly CanLatestEntry[];
@@ -184,7 +401,10 @@ export class CanFeed implements ClientCan {
   private instanceId: string | null = null;
   private runId: string | null = null;
   private summary: CanSummary | null = null;
-  private frames: CanFrame[] = [];
+  private readonly ring: CanFrameRing;
+  private ringSnapshot: () => readonly CanFrame[] = EMPTY_FRAMES_GETTER;
+  private networkTable: string[] = [];
+  private networkIndex = new Map<string, number>();
   private readonly latestAccumulator = new CanLatestAccumulator(MAX_CAN_LATEST_KEYS);
   private maxAtMs: number | null = null;
   private latestSeq = 0;
@@ -205,8 +425,11 @@ export class CanFeed implements ClientCan {
     onError: ErrorSink = rethrowLater,
     private readonly limits: () => Partial<CanServerLimits> = () => ({}),
     connectionState?: Readable<ConnectionState>,
-    private readonly maxFrames: number = MAX_CLIENT_CAN_FRAMES,
+    maxFrames: number = MAX_WINDOW_ROWS,
   ) {
+    const capacity =
+      Number.isFinite(maxFrames) && maxFrames > 0 ? Math.floor(maxFrames) : MAX_WINDOW_ROWS;
+    this.ring = new CanFrameRing(capacity);
     this.connected = connectionState ? connectionState.get() === 'open' : true;
     this.helloReceived = connectionState === undefined;
     this.snapshotValue = new Writable<CanSnapshot>(this.buildSnapshot(), Object.is, onError);
@@ -284,7 +507,7 @@ export class CanFeed implements ClientCan {
 
   clear(): void {
     if (
-      this.frames.length === 0 &&
+      this.ring.length === 0 &&
       this.lastTimedAtMs === null &&
       this.clientEvicted === 0 &&
       this.latestAccumulator.entries().length === 0 &&
@@ -293,7 +516,8 @@ export class CanFeed implements ClientCan {
     ) {
       return;
     }
-    this.frames = [];
+    this.ring.clear();
+    this.ringSnapshot = EMPTY_FRAMES_GETTER;
     this.lastTimedAtMs = null;
     this.clientEvicted = 0;
     this.latestAccumulator.reset();
@@ -450,14 +674,12 @@ export class CanFeed implements ClientCan {
       changed = true;
     }
 
-    const added: CanFrame[] = [];
+    let addedCount = 0;
+    const netIdxMap = this.mapBatchNetworks(message.networks);
     for (const tuple of message.frames) {
-      const [seq, atMs, netIdx, id, flags, dlc, dataHex] = tuple;
+      const [seq, atMs, batchNetIdx, id, flags, dlc, dataHex] = tuple;
       if (seq <= this.latestSeq) continue;
       this.latestSeq = seq;
-      const extended = (flags & 1) !== 0;
-      const rtr = (flags & 2) !== 0;
-      const fd = (flags & 4) !== 0;
       const finiteAtMs = atMs !== null && Number.isFinite(atMs) ? atMs : null;
       const deltaMs =
         finiteAtMs !== null && this.lastTimedAtMs !== null ? finiteAtMs - this.lastTimedAtMs : null;
@@ -467,23 +689,21 @@ export class CanFeed implements ClientCan {
           this.maxAtMs = finiteAtMs;
         }
       }
-      const frame: CanFrame = {
+      const internedNetIdx = netIdxMap[batchNetIdx] ?? -1;
+      const frame = new LazyCanFrame(
         seq,
         atMs,
         deltaMs,
-        network: message.networks[netIdx] ?? '',
+        internedNetIdx,
         id,
-        idHex: formatCanIdHex(id, extended),
-        extended,
-        rtr,
-        fd,
+        flags,
         dlc,
         dataHex,
-        dataSpaced: formatCanDataHex(dataHex),
-        j1939: extended ? decodeJ1939Id(id) : null,
-      };
+        this.networkTable,
+      );
       this.latestAccumulator.push(frame);
-      added.push(frame);
+      this.clientEvicted += this.ring.push(frame);
+      addedCount += 1;
     }
 
     if (message.frames.length === 0 && !message.has_more && message.latest_seq > this.latestSeq) {
@@ -491,15 +711,8 @@ export class CanFeed implements ClientCan {
       changed = true;
     }
 
-    if (added.length > 0) {
-      const combined = this.frames.length === 0 ? added : this.frames.concat(added);
-      if (combined.length > this.maxFrames) {
-        const overflow = combined.length - this.maxFrames;
-        this.frames = combined.slice(overflow);
-        this.clientEvicted += overflow;
-      } else {
-        this.frames = combined;
-      }
+    if (addedCount > 0) {
+      this.ringSnapshot = this.ring.snapshot();
       changed = true;
     }
 
@@ -521,13 +734,31 @@ export class CanFeed implements ClientCan {
     return changed;
   }
 
+  private mapBatchNetworks(networks: readonly string[]): number[] {
+    const mapped = new Array<number>(networks.length);
+    for (let i = 0; i < networks.length; i++) {
+      const name = networks[i];
+      let idx = this.networkIndex.get(name);
+      if (idx === undefined) {
+        idx = this.networkTable.length;
+        this.networkTable.push(name);
+        this.networkIndex.set(name, idx);
+      }
+      mapped[i] = idx;
+    }
+    return mapped;
+  }
+
   private resetRunState(nextRunId: string | null): void {
     if (this.runId !== null) {
       this.pendingAfterSeq = undefined;
     }
     this.runId = nextRunId;
     this.summary = null;
-    this.frames = [];
+    this.ring.clear();
+    this.ringSnapshot = EMPTY_FRAMES_GETTER;
+    this.networkTable = [];
+    this.networkIndex = new Map<string, number>();
     this.latestAccumulator.reset();
     this.maxAtMs = null;
     this.latestSeq = 0;
@@ -568,11 +799,14 @@ export class CanFeed implements ClientCan {
   }
 
   private buildSnapshot(): CanSnapshot {
+    const getFrames = this.ringSnapshot;
     return {
       runId: this.runId,
       visibility: deriveVisibility(this.connected, this.runId, this.summary),
       summary: this.summary,
-      frames: this.frames,
+      get frames(): readonly CanFrame[] {
+        return getFrames();
+      },
       latest: this.latestAccumulator.entries(),
       latestOverflow: this.latestAccumulator.overflowCount(),
       maxAtMs: this.maxAtMs,

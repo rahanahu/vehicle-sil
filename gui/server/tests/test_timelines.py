@@ -423,3 +423,150 @@ def test_the_page_dir_is_found_only_with_all_its_files(tmp_path: Path, monkeypat
     assert find_page_dir() is None  # neither the packaged one (one file missing) nor a repository above tmp_path
     (fake / "timeline" / name).write_text("x")
     assert find_page_dir() == fake / "timeline"
+
+
+def _write_minimal_canlog(path: Path, frames: list[tuple[int, int, int, int, bytes]]) -> None:
+    """Write a minimal valid v1 .canlog file with one uncompressed chunk.
+
+    Each frame is ``(at_ns, net_idx, can_id, flags_dlc, data)``.
+    """
+    import struct
+    import zlib
+    from vehicle_sil_control.can_log import (
+        CAN_LOG_CHUNK_MAGIC,
+        CAN_LOG_FOOTER_MAGIC,
+        CAN_LOG_FORMAT_VERSION,
+        CAN_LOG_MAGIC,
+        CHUNK_FLAG_HAS_EXT,
+        CHUNK_FLAG_HAS_FD,
+        CHUNK_FLAG_HAS_RTR,
+        CHUNK_FLAG_HAS_STD,
+        CODEC_NONE,
+        FILE_FLAG_LITTLE_ENDIAN,
+        FILE_HEADER_SIZE,
+        FOOTER_FLAG_CLEAN_CLOSE,
+        FRAME_FLAG_EXTENDED,
+        FRAME_FLAG_FD,
+        FRAME_FLAG_RTR,
+        id_bloom_bits,
+        pgn_bloom_bits,
+    )
+
+    net_raw = b"CAN_A"
+    net_table = bytearray(struct.pack("<H", len(net_raw)) + net_raw)
+    if len(net_table) & 7:
+        net_table.extend(b"\x00" * (8 - (len(net_table) & 7)))
+    chunks_offset = FILE_HEADER_SIZE + len(net_table)
+
+    out = bytearray(struct.pack(
+        "<8sHHIQIIQQ16s",
+        CAN_LOG_MAGIC, CAN_LOG_FORMAT_VERSION, FILE_HEADER_SIZE, FILE_FLAG_LITTLE_ENDIAN,
+        64 * 1024 * 1024, 65536, 1, FILE_HEADER_SIZE, chunks_offset, b"\x00" * 16,
+    ))
+    out.extend(net_table)
+
+    payload = bytearray()
+    chunk_flags = 0
+    id_bloom = [0] * 8
+    pgn_bloom = [0] * 4
+    sa_bitmap = [0] * 4
+    min_ns = frames[0][0]
+    max_ns = frames[0][0]
+    for at_ns, net_idx, can_id, flags_dlc, data in frames:
+        extended = bool(flags_dlc & FRAME_FLAG_EXTENDED)
+        chunk_flags |= CHUNK_FLAG_HAS_EXT if extended else CHUNK_FLAG_HAS_STD
+        if flags_dlc & FRAME_FLAG_RTR:
+            chunk_flags |= CHUNK_FLAG_HAS_RTR
+        if flags_dlc & FRAME_FLAG_FD:
+            chunk_flags |= CHUNK_FLAG_HAS_FD
+        min_ns = min(min_ns, at_ns)
+        max_ns = max(max_ns, at_ns)
+        for b in id_bloom_bits(can_id, extended):
+            id_bloom[b >> 6] |= 1 << (b & 63)
+        if extended:
+            pf = (can_id >> 16) & 0xFF
+            ps = (can_id >> 8) & 0xFF
+            pgn = (((can_id >> 24) & 0x3) << 16) | (pf << 8) | (0 if pf < 240 else ps)
+            for b in pgn_bloom_bits(pgn):
+                pgn_bloom[b >> 6] |= 1 << (b & 63)
+            sa = can_id & 0xFF
+            sa_bitmap[sa >> 6] |= 1 << (sa & 63)
+        payload.extend(struct.pack("<qIHBB", at_ns, can_id, net_idx, flags_dlc, len(data)))
+        payload.extend(data)
+
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    file_offset = len(out)
+    hdr = struct.pack(
+        "<4sBBHQIIIIqqQQ8Q4Q4Q",
+        CAN_LOG_CHUNK_MAGIC, CODEC_NONE, chunk_flags, 0,
+        1, len(frames), len(payload), len(payload), crc,
+        min_ns, max_ns, 1, file_offset,
+        *id_bloom, *pgn_bloom, *sa_bitmap,
+    )
+    out.extend(hdr)
+    out.extend(payload)
+    if len(out) & 7:
+        out.extend(b"\x00" * (8 - (len(out) & 7)))
+
+    index_offset = len(out)
+    out.extend(hdr)
+    drop_table_offset = len(out)
+    out.extend(struct.pack("<QQQqq", len(frames), 0, 0, -1, -1))
+    out.extend(struct.pack(
+        "<QQIIQQQQ8s",
+        index_offset, drop_table_offset, 1, FOOTER_FLAG_CLEAN_CLOSE,
+        len(frames), len(frames), 1, len(frames), CAN_LOG_FOOTER_MAGIC,
+    ))
+    path.write_bytes(bytes(out))
+
+
+def test_can_log_sidecar_lifecycle_caching_and_eviction() -> None:
+    from vehicle_sil_gui.timelines import can_log_path_for, remove_timeline_with_sidecar
+
+    timelines = Timelines(kept=2)
+    try:
+        p1 = timelines.new_file()
+        c1 = can_log_path_for(p1)
+        assert c1 == p1.with_suffix(".canlog")
+        p1.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+        _write_minimal_canlog(c1, [(1_000_000, 0, 0x123, 2, b"\xAA\xBB")])
+        assert timelines.finish("run-1", p1, True, "a.yaml") is True
+        assert timelines.can_log_path("run-1") == c1
+
+        # Query through cached reader
+        summary = timelines.query_can_log("run-1", "summary")
+        assert summary is not None and summary["retention"]["total_frames"] == 1
+        assert "run-1" in timelines._can_readers
+
+        # Failed finish cleans up both .timeline.json and .canlog
+        p_bad = timelines.new_file()
+        c_bad = can_log_path_for(p_bad)
+        p_bad.write_text("{", encoding="utf-8")
+        _write_minimal_canlog(c_bad, [(1_000_000, 0, 0x100, 1, b"\x01")])
+        assert timelines.finish("run-bad", p_bad, False, "bad.yaml") is False
+        assert not p_bad.exists() and not c_bad.exists()
+
+        # Pre-start orphan helper removes both
+        p_orphan = timelines.new_file()
+        c_orphan = can_log_path_for(p_orphan)
+        p_orphan.write_text("{}", encoding="utf-8")
+        c_orphan.write_bytes(b"stub")
+        remove_timeline_with_sidecar(p_orphan)
+        assert not p_orphan.exists() and not c_orphan.exists()
+
+        # Evicting run-1 closes its cached reader and removes both files
+        for rid in ("run-2", "run-3"):
+            p = timelines.new_file()
+            c = can_log_path_for(p)
+            p.write_text('{"vehicle_sil_timeline": 2}\n', encoding="utf-8")
+            _write_minimal_canlog(c, [(2_000_000, 0, 0x200, 1, b"\xCC")])
+            assert timelines.finish(rid, p, True, f"{rid}.yaml") is True
+
+        assert timelines.can_log_path("run-1") is None
+        assert "run-1" not in timelines._can_readers
+        assert not p1.exists() and not c1.exists()
+        assert timelines.can_log_path("run-2") is not None
+    finally:
+        timelines.remove_all()
+    assert timelines._can_readers == {}
+

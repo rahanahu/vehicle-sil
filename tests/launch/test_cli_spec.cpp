@@ -257,7 +257,7 @@ TEST_CASE(cli_spec_rejects_run_only_options_on_test_with_clear_guidance)
 
     // All run-only options return a clear reason and point to vehicle_sil_launch run.
     for (const std::string_view opt :
-         {"timeline", "record", "record-events", "record-can", "record-after-fail-ms", "scenario", "manual",
+         {"timeline", "record", "record-events", "record-can", "can-max-bytes", "record-after-fail-ms", "scenario", "manual",
           "start-paused", "after-scenario", "stdin-commands", "log-dir", "control", "control-credentials",
           "control-tls-cert", "control-tls-key", "control-audit-log", "control-metrics", "speed", "connect"})
     {

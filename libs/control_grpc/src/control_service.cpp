@@ -879,6 +879,99 @@ public:
         });
     }
 
+    grpc::Status GetCanSummary(grpc::ServerContext* context, const v1::GetCanSummaryRequest*,
+                               v1::GetCanSummaryReply* reply) override
+    {
+        return guarded(context, "GetCanSummary", [&](const Call&) -> grpc::Status {
+            if (!options_.can_query)
+            {
+                CanSummaryResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            detail::to_proto(options_.can_query->summary(), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
+    grpc::Status QueryCanFrames(grpc::ServerContext* context, const v1::QueryCanFramesRequest* r,
+                                v1::QueryCanFramesReply* reply) override
+    {
+        return guarded(context, "QueryCanFrames", [&](const Call&) -> grpc::Status {
+            CanQueryRequest req;
+            if (r->has_filter())
+            {
+                std::string error;
+                if (!detail::from_proto(r->filter(), req.filter, error))
+                {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
+                }
+            }
+            if (!options_.can_query)
+            {
+                CanQueryResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            req.direction = (r->direction() == v1::CAN_SCAN_DIRECTION_BACKWARD) ? CanScanDirection::Backward
+                                                                                : CanScanDirection::Forward;
+            if (r->has_after_seq())
+            {
+                req.after_seq = r->after_seq();
+            }
+            if (r->has_before_seq())
+            {
+                req.before_seq = r->before_seq();
+            }
+            req.limit = r->limit();
+            req.scan_limit_chunks = r->scan_limit_chunks();
+            detail::to_proto(options_.can_query->query(req), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
+    grpc::Status GetCanBuckets(grpc::ServerContext* context, const v1::GetCanBucketsRequest* r,
+                               v1::GetCanBucketsReply* reply) override
+    {
+        return guarded(context, "GetCanBuckets", [&](const Call&) -> grpc::Status {
+            CanBucketsRequest req;
+            if (r->has_filter())
+            {
+                std::string error;
+                if (!detail::from_proto(r->filter(), req.filter, error))
+                {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
+                }
+            }
+            if (!options_.can_query)
+            {
+                CanBucketsResult empty;
+                empty.retention.available = false;
+                detail::to_proto(empty, *reply);
+                return grpc::Status::OK;
+            }
+            if (r->has_from_ns())
+            {
+                req.from_ns = r->from_ns();
+            }
+            if (r->has_to_ns())
+            {
+                req.to_ns = r->to_ns();
+            }
+            req.bucket_count = r->bucket_count();
+            req.scan_limit_chunks = r->scan_limit_chunks();
+            if (r->has_after_seq())
+            {
+                req.after_seq = r->after_seq();
+            }
+            req.exact = r->exact();
+            detail::to_proto(options_.can_query->buckets(req), *reply);
+            return grpc::Status::OK;
+        });
+    }
+
     void close_watches()
     {
         std::vector<std::shared_ptr<control::Subscription>> to_close;

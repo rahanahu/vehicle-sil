@@ -9,6 +9,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
   PREFIX launch LABELS unit launch scenario TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   SOURCES
     scenario_test_support.cpp
+    test_can_log.cpp
     test_scenario_cases_inspect.cpp
     test_scenario_conditions.cpp
     test_scenario_core.cpp

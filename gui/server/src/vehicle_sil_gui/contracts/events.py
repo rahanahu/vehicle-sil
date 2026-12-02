@@ -188,12 +188,14 @@ class CanStatusEvent(_LauncherEventBase):
     event: Literal["can_status"]
     state: Literal["recording", "no_can_networks", "ended"]
     networks: list[StrictStr]
+    max_bytes: NonNegInt | None = None
 
 
 class CanBatchEvent(_LauncherEventBase):
     event: Literal["can_batch"]
     networks: list[StrictStr]
     frames: list[CanBatchFrameTuple]
+    seqs: list[PosInt] | None = None
 
     @field_validator("frames")
     @classmethod
@@ -204,6 +206,16 @@ class CanBatchEvent(_LauncherEventBase):
             for frame in value:
                 if frame[1] >= n:
                     raise ValueError(f"net_idx {frame[1]} out of range for {n} networks")
+        return value
+
+    @field_validator("seqs")
+    @classmethod
+    def _check_seqs_len(cls, value: list[int] | None, info: ValidationInfo) -> list[int] | None:
+        if value is None:
+            return None
+        frames = info.data.get("frames")
+        if isinstance(frames, list) and len(value) != len(frames):
+            raise ValueError(f"seqs length {len(value)} does not match frames length {len(frames)}")
         return value
 
 

@@ -403,6 +403,123 @@ message ForgetPeerRequest {
 }
 message ForgetPeerReply {}
 
+// ---- CAN recording queries (when --record-can is enabled on the run) ------------------------
+
+enum CanScanDirection {
+  CAN_SCAN_DIRECTION_UNSPECIFIED = 0; // as FORWARD
+  CAN_SCAN_DIRECTION_FORWARD = 1;
+  CAN_SCAN_DIRECTION_BACKWARD = 2;
+}
+
+message CanFilter {
+  repeated string networks = 1;
+  repeated uint32 can_ids = 2;
+  optional bool extended = 3;
+  optional bool rtr = 4;
+  optional bool fd = 5;
+  repeated uint32 pgns = 6;
+  repeated uint32 sas = 7;
+  repeated uint32 das = 8;
+  string da_kind = 9; // "", "specific", "global", or "none"
+  optional sint64 from_ns = 10;
+  optional sint64 to_ns = 11;
+}
+
+message CanRetention {
+  bool available = 1;
+  bool recording = 2;
+  bool closed = 3;
+  bool clean_close = 4;
+  uint64 max_bytes = 5;
+  uint64 retained_bytes = 6;
+  uint32 chunk_count = 7;
+  uint32 chunk_target_bytes = 8;
+  uint64 total_frames = 9;
+  uint64 retained_frames = 10;
+  uint64 dropped_frames = 11;
+  uint64 untimed_dropped = 12;
+  uint64 oldest_seq = 13;
+  uint64 latest_seq = 14;
+  optional sint64 oldest_at_ns = 15;
+  optional sint64 latest_at_ns = 16;
+}
+
+message CanNetworkSummary {
+  string name = 1;
+  uint64 total_frames = 2;
+  uint64 dropped_frames = 3;
+  uint64 untimed_dropped = 4;
+  optional sint64 dropped_from_ns = 5;
+  optional sint64 dropped_before_ns = 6;
+}
+
+message CanFrameRecord {
+  uint64 seq = 1;
+  sint64 at_ns = 2;
+  uint32 net_idx = 3;
+  uint32 id = 4;
+  uint32 flags = 5; // bit 0: extended, bit 1: rtr, bit 2: fd
+  uint32 dlc = 6;
+  bytes data = 7;
+}
+
+message CanBucket {
+  sint64 from_ns = 1;
+  sint64 to_ns = 2;
+  uint64 count = 3;
+  uint64 first_seq = 4;
+  uint64 last_seq = 5;
+}
+
+message GetCanSummaryRequest {}
+
+message GetCanSummaryReply {
+  CanRetention retention = 1;
+  repeated CanNetworkSummary networks = 2;
+}
+
+message QueryCanFramesRequest {
+  CanFilter filter = 1;
+  CanScanDirection direction = 2;
+  optional uint64 after_seq = 3;
+  optional uint64 before_seq = 4;
+  uint32 limit = 5;             // 0: server default (500); capped at 2000
+  uint32 scan_limit_chunks = 6; // 0: server default (64); capped at 256
+}
+
+message QueryCanFramesReply {
+  CanRetention retention = 1;
+  repeated string networks = 2;
+  repeated CanFrameRecord items = 3; // always in ascending seq order
+  bool has_more = 4;
+  bool scan_limited = 5;
+  optional uint64 cursor_seq = 6;
+  uint32 scanned_chunks = 7;
+  uint32 skipped_chunks = 8;
+  uint32 total_chunks_in_range = 9;
+  bool requested_evicted = 10;
+}
+
+message GetCanBucketsRequest {
+  CanFilter filter = 1;
+  optional sint64 from_ns = 2;
+  optional sint64 to_ns = 3;
+  uint32 bucket_count = 4;      // 0: server default (120); capped at 500
+  uint32 scan_limit_chunks = 5; // 0: server default (256); capped at 256
+  optional uint64 after_seq = 6;
+  bool exact = 7;
+}
+
+message GetCanBucketsReply {
+  CanRetention retention = 1;
+  repeated CanBucket buckets = 2;
+  bool approximate = 3;
+  bool complete = 4;
+  optional uint64 cursor_seq = 5;
+  uint32 scanned_chunks = 6;
+  uint32 skipped_chunks = 7;
+}
+
 // Clients (GUI, CLI, Python) talk to the control server through this service.
 //
 // A server may refuse the calls that change the simulation (Write, ForgetPeer, Pause, Resume,
@@ -436,4 +553,9 @@ service ControlService {
   rpc WaitPaused(WaitPausedRequest) returns (TimeState);
   // Before the start: the simulation stops right after it starts.
   rpc Stop(StopRequest) returns (TimeState);
+
+  // Read-only live CAN ring buffer queries (Viewer role; available=false when --record-can is off).
+  rpc GetCanSummary(GetCanSummaryRequest) returns (GetCanSummaryReply);
+  rpc QueryCanFrames(QueryCanFramesRequest) returns (QueryCanFramesReply);
+  rpc GetCanBuckets(GetCanBucketsRequest) returns (GetCanBucketsReply);
 }

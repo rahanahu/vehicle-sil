@@ -524,6 +524,9 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `WaitPaused` | 止まるのを待ちます。 | `sim.wait_paused()` | `pause --wait`、`step`、`run-until` | `viewer` |
 | `GetOperation` | 書き込みの結果を読みます。 | `operation()` | `operation` | `viewer` |
 | `WaitOperation` | 書き込みの結果を待ちます。 | `wait()` | `set`（`--wait`） | `viewer` |
+| `GetCanSummary` | ライブ CAN リングバッファの保持状況とネットワーク別の破棄統計を読みます（`--record-can` がオフのときは `retention.available=false`）。 | `can_summary()` | なし（オフラインは `timeline can --summary`） | `viewer` |
+| `QueryCanFrames` | ライブ CAN リングバッファから条件付き・`frame_seq` カーソルページングで CAN フレームを照会します（返却 `items` は常に `seq` 昇順。`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_frames()` | なし（オフラインは `timeline can`） | `viewer` |
+| `GetCanBuckets` | 条件に一致するライブ CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` 最大 500、`scan_limit_chunks` 最大 256）。 | `can_buckets()` | なし（オフラインは `timeline can --buckets`） | `viewer` |
 | `Write` | 変数に書き込みます。 | `write()` | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
 | `Pause` | 一時停止します（`at` で時刻指定の停止を予定。開始後の一時停止中は再開しません）。 | `sim.pause()` | `pause` | `operator` |
@@ -556,7 +559,7 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 |---|---|
 | Python のバージョン | 3.11 以上です。 |
 | バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。ビルド済みのツールでは、`Control` に要るパッケージの版を `<tools>/python/requirements-control.txt` が固定しています。 |
-| 標準ライブラリのみと gRPC | `SimTime`、`ms`、`ns`、`s`、`check_config`、`CheckResult`、`Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`Timeline`、`TimelineError`、`decode_j1939_id`、`diff_timelines`、および CLI の `timeline` / `--help` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`launch.control()`、`run.control()`、`WriteError`、`StepUntilResult` と gRPC を使う CLI コマンドは実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
+| 標準ライブラリのみと gRPC | `SimTime`、`ms`、`ns`、`s`、`check_config`、`CheckResult`、`Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`Timeline`、`TimelineError`、`decode_j1939_id`、`diff_timelines`、`vehicle_sil_control.can_log`（`CanLogReader`、`CanLogError`、`can_log_path_for`）、および CLI の `timeline` / `--help` は標準ライブラリだけを使い（`python -S` 対応）、gRPC のモジュールを読み込みません。`Control`、`Control.for_current_run()`、`launch.control()`、`run.control()`、`WriteError`、`StepUntilResult` と gRPC を使う CLI コマンドは実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
 | `.venv` の外・`uv sync` なしの場合 | `python -m vehicle_sil_control.generate` やスクリプトを実行する前に `export PYTHONPATH=$PWD/python` を設定し、`pip install grpcio grpcio-tools protobuf` でインストールします。 |
 | uv を使わない場合（MSYS2 UCRT64） | `export PYTHONPATH=$PWD/python` を設定し、`pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools` でインストールします。 |
 
@@ -581,7 +584,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
     print(launch.wait()["result"])       # run --json と同じ結果
 ```
 
-`Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, allow_scenarios=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。ホスト設定のキーワード引数は `Serve(...)` と同じで、実行ごとのキーワード引数は `Serve.start(...)` と同じです。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せ、`timeline` は併用できます。`arguments` は `serve --once` のホスト側 CLI 引数専用で、`--speed`、`--stop-at-ms`、`--scenario`、`--param`、`--request` などの実行ごとの CLI 引数を渡すと `ValueError` になります。
+`Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, allow_scenarios=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, can_max_bytes=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。ホスト設定のキーワード引数は `Serve(...)` と同じで、実行ごとのキーワード引数は `Serve.start(...)` と同じです。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`）は最大 1 つだけ渡せ、`timeline` は併用できます。`arguments` は `serve --once` のホスト側 CLI 引数専用で、`--speed`、`--stop-at-ms`、`--scenario`、`--param`、`--request` などの実行ごとの CLI 引数を渡すと `ValueError` になります。
 
 | メンバー | 内容 |
 |---|---|
@@ -635,7 +638,7 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `pid`、`returncode`、`stderr_text` | 子プロセスの PID、終了コード（実行中は `None`）、`stderr=subprocess.PIPE` 時の標準エラー出力末尾（上限 64 KiB）です。 |
 | `prepare(*, variant=None, disable=(), enable=(), manual=(), id=None, timeout=30.0)` | `prepare` を送り、`prepare` の応答（`accepted`、`status`、`metadata`、`findings`）を返します。 |
 | `status(timeout=30.0, *, id=None)` | `status` を送り、現在の `status` イベントを返します。 |
-| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`）は最大 1 つだけ渡せます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
+| `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`）は最大 1 つだけ渡せます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
 | `wait(timeout=60.0)` | ランチャーの子プロセスが終了するのを待ち、終了コードを返します（`RunHandle.wait()` とは異なります）。 |
 | `close_input()`、`close(timeout=60.0)` | `close_input()` は待たずに標準入力を閉じて（EOF 終了）終了を求めます。`close()` は標準入力を閉じ、子プロセスと読み取りスレッドの終了を待ち、残った一時要求ファイルを削除します。 |
 
@@ -678,6 +681,11 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 ```
 
 仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control` / `Control.sim` の全仮想時刻引数（`step`、`step_and_wait`、`run_until`、`run_until_and_wait`、`pause`、`write`、`write_and_apply`、`step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+
+`record_can=True`（`--record-can`）で開始した実行では、`Control` はライブの C++ `CanRingLog` に対してオフラインの `CanLogReader` / `Timeline` と同じ dict 形式を返す 3 つの Viewer ロール読み取り専用メソッドを提供します。
+- `c.can_summary(*, timeout=None)`: `retention`（`available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`）とネットワーク別の `networks` 破棄統計を返します（`record_can` がオフのときは `retention.available` が `False`）。
+- `c.query_can_frames(*, network=None, networks=None, can_id=None, can_ids=None, extended=None, rtr=None, fd=None, pgn=None, pgns=None, sa=None, sas=None, da=None, das=None, da_kind=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_seq=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: 条件に一致するフレームを `seq` 昇順で返し、あわせて `retention`、`networks`、`has_more`、`scan_limited`、`cursor_seq`、`scanned_chunks`、`skipped_chunks`、`total_chunks_in_range`、`requested_evicted` を返します。サーバー上限は `limit` `<= 2000`、`scan_limit_chunks` `<= 256` です。
+- `c.can_buckets(*, ..., bucket_count=120, scan_limit_chunks=None, after_seq=None, exact=False, timeout=None)`: 一致する CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` `1..500`、`scan_limit_chunks` `<= 256`）。
 
 高レベルなステップ・書き込みヘルパーを使うと、2 往復の定型記述を省き、失敗した書き込みを即時に検出できます。
 
@@ -892,7 +900,7 @@ if res.matched:
 
 ### タイムラインをオフラインで解析する（`Timeline`）
 
-`Timeline` は、`vehicle_sil_launch run --timeline` が出力した `*.timeline.json`（形式 2）を Python 標準ライブラリだけで解析します（`python -S` 対応、gRPC 不要）。ドリルダウンクエリ（`summary`、`window`、`stats`、`events`、`can_frames`、`diff`）は件数上限・総数・切り詰めフラグ付きの JSON シリアライズ可能な dict を返すため、全系列を一度に展開せずに段階的に調べられます（`value_at` は単一のスカラー値または `None` を返します）。
+`Timeline` は、`vehicle_sil_launch run --timeline` が出力した `*.timeline.json`（形式 2）を Python 標準ライブラリだけで解析します（`python -S` 対応、gRPC 不要）。`*.timeline.json` の隣に `.canlog` ファイル（`can_log_path_for(path)`）が存在する場合、`Timeline.load(path)` は遅延 `CanLogReader` を自動接続するため、`can_summary()`、`can_frames()`、`can_buckets()` はバイナリリングログ全体に対して透過的に動作します（`with Timeline.load(path) as tl:` または `tl.close()` でファイルハンドルを閉じます。`vehicle_sil_control.can_log.CanLogReader` で `*.canlog` を直接開くこともできます）。ドリルダウンクエリ（`summary`、`window`、`stats`、`events`、`can_frames`、`can_summary`、`can_buckets`、`diff`）は件数上限・総数・切り詰めフラグ付きの JSON シリアライズ可能な dict を返すため、全系列を一度に展開せずに段階的に調べられます（`value_at` は単一のスカラー値または `None` を返します）。
 
 ```python
 from vehicle_sil_control import Timeline, diff_timelines
@@ -909,13 +917,13 @@ print(delta["identical"], delta["variables"]["total"])
 
 | シンボル / メソッド | 内容 |
 |---|---|
-| `Timeline.load(path)`、`Timeline.from_dict(data)` | 形式 2（`vehicle_sil_timeline == 2`）を検証して読み込みます。未知のキーは前方互換のため無視し、不正な入力や非標準 JSON 定数（`NaN`/`Infinity`）では `TimelineError` を上げます。 |
+| `Timeline.load(path)`、`Timeline.from_dict(data)`、`close()`、`can_log`、`can_log_path` | 形式 2（`vehicle_sil_timeline == 2`）を検証して読み込みます。未知のキーは前方互換のため無視し、不正な入力や非標準 JSON 定数（`NaN`/`Infinity`）では `TimelineError` を上げます。`Timeline.load()` は併設 `.canlog` が存在すれば `can_log_path` を保持し、`close()` / `with` 終了時に閉じます。`can_log` は省略可能な最上位 `can_log` メタデータ dict を返します。 |
 | `summary(*, max_variables=50, max_events=10, max_can_ids=20)` | メタデータ（`file`、`variant`、`params`、`time_step_ms`、`recorded_to_ms`、シナリオ成否・ステップ数）、失敗ステップの自己完結な条件（`watch.conditions` の添字を解決済み）と書込失敗、変数サマリ（`initial`、`final`、`min`、`max`、`changes`、`first_change_ms`、`last_change_ms`、`points`、`not_applied_count`）、ECU イベント集計と warning/error 抜粋、CAN フレーム集計（ネットワーク / ID / 標準 11-bit ID / 29-bit PGN 別）、`limits` / 欠落警告を返します。 |
 | `window(*, from_ms=None, to_ms=None, around_failure=False, before_ms=200.0, after_ms=100.0, variables=None, participants=None, include_events=True, include_can=False, include_not_applied=False, limit=200)` | 指定区間または最初の失敗時刻周辺の系列・イベント・任意で CAN フレームを切り出します。`bisect` による O(log N) の zero-order hold で `limits.dropped` 欠損区間をまたがずに区間開始時の保持値を算出し、重なる欠損区間を系列ごとの `dropped_gaps` に添え、dither の 3 列 `[at_ms, value, base]` を保持します。`not_applied_from` 以降の未反映点は `include_not_applied=True` を渡さない限り除外されます。`limit` は系列ごとの最大点数（およびイベント/CAN の最大件数）で、トップレベルには `limit_per_series`・`total_points`・`truncated` を返します。 |
 | `value_at(variable, at_ms, *, kind="sampled", include_not_applied=False)` | `"sampled"` または `"written"` 系列に対して O(log N) の zero-order hold スカラー値を返します。`at_ms` 以前に点がない場合や、`limits.dropped` 欠損区間内でその時刻ちょうどに記録点がない場合は `None` を返します。 |
 | `stats(*, variables=None, participants=None, from_ms=None, to_ms=None, limit=None)` | 変数別統計を返します（数値型は `min`/`max` 付き、`bool`/列挙/文字列も安全に処理、`dropped_gaps`、および頭打ちか変化中かを判別できる `last_change_ms` 付き）。 |
 | `events(*, participant=None, level=None, contains=None, from_ms=None, to_ms=None, limit=100)` | 構造化 ECU イベントを participant・レベル・部分文字列・時刻範囲で絞り込みます。 |
-| `can_frames(*, network=None, can_id=None, extended=None, pgn=None, sa=None, da=None, da_kind=None, from_ms=None, to_ms=None, limit=100)`、`decode_j1939_id(can_id)` | 記録された CAN フレームを絞り込みます（`da_kind` は `"specific"`・`"global"`・`"none"` を受け付けます）。`decode_j1939_id()` は 29-bit 拡張 ID のビットフィールド（`priority`、`pgn`、`pgn_hex`、`sa`、`sa_hex`、`da`、`da_hex`、`da_kind`、`pdu1`）を抽出します。PDU1（`PF < 240`）では `da` / `da_hex` に `PS`、`da_kind` に `"specific"`（`DA != 0xFF`）または `"global"`（`DA == 0xFF`）が入り、PDU2（`PF >= 240`）では `da` と `da_hex` が `None`（JSON では `null`）、`da_kind == "none"` になるため、`da=0xFF` は PDU1 Global フレームのみに一致して PDU2 には一致しません。 |
+| `can_frames(*, network=None, can_id=None, extended=None, rtr=None, fd=None, pgn=None, sa=None, da=None, da_kind=None, from_ms=None, to_ms=None, after_seq=None, before_seq=None, direction="forward", scan_limit_chunks=None, limit=100)`、`can_summary()`、`can_buckets(...)`、`decode_j1939_id(can_id)` | 記録された CAN フレームを絞り込み（併設 `.canlog` があれば `CanLogReader` に委譲し、なければインライン `can_frames[]` にフォールバック）、保持サマリ（`can_summary()`）や等幅時間バケット集計（`can_buckets()`、`bucket_count` `1..500`）を返します。単調増加 `frame_seq` カーソルページング（`after_seq`、`before_seq`、`direction="forward"\|"backward"`、返却 `items` は常に `seq` 昇順）、チャンク走査上限（`scan_limit_chunks`、`scan_limited` と `cursor_seq` を返却）、および `requested_evicted` 報告に対応します。`decode_j1939_id()` は 29-bit 拡張 ID のビットフィールド（`priority`、`pgn`、`pgn_hex`、`sa`、`sa_hex`、`da`、`da_hex`、`da_kind`、`pdu1`）を抽出します。PDU1（`PF < 240`）では `da` / `da_hex` に `PS`、`da_kind` に `"specific"`（`DA != 0xFF`）または `"global"`（`DA == 0xFF`）が入り、PDU2（`PF >= 240`）では `da` と `da_hex` が `None`（JSON では `null`）、`da_kind == "none"` になるため、`da=0xFF` は PDU1 Global フレームのみに一致して PDU2 には一致しません。 |
 | `diff(other, *, atol=1e-9, rtol=0.0, variables=None, participants=None, max_variables=50, max_events=20, max_can=20)`、`diff_timelines(before, after, ...)` | 共通区間 `[0, min(end_a, end_b)]` で `(variable, source)` 単位（`sampled` と `written` を独立比較し異種ソース同士は突き合わせない）にタイムスタンプおよび欠損区間境界の和集合上で欠損区間を考慮した zero-order hold と `atol`/`rtol` による比較を行い、`identical`、終了時刻差、ステップ差分、系列別の最初の乖離（`first_divergence_ms`、`max_abs_diff`、`final_before`、`final_after`）、追加・削除変数、イベント差分、CAN 差分を返します。 |
 
 ## CLI
@@ -927,7 +935,7 @@ print(delta["identical"], delta["variables"]["total"])
 - `snapshot [peers...]` はシミュレーション時刻と複数 Peer の値をまとめて読み（`--no-builtin` で組み込み変数を除外）、`operation <seq>` は書き込み操作の現在の状態を返します。
 - `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
 - `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
-- `timeline <summary|window|stats|events|can|diff>` は標準ライブラリだけで `*.timeline.json` をオフライン解析します（`python -S` 対応、gRPC パッケージ不要）。`timeline can` は `--network`、`--id`、`--extended`/`--standard`、`--pgn`、`--sa`、`--da`、`--da-kind specific|global|none`、`--from-ms`、`--to-ms`、`--limit` で絞り込めます（`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 を除外し、矛盾する `--da` と `--da-kind` の組み合わせは終了コード 2 でエラーになります）。
+- `timeline <summary|window|stats|events|can|diff>` は標準ライブラリだけで `*.timeline.json`（`timeline can` では `*.canlog` も）をオフライン解析します（`python -S` 対応、gRPC パッケージ不要）。`timeline can <file>` は `*.timeline.json`（併設 `.canlog` があれば自動解決）と `*.canlog` の両方を直接受け付け、`--network`、`--id`、`--extended`/`--standard`、`--pgn`、`--sa`、`--da`、`--da-kind specific|global|none`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`、`--direction forward|backward`、`--scan-limit-chunks`、`--limit` で絞り込むほか、`--summary` で保持サマリ、`--buckets <N>`（`1..500`）で時間バケット密度を出力します（`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 を除外し、矛盾する `--da` と `--da-kind` の組み合わせは終了コード 2 でエラーになります）。
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=ctrl-pc:8510 VEHICLE_SIL_CONTROL_TOKEN=... VEHICLE_SIL_CONTROL_ROOT_CERT=server.crt
@@ -950,6 +958,8 @@ python -S -m vehicle_sil_control timeline stats run.timeline.json --participant 
 python -S -m vehicle_sil_control timeline events run.timeline.json --level error
 python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xF004 --da-kind none --json
 python -S -m vehicle_sil_control timeline can run.timeline.json --pgn 0xEF00 --da 0xFF --json
+python -S -m vehicle_sil_control timeline can run.timeline.canlog --summary --json
+python -S -m vehicle_sil_control timeline can run.timeline.canlog --after-seq 500 --scan-limit-chunks 16 --json
 python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeline.json --json
 ```
 
@@ -964,7 +974,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 
 | 状態コード | 返るとき |
 |---|---|
-| `INVALID_ARGUMENT` | 引数のエラーです（範囲の外の速度、0 以下のステップ、`snapshot()` の名前が 1024 個を超える）。 |
+| `INVALID_ARGUMENT` | 引数のエラーです（範囲の外の速度、0 以下のステップ、`snapshot()` の名前が 1024 個を超える、または `QueryCanFrames` / `GetCanBuckets` の不正なフィルター・カーソル引数）。 |
 | `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外につながっていて実時間を保つ実行での一時停止や速度の変更）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `--control-credentials` が有効なときに、Bearer トークンが欠落・不正（`UNAUTHENTICATED`）またはロールが不足（`PERMISSION_DENIED`）しています。 |
 | `CANCELLED` | 待っている間に、サーバーが閉じました（`WaitPaused`。シミュレーションが終わったときは、ふつう `FAILED_PRECONDITION` と `not-running` で断られます）。 |

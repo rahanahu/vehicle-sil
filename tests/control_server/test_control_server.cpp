@@ -735,3 +735,211 @@ TEST_CASE(control_server_time_view_of_holding_after_abort_reports_ended)
     CHECK(!holding_after.pause_target.has_value());
     CHECK(holding_after.now == std::max(SimTime{}, controller.runtime().now()));
 }
+
+TEST_CASE(control_server_can_query_rpcs)
+{
+    // 1. When no CAN query source is attached, all 3 RPCs succeed with retention.available = false.
+    {
+        control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+        const auto stub = v1::ControlService::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+        {
+            grpc::ClientContext ctx;
+            v1::GetCanSummaryReply rep;
+            CHECK(stub->GetCanSummary(&ctx, v1::GetCanSummaryRequest{}, &rep).ok());
+            CHECK(!rep.retention().available());
+        }
+        {
+            grpc::ClientContext ctx;
+            v1::QueryCanFramesReply rep;
+            CHECK(stub->QueryCanFrames(&ctx, v1::QueryCanFramesRequest{}, &rep).ok());
+            CHECK(!rep.retention().available());
+        }
+        {
+            grpc::ClientContext ctx;
+            v1::GetCanBucketsReply rep;
+            CHECK(stub->GetCanBuckets(&ctx, v1::GetCanBucketsRequest{}, &rep).ok());
+            CHECK(!rep.retention().available());
+        }
+    }
+
+    // 2. With a CanQuerySource attached: full filter/cursor/buckets round-trip + invalid arg validation.
+    struct FakeCanQuery final : control_grpc::CanQuerySource
+    {
+        mutable std::mutex mu;
+        mutable control_grpc::CanQueryRequest last_query{};
+        mutable control_grpc::CanBucketsRequest last_buckets{};
+
+        [[nodiscard]] control_grpc::CanSummaryResult summary() const override
+        {
+            control_grpc::CanSummaryResult r;
+            r.retention.available = true;
+            r.retention.recording = true;
+            r.retention.closed = false;
+            r.retention.clean_close = true;
+            r.retention.max_bytes = 64u * 1024u * 1024u;
+            r.retention.retained_bytes = 12345;
+            r.retention.chunk_count = 2;
+            r.retention.chunk_target_bytes = 65536;
+            r.retention.total_frames = 500;
+            r.retention.retained_frames = 420;
+            r.retention.dropped_frames = 3;
+            r.retention.untimed_dropped = 1;
+            r.retention.oldest_seq = 81;
+            r.retention.latest_seq = 500;
+            r.retention.oldest_at_ns = 10'000'000;
+            r.retention.latest_at_ns = 900'000'000;
+            r.can_networks = {{"J1939_CAN", 400, 2, 1, 10'000'000, 20'000'000}, {"BODY_CAN", 100, 0, 0, std::nullopt, std::nullopt}};
+            return r;
+        }
+
+        [[nodiscard]] control_grpc::CanQueryResult query(const control_grpc::CanQueryRequest& req) const override
+        {
+            {
+                const std::lock_guard lock(mu);
+                last_query = req;
+            }
+            control_grpc::CanQueryResult r;
+            r.retention = summary().retention;
+            r.can_networks = {"J1939_CAN", "BODY_CAN"};
+            control_grpc::CanFrameRecord rec;
+            rec.seq = 123;
+            rec.at_ns = 250'000'000;
+            rec.net_idx = 0;
+            rec.id = 0x18FEF100u;
+            rec.flags = 5u; // extended + fd
+            rec.dlc = 15;
+            rec.data_len = 64;
+            rec.data.fill(std::uint8_t{0xA5});
+            r.items.push_back(rec);
+            r.has_more = true;
+            r.scan_limited = true;
+            r.cursor_seq = 123;
+            r.scanned_chunks = 2;
+            r.skipped_chunks = 1;
+            r.total_chunks_in_range = 3;
+            r.requested_evicted = true;
+            return r;
+        }
+
+        [[nodiscard]] control_grpc::CanBucketsResult buckets(const control_grpc::CanBucketsRequest& req) const override
+        {
+            {
+                const std::lock_guard lock(mu);
+                last_buckets = req;
+            }
+            control_grpc::CanBucketsResult r;
+            r.retention = summary().retention;
+            r.buckets = {{0, 500'000'000, 30, 81, 200}, {500'000'000, 1'000'000'000, 12, 201, 500}};
+            r.approximate = true;
+            r.complete = true;
+            r.scanned_chunks = 2;
+            r.skipped_chunks = 0;
+            return r;
+        }
+    };
+
+    auto fake = std::make_shared<FakeCanQuery>();
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .can_query = fake});
+    const auto stub = v1::ControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanSummaryReply rep;
+        CHECK(stub->GetCanSummary(&ctx, v1::GetCanSummaryRequest{}, &rep).ok());
+        CHECK(rep.retention().available() && rep.retention().recording());
+        CHECK_EQ(rep.retention().max_bytes(), std::uint64_t{64u * 1024u * 1024u});
+        CHECK_EQ(rep.retention().total_frames(), std::uint64_t{500});
+        CHECK_EQ(rep.retention().retained_frames(), std::uint64_t{420});
+        CHECK_EQ(rep.retention().dropped_frames(), std::uint64_t{3});
+        CHECK_EQ(rep.retention().untimed_dropped(), std::uint64_t{1});
+        CHECK_EQ(rep.retention().oldest_seq(), std::uint64_t{81});
+        CHECK_EQ(rep.retention().latest_seq(), std::uint64_t{500});
+        CHECK(rep.retention().has_oldest_at_ns() && rep.retention().oldest_at_ns() == 10'000'000);
+        CHECK(rep.retention().has_latest_at_ns() && rep.retention().latest_at_ns() == 900'000'000);
+        CHECK_EQ(rep.networks_size(), 2);
+        CHECK(rep.networks(0).name() == "J1939_CAN" && rep.networks(0).total_frames() == 400 &&
+              rep.networks(0).dropped_frames() == 2 && rep.networks(0).untimed_dropped() == 1);
+    }
+
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanFramesRequest req;
+        auto* f = req.mutable_filter();
+        f->add_networks("J1939_CAN");
+        f->add_can_ids(0x18FEF100u);
+        f->add_pgns(0xFEF1u);
+        f->add_sas(0x00u);
+        f->add_das(0xFFu);
+        f->set_da_kind("global");
+        f->set_extended(true);
+        f->set_rtr(false);
+        f->set_fd(true);
+        f->set_from_ns(100'000'000);
+        f->set_to_ns(500'000'000);
+        req.set_after_seq(50);
+        req.set_direction(v1::CAN_SCAN_DIRECTION_BACKWARD);
+        req.set_limit(25);
+        req.set_scan_limit_chunks(4);
+
+        v1::QueryCanFramesReply rep;
+        CHECK(stub->QueryCanFrames(&ctx, req, &rep).ok());
+        CHECK(rep.retention().available());
+        CHECK_EQ(rep.networks_size(), 2);
+        CHECK_EQ(rep.items_size(), 1);
+        CHECK_EQ(rep.items(0).seq(), std::uint64_t{123});
+        CHECK_EQ(rep.items(0).id(), std::uint32_t{0x18FEF100u});
+        CHECK_EQ(rep.items(0).flags(), std::uint32_t{5u});
+        CHECK_EQ(rep.items(0).data().size(), std::size_t{64});
+        CHECK(rep.has_cursor_seq() && rep.cursor_seq() == 123);
+        CHECK(rep.has_more() && rep.scan_limited() && rep.requested_evicted());
+
+        const std::lock_guard lock(fake->mu);
+        CHECK(fake->last_query.filter.da_kind == control_grpc::CanDaKind::Global);
+        CHECK((fake->last_query.filter.sas == std::vector<std::uint8_t>{0}));
+        CHECK((fake->last_query.filter.das == std::vector<std::uint8_t>{0xFF}));
+        CHECK(fake->last_query.direction == control_grpc::CanScanDirection::Backward);
+        CHECK_EQ(fake->last_query.limit, std::uint32_t{25});
+        CHECK_EQ(fake->last_query.scan_limit_chunks, std::uint32_t{4});
+    }
+
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanBucketsRequest req;
+        req.set_bucket_count(2);
+        req.set_from_ns(0);
+        req.set_to_ns(1'000'000'000);
+        req.set_exact(false);
+        v1::GetCanBucketsReply rep;
+        CHECK(stub->GetCanBuckets(&ctx, req, &rep).ok());
+        CHECK(rep.retention().available());
+        CHECK(rep.approximate() && rep.complete());
+        CHECK_EQ(rep.buckets_size(), 2);
+        CHECK_EQ(rep.buckets(0).count(), std::uint64_t{30});
+        CHECK_EQ(rep.buckets(1).count(), std::uint64_t{12});
+    }
+
+    // Invalid filter arguments return INVALID_ARGUMENT.
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanFramesRequest req;
+        req.mutable_filter()->add_sas(256);
+        v1::QueryCanFramesReply rep;
+        CHECK(stub->QueryCanFrames(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::QueryCanFramesRequest req;
+        req.mutable_filter()->add_das(300);
+        v1::QueryCanFramesReply rep;
+        CHECK(stub->QueryCanFrames(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::GetCanBucketsRequest req;
+        req.mutable_filter()->set_da_kind("bogus");
+        v1::GetCanBucketsReply rep;
+        CHECK(stub->GetCanBuckets(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+}

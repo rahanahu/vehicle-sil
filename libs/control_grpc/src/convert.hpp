@@ -348,4 +348,172 @@ inline void to_proto(const control_grpc::SimulationSnapshot* in, v1::SimulationS
     out.set_ended(in->ended);
 }
 
+inline void to_proto(const control_grpc::CanRetention& in, v1::CanRetention& out)
+{
+    out.set_available(in.available);
+    out.set_recording(in.recording);
+    out.set_closed(in.closed);
+    out.set_clean_close(in.clean_close);
+    out.set_max_bytes(in.max_bytes);
+    out.set_retained_bytes(in.retained_bytes);
+    out.set_chunk_count(in.chunk_count);
+    out.set_chunk_target_bytes(in.chunk_target_bytes);
+    out.set_total_frames(in.total_frames);
+    out.set_retained_frames(in.retained_frames);
+    out.set_dropped_frames(in.dropped_frames);
+    out.set_untimed_dropped(in.untimed_dropped);
+    out.set_oldest_seq(in.oldest_seq);
+    out.set_latest_seq(in.latest_seq);
+    if (in.oldest_at_ns)
+    {
+        out.set_oldest_at_ns(*in.oldest_at_ns);
+    }
+    if (in.latest_at_ns)
+    {
+        out.set_latest_at_ns(*in.latest_at_ns);
+    }
+}
+
+inline bool from_proto(const v1::CanFilter& in, control_grpc::CanFilter& out, std::string& error)
+{
+    out.can_networks.assign(in.networks().begin(), in.networks().end());
+    out.can_ids.assign(in.can_ids().begin(), in.can_ids().end());
+    if (in.has_extended())
+    {
+        out.extended = in.extended();
+    }
+    if (in.has_rtr())
+    {
+        out.rtr = in.rtr();
+    }
+    if (in.has_fd())
+    {
+        out.fd = in.fd();
+    }
+    out.pgns.assign(in.pgns().begin(), in.pgns().end());
+    for (const std::uint32_t sa : in.sas())
+    {
+        if (sa > 0xFFu)
+        {
+            error = "CAN filter sa must be in 0..255";
+            return false;
+        }
+        out.sas.push_back(static_cast<std::uint8_t>(sa));
+    }
+    for (const std::uint32_t da : in.das())
+    {
+        if (da > 0xFFu)
+        {
+            error = "CAN filter da must be in 0..255";
+            return false;
+        }
+        out.das.push_back(static_cast<std::uint8_t>(da));
+    }
+    if (!in.da_kind().empty())
+    {
+        if (in.da_kind() == "specific")
+        {
+            out.da_kind = control_grpc::CanDaKind::Specific;
+        }
+        else if (in.da_kind() == "global")
+        {
+            out.da_kind = control_grpc::CanDaKind::Global;
+        }
+        else if (in.da_kind() == "none")
+        {
+            out.da_kind = control_grpc::CanDaKind::None;
+        }
+        else
+        {
+            error = "CAN filter da_kind must be 'specific', 'global', or 'none', not '" + in.da_kind() + "'";
+            return false;
+        }
+    }
+    if (in.has_from_ns())
+    {
+        out.from_ns = in.from_ns();
+    }
+    if (in.has_to_ns())
+    {
+        out.to_ns = in.to_ns();
+    }
+    return true;
+}
+
+inline void to_proto(const control_grpc::CanSummaryResult& in, v1::GetCanSummaryReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const auto& ns : in.can_networks)
+    {
+        auto* p = out.add_networks();
+        p->set_name(ns.name);
+        p->set_total_frames(ns.total_frames);
+        p->set_dropped_frames(ns.dropped_frames);
+        p->set_untimed_dropped(ns.untimed_dropped);
+        if (ns.dropped_from_ns)
+        {
+            p->set_dropped_from_ns(*ns.dropped_from_ns);
+        }
+        if (ns.dropped_before_ns)
+        {
+            p->set_dropped_before_ns(*ns.dropped_before_ns);
+        }
+    }
+}
+
+inline void to_proto(const control_grpc::CanQueryResult& in, v1::QueryCanFramesReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const std::string& net : in.can_networks)
+    {
+        out.add_networks(net);
+    }
+    for (const auto& f : in.items)
+    {
+        auto* p = out.add_items();
+        p->set_seq(f.seq);
+        p->set_at_ns(f.at_ns);
+        p->set_net_idx(f.net_idx);
+        p->set_id(f.id);
+        p->set_flags(f.flags);
+        p->set_dlc(f.dlc);
+        if (f.data_len > 0)
+        {
+            p->set_data(reinterpret_cast<const char*>(f.data.data()), f.data_len);
+        }
+    }
+    out.set_has_more(in.has_more);
+    out.set_scan_limited(in.scan_limited);
+    if (in.cursor_seq)
+    {
+        out.set_cursor_seq(*in.cursor_seq);
+    }
+    out.set_scanned_chunks(in.scanned_chunks);
+    out.set_skipped_chunks(in.skipped_chunks);
+    out.set_total_chunks_in_range(in.total_chunks_in_range);
+    out.set_requested_evicted(in.requested_evicted);
+}
+
+inline void to_proto(const control_grpc::CanBucketsResult& in, v1::GetCanBucketsReply& out)
+{
+    to_proto(in.retention, *out.mutable_retention());
+    for (const auto& b : in.buckets)
+    {
+        auto* p = out.add_buckets();
+        p->set_from_ns(b.from_ns);
+        p->set_to_ns(b.to_ns);
+        p->set_count(b.count);
+        p->set_first_seq(b.first_seq);
+        p->set_last_seq(b.last_seq);
+    }
+    out.set_approximate(in.approximate);
+    out.set_complete(in.complete);
+    if (in.cursor_seq)
+    {
+        out.set_cursor_seq(*in.cursor_seq);
+    }
+    out.set_scanned_chunks(in.scanned_chunks);
+    out.set_skipped_chunks(in.skipped_chunks);
+}
+
 } // namespace vehicle_sil::control_grpc::detail

@@ -15,6 +15,7 @@ from .base import (
     NonNegInt,
     OmitAfterScenario,
     OmitAtMs,
+    OmitCanMaxBytes,
     OmitNonEmptyStr,
     OmitNonEmptyUtf8Str,
     OmitOnly,
@@ -258,6 +259,7 @@ class SessionIntentSummary(ContractModel):
     record_after_fail_ms: OmitRecordAfterFailMs = None
     record_events: OmitOptionalBool = None
     record_can: OmitOptionalBool = None
+    can_max_bytes: OmitCanMaxBytes = None
     params: Annotated[dict[StrictStr, ParamScalar] | None, OmitOnly] = None
     strict: OmitOptionalBool = None
     connect: Annotated[dict[NonEmptyStr, StrictStr] | None, OmitOnly] = None

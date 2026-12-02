@@ -364,8 +364,13 @@ th,
 
 .table-wrapper {
   overflow: auto;
+  inline-size: 100%;
   max-inline-size: 100%;
-  max-block-size: min(62dvh, 640px);
+  block-size: clamp(64px, calc(36px + var(--can-rows, 0) * 28px), min(62dvh, 640px));
+}
+
+:host ::ng-deep .table-wrapper .cdk-virtual-scroll-content-wrapper {
+  contain: style;
 }
 
 .table-wrapper:focus-visible,
@@ -384,7 +389,7 @@ table {
 thead {
   position: sticky;
   inset-block-start: 0;
-  z-index: 1;
+  z-index: 2;
 }
 
 th,
@@ -402,7 +407,9 @@ th {
 }
 
 td {
-  padding: 5px 6px;
+  padding: 0 6px;
+  block-size: 28px;
+  box-sizing: border-box;
   vertical-align: middle;
 }
 
@@ -412,6 +419,7 @@ td {
 
 .tr {
   cursor: pointer;
+  block-size: 28px;
 }
 
 .tr.focus-nearest:not(.selected) td {

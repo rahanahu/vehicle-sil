@@ -323,7 +323,7 @@ def test_ws_opt_in_can_streaming_limits_and_isolation() -> None:
         async with in_process_gui(can_limits=CanLimits(ws_period_ms_min=50, ws_period_ms_default=50)) as g:
             status, app = await g.client.get("api/app")
             assert status == 200
-            assert app["limits"]["can"]["max_frames"] == 20_000
+            assert app["limits"]["can"]["max_frames"] == 4_000
             assert app["limits"]["can"]["ws_batch_frames"] == 512
 
             watcher = await g.client.ws()
@@ -714,3 +714,275 @@ rl.on('line', async (line) => {{
                 await proc.wait()
 
     asyncio.run(scenario())
+
+
+# ------------------------------------------------------------ S4a: Canonical seqs, tail query/buckets & REST endpoints
+
+
+def test_can_trace_store_canonical_seqs_query_and_buckets() -> None:
+    from vehicle_sil_gui import contracts as C
+
+    store = CanTraceStore(record_can=True, supported=True, limits=CanLimits(max_frames=3, max_frames_per_network=3))
+    store.on_status("recording", ["CAN_A", "J1939_CAN"], max_bytes=1_048_576)
+    store.add_batch(
+        ["CAN_A", "J1939_CAN"],
+        [
+            [10.0, 0, 0x100, 0, 2, "0102"],
+            [20.0, 1, 0x0CF00400, 1, 8, "0000001027000000"],
+            [30.0, 1, 0x18EAFF17, 1, 3, "04F000"],
+            [40.0, 0, 0x100, 4, 12, "AA" * 12],
+        ],
+        seqs=[101, 102, 103, 104],
+    )
+    # seq 101 was evicted by max_frames=3; canonical seqs 102..104 preserved
+    summary = store.can_summary()
+    C.CanRunSummaryResponse.model_validate(summary)
+    ret = summary["retention"]
+    assert ret["total_frames"] == 104
+    assert ret["retained_frames"] == 3
+    assert ret["oldest_seq"] == 102
+    assert ret["latest_seq"] == 104
+    assert ret["oldest_ms"] == 20.0
+    assert ret["latest_ms"] == 40.0
+    assert ret["max_bytes"] == 1_048_576
+    assert ret["dropped_frames"] == 101
+    assert ret["recording"] is True
+
+    # Forward query with evicted cursor sets requested_evicted=True
+    q_evicted = store.query(after_seq=50, limit=10)
+    C.CanFramesQueryResponse.model_validate(q_evicted)
+    assert q_evicted["requested_evicted"] is True
+    assert [f["seq"] for f in q_evicted["items"]] == [102, 103, 104]
+    assert q_evicted["has_more"] is False
+    assert q_evicted["items"][0]["j1939"]["pgn"] == 0xF004
+    assert q_evicted["items"][0]["j1939"]["sa"] == 0x00
+    assert q_evicted["items"][2]["fd"] is True and q_evicted["items"][2]["dlc"] == 12
+
+    # Backward paging
+    q_back = store.query(before_seq=104, direction="backward", limit=1)
+    assert [f["seq"] for f in q_back["items"]] == [103]
+    assert q_back["has_more"] is True and q_back["cursor_seq"] == 103
+
+    # J1939 & network filters
+    q_j1939 = store.query(networks=["J1939_CAN"], pgns=[0xEA00], sas=[0x17], das=[0xFF])
+    assert [f["seq"] for f in q_j1939["items"]] == [103]
+
+    # Buckets
+    b = store.buckets(bucket_count=2)
+    C.CanBucketsResponse.model_validate(b)
+    assert b["from_ms"] == 20.0 and b["to_ms"] == 40.0
+    assert sum(item["count"] for item in b["buckets"]) == 3
+
+
+def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path) -> None:
+    from test_timelines import _write_minimal_canlog
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            # Reject invalid can_max_bytes on POST /api/run
+            st_bad, err_bad = await g.client.post(
+                "api/run", {"file": "simulation.yaml", "record_can": True, "can_max_bytes": 1024}
+            )
+            assert st_bad == 400 and err_bad["error"]["code"] == "invalid-field"
+
+            # Unknown run_id -> 404 not-found
+            st_nf, err_nf = await g.client.get("api/runs/does-not-exist/can/summary")
+            assert st_nf == 404 and err_nf["error"]["code"] == "not-found"
+
+            # Auth required -> 401 unauthorized
+            async with g.client.http.get(f"http://127.0.0.1:{g.port}/api/runs/1/can/summary") as resp:
+                assert resp.status == 401
+
+            # --- Tier 3 (live CanTraceStore fallback) & POST /api/run can_max_bytes forwarding ---
+            st, r1 = await g.client.post(
+                "api/run", {"file": "simulation.yaml", "record_can": True, "can_max_bytes": 131_072}
+            )
+            assert st == 200
+            rid1 = r1["run_id"]
+            run1 = g.runtime.runs[-1]
+            await run1.started.wait()
+            assert run1.spec.timeline is not None
+
+            _, sess_resp = await g.client.get("api/session")
+            assert sess_resp["session"]["intent"]["can_max_bytes"] == 131_072
+
+            run1.emit("run_start", run=rid1, id=1)
+            run1.emit("can_status", run=rid1, state="recording", networks=["CAN_A"], max_bytes=131_072)
+            run1.emit(
+                "can_batch",
+                run=rid1,
+                networks=["CAN_A"],
+                frames=[[5.0, 0, 0x101, 0, 2, "0102"], [15.0, 0, 0x102, 0, 2, "0304"]],
+                seqs=[11, 12],
+            )
+            await asyncio.sleep(0.05)
+
+            st_s, body_s = await g.client.get(f"api/runs/{rid1}/can/summary")
+            assert st_s == 200, body_s
+            C.CanRunSummaryResponse.model_validate(body_s)
+            assert body_s["retention"]["oldest_seq"] == 11 and body_s["retention"]["latest_seq"] == 12
+            assert body_s["retention"]["max_bytes"] == 131_072
+
+            st_f, body_f = await g.client.get(f"api/runs/{rid1}/can/frames?limit=1&direction=backward&before_seq=12")
+            assert st_f == 200, body_f
+            C.CanFramesQueryResponse.model_validate(body_f)
+            assert [f["seq"] for f in body_f["items"]] == [11]
+            assert body_f["has_more"] is False
+
+            st_b, body_b = await g.client.get(f"api/runs/{rid1}/can/buckets?bucket_count=2")
+            assert st_b == 200, body_b
+            C.CanBucketsResponse.model_validate(body_b)
+            assert sum(x["count"] for x in body_b["buckets"]) == 2
+
+            # Invalid query params -> 400 invalid-field
+            for bad_qs in (
+                "api/runs/{rid}/can/frames?limit=-1",
+                "api/runs/{rid}/can/frames?limit=5000",
+                "api/runs/{rid}/can/frames?direction=sideways",
+                "api/runs/{rid}/can/frames?from_ms=10&to_ms=5",
+                "api/runs/{rid}/can/frames?from_ns=1&from_ms=1",
+                "api/runs/{rid}/can/frames?can_id=not_hex",
+                "api/runs/{rid}/can/frames?fd=maybe",
+                "api/runs/{rid}/can/buckets?bucket_count=5000",
+            ):
+                st_q, body_q = await g.client.get(bad_qs.format(rid=rid1))
+                assert st_q == 400 and body_q["error"]["code"] == "invalid-field", (bad_qs, st_q, body_q)
+
+            # --- Tier 1: live gRPC source hook takes precedence when active ---
+            fake_ret = {
+                "available": True, "recording": True, "closed": False, "clean_close": False,
+                "max_bytes": 131_072, "retained_bytes": 4096, "chunk_count": 4,
+                "total_frames": 999, "retained_frames": 500, "dropped_frames": 499, "untimed_dropped": 0,
+                "oldest_seq": 500, "latest_seq": 999,
+                "oldest_at_ns": 100_000_000, "latest_at_ns": 200_000_000,
+                "oldest_ms": 100.0, "latest_ms": 200.0,
+            }
+
+            class FakeLiveCanSource:
+                async def can_summary(self, *, timeout_s: float = 5.0) -> dict:
+                    assert timeout_s > 0
+                    return {"format": 1, "retention": fake_ret, "networks": []}
+
+                async def query_can_frames(self, **kwargs) -> dict:
+                    assert kwargs["limit"] == 5 and kwargs["networks"] == ["CAN_A"]
+                    assert kwargs["timeout_s"] > 0
+                    return {
+                        "retention": fake_ret, "networks": ["CAN_A"], "items": [],
+                        "has_more": False, "scan_limited": False, "cursor_seq": None,
+                        "scanned_chunks": 0, "skipped_chunks": 0, "total_chunks_in_range": 0,
+                        "requested_evicted": False,
+                    }
+
+                async def can_buckets(self, **kwargs) -> dict:
+                    assert kwargs["bucket_count"] == 4 and kwargs["timeout_s"] > 0
+                    return {
+                        "retention": fake_ret,
+                        "from_ns": 100_000_000, "to_ns": 200_000_000,
+                        "from_ms": 100.0, "to_ms": 200.0,
+                        "buckets": [], "approximate": False, "complete": True, "cursor_seq": None,
+                    }
+
+                async def close(self) -> None:
+                    return None
+
+            active = g.server.runs.current
+            assert active is not None
+            active.variables.source = FakeLiveCanSource()
+            try:
+                st_l, body_l = await g.client.get(f"api/runs/{rid1}/can/summary")
+                assert st_l == 200 and body_l["retention"]["total_frames"] == 999
+                st_lf, _ = await g.client.get(f"api/runs/{rid1}/can/frames?network=CAN_A&limit=5")
+                assert st_lf == 200
+                st_lb, body_lb = await g.client.get(f"api/runs/{rid1}/can/buckets?bucket_count=4")
+                assert st_lb == 200 and body_lb["from_ms"] == 100.0
+            finally:
+                active.variables.source = None
+
+            # --- Tier 2: finish run 1 with sibling .canlog sidecar ---
+            tl1 = run1.spec.timeline
+            tl1.write_text(json.dumps({"vehicle_sil_timeline": 2, "recorded_to_ms": 50}), encoding="utf-8")
+            _write_minimal_canlog(
+                can_log_path_for(tl1),
+                [
+                    (10_000_000, 0, 0x101, 2, b"\xAA\xBB"),
+                    (20_000_000, 0, 0x0CF00400, (1 << 4) | 8, b"\x01\x02\x03\x04\x05\x06\x07\x08"),
+                    (30_000_000, 0, 0x101, 2, b"\xCC\xDD"),
+                ],
+            )
+            run1.emit("can_status", run=rid1, state="ended", networks=["CAN_A"])
+            run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
+            await run1.finish()
+            await asyncio.sleep(0.05)
+
+            # Start & finish run 2 with INLINE JSON can_frames (no .canlog) so run 1 is no longer the current session
+            st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st2 == 200
+            rid2 = r2["run_id"]
+            run2 = g.runtime.runs[-1]
+            await run2.started.wait()
+            assert run2.spec.timeline is not None
+            run2.spec.timeline.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2,
+                    "vehicle_sil": "0.1.0",
+                    "file": "simulation.yaml",
+                    "variant": None,
+                    "params": [],
+                    "time_step_ms": 5,
+                    "scenario": None,
+                    "recorded_to_ms": 100,
+                    "variables": [],
+                    "steps": [],
+                    "series": [],
+                    "lines": [],
+                    "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_frames": [
+                        {"at_ms": 1.0, "network": "CAN_B", "id": 0x200, "extended": False, "rtr": False, "dlc": 1, "data": "EE"},
+                        {"at_ms": 2.0, "network": "CAN_B", "id": 0x201, "extended": False, "rtr": False, "dlc": 1, "data": "FF"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            run2.emit("run_start", run=rid2, id=2)
+            run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
+            await run2.finish()
+            await asyncio.sleep(0.05)
+
+            # Query run 1 -> served from .canlog sidecar!
+            st_c1, sum1 = await g.client.get(f"api/runs/{rid1}/can/summary")
+            assert st_c1 == 200, sum1
+            C.CanRunSummaryResponse.model_validate(sum1)
+            assert sum1["retention"]["total_frames"] == 3 and sum1["retention"]["closed"] is True
+
+            st_cf1, fr1 = await g.client.get(f"api/runs/{rid1}/can/frames?can_id=0x101&direction=backward&limit=1")
+            assert st_cf1 == 200, fr1
+            C.CanFramesQueryResponse.model_validate(fr1)
+            assert [f["seq"] for f in fr1["items"]] == [3]
+            assert fr1["has_more"] is True and fr1["cursor_seq"] == 3
+
+            st_cb1, bk1 = await g.client.get(f"api/runs/{rid1}/can/buckets?bucket_count=3")
+            assert st_cb1 == 200, bk1
+            C.CanBucketsResponse.model_validate(bk1)
+            assert sum(b["count"] for b in bk1["buckets"]) == 3
+
+            # Query run 2 -> served from inline JSON timeline fallback!
+            st_c2, sum2 = await g.client.get(f"api/runs/{rid2}/can/summary")
+            assert st_c2 == 200, sum2
+            C.CanRunSummaryResponse.model_validate(sum2)
+            assert sum2["retention"]["total_frames"] == 2 and sum2["networks"][0]["name"] == "CAN_B"
+
+            st_cf2, fr2 = await g.client.get(f"api/runs/{rid2}/can/frames?can_id=0x201")
+            assert st_cf2 == 200, fr2
+            C.CanFramesQueryResponse.model_validate(fr2)
+            assert len(fr2["items"]) == 1 and fr2["items"][0]["data"] == "FF"
+
+            st_cb2, bk2 = await g.client.get(f"api/runs/{rid2}/can/buckets?bucket_count=2")
+            assert st_cb2 == 200, bk2
+            C.CanBucketsResponse.model_validate(bk2)
+            assert sum(b["count"] for b in bk2["buckets"]) == 2
+
+    asyncio.run(scenario())
+

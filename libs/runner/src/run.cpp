@@ -267,6 +267,12 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
     {
         return nullptr;
     }
+    if (plan_.record_can)
+    {
+        scenario::CanRingOptions can_opts;
+        can_opts.max_bytes = plan_.can_max_bytes > 0 ? plan_.can_max_bytes : scenario::kDefaultCanMaxBytes;
+        can_log_ = std::make_shared<scenario::CanRingLog>(plan_.can_networks, can_opts);
+    }
     prepared_ = true;
     return control_.shared_hub();
 }
@@ -308,6 +314,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         {
             runner.scenario_.end();
             runner.recorder_.end();
+            runner.can_recorder_.ring_ends();
             runner.can_recorder_.live_ends();
         }
     } const endScenario{*this};
@@ -444,12 +451,11 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         const bool tap_events = !ctx_.plan.timeline.empty() && ctx_.plan.record_events;
         samples_.tap(control_.hub(), std::chrono::milliseconds(ctx_.plan.timing.time_step_ms),
                      [c = connection->controller.get()] { return c->runtime().now(); }, tap_events);
-        const bool want_timeline_can = !ctx_.plan.timeline.empty() && ctx_.plan.record_can;
         const bool want_live_can = ctx_.plan.live_can;
-        if ((want_timeline_can || want_live_can) && !ctx_.plan.can_networks.empty())
+        if ((can_log_ != nullptr || want_live_can) && !ctx_.plan.can_networks.empty())
         {
             can_recorder_.tap(connection->controller->runtime(), ctx_.plan.can_networks,
-                              RunCanRecorder::TapOptions{.timeline = want_timeline_can, .live = want_live_can});
+                              RunCanRecorder::TapOptions{.timeline = false, .live = want_live_can, .ring_log = can_log_});
         }
         if (ctx_.scenario != nullptr)
         {
@@ -516,6 +522,21 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // tap goes before the transport does (a run that did not get to its watch still has it).
     samples_.untap();
     can_recorder_.untap();
+    if (can_log_)
+    {
+        std::optional<scenario::CanCutoff> can_cutoff;
+        if (ctx_.scenario != nullptr && !scenario_.can_handover() && scenario_.can_cutoff())
+        {
+            can_cutoff = scenario_.can_cutoff();
+        }
+        else if (ctx_.scenario == nullptr && outcome_.end.simulation == SimulationEnd::ReachedStopAt &&
+                 ctx_.plan.stop_at_ms)
+        {
+            can_cutoff = scenario::CanCutoff{.max_at_ns = *ctx_.plan.stop_at_ms * 1'000'000LL};
+        }
+        can_log_->close(can_cutoff);
+        outcome_.scenario.can_log = can_log_;
+    }
     // From here on the connection is the closing thread's: nothing of it is named after this.
     close_connection(std::move(connection));
     return outcome_;
@@ -622,8 +643,40 @@ bool RunnerImpl::open_timeline()
                                "before anything starts, so that a run is not lost for it)";
         return false;
     }
+    if (ctx_.plan.record_can)
+    {
+        canlog_path_ = scenario::can_log_path_for(ctx_.plan.timeline);
+        canlog_file_.open(canlog_path_, std::ios::binary | std::ios::trunc);
+        if (!canlog_file_)
+        {
+            timeline_file_.close();
+            std::filesystem::remove(ctx_.plan.timeline, ec);
+            outcome_.setup.error = "cannot write the CAN log " + canlog_path_.string() +
+                                   ": check that the directory of --timeline is writable";
+            return false;
+        }
+    }
     outcome_.scenario.timeline = ctx_.plan.timeline_shown;
     return true;
+}
+
+std::string RunnerImpl::write_can_log()
+{
+    if (!canlog_file_.is_open())
+    {
+        return {};
+    }
+    canlog_file_.close();
+    if (!can_log_)
+    {
+        return {};
+    }
+    if (const std::string err = can_log_->write_file(canlog_path_); !err.empty())
+    {
+        outcome_.scenario.timeline_error = "writing CAN log " + canlog_path_.string() + " failed: " + err;
+        return outcome_.scenario.timeline_error;
+    }
+    return {};
 }
 
 void RunnerImpl::close_connection(std::shared_ptr<RunConnection> connection)
@@ -701,7 +754,11 @@ const RunPlan& Runner::plan() const { return impl_->plan(); }
 
 bool Runner::timeline_open() const { return impl_->timeline_open(); }
 
+std::shared_ptr<scenario::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
+
 std::string Runner::write_timeline(const std::string& text) { return impl_->write_timeline(text); }
+
+std::string Runner::write_can_log() { return impl_->write_can_log(); }
 
 } // namespace detail
 

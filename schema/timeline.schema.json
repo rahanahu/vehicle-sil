@@ -1162,6 +1162,72 @@
           }
         }
       }
+    },
+    "can_log": {
+      "type": "object",
+      "description": "Optional summary metadata for the sibling binary .canlog v1 file written alongside this timeline when --record-can is enabled (omitted otherwise). Contains no filename so identical runs with different output paths remain byte-for-byte deterministic; the sidecar path is derived by replacing trailing .json with .canlog (or appending .canlog).",
+      "required": [
+        "format",
+        "max_bytes",
+        "total_frames",
+        "retained_frames",
+        "dropped_frames",
+        "untimed_dropped",
+        "oldest_seq",
+        "latest_seq",
+        "oldest_ms",
+        "latest_ms"
+      ],
+      "properties": {
+        "format": {
+          "type": "integer",
+          "const": 1,
+          "description": "Binary .canlog format version (currently 1)."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Configured ring buffer byte budget."
+        },
+        "total_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total timed CAN frames recorded (including evicted)."
+        },
+        "retained_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames retained in the sibling .canlog file."
+        },
+        "dropped_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames evicted from the ring buffer at max_bytes."
+        },
+        "untimed_dropped": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames rejected because SIL Kit event.timestamp < 0."
+        },
+        "oldest_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "1-based monotonic frame_seq of the oldest retained frame (0 if empty)."
+        },
+        "latest_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "1-based monotonic frame_seq of the newest retained frame (0 if empty)."
+        },
+        "oldest_ms": {
+          "type": ["number", "null"],
+          "description": "Virtual timestamp in ms of the oldest retained frame (null if empty)."
+        },
+        "latest_ms": {
+          "type": ["number", "null"],
+          "description": "Virtual timestamp in ms of the newest retained frame (null if empty)."
+        }
+      }
     }
   }
 }

@@ -42,7 +42,7 @@
 | --- | --- |
 | 関数 | `createClient(options)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
-| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`） |
+| 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
@@ -115,15 +115,16 @@
 | クラス | `WriteError` |
 | 定数 | `WATCH_PERIOD_MS`（`100`）、`WATCH_PERIODS_MS`、`WRITE_TIMEOUT_MS`（`10_000`）、`HISTORY_MAX`、`HISTORY_TOTAL_MAX`、`OPERATIONS_KEPT` |
 
-### ライブ CAN トレース（`client.can`）
+### ライブ CAN トレース（`client.can`）とサーバー側 CAN 照会（`createCanQueryController`）
 
 | 種類 | 名前 |
 | --- | --- |
-| 型 | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
-| 関数 | `decodeJ1939Id`、`formatCanDataHex`、`formatCanIdHex`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
-| 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_CLIENT_CAN_FRAMES`（`10_000`） |
+| 型 | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanRawFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
+| 型（照会コントローラー） | `CanQueryController`、`CanQueryClient`、`CanQueryControllerOptions`、`CanQueryState`、`CanQueryProgress`、`CanQueryMode`、`CanQueryFetchOptions`、`CanBucketsLoadOptions` |
+| 関数 | `createCanQueryController`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
+| 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT` |
 
-`client.can`（サンプルの `/can` ライブ CAN モニター画面の基盤でもあります）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとの上限付きクライアント側リングバッファを保持して、再接続や実行切り替え後も自動で再購読します。
+`client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`）、疎スキャン継続（`scan_limited`）、および実行中・完了後をまたぐ時間バケット密度表示を組み合わせます。
 
 ### 変数とコンポーネントの接続（`bind`）
 
@@ -171,8 +172,8 @@
 | --- | --- |
 | `gui/protocol` の形の型 | `SessionSummary`、`ServerMessage`、`LauncherEvent`、`CheckResult`、`RunResult`、`RunCheck`（実行結果の `check`。`participants` と `networks` のない照合結果）、`AppInfo` など |
 | 定数と関数 | `PROTOCOL_VERSION`、`PHASES`、`severityRank` |
-| 読み取り関数 | `readServerMessage`、`readAppInfo`、`readCanDropCounts`、`readCanSummary`、`readConfigList`、`readConfigText`、`readSavedConfig`、`readCheckResponse`、`readConnections`、`readDashboardResponse`、`readPrepareResponse`、`readRecording`、`readRunResponse`、`readRuntimeStatus`、`readScenarioList`、`readSessionAllowed`、`readSessionResponse`、`readSessionRuntime`、`readTimeResponse`、`readVariablesSummary`、`readWriteResponse` |
-| 変数と CAN の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer`、`CanServerLimits`、`CanStatusMessage`、`CanFramesMessage`、`CanFrameTuple`、`WatchCanMessage` |
+| 読み取り関数・パス組み立て | `buildCanSummaryPath`、`buildCanFramesQueryPath`、`buildCanBucketsQueryPath`、`readServerMessage`、`readAppInfo`、`readCanBuckets`、`readCanDropCounts`、`readCanFramesQuery`、`readCanRetention`、`readCanRunSummary`、`readCanSummary`、`readConfigList`、`readConfigText`、`readSavedConfig`、`readCheckResponse`、`readConnections`、`readDashboardResponse`、`readPrepareResponse`、`readRecording`、`readRunResponse`、`readRuntimeStatus`、`readScenarioList`、`readSessionAllowed`、`readSessionResponse`、`readSessionRuntime`、`readTimeResponse`、`readVariablesSummary`、`readWriteResponse` |
+| 変数と CAN の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer`、`CanServerLimits`、`CanStatusMessage`、`CanFramesMessage`、`CanFrameTuple`、`WatchCanMessage`、`CanRetention`、`CanNetworkSummary`、`CanRunSummaryResponse`、`CanQueryFrameItem`、`CanQueryJ1939`、`CanFramesQueryResponse`、`CanBucketItem`、`CanBucketsResponse`、`CanFilterParams`、`CanFramesQueryParams`、`CanBucketsQueryParams`、`CanRequestOptions`、`CanScanDirection` |
 | ダッシュボードのファイル（`dashboard(file)`） | `DashboardResponse`、`DashboardFile`、`DashboardFileSection`、`DashboardFileItem`、`DashboardFileError`、`DashboardPanelModule`、`DashboardVariable` |
 | シナリオ（`--scenario`、`scenarios(file)`、`recording()`） | `ScenarioStep`、`ScenarioStepStatus`、`ScenarioStatus`、`ScenarioCallFrame`、`ScenarioParamType`、`CheckScenario`、`CheckScenarioCaseDetail`、`CheckScenarioParam`、`CheckScenarioParamMeta`、`ScenarioResult`、`SummaryScenario`（任意の `handed_over`・`case`・`params` を含む）、`ScenarioList`、`ScenarioFile`、`Recording`（`end_ms: number \| null` を含む） |
 | リクエストの形 | `AfterScenario`、`CheckRequest`、`CheckTextRequest`、`DescribeRequest`、`PrepareRequest`、`SaveConfigRequest`、`RunRequest`、`SessionIntent`、`ConnectionsRequest`、`Speed`、`StopRequest`、`StopSessionRequestBody`、`TimeCommand` |

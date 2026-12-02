@@ -99,11 +99,26 @@ export type {
 } from './variable-state';
 
 // Live CAN trace and J1939 helpers
-export { CAN_WATCH_PERIOD_MS, MAX_CLIENT_CAN_FRAMES } from './can';
+export {
+  CAN_FLAG_EXTENDED,
+  CAN_FLAG_FD,
+  CAN_FLAG_RTR,
+  CAN_WATCH_PERIOD_MS,
+  MAX_CLIENT_CAN_FRAMES,
+  MAX_WINDOW_ROWS,
+  createLazyCanFrame,
+  decodeCanRawFrameJ1939,
+  formatCanRawFrameData,
+  formatCanRawFrameId,
+  isCanFrameExtended,
+  isCanFrameFd,
+  isCanFrameRtr,
+} from './can';
 export type {
   CanDropCounts,
   CanFrame,
   CanNetworkDrops,
+  CanRawFrame,
   CanSnapshot,
   CanState,
   CanSummary,
@@ -111,7 +126,15 @@ export type {
   CanWatchOptions,
   ClientCan,
 } from './can';
-export { decodeJ1939Id, formatCanDataHex, formatCanIdHex, parseCanHexId } from './can-j1939';
+export {
+  J1939_DECODE_CACHE_CAPACITY,
+  decodeJ1939Cached,
+  decodeJ1939Id,
+  formatCanDataHex,
+  formatCanIdHex,
+  formatCanIdHexCached,
+  parseCanHexId,
+} from './can-j1939';
 export type { J1939DaKind, J1939Decoded } from './can-j1939';
 export {
   CanLatestAccumulator,
@@ -120,6 +143,22 @@ export {
   isCanLatestStale,
 } from './can-latest';
 export type { CanLatestEntry } from './can-latest';
+export {
+  DEFAULT_CAN_BUCKET_COUNT,
+  DEFAULT_CAN_QUERY_PAGE_SIZE,
+  DEFAULT_CAN_SCAN_LIMIT_CHUNKS,
+  createCanQueryController,
+} from './can-query';
+export type {
+  CanBucketsLoadOptions,
+  CanQueryClient,
+  CanQueryController,
+  CanQueryControllerOptions,
+  CanQueryFetchOptions,
+  CanQueryMode,
+  CanQueryProgress,
+  CanQueryState,
+} from './can-query';
 
 // Read-only values
 export type { Readable } from './values';
@@ -161,8 +200,15 @@ export {
   PHASES,
   PROTOCOL_VERSION,
   ProtocolError,
+  buildCanBucketsQueryPath,
+  buildCanFramesQueryPath,
+  buildCanSummaryPath,
   readAppInfo,
+  readCanBuckets,
   readCanDropCounts,
+  readCanFramesQuery,
+  readCanRetention,
+  readCanRunSummary,
   readCanSummary,
   readCheckResponse,
   readConfigList,
@@ -188,8 +234,21 @@ export type {
   AfterScenario,
   AppInfo,
   AuthMessage,
+  CanBucketItem,
+  CanBucketsQueryParams,
+  CanBucketsResponse,
+  CanFilterParams,
   CanFrameTuple,
   CanFramesMessage,
+  CanFramesQueryParams,
+  CanFramesQueryResponse,
+  CanNetworkSummary,
+  CanQueryFrameItem,
+  CanQueryJ1939,
+  CanRequestOptions,
+  CanRetention,
+  CanRunSummaryResponse,
+  CanScanDirection,
   CanServerLimits,
   CanStatusMessage,
   CheckNetwork,

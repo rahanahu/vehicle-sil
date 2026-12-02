@@ -2985,6 +2985,54 @@
     "7912602377845951306": {
       "source": "未使用",
       "target": "Not in use"
+    },
+    "7654879803174676168": {
+      "source": "CAN フレーム密度オーバービュー",
+      "target": "CAN frame density overview"
+    },
+    "8506758913293782504": {
+      "source": "記録タイムライン密度",
+      "target": "Recorded timeline density"
+    },
+    "8189563170558837319": {
+      "source": "概算",
+      "target": "Approx."
+    },
+    "4103458713447149964": {
+      "source": "集計中…",
+      "target": "Aggregating…"
+    },
+    "5220769903784474095": {
+      "source": "時刻へジャンプ",
+      "target": "Jump to timestamp"
+    },
+    "7128091296798364678": {
+      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました（保持開始: {$INTERPOLATION_1} ms）。",
+      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity (retained from {$INTERPOLATION_1} ms)."
+    },
+    "2154536716846091389": {
+      "source": "リングバッファ容量上限のため、古いフレーム {$INTERPOLATION} 件を押し出しました。",
+      "target": "Evicted {$INTERPOLATION} older frames due to ring buffer capacity."
+    },
+    "7271040504720783109": {
+      "source": " 指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。 ",
+      "target": " Part of the requested range was already evicted from the ring buffer and could not be loaded. "
+    },
+    "624020286002609580": {
+      "source": "履歴を検索中… {$INTERPOLATION} / {$INTERPOLATION_1} チャンク走査済み （{$INTERPOLATION_2} スキップ）",
+      "target": "Scanning history… {$INTERPOLATION} / {$INTERPOLATION_1} chunks scanned ({$INTERPOLATION_2} skipped)"
+    },
+    "999330325748055859": {
+      "source": " キャンセル ",
+      "target": " Cancel "
+    },
+    "300822777020077534": {
+      "source": " 新しいフレームを読み込む ",
+      "target": " Load newer frames "
+    },
+    "7872881865245278517": {
+      "source": " 最新末尾へ戻る ",
+      "target": " Return to live tail "
     }
   }
 }

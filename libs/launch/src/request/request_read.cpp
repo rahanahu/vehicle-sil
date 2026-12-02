@@ -21,7 +21,7 @@ const std::vector<std::string> kKeys{"vehicle_sil_run_request", "variant",      
                                      "connect",                 "time_policy",  "speed",       "start_paused",
                                      "strict",                  "stop_at_ms",   "late_tolerance_ms", "after_scenario",
                                      "record",                  "record_after_fail_ms", "record_events", "record_can",
-                                     "allow_scenarios"};
+                                     "can_max_bytes",           "allow_scenarios"};
 
 class Reader : private config::detail::YamlReader
 {
@@ -213,6 +213,21 @@ public:
             else if (key == "record_can")
             {
                 intent.record_can = flag(child, key);
+            }
+            else if (key == "can_max_bytes")
+            {
+                std::int64_t value = 0;
+                if (!plain_integer(child, value) || value < static_cast<std::int64_t>(kMinCanMaxBytes) ||
+                    static_cast<std::uint64_t>(value) > kMaxCanMaxBytes)
+                {
+                    error("value", doc().line(child),
+                          "can_max_bytes must be an integer from " + std::to_string(kMinCanMaxBytes) +
+                              " to " + std::to_string(kMaxCanMaxBytes) + ", not " + shown_value(child));
+                }
+                else
+                {
+                    intent.can_max_bytes = static_cast<std::uint64_t>(value);
+                }
             }
             else if (key == "allow_scenarios")
             {

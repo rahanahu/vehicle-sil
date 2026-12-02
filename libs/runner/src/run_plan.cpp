@@ -3,6 +3,8 @@
 // plan_run(), planned_outcome(): what is settled about a run before it begins. Pure.
 #include "vehicle_sil/runner/run_plan.hpp"
 
+#include "vehicle_sil/scenario/can_log.hpp"
+
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
@@ -121,6 +123,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.record_after_fail = choices.record_after_fail;
     plan.record_events = choices.record_events;
     plan.record_can = choices.record_can;
+    plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : scenario::kDefaultCanMaxBytes;
     plan.allow_scenarios = choices.allow_scenarios;
     plan.live_can = choices.live_can;
     for (const config::NetworkConfig& net : check.config->networks)

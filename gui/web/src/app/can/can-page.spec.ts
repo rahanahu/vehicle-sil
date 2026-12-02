@@ -1,13 +1,22 @@
-import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { DOCUMENT, ErrorHandler, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
+import { BATCH_MS, CanSummary, createFront } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';
-import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { CanPage, DEFAULT_RENDER_WINDOW, formatDeltaMs, formatIntervalMs } from './can-page';
+import { AuthToken } from '../core/auth/auth-token';
+import { GUI_FRONT, SOCKET_FACTORY, httpClientTransport } from '../core/session/gui-client';
+import {
+  CAN_TRACE_ROW_PX,
+  CanPage,
+  DEFAULT_RENDER_WINDOW,
+  LIVE_UPDATE_THROTTLE_MS,
+  formatDeltaMs,
+  formatIntervalMs,
+} from './can-page';
 
 describe('CanPage', () => {
   let fake: FakeWebSockets;
@@ -36,9 +45,19 @@ describe('CanPage', () => {
     sessionStorage.clear();
   });
 
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
+
   const advance = async (ms = BATCH_MS) => {
     await vi.advanceTimersByTimeAsync(ms);
-    TestBed.tick();
+    await settle();
   };
 
   const el = () => fixture.nativeElement as HTMLElement;
@@ -90,9 +109,9 @@ describe('CanPage', () => {
     });
   }
 
-  function switchToLatestView() {
+  async function switchToLatestView() {
     byId('view-latest')?.click();
-    TestBed.tick();
+    await settle();
   }
 
   function sentMessages(): Record<string, unknown>[] {
@@ -302,7 +321,7 @@ describe('CanPage', () => {
     expect(text('can-filtered-empty')).toContain('3 件中 0 件');
 
     byId('can-filtered-clear')?.click();
-    TestBed.tick();
+    await settle();
     expect(rows()).toHaveLength(3);
   });
 
@@ -443,7 +462,7 @@ describe('CanPage', () => {
     ).toContain('4');
   });
 
-  it('bounds rendered DOM rows to DEFAULT_RENDER_WINDOW and lets user load earlier frames', async () => {
+  it('virtualizes trace rows with bounded DOM count and lets user expand renderWindow', async () => {
     fake.last().open();
     sendHello(baseCanSummary());
     const count = DEFAULT_RENDER_WINDOW + 50;
@@ -454,15 +473,51 @@ describe('CanPage', () => {
     sendFrames(batch);
     await advance();
 
-    expect(rows()).toHaveLength(DEFAULT_RENDER_WINDOW);
+    const comp = fixture.componentInstance as unknown as {
+      renderedFrames(): readonly { seq: number }[];
+    };
+    expect(comp.renderedFrames()).toHaveLength(DEFAULT_RENDER_WINDOW);
+    expect(comp.renderedFrames()[0].seq).toBe(51);
+    expect(comp.renderedFrames().at(-1)?.seq).toBe(count);
     expect(byId('can-window-controls')).not.toBeNull();
-    expect(rows()[0].getAttribute('data-seq')).toBe('51');
-    expect(rows().at(-1)?.getAttribute('data-seq')).toBe(String(count));
+    // Virtual scroll keeps DOM rows strictly bounded far below DEFAULT_RENDER_WINDOW (300)
+    expect(rows().length).toBeGreaterThan(0);
+    expect(rows().length).toBeLessThan(100);
 
     byId('can-load-earlier')?.click();
     TestBed.tick();
-    expect(rows()).toHaveLength(count);
-    expect(rows()[0].getAttribute('data-seq')).toBe('1');
+    expect(comp.renderedFrames()).toHaveLength(count);
+    expect(comp.renderedFrames()[0].seq).toBe(1);
+    expect(byId('can-window-controls')).toBeNull();
+    expect(byId('can-reset-window')).not.toBeNull();
+    expect(rows().length).toBeGreaterThan(0);
+    expect(rows().length).toBeLessThan(100);
+  });
+
+  it('keeps DOM row count bounded even with 1,200 frames in the virtual scroll viewport', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    const total = 1_200;
+    const batch: [number, number, number, number, number, number, string][] = [];
+    for (let i = 1; i <= total; i++) {
+      batch.push([i, i * 0.5, 0, 0x18ef2100, 1, 8, '0102030405060708']);
+    }
+    sendFrames(batch);
+    await advance();
+
+    // Expand render window so all 1,200 frames sit in the virtual scroll viewport
+    byId('can-load-earlier')?.click();
+    TestBed.tick();
+    byId('can-load-earlier')?.click();
+    TestBed.tick();
+
+    const comp = fixture.componentInstance as unknown as {
+      renderedFrames(): readonly { seq: number }[];
+    };
+    expect(comp.renderedFrames()).toHaveLength(total);
+    expect(rows().length).toBeGreaterThan(0);
+    expect(rows().length).toBeLessThan(80);
+    expect(CAN_TRACE_ROW_PX).toBe(28);
   });
 
   it('shows connecting banner while connecting instead of unattached and formats negative deltaMs cleanly', async () => {
@@ -495,7 +550,7 @@ describe('CanPage', () => {
     ]);
     await advance();
 
-    switchToLatestView();
+    await switchToLatestView();
     expect(byId('can-latest-table')?.getAttribute('data-mode')).toBe('raw');
     expect(byId('can-latest-table')?.getAttribute('data-view')).toBe('latest');
 
@@ -559,7 +614,7 @@ describe('CanPage', () => {
     ]);
     await advance();
 
-    switchToLatestView();
+    await switchToLatestView();
     expect(latestRows()).toHaveLength(2);
 
     // Pause follow then click Clear display -> Latest rows & Clear button must both reset cleanly
@@ -579,7 +634,7 @@ describe('CanPage', () => {
     expect(text('can-paused-badge')).toContain('+1');
 
     byId('can-resume-follow')?.click();
-    TestBed.tick();
+    await settle();
     expect(latestRows()).toHaveLength(1);
     expect(latestRows()[0].textContent).toContain('0x300');
   });
@@ -595,7 +650,7 @@ describe('CanPage', () => {
     ]);
     await advance();
 
-    switchToLatestView();
+    await switchToLatestView();
     expect(latestRows()).toHaveLength(2);
     expect(
       latestRows()[0].querySelector('[data-testid="latest-status"]')?.getAttribute('data-status'),
@@ -674,7 +729,7 @@ describe('CanPage', () => {
     ]);
     await advance();
 
-    switchToLatestView();
+    await switchToLatestView();
     byId('mode-j1939')?.click();
     TestBed.tick();
 
@@ -781,7 +836,7 @@ describe('CanPage replay & cross-navigation', () => {
   });
 
   afterEach(() => {
-    httpMock.match('api/app');
+    httpMock.match((req) => req.url === 'api/app' || req.url.startsWith('api/runs/'));
     httpMock.verify();
     TestBed.resetTestingModule();
     vi.useRealTimers();
@@ -792,6 +847,15 @@ describe('CanPage replay & cross-navigation', () => {
   const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
   const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
   const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
 
   function timelineDoc(extra: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -907,7 +971,7 @@ describe('CanPage replay & cross-navigation', () => {
     const req = httpMock.expectOne('api/timeline/run-1');
     expect(req.request.headers.get('Authorization')).toBe('Bearer secret');
     req.flush(JSON.stringify(timelineDoc({ can_frames: frames })));
-    TestBed.tick();
+    await settle();
 
     expect(byId('can-replay-banner')).not.toBeNull();
     expect(text('can-replay-title')).toBe('speed too high');
@@ -957,7 +1021,7 @@ describe('CanPage replay & cross-navigation', () => {
     }
   });
 
-  it('explicitly distinguishes not-recorded, empty-recorded, and dropped frames in replay, plus standalone link for non-active run', () => {
+  it('explicitly distinguishes not-recorded, empty-recorded, and dropped frames in replay, plus standalone link for non-active run', async () => {
     // 1. not-recorded (can_frames omitted)
     queryParams$.next(convertToParamMap({ timeline: 'api/timeline/other-run' }));
     TestBed.tick();
@@ -1005,7 +1069,7 @@ describe('CanPage replay & cross-navigation', () => {
         }),
       ),
     );
-    TestBed.tick();
+    await settle();
     expect(rows()).toHaveLength(1);
     expect(byId('can-open-timeline-at')).toBeNull();
     expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
@@ -1050,7 +1114,7 @@ describe('CanPage replay & cross-navigation', () => {
     await comp.onFileSelected({
       target: { files: [validFile], value: 'sample.timeline.json' } as unknown as HTMLInputElement,
     } as unknown as Event);
-    TestBed.tick();
+    await settle();
 
     expect(fileInput).not.toBeNull();
     expect(byId('can-replay-banner')).not.toBeNull();
@@ -1067,7 +1131,7 @@ describe('CanPage replay & cross-navigation', () => {
     expect(rows()).toHaveLength(0);
   });
 
-  it('re-focuses failure frame from replay banner button even when focusAtMs already equals failureAtMs', () => {
+  it('re-focuses failure frame from replay banner button even when focusAtMs already equals failureAtMs', async () => {
     const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
       at_ms: i + 1,
       network: 'J1939_CAN',
@@ -1082,15 +1146,17 @@ describe('CanPage replay & cross-navigation', () => {
     httpMock
       .expectOne('api/timeline/fail-run')
       .flush(JSON.stringify(timelineDoc({ can_frames: frames })));
-    TestBed.tick();
+    await settle();
 
     expect(text('inspector-time')).toBe('50.000');
 
-    // Selecting another row and then clicking the failure button re-selects the failure frame
+    // Selecting another rendered row and then clicking the failure button re-selects the failure frame
     const rendered = rows();
-    rendered[rendered.length - 1].click();
+    const otherRow = rendered.find((r) => r.getAttribute('data-seq') !== '50')!;
+    const otherSeq = Number(otherRow.getAttribute('data-seq'));
+    otherRow.click();
     TestBed.tick();
-    expect(text('inspector-time')).toBe('340.000');
+    expect(text('inspector-time')).toBe(`${otherSeq}.000`);
 
     byId('can-replay-failure-btn')?.click();
     TestBed.tick();
@@ -1108,7 +1174,7 @@ describe('CanPage replay & cross-navigation', () => {
 
     // Switching to Latest view, clicking a row, then clicking the failure button returns to Trace and clears latest metadata
     byId('view-latest')?.click();
-    TestBed.tick();
+    await settle();
     const latest = el().querySelector<HTMLElement>('[data-testid="can-latest-row"]');
     expect(latest).not.toBeNull();
     latest?.click();
@@ -1116,7 +1182,7 @@ describe('CanPage replay & cross-navigation', () => {
     expect(byId('inspector-latest-meta')).not.toBeNull();
 
     byId('can-replay-failure-btn')?.click();
-    TestBed.tick();
+    await settle();
     expect(byId('can-trace-table')).not.toBeNull();
     expect(byId('inspector-latest-meta')).toBeNull();
     expect(text('inspector-time')).toBe('50.000');
@@ -1159,20 +1225,519 @@ describe('CanPage replay & cross-navigation', () => {
     );
     TestBed.tick();
 
-    expect(rows()).toHaveLength(331);
+    const comp = fixture.componentInstance as unknown as {
+      renderedFrames(): readonly { seq: number }[];
+    };
+    expect(comp.renderedFrames()).toHaveLength(331);
+    expect(rows().length).toBeLessThan(100);
 
     // Load all 340 frames so can-reset-window appears (hiddenEarlierCount === 0), then reset to DEFAULT_RENDER_WINDOW
     byId('can-load-earlier')?.click();
     TestBed.tick();
-    expect(rows()).toHaveLength(340);
+    expect(comp.renderedFrames()).toHaveLength(340);
 
     byId('can-reset-window')?.click();
     TestBed.tick();
-    expect(rows()).toHaveLength(DEFAULT_RENDER_WINDOW);
+    expect(comp.renderedFrames()).toHaveLength(DEFAULT_RENDER_WINDOW);
 
     byId('can-replay-failure-btn')?.click();
     TestBed.tick();
-    expect(rows()).toHaveLength(331);
+    expect(comp.renderedFrames()).toHaveLength(331);
     expect(text('inspector-time')).toBe('10.000');
+  });
+});
+
+describe('CanPage live update throttling (10 Hz)', () => {
+  let fake: FakeWebSockets;
+  let fixture: ComponentFixture<CanPage>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    await TestBed.configureTestingModule({
+      imports: [CanPage],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+        {
+          provide: GUI_FRONT,
+          useFactory: () => {
+            const auth = inject(AuthToken);
+            const errors = inject(ErrorHandler);
+            return createFront({
+              baseUrl: inject(DOCUMENT).baseURI,
+              token: () => auth.token(),
+              http: httpClientTransport(inject(HttpClient)),
+              socket: inject(SOCKET_FACTORY),
+              batchMs: 10,
+              onError: (error) => errors.handleError(error),
+            });
+          },
+        },
+      ],
+    }).compileComponents();
+    fixture = TestBed.createComponent(CanPage);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
+
+  function startRecordingRun() {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-throttle',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: 'run-throttle',
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 0,
+        time: null,
+        last_command: null,
+        launcher_state: null,
+        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+        timeline_url: null,
+        intent: { record_can: true },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        can: {
+          state: 'recording',
+          reason: null,
+          networks: ['CAN_A'],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: 'run-throttle', last_seq: 1 });
+  }
+
+  function sendBurst(seqs: number[]) {
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-throttle',
+      networks: ['CAN_A'],
+      frames: seqs.map((seq) => [seq, seq * 1.0, 0, 0x123, 0, 2, 'AA01']),
+      latest_seq: seqs.at(-1) ?? 0,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    });
+  }
+
+  it('coalesces rapid live can_frames bursts to at most 100 ms (10 Hz) while keeping pause/resume immediate', async () => {
+    expect(LIVE_UPDATE_THROTTLE_MS).toBe(100);
+    startRecordingRun();
+    await vi.advanceTimersByTimeAsync(10);
+    TestBed.tick();
+
+    // Leading edge: first live burst renders immediately
+    sendBurst([1, 2]);
+    await vi.advanceTimersByTimeAsync(10);
+    await settle();
+    expect(rows()).toHaveLength(2);
+
+    // Three rapid bursts arrive within < 100 ms -> coalesced (UI stays at 2 rows until 100 ms elapses)
+    sendBurst([3, 4]);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(rows()).toHaveLength(2);
+
+    sendBurst([5, 6]);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(rows()).toHaveLength(2);
+
+    sendBurst([7, 8]);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(rows()).toHaveLength(2);
+
+    // Once the 100 ms throttle window completes, all 8 frames flush in one UI update
+    await vi.advanceTimersByTimeAsync(40);
+    await settle();
+    expect(rows()).toHaveLength(8);
+
+    // Pause mid-window stays immediately responsive
+    sendBurst([9, 10]);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(rows()).toHaveLength(8); // still throttled
+
+    byId('can-pause-follow')?.click();
+    await settle();
+    expect(byId('can-paused-banner')).not.toBeNull();
+    expect(rows()).toHaveLength(10); // frozen at exact moment of pause
+
+    // Frames arriving while paused do not update rows, and Resume flushes immediately without waiting 100 ms
+    sendBurst([11, 12]);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(rows()).toHaveLength(10);
+
+    byId('can-resume-follow')?.click();
+    await settle();
+    expect(byId('can-paused-banner')).toBeNull();
+    expect(rows()).toHaveLength(12);
+  });
+});
+
+describe('CanPage server-backed scrollback, density bar, sparse progress & eviction banners', () => {
+  let fake: FakeWebSockets;
+  let httpMock: HttpTestingController;
+  let fixture: ComponentFixture<CanPage>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    await TestBed.configureTestingModule({
+      imports: [CanPage],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+      ],
+    }).compileComponents();
+    httpMock = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(CanPage);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    httpMock.match('api/app');
+    httpMock.verify();
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    TestBed.tick();
+  };
+
+  function makeRetention(extra: Record<string, unknown> = {}) {
+    return {
+      available: true,
+      recording: true,
+      closed: false,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 262_144,
+      chunk_count: 4,
+      total_frames: 5_000,
+      retained_frames: 4_800,
+      dropped_frames: 200,
+      untimed_dropped: 0,
+      oldest_seq: 201,
+      latest_seq: 5_000,
+      oldest_at_ns: 200_000_000,
+      latest_at_ns: 5_000_000_000,
+      oldest_ms: 200,
+      latest_ms: 5_000,
+      ...extra,
+    };
+  }
+
+  function makeQueryItem(seq: number, atMs = seq) {
+    return {
+      seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      network: 'J1939_CAN',
+      id: 0x0cf00400,
+      id_hex: '0x0CF00400',
+      extended: true,
+      dlc: 8,
+      data: '0102030405060708',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 3,
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0,
+        sa_hex: '0x00',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        pdu1: false,
+      },
+    };
+  }
+
+  function startRun(runId = 'run-long') {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-long',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: runId,
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'running',
+        phase: 'running',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 0,
+        time: null,
+        last_command: null,
+        launcher_state: null,
+        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+        timeline_url: null,
+        intent: { record_can: true, can_max_bytes: 67_108_864 },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: true,
+          process_alive: true,
+          exit_code: null,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        can: {
+          state: 'recording',
+          reason: null,
+          networks: ['J1939_CAN'],
+          total_frames: 5_000,
+          kept_frames: 4_000,
+          oldest_seq: 1_001,
+          latest_seq: 5_000,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: runId, last_seq: 1 });
+    fake.last().send({
+      type: 'can_frames',
+      run_id: runId,
+      networks: ['J1939_CAN'],
+      frames: [
+        [4_999, 4_999, 0, 0x0cf00400, 1, 8, '0102030405060708'],
+        [5_000, 5_000, 0, 0x0cf00400, 1, 8, '0102030405060708'],
+      ],
+      latest_seq: 5_000,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+    });
+  }
+
+  it('renders eviction banner, density overview bar click-to-jump, server load-earlier, and cancellable sparse-scan progress', async () => {
+    startRun('run-long');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Flush initial summary & buckets requests
+    const summaryReq = httpMock.expectOne('api/runs/run-long/can/summary');
+    summaryReq.flush({
+      format: 1,
+      retention: makeRetention(),
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 5_000,
+          dropped_frames: 200,
+          untimed_dropped: 0,
+          dropped_from_ns: 0,
+          dropped_before_ns: 200_000_000,
+          dropped_from_ms: 0,
+          dropped_before_ms: 200,
+        },
+      ],
+    });
+    const bucketsReq = httpMock.expectOne((r) => r.url.startsWith('api/runs/run-long/can/buckets'));
+    bucketsReq.flush({
+      retention: makeRetention(),
+      from_ns: 200_000_000,
+      to_ns: 5_000_000_000,
+      from_ms: 200,
+      to_ms: 5_000,
+      buckets: [
+        {
+          from_ns: 200_000_000,
+          to_ns: 2_600_000_000,
+          from_ms: 200,
+          to_ms: 2_600,
+          count: 2_400,
+          first_seq: 201,
+          last_seq: 2_600,
+        },
+        {
+          from_ns: 2_600_000_001,
+          to_ns: 5_000_000_000,
+          from_ms: 2_600,
+          to_ms: 5_000,
+          count: 2_400,
+          first_seq: 2_601,
+          last_seq: 5_000,
+        },
+      ],
+      approximate: false,
+      complete: true,
+      cursor_seq: null,
+    });
+    await settle();
+
+    // Honest retention eviction banner & density bar rendered
+    expect(byId('can-retention-evicted')).not.toBeNull();
+    expect(text('can-retention-evicted')).toContain('200');
+    expect(text('can-retention-evicted')).toContain('200.000');
+    expect(byId('can-density-bar')).not.toBeNull();
+    const buckets = [
+      ...el().querySelectorAll<HTMLButtonElement>('[data-testid="can-density-bucket"]'),
+    ];
+    expect(buckets).toHaveLength(2);
+
+    // Click bucket 0 (200 ms) -> pauses follow and jumps via GET api/runs/run-long/can/frames?from_ms=200...
+    buckets[0].click();
+    await settle();
+    expect(byId('can-paused-banner')).not.toBeNull();
+
+    const jumpReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-long/can/frames') &&
+        r.url.includes('from_ms=200') &&
+        r.url.includes('direction=forward'),
+    );
+    jumpReq.flush({
+      retention: makeRetention(),
+      networks: ['J1939_CAN'],
+      items: [makeQueryItem(201, 201), makeQueryItem(202, 202)],
+      has_more: true,
+      scan_limited: false,
+      cursor_seq: 202,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 4,
+      requested_evicted: true,
+    });
+    await settle();
+
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['201', '202']);
+    expect(byId('can-requested-evicted')).not.toBeNull();
+    expect(byId('can-load-newer')).not.toBeNull();
+    expect(byId('can-return-live-tail')).not.toBeNull();
+
+    // Load newer triggers a scan_limited: true multi-hop scan -> shows progress banner & Cancel button
+    byId('can-load-newer')?.click();
+    await settle();
+
+    const hop1 = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-long/can/frames') &&
+        r.url.includes('after_seq=202') &&
+        r.url.includes('direction=forward'),
+    );
+    hop1.flush({
+      retention: makeRetention(),
+      networks: ['J1939_CAN'],
+      items: [makeQueryItem(300, 300)],
+      has_more: true,
+      scan_limited: true,
+      cursor_seq: 1_500,
+      scanned_chunks: 2,
+      skipped_chunks: 1,
+      total_chunks_in_range: 4,
+      requested_evicted: false,
+    });
+    await settle();
+
+    expect(byId('can-scan-progress')).not.toBeNull();
+    expect(text('can-scan-progress')).toContain('2 / 4');
+
+    const hop2 = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-long/can/frames') &&
+        r.url.includes('after_seq=1500') &&
+        r.url.includes('direction=forward'),
+    );
+    byId('can-scan-cancel')?.click();
+    await settle();
+    expect(hop2.cancelled).toBe(true);
+    expect(byId('can-scan-progress')).toBeNull();
+
+    // Return to live tail restores live WS rows cleanly
+    byId('can-return-live-tail')?.click();
+    await settle();
+    expect(byId('can-paused-banner')).toBeNull();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4999', '5000']);
   });
 });

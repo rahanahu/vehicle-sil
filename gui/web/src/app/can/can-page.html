@@ -343,6 +343,63 @@
     </div>
   }
 
+  @if (!isReplay() && serverRetention(); as retention) {
+    @if (retention.dropped_frames > 0) {
+      <p class="pad mb2 banner t-ter" role="status" data-testid="can-retention-evicted">
+        @if (retentionOldestMs(); as oldestMs) {
+          <ng-container i18n
+            >リングバッファ容量上限のため、古いフレーム
+            {{ retention.dropped_frames }} 件を押し出しました（保持開始:
+            {{ formatTime(oldestMs) }} ms）。</ng-container
+          >
+        } @else {
+          <ng-container i18n
+            >リングバッファ容量上限のため、古いフレーム
+            {{ retention.dropped_frames }} 件を押し出しました。</ng-container
+          >
+        }
+      </p>
+    }
+  }
+  @if (!isReplay() && queryState().requestedEvicted) {
+    <p class="pad mb2 banner t-err" role="status" data-testid="can-requested-evicted" i18n>
+      指定した範囲の一部はリングバッファから押し出されており、取得できませんでした。
+    </p>
+  }
+  @if (!isReplay() && queryState().progress; as prog) {
+    @if (prog.active) {
+      <div class="row between pad mb2 banner t-sec" role="status" data-testid="can-scan-progress">
+        <span class="tabnum" i18n
+          >履歴を検索中… {{ prog.scannedChunks }} / {{ prog.totalChunksInRange }} チャンク走査済み
+          （{{ prog.skippedChunks }} スキップ）</span
+        >
+        <button
+          type="button"
+          class="tool-btn"
+          data-testid="can-scan-cancel"
+          (click)="cancelScan()"
+          i18n
+        >
+          キャンセル
+        </button>
+      </div>
+    }
+  }
+  @if (
+    !isReplay() &&
+    queryState().buckets.length > 0 &&
+    (visibility() === 'recording' || visibility() === 'ended')
+  ) {
+    <app-can-density-bar
+      [buckets]="queryState().buckets"
+      [rangeMs]="queryState().bucketsRangeMs"
+      [activeFromMs]="activeTimeSpanMs().fromMs"
+      [activeToMs]="activeTimeSpanMs().toMs"
+      [approximate]="queryState().bucketsApproximate"
+      [loading]="queryState().bucketsLoading"
+      (jump)="jumpToBucketMs($event)"
+    />
+  }
   @if (!isReplay() && snapshot().clientEvicted > 0) {
     <p class="sub mb2" data-testid="can-client-evicted" i18n>
       表示バッファ上限のため、古いフレーム {{ snapshot().clientEvicted }} 件を押し出しました。
@@ -551,6 +608,44 @@
               さらに表示
             </button>
           </span>
+        } @else if (hasServerOlder() || hasServerNewer() || isScrollback()) {
+          <span class="row" data-testid="can-window-controls">
+            @if (hasServerOlder()) {
+              <button
+                matButton
+                type="button"
+                data-testid="can-load-earlier"
+                [disabled]="queryState().loading"
+                (click)="loadEarlier()"
+                i18n
+              >
+                さらに表示
+              </button>
+            }
+            @if (hasServerNewer()) {
+              <button
+                matButton
+                type="button"
+                data-testid="can-load-newer"
+                [disabled]="queryState().loading"
+                (click)="loadNewer()"
+                i18n
+              >
+                新しいフレームを読み込む
+              </button>
+            }
+            @if (isScrollback()) {
+              <button
+                matButton
+                type="button"
+                data-testid="can-return-live-tail"
+                (click)="returnToLiveTail()"
+                i18n
+              >
+                最新末尾へ戻る
+              </button>
+            }
+          </span>
         } @else if (
           renderWindow() > defaultRenderWindow && filteredFrames().length > defaultRenderWindow
         ) {
@@ -610,19 +705,24 @@
           </div>
         </div>
       } @else if (viewKind() === 'trace' && renderedFrames().length > 0) {
-        <div
-          #tableWrapper
+        <cdk-virtual-scroll-viewport
+          #traceViewport
           class="box table-wrapper"
+          [itemSize]="traceRowPx"
+          [minBufferPx]="traceMinBufferPx"
+          [maxBufferPx]="traceMaxBufferPx"
+          [style.--can-rows]="renderedFrames().length"
           tabindex="0"
           role="region"
           [attr.aria-label]="tableRegionLabel()"
           data-scroll-x
           data-testid="can-table-wrapper"
           (scroll)="onTableScroll()"
+          (scrolledIndexChange)="syncTraceHeaderOffset()"
         >
           <table data-testid="can-trace-table" [attr.data-view]="'trace'" [attr.data-mode]="mode()">
-            @if (mode() === 'raw') {
-              <thead>
+            <thead [style.inset-block-start.px]="-traceHeaderOffsetPx()">
+              @if (mode() === 'raw') {
                 <tr>
                   <th scope="col" class="num" i18n>時刻 (ms)</th>
                   <th scope="col" class="num" i18n>Δt (ms)</th>
@@ -632,43 +732,7 @@
                   <th scope="col" class="num" i18n>DLC</th>
                   <th scope="col" i18n>データ</th>
                 </tr>
-              </thead>
-              <tbody>
-                @for (frame of renderedFrames(); track frame.seq) {
-                  <tr
-                    class="tr"
-                    tabindex="0"
-                    data-testid="can-row"
-                    [attr.data-seq]="frame.seq"
-                    [attr.data-focus-nearest]="isFocusNearest(frame) ? 'true' : null"
-                    [class.focus-nearest]="isFocusNearest(frame)"
-                    [class.selected]="selectedFrame()?.seq === frame.seq"
-                    [attr.aria-selected]="selectedFrame()?.seq === frame.seq"
-                    (click)="selectFrame(frame)"
-                    (keydown)="onRowKeydown($event, frame)"
-                  >
-                    <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
-                    <td class="pw-mono num muted">{{ formatDelta(frame.deltaMs) }}</td>
-                    <td lang="en">{{ frame.network }}</td>
-                    <td class="pw-mono id" lang="en">{{ frame.idHex }}</td>
-                    <td class="fmt">
-                      <span class="pill" [attr.data-kind]="frame.extended ? 'ext' : 'std'">
-                        {{ frame.extended ? 'EXT' : 'STD' }}
-                      </span>
-                      @if (frame.fd) {
-                        <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
-                      }
-                      @if (frame.rtr) {
-                        <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
-                      }
-                    </td>
-                    <td class="pw-mono num">{{ frame.dlc }}</td>
-                    <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
-                  </tr>
-                }
-              </tbody>
-            } @else {
-              <thead>
+              } @else {
                 <tr>
                   <th scope="col" class="num" i18n>時刻 (ms)</th>
                   <th scope="col" i18n>バス</th>
@@ -679,61 +743,88 @@
                   <th scope="col" class="num" i18n>DLC</th>
                   <th scope="col" i18n>データ</th>
                 </tr>
-              </thead>
-              <tbody>
-                @for (frame of renderedFrames(); track frame.seq) {
-                  @if (frame.j1939; as j) {
-                    <tr
-                      class="tr"
-                      tabindex="0"
-                      data-testid="can-row"
-                      [attr.data-seq]="frame.seq"
-                      [attr.data-focus-nearest]="isFocusNearest(frame) ? 'true' : null"
-                      [class.focus-nearest]="isFocusNearest(frame)"
-                      [class.selected]="selectedFrame()?.seq === frame.seq"
-                      [attr.aria-selected]="selectedFrame()?.seq === frame.seq"
-                      (click)="selectFrame(frame)"
-                      (keydown)="onRowKeydown($event, frame)"
-                    >
-                      <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
-                      <td lang="en">{{ frame.network }}</td>
-                      <td class="pw-mono" lang="en">{{ j.saHex }}</td>
-                      <td class="pw-mono" [attr.data-da-kind]="j.daKind">
-                        {{ destText(frame) }}
-                      </td>
-                      <td class="pw-mono id" lang="en">
-                        {{ j.pgnHex }}
-                        <span class="raw-id-sub" lang="en" [title]="frame.idHex">{{
-                          frame.idHex
-                        }}</span>
-                      </td>
-                      <td class="pw-mono num">{{ j.priority }}</td>
-                      <td class="pw-mono num">{{ frame.dlc }}</td>
-                      <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
-                    </tr>
-                  }
+              }
+            </thead>
+            <tbody>
+              <tr
+                *cdkVirtualFor="
+                  let frame of renderedFrames();
+                  trackBy: trackFrameBySeq;
+                  templateCacheSize: 0
+                "
+                class="tr"
+                tabindex="0"
+                data-testid="can-row"
+                [attr.data-seq]="frame.seq"
+                [attr.data-focus-nearest]="isFocusNearest(frame) ? 'true' : null"
+                [class.focus-nearest]="isFocusNearest(frame)"
+                [class.selected]="selectedFrame()?.seq === frame.seq"
+                [attr.aria-selected]="selectedFrame()?.seq === frame.seq"
+                (click)="selectFrame(frame)"
+                (keydown)="onRowKeydown($event, frame)"
+              >
+                @if (mode() === 'raw') {
+                  <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
+                  <td class="pw-mono num muted">{{ formatDelta(frame.deltaMs) }}</td>
+                  <td lang="en">{{ frame.network }}</td>
+                  <td class="pw-mono id" lang="en">{{ frame.idHex }}</td>
+                  <td class="fmt">
+                    <span class="pill" [attr.data-kind]="frame.extended ? 'ext' : 'std'">
+                      {{ frame.extended ? 'EXT' : 'STD' }}
+                    </span>
+                    @if (frame.fd) {
+                      <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
+                    }
+                    @if (frame.rtr) {
+                      <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
+                    }
+                  </td>
+                  <td class="pw-mono num">{{ frame.dlc }}</td>
+                  <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
+                } @else if (frame.j1939; as j) {
+                  <td class="pw-mono num">{{ formatTime(frame.atMs) }}</td>
+                  <td lang="en">{{ frame.network }}</td>
+                  <td class="pw-mono" lang="en">{{ j.saHex }}</td>
+                  <td class="pw-mono" [attr.data-da-kind]="j.daKind">
+                    {{ destText(frame) }}
+                  </td>
+                  <td class="pw-mono id" lang="en">
+                    {{ j.pgnHex }}
+                    <span class="raw-id-sub" lang="en" [title]="frame.idHex">{{
+                      frame.idHex
+                    }}</span>
+                  </td>
+                  <td class="pw-mono num">{{ j.priority }}</td>
+                  <td class="pw-mono num">{{ frame.dlc }}</td>
+                  <td class="pw-mono" lang="en">{{ frame.dataSpaced || '—' }}</td>
                 }
-              </tbody>
-            }
+              </tr>
+            </tbody>
           </table>
-        </div>
+        </cdk-virtual-scroll-viewport>
       } @else if (viewKind() === 'latest' && latestRows().length > 0) {
-        <div
-          #tableWrapper
+        <cdk-virtual-scroll-viewport
+          #latestViewport
           class="box table-wrapper"
+          [itemSize]="traceRowPx"
+          [minBufferPx]="traceMinBufferPx"
+          [maxBufferPx]="traceMaxBufferPx"
+          [style.--can-rows]="latestRows().length"
           tabindex="0"
           role="region"
           [attr.aria-label]="tableRegionLabel()"
           data-scroll-x
           data-testid="can-table-wrapper"
+          (scroll)="syncLatestHeaderOffset()"
+          (scrolledIndexChange)="syncLatestHeaderOffset()"
         >
           <table
             data-testid="can-latest-table"
             [attr.data-view]="'latest'"
             [attr.data-mode]="mode()"
           >
-            @if (mode() === 'raw') {
-              <thead>
+            <thead [style.inset-block-start.px]="-latestHeaderOffsetPx()">
+              @if (mode() === 'raw') {
                 <tr>
                   <th scope="col" i18n>バス</th>
                   <th scope="col" i18n>CAN ID</th>
@@ -745,79 +836,7 @@
                   <th scope="col" class="num" i18n>最終時刻 (ms)</th>
                   <th scope="col" i18n>状態</th>
                 </tr>
-              </thead>
-              <tbody>
-                @for (row of latestRows(); track row.entry.key) {
-                  <tr
-                    class="tr"
-                    tabindex="0"
-                    data-testid="can-latest-row"
-                    [attr.data-key]="row.entry.key"
-                    [attr.data-status]="row.status"
-                    [class.is-stale]="row.status === 'stale'"
-                    [class.selected]="isLatestRowSelected(row)"
-                    [attr.aria-selected]="isLatestRowSelected(row)"
-                    (click)="selectLatestRow(row)"
-                    (keydown)="onLatestRowKeydown($event, row)"
-                  >
-                    <td lang="en">{{ row.entry.latestFrame.network }}</td>
-                    <td class="pw-mono id" lang="en">{{ row.entry.latestFrame.idHex }}</td>
-                    <td class="fmt">
-                      <span
-                        class="pill"
-                        [attr.data-kind]="row.entry.latestFrame.extended ? 'ext' : 'std'"
-                      >
-                        {{ row.entry.latestFrame.extended ? 'EXT' : 'STD' }}
-                      </span>
-                      @if (row.entry.latestFrame.fd) {
-                        <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
-                      }
-                      @if (row.entry.latestFrame.rtr) {
-                        <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
-                      }
-                    </td>
-                    <td class="pw-mono num">
-                      <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
-                        row.entry.latestFrame.dlc
-                      }}</span>
-                    </td>
-                    <td class="pw-mono" lang="en" data-testid="latest-data">
-                      @if (row.bytes.length > 0) {
-                        <span class="byte-list">
-                          @for (byte of row.bytes; track $index) {
-                            <span
-                              class="byte"
-                              [class.byte-changed]="row.entry.changedBytes[$index]"
-                              [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
-                              >{{ byte }}</span
-                            >
-                          }
-                        </span>
-                      } @else {
-                        —
-                      }
-                    </td>
-                    <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
-                    <td class="pw-mono num muted" data-testid="latest-interval">
-                      {{ formatInterval(row.entry.lastIntervalMs) }}
-                    </td>
-                    <td class="pw-mono num" data-testid="latest-time">
-                      {{ formatTime(row.entry.lastAtMs) }}
-                    </td>
-                    <td>
-                      <span
-                        class="pill status-pill"
-                        data-testid="latest-status"
-                        [attr.data-status]="row.status"
-                      >
-                        {{ statusLabel(row.status) }}
-                      </span>
-                    </td>
-                  </tr>
-                }
-              </tbody>
-            } @else {
-              <thead>
+              } @else {
                 <tr>
                   <th scope="col" i18n>バス</th>
                   <th scope="col" i18n>Src</th>
@@ -831,78 +850,135 @@
                   <th scope="col" class="num" i18n>最終時刻 (ms)</th>
                   <th scope="col" i18n>状態</th>
                 </tr>
-              </thead>
-              <tbody>
-                @for (row of latestRows(); track row.entry.key) {
-                  @if (row.entry.latestFrame.j1939; as j) {
-                    <tr
-                      class="tr"
-                      tabindex="0"
-                      data-testid="can-latest-row"
-                      [attr.data-key]="row.entry.key"
-                      [attr.data-status]="row.status"
-                      [class.is-stale]="row.status === 'stale'"
-                      [class.selected]="isLatestRowSelected(row)"
-                      [attr.aria-selected]="isLatestRowSelected(row)"
-                      (click)="selectLatestRow(row)"
-                      (keydown)="onLatestRowKeydown($event, row)"
+              }
+            </thead>
+            <tbody>
+              <tr
+                *cdkVirtualFor="
+                  let row of latestRows();
+                  trackBy: trackLatestRow;
+                  templateCacheSize: 0
+                "
+                class="tr"
+                tabindex="0"
+                data-testid="can-latest-row"
+                [attr.data-key]="row.entry.key"
+                [attr.data-status]="row.status"
+                [class.is-stale]="row.status === 'stale'"
+                [class.selected]="isLatestRowSelected(row)"
+                [attr.aria-selected]="isLatestRowSelected(row)"
+                (click)="selectLatestRow(row)"
+                (keydown)="onLatestRowKeydown($event, row)"
+              >
+                @if (mode() === 'raw') {
+                  <td lang="en">{{ row.entry.latestFrame.network }}</td>
+                  <td class="pw-mono id" lang="en">{{ row.entry.latestFrame.idHex }}</td>
+                  <td class="fmt">
+                    <span
+                      class="pill"
+                      [attr.data-kind]="row.entry.latestFrame.extended ? 'ext' : 'std'"
                     >
-                      <td lang="en">{{ row.entry.latestFrame.network }}</td>
-                      <td class="pw-mono" lang="en">{{ j.saHex }}</td>
-                      <td class="pw-mono" [attr.data-da-kind]="j.daKind">
-                        {{ destText(row.entry.latestFrame) }}
-                      </td>
-                      <td class="pw-mono id" lang="en">
-                        {{ j.pgnHex }}
-                        <span class="raw-id-sub" lang="en" [title]="row.entry.latestFrame.idHex">{{
-                          row.entry.latestFrame.idHex
-                        }}</span>
-                      </td>
-                      <td class="pw-mono num">{{ j.priority }}</td>
-                      <td class="pw-mono num">
-                        <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
-                          row.entry.latestFrame.dlc
-                        }}</span>
-                      </td>
-                      <td class="pw-mono" lang="en" data-testid="latest-data">
-                        @if (row.bytes.length > 0) {
-                          <span class="byte-list">
-                            @for (byte of row.bytes; track $index) {
-                              <span
-                                class="byte"
-                                [class.byte-changed]="row.entry.changedBytes[$index]"
-                                [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
-                                >{{ byte }}</span
-                              >
-                            }
-                          </span>
-                        } @else {
-                          —
+                      {{ row.entry.latestFrame.extended ? 'EXT' : 'STD' }}
+                    </span>
+                    @if (row.entry.latestFrame.fd) {
+                      <span class="pill" [attr.data-kind]="'fd'">{{ 'FD' }}</span>
+                    }
+                    @if (row.entry.latestFrame.rtr) {
+                      <span class="pill" [attr.data-kind]="'rtr'">{{ 'RTR' }}</span>
+                    }
+                  </td>
+                  <td class="pw-mono num">
+                    <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
+                      row.entry.latestFrame.dlc
+                    }}</span>
+                  </td>
+                  <td class="pw-mono" lang="en" data-testid="latest-data">
+                    @if (row.bytes.length > 0) {
+                      <span class="byte-list">
+                        @for (byte of row.bytes; track $index) {
+                          <span
+                            class="byte"
+                            [class.byte-changed]="row.entry.changedBytes[$index]"
+                            [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
+                            >{{ byte }}</span
+                          >
                         }
-                      </td>
-                      <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
-                      <td class="pw-mono num muted" data-testid="latest-interval">
-                        {{ formatInterval(row.entry.lastIntervalMs) }}
-                      </td>
-                      <td class="pw-mono num" data-testid="latest-time">
-                        {{ formatTime(row.entry.lastAtMs) }}
-                      </td>
-                      <td>
-                        <span
-                          class="pill status-pill"
-                          data-testid="latest-status"
-                          [attr.data-status]="row.status"
-                        >
-                          {{ statusLabel(row.status) }}
-                        </span>
-                      </td>
-                    </tr>
-                  }
+                      </span>
+                    } @else {
+                      —
+                    }
+                  </td>
+                  <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
+                  <td class="pw-mono num muted" data-testid="latest-interval">
+                    {{ formatInterval(row.entry.lastIntervalMs) }}
+                  </td>
+                  <td class="pw-mono num" data-testid="latest-time">
+                    {{ formatTime(row.entry.lastAtMs) }}
+                  </td>
+                  <td>
+                    <span
+                      class="pill status-pill"
+                      data-testid="latest-status"
+                      [attr.data-status]="row.status"
+                    >
+                      {{ statusLabel(row.status) }}
+                    </span>
+                  </td>
+                } @else if (row.entry.latestFrame.j1939; as j) {
+                  <td lang="en">{{ row.entry.latestFrame.network }}</td>
+                  <td class="pw-mono" lang="en">{{ j.saHex }}</td>
+                  <td class="pw-mono" [attr.data-da-kind]="j.daKind">
+                    {{ destText(row.entry.latestFrame) }}
+                  </td>
+                  <td class="pw-mono id" lang="en">
+                    {{ j.pgnHex }}
+                    <span class="raw-id-sub" lang="en" [title]="row.entry.latestFrame.idHex">{{
+                      row.entry.latestFrame.idHex
+                    }}</span>
+                  </td>
+                  <td class="pw-mono num">{{ j.priority }}</td>
+                  <td class="pw-mono num">
+                    <span class="byte" [class.byte-changed]="row.entry.lengthChanged">{{
+                      row.entry.latestFrame.dlc
+                    }}</span>
+                  </td>
+                  <td class="pw-mono" lang="en" data-testid="latest-data">
+                    @if (row.bytes.length > 0) {
+                      <span class="byte-list">
+                        @for (byte of row.bytes; track $index) {
+                          <span
+                            class="byte"
+                            [class.byte-changed]="row.entry.changedBytes[$index]"
+                            [attr.data-changed]="row.entry.changedBytes[$index] ? 'true' : null"
+                            >{{ byte }}</span
+                          >
+                        }
+                      </span>
+                    } @else {
+                      —
+                    }
+                  </td>
+                  <td class="pw-mono num" data-testid="latest-count">{{ row.entry.count }}</td>
+                  <td class="pw-mono num muted" data-testid="latest-interval">
+                    {{ formatInterval(row.entry.lastIntervalMs) }}
+                  </td>
+                  <td class="pw-mono num" data-testid="latest-time">
+                    {{ formatTime(row.entry.lastAtMs) }}
+                  </td>
+                  <td>
+                    <span
+                      class="pill status-pill"
+                      data-testid="latest-status"
+                      [attr.data-status]="row.status"
+                    >
+                      {{ statusLabel(row.status) }}
+                    </span>
+                  </td>
                 }
-              </tbody>
-            }
+              </tr>
+            </tbody>
           </table>
-        </div>
+        </cdk-virtual-scroll-viewport>
       }
     </div>
 

@@ -1,4 +1,13 @@
-import { CAN_WATCH_PERIOD_MS, CanFeed, MAX_CLIENT_CAN_FRAMES } from './can';
+import {
+  CAN_WATCH_PERIOD_MS,
+  CanFeed,
+  MAX_CLIENT_CAN_FRAMES,
+  MAX_WINDOW_ROWS,
+  decodeCanRawFrameJ1939,
+  formatCanRawFrameData,
+  formatCanRawFrameId,
+} from './can';
+import { clearJ1939DecodeCache, getJ1939DecodeCacheSize } from './can-j1939';
 import { createClient } from './client';
 import { createFront } from './front';
 import type { CanSummary } from './protocol';
@@ -263,7 +272,7 @@ describe('ClientCan / CanFeed', () => {
     stop();
   });
 
-  it('bounds the client ring buffer to MAX_CLIENT_CAN_FRAMES (10_000) and evicts oldest frames', () => {
+  it('bounds the client sliding window to MAX_WINDOW_ROWS (4_000) and evicts oldest frames', () => {
     const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
     const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
     const feed = new CanFeed({
@@ -273,10 +282,11 @@ describe('ClientCan / CanFeed', () => {
         return () => undefined;
       },
     });
-    expect(MAX_CLIENT_CAN_FRAMES).toBe(10_000);
+    expect(MAX_WINDOW_ROWS).toBe(4_000);
+    expect(MAX_CLIENT_CAN_FRAMES).toBe(MAX_WINDOW_ROWS);
     emit([makeHelloPayload('inst-1', makeSessionPayload('run-1', makeCanSummary()))]);
 
-    const total = MAX_CLIENT_CAN_FRAMES + 250;
+    const total = MAX_WINDOW_ROWS + 250;
     for (let start = 1; start <= total; start += 500) {
       const end = Math.min(total, start + 499);
       const frames = [];
@@ -298,7 +308,7 @@ describe('ClientCan / CanFeed', () => {
     }
 
     const snap = feed.state();
-    expect(snap.frames).toHaveLength(MAX_CLIENT_CAN_FRAMES);
+    expect(snap.frames).toHaveLength(MAX_WINDOW_ROWS);
     expect(snap.frames[0].seq).toBe(251);
     expect(snap.frames[snap.frames.length - 1].seq).toBe(total);
     expect(snap.clientEvicted).toBe(250);
@@ -682,8 +692,8 @@ describe('ClientCan / CanFeed', () => {
     }
 
     const snap = feed.state();
-    expect(snap.frames).toHaveLength(MAX_CLIENT_CAN_FRAMES);
-    expect(snap.clientEvicted).toBe(500);
+    expect(snap.frames).toHaveLength(MAX_WINDOW_ROWS);
+    expect(snap.clientEvicted).toBe(10_500 - MAX_WINDOW_ROWS);
     expect(snap.maxAtMs).toBe(10_500);
     expect(snap.latestOverflow).toBe(0);
     expect(snap.latest.map((e) => `${e.latestFrame.network}:${e.latestFrame.idHex}`)).toEqual([
@@ -702,11 +712,139 @@ describe('ClientCan / CanFeed', () => {
       changedBytes: [false, true],
       lastAtMs: 9000,
     });
-    // Cumulative counts exceed per-ID share of the 10k ring buffer
+    // Cumulative counts exceed per-ID share of the 4k sliding window
     expect(snap.latest[2].count + snap.latest[3].count).toBe(10_495);
 
     feed.clear();
     expect(feed.state().latest).toEqual([]);
     expect(feed.state().maxAtMs).toBeNull();
+  });
+
+  it('ingests 120,000 frames into a bounded 4,000-row sliding window with monotonic seq and lazy J1939/hex formatting', () => {
+    clearJ1939DecodeCache();
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed({
+      send: () => true,
+      onBatch: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+    });
+    emit([makeHelloPayload('inst-1', makeSessionPayload('run-stress', makeCanSummary()))]);
+
+    const total = 120_000;
+    const batchSize = 500;
+    const drops = { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} };
+    const extIds = [0x0cf00400, 0x18ef2100, 0x18eaff17, 0x18fef100];
+
+    for (let start = 1; start <= total; start += batchSize) {
+      const end = Math.min(total, start + batchSize - 1);
+      const frames: [number, number, number, number, number, number, string][] = [];
+      for (let seq = start; seq <= end; seq++) {
+        const isExt = seq % 2 === 0;
+        const id = isExt ? extIds[(seq >>> 1) % extIds.length] : 0x100 + (seq & 0x0f);
+        frames.push([seq, seq * 0.5, seq & 1, id, isExt ? 1 : 0, 8, '0102030405060708']);
+      }
+      emit([
+        {
+          type: 'can_frames',
+          run_id: 'run-stress',
+          networks: ['J1939_CAN', 'AUX_CAN'],
+          frames,
+          dropped: drops,
+          client_dropped: 0,
+          latest_seq: end,
+          has_more: end < total,
+        },
+      ]);
+    }
+
+    // Ingestion must NOT have eagerly decoded J1939 IDs for any of the 120,000 frames
+    expect(getJ1939DecodeCacheSize()).toBe(0);
+
+    const snap = feed.state();
+    expect(snap.latestSeq).toBe(total);
+    expect(snap.clientEvicted).toBe(total - MAX_WINDOW_ROWS);
+    expect(snap.frames).toHaveLength(MAX_WINDOW_ROWS);
+
+    // Monotonic seq preserved across the entire 4,000-row sliding window
+    const expectedFirstSeq = total - MAX_WINDOW_ROWS + 1;
+    for (let i = 0; i < snap.frames.length; i++) {
+      expect(snap.frames[i].seq).toBe(expectedFirstSeq + i);
+    }
+
+    // Still zero J1939 decodes until a rendered row actually reads .j1939
+    expect(getJ1939DecodeCacheSize()).toBe(0);
+
+    // Access lazy formatted fields on two rows sharing the same extended ID -> memoized reference
+    const extRowA = snap.frames.find((f) => f.extended && f.id === 0x0cf00400)!;
+    const extRowB = snap.frames.find((f) => f !== extRowA && f.extended && f.id === 0x0cf00400)!;
+    expect(extRowA.idHex).toBe('0x0CF00400');
+    expect(extRowA.dataSpaced).toBe('01 02 03 04 05 06 07 08');
+    expect(extRowA.j1939).toBe(extRowB.j1939);
+    expect(extRowA.j1939?.pgnHex).toBe('0xF004');
+    expect(getJ1939DecodeCacheSize()).toBe(1);
+
+    // Lazy helper functions agree with lazy CanFrame getters
+    expect(formatCanRawFrameId({ id: 0x0cf00400, flags: 1 })).toBe('0x0CF00400');
+    expect(formatCanRawFrameData({ dataHex: '01020304' })).toBe('01 02 03 04');
+    expect(decodeCanRawFrameJ1939({ id: 0x0cf00400, flags: 1 })).toBe(extRowA.j1939);
+    expect(decodeCanRawFrameJ1939({ id: 0x123, flags: 0 })).toBeNull();
+
+    // Snapshot immutability: earlier snapshot remains frozen even when newer batches arrive
+    const frozenBefore = feed.state();
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-stress',
+        networks: ['J1939_CAN', 'AUX_CAN'],
+        frames: [[total + 1, (total + 1) * 0.5, 0, 0x18ef2100, 1, 2, 'aabb']],
+        dropped: drops,
+        client_dropped: 0,
+        latest_seq: total + 1,
+        has_more: false,
+      },
+    ]);
+    expect(frozenBefore.frames[0].seq).toBe(expectedFirstSeq);
+    expect(frozenBefore.frames[frozenBefore.frames.length - 1].seq).toBe(total);
+    expect(feed.state().frames[0].seq).toBe(expectedFirstSeq + 1);
+    expect(feed.state().frames[feed.state().frames.length - 1].seq).toBe(total + 1);
+  });
+
+  it('supports configurable maxFrames window capacity', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed(
+      {
+        send: () => true,
+        onBatch: (listener) => {
+          listeners.push(listener);
+          return () => undefined;
+        },
+      },
+      undefined,
+      () => ({}),
+      undefined,
+      64,
+    );
+    emit([
+      makeHelloPayload('inst-1', makeSessionPayload('run-custom', makeCanSummary())),
+      {
+        type: 'can_frames',
+        run_id: 'run-custom',
+        networks: ['CAN0'],
+        frames: Array.from({ length: 100 }, (_, i) => [i + 1, i, 0, 0x100, 0, 1, 'aa']),
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 100,
+        has_more: false,
+      },
+    ]);
+    const snap = feed.state();
+    expect(snap.frames).toHaveLength(64);
+    expect(snap.frames[0].seq).toBe(37);
+    expect(snap.frames[63].seq).toBe(100);
+    expect(snap.clientEvicted).toBe(36);
   });
 });

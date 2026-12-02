@@ -557,3 +557,102 @@ def test_close_from_other_loop_wakes_without_sleep_polling_or_blocking_loop(fake
         assert ticks >= 2 and worst_gap < scaled(0.07), (ticks, worst_gap)
 
     asyncio.run(close_on_loop_b())
+
+
+def test_grpc_source_can_query_methods_unimplemented_and_normalized(fake) -> None:
+    """GrpcSource returns None on UNIMPLEMENTED and normalized dicts matching Pydantic contracts when supported."""
+    from concurrent import futures
+    from vehicle_sil_gui import contracts as C
+
+    # 1. FakeControl does not implement GetCanSummary/QueryCanFrames/GetCanBuckets -> returns None cleanly
+    server_no_can = fake(token=TOKEN)
+
+    # 2. Minimal gRPC server implementing the 3 CAN query RPCs
+    lib = library()
+    grpc_mod, pb, rpc = lib.grpc, lib.pb, lib.rpc
+    seen_reqs: list[object] = []
+
+    class CanOnlyServicer(rpc.ControlServiceServicer):
+        def _retention(self):
+            return pb.CanRetention(
+                available=True, recording=True, closed=False, clean_close=False,
+                max_bytes=65_536, retained_bytes=128, chunk_count=1, chunk_target_bytes=65_536,
+                total_frames=2, retained_frames=2, dropped_frames=0, untimed_dropped=0,
+                oldest_seq=1, latest_seq=2, oldest_at_ns=1_000_000, latest_at_ns=2_000_000,
+            )
+
+        def GetCanSummary(self, request, context):
+            seen_reqs.append(request)
+            return pb.GetCanSummaryReply(
+                retention=self._retention(),
+                networks=[pb.CanNetworkSummary(name="J1939_CAN", total_frames=2, dropped_frames=0, untimed_dropped=0)],
+            )
+
+        def QueryCanFrames(self, request, context):
+            seen_reqs.append(request)
+            return pb.QueryCanFramesReply(
+                retention=self._retention(),
+                networks=["J1939_CAN"],
+                items=[
+                    pb.CanFrameRecord(
+                        seq=1, at_ns=1_000_000, net_idx=0, id=0x0CF00400,
+                        flags=1, dlc=8, data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                    ),
+                ],
+                has_more=True, scan_limited=False, cursor_seq=1,
+                scanned_chunks=1, skipped_chunks=0, total_chunks_in_range=1, requested_evicted=False,
+            )
+
+        def GetCanBuckets(self, request, context):
+            seen_reqs.append(request)
+            return pb.GetCanBucketsReply(
+                retention=self._retention(),
+                buckets=[pb.CanBucket(from_ns=1_000_000, to_ns=2_000_000, count=2, first_seq=1, last_seq=2)],
+                approximate=False, complete=True,
+            )
+
+    can_srv = grpc_mod.server(futures.ThreadPoolExecutor(max_workers=2))
+    rpc.add_ControlServiceServicer_to_server(CanOnlyServicer(), can_srv)
+    port = can_srv.add_insecure_port("127.0.0.1:0")
+    can_srv.start()
+
+    async def main() -> None:
+        src_old = control.GrpcSource(lib, server_no_can.address, TOKEN)
+        try:
+            assert await src_old.can_summary(timeout_s=2.0) is None
+            assert await src_old.query_can_frames(limit=10, timeout_s=2.0) is None
+            assert await src_old.can_buckets(bucket_count=4, timeout_s=2.0) is None
+        finally:
+            await src_old.close()
+
+        src_new = control.GrpcSource(lib, f"127.0.0.1:{port}", TOKEN)
+        try:
+            s = await src_new.can_summary(timeout_s=2.0)
+            assert s is not None
+            C.CanRunSummaryResponse.model_validate(s)
+            assert s["format"] == 1 and s["retention"]["total_frames"] == 2
+
+            q = await src_new.query_can_frames(
+                networks=["J1939_CAN"], pgns=[0xF004], direction="backward", before_seq=5, limit=1, timeout_s=2.0,
+            )
+            assert q is not None
+            C.CanFramesQueryResponse.model_validate(q)
+            assert q["items"][0]["id_hex"] == "0x0CF00400" and q["items"][0]["j1939"]["pgn"] == 0xF004
+            assert q["items"][0]["data"] == "0102030405060708"
+
+            # limit=0 returns empty items with has_more=True
+            q0 = await src_new.query_can_frames(limit=0, timeout_s=2.0)
+            assert q0 is not None and q0["items"] == [] and q0["has_more"] is True
+
+            b = await src_new.can_buckets(from_ns=1_000_000, to_ns=2_000_000, bucket_count=1, timeout_s=2.0)
+            assert b is not None
+            C.CanBucketsResponse.model_validate(b)
+            assert b["from_ms"] == 1.0 and b["to_ms"] == 2.0 and b["buckets"][0]["count"] == 2
+        finally:
+            await src_new.close()
+
+    try:
+        asyncio.run(main())
+    finally:
+        can_srv.stop(grace=0)
+

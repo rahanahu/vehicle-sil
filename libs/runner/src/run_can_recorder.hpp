@@ -8,6 +8,7 @@
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
 
 #include <silkit/services/can/CanDatatypes.hpp>
 
@@ -28,6 +29,8 @@ struct CanTapOptions
 {
     bool timeline = true;
     bool live = false;
+    /// Optional binary chunked CAN ring buffer (single source of truth when non-null).
+    std::shared_ptr<scenario::CanRingLog> ring_log{};
 };
 
 /// Passive CAN observer on the launcher's SimulationController participant.
@@ -113,11 +116,19 @@ public:
     [[nodiscard]] bool tapped() const noexcept { return tapped_; }
     [[nodiscard]] bool timeline_recording() const noexcept;
     [[nodiscard]] bool live_recording() const noexcept;
+    [[nodiscard]] bool ring_recording() const noexcept;
     [[nodiscard]] bool recording() const noexcept;
+
+    /// Authoritative binary chunked CAN ring buffer passed to tap() (null if not attached).
+    [[nodiscard]] std::shared_ptr<scenario::CanRingLog> ring_log() const noexcept { return ring_log_; }
 
     /// Networks registered by tap(), indexed by CapturedCanFrame::net_idx.
     [[nodiscard]] const std::vector<std::string>& can_networks() const noexcept { return networks_; }
     [[nodiscard]] std::string_view network_name(std::uint16_t net_idx) const noexcept;
+
+    // --- Ring buffer consumer (single source of truth) ---
+    void ring_begins() noexcept;
+    void ring_ends() noexcept;
 
     // --- Timeline consumer ---
     void timeline_begins() noexcept;
@@ -155,6 +166,8 @@ private:
         bool closed = false;
         ConsumerRing timeline{};
         ConsumerRing live{};
+        std::shared_ptr<scenario::CanRingLog> ring_log{};
+        bool ring_active = false;
     };
 
     static void init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count);
@@ -165,6 +178,7 @@ private:
                          const SilKit::Services::Can::CanFrameEvent& event) noexcept;
 
     std::vector<std::string> networks_{};
+    std::shared_ptr<scenario::CanRingLog> ring_log_{};
     std::shared_ptr<State> state_{};
     bool tapped_ = false;
 };

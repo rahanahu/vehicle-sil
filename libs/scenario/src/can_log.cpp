@@ -1,0 +1,2063 @@
+// SPDX-License-Identifier: MIT
+#include "vehicle_sil/scenario/can_log.hpp"
+
+#include "vehicle_sil/scenario/timeline.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <utility>
+
+namespace vehicle_sil::scenario {
+
+namespace {
+
+constexpr std::size_t kRecordHeaderBytes = 16;
+
+constexpr SimTime from_ns(std::int64_t ns) noexcept
+{
+    return SimTime{SimDuration{ns}};
+}
+
+constexpr std::uint64_t align8(std::uint64_t n) noexcept
+{
+    return (n + 7u) & ~std::uint64_t{7};
+}
+
+void put_u16_le(std::uint8_t* dst, std::uint16_t v) noexcept
+{
+    dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+}
+
+void put_u32_le(std::uint8_t* dst, std::uint32_t v) noexcept
+{
+    dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+}
+
+void put_u64_le(std::uint8_t* dst, std::uint64_t v) noexcept
+{
+    for (int i = 0; i < 8; ++i)
+    {
+        dst[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
+    }
+}
+
+void put_i64_le(std::uint8_t* dst, std::int64_t v) noexcept
+{
+    put_u64_le(dst, static_cast<std::uint64_t>(v));
+}
+
+std::uint16_t get_u16_le(const std::uint8_t* src) noexcept
+{
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(src[0]) |
+                                      (static_cast<std::uint16_t>(src[1]) << 8));
+}
+
+std::uint32_t get_u32_le(const std::uint8_t* src) noexcept
+{
+    return static_cast<std::uint32_t>(src[0]) | (static_cast<std::uint32_t>(src[1]) << 8) |
+           (static_cast<std::uint32_t>(src[2]) << 16) | (static_cast<std::uint32_t>(src[3]) << 24);
+}
+
+std::uint64_t get_u64_le(const std::uint8_t* src) noexcept
+{
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        v |= static_cast<std::uint64_t>(src[i]) << (8 * i);
+    }
+    return v;
+}
+
+std::int64_t get_i64_le(const std::uint8_t* src) noexcept
+{
+    return static_cast<std::int64_t>(get_u64_le(src));
+}
+
+void set_bloom_512(std::array<std::uint64_t, 8>& bloom, std::uint64_t key) noexcept
+{
+    const std::uint64_t h = can_log_splitmix64(key);
+    const std::size_t b0 = static_cast<std::size_t>(h & 511u);
+    const std::size_t b1 = static_cast<std::size_t>((h >> 9) & 511u);
+    const std::size_t b2 = static_cast<std::size_t>((h >> 18) & 511u);
+    bloom[b0 >> 6] |= (std::uint64_t{1} << (b0 & 63u));
+    bloom[b1 >> 6] |= (std::uint64_t{1} << (b1 & 63u));
+    bloom[b2 >> 6] |= (std::uint64_t{1} << (b2 & 63u));
+}
+
+bool test_bloom_512(const std::array<std::uint64_t, 8>& bloom, std::uint64_t key) noexcept
+{
+    const std::uint64_t h = can_log_splitmix64(key);
+    const std::size_t b0 = static_cast<std::size_t>(h & 511u);
+    const std::size_t b1 = static_cast<std::size_t>((h >> 9) & 511u);
+    const std::size_t b2 = static_cast<std::size_t>((h >> 18) & 511u);
+    return ((bloom[b0 >> 6] >> (b0 & 63u)) & 1u) != 0 && ((bloom[b1 >> 6] >> (b1 & 63u)) & 1u) != 0 &&
+           ((bloom[b2 >> 6] >> (b2 & 63u)) & 1u) != 0;
+}
+
+void set_bloom_256(std::array<std::uint64_t, 4>& bloom, std::uint64_t key) noexcept
+{
+    const std::uint64_t h = can_log_splitmix64(key);
+    const std::size_t b0 = static_cast<std::size_t>(h & 255u);
+    const std::size_t b1 = static_cast<std::size_t>((h >> 8) & 255u);
+    const std::size_t b2 = static_cast<std::size_t>((h >> 16) & 255u);
+    bloom[b0 >> 6] |= (std::uint64_t{1} << (b0 & 63u));
+    bloom[b1 >> 6] |= (std::uint64_t{1} << (b1 & 63u));
+    bloom[b2 >> 6] |= (std::uint64_t{1} << (b2 & 63u));
+}
+
+bool test_bloom_256(const std::array<std::uint64_t, 4>& bloom, std::uint64_t key) noexcept
+{
+    const std::uint64_t h = can_log_splitmix64(key);
+    const std::size_t b0 = static_cast<std::size_t>(h & 255u);
+    const std::size_t b1 = static_cast<std::size_t>((h >> 8) & 255u);
+    const std::size_t b2 = static_cast<std::size_t>((h >> 16) & 255u);
+    return ((bloom[b0 >> 6] >> (b0 & 63u)) & 1u) != 0 && ((bloom[b1 >> 6] >> (b1 & 63u)) & 1u) != 0 &&
+           ((bloom[b2 >> 6] >> (b2 & 63u)) & 1u) != 0;
+}
+
+void set_sa_bitmap(std::array<std::uint64_t, 4>& bitmap, std::uint8_t sa) noexcept
+{
+    bitmap[sa >> 6] |= (std::uint64_t{1} << (sa & 63u));
+}
+
+bool test_sa_bitmap(const std::array<std::uint64_t, 4>& bitmap, std::uint8_t sa) noexcept
+{
+    return ((bitmap[sa >> 6] >> (sa & 63u)) & 1u) != 0;
+}
+
+std::uint64_t id_bloom_key(std::uint32_t id, bool extended) noexcept
+{
+    return (extended ? (std::uint64_t{1} << 32) : std::uint64_t{0}) | static_cast<std::uint64_t>(id);
+}
+
+void encode_chunk_header(std::uint8_t* out, const CanChunkHeader& hdr) noexcept
+{
+    std::memset(out, 0, kCanLogChunkHeaderBytes);
+    std::memcpy(out + 0, kCanLogChunkMagic.data(), 4);
+    out[4] = hdr.codec;
+    out[5] = hdr.chunk_flags;
+    put_u16_le(out + 6, 0);
+    put_u64_le(out + 8, hdr.first_seq);
+    put_u32_le(out + 16, hdr.frame_count);
+    put_u32_le(out + 20, hdr.payload_size);
+    put_u32_le(out + 24, hdr.uncompressed_size);
+    put_u32_le(out + 28, hdr.payload_crc32);
+    put_i64_le(out + 32, hdr.min_at_ns);
+    put_i64_le(out + 40, hdr.max_at_ns);
+    put_u64_le(out + 48, hdr.net_mask);
+    put_u64_le(out + 56, hdr.file_offset);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        put_u64_le(out + 64 + i * 8, hdr.id_bloom[i]);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        put_u64_le(out + 128 + i * 8, hdr.pgn_bloom[i]);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        put_u64_le(out + 160 + i * 8, hdr.sa_bitmap[i]);
+    }
+}
+
+bool decode_chunk_header(const std::uint8_t* in, CanChunkHeader& hdr) noexcept
+{
+    if (std::memcmp(in, kCanLogChunkMagic.data(), 4) != 0)
+    {
+        return false;
+    }
+    hdr.codec = in[4];
+    hdr.chunk_flags = in[5];
+    hdr.first_seq = get_u64_le(in + 8);
+    hdr.frame_count = get_u32_le(in + 16);
+    hdr.payload_size = get_u32_le(in + 20);
+    hdr.uncompressed_size = get_u32_le(in + 24);
+    hdr.payload_crc32 = get_u32_le(in + 28);
+    hdr.min_at_ns = get_i64_le(in + 32);
+    hdr.max_at_ns = get_i64_le(in + 40);
+    hdr.net_mask = get_u64_le(in + 48);
+    hdr.file_offset = get_u64_le(in + 56);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        hdr.id_bloom[i] = get_u64_le(in + 64 + i * 8);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        hdr.pgn_bloom[i] = get_u64_le(in + 128 + i * 8);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        hdr.sa_bitmap[i] = get_u64_le(in + 160 + i * 8);
+    }
+    return true;
+}
+
+void append_record_to_chunk(CanChunk& chunk, std::uint64_t seq, std::int64_t at_ns, std::uint16_t net_idx,
+                            std::uint32_t id, bool extended, bool rtr, bool fd, std::uint8_t dlc,
+                            std::span<const std::uint8_t> data) noexcept
+{
+    const std::uint32_t masked_id = id & (extended ? 0x1FFFFFFFu : 0x7FFu);
+    const std::uint8_t clamped_dlc = std::min<std::uint8_t>(dlc, 15u);
+    const std::size_t max_len = fd ? std::size_t{64} : std::size_t{8};
+    const std::size_t len = rtr ? std::size_t{0} : std::min<std::size_t>(data.size(), max_len);
+    const std::uint8_t flags_dlc = static_cast<std::uint8_t>(
+        (clamped_dlc & 0x0Fu) | (extended ? 0x10u : 0u) | (rtr ? 0x20u : 0u) | (fd ? 0x40u : 0u));
+
+    const std::size_t pos = chunk.payload.size();
+    chunk.payload.resize(pos + kRecordHeaderBytes + len);
+    std::uint8_t* dst = chunk.payload.data() + pos;
+    put_i64_le(dst + 0, at_ns);
+    put_u32_le(dst + 8, masked_id);
+    put_u16_le(dst + 12, net_idx);
+    dst[14] = flags_dlc;
+    dst[15] = static_cast<std::uint8_t>(len);
+    if (len > 0)
+    {
+        std::memcpy(dst + kRecordHeaderBytes, data.data(), len);
+    }
+
+    CanChunkHeader& hdr = chunk.header;
+    if (hdr.frame_count == 0)
+    {
+        hdr.first_seq = seq;
+        hdr.min_at_ns = at_ns;
+        hdr.max_at_ns = at_ns;
+    }
+    else
+    {
+        hdr.min_at_ns = std::min(hdr.min_at_ns, at_ns);
+        hdr.max_at_ns = std::max(hdr.max_at_ns, at_ns);
+    }
+    ++hdr.frame_count;
+    hdr.payload_size = static_cast<std::uint32_t>(chunk.payload.size());
+    hdr.uncompressed_size = hdr.payload_size;
+    hdr.chunk_flags |= static_cast<std::uint8_t>(extended ? kCanChunkFlagHasExt : kCanChunkFlagHasStd);
+    if (rtr)
+    {
+        hdr.chunk_flags |= kCanChunkFlagHasRtr;
+    }
+    if (fd)
+    {
+        hdr.chunk_flags |= kCanChunkFlagHasFd;
+    }
+    if (net_idx < 64u)
+    {
+        hdr.net_mask |= (std::uint64_t{1} << net_idx);
+    }
+    else
+    {
+        hdr.chunk_flags |= kCanChunkFlagHighNetIdx;
+    }
+    set_bloom_512(hdr.id_bloom, id_bloom_key(masked_id, extended));
+    if (extended)
+    {
+        set_bloom_256(hdr.pgn_bloom, can_j1939_pgn(masked_id));
+        set_sa_bitmap(hdr.sa_bitmap, static_cast<std::uint8_t>(masked_id & 0xFFu));
+    }
+
+    if (net_idx < chunk.net_counts.size())
+    {
+        if (chunk.net_counts[net_idx] == 0)
+        {
+            chunk.net_min_at_ns[net_idx] = at_ns;
+        }
+        else
+        {
+            chunk.net_min_at_ns[net_idx] = std::min(chunk.net_min_at_ns[net_idx], at_ns);
+        }
+        ++chunk.net_counts[net_idx];
+    }
+}
+
+bool decode_record_at(std::span<const std::uint8_t> payload, std::size_t offset, std::uint64_t seq,
+                      CanFrameRecord& out, std::size_t& next_offset) noexcept
+{
+    if (offset + kRecordHeaderBytes > payload.size())
+    {
+        return false;
+    }
+    const std::uint8_t* p = payload.data() + offset;
+    const std::uint8_t flags_dlc = p[14];
+    const std::uint8_t len = p[15];
+    if (len > 64u || offset + kRecordHeaderBytes + len > payload.size())
+    {
+        return false;
+    }
+    out.seq = seq;
+    out.at_ns = get_i64_le(p + 0);
+    out.id = get_u32_le(p + 8);
+    out.net_idx = get_u16_le(p + 12);
+    out.dlc = static_cast<std::uint8_t>(flags_dlc & 0x0Fu);
+    out.flags = static_cast<std::uint8_t>(((flags_dlc & 0x10u) != 0 ? kCanFrameFlagExtended : 0u) |
+                                          ((flags_dlc & 0x20u) != 0 ? kCanFrameFlagRtr : 0u) |
+                                          ((flags_dlc & 0x40u) != 0 ? kCanFrameFlagFd : 0u));
+    out.data_len = len;
+    if (len > 0)
+    {
+        std::memcpy(out.data.data(), p + kRecordHeaderBytes, len);
+    }
+    next_offset = offset + kRecordHeaderBytes + len;
+    return true;
+}
+
+struct CompiledFilter
+{
+    bool impossible = false;
+    bool has_net_filter = false;
+    std::vector<bool> net_allowed{};
+    std::uint64_t allowed_net_mask = 0;
+    bool allow_high_net_idx = false;
+    std::optional<bool> extended{};
+    std::optional<bool> rtr{};
+    std::optional<bool> fd{};
+    std::vector<std::uint32_t> can_ids{};
+    std::vector<std::uint32_t> pgns{};
+    std::vector<std::uint8_t> sas{};
+    std::vector<std::uint8_t> das{};
+    std::optional<CanDaKind> da_kind{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+    bool needs_extended = false;
+
+    static CompiledFilter compile(const CanFilter& f, const std::vector<std::string>& networks)
+    {
+        CompiledFilter cf;
+        cf.extended = f.extended;
+        cf.rtr = f.rtr;
+        cf.fd = f.fd;
+        cf.can_ids = f.can_ids;
+        cf.pgns = f.pgns;
+        cf.sas = f.sas;
+        cf.das = f.das;
+        cf.da_kind = f.da_kind;
+        cf.from_ns = f.from_ns;
+        cf.to_ns = f.to_ns;
+        cf.needs_extended = !f.pgns.empty() || !f.sas.empty() || !f.das.empty() || f.da_kind.has_value();
+
+        if (cf.from_ns && cf.to_ns && *cf.from_ns > *cf.to_ns)
+        {
+            cf.impossible = true;
+            return cf;
+        }
+        if (cf.needs_extended && cf.extended.has_value() && !*cf.extended)
+        {
+            cf.impossible = true;
+            return cf;
+        }
+        if (!f.das.empty() && cf.da_kind == CanDaKind::None)
+        {
+            cf.impossible = true;
+            return cf;
+        }
+        if (!f.can_networks.empty())
+        {
+            cf.has_net_filter = true;
+            cf.net_allowed.assign(networks.size(), false);
+            bool any = false;
+            for (const std::string& wanted : f.can_networks)
+            {
+                for (std::size_t i = 0; i < networks.size(); ++i)
+                {
+                    if (networks[i] == wanted)
+                    {
+                        cf.net_allowed[i] = true;
+                        any = true;
+                        if (i < 64u)
+                        {
+                            cf.allowed_net_mask |= (std::uint64_t{1} << i);
+                        }
+                        else
+                        {
+                            cf.allow_high_net_idx = true;
+                        }
+                    }
+                }
+            }
+            if (!any)
+            {
+                cf.impossible = true;
+            }
+        }
+        return cf;
+    }
+
+    [[nodiscard]] bool chunk_may_match(const CanChunkHeader& hdr) const noexcept
+    {
+        if (impossible || hdr.frame_count == 0)
+        {
+            return false;
+        }
+        if (from_ns && hdr.max_at_ns < *from_ns)
+        {
+            return false;
+        }
+        if (to_ns && hdr.min_at_ns > *to_ns)
+        {
+            return false;
+        }
+        if (has_net_filter)
+        {
+            const bool low_match = (hdr.net_mask & allowed_net_mask) != 0;
+            const bool high_match = allow_high_net_idx && ((hdr.chunk_flags & kCanChunkFlagHighNetIdx) != 0);
+            if (!low_match && !high_match)
+            {
+                return false;
+            }
+        }
+        if (needs_extended || (extended.has_value() && *extended))
+        {
+            if ((hdr.chunk_flags & kCanChunkFlagHasExt) == 0)
+            {
+                return false;
+            }
+        }
+        else if (extended.has_value() && !*extended)
+        {
+            if ((hdr.chunk_flags & kCanChunkFlagHasStd) == 0)
+            {
+                return false;
+            }
+        }
+        if (rtr.has_value() && *rtr && (hdr.chunk_flags & kCanChunkFlagHasRtr) == 0)
+        {
+            return false;
+        }
+        if (fd.has_value() && *fd && (hdr.chunk_flags & kCanChunkFlagHasFd) == 0)
+        {
+            return false;
+        }
+        if (!can_ids.empty())
+        {
+            bool any = false;
+            for (const std::uint32_t cid : can_ids)
+            {
+                if (needs_extended || (extended.has_value() && *extended))
+                {
+                    if (test_bloom_512(hdr.id_bloom, id_bloom_key(cid & 0x1FFFFFFFu, true)))
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+                else if (extended.has_value() && !*extended)
+                {
+                    if (cid <= 0x7FFu && test_bloom_512(hdr.id_bloom, id_bloom_key(cid, false)))
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    if ((cid <= 0x7FFu && test_bloom_512(hdr.id_bloom, id_bloom_key(cid, false))) ||
+                        test_bloom_512(hdr.id_bloom, id_bloom_key(cid & 0x1FFFFFFFu, true)))
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if (!any)
+            {
+                return false;
+            }
+        }
+        if (!pgns.empty())
+        {
+            bool any = false;
+            for (const std::uint32_t pgn : pgns)
+            {
+                if (test_bloom_256(hdr.pgn_bloom, pgn))
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any)
+            {
+                return false;
+            }
+        }
+        if (!sas.empty())
+        {
+            bool any = false;
+            for (const std::uint8_t sa : sas)
+            {
+                if (test_sa_bitmap(hdr.sa_bitmap, sa))
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool frame_matches(const CanFrameRecord& f) const noexcept
+    {
+        if (impossible)
+        {
+            return false;
+        }
+        if (from_ns && f.at_ns < *from_ns)
+        {
+            return false;
+        }
+        if (to_ns && f.at_ns > *to_ns)
+        {
+            return false;
+        }
+        if (has_net_filter)
+        {
+            if (f.net_idx >= net_allowed.size() || !net_allowed[f.net_idx])
+            {
+                return false;
+            }
+        }
+        const bool is_ext = f.extended();
+        if (extended.has_value() && is_ext != *extended)
+        {
+            return false;
+        }
+        if (needs_extended && !is_ext)
+        {
+            return false;
+        }
+        if (rtr.has_value() && f.rtr() != *rtr)
+        {
+            return false;
+        }
+        if (fd.has_value() && f.fd() != *fd)
+        {
+            return false;
+        }
+        if (!can_ids.empty() && std::find(can_ids.begin(), can_ids.end(), f.id) == can_ids.end())
+        {
+            return false;
+        }
+        if (needs_extended)
+        {
+            const std::uint32_t pf = (f.id >> 16) & 0xFFu;
+            const std::uint8_t ps = static_cast<std::uint8_t>((f.id >> 8) & 0xFFu);
+            const std::uint8_t sa = static_cast<std::uint8_t>(f.id & 0xFFu);
+            const bool pdu1 = pf < 240u;
+            if (!pgns.empty())
+            {
+                const std::uint32_t pgn = can_j1939_pgn(f.id);
+                if (std::find(pgns.begin(), pgns.end(), pgn) == pgns.end())
+                {
+                    return false;
+                }
+            }
+            if (!sas.empty() && std::find(sas.begin(), sas.end(), sa) == sas.end())
+            {
+                return false;
+            }
+            if (!das.empty())
+            {
+                if (!pdu1 || std::find(das.begin(), das.end(), ps) == das.end())
+                {
+                    return false;
+                }
+            }
+            if (da_kind.has_value())
+            {
+                const CanDaKind actual = !pdu1 ? CanDaKind::None : (ps == 0xFFu ? CanDaKind::Global : CanDaKind::Specific);
+                if (actual != *da_kind)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// Shared query execution engine over an indexed sequence of chunks (in-memory or on-disk).
+template <typename GetHeaderFn, typename GetPayloadFn>
+CanQueryResult run_query_engine(const CanRetention& retention, const std::vector<std::string>& networks,
+                                std::size_t chunk_count, GetHeaderFn&& get_header, GetPayloadFn&& get_payload,
+                                const CanQueryRequest& req)
+{
+    CanQueryResult res;
+    res.retention = retention;
+    res.can_networks = networks;
+
+    const std::uint32_t limit = req.limit == 0 ? kDefaultCanQueryLimit : std::min(req.limit, kMaxCanQueryLimit);
+    const std::uint32_t scan_limit =
+        req.scan_limit_chunks == 0 ? kDefaultCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+
+    if (retention.dropped_frames > 0)
+    {
+        if (req.after_seq && (*req.after_seq + 1 < retention.oldest_seq || retention.retained_frames == 0))
+        {
+            res.requested_evicted = true;
+        }
+        if (req.before_seq &&
+            ((retention.oldest_seq > 0 && *req.before_seq <= retention.oldest_seq) || retention.retained_frames == 0))
+        {
+            res.requested_evicted = true;
+        }
+    }
+
+    if (chunk_count == 0 || retention.retained_frames == 0)
+    {
+        return res;
+    }
+
+    const CompiledFilter cf = CompiledFilter::compile(req.filter, networks);
+    if (cf.impossible)
+    {
+        return res;
+    }
+
+    std::uint64_t min_seq = retention.oldest_seq;
+    if (req.after_seq)
+    {
+        if (*req.after_seq == std::numeric_limits<std::uint64_t>::max())
+        {
+            return res;
+        }
+        min_seq = std::max(min_seq, *req.after_seq + 1);
+    }
+    std::uint64_t max_seq = retention.latest_seq;
+    if (req.before_seq)
+    {
+        if (*req.before_seq == 0)
+        {
+            return res;
+        }
+        max_seq = std::min(max_seq, *req.before_seq - 1);
+    }
+    if (min_seq > max_seq)
+    {
+        return res;
+    }
+
+    // Binary search for [first_ci, last_ci] overlapping [min_seq, max_seq].
+    std::size_t lo = 0;
+    std::size_t hi = chunk_count;
+    while (lo < hi)
+    {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (get_header(mid).last_seq() < min_seq)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    const std::size_t first_ci = lo;
+    if (first_ci >= chunk_count || get_header(first_ci).first_seq > max_seq)
+    {
+        return res;
+    }
+    lo = first_ci;
+    hi = chunk_count;
+    while (lo < hi)
+    {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (get_header(mid).first_seq <= max_seq)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    const std::size_t last_ci = lo - 1;
+
+    for (std::size_t ci = first_ci; ci <= last_ci; ++ci)
+    {
+        const CanChunkHeader& h = get_header(ci);
+        if (cf.from_ns && h.max_at_ns < *cf.from_ns)
+        {
+            continue;
+        }
+        if (cf.to_ns && h.min_at_ns > *cf.to_ns)
+        {
+            continue;
+        }
+        ++res.total_chunks_in_range;
+    }
+
+    std::vector<std::uint8_t> scratch;
+    if (req.direction == CanScanDirection::Forward)
+    {
+        bool limit_reached = false;
+        for (std::size_t ci = first_ci; ci <= last_ci; ++ci)
+        {
+            const CanChunkHeader& hdr = get_header(ci);
+            if (!cf.chunk_may_match(hdr))
+            {
+                ++res.skipped_chunks;
+                continue;
+            }
+            if (limit_reached)
+            {
+                // Another candidate chunk exists beyond the limit we already filled.
+                res.has_more = true;
+                res.cursor_seq = res.items.back().seq;
+                break;
+            }
+            if (res.scanned_chunks >= scan_limit)
+            {
+                res.scan_limited = true;
+                res.has_more = true;
+                res.cursor_seq = hdr.first_seq > 0 ? std::optional<std::uint64_t>(hdr.first_seq - 1) : std::nullopt;
+                break;
+            }
+            ++res.scanned_chunks;
+            const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+            std::size_t off = 0;
+            for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+            {
+                const std::uint64_t seq = hdr.first_seq + r;
+                CanFrameRecord rec{};
+                std::size_t next_off = 0;
+                if (!decode_record_at(payload, off, seq, rec, next_off))
+                {
+                    break;
+                }
+                off = next_off;
+                if (seq < min_seq)
+                {
+                    continue;
+                }
+                if (seq > max_seq)
+                {
+                    break;
+                }
+                if (!cf.frame_matches(rec))
+                {
+                    continue;
+                }
+                if (res.items.size() < limit)
+                {
+                    res.items.push_back(rec);
+                    if (res.items.size() == limit)
+                    {
+                        limit_reached = true;
+                    }
+                }
+                else
+                {
+                    res.has_more = true;
+                    res.cursor_seq = res.items.back().seq;
+                    return res;
+                }
+            }
+        }
+    }
+    else
+    {
+        bool limit_reached = false;
+        std::vector<std::size_t> offsets;
+        for (std::size_t step = 0; step <= last_ci - first_ci; ++step)
+        {
+            const std::size_t ci = last_ci - step;
+            const CanChunkHeader& hdr = get_header(ci);
+            if (!cf.chunk_may_match(hdr))
+            {
+                ++res.skipped_chunks;
+                continue;
+            }
+            if (limit_reached)
+            {
+                res.has_more = true;
+                res.cursor_seq = res.items.back().seq;
+                break;
+            }
+            if (res.scanned_chunks >= scan_limit)
+            {
+                res.scan_limited = true;
+                res.has_more = true;
+                res.cursor_seq = hdr.last_seq() + 1;
+                break;
+            }
+            ++res.scanned_chunks;
+            const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+            offsets.clear();
+            offsets.reserve(hdr.frame_count);
+            std::size_t off = 0;
+            for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+            {
+                if (off + kRecordHeaderBytes > payload.size())
+                {
+                    break;
+                }
+                const std::uint8_t len = payload[off + 15];
+                if (len > 64u || off + kRecordHeaderBytes + len > payload.size())
+                {
+                    break;
+                }
+                offsets.push_back(off);
+                off += kRecordHeaderBytes + len;
+            }
+            for (std::size_t idx = offsets.size(); idx > 0; --idx)
+            {
+                const std::size_t r = idx - 1;
+                const std::uint64_t seq = hdr.first_seq + r;
+                if (seq > max_seq)
+                {
+                    continue;
+                }
+                if (seq < min_seq)
+                {
+                    break;
+                }
+                CanFrameRecord rec{};
+                std::size_t next_off = 0;
+                if (!decode_record_at(payload, offsets[r], seq, rec, next_off))
+                {
+                    continue;
+                }
+                if (!cf.frame_matches(rec))
+                {
+                    continue;
+                }
+                if (res.items.size() < limit)
+                {
+                    res.items.push_back(rec);
+                    if (res.items.size() == limit)
+                    {
+                        limit_reached = true;
+                    }
+                }
+                else
+                {
+                    res.has_more = true;
+                    res.cursor_seq = res.items.back().seq;
+                    std::reverse(res.items.begin(), res.items.end());
+                    return res;
+                }
+            }
+        }
+        std::reverse(res.items.begin(), res.items.end());
+    }
+    return res;
+}
+
+template <typename GetHeaderFn, typename GetPayloadFn>
+CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::vector<std::string>& networks,
+                                    std::size_t chunk_count, GetHeaderFn&& get_header, GetPayloadFn&& get_payload,
+                                    const CanBucketsRequest& req)
+{
+    CanBucketsResult res;
+    res.retention = retention;
+    if (chunk_count == 0 || retention.retained_frames == 0 || !retention.oldest_at_ns || !retention.latest_at_ns)
+    {
+        return res;
+    }
+
+    const std::int64_t range_from = req.from_ns.value_or(req.filter.from_ns.value_or(*retention.oldest_at_ns));
+    const std::int64_t range_to = req.to_ns.value_or(req.filter.to_ns.value_or(*retention.latest_at_ns));
+    if (range_from > range_to)
+    {
+        return res;
+    }
+
+    const std::uint32_t bcount =
+        req.bucket_count == 0 ? kDefaultCanBucketCount : std::min(req.bucket_count, kMaxCanBucketCount);
+    const std::uint64_t span = static_cast<std::uint64_t>(range_to - range_from);
+
+    res.buckets.resize(bcount);
+    for (std::uint32_t i = 0; i < bcount; ++i)
+    {
+        const std::int64_t b_from = range_from + static_cast<std::int64_t>((span * i) / bcount);
+        const std::int64_t b_to =
+            (i + 1 == bcount) ? range_to : (range_from + static_cast<std::int64_t>((span * (i + 1)) / bcount));
+        res.buckets[i].from_ns = b_from;
+        res.buckets[i].to_ns = b_to;
+    }
+
+    const auto bucket_index_for = [&](std::int64_t at_ns) -> std::uint32_t {
+        if (span == 0 || at_ns <= range_from)
+        {
+            return 0;
+        }
+        if (at_ns >= range_to)
+        {
+            return bcount - 1;
+        }
+        const std::uint64_t rel = static_cast<std::uint64_t>(at_ns - range_from);
+        const std::uint64_t idx = (rel * bcount) / (span + 1u);
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(idx, bcount - 1));
+    };
+
+    CanFilter effective_filter = req.filter;
+    effective_filter.from_ns =
+        effective_filter.from_ns ? std::max(*effective_filter.from_ns, range_from) : range_from;
+    effective_filter.to_ns = effective_filter.to_ns ? std::min(*effective_filter.to_ns, range_to) : range_to;
+
+    const CompiledFilter cf = CompiledFilter::compile(effective_filter, networks);
+    if (cf.impossible)
+    {
+        return res;
+    }
+
+    // Fast header-only approximate path when unfiltered and exact is not requested.
+    if (!req.exact && !req.filter.has_frame_filter() && !req.after_seq.has_value())
+    {
+        res.approximate = true;
+        res.complete = true;
+        for (std::size_t ci = 0; ci < chunk_count; ++ci)
+        {
+            const CanChunkHeader& hdr = get_header(ci);
+            if (hdr.frame_count == 0 || hdr.max_at_ns < range_from || hdr.min_at_ns > range_to)
+            {
+                ++res.skipped_chunks;
+                continue;
+            }
+            const std::uint32_t first_b = bucket_index_for(std::max(hdr.min_at_ns, range_from));
+            const std::uint32_t last_b = bucket_index_for(std::min(hdr.max_at_ns, range_to));
+            const std::uint32_t num_b = last_b - first_b + 1;
+            const std::uint64_t per = hdr.frame_count / num_b;
+            const std::uint64_t rem = hdr.frame_count % num_b;
+            for (std::uint32_t b = first_b; b <= last_b; ++b)
+            {
+                const std::uint64_t add = per + ((b - first_b) < rem ? 1u : 0u);
+                if (add == 0)
+                {
+                    continue;
+                }
+                CanBucket& bucket = res.buckets[b];
+                bucket.count += add;
+                if (bucket.first_seq == 0 || hdr.first_seq < bucket.first_seq)
+                {
+                    bucket.first_seq = hdr.first_seq;
+                }
+                if (hdr.last_seq() > bucket.last_seq)
+                {
+                    bucket.last_seq = hdr.last_seq();
+                }
+            }
+        }
+        return res;
+    }
+
+    // Exact filtered path with bounded scan_limit_chunks.
+    res.approximate = false;
+    const std::uint32_t scan_limit =
+        req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
+    const std::uint64_t min_seq = req.after_seq ? (*req.after_seq + 1) : retention.oldest_seq;
+
+    std::vector<std::uint8_t> scratch;
+    for (std::size_t ci = 0; ci < chunk_count; ++ci)
+    {
+        const CanChunkHeader& hdr = get_header(ci);
+        if (hdr.last_seq() < min_seq || !cf.chunk_may_match(hdr))
+        {
+            ++res.skipped_chunks;
+            continue;
+        }
+        if (res.scanned_chunks >= scan_limit)
+        {
+            res.complete = false;
+            res.cursor_seq = hdr.first_seq > 0 ? std::optional<std::uint64_t>(hdr.first_seq - 1) : std::nullopt;
+            break;
+        }
+        ++res.scanned_chunks;
+        const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+        std::size_t off = 0;
+        for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+        {
+            const std::uint64_t seq = hdr.first_seq + r;
+            CanFrameRecord rec{};
+            std::size_t next_off = 0;
+            if (!decode_record_at(payload, off, seq, rec, next_off))
+            {
+                break;
+            }
+            off = next_off;
+            if (seq < min_seq || !cf.frame_matches(rec))
+            {
+                continue;
+            }
+            const std::uint32_t b = bucket_index_for(rec.at_ns);
+            CanBucket& bucket = res.buckets[b];
+            ++bucket.count;
+            if (bucket.first_seq == 0 || seq < bucket.first_seq)
+            {
+                bucket.first_seq = seq;
+            }
+            if (seq > bucket.last_seq)
+            {
+                bucket.last_seq = seq;
+            }
+        }
+    }
+    return res;
+}
+
+std::string write_canlog_stream(std::ostream& out, const std::vector<std::string>& networks,
+                                const CanRetention& retention, const std::vector<CanNetworkSummary>& net_summaries,
+                                const std::vector<std::shared_ptr<const CanChunk>>& chunks)
+{
+    // 1. Build network table bytes and compute aligned chunks_offset.
+    std::vector<std::uint8_t> net_table;
+    for (const std::string& name : networks)
+    {
+        const std::size_t n = std::min<std::size_t>(name.size(), std::numeric_limits<std::uint16_t>::max());
+        const std::size_t pos = net_table.size();
+        net_table.resize(pos + 2 + n);
+        put_u16_le(net_table.data() + pos, static_cast<std::uint16_t>(n));
+        if (n > 0)
+        {
+            std::memcpy(net_table.data() + pos + 2, name.data(), n);
+        }
+    }
+    const std::uint64_t net_table_offset = kCanLogFileHeaderBytes;
+    const std::uint64_t chunks_offset = align8(net_table_offset + net_table.size());
+    net_table.resize(static_cast<std::size_t>(chunks_offset - net_table_offset), 0);
+
+    // 2. Write 64-byte File Header.
+    std::array<std::uint8_t, kCanLogFileHeaderBytes> file_hdr{};
+    std::memcpy(file_hdr.data() + 0, kCanLogFileMagic.data(), 8);
+    put_u16_le(file_hdr.data() + 8, kCanLogFormatVersion);
+    put_u16_le(file_hdr.data() + 10, static_cast<std::uint16_t>(kCanLogFileHeaderBytes));
+    put_u32_le(file_hdr.data() + 12, kCanLogFileFlagLittleEndian);
+    put_u64_le(file_hdr.data() + 16, retention.max_bytes);
+    put_u32_le(file_hdr.data() + 24, retention.chunk_target_bytes);
+    put_u32_le(file_hdr.data() + 28, static_cast<std::uint32_t>(networks.size()));
+    put_u64_le(file_hdr.data() + 32, net_table_offset);
+    put_u64_le(file_hdr.data() + 40, chunks_offset);
+    out.write(reinterpret_cast<const char*>(file_hdr.data()), static_cast<std::streamsize>(file_hdr.size()));
+
+    // 3. Write Network Table.
+    if (!net_table.empty())
+    {
+        out.write(reinterpret_cast<const char*>(net_table.data()), static_cast<std::streamsize>(net_table.size()));
+    }
+
+    // 4. Write Chunks (each 192 B Header + payload + zero pad to 8 B).
+    std::vector<CanChunkHeader> disk_headers;
+    disk_headers.reserve(chunks.size());
+    std::uint64_t cursor = chunks_offset;
+    static constexpr std::array<char, 8> kZeros{};
+    std::array<std::uint8_t, kCanLogChunkHeaderBytes> ch_buf{};
+    for (const auto& chunk : chunks)
+    {
+        CanChunkHeader hdr = chunk->header;
+        hdr.payload_size = static_cast<std::uint32_t>(chunk->payload.size());
+        hdr.uncompressed_size = hdr.payload_size;
+        hdr.payload_crc32 = can_log_crc32(chunk->payload);
+        hdr.file_offset = cursor;
+        encode_chunk_header(ch_buf.data(), hdr);
+        out.write(reinterpret_cast<const char*>(ch_buf.data()), static_cast<std::streamsize>(ch_buf.size()));
+        if (!chunk->payload.empty())
+        {
+            out.write(reinterpret_cast<const char*>(chunk->payload.data()),
+                      static_cast<std::streamsize>(chunk->payload.size()));
+        }
+        const std::uint64_t unaligned_end = cursor + kCanLogChunkHeaderBytes + chunk->payload.size();
+        const std::uint64_t aligned_end = align8(unaligned_end);
+        if (aligned_end > unaligned_end)
+        {
+            out.write(kZeros.data(), static_cast<std::streamsize>(aligned_end - unaligned_end));
+        }
+        cursor = aligned_end;
+        disk_headers.push_back(hdr);
+    }
+
+    // 5. Write EOF Chunk Index Table.
+    const std::uint64_t index_offset = cursor;
+    for (const CanChunkHeader& hdr : disk_headers)
+    {
+        encode_chunk_header(ch_buf.data(), hdr);
+        out.write(reinterpret_cast<const char*>(ch_buf.data()), static_cast<std::streamsize>(ch_buf.size()));
+        cursor += kCanLogChunkHeaderBytes;
+    }
+
+    // 6. Write Per-Network Drop Table.
+    const std::uint64_t drop_table_offset = cursor;
+    std::array<std::uint8_t, kCanLogDropEntryBytes> drop_buf{};
+    for (std::size_t i = 0; i < networks.size(); ++i)
+    {
+        const CanNetworkSummary ns = i < net_summaries.size() ? net_summaries[i] : CanNetworkSummary{};
+        put_u64_le(drop_buf.data() + 0, ns.total_frames);
+        put_u64_le(drop_buf.data() + 8, ns.dropped_frames);
+        put_u64_le(drop_buf.data() + 16, ns.untimed_dropped);
+        put_i64_le(drop_buf.data() + 24, ns.dropped_from_ns.value_or(-1));
+        put_i64_le(drop_buf.data() + 32, ns.dropped_before_ns.value_or(-1));
+        out.write(reinterpret_cast<const char*>(drop_buf.data()), static_cast<std::streamsize>(drop_buf.size()));
+        cursor += kCanLogDropEntryBytes;
+    }
+
+    // 7. Write 64-byte File Footer.
+    std::array<std::uint8_t, kCanLogFileFooterBytes> footer{};
+    put_u64_le(footer.data() + 0, index_offset);
+    put_u64_le(footer.data() + 8, drop_table_offset);
+    put_u32_le(footer.data() + 16, static_cast<std::uint32_t>(disk_headers.size()));
+    put_u32_le(footer.data() + 20, kCanLogFooterFlagCleanClose);
+    put_u64_le(footer.data() + 24, retention.total_frames);
+    put_u64_le(footer.data() + 32, retention.retained_frames);
+    put_u64_le(footer.data() + 40, retention.oldest_seq);
+    put_u64_le(footer.data() + 48, retention.latest_seq);
+    std::memcpy(footer.data() + 56, kCanLogFooterMagic.data(), 8);
+    out.write(reinterpret_cast<const char*>(footer.data()), static_cast<std::streamsize>(footer.size()));
+    out.flush();
+    if (!out)
+    {
+        return "writing CAN log binary file failed";
+    }
+    return {};
+}
+
+} // namespace
+
+std::filesystem::path can_log_path_for(const std::filesystem::path& timeline_path)
+{
+    const std::filesystem::path filename = timeline_path.filename();
+    const std::u8string u8 = filename.u8string();
+    std::string name(reinterpret_cast<const char*>(u8.data()), u8.size());
+    bool ends_json = false;
+    if (name.size() >= 5)
+    {
+        const std::string_view suffix(name.data() + name.size() - 5, 5);
+        ends_json = (suffix[0] == '.' && std::tolower(static_cast<unsigned char>(suffix[1])) == 'j' &&
+                     std::tolower(static_cast<unsigned char>(suffix[2])) == 's' &&
+                     std::tolower(static_cast<unsigned char>(suffix[3])) == 'o' &&
+                     std::tolower(static_cast<unsigned char>(suffix[4])) == 'n');
+    }
+    if (ends_json)
+    {
+        name.replace(name.size() - 5, 5, ".canlog");
+    }
+    else
+    {
+        name += ".canlog";
+    }
+    const std::u8string out_u8(reinterpret_cast<const char8_t*>(name.data()), name.size());
+    return timeline_path.parent_path() / std::filesystem::path(out_u8);
+}
+
+std::uint32_t can_log_crc32(std::span<const std::uint8_t> data) noexcept
+{
+    static const std::array<std::uint32_t, 256> kTable = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256u; ++i)
+        {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+            {
+                c = (c & 1u) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (const std::uint8_t b : data)
+    {
+        crc = kTable[(crc ^ b) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// ---- CanRingLog --------------------------------------------------------------------------------
+
+CanRingLog::CanRingLog(std::vector<std::string> networks, CanRingOptions options) :
+  networks_(std::move(networks)),
+  max_bytes_(std::max<std::uint64_t>(options.max_bytes, kCanLogChunkHeaderBytes + kMinCanChunkTargetBytes)),
+  chunk_target_bytes_(std::max<std::uint32_t>(options.chunk_target_bytes, kMinCanChunkTargetBytes)),
+  net_stats_(networks_.size())
+{
+    // If max_bytes is tiny (e.g. unit tests), ensure chunk_target_bytes allows multiple chunks.
+    const std::uint64_t max_payload_for_two =
+        max_bytes_ > 2 * kCanLogChunkHeaderBytes ? (max_bytes_ / 2 - kCanLogChunkHeaderBytes) : kMinCanChunkTargetBytes;
+    if (chunk_target_bytes_ > max_payload_for_two && max_payload_for_two >= kMinCanChunkTargetBytes)
+    {
+        chunk_target_bytes_ = static_cast<std::uint32_t>(max_payload_for_two);
+    }
+    reset_active_locked();
+}
+
+void CanRingLog::reset_active_locked()
+{
+    active_chunk_ = std::make_unique<CanChunk>();
+    active_chunk_->payload.reserve(static_cast<std::size_t>(chunk_target_bytes_) + 96u);
+    active_chunk_->net_counts.assign(networks_.size(), 0);
+    active_chunk_->net_min_at_ns.assign(networks_.size(), 0);
+}
+
+void CanRingLog::seal_active_locked()
+{
+    if (!active_chunk_ || active_chunk_->header.frame_count == 0)
+    {
+        return;
+    }
+    active_chunk_->header.payload_size = static_cast<std::uint32_t>(active_chunk_->payload.size());
+    active_chunk_->header.uncompressed_size = active_chunk_->header.payload_size;
+    active_chunk_->header.payload_crc32 = can_log_crc32(active_chunk_->payload);
+    std::shared_ptr<const CanChunk> sealed(std::move(active_chunk_));
+    retained_sealed_bytes_ += sealed->stored_bytes();
+    sealed_chunks_.push_back(std::move(sealed));
+    evict_locked();
+    if (!closed_)
+    {
+        reset_active_locked();
+    }
+}
+
+void CanRingLog::evict_locked() noexcept
+{
+    const std::uint64_t active_bytes =
+        (active_chunk_ && active_chunk_->header.frame_count > 0) ? active_chunk_->stored_bytes() : 0;
+    const std::size_t min_sealed = active_bytes > 0 ? 0 : 1;
+    while (sealed_chunks_.size() > min_sealed && retained_sealed_bytes_ + active_bytes > max_bytes_)
+    {
+        const auto& oldest = sealed_chunks_.front();
+        retained_sealed_bytes_ -= oldest->stored_bytes();
+        retained_frames_ -= oldest->header.frame_count;
+        dropped_frames_ += oldest->header.frame_count;
+        for (std::size_t i = 0; i < oldest->net_counts.size() && i < net_stats_.size(); ++i)
+        {
+            const std::uint32_t cnt = oldest->net_counts[i];
+            if (cnt > 0)
+            {
+                net_stats_[i].dropped_frames += cnt;
+                const std::int64_t t = oldest->net_min_at_ns[i];
+                net_stats_[i].dropped_from_ns =
+                    net_stats_[i].dropped_from_ns ? std::min(*net_stats_[i].dropped_from_ns, t) : t;
+            }
+        }
+        sealed_chunks_.pop_front();
+    }
+}
+
+std::uint64_t CanRingLog::append(SimTime at, std::uint16_t net_idx, std::uint32_t id, bool extended, bool rtr, bool fd,
+                                 std::uint8_t dlc, std::span<const std::uint8_t> data) noexcept
+{
+    const std::lock_guard lock(mutex_);
+    if (closed_ || net_idx >= networks_.size())
+    {
+        return 0;
+    }
+    if (!active_chunk_)
+    {
+        reset_active_locked();
+    }
+    const std::int64_t at_ns = to_ns(at);
+    const std::uint64_t seq = next_seq_++;
+    append_record_to_chunk(*active_chunk_, seq, at_ns, net_idx, id, extended, rtr, fd, dlc, data);
+    ++total_frames_;
+    ++retained_frames_;
+    ++net_stats_[net_idx].total_frames;
+
+    if (active_chunk_->payload.size() >= chunk_target_bytes_)
+    {
+        seal_active_locked();
+    }
+    else if (!sealed_chunks_.empty() && retained_sealed_bytes_ + active_chunk_->stored_bytes() > max_bytes_)
+    {
+        evict_locked();
+    }
+    return seq;
+}
+
+void CanRingLog::note_untimed_dropped(std::uint16_t net_idx, std::uint64_t count) noexcept
+{
+    if (count == 0)
+    {
+        return;
+    }
+    const std::lock_guard lock(mutex_);
+    if (closed_ || net_idx >= net_stats_.size())
+    {
+        return;
+    }
+    net_stats_[net_idx].untimed_dropped += count;
+    untimed_dropped_ += count;
+}
+
+void CanRingLog::close(std::optional<CanCutoff> cutoff)
+{
+    const std::lock_guard lock(mutex_);
+    if (closed_)
+    {
+        return;
+    }
+    closed_ = true;
+    seal_active_locked();
+    active_chunk_.reset();
+
+    if (cutoff)
+    {
+        // Trim frames rejected by the deterministic scenario cutoff (adjusting totals so
+        // total_frames == retained_frames + dropped_frames remains exact).
+        std::deque<std::shared_ptr<const CanChunk>> kept;
+        std::uint64_t trimmed_total = 0;
+        std::vector<std::uint64_t> trimmed_per_net(networks_.size(), 0);
+        std::uint64_t new_sealed_bytes = 0;
+
+        for (const auto& chunk : sealed_chunks_)
+        {
+            if (cutoff->admits(chunk->header.max_at_ns))
+            {
+                new_sealed_bytes += chunk->stored_bytes();
+                kept.push_back(chunk);
+                continue;
+            }
+            // Boundary or post-cutoff chunk: decode and retain only admitted frames.
+            auto rebuilt = std::make_unique<CanChunk>();
+            rebuilt->net_counts.assign(networks_.size(), 0);
+            rebuilt->net_min_at_ns.assign(networks_.size(), 0);
+            std::size_t off = 0;
+            for (std::uint32_t r = 0; r < chunk->header.frame_count; ++r)
+            {
+                const std::uint64_t seq = chunk->header.first_seq + r;
+                CanFrameRecord rec{};
+                std::size_t next_off = 0;
+                if (!decode_record_at(chunk->payload, off, seq, rec, next_off))
+                {
+                    break;
+                }
+                off = next_off;
+                if (cutoff->admits(rec.at_ns))
+                {
+                    append_record_to_chunk(*rebuilt, seq, rec.at_ns, rec.net_idx, rec.id, rec.extended(), rec.rtr(),
+                                           rec.fd(), rec.dlc,
+                                           std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
+                }
+                else
+                {
+                    ++trimmed_total;
+                    if (rec.net_idx < trimmed_per_net.size())
+                    {
+                        ++trimmed_per_net[rec.net_idx];
+                    }
+                }
+            }
+            if (rebuilt->header.frame_count > 0)
+            {
+                rebuilt->header.payload_size = static_cast<std::uint32_t>(rebuilt->payload.size());
+                rebuilt->header.uncompressed_size = rebuilt->header.payload_size;
+                rebuilt->header.payload_crc32 = can_log_crc32(rebuilt->payload);
+                std::shared_ptr<const CanChunk> finalized(std::move(rebuilt));
+                new_sealed_bytes += finalized->stored_bytes();
+                kept.push_back(std::move(finalized));
+            }
+        }
+        sealed_chunks_ = std::move(kept);
+        retained_sealed_bytes_ = new_sealed_bytes;
+        retained_frames_ -= trimmed_total;
+        total_frames_ -= trimmed_total;
+        for (std::size_t i = 0; i < net_stats_.size(); ++i)
+        {
+            net_stats_[i].total_frames -= trimmed_per_net[i];
+        }
+    }
+}
+
+std::optional<std::int64_t> CanRingLog::oldest_kept_for_net_locked(std::size_t net_idx,
+                                                                   const CanChunk* active_opt) const noexcept
+{
+    for (const auto& c : sealed_chunks_)
+    {
+        if (net_idx < c->net_counts.size() && c->net_counts[net_idx] > 0)
+        {
+            return c->net_min_at_ns[net_idx];
+        }
+    }
+    if (active_opt != nullptr && net_idx < active_opt->net_counts.size() && active_opt->net_counts[net_idx] > 0)
+    {
+        return active_opt->net_min_at_ns[net_idx];
+    }
+    return std::nullopt;
+}
+
+CanRingLog::Snapshot CanRingLog::take_snapshot_locked(std::optional<CanCutoff> cutoff) const
+{
+    Snapshot snap;
+    snap.chunks.reserve(sealed_chunks_.size() + 1);
+    for (const auto& c : sealed_chunks_)
+    {
+        snap.chunks.push_back(c);
+    }
+    const CanChunk* active_ptr = nullptr;
+    if (active_chunk_ && active_chunk_->header.frame_count > 0)
+    {
+        // Copy only the small active chunk (<= 64 KiB) so callers read completely lock-free.
+        auto copy = std::make_shared<CanChunk>(*active_chunk_);
+        active_ptr = copy.get();
+        snap.chunks.push_back(std::move(copy));
+    }
+
+    snap.retention.available = true;
+    snap.retention.recording = !closed_;
+    snap.retention.closed = closed_;
+    snap.retention.clean_close = true;
+    snap.retention.max_bytes = max_bytes_;
+    snap.retention.chunk_target_bytes = chunk_target_bytes_;
+    snap.retention.total_frames = total_frames_;
+    snap.retention.retained_frames = retained_frames_;
+    snap.retention.dropped_frames = dropped_frames_;
+    snap.retention.untimed_dropped = untimed_dropped_;
+
+    snap.network_summaries.resize(networks_.size());
+    for (std::size_t i = 0; i < networks_.size(); ++i)
+    {
+        CanNetworkSummary& ns = snap.network_summaries[i];
+        ns.name = networks_[i];
+        ns.total_frames = net_stats_[i].total_frames;
+        ns.dropped_frames = net_stats_[i].dropped_frames;
+        ns.untimed_dropped = net_stats_[i].untimed_dropped;
+        ns.dropped_from_ns = net_stats_[i].dropped_from_ns;
+        if (ns.dropped_frames > 0)
+        {
+            ns.dropped_before_ns = oldest_kept_for_net_locked(i, active_ptr);
+        }
+    }
+
+    if (cutoff && !snap.chunks.empty())
+    {
+        std::vector<std::shared_ptr<const CanChunk>> filtered;
+        filtered.reserve(snap.chunks.size());
+        std::uint64_t trimmed_total = 0;
+        std::vector<std::uint64_t> trimmed_per_net(networks_.size(), 0);
+        for (const auto& chunk : snap.chunks)
+        {
+            if (cutoff->admits(chunk->header.max_at_ns))
+            {
+                filtered.push_back(chunk);
+                continue;
+            }
+            auto rebuilt = std::make_unique<CanChunk>();
+            rebuilt->net_counts.assign(networks_.size(), 0);
+            rebuilt->net_min_at_ns.assign(networks_.size(), 0);
+            std::size_t off = 0;
+            for (std::uint32_t r = 0; r < chunk->header.frame_count; ++r)
+            {
+                const std::uint64_t seq = chunk->header.first_seq + r;
+                CanFrameRecord rec{};
+                std::size_t next_off = 0;
+                if (!decode_record_at(chunk->payload, off, seq, rec, next_off))
+                {
+                    break;
+                }
+                off = next_off;
+                if (cutoff->admits(rec.at_ns))
+                {
+                    append_record_to_chunk(*rebuilt, seq, rec.at_ns, rec.net_idx, rec.id, rec.extended(), rec.rtr(),
+                                           rec.fd(), rec.dlc,
+                                           std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
+                }
+                else
+                {
+                    ++trimmed_total;
+                    if (rec.net_idx < trimmed_per_net.size())
+                    {
+                        ++trimmed_per_net[rec.net_idx];
+                    }
+                }
+            }
+            if (rebuilt->header.frame_count > 0)
+            {
+                filtered.push_back(std::shared_ptr<const CanChunk>(std::move(rebuilt)));
+            }
+        }
+        snap.chunks = std::move(filtered);
+        snap.retention.retained_frames -= trimmed_total;
+        snap.retention.total_frames -= trimmed_total;
+        for (std::size_t i = 0; i < snap.network_summaries.size(); ++i)
+        {
+            snap.network_summaries[i].total_frames -= trimmed_per_net[i];
+            if (snap.network_summaries[i].dropped_frames > 0)
+            {
+                std::optional<std::int64_t> oldest_kept;
+                for (const auto& c : snap.chunks)
+                {
+                    if (i < c->net_counts.size() && c->net_counts[i] > 0)
+                    {
+                        oldest_kept = c->net_min_at_ns[i];
+                        break;
+                    }
+                }
+                snap.network_summaries[i].dropped_before_ns = oldest_kept;
+            }
+        }
+    }
+
+    snap.retention.chunk_count = static_cast<std::uint32_t>(snap.chunks.size());
+    std::uint64_t bytes = 0;
+    std::optional<std::int64_t> min_t;
+    std::optional<std::int64_t> max_t;
+    for (const auto& c : snap.chunks)
+    {
+        bytes += c->stored_bytes();
+        min_t = min_t ? std::min(*min_t, c->header.min_at_ns) : c->header.min_at_ns;
+        max_t = max_t ? std::max(*max_t, c->header.max_at_ns) : c->header.max_at_ns;
+    }
+    snap.retention.retained_bytes = bytes;
+    if (!snap.chunks.empty())
+    {
+        snap.retention.oldest_seq = snap.chunks.front()->header.first_seq;
+        snap.retention.latest_seq = snap.chunks.back()->header.last_seq();
+        snap.retention.oldest_at_ns = min_t;
+        snap.retention.latest_at_ns = max_t;
+    }
+    return snap;
+}
+
+CanSummaryResult CanRingLog::summary() const
+{
+    CanSummaryResult out;
+    const std::lock_guard lock(mutex_);
+    const CanChunk* active_ptr = (active_chunk_ && active_chunk_->header.frame_count > 0) ? active_chunk_.get() : nullptr;
+
+    out.retention.available = true;
+    out.retention.recording = !closed_;
+    out.retention.closed = closed_;
+    out.retention.clean_close = true;
+    out.retention.max_bytes = max_bytes_;
+    out.retention.chunk_target_bytes = chunk_target_bytes_;
+    out.retention.retained_bytes = retained_sealed_bytes_ + (active_ptr != nullptr ? active_ptr->stored_bytes() : 0);
+    out.retention.chunk_count = static_cast<std::uint32_t>(sealed_chunks_.size() + (active_ptr != nullptr ? 1u : 0u));
+    out.retention.total_frames = total_frames_;
+    out.retention.retained_frames = retained_frames_;
+    out.retention.dropped_frames = dropped_frames_;
+    out.retention.untimed_dropped = untimed_dropped_;
+
+    if (!sealed_chunks_.empty())
+    {
+        out.retention.oldest_seq = sealed_chunks_.front()->header.first_seq;
+        out.retention.latest_seq =
+            active_ptr != nullptr ? active_ptr->header.last_seq() : sealed_chunks_.back()->header.last_seq();
+    }
+    else if (active_ptr != nullptr)
+    {
+        out.retention.oldest_seq = active_ptr->header.first_seq;
+        out.retention.latest_seq = active_ptr->header.last_seq();
+    }
+    std::optional<std::int64_t> min_t;
+    std::optional<std::int64_t> max_t;
+    for (const auto& c : sealed_chunks_)
+    {
+        min_t = min_t ? std::min(*min_t, c->header.min_at_ns) : c->header.min_at_ns;
+        max_t = max_t ? std::max(*max_t, c->header.max_at_ns) : c->header.max_at_ns;
+    }
+    if (active_ptr != nullptr)
+    {
+        min_t = min_t ? std::min(*min_t, active_ptr->header.min_at_ns) : active_ptr->header.min_at_ns;
+        max_t = max_t ? std::max(*max_t, active_ptr->header.max_at_ns) : active_ptr->header.max_at_ns;
+    }
+    out.retention.oldest_at_ns = min_t;
+    out.retention.latest_at_ns = max_t;
+
+    out.can_networks.resize(networks_.size());
+    for (std::size_t i = 0; i < networks_.size(); ++i)
+    {
+        CanNetworkSummary& ns = out.can_networks[i];
+        ns.name = networks_[i];
+        ns.total_frames = net_stats_[i].total_frames;
+        ns.dropped_frames = net_stats_[i].dropped_frames;
+        ns.untimed_dropped = net_stats_[i].untimed_dropped;
+        ns.dropped_from_ns = net_stats_[i].dropped_from_ns;
+        if (ns.dropped_frames > 0)
+        {
+            ns.dropped_before_ns = oldest_kept_for_net_locked(i, active_ptr);
+        }
+    }
+    return out;
+}
+
+CanQueryResult CanRingLog::query(const CanQueryRequest& request) const
+{
+    Snapshot snap;
+    {
+        const std::lock_guard lock(mutex_);
+        snap = take_snapshot_locked(std::nullopt);
+    }
+    // All Bloom checks, decoding, and filtering run completely outside mutex_.
+    return run_query_engine(
+        snap.retention, networks_, snap.chunks.size(),
+        [&snap](std::size_t ci) -> const CanChunkHeader& { return snap.chunks[ci]->header; },
+        [&snap](std::size_t ci, std::vector<std::uint8_t>&) -> std::span<const std::uint8_t> {
+            return snap.chunks[ci]->payload;
+        },
+        request);
+}
+
+CanBucketsResult CanRingLog::buckets(const CanBucketsRequest& request) const
+{
+    Snapshot snap;
+    {
+        const std::lock_guard lock(mutex_);
+        snap = take_snapshot_locked(std::nullopt);
+    }
+    return run_buckets_engine(
+        snap.retention, networks_, snap.chunks.size(),
+        [&snap](std::size_t ci) -> const CanChunkHeader& { return snap.chunks[ci]->header; },
+        [&snap](std::size_t ci, std::vector<std::uint8_t>&) -> std::span<const std::uint8_t> {
+            return snap.chunks[ci]->payload;
+        },
+        request);
+}
+
+std::string CanRingLog::write_file(const std::filesystem::path& path, std::optional<CanCutoff> cutoff) const
+{
+    Snapshot snap;
+    {
+        const std::lock_guard lock(mutex_);
+        snap = take_snapshot_locked(cutoff);
+    }
+    std::error_code ec;
+    if (path.has_parent_path())
+    {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out)
+    {
+        return "cannot open CAN log file for writing";
+    }
+    return write_canlog_stream(out, networks_, snap.retention, snap.network_summaries, snap.chunks);
+}
+
+void CanRingLog::populate_timeline_preview(TimelineRecord& record, std::optional<CanCutoff> cutoff) const
+{
+    if (!record.can_enabled())
+    {
+        return;
+    }
+    Snapshot snap;
+    {
+        const std::lock_guard lock(mutex_);
+        snap = take_snapshot_locked(cutoff);
+    }
+    // Record ring-eviction & untimed drops first.
+    for (const CanNetworkSummary& ns : snap.network_summaries)
+    {
+        if (ns.dropped_frames > 0)
+        {
+            record.note_can_dropped(ns.name, ns.dropped_frames,
+                                    ns.dropped_from_ns ? std::optional<SimTime>(from_ns(*ns.dropped_from_ns))
+                                                       : std::nullopt);
+        }
+        if (ns.untimed_dropped > 0)
+        {
+            record.note_untimed_can_dropped(ns.name, ns.untimed_dropped);
+        }
+    }
+
+    // Stream retained chunks in order; if there are many more frames than TimelineLimits allows,
+    // skip whole older chunks that cannot survive the per-network/total JSON preview cap and account
+    // for them honestly via note_can_dropped().
+    const std::size_t max_keep_total = record.limits().can_frames_total;
+    const std::size_t max_keep_per_net = record.limits().can_frames_per_network;
+    // Keep at least a generous tail of chunks (2 * max_keep_total frames) so per-network fairness
+    // and close() truncation match TimelineRecord's exact policy.
+    std::size_t start_ci = 0;
+    if (max_keep_total > 0 && max_keep_per_net > 0 && snap.chunks.size() > 1)
+    {
+        // Only skip a prefix chunk if every network present in it already has >= max_keep_per_net
+        // newer frames in subsequent chunks.
+        std::vector<std::uint64_t> newer_per_net(networks_.size(), 0);
+        start_ci = snap.chunks.size();
+        for (std::size_t idx = snap.chunks.size(); idx > 0; --idx)
+        {
+            const std::size_t ci = idx - 1;
+            const auto& c = snap.chunks[ci];
+            bool needed = false;
+            for (std::size_t n = 0; n < c->net_counts.size() && n < newer_per_net.size(); ++n)
+            {
+                if (c->net_counts[n] > 0 && newer_per_net[n] < max_keep_per_net)
+                {
+                    needed = true;
+                }
+            }
+            if (needed)
+            {
+                start_ci = ci;
+            }
+            for (std::size_t n = 0; n < c->net_counts.size() && n < newer_per_net.size(); ++n)
+            {
+                newer_per_net[n] += c->net_counts[n];
+            }
+        }
+        for (std::size_t ci = 0; ci < start_ci; ++ci)
+        {
+            const auto& c = snap.chunks[ci];
+            for (std::size_t n = 0; n < c->net_counts.size() && n < networks_.size(); ++n)
+            {
+                if (c->net_counts[n] > 0)
+                {
+                    record.note_can_dropped(networks_[n], c->net_counts[n], from_ns(c->net_min_at_ns[n]));
+                }
+            }
+        }
+    }
+
+    for (std::size_t ci = start_ci; ci < snap.chunks.size(); ++ci)
+    {
+        const auto& chunk = snap.chunks[ci];
+        std::size_t off = 0;
+        for (std::uint32_t r = 0; r < chunk->header.frame_count; ++r)
+        {
+            const std::uint64_t seq = chunk->header.first_seq + r;
+            CanFrameRecord rec{};
+            std::size_t next_off = 0;
+            if (!decode_record_at(chunk->payload, off, seq, rec, next_off))
+            {
+                break;
+            }
+            off = next_off;
+            if (rec.net_idx < networks_.size())
+            {
+                record.can_frame(networks_[rec.net_idx], from_ns(rec.at_ns), rec.id, rec.extended(), rec.rtr(),
+                                 rec.fd(), rec.dlc, std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
+            }
+        }
+    }
+}
+
+// ---- CanLogFileReader --------------------------------------------------------------------------
+
+std::string CanLogFileReader::open(const std::filesystem::path& path)
+{
+    open_ = false;
+    path_.clear();
+    networks_.clear();
+    retention_ = CanRetention{};
+    network_summaries_.clear();
+    chunk_index_.clear();
+
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in)
+    {
+        return "cannot open CAN log file";
+    }
+    const std::streamoff end_pos = in.tellg();
+    if (end_pos < static_cast<std::streamoff>(kCanLogFileHeaderBytes))
+    {
+        return "CAN log file is smaller than the 64-byte header";
+    }
+    const std::uint64_t file_size = static_cast<std::uint64_t>(end_pos);
+    in.seekg(0, std::ios::beg);
+
+    std::array<std::uint8_t, kCanLogFileHeaderBytes> hdr{};
+    in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    if (!in)
+    {
+        return "failed to read CAN log header";
+    }
+    if (std::memcmp(hdr.data(), kCanLogFileMagic.data(), 8) != 0)
+    {
+        return "invalid CAN log magic";
+    }
+    const std::uint16_t format_version = get_u16_le(hdr.data() + 8);
+    if (format_version != kCanLogFormatVersion)
+    {
+        return "unsupported CAN log format version " + std::to_string(format_version);
+    }
+    const std::uint16_t header_size = get_u16_le(hdr.data() + 10);
+    const std::uint32_t file_flags = get_u32_le(hdr.data() + 12);
+    if (header_size < kCanLogFileHeaderBytes || (file_flags & kCanLogFileFlagLittleEndian) == 0)
+    {
+        return "unsupported CAN log header flags or size";
+    }
+    const std::uint64_t max_bytes = get_u64_le(hdr.data() + 16);
+    const std::uint32_t chunk_target_bytes = get_u32_le(hdr.data() + 24);
+    const std::uint32_t network_count = get_u32_le(hdr.data() + 28);
+    const std::uint64_t net_table_offset = get_u64_le(hdr.data() + 32);
+    const std::uint64_t chunks_offset = get_u64_le(hdr.data() + 40);
+    if (net_table_offset < header_size || chunks_offset < net_table_offset || chunks_offset > file_size)
+    {
+        return "invalid CAN log table offsets";
+    }
+
+    // Read Network Table.
+    const std::size_t net_table_bytes = static_cast<std::size_t>(chunks_offset - net_table_offset);
+    std::vector<std::uint8_t> net_buf(net_table_bytes);
+    in.seekg(static_cast<std::streamoff>(net_table_offset), std::ios::beg);
+    if (net_table_bytes > 0)
+    {
+        in.read(reinterpret_cast<char*>(net_buf.data()), static_cast<std::streamsize>(net_table_bytes));
+        if (!in)
+        {
+            return "failed to read CAN log network table";
+        }
+    }
+    networks_.reserve(network_count);
+    std::size_t pos = 0;
+    for (std::uint32_t i = 0; i < network_count; ++i)
+    {
+        if (pos + 2 > net_buf.size())
+        {
+            return "truncated CAN log network table";
+        }
+        const std::uint16_t name_len = get_u16_le(net_buf.data() + pos);
+        pos += 2;
+        if (pos + name_len > net_buf.size())
+        {
+            return "truncated CAN log network name";
+        }
+        networks_.emplace_back(reinterpret_cast<const char*>(net_buf.data() + pos), name_len);
+        pos += name_len;
+    }
+
+    retention_.available = true;
+    retention_.recording = false;
+    retention_.closed = true;
+    retention_.max_bytes = max_bytes;
+    retention_.chunk_target_bytes = chunk_target_bytes;
+
+    // Try fast EOF footer + chunk index path first.
+    bool footer_ok = false;
+    if (file_size >= chunks_offset + kCanLogFileFooterBytes)
+    {
+        std::array<std::uint8_t, kCanLogFileFooterBytes> footer{};
+        in.seekg(static_cast<std::streamoff>(file_size - kCanLogFileFooterBytes), std::ios::beg);
+        in.read(reinterpret_cast<char*>(footer.data()), static_cast<std::streamsize>(footer.size()));
+        if (in && std::memcmp(footer.data() + 56, kCanLogFooterMagic.data(), 8) == 0)
+        {
+            const std::uint64_t index_offset = get_u64_le(footer.data() + 0);
+            const std::uint64_t drop_table_offset = get_u64_le(footer.data() + 8);
+            const std::uint32_t chunk_count = get_u32_le(footer.data() + 16);
+            const std::uint32_t footer_flags = get_u32_le(footer.data() + 20);
+            const std::uint64_t total_frames = get_u64_le(footer.data() + 24);
+            const std::uint64_t retained_frames = get_u64_le(footer.data() + 32);
+            const std::uint64_t oldest_seq = get_u64_le(footer.data() + 40);
+            const std::uint64_t latest_seq = get_u64_le(footer.data() + 48);
+
+            const std::uint64_t index_bytes = static_cast<std::uint64_t>(chunk_count) * kCanLogChunkHeaderBytes;
+            const std::uint64_t drop_bytes = static_cast<std::uint64_t>(network_count) * kCanLogDropEntryBytes;
+            if (index_offset >= chunks_offset && index_offset + index_bytes <= drop_table_offset &&
+                drop_table_offset + drop_bytes <= file_size - kCanLogFileFooterBytes)
+            {
+                chunk_index_.resize(chunk_count);
+                if (index_bytes > 0)
+                {
+                    std::vector<std::uint8_t> idx_buf(static_cast<std::size_t>(index_bytes));
+                    in.seekg(static_cast<std::streamoff>(index_offset), std::ios::beg);
+                    in.read(reinterpret_cast<char*>(idx_buf.data()), static_cast<std::streamsize>(idx_buf.size()));
+                    if (!in)
+                    {
+                        return "failed to read CAN log chunk index";
+                    }
+                    for (std::uint32_t i = 0; i < chunk_count; ++i)
+                    {
+                        if (!decode_chunk_header(idx_buf.data() + static_cast<std::size_t>(i) * kCanLogChunkHeaderBytes,
+                                                 chunk_index_[i]))
+                        {
+                            return "corrupt CAN log chunk index entry";
+                        }
+                        if (chunk_index_[i].codec != kCanLogCodecNone)
+                        {
+                            return "unsupported CAN log chunk codec";
+                        }
+                    }
+                }
+                network_summaries_.resize(network_count);
+                std::uint64_t untimed_sum = 0;
+                if (drop_bytes > 0)
+                {
+                    std::vector<std::uint8_t> drop_buf(static_cast<std::size_t>(drop_bytes));
+                    in.seekg(static_cast<std::streamoff>(drop_table_offset), std::ios::beg);
+                    in.read(reinterpret_cast<char*>(drop_buf.data()), static_cast<std::streamsize>(drop_buf.size()));
+                    if (!in)
+                    {
+                        return "failed to read CAN log drop table";
+                    }
+                    for (std::uint32_t i = 0; i < network_count; ++i)
+                    {
+                        const std::uint8_t* p = drop_buf.data() + static_cast<std::size_t>(i) * kCanLogDropEntryBytes;
+                        CanNetworkSummary& ns = network_summaries_[i];
+                        ns.name = networks_[i];
+                        ns.total_frames = get_u64_le(p + 0);
+                        ns.dropped_frames = get_u64_le(p + 8);
+                        ns.untimed_dropped = get_u64_le(p + 16);
+                        const std::int64_t df = get_i64_le(p + 24);
+                        const std::int64_t db = get_i64_le(p + 32);
+                        if (df >= 0)
+                        {
+                            ns.dropped_from_ns = df;
+                        }
+                        if (db >= 0)
+                        {
+                            ns.dropped_before_ns = db;
+                        }
+                        untimed_sum += ns.untimed_dropped;
+                    }
+                }
+                retention_.clean_close = (footer_flags & kCanLogFooterFlagCleanClose) != 0;
+                retention_.chunk_count = chunk_count;
+                retention_.total_frames = total_frames;
+                retention_.retained_frames = retained_frames;
+                retention_.dropped_frames = total_frames >= retained_frames ? (total_frames - retained_frames) : 0;
+                retention_.untimed_dropped = untimed_sum;
+                retention_.oldest_seq = oldest_seq;
+                retention_.latest_seq = latest_seq;
+                footer_ok = true;
+            }
+        }
+    }
+
+    // Fallback: truncated/unclean-close forward chunk recovery.
+    if (!footer_ok)
+    {
+        retention_.clean_close = false;
+        network_summaries_.resize(network_count);
+        for (std::uint32_t i = 0; i < network_count; ++i)
+        {
+            network_summaries_[i].name = networks_[i];
+        }
+        std::uint64_t cursor = chunks_offset;
+        std::array<std::uint8_t, kCanLogChunkHeaderBytes> ch_buf{};
+        std::vector<std::uint8_t> payload_buf;
+        std::uint64_t retained = 0;
+        while (cursor + kCanLogChunkHeaderBytes <= file_size)
+        {
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
+            in.read(reinterpret_cast<char*>(ch_buf.data()), static_cast<std::streamsize>(ch_buf.size()));
+            if (!in)
+            {
+                break;
+            }
+            CanChunkHeader ch{};
+            if (!decode_chunk_header(ch_buf.data(), ch) || ch.codec != kCanLogCodecNone)
+            {
+                break;
+            }
+            if (cursor + kCanLogChunkHeaderBytes + ch.payload_size > file_size)
+            {
+                break;
+            }
+            payload_buf.resize(ch.payload_size);
+            if (ch.payload_size > 0)
+            {
+                in.read(reinterpret_cast<char*>(payload_buf.data()), static_cast<std::streamsize>(ch.payload_size));
+                if (!in)
+                {
+                    break;
+                }
+                if (ch.payload_crc32 != 0 && can_log_crc32(payload_buf) != ch.payload_crc32)
+                {
+                    break;
+                }
+            }
+            ch.file_offset = cursor;
+            chunk_index_.push_back(ch);
+            retained += ch.frame_count;
+            cursor = align8(cursor + kCanLogChunkHeaderBytes + ch.payload_size);
+        }
+        retention_.chunk_count = static_cast<std::uint32_t>(chunk_index_.size());
+        retention_.retained_frames = retained;
+        retention_.total_frames = retained;
+        retention_.dropped_frames = 0;
+        retention_.untimed_dropped = 0;
+        if (!chunk_index_.empty())
+        {
+            retention_.oldest_seq = chunk_index_.front().first_seq;
+            retention_.latest_seq = chunk_index_.back().last_seq();
+        }
+    }
+
+    std::uint64_t retained_bytes = 0;
+    std::optional<std::int64_t> min_t;
+    std::optional<std::int64_t> max_t;
+    for (const CanChunkHeader& ch : chunk_index_)
+    {
+        retained_bytes += kCanLogChunkHeaderBytes + ch.payload_size;
+        min_t = min_t ? std::min(*min_t, ch.min_at_ns) : ch.min_at_ns;
+        max_t = max_t ? std::max(*max_t, ch.max_at_ns) : ch.max_at_ns;
+    }
+    retention_.retained_bytes = retained_bytes;
+    retention_.oldest_at_ns = min_t;
+    retention_.latest_at_ns = max_t;
+
+    path_ = path;
+    open_ = true;
+    return {};
+}
+
+CanSummaryResult CanLogFileReader::summary() const
+{
+    CanSummaryResult out;
+    out.retention = retention_;
+    out.can_networks = network_summaries_;
+    return out;
+}
+
+CanQueryResult CanLogFileReader::query(const CanQueryRequest& request) const
+{
+    if (!open_)
+    {
+        CanQueryResult empty;
+        empty.retention.available = false;
+        return empty;
+    }
+    std::ifstream in(path_, std::ios::binary);
+    return run_query_engine(
+        retention_, networks_, chunk_index_.size(),
+        [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
+        [this, &in](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
+            const CanChunkHeader& hdr = chunk_index_[ci];
+            scratch.resize(hdr.payload_size);
+            if (hdr.payload_size == 0)
+            {
+                return {};
+            }
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(hdr.file_offset + kCanLogChunkHeaderBytes), std::ios::beg);
+            in.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(hdr.payload_size));
+            if (!in || (hdr.payload_crc32 != 0 && can_log_crc32(scratch) != hdr.payload_crc32))
+            {
+                scratch.clear();
+                return {};
+            }
+            return scratch;
+        },
+        request);
+}
+
+CanBucketsResult CanLogFileReader::buckets(const CanBucketsRequest& request) const
+{
+    if (!open_)
+    {
+        CanBucketsResult empty;
+        empty.retention.available = false;
+        return empty;
+    }
+    std::ifstream in(path_, std::ios::binary);
+    return run_buckets_engine(
+        retention_, networks_, chunk_index_.size(),
+        [this](std::size_t ci) -> const CanChunkHeader& { return chunk_index_[ci]; },
+        [this, &in](std::size_t ci, std::vector<std::uint8_t>& scratch) -> std::span<const std::uint8_t> {
+            const CanChunkHeader& hdr = chunk_index_[ci];
+            scratch.resize(hdr.payload_size);
+            if (hdr.payload_size == 0)
+            {
+                return {};
+            }
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(hdr.file_offset + kCanLogChunkHeaderBytes), std::ios::beg);
+            in.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(hdr.payload_size));
+            if (!in || (hdr.payload_crc32 != 0 && can_log_crc32(scratch) != hdr.payload_crc32))
+            {
+                scratch.clear();
+                return {};
+            }
+            return scratch;
+        },
+        request);
+}
+
+} // namespace vehicle_sil::scenario

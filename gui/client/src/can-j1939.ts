@@ -33,6 +33,13 @@ export interface J1939Decoded {
 
 const HEX_ID_PATTERN = /^(?:0[xX])?([0-9a-fA-F]+)$/;
 const MAX_EXTENDED_CAN_ID = 0x1fffffff;
+const EXTENDED_CACHE_KEY_FLAG = 0x20000000;
+
+/** Maximum number of entries kept in the memoized J1939 decode LRU cache. */
+export const J1939_DECODE_CACHE_CAPACITY = 2_048;
+
+const j1939DecodeCache = new Map<number, J1939Decoded>();
+const canIdHexCache = new Map<number, string>();
 
 /** Decodes a 29-bit extended CAN identifier into its SAE J1939 fields. */
 export function decodeJ1939Id(id: number): J1939Decoded {
@@ -61,6 +68,40 @@ export function decodeJ1939Id(id: number): J1939Decoded {
   };
 }
 
+/**
+ * Memoized 29-bit SAE J1939 decoder backed by a bounded LRU `Map` (`J1939_DECODE_CACHE_CAPACITY`).
+ * Returns a frozen `J1939Decoded` instance so callers cannot mutate cached entries.
+ */
+export function decodeJ1939Cached(id: number): J1939Decoded {
+  const key = (id >>> 0) & MAX_EXTENDED_CAN_ID;
+  const cached = j1939DecodeCache.get(key);
+  if (cached !== undefined) {
+    // Refresh recency for LRU eviction.
+    j1939DecodeCache.delete(key);
+    j1939DecodeCache.set(key, cached);
+    return cached;
+  }
+  const decoded = Object.freeze(decodeJ1939Id(key));
+  if (j1939DecodeCache.size >= J1939_DECODE_CACHE_CAPACITY) {
+    const oldestKey = j1939DecodeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      j1939DecodeCache.delete(oldestKey);
+    }
+  }
+  j1939DecodeCache.set(key, decoded);
+  return decoded;
+}
+
+/** Clears the memoized J1939 decode cache (primarily for unit tests). */
+export function clearJ1939DecodeCache(): void {
+  j1939DecodeCache.clear();
+}
+
+/** Returns the current number of entries in the memoized J1939 decode cache. */
+export function getJ1939DecodeCacheSize(): number {
+  return j1939DecodeCache.size;
+}
+
 /** Formats a CAN identifier as uppercase hex (`0x123` for 11-bit standard, `0x0CF00400` for 29-bit extended). */
 export function formatCanIdHex(id: number, extended: boolean): string {
   const mask = extended ? MAX_EXTENDED_CAN_ID : 0x7ff;
@@ -71,16 +112,46 @@ export function formatCanIdHex(id: number, extended: boolean): string {
     .padStart(extended ? 8 : 3, '0')}`;
 }
 
+/** Memoized uppercase hex CAN identifier formatter backed by a bounded LRU cache. */
+export function formatCanIdHexCached(id: number, extended: boolean): string {
+  const mask = extended ? MAX_EXTENDED_CAN_ID : 0x7ff;
+  const masked = (id >>> 0) & mask;
+  const key = extended ? masked | EXTENDED_CACHE_KEY_FLAG : masked;
+  const cached = canIdHexCache.get(key);
+  if (cached !== undefined) {
+    canIdHexCache.delete(key);
+    canIdHexCache.set(key, cached);
+    return cached;
+  }
+  const formatted = formatCanIdHex(masked, extended);
+  if (canIdHexCache.size >= J1939_DECODE_CACHE_CAPACITY) {
+    const oldestKey = canIdHexCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      canIdHexCache.delete(oldestKey);
+    }
+  }
+  canIdHexCache.set(key, formatted);
+  return formatted;
+}
+
 /** Formats a hex payload string (e.g. `"010aFF"`) as space-separated uppercase bytes (`"01 0A FF"`). */
 export function formatCanDataHex(data: string): string {
   if (typeof data !== 'string' || data.length === 0) return '';
-  const clean = data.replace(/\s+/g, '').toUpperCase();
-  if (clean.length === 0) return '';
-  const bytes: string[] = [];
-  for (let i = 0; i < clean.length; i += 2) {
-    bytes.push(clean.slice(i, i + 2));
+  let clean = data;
+  for (let i = 0; i < data.length; i++) {
+    if (data.charCodeAt(i) <= 32) {
+      clean = data.replace(/\s+/g, '');
+      break;
+    }
   }
-  return bytes.join(' ');
+  if (clean.length === 0) return '';
+  clean = clean.toUpperCase();
+  if (clean.length <= 2) return clean;
+  let out = clean.slice(0, 2);
+  for (let i = 2; i < clean.length; i += 2) {
+    out += ` ${clean.slice(i, i + 2)}`;
+  }
+  return out;
 }
 
 /**

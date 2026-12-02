@@ -211,6 +211,9 @@ std::map<std::string, Call> calls()
     m["SetSpeed"] = unary<v1::SetSpeedRequest, v1::TimeState>(&S::SetSpeed);
     m["WaitPaused"] = unary<v1::WaitPausedRequest, v1::TimeState>(&S::WaitPaused, [](v1::WaitPausedRequest& r) { r.set_timeout_ms(1000); });
     m["Stop"] = unary<v1::StopRequest, v1::TimeState>(&S::Stop);
+    m["GetCanSummary"] = unary<v1::GetCanSummaryRequest, v1::GetCanSummaryReply>(&S::GetCanSummary);
+    m["QueryCanFrames"] = unary<v1::QueryCanFramesRequest, v1::QueryCanFramesReply>(&S::QueryCanFrames);
+    m["GetCanBuckets"] = unary<v1::GetCanBucketsRequest, v1::GetCanBucketsReply>(&S::GetCanBuckets);
     m["Watch"] = [](grpc::Channel& channel, const char* token) {
         auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
         grpc::ClientContext context;

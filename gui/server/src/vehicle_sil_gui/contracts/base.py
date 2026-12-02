@@ -50,6 +50,7 @@ REQUEST_FIELDS: tuple[str, ...] = (
     "record_after_fail_ms",
     "record_events",
     "record_can",
+    "can_max_bytes",
     "strict",
     "connect",
     "time_policy",
@@ -64,6 +65,9 @@ DEFAULT_WRITES_PER_REQUEST: int = 256
 DEFAULT_WATCH_VARIABLES: int = 2000
 DEFAULT_PERIOD_MS_MIN: int = 20
 DEFAULT_PERIOD_MS_MAX: int = 60_000
+CAN_MAX_BYTES_MIN: int = 65_536
+CAN_MAX_BYTES_MAX: int = 4_294_967_296
+CAN_MAX_BYTES_DEFAULT: int = 67_108_864
 
 
 # ------------------------------------------------------------ Strict JSON helpers
@@ -234,6 +238,7 @@ CommandId = Annotated[StrictInt, Field(ge=0, le=MAX_ID)]
 StepMs = Annotated[StrictInt, Field(ge=1, le=STEP_MS_MAX)]
 AtMs = Annotated[StrictInt, Field(ge=0, le=STEP_MS_MAX)]
 RecordAfterFailMs = Annotated[StrictInt, Field(ge=RECORD_AFTER_FAIL_MS_MIN, le=RECORD_AFTER_FAIL_MS_MAX)]
+CanMaxBytes = Annotated[StrictInt, Field(ge=CAN_MAX_BYTES_MIN, le=CAN_MAX_BYTES_MAX)]
 def _list_to_tuple(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
@@ -272,6 +277,7 @@ OmitPosInt = Annotated[PosInt | None, OmitOnly]
 OmitStepMs = Annotated[StepMs | None, OmitOnly]
 OmitAtMs = Annotated[AtMs | None, OmitOnly]
 OmitRecordAfterFailMs = Annotated[RecordAfterFailMs | None, OmitOnly]
+OmitCanMaxBytes = Annotated[CanMaxBytes | None, OmitOnly]
 OmitSpeedValue = Annotated[SpeedValue | None, OmitOnly]
 OmitAfterScenario = Annotated[AfterScenario | None, OmitOnly]
 OmitBool = Annotated[StrictBool, OmitOnly]

@@ -8,8 +8,10 @@
 #include "vehicle_sil/core/controller_snapshot.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -59,6 +61,149 @@ public:
 /// The time gate of `controller` (SimulationControllerOptions::time_control must be set).
 /// The controller must outlive the result.
 [[nodiscard]] std::unique_ptr<TimeControl> time_control_of(SimulationController& controller);
+
+// ---- live CAN ring buffer query interface (decoupled from vehicle_sil::scenario/runner) ---------
+
+enum class CanDaKind
+{
+    Specific,
+    Global,
+    None,
+};
+
+enum class CanScanDirection
+{
+    Forward,
+    Backward,
+};
+
+struct CanFilter
+{
+    std::vector<std::string> can_networks{};
+    std::vector<std::uint32_t> can_ids{};
+    std::optional<bool> extended{};
+    std::optional<bool> rtr{};
+    std::optional<bool> fd{};
+    std::vector<std::uint32_t> pgns{};
+    std::vector<std::uint8_t> sas{};
+    std::vector<std::uint8_t> das{};
+    std::optional<CanDaKind> da_kind{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+};
+
+struct CanRetention
+{
+    bool available = false;
+    bool recording = false;
+    bool closed = false;
+    bool clean_close = true;
+    std::uint64_t max_bytes = 0;
+    std::uint64_t retained_bytes = 0;
+    std::uint32_t chunk_count = 0;
+    std::uint32_t chunk_target_bytes = 0;
+    std::uint64_t total_frames = 0;
+    std::uint64_t retained_frames = 0;
+    std::uint64_t dropped_frames = 0;
+    std::uint64_t untimed_dropped = 0;
+    std::uint64_t oldest_seq = 0;
+    std::uint64_t latest_seq = 0;
+    std::optional<std::int64_t> oldest_at_ns{};
+    std::optional<std::int64_t> latest_at_ns{};
+};
+
+struct CanNetworkSummary
+{
+    std::string name{};
+    std::uint64_t total_frames = 0;
+    std::uint64_t dropped_frames = 0;
+    std::uint64_t untimed_dropped = 0;
+    std::optional<std::int64_t> dropped_from_ns{};
+    std::optional<std::int64_t> dropped_before_ns{};
+};
+
+struct CanSummaryResult
+{
+    CanRetention retention{};
+    std::vector<CanNetworkSummary> can_networks{};
+};
+
+struct CanFrameRecord
+{
+    std::uint64_t seq = 0;
+    std::int64_t at_ns = 0;
+    std::uint16_t net_idx = 0;
+    std::uint32_t id = 0;
+    std::uint8_t flags = 0;
+    std::uint8_t dlc = 0;
+    std::uint8_t data_len = 0;
+    std::array<std::uint8_t, 64> data{};
+};
+
+struct CanQueryRequest
+{
+    CanFilter filter{};
+    CanScanDirection direction = CanScanDirection::Forward;
+    std::optional<std::uint64_t> after_seq{};
+    std::optional<std::uint64_t> before_seq{};
+    std::uint32_t limit = 500;
+    std::uint32_t scan_limit_chunks = 64;
+};
+
+struct CanQueryResult
+{
+    CanRetention retention{};
+    std::vector<std::string> can_networks{};
+    std::vector<CanFrameRecord> items{};
+    bool has_more = false;
+    bool scan_limited = false;
+    std::optional<std::uint64_t> cursor_seq{};
+    std::uint32_t scanned_chunks = 0;
+    std::uint32_t skipped_chunks = 0;
+    std::uint32_t total_chunks_in_range = 0;
+    bool requested_evicted = false;
+};
+
+struct CanBucketsRequest
+{
+    CanFilter filter{};
+    std::optional<std::int64_t> from_ns{};
+    std::optional<std::int64_t> to_ns{};
+    std::uint32_t bucket_count = 120;
+    std::uint32_t scan_limit_chunks = 256;
+    std::optional<std::uint64_t> after_seq{};
+    bool exact = false;
+};
+
+struct CanBucket
+{
+    std::int64_t from_ns = 0;
+    std::int64_t to_ns = 0;
+    std::uint64_t count = 0;
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+};
+
+struct CanBucketsResult
+{
+    CanRetention retention{};
+    std::vector<CanBucket> buckets{};
+    bool approximate = false;
+    bool complete = true;
+    std::optional<std::uint64_t> cursor_seq{};
+    std::uint32_t scanned_chunks = 0;
+    std::uint32_t skipped_chunks = 0;
+};
+
+/// Read-only, thread-safe, non-blocking live CAN query backend served by ControlService.
+class CanQuerySource
+{
+public:
+    virtual ~CanQuerySource() = default;
+    [[nodiscard]] virtual CanSummaryResult summary() const = 0;
+    [[nodiscard]] virtual CanQueryResult query(const CanQueryRequest& request) const = 0;
+    [[nodiscard]] virtual CanBucketsResult buckets(const CanBucketsRequest& request) const = 0;
+};
 
 /// What a client may do. Each role includes the ones before it.
 enum class Role
@@ -174,6 +319,8 @@ struct ServerOptions
     /// The time operations; nullptr: GetTime reports available = false and the others fail.
     /// Must outlive the server, or until shutdown() returns.
     TimeControl* time = nullptr;
+    /// Optional read-only live CAN query source (--record-can); null: CAN RPCs report available = false.
+    std::shared_ptr<CanQuerySource> can_query{};
     /// Capacity of a Watch whose request leaves it 0, and the largest a request may ask for.
     std::size_t default_watch_capacity = 1024;
     std::size_t max_watch_capacity = 65536;

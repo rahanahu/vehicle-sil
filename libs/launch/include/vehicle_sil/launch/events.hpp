@@ -39,7 +39,7 @@ inline constexpr int kEventsFormat = 4;
 inline constexpr int kVersionFormat = 1;
 /// What this launcher can do, by name, for a reader that asks "is it there" instead of comparing
 /// versions (`version --json`'s "features"). Names are only added.
-inline constexpr std::array<std::string_view, 44> kFeatures{"events",
+inline constexpr std::array<std::string_view, 45> kFeatures{"events",
                                                             "stdin-commands",
                                                             "check-variables",
                                                             "speed",
@@ -82,7 +82,8 @@ inline constexpr std::array<std::string_view, 44> kFeatures{"events",
                                                             "record-events",
                                                             "record-can",
                                                             "dynamic-scenarios",
-                                                            "can-live"};
+                                                            "can-live",
+                                                            "can-ring-log"};
 
 /// `version`: "vehicle_sil_launch <version>\n".
 [[nodiscard]] std::string format_version_text();
@@ -293,6 +294,8 @@ public:
     /// "can_status": live CAN capture lifecycle ("recording", "no_can_networks", "ended") and the
     /// tapped CAN network names indexed by CapturedCanFrame::net_idx.
     void can_status(std::string_view state, const std::vector<std::string>& networks) override;
+    void can_status_with_budget(std::string_view state, const std::vector<std::string>& networks,
+                                std::optional<std::uint64_t> max_bytes) override;
     /// "can_batch": virtual-timestamped CAN frames observed on `networks` (droppable on slow
     /// readers up to max_can_batches / max_can_bytes, coalescing excess into "can_dropped").
     void can_batch(const std::vector<std::string>& networks,

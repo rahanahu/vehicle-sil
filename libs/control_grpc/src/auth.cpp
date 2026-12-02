@@ -106,6 +106,9 @@ const std::vector<RpcRule>& rpc_rules()
         {kControlService, "SetSpeed", Role::Operator, Effect::Time, true, "set the speed"},
         {kControlService, "WaitPaused", Role::Viewer, Effect::Read, false, "wait for a pause"},
         {kControlService, "Stop", Role::Admin, Effect::End, true, "stop"},
+        {kControlService, "GetCanSummary", Role::Viewer, Effect::Read, false, "read CAN summary"},
+        {kControlService, "QueryCanFrames", Role::Viewer, Effect::Read, false, "query CAN frames"},
+        {kControlService, "GetCanBuckets", Role::Viewer, Effect::Read, false, "read CAN buckets"},
     };
     return rules;
 }

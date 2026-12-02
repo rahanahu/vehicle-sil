@@ -414,7 +414,7 @@ def test_input_compatibility_preserved() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 17
+    assert len(specs) == 20
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -487,7 +487,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 "watch_period_ms_max": 60000, "writes_per_request": 256, "write_at_ms_max": 1000000000000,
                 "write_timeout_s": 5.0,
                 "can": {
-                    "max_frames": 20000, "max_frames_per_network": 10000, "max_bytes": 8388608,
+                    "max_frames": 4000, "max_frames_per_network": 4000, "max_bytes": 2097152,
                     "ws_batch_frames": 512, "ws_period_ms_min": 50, "ws_period_ms_default": 100,
                     "ws_period_ms_max": 5000,
                 },
@@ -516,6 +516,117 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("GET", "/api/dashboard"): {"file": "simulation.yaml", "path": "simulation.dashboard.yaml", "found": False, "errors": [], "dashboard": None},
         ("GET", "/api/scenarios"): {"file": "simulation.yaml", "directory": "scenarios", "found": True, "scenarios": [], "truncated": False},
         ("GET", "/api/recording"): {"recording": None},
+        ("GET", "/api/runs/{run_id}/can/summary"): {
+            "format": 1,
+            "retention": {
+                "available": True,
+                "recording": False,
+                "closed": True,
+                "clean_close": True,
+                "max_bytes": 67108864,
+                "retained_bytes": 1024,
+                "chunk_count": 1,
+                "total_frames": 10,
+                "retained_frames": 10,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 10,
+                "oldest_at_ns": 0,
+                "latest_at_ns": 100_000_000,
+                "oldest_ms": 0.0,
+                "latest_ms": 100.0,
+            },
+            "networks": [
+                {
+                    "name": "CAN_A",
+                    "total_frames": 10,
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "dropped_from_ns": None,
+                    "dropped_before_ns": None,
+                    "dropped_from_ms": None,
+                    "dropped_before_ms": None,
+                },
+            ],
+        },
+        ("GET", "/api/runs/{run_id}/can/frames"): {
+            "retention": {
+                "available": True,
+                "recording": False,
+                "closed": True,
+                "clean_close": True,
+                "max_bytes": 67108864,
+                "retained_bytes": 1024,
+                "chunk_count": 1,
+                "total_frames": 1,
+                "retained_frames": 1,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 1,
+                "oldest_at_ns": 10_000_000,
+                "latest_at_ns": 10_000_000,
+                "oldest_ms": 10.0,
+                "latest_ms": 10.0,
+            },
+            "networks": ["CAN_A"],
+            "items": [
+                {
+                    "seq": 1,
+                    "at_ns": 10_000_000,
+                    "at_ms": 10.0,
+                    "network": "CAN_A",
+                    "id": 0x123,
+                    "id_hex": "0x123",
+                    "extended": False,
+                    "dlc": 2,
+                    "data": "ABCD",
+                    "rtr": False,
+                    "fd": False,
+                    "j1939": None,
+                },
+            ],
+            "has_more": False,
+            "scan_limited": False,
+            "cursor_seq": None,
+            "scanned_chunks": 1,
+            "skipped_chunks": 0,
+            "total_chunks_in_range": 1,
+            "requested_evicted": False,
+        },
+        ("GET", "/api/runs/{run_id}/can/buckets"): {
+            "retention": {
+                "available": True,
+                "recording": False,
+                "closed": True,
+                "clean_close": True,
+                "max_bytes": 67108864,
+                "retained_bytes": 1024,
+                "chunk_count": 1,
+                "total_frames": 10,
+                "retained_frames": 10,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 10,
+                "oldest_at_ns": 0,
+                "latest_at_ns": 100_000_000,
+                "oldest_ms": 0.0,
+                "latest_ms": 100.0,
+            },
+            "from_ns": 0,
+            "to_ns": 100_000_000,
+            "from_ms": 0.0,
+            "to_ms": 100.0,
+            "buckets": [
+                {"from_ns": 0, "to_ns": 50_000_000, "from_ms": 0.0, "to_ms": 50.0, "count": 5, "first_seq": 1, "last_seq": 5},
+                {"from_ns": 50_000_000, "to_ns": 100_000_000, "from_ms": 50.0, "to_ms": 100.0, "count": 5, "first_seq": 6, "last_seq": 10},
+            ],
+            "approximate": False,
+            "complete": True,
+            "cursor_seq": None,
+        },
     }
     assert set(http_responses) == set(http_resp_models)
     for route, payload in http_responses.items():
@@ -1032,3 +1143,78 @@ def test_gui_server_constants_match_schemas_and_shared_manifest() -> None:
         exit_codes["setup_failed"],
         exit_codes["usage"],
     }
+
+
+def test_can_long_recording_contracts() -> None:
+    # RunRequest.can_max_bytes bounds & type validation
+    req_default = C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True})
+    assert req_default.can_max_bytes is None
+    for good in (C.CAN_MAX_BYTES_MIN, C.CAN_MAX_BYTES_DEFAULT, C.CAN_MAX_BYTES_MAX):
+        req = C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True, "can_max_bytes": good})
+        assert req.can_max_bytes == good
+    for bad in (None, True, False, 0, C.CAN_MAX_BYTES_MIN - 1, C.CAN_MAX_BYTES_MAX + 1, 65536.5, "65536"):
+        with pytest.raises(ValidationError):
+            C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True, "can_max_bytes": bad})
+
+    # SessionIntentSummary accepts can_max_bytes
+    intent = C.SessionIntentSummary.model_validate({"record_can": True, "can_max_bytes": 131_072})
+    assert intent.can_max_bytes == 131_072
+
+    # CanStatusEvent optional max_bytes
+    st_plain = C.CanStatusEvent.model_validate({
+        "event": "can_status", "seq": 1, "t_ms": 1, "state": "recording", "networks": ["CAN_A"],
+    })
+    assert st_plain.max_bytes is None
+    st_cap = C.CanStatusEvent.model_validate({
+        "event": "can_status", "seq": 2, "t_ms": 2, "state": "recording", "networks": ["CAN_A"], "max_bytes": 67_108_864,
+    })
+    assert st_cap.max_bytes == 67_108_864
+
+    # CanBatchEvent optional seqs (matching length accepted; mismatched length rejected)
+    batch_ok = C.CanBatchEvent.model_validate({
+        "event": "can_batch", "seq": 3, "t_ms": 3, "networks": ["CAN_A"],
+        "frames": [[1.0, 0, 0x100, 0, 2, "AABB"], [2.0, 0, 0x101, 0, 1, "CC"]],
+        "seqs": [101, 102],
+    })
+    assert batch_ok.seqs == [101, 102]
+    with pytest.raises(ValidationError):
+        C.CanBatchEvent.model_validate({
+            "event": "can_batch", "seq": 4, "t_ms": 4, "networks": ["CAN_A"],
+            "frames": [[1.0, 0, 0x100, 0, 2, "AABB"]],
+            "seqs": [101, 102],
+        })
+    with pytest.raises(ValidationError):
+        C.CanBatchEvent.model_validate({
+            "event": "can_batch", "seq": 5, "t_ms": 5, "networks": ["CAN_A"],
+            "frames": [[1.0, 0, 0x100, 0, 2, "AABB"]],
+            "seqs": [0],
+        })
+
+    # Query response with J1939 decoded object and CAN FD frame
+    retention = {
+        "available": True, "recording": True, "closed": False, "clean_close": False,
+        "max_bytes": 67_108_864, "retained_bytes": 4096, "chunk_count": 2,
+        "total_frames": 900, "retained_frames": 801, "dropped_frames": 99, "untimed_dropped": 0,
+        "oldest_seq": 100, "latest_seq": 900,
+        "oldest_at_ns": 1_000_000, "latest_at_ns": 90_000_000, "oldest_ms": 1.0, "latest_ms": 90.0,
+    }
+    q = C.CanFramesQueryResponse.model_validate({
+        "retention": retention,
+        "networks": ["J1939_CAN"],
+        "items": [{
+            "seq": 500, "at_ns": 12_500_000, "at_ms": 12.5, "network": "J1939_CAN",
+            "id": 0x0CF00400, "id_hex": "0x0CF00400", "extended": True,
+            "dlc": 12, "data": "00" * 12, "rtr": False, "fd": True,
+            "j1939": {
+                "priority": 3, "pgn": 0xF004, "pgn_hex": "0xF004",
+                "sa": 0x00, "sa_hex": "0x00", "da": None, "da_hex": None,
+                "da_kind": "none", "pdu1": False,
+            },
+        }],
+        "has_more": True, "scan_limited": True, "cursor_seq": 500,
+        "scanned_chunks": 1, "skipped_chunks": 1, "total_chunks_in_range": 2,
+        "requested_evicted": True,
+    })
+    assert q.items[0].j1939 is not None and q.items[0].j1939.pgn == 0xF004
+    assert q.scan_limited is True and q.requested_evicted is True
+

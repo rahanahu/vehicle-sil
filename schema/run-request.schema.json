@@ -132,6 +132,13 @@
       "type": "boolean",
       "description": "true: record virtual-timestamped CAN frames via passive SIL Kit CAN observers into the timeline (--record-can). Grounded virtual timestamps apply to time-synchronized virtual-time participants; frames arriving with timestamp < 0 (such as before SimulationController's first step) are dropped and counted instead of fabricating a timestamp. Once virtual time is running (t >= 0), SIL Kit's synchronized receiver stamps frames from unsynchronized/real-time senders (e.g. external bridges in mixed runs) with the controller's current virtual step time before the handler runs. false is as if the key was not written; on the command line, --record-can=false overrides true."
     },
+    "can_max_bytes": {
+      "type": "integer",
+      "minimum": 65536,
+      "maximum": 4294967296,
+      "default": 67108864,
+      "description": "Byte budget for the C++ binary CAN ring buffer and offline .canlog sidecar file (--can-max-bytes; default 64 MiB). Requires record_can: true."
+    },
     "allow_scenarios": {
       "type": "boolean",
       "description": "true: prepare the run to execute dynamic scenarios on demand via run_scenario commands while the simulation runs (--allow-scenarios; enables --sample-every-step on supporting participants and requires --stdin-commands or serve; cannot be combined with scenario, case, after_scenario \"pause\", or record_after_fail_ms). false is as if the key was not written; on the command line, --allow-scenarios=false overrides true."

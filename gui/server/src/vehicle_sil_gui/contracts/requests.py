@@ -18,6 +18,7 @@ from .base import (
     OmitAfterScenario,
     OmitAtMs,
     OmitBool,
+    OmitCanMaxBytes,
     OmitCommandId,
     OmitNonEmptyStr,
     OmitNonEmptyUtf8Str,
@@ -171,6 +172,7 @@ class RunRequest(PrepareRequest):
     record_after_fail_ms: OmitRecordAfterFailMs = None
     record_events: OmitOptionalBool = None
     record_can: OmitOptionalBool = None
+    can_max_bytes: OmitCanMaxBytes = None
     params: Annotated[dict[StrictStr, ParamScalar] | None, OmitOnly] = None
     strict: OmitBool = False
     connect: Annotated[dict[NonEmptyStr, StrictStr] | None, OmitOnly] = None

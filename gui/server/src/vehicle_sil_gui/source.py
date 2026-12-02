@@ -151,3 +151,13 @@ class Source(Protocol):
 
     async def close(self) -> None:
         """Ends everything of the source; nothing is told after it returns. Safe to call twice."""
+
+
+class CanQueryCapableSource(Protocol):
+    """Optional live CAN ring-buffer query methods exposed by `control.GrpcSource` when supported."""
+
+    async def can_summary(self, *, timeout_s: float = 5.0) -> dict | None: ...
+
+    async def query_can_frames(self, *, timeout_s: float = 5.0, **kwargs) -> dict | None: ...
+
+    async def can_buckets(self, *, timeout_s: float = 5.0, **kwargs) -> dict | None: ...

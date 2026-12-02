@@ -12,6 +12,12 @@ import { DEFAULT_TIMEOUT_MS, HttpRequest, HttpTransport, fetchTransport } from '
 import {
   AppInfo,
   AuthMessage,
+  CanBucketsQueryParams,
+  CanBucketsResponse,
+  CanFramesQueryParams,
+  CanFramesQueryResponse,
+  CanRequestOptions,
+  CanRunSummaryResponse,
   CheckRequest,
   CheckTextRequest,
   ConfigText,
@@ -27,7 +33,13 @@ import {
   SaveConfigRequest,
   SavedConfig,
   ScenarioList,
+  buildCanBucketsQueryPath,
+  buildCanFramesQueryPath,
+  buildCanSummaryPath,
   readAppInfo,
+  readCanBuckets,
+  readCanFramesQuery,
+  readCanRunSummary,
   readCheckResponse,
   readConfigList,
   readConfigText,
@@ -71,9 +83,9 @@ export const DEFAULT_LIMITS: AppInfo['limits'] = {
   writes_per_request: 256,
   write_at_ms_max: 1e12,
   can: {
-    max_frames: 20_000,
-    max_frames_per_network: 10_000,
-    max_bytes: 8 * 1024 * 1024,
+    max_frames: 4_000,
+    max_frames_per_network: 4_000,
+    max_bytes: 2 * 1024 * 1024,
     ws_batch_frames: 512,
     ws_period_ms_min: 50,
     ws_period_ms_default: 100,
@@ -213,6 +225,20 @@ export interface GuiClient {
    * YAML (null if there has been no run yet). Not written to a file.
    */
   recording(): Promise<Recording | null>;
+  /** `GET api/runs/{run_id}/can/summary`: retention stats and per-network drop summary for a run's CAN log. */
+  getCanSummary(runId: string, options?: CanRequestOptions): Promise<CanRunSummaryResponse>;
+  /** `GET api/runs/{run_id}/can/frames`: cursor-paged, server-filtered CAN frames for live or finished runs. */
+  queryCanFrames(
+    runId: string,
+    params?: CanFramesQueryParams,
+    options?: CanRequestOptions,
+  ): Promise<CanFramesQueryResponse>;
+  /** `GET api/runs/{run_id}/can/buckets`: time-bucketed CAN frame density overview for navigation. */
+  getCanBuckets(
+    runId: string,
+    params?: CanBucketsQueryParams,
+    options?: CanRequestOptions,
+  ): Promise<CanBucketsResponse>;
 }
 
 /**
@@ -587,6 +613,36 @@ export function buildClient(options: ClientOptions): ClientParts {
         readScenarioList,
       ),
     recording: () => call({ method: 'GET', path: 'api/recording' }, readRecording),
+    getCanSummary: (runId, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanSummaryPath(runId),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanRunSummary,
+      ),
+    queryCanFrames: (runId, params, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanFramesQueryPath(runId, params),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanFramesQuery,
+      ),
+    getCanBuckets: (runId, params, reqOptions) =>
+      call(
+        {
+          method: 'GET',
+          path: buildCanBucketsQueryPath(runId, params),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        },
+        readCanBuckets,
+      ),
     check: (body) =>
       call(
         {
