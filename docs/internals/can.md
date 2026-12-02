@@ -16,7 +16,7 @@ This page specifies the CAN port, host, drivers, virtual bus, SIL Kit port, bus 
 | [Observing raw frames (`TapPort`)](#observing-raw-frames-tapport) | What is reported and in what order, listener constraints |
 | [SIL Kit port (`SilKitCanPort`)](#sil-kit-port-silkitcanport) | Start and close, times, transmit acknowledgements, options |
 | [Bus timing (`CanBusModel`)](#bus-timing-canbusmodel) | Transmission time, arbitration, what is not simulated |
-| [Simple CAN Network Simulator](#simple-can-network-simulator-vehicle_silcan_netsim-vehicle_sil_can_bus_simulator) | Timing and determinism, bit rate, controller modes, configuration, known limitations |
+| [Simple CAN Network Simulator](#simple-can-network-simulator-vehicle_silcan_netsim-vehicle_sil_can_bus_simulator) | Timing and determinism, bit rate, controller modes, selective fault injection, configuration, known limitations |
 | [Source compatibility and ABI](#source-compatibility-and-abi) | Additive source compatibility and binary layout / vtable changes |
 
 `vehicle_sil::can` and `vehicle_sil::can_silkit` are the foundation of the J1939 stack (`vehicle_sil::j1939`). They handle 11-bit and 29-bit CAN frames and can carry protocols other than J1939. The API is not stable yet.
@@ -599,11 +599,40 @@ A controller that never reports a mode is treated as started because the simulat
 
 #### Warning for dropped frames
 
-The simulator warns only once per controller (it does not warn again, even if the controller is restarted and stopped again). The warning gives the frame ID, the controller number and the mode the controller reported (stopped, asleep, reset). The number is the one SIL Kit gave that controller. It counts from 1 across all networks, in the order the simulator discovered the controllers (the Network Simulator API does not give the names of participants or controllers).
+The simulator warns only once per controller (it does not warn again, even if the controller is restarted and stopped again). The warning gives the frame ID, the controller number and the mode the controller reported (stopped, asleep, reset). The number is the one SIL Kit gave that controller. It counts from 1 across all networks, in the order the simulator discovered the controllers (Patch 0008 resolves `(participantName, controllerName, networkName)` via `INetworkSimulator::GetControllerMetadata` when available, while this warning prints the descriptor number).
 
 #### `Reset()`
 
 `Reset()` cancels pending send requests. The controller's frames whose transmission has not started are dropped without going on the bus and counted (`rejected`), and each gets a `Canceled` transmit acknowledgement. The cancellation takes effect from the first step that starts after the simulator receives `Reset()` (frames whose transmission was resolved in an earlier step are delivered). The simulator's step at the same time as `Reset()` can run before or after the simulator receives `Reset()`, so a frame that would have started in that step can get either `Transmitted` or `Canceled`. After `Reset()`, the controller cannot send until it calls `Start()`.
+
+### Selective communication fault injection (`CanFaultRule`, `--fault`)
+
+`CanBusSimulatorOptions::faults` (and `--fault` on `vehicle_sil_can_bus_simulator`) selectively suppresses CAN frame delivery on simulated networks over half-open wire-time intervals `[from, until)`.
+
+| Item | Contract |
+|---|---|
+| `CanFaultRule` fields | `network` (non-empty simulated CAN network), `participant` (non-empty SIL Kit participant name), `controller` (optional; empty matches all controllers of `participant` on `network`), `direction` (`CanFaultDirection::Tx`, `Rx`, or `Both`), `from` (`>= SimTime{}`), `until` (`> from`), `preserve_tap` (default `true`) |
+| CLI `--fault` | Repeatable `--fault <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>` (integers `from_ms >= 0`, `until_ms > from_ms`) |
+| Level 0 cutoff (not Bus Off) | Suppresses delivery while keeping SIL Kit virtual-time synchronization and controller modes intact. Emits no `BusStateChanged` and never puts controllers into Bus Off; recovery at `until` does not trigger J1939 `announce_again()`. |
+| Tap preservation (`preserve_tap = true`) | Passive `vehicle_sil_can_tap_*` observers are excluded from matching unless `controller` explicitly names that tap controller. Note the placement asymmetry: under a `Tx` or `Both` cut on the sender, frames are canceled before transmission so a tap sees nothing from that sender in `[from, until)`; under an `Rx`-only cut on a receiver, the sender still transmits onto the bus so a passive tap continues to observe those frames. |
+
+- **Boundary and ordering contract (physical wire-cut)**:
+  - `CanBusSimulator::step(now, step)` splits `[now, now + step)` at any `Tx`/`Both` rule boundaries (`from`, `until`) falling strictly inside `(now, now + step)`. Overlapping rules combine as a boolean union.
+  - At each sub-segment start `segStart` (starting at `now` before draining `inbox_` for `now`), queued frames in `CanBusModel` for controllers whose `Tx`/`Both` cut is active at `segStart` are cleared and refused with `CanTransmitStatus::Canceled` (`userContext` echoed).
+  - Requests drained at `now` while `Tx`/`Both` is active at `now` are refused immediately with `CanTransmitStatus::Canceled` (`userContext` echoed).
+  - Any transmission straddling a `Tx`/`Both` boundary (`tx.start < T1 <= tx.end`, where `T1` is the earliest active rule start intersecting `[tx.start, tx.end]`) is destroyed before completion and refused with `CanTransmitStatus::Canceled` (`fault_tx_canceled`), delivering nothing to receivers and echoing `userContext` to the sender.
+  - Cancel timestamps are clamped to `max(cut_time, last_tx_end[sender])` so per-sender `TransmitEvent` timestamps stay monotonic with zero FIFO inversion (`Completed < T1 <= Canceled`).
+  - For `Rx`/`Both` cuts, suppression applies whenever a frame's wire interval `[tx.start, tx.end]` overlaps an active `[T1, T2)` rule (`tx.start < T2 && T1 <= tx.end`): matching receivers do not receive the frame (`fault_rx_suppressed` per suppressed receiver).
+  - TX and RX boundary symmetry holds **per frame** (`[tx.start, tx.end]` vs `[T1, T2)`, including straddling frames at both `T1` and `T2`). Under a pre-`T2` multi-frame burst (sender queue backlog), however, a `Tx` cut clears and cancels the sender's queued frames before `T2`, whereas under an `Rx`-only cut an unfaulted sender's queue continues draining and later frames with `tx.start >= T2` can still be delivered after `T2`.
+- **Causal delay, alignment, and untagged participants**:
+  - `step(now, step)` drains requests with send time `< now`, so a new send from step `T` enters the simulator at `now = T + step_sim` (`1 × step_sim` causal delay; queued or straddling frames from earlier steps are canceled at `T1`).
+  - Rules are expected to align `from` and `until` to multiples of `step_sim` with `until - from >= step_sim`. Unaligned rules emit a `LogLevel::Warning` once per step size.
+  - Untagged requests (from standard participants without `vehicle-sil`'s `0xA6` send-time marker) are stamped with `last_step_ns_` in `on_request()`, so near a `[from, until)` boundary which simulator step drains them depends on arrival timing relative to `step()`.
+- **Validation, diagnostics, and statistics**:
+  - `CanBusSimulator::validate_fault_rules(networks, faults)` (called by the constructor and `vehicle_sil_can_bus_simulator` before connecting) throws `std::invalid_argument` on empty `network`/`participant`, unknown `network`, invalid `direction`, `from < SimTime{}`, or `until <= from`.
+  - If a controller's metadata cannot be resolved, a warning is emitted and participant/controller fault rules cannot match it.
+  - A rule matching 0 discovered controllers emits a `LogLevel::Warning` once at `now >= until` or when `report_unmatched_faults()` is called (including at shutdown in `vehicle_sil_can_bus_simulator`).
+  - `CanBusSimulatorStatistics` exposes `fault_tx_canceled` and `fault_rx_suppressed` (also logged at shutdown); `CanBusSimulator::controllers(network)` returns the discovered `CanSimulatedControllerInfo` records.
 
 ### Configuration file and command line
 
@@ -637,7 +666,7 @@ vehicle_sil_can_bus_simulator [--name <participant>] [--connect-uri <uri>] [--lo
 - Relative paths inside the `-c` file are resolved from the current directory at run time.
 - For keys that the `-c` configuration does not set, the vehicle-sil defaults are added (the listen address, TCP on Windows, `Experimental.TimeSynchronization.DynamicSimulationStep: false`).
 - If `ParticipantName` differs from `--name`, `Middleware.RegistryUri` differs from `--connect-uri`, or `DynamicSimulationStep` is `true`, the simulator fails with a setup failure (exit code 3) before it connects, and says how to fix it (see "SIL Kit configuration defaults" in [core.md](core.md#sil-kit-configuration-defaults)).
-- Settings specific to this executable (`--default-bitrate`, `--transmit-queue`, `--start-timeout-ms`) go on the command line, not in the configuration file, so that Vector's simulator can read the same file.
+- Settings specific to this executable (`--default-bitrate`, `--transmit-queue`, `--start-timeout-ms`, `--fault`) go on the command line, not in the configuration file, so that Vector's simulator can read the same file. Malformed `--fault` syntax (or `until_ms <= from_ms`) fails with a usage error (exit code 4); an unknown network fails with a setup failure (exit code 3).
 
 #### Exit codes
 
@@ -669,7 +698,7 @@ The simulator is designed so that swapping the executable is all it takes. Both 
 ## Source compatibility and ABI
 
 - **Source-compatible additions**: The 1-argument `Port::send(frame)` and `RawChannel::send(frame)` overloads remain alongside the 2-argument token overloads, custom `Port` subclasses that override only 1-argument `send()` continue to compile with `TransmitCapabilities::None`, and new fields on `PortEvent`, `TapRecord`, `*Options`, and `*Statistics` are appended at the end with default member initializers so existing aggregate initializers remain valid.
-- **ABI impact**: Adding virtual functions to `can::Port` (`transmit_capabilities()`, 2-arg `send()`) and `can::Steppable` (`bind_port()`) changes vtable layouts, and adding fields to `PortEvent`, `TapRecord`, `RawChannelOptions`, `RawChannelStatistics`, `SilKitCanPortStatistics`, `VirtualCanBus::Endpoint`, `RawChannel`, and `SilKitCanPort` changes struct and class layouts. Recompile all consumers against the updated headers.
+- **ABI impact**: Adding virtual functions to `can::Port` (`transmit_capabilities()`, 2-arg `send()`) and `can::Steppable` (`bind_port()`) changes vtable layouts, and adding fields to `PortEvent`, `TapRecord`, `RawChannelOptions`, `RawChannelStatistics`, `SilKitCanPortStatistics`, `CanBusSimulatorOptions`, `CanBusSimulatorStatistics`, `VirtualCanBus::Endpoint`, `RawChannel`, and `SilKitCanPort` changes struct and class layouts. Recompile all consumers against the updated headers.
 
 ## See also
 

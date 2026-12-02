@@ -856,3 +856,33 @@ TEST_CASE(virtual_bus_duplicate_correlates_only_first_copy_and_per_endpoint_capa
     CHECK_EQ(pa.outstanding(), 0u);
     CHECK(pa.send({at(2ms), ext(0x200)}, 99) == SendResult::Accepted);
 }
+
+TEST_CASE(bus_model_truncate_bus_free_releases_wire_early_when_straddling_frame_is_cut)
+{
+    CanBusModel model({.bitrate = 10'000, .queue_capacity = 8});
+    const auto faulty = model.add_sender();
+    const auto healthy = model.add_sender();
+    CHECK(model.submit(faulty, ext(0x18FF1000u, 8), at(98ms), 1));
+    CHECK(model.submit(healthy, std11(0x001, 0), at(100ms), 2));
+
+    std::vector<CanBusModel::Transmission> firstSeg;
+    CHECK_EQ(model.run(at(99ms), at(100ms), [&](const CanBusModel::Transmission& tx) { firstSeg.push_back(tx); }), 1u);
+    CHECK_EQ(firstSeg.size(), 1u);
+    CHECK(firstSeg[0].start == at(99ms));
+    CHECK(firstSeg[0].end == at(112100us)); // 131 bits at 10 kbit/s = 13.1 ms
+    CHECK(model.bus_free() == at(112100us));
+
+    CHECK(vehicle_sil::unit::throws<std::invalid_argument>([&] { model.truncate_bus_free(at(-1ms)); }));
+    model.truncate_bus_free(at(200ms)); // >= bus_free(): no-op
+    CHECK(model.bus_free() == at(112100us));
+
+    model.truncate_bus_free(at(100ms));
+    CHECK(model.bus_free() == at(100ms));
+
+    std::vector<CanBusModel::Transmission> secondSeg;
+    CHECK_EQ(model.run(at(100ms), at(101ms), [&](const CanBusModel::Transmission& tx) { secondSeg.push_back(tx); }), 1u);
+    CHECK_EQ(secondSeg.size(), 1u);
+    CHECK_EQ(secondSeg[0].sender, healthy);
+    CHECK(secondSeg[0].start == at(100ms));
+    CHECK(secondSeg[0].end == at(104700us)); // 47 bits at 10 kbit/s = 4.7 ms -> completes at 104.7 ms
+}

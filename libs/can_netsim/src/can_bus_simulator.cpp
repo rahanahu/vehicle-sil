@@ -62,6 +62,50 @@ const char* describe(sk::CanControllerState state)
     }
 }
 
+const char* describe_direction(CanFaultDirection dir) noexcept
+{
+    switch (dir)
+    {
+    case CanFaultDirection::Tx:
+        return "tx";
+    case CanFaultDirection::Rx:
+        return "rx";
+    case CanFaultDirection::Both:
+        return "both";
+    }
+    return "unknown";
+}
+
+std::string describe_rule(const CanFaultRule& rule)
+{
+    std::string target = rule.participant;
+    if (!rule.controller.empty())
+    {
+        target += "/" + rule.controller;
+    }
+    return "'" + rule.network + ":" + target + ":" + describe_direction(rule.direction) + "' [" +
+           std::to_string(to_ns(rule.from)) + " ns, " + std::to_string(to_ns(rule.until)) + " ns)";
+}
+
+bool rule_matches_controller(const CanFaultRule& rule, std::string_view participantName,
+                             std::string_view controllerName) noexcept
+{
+    const bool isTap = controllerName.starts_with("vehicle_sil_can_tap_");
+    if (isTap && rule.preserve_tap && rule.controller != controllerName)
+    {
+        return false;
+    }
+    if (rule.participant != participantName)
+    {
+        return false;
+    }
+    if (!rule.controller.empty() && rule.controller != controllerName)
+    {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 /// The state of one simulated CAN network, shared by SIL Kit's callbacks (any thread) and
@@ -74,6 +118,15 @@ public:
         model_(CanBusModelOptions{options.default_bitrate, options.transmit_queue_capacity})
     {
         bitrate_.store(options.default_bitrate, std::memory_order_relaxed);
+        for (const auto& rule : options_.faults)
+        {
+            if (rule.network == name_)
+            {
+                faults_.push_back(rule);
+            }
+        }
+        rule_matched_controllers_.assign(faults_.size(), 0);
+        rule_warned_unmatched_.assign(faults_.size(), false);
     }
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
@@ -86,10 +139,49 @@ public:
         producer_ = std::move(producer);
     }
 
-    void add_controller(ns::ControllerDescriptor descriptor)
+    void add_controller(ns::ControllerDescriptor descriptor, const ns::ControllerMetadata& meta, bool metadataFound)
     {
         const std::lock_guard lock(mutex_);
-        controllers_[descriptor] = Controller{};
+        Controller c{
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            0,
+            false,
+            false,
+            false,
+            meta.participantName,
+            meta.controllerName,
+            meta.networkName,
+            metadataFound,
+            !step_started_.load(std::memory_order_acquire),
+        };
+        const auto [it, inserted] = controllers_.try_emplace(descriptor, std::move(c));
+        if (!inserted)
+        {
+            return;
+        }
+        const Controller& stored = it->second;
+        discovered_.push_back(CanSimulatedControllerInfo{
+            descriptor, stored.participant_name, stored.controller_name, stored.network_name,
+            stored.metadata_resolved, stored.discovered_before_step0});
+        for (std::size_t r = 0; r < faults_.size(); ++r)
+        {
+            if (rule_matches_controller(faults_[r], stored.participant_name, stored.controller_name))
+            {
+                ++rule_matched_controllers_[r];
+            }
+        }
+        if (!metadataFound && !faults_.empty())
+        {
+            warnings_.push_back("network '" + name_ + "': controller " + std::to_string(descriptor) +
+                                " metadata could not be resolved; participant/controller fault rules cannot match it");
+        }
+        infos_.push_back("network '" + name_ + "': discovered controller " + std::to_string(descriptor) +
+                         " resolved=" + (metadataFound ? "true" : "false") +
+                         " participant='" + stored.participant_name + "' controller='" + stored.controller_name +
+                         "' network='" + stored.network_name + "' before_step0=" +
+                         (stored.discovered_before_step0 ? "true" : "false"));
     }
 
     void remove_controller(ns::ControllerDescriptor descriptor)
@@ -227,16 +319,44 @@ public:
 
     void step(SimTime now, SimDuration step)
     {
+        step_started_.store(true, std::memory_order_release);
         last_step_ns_.store(to_ns(now), std::memory_order_release);
         std::vector<std::string> warnings;
+        std::vector<std::string> infos;
         std::vector<std::pair<ns::ControllerDescriptor, sk::CanControllerState>> states;
         std::vector<std::pair<ns::ControllerDescriptor, std::size_t>> cancelled; // controller, model index
         std::optional<std::uint32_t> bitrate;
         bool hasProducer = false;
-        step_ns_.store((step - SimDuration::zero()).count(), std::memory_order_relaxed);
+        const auto stepNs = (step - SimDuration::zero()).count();
+        step_ns_.store(stepNs, std::memory_order_relaxed);
         {
             const std::lock_guard lock(mutex_);
             warnings.swap(warnings_);
+            infos.swap(infos_);
+            if (!faults_.empty() && (!last_checked_step_ || *last_checked_step_ != step))
+            {
+                last_checked_step_ = step;
+                for (const auto& rule : faults_)
+                {
+                    const auto fromNs = to_ns(rule.from);
+                    const auto untilNs = to_ns(rule.until);
+                    if (untilNs - fromNs < stepNs || fromNs % stepNs != 0 || untilNs % stepNs != 0)
+                    {
+                        warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(rule) +
+                                           " is not aligned to simulator step " + std::to_string(stepNs) +
+                                           " ns (requires from/until multiples of step_sim and until - from >= step_sim)");
+                    }
+                }
+            }
+            for (std::size_t r = 0; r < faults_.size(); ++r)
+            {
+                if (!rule_warned_unmatched_[r] && rule_matched_controllers_[r] == 0 && now >= faults_[r].until)
+                {
+                    rule_warned_unmatched_[r] = true;
+                    warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(faults_[r]) +
+                                       " matched 0 controllers");
+                }
+            }
             bitrate = std::exchange(pending_bitrate_, std::nullopt);
             present_.clear();
             for (auto it = controllers_.begin(); it != controllers_.end();)
@@ -246,6 +366,13 @@ public:
                 {
                     if (c.model_index)
                     {
+                        if (inflight_cut_ && inflight_cut_->sender_index == *c.model_index)
+                        {
+                            rejected_.fetch_add(1, std::memory_order_relaxed);
+                            model_.truncate_bus_free(now);
+                            inflight_cut_.reset();
+                        }
+                        senders_[*c.model_index].removed = true;
                         // A disconnected controller transmits nothing more.
                         rejected_.fetch_add(model_.clear(*c.model_index), std::memory_order_relaxed);
                     }
@@ -261,13 +388,20 @@ public:
                 {
                     cancelled.emplace_back(it->first, *c.model_index);
                 }
-                present_.push_back(it->first);
+                present_.push_back(PresentController{it->first, c.participant_name, c.controller_name});
                 ++it;
             }
             controller_count_.store(present_.size(), std::memory_order_relaxed);
             // SIL Kit hands the event producer over when the first controller of the network
             // appears. Until then there is nothing to receive and no request to handle.
             hasProducer = producer_ != nullptr;
+        }
+        for (const auto& info : infos)
+        {
+            if (log_)
+            {
+                log_(LogLevel::Info, info);
+            }
         }
         for (const auto& warning : warnings)
         {
@@ -306,25 +440,77 @@ public:
         }
 
         // A refusal: the acknowledgement that tells the sender what became of its request.
-        const auto refuse = [&](ns::ControllerDescriptor sender, std::uint32_t id, void* userContext, sk::CanTransmitStatus status) {
+        const auto refuse = [&](ns::ControllerDescriptor sender, std::uint32_t id, void* userContext,
+                                sk::CanTransmitStatus status, SimTime at) {
             sk::CanFrameTransmitEvent ack{};
             ack.canId = id;
-            ack.timestamp = now - SimTime{};
+            ack.timestamp = at - SimTime{};
             ack.status = status;
             ack.userContext = userContext;
             const std::array<ns::ControllerDescriptor, 1> to{sender};
             producer.Produce(ack, SilKit::Util::MakeSpan(to));
         };
 
+        // Sever a straddling transmission once simulation time reaches its cutoff `cut_at`,
+        // truncating `model_.bus_free()` to `cut_at` so healthy controllers can use the freed bus.
+        // Running this at `now` BEFORE `cancelled` (Reset()) ensures a straddling frame whose
+        // `cut_at <= now` is canceled ahead of queued frames cleared by a simultaneous Reset().
+        const auto resolve_inflight_cut = [&](SimTime segStart) {
+            if (inflight_cut_ && inflight_cut_->cut_at <= segStart)
+            {
+                const SimTime cancelAt = std::max(inflight_cut_->cut_at, last_tx_end_[inflight_cut_->sender_index]);
+                fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                refuse(inflight_cut_->sender, inflight_cut_->frame.id, inflight_cut_->user_context,
+                       sk::CanTransmitStatus::Canceled, cancelAt);
+                model_.truncate_bus_free(inflight_cut_->cut_at);
+                inflight_cut_.reset();
+            }
+        };
+        resolve_inflight_cut(now);
+
         // Cancelled transmit requests (Reset()): the frames that wait for the bus go, before this
-        // step decides its transmissions.
+        // step decides its transmissions. Any straddling frame still in flight before its future
+        // fault cutoff (`now < cut_at`) is also canceled first at `now`, preserving per-sender FIFO ack order.
         for (const auto& [descriptor, index] : cancelled)
         {
+            if (inflight_cut_ && inflight_cut_->sender_index == index)
+            {
+                refuse(descriptor, inflight_cut_->frame.id, inflight_cut_->user_context,
+                       sk::CanTransmitStatus::Canceled, now);
+                rejected_.fetch_add(1, std::memory_order_relaxed);
+                model_.truncate_bus_free(now);
+                inflight_cut_.reset();
+            }
             const auto removed = model_.clear(index, [&, sender = descriptor](const CanBusModel::Removed& r) {
-                refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context), sk::CanTransmitStatus::Canceled);
+                refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context), sk::CanTransmitStatus::Canceled, now);
             });
             rejected_.fetch_add(removed, std::memory_order_relaxed);
         }
+
+        // Clear any queued frames in `model_` for controllers whose TX cut is active at `segStart`
+        // (boolean union across all rules; idempotent when queue is already empty). Running this
+        // at `now` BEFORE draining `inbox_` ensures queued frames are canceled before newer
+        // requests drained at `now`.
+        const auto cancel_active_tx = [&](SimTime segStart) {
+            if (faults_.empty())
+            {
+                return;
+            }
+            for (std::size_t idx = 0; idx < senders_.size(); ++idx)
+            {
+                if (is_cut_sender(idx, CanFaultDirection::Tx, segStart))
+                {
+                    const ns::ControllerDescriptor sender = senders_[idx].descriptor;
+                    const SimTime cancelAt = std::max(segStart, last_tx_end_[idx]);
+                    const auto removed = model_.clear(idx, [&](const CanBusModel::Removed& r) {
+                        refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context),
+                               sk::CanTransmitStatus::Canceled, cancelAt);
+                    });
+                    fault_tx_canceled_.fetch_add(removed, std::memory_order_relaxed);
+                }
+            }
+        };
+        cancel_active_tx(now);
 
         inbox_.drain_before(now, [&](SimTime sent, Request& request) {
             const auto accepted = accept(request.sender, request.cancel_generation);
@@ -334,59 +520,141 @@ public:
                 if (accepted.cancelled)
                 {
                     // Sent before the controller cancelled its requests, taken only now.
-                    refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::Canceled);
+                    refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::Canceled, now);
                 }
+                return;
+            }
+            if (is_cut_sender(*accepted.index, CanFaultDirection::Tx, now))
+            {
+                const SimTime cancelAt = std::max(now, last_tx_end_[*accepted.index]);
+                fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::Canceled, cancelAt);
                 return;
             }
             if (!model_.submit(*accepted.index, request.frame, sent, reinterpret_cast<std::uint64_t>(request.user_context)))
             {
                 queue_full_.fetch_add(1, std::memory_order_relaxed);
-                refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::TransmitQueueFull);
+                refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::TransmitQueueFull, now);
             }
         });
 
-        model_.run(now, now + step, [&](const CanBusModel::Transmission& tx) {
-            transmissions_.fetch_add(1, std::memory_order_relaxed);
-            const ns::ControllerDescriptor sender = senders_[tx.sender];
-            void* const userContext = reinterpret_cast<void*>(tx.context);
-            sk::CanFrame frame{};
-            static_cast<void>(to_silkit_frame(tx.frame, frame)); // valid: checked on arrival
-            sk::CanFrameEvent event{};
-            event.timestamp = tx.end - SimTime{};
-            event.frame = frame;
-            event.direction = SilKit::Services::TransmitDirection::RX;
-            event.userContext = nullptr;
-            others_.clear();
-            bool senderPresent = false;
-            for (const auto descriptor : present_)
+        const SimTime stepEnd = now + step;
+        edges_.clear();
+        edges_.push_back(now);
+        for (const auto& rule : faults_)
+        {
+            if (rule.direction == CanFaultDirection::Rx)
             {
-                if (descriptor == sender)
+                continue;
+            }
+            if (rule.from > now && rule.from < stepEnd)
+            {
+                edges_.push_back(rule.from);
+            }
+            if (rule.until > now && rule.until < stepEnd)
+            {
+                edges_.push_back(rule.until);
+            }
+        }
+        edges_.push_back(stepEnd);
+        std::sort(edges_.begin(), edges_.end());
+        edges_.erase(std::unique(edges_.begin(), edges_.end()), edges_.end());
+
+        for (std::size_t seg = 0; seg + 1 < edges_.size(); ++seg)
+        {
+            const SimTime segStart = edges_[seg];
+            const SimTime segEnd = edges_[seg + 1];
+            if (seg > 0)
+            {
+                resolve_inflight_cut(segStart);
+                cancel_active_tx(segStart);
+            }
+            model_.run(segStart, segEnd, [&](const CanBusModel::Transmission& tx) {
+                const ns::ControllerDescriptor sender = senders_[tx.sender].descriptor;
+                void* const userContext = reinterpret_cast<void*>(tx.context);
+                if (const auto cutAt = first_tx_cut(tx.sender, tx.start, tx.end))
                 {
-                    senderPresent = true;
+                    // Physical wire cut: a frame straddling a TX/Both cutoff boundary
+                    // (tx.start < T1 <= tx.end) keeps the wire busy only until T1, where it is
+                    // destroyed before completion and acknowledged as Canceled.
+                    inflight_cut_ = InflightCut{tx.sender, sender, tx.frame, userContext, *cutAt};
+                    return;
                 }
-                else
+                last_tx_end_[tx.sender] = tx.end;
+                transmissions_.fetch_add(1, std::memory_order_relaxed);
+                sk::CanFrame frame{};
+                static_cast<void>(to_silkit_frame(tx.frame, frame)); // valid: checked on arrival
+                sk::CanFrameEvent event{};
+                event.timestamp = tx.end - SimTime{};
+                event.frame = frame;
+                event.direction = SilKit::Services::TransmitDirection::RX;
+                event.userContext = nullptr;
+                others_.clear();
+                bool senderPresent = false;
+                for (const auto& pc : present_)
                 {
-                    others_.push_back(descriptor);
+                    if (pc.descriptor == sender)
+                    {
+                        senderPresent = true;
+                    }
+                    else if (overlaps_rx_cut_meta(pc.participant_name, pc.controller_name, tx.start, tx.end))
+                    {
+                        fault_rx_suppressed_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        others_.push_back(pc.descriptor);
+                    }
+                }
+                if (!others_.empty())
+                {
+                    producer.Produce(event, SilKit::Util::Span<const ns::ControllerDescriptor>(others_.data(), others_.size()));
+                }
+                if (senderPresent)
+                {
+                    const std::array<ns::ControllerDescriptor, 1> to{sender};
+                    event.direction = SilKit::Services::TransmitDirection::TX;
+                    event.userContext = userContext;
+                    producer.Produce(event, SilKit::Util::MakeSpan(to));
+                    sk::CanFrameTransmitEvent ack{};
+                    ack.canId = tx.frame.id;
+                    ack.timestamp = tx.end - SimTime{};
+                    ack.status = sk::CanTransmitStatus::Transmitted;
+                    ack.userContext = userContext;
+                    producer.Produce(ack, SilKit::Util::MakeSpan(to));
+                }
+            });
+        }
+    }
+
+    std::size_t report_unmatched_faults()
+    {
+        std::size_t unmatchedCount = 0;
+        std::vector<std::string> warnings;
+        {
+            const std::lock_guard lock(mutex_);
+            for (std::size_t r = 0; r < faults_.size(); ++r)
+            {
+                if (rule_matched_controllers_[r] == 0)
+                {
+                    ++unmatchedCount;
+                    if (!rule_warned_unmatched_[r])
+                    {
+                        rule_warned_unmatched_[r] = true;
+                        warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(faults_[r]) +
+                                           " matched 0 controllers");
+                    }
                 }
             }
-            if (!others_.empty())
+        }
+        for (const auto& warning : warnings)
+        {
+            if (log_)
             {
-                producer.Produce(event, SilKit::Util::Span<const ns::ControllerDescriptor>(others_.data(), others_.size()));
+                log_(LogLevel::Warning, warning);
             }
-            if (senderPresent)
-            {
-                const std::array<ns::ControllerDescriptor, 1> to{sender};
-                event.direction = SilKit::Services::TransmitDirection::TX;
-                event.userContext = userContext;
-                producer.Produce(event, SilKit::Util::MakeSpan(to));
-                sk::CanFrameTransmitEvent ack{};
-                ack.canId = tx.frame.id;
-                ack.timestamp = tx.end - SimTime{};
-                ack.status = sk::CanTransmitStatus::Transmitted;
-                ack.userContext = userContext;
-                producer.Produce(ack, SilKit::Util::MakeSpan(to));
-            }
-        });
+        }
+        return unmatchedCount;
     }
 
     [[nodiscard]] CanBusSimulatorStatistics statistics() const
@@ -401,7 +669,15 @@ public:
         s.transmit_queue_full = queue_full_.load(std::memory_order_relaxed);
         s.inbox_overflows = inbox_.overflows();
         s.bitrate_conflicts = bitrate_conflicts_.load(std::memory_order_relaxed);
+        s.fault_tx_canceled = fault_tx_canceled_.load(std::memory_order_relaxed);
+        s.fault_rx_suppressed = fault_rx_suppressed_.load(std::memory_order_relaxed);
         return s;
+    }
+
+    [[nodiscard]] std::vector<CanSimulatedControllerInfo> controllers() const
+    {
+        const std::lock_guard lock(mutex_);
+        return discovered_;
     }
 
 private:
@@ -414,7 +690,127 @@ private:
         bool cancel_pending = false;                         ///< a cancellation the next step applies to the model
         bool warned_not_started = false;                     ///< said once that its frames are dropped
         bool removed = false;
+        const std::string participant_name;
+        const std::string controller_name;
+        const std::string network_name;
+        const bool metadata_resolved = false;
+        const bool discovered_before_step0 = false;
     };
+
+    struct PresentController
+    {
+        ns::ControllerDescriptor descriptor{};
+        std::string_view participant_name;
+        std::string_view controller_name;
+    };
+
+    struct SenderInfo
+    {
+        ns::ControllerDescriptor descriptor{};
+        std::string participant_name;
+        std::string controller_name;
+        bool removed = false;
+    };
+
+    struct InflightCut
+    {
+        std::size_t sender_index = 0;
+        ns::ControllerDescriptor sender{};
+        Frame frame{};
+        void* user_context = nullptr;
+        SimTime cut_at{};
+    };
+
+    [[nodiscard]] bool is_cut_meta(std::string_view participantName, std::string_view controllerName,
+                                   CanFaultDirection dir, SimTime evalTime) const noexcept
+    {
+        for (const auto& rule : faults_)
+        {
+            if (rule.direction != CanFaultDirection::Both && rule.direction != dir)
+            {
+                continue;
+            }
+            if (!(rule.from <= evalTime && evalTime < rule.until))
+            {
+                continue;
+            }
+            if (rule_matches_controller(rule, participantName, controllerName))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool overlaps_rx_cut_meta(std::string_view participantName, std::string_view controllerName,
+                                            SimTime txStart, SimTime txEnd) const noexcept
+    {
+        for (const auto& rule : faults_)
+        {
+            if (rule.direction == CanFaultDirection::Tx)
+            {
+                continue;
+            }
+            if (!rule_matches_controller(rule, participantName, controllerName))
+            {
+                continue;
+            }
+            if (txStart < rule.until && rule.from <= txEnd)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool is_cut_sender(std::size_t senderIndex, CanFaultDirection dir, SimTime evalTime) const noexcept
+    {
+        if (faults_.empty())
+        {
+            return false;
+        }
+        const SenderInfo& s = senders_[senderIndex];
+        if (s.removed)
+        {
+            return false;
+        }
+        return is_cut_meta(s.participant_name, s.controller_name, dir, evalTime);
+    }
+
+    [[nodiscard]] std::optional<SimTime> first_tx_cut(std::size_t senderIndex,
+                                                      SimTime txStart, SimTime txEnd) const noexcept
+    {
+        if (faults_.empty())
+        {
+            return std::nullopt;
+        }
+        const SenderInfo& s = senders_[senderIndex];
+        if (s.removed)
+        {
+            return std::nullopt;
+        }
+        std::optional<SimTime> earliest;
+        for (const auto& rule : faults_)
+        {
+            if (rule.direction == CanFaultDirection::Rx)
+            {
+                continue;
+            }
+            if (!rule_matches_controller(rule, s.participant_name, s.controller_name))
+            {
+                continue;
+            }
+            if (txStart < rule.until && rule.from <= txEnd)
+            {
+                const SimTime hit = std::max(txStart, rule.from);
+                if (!earliest || hit < *earliest)
+                {
+                    earliest = hit;
+                }
+            }
+        }
+        return earliest;
+    }
 
     struct Accepted
     {
@@ -440,16 +836,18 @@ private:
         if (!it->second.model_index)
         {
             it->second.model_index = model_.add_sender();
-            senders_.push_back(descriptor);
+            senders_.push_back(SenderInfo{descriptor, it->second.participant_name, it->second.controller_name, false});
+            last_tx_end_.push_back(SimTime{});
         }
         return {it->second.model_index, false};
     }
 
     const std::string name_;
     const CanBusSimulatorOptions options_;
+    std::vector<CanFaultRule> faults_;
     const Log log_;
 
-    mutable std::mutex mutex_; // guards the members up to warnings_
+    mutable std::mutex mutex_; // guards the members up to rule_warned_unmatched_
     std::map<ns::ControllerDescriptor, Controller> controllers_;
     std::unique_ptr<ns::IEventProducer> producer_;
     std::optional<std::uint32_t> configured_bitrate_;
@@ -457,16 +855,25 @@ private:
     bool warned_untagged_ = false;
     bool warned_rejected_ = false;
     std::vector<std::string> warnings_;
+    std::vector<std::string> infos_;
+    std::vector<CanSimulatedControllerInfo> discovered_;
+    std::optional<SimDuration> last_checked_step_;
+    std::vector<std::size_t> rule_matched_controllers_;
+    std::vector<bool> rule_warned_unmatched_;
 
     StepInbox<Request> inbox_; // thread safe
 
     // The step handler's thread only.
     CanBusModel model_;
-    std::vector<ns::ControllerDescriptor> senders_; ///< model index -> controller
-    std::vector<ns::ControllerDescriptor> present_; ///< connected controllers of this step
+    std::vector<SenderInfo> senders_;               ///< model index -> controller & cached metadata
+    std::vector<SimTime> last_tx_end_;              ///< model index -> latest completed tx.end
+    std::optional<InflightCut> inflight_cut_;       ///< straddling frame waiting to be severed at cut_at
+    std::vector<PresentController> present_;        ///< connected controllers of this step
     std::vector<ns::ControllerDescriptor> others_;  ///< receivers of one transmission
+    std::vector<SimTime> edges_;                    ///< split boundaries of one step
 
     bool announced_bitrate_ = false; // the step handler's thread
+    std::atomic<bool> step_started_{false};
     std::atomic<std::int64_t> last_step_ns_{0};
     std::atomic<std::int64_t> step_ns_{0};
     std::atomic<std::uint32_t> bitrate_{0};
@@ -477,6 +884,8 @@ private:
     std::atomic<std::uint64_t> rejected_{0};
     std::atomic<std::uint64_t> queue_full_{0};
     std::atomic<std::uint64_t> bitrate_conflicts_{0};
+    std::atomic<std::uint64_t> fault_tx_canceled_{0};
+    std::atomic<std::uint64_t> fault_rx_suppressed_{0};
 };
 
 namespace {
@@ -508,11 +917,16 @@ private:
 class SimulatedNetwork final : public ns::ISimulatedNetwork
 {
 public:
-    explicit SimulatedNetwork(std::shared_ptr<CanBusSimulator::Network> network) : network_(std::move(network)) {}
+    SimulatedNetwork(std::shared_ptr<CanBusSimulator::Network> network, ns::INetworkSimulator* simulator)
+      : network_(std::move(network)), simulator_(simulator)
+    {
+    }
 
     auto ProvideSimulatedController(ns::ControllerDescriptor descriptor) -> ns::ISimulatedController* override
     {
-        network_->add_controller(descriptor);
+        ns::ControllerMetadata meta{};
+        const bool found = simulator_ != nullptr && simulator_->GetControllerMetadata(descriptor, meta);
+        network_->add_controller(descriptor, meta, found);
         const std::lock_guard lock(mutex_);
         auto& slot = controllers_[descriptor];
         slot = std::make_unique<SimulatedController>(network_, descriptor);
@@ -525,12 +939,44 @@ public:
 
 private:
     std::shared_ptr<CanBusSimulator::Network> network_;
+    ns::INetworkSimulator* simulator_ = nullptr;
     std::mutex mutex_;
     // Kept until SIL Kit destroys the network: SIL Kit may still hold the pointers.
     std::map<ns::ControllerDescriptor, std::unique_ptr<SimulatedController>> controllers_;
 };
 
 } // namespace
+
+void CanBusSimulator::validate_fault_rules(const std::vector<std::string>& networks,
+                                           const std::vector<CanFaultRule>& faults)
+{
+    std::set<std::string> names(networks.begin(), networks.end());
+    for (const auto& rule : faults)
+    {
+        if (rule.network.empty())
+        {
+            throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: fault rule network must not be empty");
+        }
+        if (rule.participant.empty())
+        {
+            throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: fault rule participant must not be empty");
+        }
+        if (names.find(rule.network) == names.end())
+        {
+            throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: fault rule references unknown network '" +
+                                        rule.network + "'");
+        }
+        if (rule.direction != CanFaultDirection::Tx && rule.direction != CanFaultDirection::Rx &&
+            rule.direction != CanFaultDirection::Both)
+        {
+            throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: invalid fault rule direction");
+        }
+        if (rule.from < SimTime{} || rule.until <= rule.from)
+        {
+            throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: fault rule requires 0 <= from < until");
+        }
+    }
+}
 
 CanBusSimulator::CanBusSimulator(SilKit::IParticipant& participant, const std::vector<std::string>& networks,
                                  CanBusSimulatorOptions options, Log log)
@@ -552,6 +998,7 @@ CanBusSimulator::CanBusSimulator(SilKit::IParticipant& participant, const std::v
             throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: network names must be non-empty and unique");
         }
     }
+    validate_fault_rules(networks, options.faults);
     for (const auto& name : networks)
     {
         networks_.push_back(std::make_shared<Network>(name, options, log));
@@ -559,7 +1006,8 @@ CanBusSimulator::CanBusSimulator(SilKit::IParticipant& participant, const std::v
     auto* simulator = SilKit::Experimental::Participant::CreateNetworkSimulator(&participant);
     for (const auto& network : networks_)
     {
-        simulator->SimulateNetwork(network->name(), ns::SimulatedNetworkType::CAN, std::make_unique<SimulatedNetwork>(network));
+        simulator->SimulateNetwork(network->name(), ns::SimulatedNetworkType::CAN,
+                                   std::make_unique<SimulatedNetwork>(network, simulator));
     }
     simulator->Start();
 }
@@ -578,6 +1026,16 @@ void CanBusSimulator::step(SimTime now, SimDuration step)
     }
 }
 
+std::size_t CanBusSimulator::report_unmatched_faults()
+{
+    std::size_t total = 0;
+    for (const auto& network : networks_)
+    {
+        total += network->report_unmatched_faults();
+    }
+    return total;
+}
+
 std::vector<std::string> CanBusSimulator::networks() const
 {
     std::vector<std::string> out;
@@ -588,16 +1046,31 @@ std::vector<std::string> CanBusSimulator::networks() const
     return out;
 }
 
-CanBusSimulatorStatistics CanBusSimulator::statistics(std::string_view network) const
+namespace {
+
+const CanBusSimulator::Network& find_simulated_network(
+    const std::vector<std::shared_ptr<CanBusSimulator::Network>>& networks, std::string_view name)
 {
-    for (const auto& n : networks_)
+    for (const auto& n : networks)
     {
-        if (n->name() == network)
+        if (n->name() == name)
         {
-            return n->statistics();
+            return *n;
         }
     }
-    throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: '" + std::string(network) + "' is not simulated");
+    throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: '" + std::string(name) + "' is not simulated");
+}
+
+} // namespace
+
+CanBusSimulatorStatistics CanBusSimulator::statistics(std::string_view network) const
+{
+    return find_simulated_network(networks_, network).statistics();
+}
+
+std::vector<CanSimulatedControllerInfo> CanBusSimulator::controllers(std::string_view network) const
+{
+    return find_simulated_network(networks_, network).controllers();
 }
 
 } // namespace vehicle_sil::can

@@ -38,8 +38,14 @@ public:
     {
         return find(tag, generation) != nullptr;
     }
+    /// Correlation token for a queued TP.CM frame of `session`/`generation` (non-zero for BamTx).
+    [[nodiscard]] std::uint64_t control_token(std::uint32_t session, std::uint32_t generation) noexcept;
     /// A tagged control frame left the control queue (accepted, or failed and dropped).
-    void on_control_sent(std::uint32_t session, std::uint32_t generation);
+    void on_control_sent(std::uint32_t session, std::uint32_t generation, can::SendResult result);
+    /// Records a port event (correlated transmit completion/failure or overflow) for active BAM
+    /// transmit sessions by arming the session's scheduled timer at the event's causal time.
+    /// Never sends, allocates, or invokes handlers.
+    void on_port_event(const can::PortEvent& event);
     /// A held control frame of `session` did not fit the control queue: a receive session is
     /// released (no timer would end it).
     void on_control_dropped(std::uint32_t session, std::uint32_t generation);
@@ -72,7 +78,8 @@ private:
         Waiting,     ///< The node waits after its claim; the transfer starts when it ends.
         BamAnnounce, ///< The announcement is queued.
         BamSending,  ///< `ready`: the next packet leaves at the next flush.
-        BamFinished, ///< The last packet left; ends (Completed) at the next step.
+        BamFinished, ///< The last packet left; ends (Completed) at the next step or on correlated ack.
+        BamFailed,   ///< A BAM frame failed synchronously on send(); ends (Cancelled) at the next step.
         RtsSent,     ///< The RTS is queued (no timer) or sent (T3).
         Sending,     ///< Packets next .. window_end leave at the next flush.
         WaitCts,     ///< A window was sent; T3 for the next clear-to-send.
@@ -112,6 +119,14 @@ private:
         std::int32_t rx_sender = -1;    ///< BamRx: the local node that sent it, or -1.
         bool announced = false;         ///< Receive: the nodes were told it started.
         std::uint32_t rx_nodes = 0;     ///< BamRx: the nodes 0 .. rx_nodes-1 were told (the end goes to them).
+        enum class BamOutcome : std::uint8_t
+        {
+            None,
+            Completed,
+            Failed,
+        };
+        BamOutcome bam_outcome = BamOutcome::None; ///< Pending correlated port-event outcome for BamTx.
+        bool bam_awaiting_ack = false;             ///< BamFinished waiting for correlated last-packet outcome.
         TimerId timer{};
         SimTime deadline{};             ///< The deadline of `timer`.
         std::vector<std::uint8_t> buffer;

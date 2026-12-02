@@ -10,6 +10,7 @@
 
 #include "vehicle_sil/step/step_driver.hpp"
 #include "vehicle_sil/j1939/network.hpp"
+#include "vehicle_sil/j1939/toolbox.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -1096,4 +1097,730 @@ TEST_CASE(transport_broadcast_whose_last_packet_left_completes_despite_a_move)
     bench.inject(claim_frame(0x80, kAacName - 1)); // handled at 410 ms, with the completion
     bench.steps(3);
     CHECK(ends.list.at(0).result == TransferResult::Completed);
+}
+
+// --- BAM transmit failure (synchronous SendResult::Failed and correlated TransmitFailed) ----
+
+// Asynchronous TransmitFailed (OutageDirection::Send):
+// BAM #1 (PGN 0xFECA, 0xAA) announces before a [300, 900) ms TX outage and loses TP.DT #1 at 300 ms.
+// BAM #2 (PGN 0xFEE3, 0xBB) starts inside the outage at 850 ms and loses TP.CM_BAM.
+// Both must cancel immediately so BAM #2 never sends orphan TP.DT packets after 900 ms that would
+// graft onto the receiver's still-open 0xFECA BamRx session.
+TEST_CASE(bam_transmit_failed_cancels_immediately_and_prevents_cross_pgn_grafting)
+{
+    for (const auto& steps : std::vector<std::vector<SimDuration>>{{10ms, 5ms}, {5ms, 5ms}, {10ms, 10ms}})
+    {
+        Ecus ecus(steps);
+        Node& sender = ecus.add(0, {kA});
+        ecus.add(1, {kB});
+        ecus.ecus[0]->port.add_outage(at(300ms), at(900ms), vehicle_sil::can::OutageDirection::Send);
+
+        const Bytes pgn1Payload(28, 0xAA);
+        const Bytes pgn2Payload(28, 0xBB);
+        const Bytes pgn3Payload(28, 0xCC);
+        ecus.apps[0] = [&](SimTime now) {
+            if (now == at(250ms))
+            {
+                CHECK(sender.send(Pgn{0xFECA}, pgn1Payload, kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(850ms))
+            {
+                CHECK(sender.send(Pgn{0xFEE3}, pgn2Payload, kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(1100ms))
+            {
+                CHECK(sender.send(Pgn{0xFEE3}, pgn3Payload, kGlobal) == SendStatus::Ok);
+            }
+        };
+
+        ecus.run_until(at(1090ms));
+
+        // Zero forged messages delivered to receiver; zero post-recovery orphan TP.DT frames in [900, 1090) ms.
+        CHECK(ecus.ecus[1]->inbox.seen.empty());
+        for (const auto& tf : ecus.trace)
+        {
+            if (tf.time >= at(900ms) && is_dt(tf))
+            {
+                CHECK(false);
+            }
+        }
+        const auto& ends = ecus.ecus[0]->ends.list;
+        CHECK_EQ(ends.size(), 2u);
+        CHECK(ends[0].pgn == Pgn{0xFECA});
+        CHECK(ends[0].result == TransferResult::Cancelled);
+        CHECK(ends[0].reason == AbortReason::None);
+        CHECK(!ends[0].all_packets_sent);
+        CHECK(ends[1].pgn == Pgn{0xFEE3});
+        CHECK(ends[1].result == TransferResult::Cancelled);
+        CHECK(ends[1].reason == AbortReason::None);
+        CHECK(!ends[1].all_packets_sent);
+        const auto& stats = ecus.ecus[0]->network.statistics();
+        CHECK_EQ(stats.transport_messages_sent, 0u);
+        CHECK_EQ(stats.transport_sessions_cancelled, 2u);
+        // Only TP.DT #1 of BAM #1 (300 ms) and TP.CM_BAM of BAM #2 (850 ms) were attempted during the outage.
+        CHECK_EQ(stats.transmit_failures, 2u);
+
+        // Post-recovery BAM #3 completes cleanly with its exact payload.
+        ecus.run_until(at(1500ms));
+        CHECK_EQ(ends.size(), 3u);
+        CHECK(ends[2].pgn == Pgn{0xFEE3});
+        CHECK(ends[2].result == TransferResult::Completed);
+        CHECK(ends[2].all_packets_sent);
+        CHECK_EQ(stats.transport_messages_sent, 1u);
+        CHECK_EQ(ecus.ecus[1]->inbox.seen.size(), 1u);
+        CHECK_EQ(ecus.ecus[1]->inbox.seen[0].pgn, 0xFEE3u);
+        CHECK(ecus.ecus[1]->inbox.seen[0].data == pgn3Payload);
+    }
+}
+
+// Synchronous SendResult::Failed (e.g. a disconnected ECU port):
+// Neither TP.CM_BAM nor TP.DT failing synchronously may leave BamTx running across recovery.
+TEST_CASE(bam_synchronous_send_failed_cancels_immediately_and_prevents_cross_pgn_grafting)
+{
+    for (const auto& steps : std::vector<std::vector<SimDuration>>{{10ms, 5ms}, {5ms, 5ms}})
+    {
+        Ecus ecus(steps);
+        Node& sender = ecus.add(0, {kA});
+        ecus.add(1, {kB});
+        ecus.ecus[0]->port.set_fault_injector([](const TimedFrame& f) {
+            return (f.time >= at(300ms) && f.time < at(900ms)) ? FaultAction::failed() : FaultAction::deliver();
+        });
+
+        const Bytes pgn1Payload(28, 0xAA);
+        const Bytes pgn2Payload(28, 0xBB);
+        const Bytes pgn3Payload(28, 0xCC);
+        ecus.apps[0] = [&](SimTime now) {
+            if (now == at(250ms))
+            {
+                CHECK(sender.send(Pgn{0xFECA}, pgn1Payload, kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(850ms))
+            {
+                CHECK(sender.send(Pgn{0xFEE3}, pgn2Payload, kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(1100ms))
+            {
+                CHECK(sender.send(Pgn{0xFEE3}, pgn3Payload, kGlobal) == SendStatus::Ok);
+            }
+        };
+
+        ecus.run_until(at(1090ms));
+
+        CHECK(ecus.ecus[1]->inbox.seen.empty());
+        for (const auto& tf : ecus.trace)
+        {
+            if (tf.time >= at(900ms) && is_dt(tf))
+            {
+                CHECK(false);
+            }
+        }
+        const auto& ends = ecus.ecus[0]->ends.list;
+        CHECK_EQ(ends.size(), 2u);
+        CHECK(ends[0].pgn == Pgn{0xFECA});
+        CHECK(ends[0].result == TransferResult::Cancelled);
+        CHECK(ends[0].reason == AbortReason::None);
+        CHECK(!ends[0].all_packets_sent);
+        CHECK(ends[0].time == at(300ms));
+        CHECK(ends[1].pgn == Pgn{0xFEE3});
+        CHECK(ends[1].result == TransferResult::Cancelled);
+        CHECK(ends[1].reason == AbortReason::None);
+        CHECK(!ends[1].all_packets_sent);
+        CHECK(ends[1].time == at(850ms));
+        const auto& stats = ecus.ecus[0]->network.statistics();
+        CHECK_EQ(stats.transport_messages_sent, 0u);
+        CHECK_EQ(stats.transport_sessions_cancelled, 2u);
+        CHECK_EQ(stats.send_failures, 2u);
+
+        ecus.run_until(at(1500ms));
+        CHECK_EQ(ends.size(), 3u);
+        CHECK(ends[2].result == TransferResult::Completed);
+        CHECK(ends[2].all_packets_sent);
+        CHECK_EQ(ecus.ecus[1]->inbox.seen.size(), 1u);
+        CHECK_EQ(ecus.ecus[1]->inbox.seen[0].pgn, 0xFEE3u);
+        CHECK(ecus.ecus[1]->inbox.seen[0].data == pgn3Payload);
+    }
+}
+
+// Final-packet failure edge case:
+// Failing the very last TP.DT packet (synchronously or asynchronously on a timed bus) must report
+// Cancelled with all_packets_sent == false, never false Completed.
+TEST_CASE(bam_last_packet_failure_reports_cancelled_never_completed)
+{
+    // (a) Synchronous SendResult::Failed on the last packet (packet 2 of 2).
+    {
+        Bench bench(quiet(), 5ms);
+        Node& us = bench.add_node(kA);
+        Ends ends;
+        ends.attach(us);
+        bench.port.set_fault_injector([](const TimedFrame& f) {
+            return is_dt(f, 2) ? FaultAction::failed() : FaultAction::deliver();
+        });
+        bench.app = [&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(us.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+        };
+        bench.steps(40);
+        CHECK_EQ(ends.list.size(), 1u);
+        CHECK(ends.list[0].result == TransferResult::Cancelled);
+        CHECK(ends.list[0].reason == AbortReason::None);
+        CHECK(!ends.list[0].all_packets_sent);
+        CHECK(ends.list[0].time == at(100ms));
+        CHECK_EQ(bench.network.statistics().transport_messages_sent, 0u);
+        CHECK_EQ(bench.network.statistics().transport_sessions_cancelled, 1u);
+    }
+
+    // (b) Correlated TransmitFailed on the last packet on a timed bus (500 kbps, 5 ms sim step,
+    // 5 ms ECU step): the failure event arrives in the step after the last packet was sent.
+    {
+        vehicle_sil::can::VirtualCanBusOptions busOptions;
+        busOptions.timing = vehicle_sil::can::VirtualCanBusTiming{500'000, 64, 5ms};
+        vehicle_sil::can::VirtualCanBus bus(busOptions);
+        auto& portA = bus.attach();
+        auto& portB = bus.attach();
+        portA.add_outage(at(95ms), at(200ms), vehicle_sil::can::OutageDirection::Send);
+
+        Network netA(quiet());
+        Network netB(quiet());
+        Node& nodeA = netA.add_node({kA});
+        Node& nodeB = netB.add_node({kB});
+        Ends endsA;
+        endsA.attach(nodeA);
+        Inbox inboxB;
+        inboxB.attach(nodeB);
+
+        vehicle_sil::can::Host hostA;
+        vehicle_sil::can::Host hostB;
+        hostA.add(netA, portA);
+        hostB.add(netB, portB);
+        hostA.set_application([&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(nodeA.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+        });
+
+        vehicle_sil::step::StepDriver driver;
+        driver.add(hostA, 5ms);
+        driver.add(hostB, 5ms);
+        driver.run_until(at(300ms));
+
+        CHECK(inboxB.seen.empty());
+        CHECK_EQ(endsA.list.size(), 1u);
+        CHECK(endsA.list[0].result == TransferResult::Cancelled);
+        CHECK(endsA.list[0].reason == AbortReason::None);
+        CHECK(!endsA.list[0].all_packets_sent);
+        CHECK_EQ(netA.statistics().transport_messages_sent, 0u);
+        CHECK_EQ(netA.statistics().transport_sessions_cancelled, 1u);
+        CHECK_EQ(netA.statistics().transmit_failures, 1u);
+    }
+}
+
+// An EventOverflow while a correlated BamTx is awaiting its final packet ack must not wedge the session,
+// and a non-correlated port still completes normally and cancels immediately on SendResult::Failed.
+TEST_CASE(bam_event_overflow_and_uncorrelated_port_behave_cleanly)
+{
+    struct StubPort final : vehicle_sil::can::Port
+    {
+        vehicle_sil::can::TransmitCapabilities caps = vehicle_sil::can::TransmitCapabilities::Correlated;
+        std::function<vehicle_sil::can::SendResult(const TimedFrame&, std::uint64_t)> on_send;
+        std::vector<vehicle_sil::can::PortEvent> events;
+
+        [[nodiscard]] vehicle_sil::can::TimeDomain time_domain() const noexcept override
+        {
+            return vehicle_sil::can::TimeDomain::Virtual;
+        }
+        [[nodiscard]] vehicle_sil::can::TransmitCapabilities transmit_capabilities() const noexcept override
+        {
+            return caps;
+        }
+        std::size_t release_before(SimTime, vehicle_sil::can::FrameSink) override { return 0; }
+        vehicle_sil::can::SendResult send(const TimedFrame& frame) override { return send(frame, 0); }
+        vehicle_sil::can::SendResult send(const TimedFrame& frame, std::uint64_t token) override
+        {
+            return on_send ? on_send(frame, token) : vehicle_sil::can::SendResult::Accepted;
+        }
+        std::size_t release_events_before(SimTime now, vehicle_sil::can::PortEventSink sink) override
+        {
+            std::size_t released = 0;
+            std::vector<vehicle_sil::can::PortEvent> remaining;
+            for (const auto& e : events)
+            {
+                if (e.time < now)
+                {
+                    sink(e);
+                    ++released;
+                }
+                else
+                {
+                    remaining.push_back(e);
+                }
+            }
+            events = std::move(remaining);
+            return released;
+        }
+    };
+
+    // (a) Correlated port drops the final packet's outcome and reports EventOverflow instead:
+    // the awaiting BAM must cancel conservatively (never synthesize Completed) and free the session
+    // so a later confirmed BAM completes cleanly.
+    {
+        StubPort port;
+        port.caps = vehicle_sil::can::TransmitCapabilities::Correlated;
+        int dt2Count = 0;
+        port.on_send = [&](const TimedFrame& tf, std::uint64_t token) {
+            if (is_dt(tf, 2))
+            {
+                if (++dt2Count == 1)
+                {
+                    vehicle_sil::can::PortEvent ov;
+                    ov.kind = vehicle_sil::can::PortEvent::Kind::EventOverflow;
+                    ov.time = tf.time + 1ms;
+                    ov.count = 1;
+                    port.events.push_back(ov);
+                }
+                else
+                {
+                    vehicle_sil::can::PortEvent ok;
+                    ok.kind = vehicle_sil::can::PortEvent::Kind::TransmitCompleted;
+                    ok.time = tf.time;
+                    ok.id = tf.frame.id;
+                    ok.send_time = tf.time;
+                    ok.token = token;
+                    ok.correlated = true;
+                    port.events.push_back(ok);
+                }
+            }
+            return vehicle_sil::can::SendResult::Accepted;
+        };
+        Network net(quiet());
+        Node& node = net.add_node({kA});
+        Ends ends;
+        ends.attach(node);
+        vehicle_sil::can::Host host;
+        host.add(net, port);
+        host.set_application([&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(node.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(200ms))
+            {
+                CHECK(node.send(Pgn{0xFEE3}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+        });
+        vehicle_sil::step::StepDriver driver;
+        driver.add(host, 10ms);
+        driver.run_until(at(400ms));
+        CHECK_EQ(ends.list.size(), 2u);
+        CHECK(ends.list[0].result == TransferResult::Cancelled);
+        CHECK(ends.list[0].reason == AbortReason::None);
+        CHECK(!ends.list[0].all_packets_sent);
+        CHECK(ends.list[0].time == at(101ms));
+        CHECK(ends.list[1].result == TransferResult::Completed);
+        CHECK(ends.list[1].all_packets_sent);
+        CHECK_EQ(net.statistics().transport_sessions_cancelled, 1u);
+        CHECK_EQ(net.statistics().transport_messages_sent, 1u);
+    }
+
+    // (b) Non-correlated port: synchronous SendResult::Failed on TP.CM_BAM cancels immediately;
+    // subsequent accepted BAM completes normally without waiting for PortEvents.
+    {
+        StubPort port;
+        port.caps = vehicle_sil::can::TransmitCapabilities::None;
+        bool failFirst = true;
+        port.on_send = [&](const TimedFrame&, std::uint64_t) {
+            if (failFirst)
+            {
+                failFirst = false;
+                return vehicle_sil::can::SendResult::Failed;
+            }
+            return vehicle_sil::can::SendResult::Accepted;
+        };
+        Network net(quiet());
+        Node& node = net.add_node({kA});
+        Ends ends;
+        ends.attach(node);
+        vehicle_sil::can::Host host;
+        host.add(net, port);
+        host.set_application([&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(node.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(50ms))
+            {
+                CHECK(node.send(Pgn{0xFEE3}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+        });
+        vehicle_sil::step::StepDriver driver;
+        driver.add(host, 10ms);
+        driver.run_until(at(250ms));
+        CHECK_EQ(ends.list.size(), 2u);
+        CHECK(ends.list[0].result == TransferResult::Cancelled);
+        CHECK(!ends.list[0].all_packets_sent);
+        CHECK(ends.list[1].result == TransferResult::Completed);
+        CHECK(ends.list[1].all_packets_sent);
+    }
+}
+
+// When EventOverflow occurs while the final BAM TP.DT packet is in flight and subsequently fails
+// (canceled by a TX outage), the BAM must report Cancelled (never Completed) and must not double-end
+// when the delayed TransmitFailed arrives in a later step.
+TEST_CASE(bam_event_overflow_with_canceled_final_packet_never_reports_completed)
+{
+    // (a) Real VirtualCanBus with event_capacity = 4: 6 single frames flush alongside TP.DT #2
+    // while TP.DT #2 fails asynchronously, overflowing the port's event queue.
+    {
+        vehicle_sil::can::VirtualCanBusOptions busOptions;
+        busOptions.timing = vehicle_sil::can::VirtualCanBusTiming{50'000, 64, 10ms};
+        vehicle_sil::can::VirtualCanBus bus(busOptions);
+        vehicle_sil::can::VirtualCanBusEndpointOptions epOptions;
+        epOptions.event_capacity = 4;
+        auto& portA = bus.attach(epOptions);
+        auto& portB = bus.attach();
+
+        portA.set_fault_injector([](const TimedFrame& f) {
+            return is_dt(f, 2) ? FaultAction::transmit_failed() : FaultAction::deliver();
+        });
+
+        Network netA(quiet());
+        Network netB(quiet());
+        Node& nodeA = netA.add_node({kA});
+        Node& nodeB = netB.add_node({kB});
+        Ends endsA;
+        endsA.attach(nodeA);
+        Inbox inboxB;
+        inboxB.attach(nodeB);
+
+        vehicle_sil::can::Host hostA;
+        vehicle_sil::can::Host hostB;
+        hostA.add(netA, portA);
+        hostB.add(netB, portB);
+        hostA.set_application([&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(nodeA.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(100ms))
+            {
+                // Flush 6 single-frame messages alongside TP.DT #2 to overflow event_capacity = 4.
+                for (std::uint8_t i = 0; i < 6; ++i)
+                {
+                    CHECK(nodeA.send(Pgn{0xFF20u + i}, Bytes{i}, kGlobal) == SendStatus::Ok);
+                }
+            }
+        });
+
+        vehicle_sil::step::StepDriver driver;
+        driver.add(hostA, 20ms);
+        driver.add(hostB, 20ms);
+        driver.run_until(at(300ms));
+
+        for (const auto& m : inboxB.seen)
+        {
+            CHECK(m.pgn != 0xFECAu);
+        }
+        CHECK_EQ(endsA.list.size(), 1u);
+        CHECK(endsA.list[0].result == TransferResult::Cancelled);
+        CHECK(endsA.list[0].reason == AbortReason::None);
+        CHECK(!endsA.list[0].all_packets_sent);
+        CHECK_EQ(netA.statistics().transport_messages_sent, 0u);
+        CHECK_EQ(netA.statistics().transport_sessions_cancelled, 1u);
+    }
+
+    // (b) EventOverflow arrives at 109 ms (step 110 ms) BEFORE the actual correlated TransmitFailed
+    // for TP.DT #2 arrives at 110 ms (step 120 ms): must cancel once at 109 ms, never synthesize
+    // Completed, and ignore the later TransmitFailed without double-ending.
+    {
+        struct OverflowThenFailPort final : vehicle_sil::can::Port
+        {
+            std::vector<vehicle_sil::can::PortEvent> events;
+
+            [[nodiscard]] vehicle_sil::can::TimeDomain time_domain() const noexcept override
+            {
+                return vehicle_sil::can::TimeDomain::Virtual;
+            }
+            [[nodiscard]] vehicle_sil::can::TransmitCapabilities transmit_capabilities() const noexcept override
+            {
+                return vehicle_sil::can::TransmitCapabilities::Correlated;
+            }
+            std::size_t release_before(SimTime, vehicle_sil::can::FrameSink) override { return 0; }
+            vehicle_sil::can::SendResult send(const TimedFrame& frame) override { return send(frame, 0); }
+            vehicle_sil::can::SendResult send(const TimedFrame& tf, std::uint64_t token) override
+            {
+                if (is_dt(tf, 2))
+                {
+                    vehicle_sil::can::PortEvent ov;
+                    ov.kind = vehicle_sil::can::PortEvent::Kind::EventOverflow;
+                    ov.time = at(109ms);
+                    ov.count = 2;
+                    events.push_back(ov);
+
+                    vehicle_sil::can::PortEvent fail;
+                    fail.kind = vehicle_sil::can::PortEvent::Kind::TransmitFailed;
+                    fail.time = at(110ms);
+                    fail.id = tf.frame.id;
+                    fail.send_time = tf.time;
+                    fail.token = token;
+                    fail.correlated = true;
+                    events.push_back(fail);
+                }
+                return vehicle_sil::can::SendResult::Accepted;
+            }
+            std::size_t release_events_before(SimTime now, vehicle_sil::can::PortEventSink sink) override
+            {
+                std::size_t released = 0;
+                std::vector<vehicle_sil::can::PortEvent> remaining;
+                for (const auto& e : events)
+                {
+                    if (e.time < now)
+                    {
+                        sink(e);
+                        ++released;
+                    }
+                    else
+                    {
+                        remaining.push_back(e);
+                    }
+                }
+                events = std::move(remaining);
+                return released;
+            }
+        };
+
+        OverflowThenFailPort port;
+        Network net(quiet());
+        Node& node = net.add_node({kA});
+        Ends ends;
+        ends.attach(node);
+        vehicle_sil::can::Host host;
+        host.add(net, port);
+        host.set_application([&](SimTime now) {
+            if (now == at(0ms))
+            {
+                CHECK(node.send(Pgn{0xFECA}, payload(14), kGlobal) == SendStatus::Ok);
+            }
+        });
+        vehicle_sil::step::StepDriver driver;
+        driver.add(host, 10ms);
+        driver.run_until(at(150ms));
+
+        CHECK_EQ(ends.list.size(), 1u);
+        CHECK(ends.list[0].result == TransferResult::Cancelled);
+        CHECK(ends.list[0].reason == AbortReason::None);
+        CHECK(!ends.list[0].all_packets_sent);
+        CHECK(ends.list[0].time == at(109ms));
+        CHECK_EQ(net.statistics().transport_messages_sent, 0u);
+        CHECK_EQ(net.statistics().transport_sessions_cancelled, 1u);
+        CHECK_EQ(net.statistics().transmit_failures, 1u);
+    }
+}
+
+// Within a single step, BAM port-event outcomes must fire in causal timestamp order relative to
+// received frames (e.g. Address Claim) and application timers.
+TEST_CASE(bam_port_event_follows_causal_order_with_address_claim_and_timers)
+{
+    struct TimedStubPort final : vehicle_sil::can::Port
+    {
+        std::vector<TimedFrame> rx;
+        std::vector<vehicle_sil::can::PortEvent> events;
+        std::function<void(const TimedFrame&, std::uint64_t)> on_send;
+
+        [[nodiscard]] vehicle_sil::can::TimeDomain time_domain() const noexcept override
+        {
+            return vehicle_sil::can::TimeDomain::Virtual;
+        }
+        [[nodiscard]] vehicle_sil::can::TransmitCapabilities transmit_capabilities() const noexcept override
+        {
+            return vehicle_sil::can::TransmitCapabilities::Correlated;
+        }
+        std::size_t release_before(SimTime now, vehicle_sil::can::FrameSink sink) override
+        {
+            std::size_t released = 0;
+            std::vector<TimedFrame> remaining;
+            for (const auto& f : rx)
+            {
+                if (f.time < now)
+                {
+                    sink(f);
+                    ++released;
+                }
+                else
+                {
+                    remaining.push_back(f);
+                }
+            }
+            rx = std::move(remaining);
+            return released;
+        }
+        vehicle_sil::can::SendResult send(const TimedFrame& frame) override { return send(frame, 0); }
+        vehicle_sil::can::SendResult send(const TimedFrame& frame, std::uint64_t token) override
+        {
+            if (on_send)
+            {
+                on_send(frame, token);
+            }
+            return vehicle_sil::can::SendResult::Accepted;
+        }
+        std::size_t release_events_before(SimTime now, vehicle_sil::can::PortEventSink sink) override
+        {
+            std::size_t released = 0;
+            std::vector<vehicle_sil::can::PortEvent> remaining;
+            for (const auto& e : events)
+            {
+                if (e.time < now)
+                {
+                    sink(e);
+                    ++released;
+                }
+                else
+                {
+                    remaining.push_back(e);
+                }
+            }
+            events = std::move(remaining);
+            return released;
+        }
+    };
+
+    // Case 1: Address Claim (350.262 ms) < Timer (354 ms) < BAM TransmitFailed (355 ms) in step 360 ms.
+    // The Address Claim must cancel the BAM at 350.262 ms after moving to 0x81 so a retry started in
+    // on_transfer_end binds to 0x81 and survives, and timestamps stay strictly monotonic.
+    {
+        TimedStubPort port;
+        Network net(quiet());
+        Node& us = net.add_node({0x80, Name{kAacName}});
+        std::vector<std::pair<SimTime, std::string>> log;
+        std::vector<TransferEnd> ends;
+        bool retried = false;
+        vehicle_sil::j1939::Timer appTimer(net, vehicle_sil::j1939::TimerKind::Scheduled,
+                                           [&] { log.emplace_back(net.event_time(), "timer"); });
+
+        us.on_address_change([&](const AddressChange& c) {
+            if (c.time >= at(300ms))
+            {
+                log.emplace_back(c.time, "addr:" + std::to_string(c.address));
+            }
+        });
+        us.on_transfer_end([&](const TransferEnd& e) {
+            ends.push_back(e);
+            log.emplace_back(e.time, "end:" + std::to_string(e.pgn.value()) + ":" + std::to_string(us.address()));
+            if (!retried && e.pgn == Pgn{0xFECA})
+            {
+                retried = true;
+                CHECK_EQ(us.address(), 0x81u);
+                CHECK(us.send(Pgn{0xEF00}, payload(20), 0x20) == SendStatus::Ok);
+            }
+        });
+
+        port.on_send = [&](const TimedFrame& tf, std::uint64_t token) {
+            if (is_dt(tf, 1) && tf.time == at(350ms))
+            {
+                vehicle_sil::can::PortEvent fail;
+                fail.kind = vehicle_sil::can::PortEvent::Kind::TransmitFailed;
+                fail.time = at(355ms);
+                fail.id = tf.frame.id;
+                fail.send_time = tf.time;
+                fail.token = token;
+                fail.correlated = true;
+                port.events.push_back(fail);
+            }
+        };
+
+        vehicle_sil::can::Host host;
+        host.add(net, port);
+        host.set_application([&](SimTime now) {
+            if (now == at(300ms))
+            {
+                CHECK(us.send(Pgn{0xFECA}, payload(28), kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(350ms))
+            {
+                appTimer.start_after(4ms);
+                port.rx.push_back(TimedFrame{at(350'262'000ns), to_can(claim_frame(0x80, kAacName - 1))});
+            }
+        });
+
+        vehicle_sil::step::StepDriver driver;
+        driver.add(host, 10ms);
+        driver.run_until(at(370ms));
+
+        CHECK(retried);
+        CHECK_EQ(us.address(), 0x81u);
+        // Only the BAM ended (at 350.262 ms); the retry RTS/CTS started on 0x81 was NOT destroyed.
+        CHECK_EQ(ends.size(), 1u);
+        CHECK(ends[0].pgn == Pgn{0xFECA});
+        CHECK(ends[0].result == TransferResult::Cancelled);
+        CHECK(ends[0].time == at(350'262'000ns));
+        // Causal order: address change & BAM cancel at 350.262 ms, then appTimer at 354 ms.
+        CHECK_EQ(log.size(), 3u);
+        for (std::size_t i = 1; i < log.size(); ++i)
+        {
+            CHECK(log[i - 1].first <= log[i].first);
+        }
+        CHECK(log[0].first == at(350'262'000ns));
+        CHECK(log[1].first == at(350'262'000ns));
+        CHECK(log[2].first == at(354ms));
+        CHECK(log[2].second == "timer");
+    }
+
+    // Case 2: BAM TransmitFailed (351 ms) < Timer (354 ms) < Address Claim (355 ms) in step 360 ms.
+    // Must fire strictly in 351 ms -> 354 ms -> 355 ms order.
+    {
+        TimedStubPort port;
+        Network net(quiet());
+        Node& us = net.add_node({0x80, Name{kAacName}});
+        std::vector<std::pair<SimTime, std::string>> log;
+        vehicle_sil::j1939::Timer appTimer(net, vehicle_sil::j1939::TimerKind::Scheduled,
+                                           [&] { log.emplace_back(net.event_time(), "timer"); });
+        us.on_address_change([&](const AddressChange& c) {
+            if (c.time >= at(300ms))
+            {
+                log.emplace_back(c.time, "addr");
+            }
+        });
+        us.on_transfer_end([&](const TransferEnd& e) {
+            log.emplace_back(e.time, "end");
+            CHECK(e.result == TransferResult::Cancelled);
+        });
+
+        port.on_send = [&](const TimedFrame& tf, std::uint64_t token) {
+            if (is_dt(tf, 1) && tf.time == at(350ms))
+            {
+                vehicle_sil::can::PortEvent fail;
+                fail.kind = vehicle_sil::can::PortEvent::Kind::TransmitFailed;
+                fail.time = at(351ms);
+                fail.id = tf.frame.id;
+                fail.send_time = tf.time;
+                fail.token = token;
+                fail.correlated = true;
+                port.events.push_back(fail);
+            }
+        };
+
+        vehicle_sil::can::Host host;
+        host.add(net, port);
+        host.set_application([&](SimTime now) {
+            if (now == at(300ms))
+            {
+                CHECK(us.send(Pgn{0xFECA}, payload(28), kGlobal) == SendStatus::Ok);
+            }
+            else if (now == at(350ms))
+            {
+                appTimer.start_after(4ms);
+                port.rx.push_back(TimedFrame{at(355ms), to_can(claim_frame(0x80, kAacName - 1))});
+            }
+        });
+
+        vehicle_sil::step::StepDriver driver;
+        driver.add(host, 10ms);
+        driver.run_until(at(370ms));
+
+        CHECK_EQ(log.size(), 3u);
+        CHECK(log[0] == (std::pair<SimTime, std::string>{at(351ms), "end"}));
+        CHECK(log[1] == (std::pair<SimTime, std::string>{at(354ms), "timer"}));
+        CHECK(log[2] == (std::pair<SimTime, std::string>{at(355ms), "addr"}));
+    }
 }

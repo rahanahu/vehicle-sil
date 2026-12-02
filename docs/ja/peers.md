@@ -172,6 +172,7 @@ $B/tools/sim_controller/vehicle_sil_sim_controller --registry-uri $URI --require
 - 実行ファイルを Vector のもの（CANoe のライセンスが必要）に替えて動かすことは、まだ確認していません。
 - `SilKitCanPort` を使うピアでは、`SilKitCanPortOptions::transmit_queue_capacity` を `--transmit-queue`（既定 64）以下にしてください。
 - シミュレーターの送信キューがあふれると、フレームは送信されません。
+- `[from_ms, until_ms)` で CAN 通信を選択的に遮断するには、`vehicle_sil_can_bus_simulator` に `--fault <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>`（複数指定可）を渡します。これは仮想時間の同期や受動的な `vehicle_sil_can_tap_*` 観測（`preserve_tap = true`）を保ったまま行う通信路遮断（Bus Off ではない）であり、ワイヤ区間 `[tx.start, tx.end]` が `[from_ms, until_ms)` と重なるフレームを抑止します（TX/RX の境界対称性はフレーム単位で成立しますが、`until_ms` 直前の複数フレーム連続送信では `tx` 遮断が送信側キューを破棄するのに対し、`rx` 遮断では健全な送信側キューの残りが `until_ms` 以降に配送され得ます）。`from_ms` と `until_ms` は `SimulationStepSizeNanoseconds` の倍数に揃えてください。
 - ルール、決定論の前提、制限は [internals/can.md](../internals/can.md) の「Bus timing (`CanBusModel`)」と「Simple CAN Network Simulator (`vehicle_sil::can_netsim`, `vehicle_sil_can_bus_simulator`)」にあります。
 
 ## 関連するドキュメント

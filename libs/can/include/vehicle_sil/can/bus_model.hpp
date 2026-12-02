@@ -123,6 +123,11 @@ public:
     /// Changes the bit rate of later transmissions (> 0, std::invalid_argument otherwise).
     void set_bitrate(std::uint32_t bitrate);
 
+    /// Truncates `bus_free()` to `at` when `at < bus_free()` (for example, when a network
+    /// simulator cuts a sender's wire mid-frame at `at` so the bus becomes idle at `at`).
+    /// Throws std::invalid_argument if `at < SimTime{}`.
+    void truncate_bus_free(SimTime at);
+
     [[nodiscard]] std::uint32_t bitrate() const noexcept { return bitrate_; }
     /// End of the last transmission (the bus is busy before it).
     [[nodiscard]] SimTime bus_free() const noexcept { return bus_free_; }
