@@ -317,6 +317,50 @@ void events_usage(const Options& o)
                     value_of(tail[n - 1], "event") == "result",
                 what + ": the phase ended, the state of the end, then the result:\n" + run.standard_output);
     }
+
+#ifndef _WIN32
+    // Normal exit joins EventStream and POSIX stdin reader threads cleanly (under ThreadSanitizer's
+    // default atexit_sleep_ms=1000, any live detached thread at exit forces >= 1000 ms).
+    const auto fastest_exit_ms = [&](bool open_stdin, const std::vector<std::string>& args,
+                                     const std::string& initial_stdin, int expected_code) {
+        std::chrono::milliseconds best{999999};
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            vehicle_sil::process::ProcessOptions opts;
+            opts.working_directory = dir;
+            opts.input = open_stdin;
+            const auto from = std::chrono::steady_clock::now();
+            vehicle_sil::process::Process proc(o.launch, args, std::move(opts));
+            if (open_stdin && !initial_stdin.empty())
+            {
+                require(proc.write_input(initial_stdin), "write initial stdin");
+            }
+            // Keep stdin open across wait_for() when open_stdin is true.
+            const auto status = proc.wait_for(scaled_timeout(10s));
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
+            proc.finish_output(scaled_timeout(5s));
+            require(status.has_value() && !status->signal && status->code == expected_code,
+                    "clean exit status " + std::to_string(expected_code) + ", got " + code_text(status));
+            best = std::min(best, elapsed);
+        }
+        return best;
+    };
+    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0);
+    const auto limit_ms = std::max(std::chrono::milliseconds{750}, baseline_ms + std::chrono::milliseconds{700});
+    const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0);
+    const auto open_serve_ms =
+        fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3);
+    const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3);
+    const auto limit_note =
+        " ms (limit " + std::to_string(limit_ms.count()) + " ms, baseline " + std::to_string(baseline_ms.count()) + " ms)";
+    require(devnull_ms < limit_ms,
+            "serve --once with /dev/null stdin joins cleanly, took " + std::to_string(devnull_ms.count()) + limit_note);
+    require(open_serve_ms < limit_ms,
+            "serve --once with open stdin joins cleanly, took " + std::to_string(open_serve_ms.count()) + limit_note);
+    require(open_run_ms < limit_ms,
+            "run --stdin-commands with open stdin joins cleanly, took " + std::to_string(open_run_ms.count()) + limit_note);
+#endif
 }
 
 /// Two ECUs that run until they are stopped (no stop_at_ms), with their process IDs in files.
@@ -423,6 +467,37 @@ void stdin_stop(const Options& o)
             "the time is written when it moves:\n" + (times.empty() ? std::string{} : times[0]));
     const auto beats = events_with(lines, {"\"event\":\"heartbeat\""});
     require(!beats.empty() && members_of(beats[0]).empty(), "a heartbeat has no members:\n" + beats[0]);
+
+    // A final command line without a trailing newline right before EOF is flushed and applied
+    // (stopping cleanly with 0, not interrupted by end of input with 130) in both serve and run.
+    {
+        const fs::path tailDir = two_ecus(o);
+        Live tail(o, tailDir, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
+        tail.wait_for({"\"phase\":\"running\""});
+        tail.write("{\"command\":\"stop\"}");
+        tail.process().close_input();
+        const auto [tailStatus, tailLines] = tail.finish();
+        const bool tailGone = all_gone(tailDir, {"Engine.pid", "Brake.pid"}, 30s);
+        expect_stopped_in_order(tailStatus, tailLines, "stop command");
+        require(tailGone, "no participant is left after unterminated stop command on serve");
+    }
+    {
+        const fs::path runDir = two_ecus(o);
+        Live runTail(o, runDir, {"run", "--json", "--stdin-commands", "--start-paused", "sim.yaml"});
+        require(read_pid((runDir / "Engine.pid").string(), 60s) > 0 &&
+                    read_pid((runDir / "Brake.pid").string(), 60s) > 0,
+                "participants started for run --stdin-commands");
+        runTail.write("{\"command\":\"stop\"}");
+        runTail.process().close_input();
+        const auto [runStatus, runLines] = runTail.finish_unchecked();
+        const bool runGone = all_gone(runDir, {"Engine.pid", "Brake.pid"}, 30s);
+        const std::string runOut = out_of(runLines);
+        require(runStatus.has_value() && runStatus->code == 0 && !runStatus->signal &&
+                    contains(runOut, "\"result\": \"stopped\"") &&
+                    contains(runOut, "\"interrupted_by\": \"stop command\""),
+                "unterminated stop command before EOF stops run --stdin-commands cleanly:\n" + runOut);
+        require(runGone, "no participant is left after unterminated stop command on run");
+    }
 }
 
 void stdin_eof(const Options& o)
@@ -1188,6 +1263,66 @@ void events_output(const Options& o)
     expect_code(none, 4, "serve --once without a standard output");
     require(contains(none.standard_error, "error: serve needs a standard output to write the events to"),
             "the error on stderr:\n" + none.standard_error);
+
+    // A full blocking standard output pipe whose reader never reads, with standard input kept open:
+    // the launcher gives up after --events-stall-ms and exits cleanly within bounded time.
+    {
+        int out_fds[2] = {-1, -1};
+        int in_fds[2] = {-1, -1};
+        require(::pipe(out_fds) == 0 && ::pipe(in_fds) == 0, "pipes for stalled stdout");
+        const int orig_flags = ::fcntl(out_fds[1], F_GETFL);
+        require(orig_flags >= 0 && ::fcntl(out_fds[1], F_SETFL, orig_flags | O_NONBLOCK) == 0, "set O_NONBLOCK");
+        const std::string fill(4096, 'x');
+        while (::write(out_fds[1], fill.data(), fill.size()) > 0)
+        {
+        }
+        require(::fcntl(out_fds[1], F_SETFL, orig_flags) == 0, "restore blocking stdout pipe");
+        const std::string prog = o.launch.string();
+        const std::string dir_str = dir.string();
+        const auto start = std::chrono::steady_clock::now();
+        const pid_t pid = ::fork();
+        if (pid == 0)
+        {
+            const int err_null = ::open("/dev/null", O_WRONLY);
+            if (::chdir(dir_str.c_str()) != 0 || ::dup2(in_fds[0], STDIN_FILENO) < 0 ||
+                ::dup2(out_fds[1], STDOUT_FILENO) < 0 || (err_null >= 0 && ::dup2(err_null, STDERR_FILENO) < 0))
+            {
+                ::_exit(126);
+            }
+            if (err_null >= 0)
+            {
+                ::close(err_null);
+            }
+            ::close(in_fds[0]);
+            ::close(in_fds[1]);
+            ::close(out_fds[0]);
+            ::close(out_fds[1]);
+            ::execl(prog.c_str(), prog.c_str(), "serve", "--once", "--events-stall-ms", "1000", "sim.yaml",
+                    static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        require(pid > 0, "fork stalled stdout");
+        ::close(in_fds[0]);
+        ::close(out_fds[1]);
+        int wstatus = 0;
+        pid_t got_pid = 0;
+        const auto deadline = start + scaled_timeout(15s);
+        while ((got_pid = ::waitpid(pid, &wstatus, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(20ms);
+        }
+        if (got_pid == 0)
+        {
+            ::kill(pid, SIGKILL);
+            static_cast<void>(::waitpid(pid, &wstatus, 0));
+        }
+        ::close(out_fds[0]);
+        ::close(in_fds[1]);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        require(got_pid == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 130,
+                "stalled stdout pipe with open stdin exits cleanly with 130 (took " + std::to_string(elapsed.count()) + " ms)");
+    }
 #endif
 }
 

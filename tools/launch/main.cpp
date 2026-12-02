@@ -28,8 +28,9 @@
 // run the
 // controller's steps (the gate holds them). They meet in the event stream (a queue: no thread
 // that makes an event waits; events.hpp says what holds), in TimeCommands and in the stop
-// requests (atomics, as the signal handler). Only main is ever waited for: the others are
-// detached and may still wait when the process ends. With --control (a build with the control
+// requests (atomics, as the signal handler). On normal exit main stops and joins the stdin reader
+// (POSIX) and the event stream's threads, detaching only a thread still blocked past its shutdown
+// limit. With --control (a build with the control
 // server), gRPC's threads serve the clients: their time operations go through the same
 // TimeCommands (source "control_server"), a Stop is a stop request like {"command":"stop"}, and
 // their writes and reads go to the run's hub; the run (launch::run_file()) makes the server from
@@ -129,9 +130,23 @@ bool write_stdout(const std::string& text)
     return std::fflush(stdout) == 0 && written;
 }
 
-/// What the threads of run share that must outlive main() (the reader of standard input and the
-/// threads of the events are never joined: they may still wait when the process ends). Made
-/// once, never destroyed.
+struct StdinReader
+{
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop_requested{false};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool done = false;
+    std::thread thread;
+#ifndef _WIN32
+    int wake_read_fd = -1;
+    int wake_write_fd = -1;
+#endif
+};
+
+/// What the threads of run share that must outlive main() (on normal exit the threads are stopped
+/// and joined, and only left detached if a stalled stream or open Windows stdin blocks past the
+/// shutdown limit). Made once, never destroyed.
 struct Shared
 {
     /// One line at a time on stderr. A thread other than main may hold it for as long as stderr
@@ -150,6 +165,7 @@ struct Shared
     /// nothing may wait for stderr, so they are kept here and written outside it.
     std::mutex stdin_notes_mutex;
     std::vector<std::string> stdin_notes;
+    StdinReader stdin_reader;
 };
 
 Shared& shared()
@@ -297,17 +313,29 @@ void write_stderr_line_without_waiting(std::string line)
         bool done = false;
     };
     const auto done = std::make_shared<Done>();
-    std::thread([done, line = std::move(line)] {
-        {
-            const std::lock_guard lock(shared().stderr_mutex);
-            write_stderr_line_directly(line);
-        }
-        const std::lock_guard lock(done->mutex);
-        done->done = true;
-        done->changed.notify_all();
-    }).detach();
-    std::unique_lock lock(done->mutex);
-    done->changed.wait_for(lock, kStderrWait, [&done] { return done->done; });
+    std::thread writer;
+    try
+    {
+        writer = std::thread([done, line = std::move(line)] {
+            {
+                const std::lock_guard lock(shared().stderr_mutex);
+                write_stderr_line_directly(line);
+            }
+            const std::lock_guard lock(done->mutex);
+            done->done = true;
+            done->changed.notify_all();
+        });
+    }
+    catch (...)
+    {
+        return;
+    }
+    bool finished = false;
+    {
+        std::unique_lock lock(done->mutex);
+        finished = done->changed.wait_for(lock, kStderrWait, [&done] { return done->done; });
+    }
+    finished ? writer.join() : writer.detach();
 }
 
 // --- interrupts and stop requests (run) ---
@@ -443,7 +471,73 @@ std::string interrupt_name() { return source_name(g_stops.first()); }
 HANDLE g_events_handle = INVALID_HANDLE_VALUE;
 #else
 int g_events_fd = -1;
+int g_events_wake_read_fd = -1;
+int g_events_wake_write_fd = -1;
+std::atomic<bool> g_events_stop{false};
+
+/// Creates a non-inheritable self-pipe at descriptors >= 3 so closed 0/1/2 are never reused.
+bool make_wake_pipe(int& read_fd, int& write_fd) noexcept
+{
+    int fds[2] = {-1, -1};
+#ifdef __linux__
+    if (::pipe2(fds, O_CLOEXEC) != 0)
+    {
+        return false;
+    }
+#else
+    if (::pipe(fds) != 0)
+    {
+        return false;
+    }
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 #endif
+    const auto above_std = [](int fd) noexcept {
+        if (fd < 0 || fd >= 3)
+        {
+            return fd;
+        }
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        ::close(fd);
+        return moved;
+    };
+    fds[0] = above_std(fds[0]);
+    fds[1] = above_std(fds[1]);
+    if (fds[0] < 0 || fds[1] < 0)
+    {
+        if (fds[0] >= 0)
+        {
+            ::close(fds[0]);
+        }
+        if (fds[1] >= 0)
+        {
+            ::close(fds[1]);
+        }
+        return false;
+    }
+    read_fd = fds[0];
+    write_fd = fds[1];
+    return true;
+}
+#endif
+
+void cancel_events_write() noexcept
+{
+#ifdef _WIN32
+    if (g_events_handle != INVALID_HANDLE_VALUE)
+    {
+        CancelIoEx(g_events_handle, nullptr);
+    }
+#else
+    if (!g_events_stop.exchange(true) && g_events_wake_write_fd >= 0)
+    {
+        const char wake = 1;
+        while (::write(g_events_wake_write_fd, &wake, 1) < 0 && errno == EINTR)
+        {
+        }
+    }
+#endif
+}
 
 /// Takes the standard output for the events alone: the events go to a copy of it, and the
 /// process's standard output becomes its standard error, so that nothing else (a library that
@@ -472,6 +566,7 @@ bool take_stdout_for_events()
     {
         return false;
     }
+    static_cast<void>(make_wake_pipe(g_events_wake_read_fd, g_events_wake_write_fd));
     if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
     {
         const int null = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
@@ -519,6 +614,34 @@ launch::EventWrite write_events(std::string_view bytes)
     out.bytes = written;
     return out;
 #else
+    if (g_events_stop.load())
+    {
+        out.failed = true;
+        out.error = "the write was stopped";
+        return out;
+    }
+    const int flags = ::fcntl(g_events_fd, F_GETFL);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0 && g_events_wake_read_fd >= 0)
+    {
+        pollfd waits[2] = {{g_events_fd, POLLOUT, 0}, {g_events_wake_read_fd, POLLIN, 0}};
+        const int rc = ::poll(waits, 2, -1);
+        if (rc < 0)
+        {
+            if (errno == EINTR)
+            {
+                return out;
+            }
+            out.failed = true;
+            out.error = std::string("the standard output cannot be written: ") + std::strerror(errno);
+            return out;
+        }
+        if (waits[1].revents != 0 || g_events_stop.load())
+        {
+            out.failed = true;
+            out.error = "the write was stopped";
+            return out;
+        }
+    }
     const ssize_t written = ::write(g_events_fd, bytes.data(), bytes.size());
     if (written >= 0)
     {
@@ -529,8 +652,21 @@ launch::EventWrite write_events(std::string_view bytes)
     if (error == EAGAIN || error == EWOULDBLOCK)
     {
         // O_NONBLOCK is set on the output (by whoever shares it): until there is room.
-        pollfd wait{g_events_fd, POLLOUT, 0};
-        static_cast<void>(::poll(&wait, 1, 100));
+        if (g_events_wake_read_fd >= 0)
+        {
+            pollfd waits[2] = {{g_events_fd, POLLOUT, 0}, {g_events_wake_read_fd, POLLIN, 0}};
+            static_cast<void>(::poll(waits, 2, 100));
+        }
+        else
+        {
+            pollfd wait{g_events_fd, POLLOUT, 0};
+            static_cast<void>(::poll(&wait, 1, 100));
+        }
+        if (g_events_stop.load())
+        {
+            out.failed = true;
+            out.error = "the write was stopped";
+        }
         return out;
     }
     if (error == EINTR)
@@ -558,9 +694,7 @@ void on_events_closed(const std::string& reason)
     {
         g_end.mark(kOutputClosed);
     }
-#ifdef _WIN32
-    CancelIoEx(g_events_handle, nullptr);
-#endif
+    cancel_events_write();
     note_from_thread("vehicle_sil_launch: cannot write the events (" + reason + "): the launcher ends");
 }
 
@@ -630,10 +764,13 @@ void write_stdin_notes(bool from_main)
 }
 
 /// Reads standard input to EOF into `input` (shared by run --stdin-commands and serve).
-void read_stdin_to_end(launch::CommandInput& input)
+/// Returns true when standard input reached EOF (or failed to read), false when stopped by
+/// request_stdin_stop() during process shutdown.
+bool read_stdin_to_end(launch::CommandInput& input)
 {
+    StdinReader& reader = shared().stdin_reader;
     char buffer[4096];
-    while (true)
+    while (!reader.stop_requested.load())
     {
 #ifdef _WIN32
         const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
@@ -641,9 +778,14 @@ void read_stdin_to_end(launch::CommandInput& input)
         SetLastError(ERROR_SUCCESS);
         if (in == nullptr || in == INVALID_HANDLE_VALUE)
         {
-            break;
+            input.finish();
+            return true;
         }
         const BOOL ok = ReadFile(in, buffer, sizeof(buffer), &got, nullptr);
+        if (reader.stop_requested.load())
+        {
+            return false;
+        }
         if (!ok || got == 0)
         {
             // A console's read that Ctrl+C or Ctrl+Break interrupted is no end of input (the
@@ -654,22 +796,187 @@ void read_stdin_to_end(launch::CommandInput& input)
                 Sleep(20);
                 continue;
             }
-            break;
+            input.finish();
+            return true;
         }
 #else
+        if (reader.wake_read_fd >= 0)
+        {
+            pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0}, {reader.wake_read_fd, POLLIN, 0}};
+            const int rc = ::poll(fds, 2, -1);
+            if (rc < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                input.finish();
+                return true;
+            }
+            if (fds[1].revents != 0 || reader.stop_requested.load())
+            {
+                return false;
+            }
+        }
+        else
+        {
+            pollfd fd{STDIN_FILENO, POLLIN, 0};
+            const int rc = ::poll(&fd, 1, 50);
+            if (rc < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                input.finish();
+                return true;
+            }
+            if (reader.stop_requested.load())
+            {
+                return false;
+            }
+            if (rc == 0)
+            {
+                continue;
+            }
+        }
         const ssize_t got = ::read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (got < 0 && errno == EINTR)
+        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
         {
             continue;
         }
         if (got <= 0)
         {
-            break;
+            input.finish();
+            return true;
         }
 #endif
         input.append(std::string_view(buffer, static_cast<std::size_t>(got)));
     }
-    input.finish();
+    return false;
+}
+
+template <class Fn>
+void start_stdin_thread(Fn fn)
+{
+    StdinReader& reader = shared().stdin_reader;
+    // Once: a second reader would take lines of the same standard input.
+    if (reader.started.exchange(true))
+    {
+        return;
+    }
+#ifndef _WIN32
+    static_cast<void>(make_wake_pipe(reader.wake_read_fd, reader.wake_write_fd));
+#endif
+    reader.thread = std::thread([fn = std::move(fn)]() mutable {
+        struct DoneGuard
+        {
+            StdinReader& r;
+            ~DoneGuard()
+            {
+                const std::lock_guard lock(r.mutex);
+                r.done = true;
+                r.changed.notify_all();
+            }
+        } guard{shared().stdin_reader};
+        fn();
+    });
+}
+
+void request_stdin_stop() noexcept
+{
+    StdinReader& reader = shared().stdin_reader;
+    if (!reader.started.load() || reader.stop_requested.exchange(true))
+    {
+        return;
+    }
+#ifndef _WIN32
+    if (reader.wake_write_fd >= 0)
+    {
+        const char wake = 1;
+        while (::write(reader.wake_write_fd, &wake, 1) < 0 && errno == EINTR)
+        {
+        }
+    }
+#endif
+}
+
+void join_stdin_reader()
+{
+    StdinReader& reader = shared().stdin_reader;
+    if (!reader.thread.joinable())
+    {
+#ifndef _WIN32
+        for (int* fd : {&reader.wake_read_fd, &reader.wake_write_fd})
+        {
+            if (*fd >= 0)
+            {
+                ::close(*fd);
+                *fd = -1;
+            }
+        }
+#endif
+        return;
+    }
+    request_stdin_stop();
+    bool finished = false;
+    {
+        std::unique_lock lock(reader.mutex);
+#ifdef _WIN32
+        finished = reader.done;
+#else
+        finished = reader.changed.wait_for(lock, kStderrWait, [&reader] { return reader.done; });
+#endif
+    }
+    if (finished)
+    {
+        reader.thread.join();
+#ifndef _WIN32
+        for (int* fd : {&reader.wake_read_fd, &reader.wake_write_fd})
+        {
+            if (*fd >= 0)
+            {
+                ::close(*fd);
+                *fd = -1;
+            }
+        }
+#endif
+    }
+    else
+    {
+        reader.thread.detach();
+    }
+}
+
+void shutdown_threads()
+{
+    request_stdin_stop();
+    finish_threads();
+    join_stdin_reader();
+    if (shared().events != nullptr)
+    {
+        cancel_events_write();
+        if (shared().events->shutdown())
+        {
+#ifdef _WIN32
+            if (g_events_handle != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(g_events_handle);
+                g_events_handle = INVALID_HANDLE_VALUE;
+            }
+#else
+            for (int* fd : {&g_events_fd, &g_events_wake_read_fd, &g_events_wake_write_fd})
+            {
+                if (*fd >= 0)
+                {
+                    ::close(*fd);
+                    *fd = -1;
+                }
+            }
+#endif
+        }
+    }
+    g_end.withdraw();
 }
 
 /// Reads standard input to its end on a thread of its own (run --stdin-commands): a line on
@@ -678,13 +985,7 @@ void read_stdin_to_end(launch::CommandInput& input)
 /// Its end is a stop unless one was requested before.
 void start_reading_commands()
 {
-    // Once: a second reader would take lines of the same standard input.
-    static std::atomic<bool> started{false};
-    if (started.exchange(true))
-    {
-        return;
-    }
-    std::thread([] {
+    start_stdin_thread([] {
         // Never null: the reader starts from the phase observer of these controls, which are set
         // before the run begins.
         runner::RunControls* controls = shared().controls;
@@ -706,29 +1007,28 @@ void start_reading_commands()
             }
             note_stdin_ignored(command);
         });
-        read_stdin_to_end(input);
-        static_cast<void>(g_stops.request_first(kEndOfInput, [] {}));
-        if (controls != nullptr)
+        if (read_stdin_to_end(input))
         {
-            controls->publish();
+            static_cast<void>(g_stops.request_first(kEndOfInput, [] {}));
+            if (controls != nullptr)
+            {
+                controls->publish();
+            }
         }
-    }).detach();
+    });
 }
 
 /// serve: reads standard input to its end on a thread of its own and hands every line to `serve`
 /// (`serve` outlives the process).
 void start_reading_serve_commands(launch::Serve* serve)
 {
-    static std::atomic<bool> started{false};
-    if (started.exchange(true))
-    {
-        return;
-    }
-    std::thread([serve] {
+    start_stdin_thread([serve] {
         launch::CommandInput input(launch::CommandInput::Serve{}, [serve](const launch::ServeCommand& line) { serve->command(line); });
-        read_stdin_to_end(input);
-        serve->end_of_input();
-    }).detach();
+        if (read_stdin_to_end(input))
+        {
+            serve->end_of_input();
+        }
+    });
 }
 
 // --- output ---
@@ -939,7 +1239,7 @@ int serve(const cli::Args& args, launch::EventStream* events, const std::string&
     options.source_name = source_name;
     options.trace_enabled = vehicle_sil::trace::enabled();
     options.single_run = parsed.once;
-    // Never destroyed: the detached stdin reader and the events' watch thread may call into it until the process ends.
+    // Never destroyed: a fallback-detached thread (stalled stderr or open Windows stdin) may still reference it at exit.
     auto* const server = new launch::Serve(*events, g_end, std::move(options));
     g_serve.store(server);
     start_reading_serve_commands(server);
@@ -1147,8 +1447,8 @@ int main(int argc, char** argv)
         }
         code = cli::kExitSetupFailed;
     }
-    // The reader of stdin and the threads of the events may still wait: they write nothing from here on.
-    finish_threads();
+    // Stop and join the stdin reader and event stream threads on normal exit.
+    shutdown_threads();
     signal_exiting();
     return code;
 }
