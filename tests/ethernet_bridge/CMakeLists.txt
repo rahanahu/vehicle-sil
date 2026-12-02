@@ -6,6 +6,7 @@
 vehicle_sil_add_harness_tests(vehicle_sil_ethernet_bridge_tests
   PREFIX ethernet_bridge LABELS unit ethernet_bridge TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   NO_TSAN_BATCH_SOURCES
+    test_bridge_app.cpp
     test_bridge_on_pcap.cpp
     test_bridge_silkit.cpp
     test_ethernet_bridge.cpp
