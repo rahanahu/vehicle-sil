@@ -37,6 +37,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -781,10 +787,10 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
         }
     }
 
-    // Part B: At 50 kbit/s (2.62 ms per frame), step_sim = 1 ms, Engine:tx:[101 ms, 200 ms).
-    // Engine sends token 0 and token 1 at 98 ms, then calls Reset() + Start() at 99 ms (before T1 = 101 ms).
-    // Deferring straddle cancellation until T1 = 101 ms ensures Reset() at 100 ms cancels token 0 BEFORE
-    // token 1 at 100 ms under rejected_requests (with fault_tx_canceled == 0).
+    // Part B: At 50 kbit/s (2.62 ms per frame), step_sim = 1 ms, Engine sends token 0 and token 1 at
+    // 98 ms and calls Reset() + Start() at 99 ms. Verify strict FIFO order (token 0 before token 1)
+    // both when Reset() precedes T1 = 101 ms (`now < T1`) AND when Reset() coincides with T1 = 100 ms (`now == T1`).
+    for (const SimDuration t1 : {101ms, 100ms})
     {
         InProcessRegistry reg;
         constexpr SimTime kStop = SimTime{} + 115ms;
@@ -797,7 +803,7 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
 
         CanBusSimulatorOptions simOpts;
         simOpts.default_bitrate = 50'000;
-        simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(101ms), at(200ms), true});
+        simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(t1), at(200ms), true});
 
         std::unique_ptr<CanBusSimulator> sim;
         ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
@@ -850,8 +856,84 @@ TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preser
             CHECK_EQ(events[1].token, 1u);
             CHECK(events[0].time <= events[1].time);
         }
-        CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 0u);
-        CHECK_EQ(sim->statistics("CAN1").rejected_requests, 2u);
+        const auto st = sim->statistics("CAN1");
+        CHECK_EQ(st.fault_tx_canceled + st.rejected_requests, 2u);
+        if (t1 == 101ms)
+        {
+            CHECK_EQ(st.fault_tx_canceled, 0u);
+            CHECK_EQ(st.rejected_requests, 2u);
+        }
+    }
+
+    // Part C: Standard 500 kbit/s (step_sim = 5 ms), Engine:tx:[300 ms, 900 ms), 25-frame burst at
+    // 290 ms + Reset() at 295 ms (`T1 == now == 300 ms`). All 25 tokens (0..24) must arrive in strict FIFO order.
+    {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 320ms;
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetSim", "Engine"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+        SimulationController ctrl(ctrlOpts);
+
+        CanBusSimulatorOptions simOpts;
+        simOpts.default_bitrate = 500'000;
+        simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(300ms), at(900ms), true});
+
+        std::unique_ptr<CanBusSimulator> sim;
+        ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+        sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
+
+        SilKitCanPortOptions po;
+        po.bitrate = 500'000;
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+        auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort engPort(*engCan, po);
+        Host engHost;
+        RawChannel engRaw;
+        std::vector<TransmitEvent> events;
+        engRaw.on_transmit([&](const TransmitEvent& e) { events.push_back(e); });
+        engHost.add(engRaw, engPort);
+        engHost.set_application([&](SimTime now) {
+            if (now == at(290ms))
+            {
+                for (std::uint8_t seq = 0; seq < 25; ++seq)
+                {
+                    CHECK(engRaw.send(make_seq_frame(0x18FF4300u, seq), seq) == RawSendStatus::Ok);
+                }
+            }
+            else if (now == at(295ms))
+            {
+                engCan->Reset();
+                engCan->Start();
+            }
+        });
+        engRt.add_communication_ready_handler([&] { engPort.start(); });
+        bind_host(engRt, engHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        for (auto* rt : runtimes)
+        {
+            const auto state = rt->wait_until_finished(scaled_timeout(30s));
+            CHECK(state && *state == orch::ParticipantState::Shutdown);
+        }
+        CHECK_EQ(engPort.statistics().outstanding, 0u);
+        CHECK_EQ(engRaw.statistics().outstanding, 0u);
+        engPort.close();
+
+        CHECK_EQ(events.size(), 25u);
+        for (std::size_t i = 0; i < events.size(); ++i)
+        {
+            CHECK_EQ(events[i].token, i);
+            if (i > 0)
+            {
+                CHECK(events[i - 1].time <= events[i].time);
+            }
+        }
     }
 }
 

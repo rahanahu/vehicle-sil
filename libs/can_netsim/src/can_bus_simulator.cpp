@@ -451,12 +451,29 @@ public:
             producer.Produce(ack, SilKit::Util::MakeSpan(to));
         };
 
+        // Sever a straddling transmission once simulation time reaches its cutoff `cut_at`,
+        // truncating `model_.bus_free()` to `cut_at` so healthy controllers can use the freed bus.
+        // Running this at `now` BEFORE `cancelled` (Reset()) ensures a straddling frame whose
+        // `cut_at <= now` is canceled ahead of queued frames cleared by a simultaneous Reset().
+        const auto resolve_inflight_cut = [&](SimTime segStart) {
+            if (inflight_cut_ && inflight_cut_->cut_at <= segStart)
+            {
+                const SimTime cancelAt = std::max(inflight_cut_->cut_at, last_tx_end_[inflight_cut_->sender_index]);
+                fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                refuse(inflight_cut_->sender, inflight_cut_->frame.id, inflight_cut_->user_context,
+                       sk::CanTransmitStatus::Canceled, cancelAt);
+                model_.truncate_bus_free(inflight_cut_->cut_at);
+                inflight_cut_.reset();
+            }
+        };
+        resolve_inflight_cut(now);
+
         // Cancelled transmit requests (Reset()): the frames that wait for the bus go, before this
         // step decides its transmissions. Any straddling frame still in flight before its future
-        // fault cutoff is also canceled first at `now`, preserving per-sender FIFO ack order.
+        // fault cutoff (`now < cut_at`) is also canceled first at `now`, preserving per-sender FIFO ack order.
         for (const auto& [descriptor, index] : cancelled)
         {
-            if (inflight_cut_ && inflight_cut_->sender_index == index && now < inflight_cut_->cut_at)
+            if (inflight_cut_ && inflight_cut_->sender_index == index)
             {
                 refuse(descriptor, inflight_cut_->frame.id, inflight_cut_->user_context,
                        sk::CanTransmitStatus::Canceled, now);
@@ -470,24 +487,10 @@ public:
             rejected_.fetch_add(removed, std::memory_order_relaxed);
         }
 
-        // Sever a straddling transmission once simulation time reaches its cutoff `cut_at`,
-        // truncating `model_.bus_free()` to `cut_at` so healthy controllers can use the freed bus.
-        const auto resolve_inflight_cut = [&](SimTime segStart) {
-            if (inflight_cut_ && inflight_cut_->cut_at <= segStart)
-            {
-                const SimTime cancelAt = std::max(inflight_cut_->cut_at, last_tx_end_[inflight_cut_->sender_index]);
-                fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
-                refuse(inflight_cut_->sender, inflight_cut_->frame.id, inflight_cut_->user_context,
-                       sk::CanTransmitStatus::Canceled, cancelAt);
-                model_.truncate_bus_free(inflight_cut_->cut_at);
-                inflight_cut_.reset();
-            }
-        };
-
         // Clear any queued frames in `model_` for controllers whose TX cut is active at `segStart`
-        // (boolean union across all rules; idempotent when queue is already empty). Running
-        // `resolve_inflight_cut(now)` and `cancel_active_tx(now)` BEFORE draining `inbox_` ensures
-        // in-flight and queued frames are canceled before newer requests drained at `now`.
+        // (boolean union across all rules; idempotent when queue is already empty). Running this
+        // at `now` BEFORE draining `inbox_` ensures queued frames are canceled before newer
+        // requests drained at `now`.
         const auto cancel_active_tx = [&](SimTime segStart) {
             if (faults_.empty())
             {
@@ -507,7 +510,6 @@ public:
                 }
             }
         };
-        resolve_inflight_cut(now);
         cancel_active_tx(now);
 
         inbox_.drain_before(now, [&](SimTime sent, Request& request) {
