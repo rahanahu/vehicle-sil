@@ -72,19 +72,37 @@ class DecodeJ1939Test(unittest.TestCase):
             "pgn_hex": "0xF004",
             "sa": 0x00,
             "sa_hex": "0x00",
-            "da": 0xFF,
-            "da_hex": "0xFF",
+            "da": None,
+            "da_hex": None,
+            "da_kind": "none",
+            "pdu1": False,
+        })
+
+        # PDU2 whose PS happens to be 0xFF must still report da=None / da_kind="none" (never PDU1 global).
+        decoded_ps_ff = decode_j1939_id(0x18FEFF05)
+        self.assertEqual(decoded_ps_ff, {
+            "priority": 6,
+            "pgn": 0xFEFF,
+            "pgn_hex": "0xFEFF",
+            "sa": 0x05,
+            "sa_hex": "0x05",
+            "da": None,
+            "da_hex": None,
+            "da_kind": "none",
             "pdu1": False,
         })
 
     def test_pdu1_destination_specific_fields(self) -> None:
-        # 0x18EAFF00: prio=6, edp=0, dp=0, pf=0xEA (234 < 240 -> PDU1), ps=0xFF, sa=0x00
+        # 0x18EAFF00: prio=6, edp=0, dp=0, pf=0xEA (234 < 240 -> PDU1), ps=0xFF (Global), sa=0x00
         decoded = decode_j1939_id(0x18EAFF00)
         self.assertEqual(decoded["priority"], 6)
         self.assertEqual(decoded["pgn"], 0xEA00)
         self.assertEqual(decoded["pgn_hex"], "0xEA00")
         self.assertEqual(decoded["sa"], 0x00)
+        self.assertEqual(decoded["sa_hex"], "0x00")
         self.assertEqual(decoded["da"], 0xFF)
+        self.assertEqual(decoded["da_hex"], "0xFF")
+        self.assertEqual(decoded["da_kind"], "global")
         self.assertTrue(decoded["pdu1"])
 
         # Peer-to-peer PDU1 with DA=0x17, SA=0x0B, DP=1, EDP=1 -> PGN = 0x3EF00
@@ -92,8 +110,12 @@ class DecodeJ1939Test(unittest.TestCase):
         decoded2 = decode_j1939_id(can_id)
         self.assertEqual(decoded2["priority"], 5)
         self.assertEqual(decoded2["pgn"], 0x3EF00)
+        self.assertEqual(decoded2["pgn_hex"], "0x3EF00")
         self.assertEqual(decoded2["sa"], 0x0B)
+        self.assertEqual(decoded2["sa_hex"], "0x0B")
         self.assertEqual(decoded2["da"], 0x17)
+        self.assertEqual(decoded2["da_hex"], "0x17")
+        self.assertEqual(decoded2["da_kind"], "specific")
         self.assertTrue(decoded2["pdu1"])
 
     def test_out_of_range_and_bool_rejected(self) -> None:
@@ -444,11 +466,22 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
         self.assertEqual(std["total"], 2)
         self.assertIsNone(std["items"][0]["j1939"])
 
-        # J1939 PGN / SA / DA filtering (0x0CF00400 = 217056256 -> PGN 0xF004, SA 0x00, DA 0xFF).
-        by_pgn = can_tl.can_frames(network="J1939_CAN", pgn=0xF004, sa=0x00, da=0xFF)
+        # J1939 PGN / SA / DA / da_kind filtering:
+        # 0x0CF00400 = 217056256 is PDU2 (PGN 0xF004, SA 0x00, da=None, da_kind="none").
+        by_pgn = can_tl.can_frames(network="J1939_CAN", pgn=0xF004, sa=0x00, da_kind="none")
         self.assertEqual(by_pgn["total"], 1)
         self.assertEqual(by_pgn["items"][0]["id"], 217056256)
         self.assertEqual(by_pgn["items"][0]["j1939"]["priority"], 3)
+        self.assertIsNone(by_pgn["items"][0]["j1939"]["da"])
+        self.assertIsNone(by_pgn["items"][0]["j1939"]["da_hex"])
+        self.assertEqual(by_pgn["items"][0]["j1939"]["da_kind"], "none")
+
+        # da=0xFF matches only PDU1 Global (0x18EEFF00 = 418316032) and excludes PDU2 (0x0CF00400).
+        self.assertEqual(can_tl.can_frames(network="J1939_CAN", pgn=0xF004, da=0xFF)["total"], 0)
+        by_da_global = can_tl.can_frames(network="J1939_CAN", da=0xFF)
+        self.assertEqual(by_da_global["total"], 1)
+        self.assertEqual(by_da_global["items"][0]["id"], 0x18EEFF00)
+        self.assertEqual(by_da_global["items"][0]["j1939"]["da_kind"], "global")
 
         by_id = can_tl.can_frames(can_id=0x123)
         self.assertEqual(by_id["total"], 1)
@@ -458,6 +491,79 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
         self.assertEqual(summary["can"]["total"], 5)
         self.assertTrue(summary["can"]["by_id"]["truncated"])
         self.assertEqual(len(summary["can"]["by_pgn"]["items"]), 2)
+
+    def test_j1939_pdu1_specific_global_and_pdu2_filtering_without_dbc(self) -> None:
+        raw = _minimal_timeline(
+            recorded_to_ms=100,
+            can_frames=[
+                # Same PGN 0xEF00 (PDU1): Specific DA=0x21, Specific DA=0x33, Global DA=0xFF.
+                {"at_ms": 10.0, "network": "J1939_CAN", "id": 0x18EF2110, "extended": True, "dlc": 8, "data": "1122334455667788"},
+                {"at_ms": 20.0, "network": "J1939_CAN", "id": 0x18EF3310, "extended": True, "dlc": 8, "data": "AABBCCDDEEFF0011"},
+                {"at_ms": 30.0, "network": "J1939_CAN", "id": 0x18EFFF10, "extended": True, "dlc": 8, "data": "FFEEDDCCBBAA9988"},
+                # PDU2 broadcast frames (normal PS=0x04 and edge case PS=0xFF).
+                {"at_ms": 40.0, "network": "J1939_CAN", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "0000008025000000"},
+                {"at_ms": 50.0, "network": "J1939_CAN", "id": 0x18FEFF05, "extended": True, "dlc": 8, "data": "0102030405060708"},
+                # Second network: 11-bit standard frame and duplicate extended ID.
+                {"at_ms": 60.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "DEADBEEF"},
+                {"at_ms": 70.0, "network": "AUX_CAN", "id": 0x18EF2110, "extended": True, "dlc": 8, "data": "9988776655443322"},
+            ],
+        )
+        tl = Timeline.from_dict(raw)
+
+        # Same-PGN 0xEF00 disambiguation on J1939_CAN.
+        ef_all = tl.can_frames(network="J1939_CAN", pgn=0xEF00)
+        self.assertEqual([f["id"] for f in ef_all["items"]], [0x18EF2110, 0x18EF3310, 0x18EFFF10])
+
+        ef_21 = tl.can_frames(network="J1939_CAN", pgn=0xEF00, da=0x21)
+        self.assertEqual([f["id"] for f in ef_21["items"]], [0x18EF2110])
+        self.assertEqual(ef_21["items"][0]["j1939"]["da_hex"], "0x21")
+        self.assertEqual(ef_21["items"][0]["j1939"]["da_kind"], "specific")
+
+        ef_33 = tl.can_frames(network="J1939_CAN", pgn=0xEF00, da=0x33)
+        self.assertEqual([f["id"] for f in ef_33["items"]], [0x18EF3310])
+        self.assertEqual(ef_33["items"][0]["j1939"]["da_hex"], "0x33")
+        self.assertEqual(ef_33["items"][0]["j1939"]["da_kind"], "specific")
+
+        ef_ff = tl.can_frames(network="J1939_CAN", pgn=0xEF00, da=0xFF)
+        self.assertEqual([f["id"] for f in ef_ff["items"]], [0x18EFFF10])
+        self.assertEqual(ef_ff["items"][0]["j1939"]["da_hex"], "0xFF")
+        self.assertEqual(ef_ff["items"][0]["j1939"]["da_kind"], "global")
+
+        # da=0xFF globally matches ONLY PDU1 Global and never PDU2 (even when PS == 0xFF).
+        da_ff_only = tl.can_frames(da=0xFF)
+        self.assertEqual([f["id"] for f in da_ff_only["items"]], [0x18EFFF10])
+
+        # da_kind filtering across specific / global / none.
+        self.assertEqual(
+            [f["id"] for f in tl.can_frames(network="J1939_CAN", da_kind="specific")["items"]],
+            [0x18EF2110, 0x18EF3310],
+        )
+        self.assertEqual(
+            [f["id"] for f in tl.can_frames(da_kind="global")["items"]],
+            [0x18EFFF10],
+        )
+        pdu2_only = tl.can_frames(da_kind="none")
+        self.assertEqual([f["id"] for f in pdu2_only["items"]], [0x0CF00400, 0x18FEFF05])
+        for fr in pdu2_only["items"]:
+            self.assertIsNone(fr["j1939"]["da"])
+            self.assertIsNone(fr["j1939"]["da_hex"])
+            self.assertEqual(fr["j1939"]["da_kind"], "none")
+            self.assertFalse(fr["j1939"]["pdu1"])
+
+        # Network, ID, and time-window extraction filters.
+        self.assertEqual(
+            [f["id"] for f in tl.can_frames(network="AUX_CAN")["items"]],
+            [0x123, 0x18EF2110],
+        )
+        self.assertEqual(
+            [(f["network"], f["at_ms"]) for f in tl.can_frames(can_id=0x18EF2110, from_ms=5.0, to_ms=50.0)["items"]],
+            [("J1939_CAN", 10.0)],
+        )
+
+        # Invalid da_kind values raise TimelineError.
+        for bad_kind in ("broadcast", "pdu2", "", 0, True):
+            with self.assertRaises(TimelineError):
+                tl.can_frames(da_kind=bad_kind)  # type: ignore[arg-type]
 
     def test_diff_zero_order_hold_tolerances_and_structural_diffs(self) -> None:
         base = _minimal_timeline(
@@ -894,6 +1000,134 @@ class TimelineCliSubprocessTest(unittest.TestCase):
         self.assertEqual(bad_pgn.returncode, 2)
         self.assertIn("error:", bad_pgn.stderr)
         self.assertNotIn("Traceback", bad_pgn.stderr)
+
+    def test_acceptance3_j1939_can_cli_without_dbc(self) -> None:
+        raw = _minimal_timeline(
+            recorded_to_ms=100,
+            can_frames=[
+                {"at_ms": 10.0, "network": "J1939_CAN", "id": 0x18EF2110, "extended": True, "dlc": 8, "data": "1122334455667788"},
+                {"at_ms": 20.0, "network": "J1939_CAN", "id": 0x18EF3310, "extended": True, "dlc": 8, "data": "AABBCCDDEEFF0011"},
+                {"at_ms": 30.0, "network": "J1939_CAN", "id": 0x18EFFF10, "extended": True, "dlc": 8, "data": "FFEEDDCCBBAA9988"},
+                {"at_ms": 40.0, "network": "J1939_CAN", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "0000008025000000"},
+                {"at_ms": 50.0, "network": "J1939_CAN", "id": 0x18FEFF05, "extended": True, "dlc": 8, "data": "0102030405060708"},
+                {"at_ms": 60.0, "network": "AUX_CAN", "id": 0x123, "extended": False, "dlc": 4, "data": "DEADBEEF"},
+                {"at_ms": 70.0, "network": "AUX_CAN", "id": 0x18EF2110, "extended": True, "dlc": 8, "data": "9988776655443322"},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "j1939_acc3.timeline.json"
+            tl_path.write_text(json.dumps(raw), encoding="utf-8")
+            p = str(tl_path)
+
+            # Same-PGN 0xEF00 Specific 0x21 vs Specific 0x33 vs Global 0xFF.
+            for da_arg, expected_id, expected_kind in (
+                ("0x21", 0x18EF2110, "specific"),
+                ("0x33", 0x18EF3310, "specific"),
+                ("0xFF", 0x18EFFF10, "global"),
+            ):
+                res = self._run_cli_s(
+                    "timeline", "can", p, "--network", "J1939_CAN", "--pgn", "0xEF00", "--da", da_arg, "--json"
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out = json.loads(res.stdout)
+                self.assertEqual([fr["id"] for fr in out["items"]], [expected_id])
+                self.assertEqual(out["items"][0]["j1939"]["da_kind"], expected_kind)
+
+            # --da 0xFF excludes PDU2 (both normal 0x0CF00400 and PS=0xFF 0x18FEFF05).
+            res_global = self._run_cli_s("timeline", "can", p, "--da", "0xFF", "--json")
+            self.assertEqual(res_global.returncode, 0, res_global.stderr)
+            out_global = json.loads(res_global.stdout)
+            self.assertEqual([fr["id"] for fr in out_global["items"]], [0x18EFFF10])
+
+            # --da-kind specific / global / none.
+            res_spec = self._run_cli_s("timeline", "can", p, "--network", "J1939_CAN", "--da-kind", "specific", "--json")
+            self.assertEqual(res_spec.returncode, 0, res_spec.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_spec.stdout)["items"]], [0x18EF2110, 0x18EF3310])
+
+            res_glob_k = self._run_cli_s("timeline", "can", p, "--da-kind", "global", "--json")
+            self.assertEqual(res_glob_k.returncode, 0, res_glob_k.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_glob_k.stdout)["items"]], [0x18EFFF10])
+
+            res_none = self._run_cli_s("timeline", "can", p, "--da-kind", "none", "--json")
+            self.assertEqual(res_none.returncode, 0, res_none.stderr)
+            none_items = json.loads(res_none.stdout)["items"]
+            self.assertEqual([fr["id"] for fr in none_items], [0x0CF00400, 0x18FEFF05])
+            for fr in none_items:
+                self.assertIsNone(fr["j1939"]["da"])
+                self.assertIsNone(fr["j1939"]["da_hex"])
+                self.assertEqual(fr["j1939"]["da_kind"], "none")
+
+            # Consistent --da + --da-kind combinations succeed.
+            res_ok1 = self._run_cli_s(
+                "timeline", "can", p, "--network", "J1939_CAN", "--da", "0x21", "--da-kind", "specific", "--json"
+            )
+            self.assertEqual(res_ok1.returncode, 0, res_ok1.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_ok1.stdout)["items"]], [0x18EF2110])
+
+            res_ok2 = self._run_cli_s("timeline", "can", p, "--da", "0xFF", "--da-kind", "global", "--json")
+            self.assertEqual(res_ok2.returncode, 0, res_ok2.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_ok2.stdout)["items"]], [0x18EFFF10])
+
+            # Non-GUI extraction filtering by --network, --id, --from-ms, --to-ms.
+            res_net = self._run_cli_s("timeline", "can", p, "--network", "AUX_CAN", "--json")
+            self.assertEqual(res_net.returncode, 0, res_net.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_net.stdout)["items"]], [0x123, 0x18EF2110])
+
+            res_id = self._run_cli_s("timeline", "can", p, "--network", "AUX_CAN", "--id", "0x123", "--json")
+            self.assertEqual(res_id.returncode, 0, res_id.stderr)
+            self.assertEqual([fr["id"] for fr in json.loads(res_id.stdout)["items"]], [0x123])
+
+            res_win = self._run_cli_s(
+                "timeline", "can", p, "--from-ms", "20", "--to-ms", "40", "--json"
+            )
+            self.assertEqual(res_win.returncode, 0, res_win.stderr)
+            self.assertEqual(
+                [(fr["at_ms"], fr["id"]) for fr in json.loads(res_win.stdout)["items"]],
+                [(20.0, 0x18EF3310), (30.0, 0x18EFFF10), (40.0, 0x0CF00400)],
+            )
+
+            res_id_win = self._run_cli_s(
+                "timeline", "can", p, "--id", "0x18EF2110", "--from-ms", "50", "--to-ms", "80", "--json"
+            )
+            self.assertEqual(res_id_win.returncode, 0, res_id_win.stderr)
+            self.assertEqual(
+                [(fr["network"], fr["at_ms"]) for fr in json.loads(res_id_win.stdout)["items"]],
+                [("AUX_CAN", 70.0)],
+            )
+
+            # Text formatting in `timeline can` and `timeline window --can`:
+            # PDU1 prints SA=0x..->DA=0x.. (0xFF cleanly with no "(Global)" suffix); PDU2 prints SA=0x..->—.
+            res_txt = self._run_cli_s("timeline", "can", p)
+            self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
+            self.assertIn("PGN=0xEF00 SA=0x10->DA=0x21", res_txt.stdout)
+            self.assertIn("PGN=0xEF00 SA=0x10->DA=0x33", res_txt.stdout)
+            self.assertIn("PGN=0xEF00 SA=0x10->DA=0xFF", res_txt.stdout)
+            self.assertIn("PGN=0xF004 SA=0x00->\u2014", res_txt.stdout)
+            self.assertIn("PGN=0xFEFF SA=0x05->\u2014", res_txt.stdout)
+            self.assertNotIn("(Global)", res_txt.stdout)
+            self.assertNotIn("DA=None", res_txt.stdout)
+
+            res_wtxt = self._run_cli_s("timeline", "window", p, "--can", "--from-ms", "0", "--to-ms", "70")
+            self.assertEqual(res_wtxt.returncode, 0, res_wtxt.stderr)
+            self.assertIn("PGN=0xEF00 SA=0x10->DA=0xFF", res_wtxt.stdout)
+            self.assertIn("PGN=0xF004 SA=0x00->\u2014", res_wtxt.stdout)
+            self.assertNotIn("(Global)", res_wtxt.stdout)
+            self.assertNotIn("DA=None", res_wtxt.stdout)
+
+            # Conflicting --da / --da-kind and invalid --da-kind choices return exit 2 cleanly.
+            for bad_args in (
+                ("--da", "0x21", "--da-kind", "none"),
+                ("--da", "0xFF", "--da-kind", "none"),
+                ("--da", "0xFF", "--da-kind", "specific"),
+                ("--da", "255", "--da-kind", "specific"),
+                ("--da", "0x21", "--da-kind", "global"),
+                ("--da-kind", "invalid"),
+            ):
+                with self.subTest(bad_args=bad_args):
+                    bad = self._run_cli_s("timeline", "can", p, *bad_args)
+                    self.assertEqual(bad.returncode, 2)
+                    self.assertIn("error:", bad.stderr)
+                    self.assertNotIn("Traceback", bad.stderr)
 
 
 @dataclasses.dataclass

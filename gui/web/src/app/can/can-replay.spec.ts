@@ -1,0 +1,346 @@
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
+import { firstValueFrom } from 'rxjs';
+import { authInterceptor } from '../core/auth/auth-interceptor';
+import {
+  CanReplayLoader,
+  buildStandaloneTimelineUrl,
+  findNearestFrameMatch,
+  isValidTimelineApiPath,
+  normalizeTimelineApiPath,
+  parseCanModeParam,
+  parseCanReplayTimeline,
+  parseCanViewParam,
+  parseFiniteNonNegativeMs,
+} from './can-replay';
+
+function baseTimeline(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    vehicle_sil_timeline: 2,
+    file: 'simulation.yaml',
+    recorded_to_ms: 100,
+    scenario: {
+      file: 'scenarios/fails.yaml',
+      name: 'speed too high',
+      status: 'failed',
+      over_at_ms: 50,
+    },
+    variables: [],
+    steps: [
+      { index: 1, kind: 'set', status: 'passed', start_ms: 0, at_ms: 0 },
+      {
+        index: 2,
+        kind: 'expect',
+        status: 'failed',
+        start_ms: 50,
+        at_ms: 50,
+        failed: { at_ms: 50 },
+      },
+    ],
+    series: [],
+    limits: { dropped: [], can_dropped: [] },
+    ...extra,
+  };
+}
+
+describe('can-replay', () => {
+  describe('normalizeTimelineApiPath & query helpers', () => {
+    it('accepts same-origin api/timeline/<id> paths with or without leading slash', () => {
+      expect(normalizeTimelineApiPath('api/timeline/run-1')).toBe('api/timeline/run-1');
+      expect(normalizeTimelineApiPath('/api/timeline/run_2.json')).toBe('api/timeline/run_2.json');
+      expect(isValidTimelineApiPath('api/timeline/abc-123_4.5')).toBe(true);
+    });
+
+    it('rejects external URLs, protocol-relative //, path traversal .., queries, and empty ids', () => {
+      for (const bad of [
+        '',
+        'https://evil.example/api/timeline/1',
+        'http://127.0.0.1:8080/api/timeline/1',
+        '//evil.example/api/timeline/1',
+        '//api/timeline/1',
+        'api/timeline/..',
+        'api/timeline/.',
+        'api/timeline/foo..bar',
+        'api/timeline/../session',
+        '/api/timeline/run-1/extra',
+        'api/timeline/run-1?token=leak',
+        'api/timeline/run-1#frag',
+        'api/timeline/',
+        'api/session',
+        null,
+        undefined,
+      ]) {
+        expect(normalizeTimelineApiPath(bad), String(bad)).toBeNull();
+        expect(isValidTimelineApiPath(bad), String(bad)).toBe(false);
+      }
+    });
+
+    it('parses finite non-negative timestamps, view/mode params, and standalone timeline URLs', () => {
+      expect(parseFiniteNonNegativeMs('0')).toBe(0);
+      expect(parseFiniteNonNegativeMs('50.5')).toBe(50.5);
+      expect(parseFiniteNonNegativeMs('-1')).toBeNull();
+      expect(parseFiniteNonNegativeMs('NaN')).toBeNull();
+      expect(parseFiniteNonNegativeMs('Infinity')).toBeNull();
+      expect(parseFiniteNonNegativeMs('')).toBeNull();
+
+      expect(parseCanViewParam('trace')).toBe('trace');
+      expect(parseCanViewParam('latest')).toBe('latest');
+      expect(parseCanViewParam('other')).toBeNull();
+
+      expect(parseCanModeParam('raw')).toBe('raw');
+      expect(parseCanModeParam('j1939')).toBe('j1939');
+      expect(parseCanModeParam('can')).toBeNull();
+
+      expect(buildStandaloneTimelineUrl('api/timeline/run-1', 'ja', 50)).toBe(
+        'timeline/?src=%2Fapi%2Ftimeline%2Frun-1&at=50&lang=ja',
+      );
+      expect(buildStandaloneTimelineUrl('/api/timeline/run-1', 'en', null)).toBe(
+        'timeline/?src=%2Fapi%2Ftimeline%2Frun-1&lang=en',
+      );
+      expect(
+        buildStandaloneTimelineUrl('https://evil.example/api/timeline/1', 'en', 10),
+      ).toBeNull();
+    });
+  });
+
+  describe('parseCanReplayTimeline', () => {
+    it('parses recorded CAN frames, computes deltas, J1939 decode, Latest Values, failureAtMs, and networks', () => {
+      const result = parseCanReplayTimeline(
+        JSON.stringify(
+          baseTimeline({
+            can_frames: [
+              {
+                at_ms: 10,
+                network: 'J1939_CAN',
+                id: 0x18ef2100,
+                extended: true,
+                dlc: 4,
+                data: 'aa112233',
+              },
+              {
+                at_ms: 50,
+                network: 'J1939_CAN',
+                id: 0x18efff00,
+                extended: true,
+                dlc: 4,
+                data: 'bb445566',
+              },
+              {
+                at_ms: 70,
+                network: 'AUX_CAN',
+                id: 0x123,
+                extended: false,
+                dlc: 2,
+                data: 'dead',
+                fd: true,
+              },
+            ],
+          }),
+        ),
+        { sourceUrl: 'api/timeline/run-1' },
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const m = result.model;
+      expect(m.recordingState).toBe('recorded');
+      expect(m.title).toBe('speed too high');
+      expect(m.failureAtMs).toBe(50);
+      expect(m.durationMs).toBe(100);
+      expect(m.maxAtMs).toBe(70);
+      expect(m.sourceUrl).toBe('api/timeline/run-1');
+      expect(m.networks).toEqual(['AUX_CAN', 'J1939_CAN']);
+      expect(m.droppedCount).toBe(0);
+      expect(m.frames).toHaveLength(3);
+      expect(m.latest).toHaveLength(3);
+
+      expect(m.frames[0].seq).toBe(1);
+      expect(m.frames[0].deltaMs).toBeNull();
+      expect(m.frames[0].j1939?.daKind).toBe('specific');
+      expect(m.frames[0].j1939?.daHex).toBe('0x21');
+
+      expect(m.frames[1].deltaMs).toBe(40);
+      expect(m.frames[1].j1939?.daKind).toBe('global');
+      expect(m.frames[1].j1939?.daHex).toBe('0xFF');
+
+      expect(m.frames[2].deltaMs).toBe(20);
+      expect(m.frames[2].idHex).toBe('0x123');
+      expect(m.frames[2].fd).toBe(true);
+      expect(m.frames[2].j1939).toBeNull();
+    });
+
+    it('distinguishes not-recorded (can_frames omitted), empty (can_frames: []), and dropped frames', () => {
+      const notRecorded = parseCanReplayTimeline(baseTimeline());
+      expect(notRecorded.ok).toBe(true);
+      if (notRecorded.ok) {
+        expect(notRecorded.model.recordingState).toBe('not-recorded');
+        expect(notRecorded.model.frames).toHaveLength(0);
+      }
+
+      const empty = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [],
+          limits: {
+            dropped: [],
+            can_dropped: [{ network: 'J1939_CAN', dropped: 4, untimed_dropped: 2 }],
+          },
+        }),
+      );
+      expect(empty.ok).toBe(true);
+      if (empty.ok) {
+        expect(empty.model.recordingState).toBe('empty');
+        expect(empty.model.droppedCount).toBe(6);
+        expect(empty.model.dropped).toEqual({ total: 6, limit: 4, untimed: 2 });
+        expect(empty.model.networks).toEqual(['J1939_CAN']);
+      }
+
+      const fallbackDropped = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [],
+          can_frames_dropped: 7,
+          limits: { dropped: [] },
+        }),
+      );
+      expect(fallbackDropped.ok).toBe(true);
+      if (fallbackDropped.ok) {
+        expect(fallbackDropped.model.droppedCount).toBe(7);
+        expect(fallbackDropped.model.dropped).toEqual({ total: 7, limit: 7, untimed: 0 });
+      }
+    });
+
+    it('rejects malformed JSON, non-timeline payloads, unsupported formats, invalid frames, and prototype pollution safely', () => {
+      expect(parseCanReplayTimeline('{bad json')).toMatchObject({
+        ok: false,
+        code: 'invalid-json',
+      });
+      expect(parseCanReplayTimeline('{"hello": "world"}')).toMatchObject({
+        ok: false,
+        code: 'not-timeline',
+      });
+      expect(parseCanReplayTimeline('[]')).toMatchObject({ ok: false, code: 'not-timeline' });
+      expect(parseCanReplayTimeline(JSON.stringify({ vehicle_sil_timeline: 1 }))).toMatchObject({
+        ok: false,
+        code: 'unsupported-format',
+      });
+      expect(
+        parseCanReplayTimeline(JSON.stringify(baseTimeline({ can_frames: 'not-array' }))),
+      ).toMatchObject({ ok: false, code: 'invalid-structure' });
+      expect(
+        parseCanReplayTimeline(
+          JSON.stringify(baseTimeline({ can_frames: [{ at_ms: -5, id: 0x100 }] })),
+        ),
+      ).toMatchObject({ ok: false, code: 'invalid-structure' });
+      expect(
+        parseCanReplayTimeline(
+          JSON.stringify(baseTimeline({ can_frames: [{ at_ms: 10, id: 0x800, extended: false }] })),
+        ),
+      ).toMatchObject({ ok: false, code: 'invalid-structure' });
+
+      // Prototype pollution payload must not pollute Object.prototype
+      const pollutedJson =
+        '{"__proto__":{"polluted":true},"vehicle_sil_timeline":2,"recorded_to_ms":10,"scenario":null,"variables":[],"steps":[],"series":[],"can_frames":[]}';
+      const res = parseCanReplayTimeline(pollutedJson);
+      expect(res.ok).toBe(true);
+      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    });
+
+    it('finds all nearest frames within tolerance when multiple frames share the closest timestamp', () => {
+      const parsed = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [
+            { at_ms: 10, network: 'J1939_CAN', id: 0x100, extended: false, dlc: 1, data: '01' },
+            { at_ms: 50, network: 'J1939_CAN', id: 0x101, extended: false, dlc: 1, data: '02' },
+            { at_ms: 50, network: 'J1939_CAN', id: 0x102, extended: false, dlc: 1, data: '03' },
+            { at_ms: 90, network: 'J1939_CAN', id: 0x103, extended: false, dlc: 1, data: '04' },
+          ],
+        }),
+      );
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      const match = findNearestFrameMatch(parsed.model.frames, 48);
+      expect(match?.primaryIndex).toBe(1);
+      expect([...(match?.nearestSeqs ?? [])]).toEqual([2, 3]);
+    });
+  });
+
+  describe('CanReplayLoader', () => {
+    let loader: CanReplayLoader;
+    let httpMock: HttpTestingController;
+
+    beforeEach(() => {
+      sessionStorage.setItem('vehicle-sil-gui-token', 'secret-token');
+      TestBed.configureTestingModule({
+        providers: [
+          provideHttpClient(withInterceptors([authInterceptor])),
+          provideHttpClientTesting(),
+        ],
+      });
+      loader = TestBed.inject(CanReplayLoader);
+      httpMock = TestBed.inject(HttpTestingController);
+    });
+
+    afterEach(() => {
+      httpMock.verify();
+      TestBed.resetTestingModule();
+      sessionStorage.clear();
+    });
+
+    it('fetches normalized api/timeline/<id> via HttpClient with Authorization header', async () => {
+      const promise = firstValueFrom(loader.loadFromUrl('/api/timeline/run-42'));
+      const req = httpMock.expectOne('api/timeline/run-42');
+      expect(req.request.headers.get('Authorization')).toBe('Bearer secret-token');
+      req.flush(
+        JSON.stringify(
+          baseTimeline({
+            can_frames: [
+              { at_ms: 25, network: 'J1939_CAN', id: 0x123, extended: false, data: 'AA' },
+            ],
+          }),
+        ),
+      );
+      const res = await promise;
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.model.sourceUrl).toBe('api/timeline/run-42');
+        expect(res.model.frames).toHaveLength(1);
+      }
+    });
+
+    it('rejects external URLs without making any HTTP request', async () => {
+      const res = await firstValueFrom(loader.loadFromUrl('https://evil.example/api/timeline/1'));
+      expect(res).toMatchObject({ ok: false, code: 'invalid-url' });
+    });
+
+    it('returns http-error on non-200 responses and reads local files via File.text()', async () => {
+      const errPromise = firstValueFrom(loader.loadFromUrl('api/timeline/missing'));
+      const req = httpMock.expectOne('api/timeline/missing');
+      req.flush('not found', { status: 404, statusText: 'Not Found' });
+      const errRes = await errPromise;
+      expect(errRes).toMatchObject({ ok: false, code: 'http-error', status: 404 });
+
+      const file = new File(
+        [
+          JSON.stringify(
+            baseTimeline({
+              scenario: null,
+              file: null,
+              can_frames: [
+                { at_ms: 5, network: 'CAN_A', id: 0x200, extended: false, data: '1122' },
+              ],
+            }),
+          ),
+        ],
+        'local.timeline.json',
+        { type: 'application/json' },
+      );
+      const localRes = await loader.loadFromFile(file);
+      expect(localRes.ok).toBe(true);
+      if (localRes.ok) {
+        expect(localRes.model.title).toBe('local.timeline.json');
+        expect(localRes.model.sourceUrl).toBeNull();
+        expect(localRes.model.frames).toHaveLength(1);
+      }
+    });
+  });
+});

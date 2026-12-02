@@ -1,9 +1,10 @@
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
-import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { BATCH_MS, CanSummary } from '@vehicle-sil/gui-client';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
+import { BehaviorSubject } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { CanPage, DEFAULT_RENDER_WINDOW, formatDeltaMs, formatIntervalMs } from './can-page';
@@ -697,5 +698,436 @@ describe('CanPage', () => {
     pgnInput.dispatchEvent(new Event('input'));
     TestBed.tick();
     expect(latestRows()).toHaveLength(3);
+  });
+});
+
+describe('CanPage replay & cross-navigation', () => {
+  let fake: FakeWebSockets;
+  let httpMock: HttpTestingController;
+  let router: Router;
+  let queryParams$: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
+  let fixture: ComponentFixture<CanPage>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+    fake = new FakeWebSockets();
+    queryParams$ = new BehaviorSubject(convertToParamMap({}));
+    const activatedRouteStub = {
+      queryParamMap: queryParams$.asObservable(),
+      get snapshot() {
+        return { queryParamMap: queryParams$.value };
+      },
+    };
+    await TestBed.configureTestingModule({
+      imports: [CanPage],
+      providers: [
+        provideRouter([]),
+        { provide: ActivatedRoute, useValue: activatedRouteStub },
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+      ],
+    }).compileComponents();
+    httpMock = TestBed.inject(HttpTestingController);
+    router = TestBed.inject(Router);
+    fixture = TestBed.createComponent(CanPage);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    httpMock.match('api/app');
+    httpMock.verify();
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    sessionStorage.clear();
+  });
+
+  const el = () => fixture.nativeElement as HTMLElement;
+  const byId = (testId: string) => el().querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  const text = (testId: string) => byId(testId)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  const rows = () => [...el().querySelectorAll<HTMLTableRowElement>('[data-testid="can-row"]')];
+
+  function timelineDoc(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 100,
+      scenario: {
+        file: 'scenarios/fails.yaml',
+        name: 'speed too high',
+        status: 'failed',
+        over_at_ms: 50,
+      },
+      variables: [],
+      steps: [
+        { index: 1, kind: 'set', status: 'passed', start_ms: 0, at_ms: 0 },
+        {
+          index: 2,
+          kind: 'expect',
+          status: 'failed',
+          start_ms: 50,
+          at_ms: 50,
+          failed: { at_ms: 50 },
+        },
+      ],
+      series: [],
+      limits: { dropped: [], can_dropped: [] },
+      ...extra,
+    };
+  }
+
+  function sendEndedSession(timelineUrl: string | null) {
+    const ok = { ok: true, reason: null, message: null, caution: null };
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: {
+        id: 'run-1',
+        run_t0_ms: 0,
+        file: 'simulation.yaml',
+        speed: 'max',
+        state: 'ended',
+        phase: 'ended',
+        stop: 'none',
+        last_seq: 1,
+        last_t_ms: 100,
+        time: null,
+        last_command: null,
+        launcher_state: null,
+        allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+        timeline_url: timelineUrl,
+        intent: { record_can: true },
+        check: null,
+        participants: [],
+        findings: [],
+        result: null,
+        launcher: {
+          mode: 'cold',
+          pid: 1,
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        log: {},
+        problems: [],
+        problems_omitted: 0,
+        scenario: null,
+        can: {
+          state: 'ended',
+          reason: null,
+          networks: ['J1939_CAN'],
+          total_frames: 1,
+          kept_frames: 1,
+          oldest_seq: 1,
+          latest_seq: 1,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+      },
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      replay: null,
+    });
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: 'run-1', last_seq: 1 });
+  }
+
+  it('loads replay from ?timeline= with auth header, auto-expands renderWindow for ?at=, highlights nearest row, and navigates back to Run Timeline', async () => {
+    sendEndedSession('api/timeline/run-1');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    TestBed.tick();
+
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+
+    // Build 340 frames so frame #10 at 10ms sits outside DEFAULT_RENDER_WINDOW (300)
+    const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
+      at_ms: i + 1,
+      network: 'J1939_CAN',
+      id: 0x18ef2100,
+      extended: true,
+      dlc: 2,
+      data: 'AA01',
+    }));
+
+    queryParams$.next(
+      convertToParamMap({ timeline: '/api/timeline/run-1', at: '10', mode: 'j1939' }),
+    );
+    TestBed.tick();
+
+    const req = httpMock.expectOne('api/timeline/run-1');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer secret');
+    req.flush(JSON.stringify(timelineDoc({ can_frames: frames })));
+    TestBed.tick();
+
+    expect(byId('can-replay-banner')).not.toBeNull();
+    expect(text('can-replay-title')).toBe('speed too high');
+    expect(text('can-focus-badge')).toContain('10.000');
+    expect(byId('can-trace-table')?.getAttribute('data-mode')).toBe('j1939');
+
+    // Nearest frame (#10 at 10ms) forced renderWindow expansion, is highlighted, and auto-selected in Inspector
+    const nearest = el().querySelector<HTMLElement>(
+      '[data-testid="can-row"][data-focus-nearest="true"]',
+    );
+    expect(nearest).not.toBeNull();
+    expect(nearest?.getAttribute('data-seq')).toBe('10');
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(text('inspector-time')).toBe('10.000');
+
+    // Matching current session -> shows both Router jump button and standalone tab link
+    const tabLink = byId('can-open-timeline-tab') as HTMLAnchorElement | null;
+    expect(tabLink?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Frun-1&at=10&lang=ja',
+    );
+
+    byId('can-open-timeline-at')?.click();
+    expect(navSpy).toHaveBeenCalledWith(['/'], { queryParams: { at: 10 } });
+
+    // Clicking "ライブへ戻る" exits replay cleanly
+    byId('can-back-live')?.click();
+    TestBed.tick();
+    expect(byId('can-replay-banner')).toBeNull();
+    expect(navSpy).toHaveBeenCalledWith(['/can'], {
+      queryParams: { timeline: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  });
+
+  it('rejects external and traversal ?timeline= URLs with an explicit error banner and no HTTP fetch', () => {
+    for (const bad of [
+      'https://evil.example/api/timeline/1',
+      '//evil.example/api/timeline/1',
+      'api/timeline/../session',
+      'api/timeline/..',
+    ]) {
+      queryParams$.next(convertToParamMap({ timeline: bad }));
+      TestBed.tick();
+      expect(byId('can-replay-error')).not.toBeNull();
+      expect(byId('can-replay-banner')).toBeNull();
+    }
+  });
+
+  it('explicitly distinguishes not-recorded, empty-recorded, and dropped frames in replay, plus standalone link for non-active run', () => {
+    // 1. not-recorded (can_frames omitted)
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/other-run' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/other-run').flush(JSON.stringify(timelineDoc()));
+    TestBed.tick();
+    expect(byId('can-banner-not-recorded')).not.toBeNull();
+    expect(byId('can-banner-empty-recorded')).toBeNull();
+
+    // 2. empty-recorded with dropped frames
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/empty-run' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/empty-run').flush(
+      JSON.stringify(
+        timelineDoc({
+          can_frames: [],
+          limits: {
+            dropped: [],
+            can_dropped: [{ network: 'J1939_CAN', dropped: 3, untimed_dropped: 1 }],
+          },
+        }),
+      ),
+    );
+    TestBed.tick();
+    expect(byId('can-banner-empty-recorded')).not.toBeNull();
+    expect(byId('can-banner-not-recorded')).toBeNull();
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('4');
+
+    // 3. non-active run with frames shows standalone timeline link without Run-page button
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/older-run', at: '20' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/older-run').flush(
+      JSON.stringify(
+        timelineDoc({
+          can_frames: [
+            {
+              at_ms: 20,
+              network: 'J1939_CAN',
+              id: 0x18eaff17,
+              extended: true,
+              dlc: 3,
+              data: '04F000',
+            },
+          ],
+        }),
+      ),
+    );
+    TestBed.tick();
+    expect(rows()).toHaveLength(1);
+    expect(byId('can-open-timeline-at')).toBeNull();
+    expect(byId('can-open-timeline-tab')?.getAttribute('href')).toBe(
+      'timeline/?src=%2Fapi%2Ftimeline%2Folder-run&at=20&lang=ja',
+    );
+  });
+
+  it('loads a local .timeline.json file via file input and shows an error banner on malformed files', async () => {
+    const fileInput = byId('can-file-input') as HTMLInputElement;
+    const validFile = new File(
+      [
+        JSON.stringify(
+          timelineDoc({
+            can_frames: [
+              {
+                at_ms: 15,
+                network: 'J1939_CAN',
+                id: 0x18ef2100,
+                extended: true,
+                dlc: 2,
+                data: '1122',
+              },
+              {
+                at_ms: 25,
+                network: 'J1939_CAN',
+                id: 0x18efff00,
+                extended: true,
+                dlc: 2,
+                data: '3344',
+              },
+            ],
+          }),
+        ),
+      ],
+      'sample.timeline.json',
+      { type: 'application/json' },
+    );
+
+    const comp = fixture.componentInstance as unknown as {
+      onFileSelected(ev: Event): Promise<void>;
+    };
+    await comp.onFileSelected({
+      target: { files: [validFile], value: 'sample.timeline.json' } as unknown as HTMLInputElement,
+    } as unknown as Event);
+    TestBed.tick();
+
+    expect(fileInput).not.toBeNull();
+    expect(byId('can-replay-banner')).not.toBeNull();
+    expect(rows()).toHaveLength(2);
+
+    // Malformed JSON shows explicit error banner
+    const badFile = new File(['not-json'], 'broken.json', { type: 'application/json' });
+    await comp.onFileSelected({
+      target: { files: [badFile], value: 'broken.json' } as unknown as HTMLInputElement,
+    } as unknown as Event);
+    TestBed.tick();
+
+    expect(byId('can-replay-error')).not.toBeNull();
+    expect(rows()).toHaveLength(0);
+  });
+
+  it('re-focuses failure frame from replay banner button even when focusAtMs already equals failureAtMs', () => {
+    const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
+      at_ms: i + 1,
+      network: 'J1939_CAN',
+      id: 0x18ef2100 + i,
+      extended: true,
+      dlc: 2,
+      data: 'AA01',
+    }));
+
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fail-run', at: '50' }));
+    TestBed.tick();
+    httpMock
+      .expectOne('api/timeline/fail-run')
+      .flush(JSON.stringify(timelineDoc({ can_frames: frames })));
+    TestBed.tick();
+
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Selecting another row and then clicking the failure button re-selects the failure frame
+    const rendered = rows();
+    rendered[rendered.length - 1].click();
+    TestBed.tick();
+    expect(text('inspector-time')).toBe('340.000');
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Closing Inspector and then clicking the failure button re-opens Inspector at the failure frame
+    byId('inspector-close')?.click();
+    TestBed.tick();
+    expect(byId('can-inspector')).toBeNull();
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Switching to Latest view, clicking a row, then clicking the failure button returns to Trace and clears latest metadata
+    byId('view-latest')?.click();
+    TestBed.tick();
+    const latest = el().querySelector<HTMLElement>('[data-testid="can-latest-row"]');
+    expect(latest).not.toBeNull();
+    latest?.click();
+    TestBed.tick();
+    expect(byId('inspector-latest-meta')).not.toBeNull();
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(byId('can-trace-table')).not.toBeNull();
+    expect(byId('inspector-latest-meta')).toBeNull();
+    expect(text('inspector-time')).toBe('50.000');
+  });
+
+  it('does not bounce back on can-reset-window during ?at= replay and re-expands on failure button click', () => {
+    const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
+      at_ms: i + 1,
+      network: 'J1939_CAN',
+      id: 0x18ef2100,
+      extended: true,
+      dlc: 2,
+      data: 'AA01',
+    }));
+
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fail-window', at: '10' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/fail-window').flush(
+      JSON.stringify(
+        timelineDoc({
+          scenario: {
+            file: 'scenarios/fails.yaml',
+            name: 'window test',
+            status: 'failed',
+            over_at_ms: 10,
+          },
+          steps: [
+            {
+              index: 1,
+              kind: 'expect',
+              status: 'failed',
+              start_ms: 10,
+              at_ms: 10,
+              failed: { at_ms: 10 },
+            },
+          ],
+          can_frames: frames,
+        }),
+      ),
+    );
+    TestBed.tick();
+
+    expect(rows()).toHaveLength(331);
+
+    // Load all 340 frames so can-reset-window appears (hiddenEarlierCount === 0), then reset to DEFAULT_RENDER_WINDOW
+    byId('can-load-earlier')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(340);
+
+    byId('can-reset-window')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(DEFAULT_RENDER_WINDOW);
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(331);
+    expect(text('inspector-time')).toBe('10.000');
   });
 });

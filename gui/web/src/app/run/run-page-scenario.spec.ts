@@ -1,7 +1,9 @@
 import { TestBed } from '@angular/core/testing';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
+import { BehaviorSubject } from 'rxjs';
 import { CHECK_DELAY_MS, RunPage } from './run-page';
 import { createRunPageHarness } from './run-page-test-harness';
 
@@ -797,5 +799,141 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     afterSessionCaseB.flush(makeCheck('small', 'case_b', 80));
     await settle();
     expect(thrInput().value).toBe('80');
+  });
+
+  it('clears ?at= initialTimelineCursor when starting or rerunning a session from /?at=<ms>', async () => {
+    const initialMap = convertToParamMap({ at: '20' });
+    const queryParams$ = new BehaviorSubject(initialMap);
+    const routeMock = {
+      snapshot: { queryParamMap: initialMap },
+      queryParamMap: queryParams$.asObservable(),
+    };
+    await harness.reconfigure([{ provide: ActivatedRoute, useValue: routeMock }]);
+    const router = TestBed.inject(Router);
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+
+    const fixture = TestBed.createComponent(RunPage);
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush(response('app'));
+    harness.http.expectOne('api/configs').flush(response('configs'));
+
+    const ended = server('ws-pass')[3] as { session: Record<string, unknown> };
+    const ok = { ok: true, reason: null, message: null };
+    const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
+      .path;
+    const endedSession = (id: string) => ({
+      ...ended.session,
+      id,
+      file: 'bad-lines.yaml',
+      state: 'ended',
+      allowed: { start: ok, stop: ok, force: ok, save: { ...ok, caution: null } },
+      intent: {
+        disable: [],
+        manual: [],
+        scenario: firstScenario,
+        speed: 1,
+        after_scenario: 'stop',
+      },
+      scenario: {
+        file: firstScenario,
+        name: 'cases',
+        case: null,
+        params: [],
+        step_count: 1,
+        steps: [
+          {
+            index: 1,
+            line: 5,
+            kind: 'set',
+            text: 'set',
+            status: 'passed',
+            start_ms: 0,
+            at_ms: 0,
+            end_ms: 0,
+            code: null,
+            message: null,
+          },
+        ],
+        steps_omitted: 0,
+        status: 'passed',
+        over_at_ms: 100,
+      },
+      result: {
+        vehicle_sil_run: 3,
+        file: 'bad-lines.yaml',
+        result: 'passed',
+        end: 'completed',
+        ok: true,
+        simulation: 'ended',
+        interrupted_by: null,
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        participants: [],
+        findings: [],
+        timing: null,
+        scenario: {
+          file: firstScenario,
+          name: 'cases',
+          case: null,
+          params: [],
+          status: 'passed',
+          over_at_ms: 100,
+          steps: [],
+        },
+      },
+    });
+    harness.fake.last().open();
+    harness.fake.last().send({
+      ...(server('ws-pass')[0] as object),
+      session: endedSession('42'),
+    });
+    harness.fake.last().send({ type: 'synced', stream_seq: 1, run_id: '42', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    answerScenarios();
+    await settle();
+
+    const page = fixture.componentInstance as unknown as {
+      initialTimelineCursor: () => number | null;
+      selected: () => string | null;
+      start: () => void;
+    };
+    expect(page.initialTimelineCursor()).toBe(20);
+
+    // Rerunning clears initialTimelineCursor and strips ?at= from URL
+    button(fixture, 'scenario-rerun').click();
+    harness.http.expectOne('api/run').flush(response('run'));
+    expect(page.initialTimelineCursor()).toBeNull();
+    expect(navSpy).toHaveBeenCalledWith([], {
+      relativeTo: routeMock as unknown as ActivatedRoute,
+      queryParams: { at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+
+    // External session transition while ?at= is set also clears initialTimelineCursor; start() clears ?at= too
+    queryParams$.next(convertToParamMap({ at: '35' }));
+    TestBed.tick();
+    expect(page.initialTimelineCursor()).toBe(35);
+    harness.fake.last().send({ type: 'session', stream_seq: 2, session: endedSession('43') });
+    harness.fake.last().send({ type: 'synced', stream_seq: 3, run_id: '43', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    await advance(CHECK_DELAY_MS);
+    for (const req of harness.http.match('api/check')) req.flush(response('check-passed'));
+    answerScenarios();
+    await settle();
+    expect(page.initialTimelineCursor()).toBeNull();
+
+    queryParams$.next(convertToParamMap({ at: '45' }));
+    TestBed.tick();
+    expect(page.initialTimelineCursor()).toBe(45);
+    expect(page.selected()).not.toBeNull();
+    page.start();
+    harness.http.expectOne('api/run').flush(response('run'));
+    expect(page.initialTimelineCursor()).toBeNull();
   });
 });

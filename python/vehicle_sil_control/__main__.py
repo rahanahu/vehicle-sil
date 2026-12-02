@@ -309,6 +309,14 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
         print(f"WARNING [{warn.get('kind')}]: {warn.get('message')}")
 
 
+def _fmt_j1939(j: dict[str, Any] | None) -> str:
+    if not j:
+        return ""
+    if j.get("da_hex") is not None:
+        return f"PGN={j['pgn_hex']} SA={j['sa_hex']}->DA={j['da_hex']}"
+    return f"PGN={j['pgn_hex']} SA={j['sa_hex']}->\u2014"
+
+
 def _print_timeline_window(data: dict[str, Any]) -> None:
     hdr = f"window {_fmt_num_ms(data['from_ms'])} .. {_fmt_num_ms(data['to_ms'])}"
     if data.get("around_failure"):
@@ -353,8 +361,8 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
         trunc = f" (showing {len(can_block['items'])}/{can_block['total']})" if can_block.get("truncated") else ""
         print(f"  can_frames ({can_block['total']}){trunc}:")
         for fr in can_block["items"]:
-            j = fr.get("j1939")
-            j_s = f" PGN={j['pgn_hex']} SA={j['sa_hex']}->DA={j['da_hex']}" if j else ""
+            j_info = _fmt_j1939(fr.get("j1939"))
+            j_s = f" {j_info}" if j_info else ""
             print(f"    {_fmt_num_ms(fr['at_ms'])}\t{fr['network']}\t{fr['id_hex']}\tdlc={fr['dlc']}\t{fr['data']}{j_s}")
 
 
@@ -387,8 +395,8 @@ def _print_timeline_can(data: dict[str, Any]) -> None:
     trunc = f" (showing {len(data['items'])}/{data['total']})" if data.get("truncated") else ""
     print(f"can_frames ({data['total']}){trunc}:")
     for fr in data.get("items", []):
-        j = fr.get("j1939")
-        j_s = f"\tPGN={j['pgn_hex']} SA={j['sa_hex']}->DA={j['da_hex']}" if j else ""
+        j_info = _fmt_j1939(fr.get("j1939"))
+        j_s = f"\t{j_info}" if j_info else ""
         flags = (" FD" if fr.get("fd") else "") + (" RTR" if fr.get("rtr") else "")
         print(f"  {_fmt_num_ms(fr['at_ms'])}\t{fr['network']}\t{fr['id_hex']}{flags}\tdlc={fr['dlc']}\t{fr['data']}{j_s}")
 
@@ -594,6 +602,12 @@ def _build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--pgn", default=None, help="J1939 PGN (decimal or 0x hex)")
     tp.add_argument("--sa", default=None, help="J1939 source address (decimal or 0x hex)")
     tp.add_argument("--da", default=None, help="J1939 destination address (decimal or 0x hex)")
+    tp.add_argument(
+        "--da-kind",
+        choices=("specific", "global", "none"),
+        default=None,
+        help="J1939 destination kind: specific (PDU1 DA != 0xFF), global (PDU1 DA == 0xFF), or none (PDU2)",
+    )
     tp.add_argument("--from-ms", type=float, default=None)
     tp.add_argument("--to-ms", type=float, default=None)
     tp.add_argument("--limit", type=int, default=100)
@@ -681,6 +695,18 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
             pgn = _parse_int_auto(args.pgn, "--pgn") if args.pgn is not None else None
             sa = _parse_int_auto(args.sa, "--sa") if args.sa is not None else None
             da = _parse_int_auto(args.da, "--da") if args.da is not None else None
+            da_kind = args.da_kind
+            if da is not None and da_kind is not None:
+                if da_kind == "none":
+                    raise ValueError(
+                        "--da cannot be combined with --da-kind none (PDU2 frames have no destination address)"
+                    )
+                if da_kind == "specific" and da == 0xFF:
+                    raise ValueError("--da 0xFF matches PDU1 global frames and conflicts with --da-kind specific")
+                if da_kind == "global" and da != 0xFF:
+                    raise ValueError(
+                        f"--da-kind global only matches destination address 0xFF (conflicts with --da {args.da})"
+                    )
             extended: bool | None = True if args.extended else (False if args.standard else None)
             tl = Timeline.load(args.file)
             result = tl.can_frames(
@@ -690,6 +716,7 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
                 pgn=pgn,
                 sa=sa,
                 da=da,
+                da_kind=da_kind,
                 from_ms=args.from_ms,
                 to_ms=args.to_ms,
                 limit=args.limit,

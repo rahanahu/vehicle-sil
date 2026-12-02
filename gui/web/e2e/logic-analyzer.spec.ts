@@ -1212,13 +1212,16 @@ test('logic analyzer: Record virtual-time CAN frames toggle renders synchronized
   const timeline = card.getByTestId('timeline-element');
   await expect(timeline).toBeVisible({ timeout: RUN_TIMEOUT });
 
-  // Embedded timeline shows synchronized CAN Frames drawer even though hide="tables"
+  // Embedded timeline defaults to Raw CAN mode (no implicit J1939 decode on 29-bit EXT IDs)
   const rows = timeline.locator('[data-testid="can-frame-row"]');
+  await expect(timeline.locator('[data-testid="can-frames-table"]')).toHaveAttribute(
+    'data-mode',
+    'raw',
+  );
   await expect(rows).toHaveCount(4, { timeout: RUN_TIMEOUT });
   await expect(rows.nth(1)).toContainText('0x18EA1700');
-  await expect(rows.nth(1)).toContainText('P6 PGN 0xEA00 0x00→0x17');
+  await expect(rows.nth(1)).not.toContainText('PGN');
   await expect(rows.nth(2)).toContainText('0x0CF00400');
-  await expect(rows.nth(2)).toContainText('P3 PGN 0xF004 0x00→0xFF');
 
   // "Visible range only" narrows rows to the zoomed failure window, and Whole run restores all 4
   const visibleOnly = timeline.locator('[data-testid="can-frames-visible-only"]');
@@ -1235,11 +1238,25 @@ test('logic analyzer: Record virtual-time CAN frames toggle renders synchronized
   await expect(rows.nth(2).locator('.can-delta')).toHaveText('0 ms');
   await expect(rows.nth(3).locator('.can-delta')).toHaveText('+50 ms');
 
-  // Network and PGN/ID search filters narrow the CAN Frames table cleanly
+  // Explicit J1939 mode renders Src / Dest / PGN / Data (with PDU2 Dest as '—', not 0xFF)
+  await timeline.locator('[data-testid="can-frames-mode-j1939"]').click();
+  await expect(timeline.locator('[data-testid="can-frames-table"]')).toHaveAttribute(
+    'data-mode',
+    'j1939',
+  );
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(1)).toContainText('0x18EA1700');
+  await expect(rows.nth(1)).toContainText('0xEA00');
+  await expect(rows.nth(1).locator('[data-da-kind="specific"]')).toHaveText('0x17');
+  await expect(rows.nth(2)).toContainText('0x0CF00400');
+  await expect(rows.nth(2)).toContainText('0xF004');
+  await expect(rows.nth(2).locator('[data-da-kind="none"]')).toHaveText('—');
+
+  // Network and J1939 PGN filters narrow the CAN Frames table cleanly
   await timeline.locator('[data-testid="can-frames-network"]').selectOption('J1939_CAN');
   await expect(rows).toHaveCount(4);
-  await timeline.locator('[data-testid="can-frames-search"]').fill('0xEA00');
+  await timeline.locator('[data-testid="can-frames-j1939-pgn"]').fill('0xEA00');
   await expect(rows).toHaveCount(1);
-  await timeline.locator('[data-testid="can-frames-search"]').fill('');
+  await timeline.locator('[data-testid="can-frames-j1939-pgn"]').fill('');
   await expect(rows).toHaveCount(4);
 });

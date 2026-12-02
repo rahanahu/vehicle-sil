@@ -4,14 +4,17 @@ import {
   ElementRef,
   afterRenderEffect,
   computed,
+  effect,
   inject,
   linkedSignal,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
-import { RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
   CanFrame,
   CanLatestEntry,
@@ -19,10 +22,23 @@ import {
   isCanLatestStale,
   parseCanHexId,
 } from '@vehicle-sil/gui-client';
+import { EMPTY, Subject, switchMap, takeUntil } from 'rxjs';
 import { AuthToken } from '../core/auth/auth-token';
+import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
+import {
+  CanReplayLoadResult,
+  CanReplayLoader,
+  CanReplayModel,
+  buildStandaloneTimelineUrl,
+  findNearestFrameMatch,
+  normalizeTimelineApiPath,
+  parseCanModeParam,
+  parseCanViewParam,
+  parseFiniteNonNegativeMs,
+} from './can-replay';
 
 /** 表示ビューの種類: 時系列トレースまたは ID 別最新値（固定行）。 */
 export type CanViewKind = 'trace' | 'latest';
@@ -125,6 +141,31 @@ function matchesDataOrText(frame: CanFrame, query: string, mode: CanTraceMode): 
   return false;
 }
 
+function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false }>): string {
+  switch (result.code) {
+    case 'invalid-url':
+      return $localize`不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。`;
+    case 'http-error':
+      if (result.status === 401) {
+        return $localize`認証トークンが必要です。GUI サーバーが示した URL から開き直してください。`;
+      }
+      if (result.status === 404) {
+        return $localize`指定されたタイムラインが見つかりませんでした（HTTP 404）。`;
+      }
+      return $localize`タイムラインの取得に失敗しました（HTTP ${result.status ?? 0}:status:）。`;
+    case 'file-read-error':
+      return $localize`タイムラインファイルを読み込めませんでした。`;
+    case 'invalid-json':
+      return $localize`JSON として読み込めませんでした。壊れたファイルまたは JSON 形式ではありません。`;
+    case 'not-timeline':
+      return $localize`vehicle-sil のタイムラインファイル（.timeline.json）ではありません。`;
+    case 'unsupported-format':
+      return $localize`未対応のタイムライン形式（バージョン ${result.detail ?? '?'}:version:）です。形式 2 のみ開けます。`;
+    case 'invalid-structure':
+      return $localize`タイムラインファイルの構造が不正です（${result.detail ?? '?'}:field:）。`;
+  }
+}
+
 export function formatAsciiPreview(dataHex: string): string {
   const clean = dataHex.replace(/\s+/g, '');
   if (!clean) return '';
@@ -160,13 +201,13 @@ export interface DropBreakdownItem {
 }
 
 /**
- * ライブ CAN トレース画面（`/can`）。
+ * ライブ CAN トレースおよびポストラン・リプレイ画面（`/can`）。
  *
- * - 表示している間だけ `CanMonitor.watch()` で `watch_can` を購読し、画面を離れると `unwatch_can` を送る。
- * - 時系列 Trace と ID 別最新値（固定行・変化バイト強調・停滞検知）を切り替えられる。
- * - Raw CAN（既定）と明示的な J1939 トレースモードを切り替えられる。
- * - 未接続・記録オフ・待機中・欠落・絞り込み一致 0 件を、それぞれ別の状態として明示する。
- * - 「追従を一時停止」は表示の更新と自動スクロールだけを止め、シミュレーションや記録は止めない。
+ * - ライブ表示では `CanMonitor.watch()` で `watch_can` を購読し、画面を離れると `unwatch_can` を送る。
+ * - `?timeline=api/timeline/<id>` またはローカル `.timeline.json` でポストラン CAN リプレイを開き、
+ *   仮想時刻フォーカス（`?at=<ms>`）と Timeline 画面との双方向ジャンプを提供する。
+ * - 時系列 Trace と ID 別最新値（固定行・変化バイト強調・停滞検知）、Raw CAN と明示的な J1939 モードを切り替えられる。
+ * - 未接続・記録オフ・待機中・未記録・0 件記録・欠落・エラーを、それぞれ別の状態として明示する。
  */
 @Component({
   selector: 'app-can-page',
@@ -180,9 +221,30 @@ export class CanPage {
   protected readonly monitor = inject(CanMonitor);
   protected readonly server = inject(ServerConnection);
   protected readonly simTime = inject(SimulationTime);
+  private readonly language = inject(LanguageChoice);
+  private readonly replayLoader = inject(CanReplayLoader);
+  private readonly route = inject(ActivatedRoute, { optional: true });
+  private readonly router = inject(Router, { optional: true });
 
   private readonly tableWrapper = viewChild<ElementRef<HTMLElement>>('tableWrapper');
+  private readonly fileInput = viewChild<ElementRef<HTMLInputElement>>('fileInput');
+  private readonly cancelUrlLoad$ = new Subject<void>();
   private lastScrollTop = 0;
+  private fileLoadSeq = 0;
+  private focusAppliedKey: string | null = null;
+  private pendingFocusScroll = false;
+
+  /** リプレイのソース種別（null はライブモード）。 */
+  protected readonly replaySourceKind = signal<'url' | 'file' | null>(null);
+  protected readonly isReplay = computed(() => this.replaySourceKind() !== null);
+  protected readonly replayModel = signal<CanReplayModel | null>(null);
+  protected readonly replayLoading = signal(false);
+  protected readonly replayError = signal<string | null>(null);
+  private readonly replayVersion = signal(0);
+
+  /** リプレイ時のフォーカス仮想時刻（`?at=<ms>`）。 */
+  protected readonly focusAtMs = signal<number | null>(null);
+  private readonly focusRequestSeq = signal(0);
 
   /** 表示ビュー: 時系列 Trace（既定）または ID 別最新値。 */
   protected readonly viewKind = signal<CanViewKind>('trace');
@@ -204,37 +266,50 @@ export class CanPage {
   protected readonly j1939DestAddr = signal('');
   protected readonly j1939PgnFilter = signal('');
 
-  /** DOM に描画する最新フレーム件数の上限（実行が変わったら既定値に戻す）。 */
-  protected readonly renderWindow = linkedSignal<string | null, number>({
-    source: this.monitor.runId,
+  /** ライブ実行またはリプレイ切替を識別するキー。 */
+  private readonly activeSourceKey = computed(() =>
+    this.isReplay() ? `replay:${this.replayVersion()}` : `live:${this.monitor.runId() ?? ''}`,
+  );
+
+  /** DOM に描画する最新フレーム件数の上限（実行やリプレイが変わったら既定値に戻す）。 */
+  protected readonly renderWindow = linkedSignal<string, number>({
+    source: this.activeSourceKey,
     computation: () => DEFAULT_RENDER_WINDOW,
   });
 
   /**
    * 選択中のフレームのスナップショット。リングバッファから古いフレームが押し出されても、
-   * インスペクターの表示は消えない（実行が切り替わったときだけ解除する）。
+   * インスペクターの表示は消えない（実行やリプレイが切り替わったときだけ解除する）。
    */
-  protected readonly selectedFrame = linkedSignal<string | null, CanFrame | null>({
-    source: this.monitor.runId,
+  protected readonly selectedFrame = linkedSignal<string, CanFrame | null>({
+    source: this.activeSourceKey,
     computation: () => null,
   });
 
   /** ID 別最新値ビューから選択したときの付随メタデータ（前回データ・変化バイト数・受信回数・間隔）。 */
-  protected readonly selectedLatestMeta = linkedSignal<string | null, SelectedLatestMeta | null>({
-    source: this.monitor.runId,
+  protected readonly selectedLatestMeta = linkedSignal<string, SelectedLatestMeta | null>({
+    source: this.activeSourceKey,
     computation: () => null,
   });
 
   protected readonly snapshot = this.monitor.snapshot;
   protected readonly summary = this.monitor.summary;
   protected readonly visibility = this.monitor.visibility;
-  protected readonly pausedFollow = this.monitor.pausedFollow;
+  protected readonly pausedFollow = computed(() =>
+    this.isReplay() ? false : this.monitor.pausedFollow(),
+  );
   protected readonly newWhilePaused = this.monitor.newWhilePaused;
-  protected readonly displayFrames = this.monitor.displayFrames;
 
-  /** 選択可能なバス一覧（サーバー要約のネットワーク + 表示中フレームに現れたネットワーク）。 */
+  /** 表示中のフレーム列（リプレイ時はリプレイモデル、ライブ時は CanMonitor）。 */
+  protected readonly displayFrames = computed<readonly CanFrame[]>(() =>
+    this.isReplay() ? (this.replayModel()?.frames ?? []) : this.monitor.displayFrames(),
+  );
+
+  /** 選択可能なバス一覧（サーバー要約/リプレイのネットワーク + 表示中フレームに現れたネットワーク）。 */
   protected readonly availableBuses = computed<readonly string[]>(() => {
-    const names = new Set<string>(this.summary()?.networks ?? []);
+    const names = new Set<string>(
+      this.isReplay() ? (this.replayModel()?.networks ?? []) : (this.summary()?.networks ?? []),
+    );
     for (const frame of this.displayFrames()) {
       if (frame.network) names.add(frame.network);
     }
@@ -314,8 +389,15 @@ export class CanPage {
     return this.displayFrames().filter(match);
   });
 
+  /** フォーカス時刻（`?at=<ms>`）に最も近い一致フレーム集合。 */
+  protected readonly focusMatch = computed(() =>
+    this.isReplay() ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs()) : null,
+  );
+
   /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
-  protected readonly allLatestEntries = this.monitor.displayLatest;
+  protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() =>
+    this.isReplay() ? (this.replayModel()?.latest ?? []) : this.monitor.displayLatest(),
+  );
 
   /** ID 別最新値に集計された総フレーム数（リング押し出しの影響を受けない）。 */
   protected readonly latestTotalFrames = computed(() => {
@@ -328,10 +410,13 @@ export class CanPage {
 
   /**
    * 停滞判定の基準仮想時刻。
-   * 追従を一時停止中は停止時点の時刻（`pausedSimMs` / `displayMaxAtMs`）を保持し、
-   * 追従中は最新の `simMs` と `displayMaxAtMs` の大きい方を使う。
+   * リプレイ時は記録終了時刻または最大フレーム時刻、ライブ時は一時停止時点または最新仮想時刻を使う。
    */
   protected readonly staleReferenceTimeMs = computed<number | null>(() => {
+    if (this.isReplay()) {
+      const m = this.replayModel();
+      return m ? (m.durationMs ?? m.maxAtMs) : null;
+    }
     const maxFrame = this.monitor.displayMaxAtMs();
     const simMs = this.pausedFollow() ? this.monitor.pausedSimMs() : this.simTime.simMs();
     const validSim = simMs !== null && Number.isFinite(simMs) ? simMs : null;
@@ -374,6 +459,18 @@ export class CanPage {
 
   /** 欠落カウントの内訳（0 より大きい項目のみ）。 */
   protected readonly dropBreakdown = computed<readonly DropBreakdownItem[]>(() => {
+    if (this.isReplay()) {
+      const dropped = this.replayModel()?.dropped;
+      if (!dropped || dropped.total <= 0) return [];
+      const items: DropBreakdownItem[] = [];
+      if (dropped.limit > 0) {
+        items.push({ key: 'buffer', label: $localize`記録上限超過`, count: dropped.limit });
+      }
+      if (dropped.untimed > 0) {
+        items.push({ key: 'untimed', label: $localize`時刻なし除外`, count: dropped.untimed });
+      }
+      return items;
+    }
     const summaryDrops = this.summary()?.dropped;
     const clientDropped = this.snapshot().clientDropped;
     const items: DropBreakdownItem[] = [];
@@ -403,8 +500,11 @@ export class CanPage {
     return items;
   });
 
-  /** 欠落の合計（サーバー側 + WS クライアント側）。 */
+  /** 欠落の合計（リプレイ時は記録欠落、ライブ時はサーバー側 + WS クライアント側）。 */
   protected readonly totalDropped = computed(() => {
+    if (this.isReplay()) {
+      return this.replayModel()?.droppedCount ?? 0;
+    }
     const summaryDrops = this.summary()?.dropped;
     const bucketSum =
       (summaryDrops?.queue ?? 0) +
@@ -414,8 +514,21 @@ export class CanPage {
     return Math.max(summaryDrops?.total ?? 0, bucketSum) + this.snapshot().clientDropped;
   });
 
+  /** 状態バッジの識別値。 */
+  protected readonly badgeVisibility = computed<CanVisibilityState | 'replay' | 'replay-error'>(
+    () => {
+      if (!this.isReplay()) return this.visibility();
+      return this.replayError() ? 'replay-error' : 'replay';
+    },
+  );
+
   /** 状態のラベル。 */
   protected readonly visibilityLabel = computed(() => {
+    if (this.isReplay()) {
+      if (this.replayLoading()) return $localize`読み込み中`;
+      if (this.replayError()) return $localize`読み込みエラー`;
+      return $localize`リプレイ`;
+    }
     const v: CanVisibilityState = this.visibility();
     switch (v) {
       case 'unattached':
@@ -440,6 +553,36 @@ export class CanPage {
     if (reason === 'no-can-networks' || reason === 'no_can_networks') return 'no-can-networks';
     if (reason === 'unsupported') return 'unsupported';
     return 'other';
+  });
+
+  /** 選択中フレームに対応するタイムライン API パス（リプレイ元 URL または現在の実行のタイムライン）。 */
+  protected readonly inspectorTimelineUrl = computed<string | null>(() => {
+    if (this.isReplay()) {
+      return this.replayModel()?.sourceUrl ?? null;
+    }
+    return normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
+  });
+
+  /** Run 画面（`/`）のタイムラインへ直接 Router 遷移できるか（現在のセッションと一致する場合）。 */
+  protected readonly canOpenInRunTimeline = computed(() => {
+    const target = this.inspectorTimelineUrl();
+    const sessionUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
+    const frame = this.selectedFrame();
+    return (
+      target !== null &&
+      sessionUrl !== null &&
+      target === sessionUrl &&
+      frame !== null &&
+      frame.atMs !== null
+    );
+  });
+
+  /** 選択中フレームの時刻を別タブのスタンドアロン時間の軸ページで開く URL。 */
+  protected readonly standaloneTimelineHref = computed<string | null>(() => {
+    const frame = this.selectedFrame();
+    const target = this.inspectorTimelineUrl();
+    if (!frame || frame.atMs === null || !target) return null;
+    return buildStandaloneTimelineUrl(target, this.language.current, frame.atMs);
   });
 
   /** 選択中フレームの ASCII プレビュー。 */
@@ -467,14 +610,101 @@ export class CanPage {
     // この画面が開いている間だけライブ CAN フレーム購読を有効化する（離脱時に自動で unwatch_can）
     this.monitor.watch();
 
-    // 時系列 Trace の追従中だけ最新行が見えるようにスクロール位置を末尾へ維持する
+    // クエリ引数（?timeline=&at=&view=&mode=）からリプレイ表示・フォーカス・表示モードを復元する
+    this.route?.queryParamMap
+      .pipe(
+        takeUntilDestroyed(),
+        switchMap((params) => {
+          const viewParam = parseCanViewParam(params.get('view'));
+          if (viewParam) this.viewKind.set(viewParam);
+          const modeParam = parseCanModeParam(params.get('mode'));
+          if (modeParam) this.mode.set(modeParam);
+          const nextAt = parseFiniteNonNegativeMs(params.get('at'));
+          this.focusAtMs.set(nextAt);
+          if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
+
+          const rawTimeline = params.get('timeline');
+          if (rawTimeline === null) {
+            if (this.replaySourceKind() === 'url') {
+              this.clearReplayState();
+            }
+            return EMPTY;
+          }
+
+          const normalized = normalizeTimelineApiPath(rawTimeline);
+          if (
+            normalized !== null &&
+            this.replaySourceKind() === 'url' &&
+            this.replayModel()?.sourceUrl === normalized &&
+            !this.replayLoading() &&
+            this.replayError() === null
+          ) {
+            this.focusAppliedKey = null;
+            this.pendingFocusScroll = nextAt !== null;
+            return EMPTY;
+          }
+
+          this.replaySourceKind.set('url');
+          this.replayModel.set(null);
+          this.replayError.set(null);
+          this.replayLoading.set(true);
+          this.replayVersion.update((v) => v + 1);
+          this.focusAppliedKey = null;
+          this.pendingFocusScroll = nextAt !== null;
+          return this.replayLoader.loadFromUrl(rawTimeline).pipe(takeUntil(this.cancelUrlLoad$));
+        }),
+      )
+      .subscribe((result) => {
+        this.applyReplayLoadResult(result, 'url');
+      });
+
+    // リプレイ時に ?at=<ms> が指定されている場合、最寄りフレームが描画範囲に入るよう拡張し自動選択する
+    effect(() => {
+      if (!this.isReplay()) return;
+      const atMs = this.focusAtMs();
+      const model = this.replayModel();
+      const reqSeq = this.focusRequestSeq();
+      if (atMs === null || !model) return;
+      const filtered = this.filteredFrames();
+      const match = findNearestFrameMatch(filtered, atMs);
+      if (!match) return;
+
+      const key = `${this.replayVersion()}:${atMs}:${reqSeq}`;
+      if (this.focusAppliedKey !== key) {
+        const needed = filtered.length - match.primaryIndex;
+        if (untracked(() => this.renderWindow()) < needed) {
+          this.renderWindow.set(needed);
+        }
+        this.focusAppliedKey = key;
+        this.selectedFrame.set(filtered[match.primaryIndex]);
+        this.selectedLatestMeta.set(null);
+        this.pendingFocusScroll = true;
+      }
+    });
+
+    // ライブ追従中は末尾へ、リプレイのフォーカス時は最寄り行へスクロールする
     afterRenderEffect(() => {
       if (this.viewKind() !== 'trace') return;
       const rows = this.renderedFrames();
-      const paused = this.pausedFollow();
-      if (paused || rows.length === 0) return;
       const el = this.tableWrapper()?.nativeElement;
-      if (!el) return;
+      if (!el || rows.length === 0) return;
+
+      if (this.isReplay()) {
+        // focusMatch() と focusRequestSeq() を購読し、フォーカス更新後に最寄り行を中央へスクロールする
+        this.focusMatch();
+        this.focusRequestSeq();
+        if (!this.pendingFocusScroll) return;
+        const target = el.querySelector<HTMLElement>(
+          '[data-testid="can-row"][data-focus-nearest="true"]',
+        );
+        if (target) {
+          target.scrollIntoView?.({ block: 'center' });
+          this.pendingFocusScroll = false;
+        }
+        return;
+      }
+
+      if (this.pausedFollow()) return;
       el.scrollTop = el.scrollHeight;
       this.lastScrollTop = el.scrollTop;
     });
@@ -498,6 +728,70 @@ export class CanPage {
     if (value === 'all' || value === 'specific' || value === 'global' || value === 'none') {
       this.j1939DestMode.set(value);
     }
+  }
+
+  protected openFilePicker(): void {
+    this.fileInput()?.nativeElement.click();
+  }
+
+  protected async onFileSelected(event: Event): Promise<void> {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+
+    this.cancelUrlLoad$.next();
+    const seq = ++this.fileLoadSeq;
+    this.replaySourceKind.set('file');
+    this.replayModel.set(null);
+    this.replayError.set(null);
+    this.replayLoading.set(true);
+    this.focusAtMs.set(null);
+    this.replayVersion.update((v) => v + 1);
+    this.focusAppliedKey = null;
+    this.pendingFocusScroll = false;
+
+    if (this.route?.snapshot.queryParamMap.has('timeline')) {
+      void this.router?.navigate(['/can'], {
+        queryParams: { timeline: null, at: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+    }
+
+    const result = await this.replayLoader.loadFromFile(file);
+    if (seq !== this.fileLoadSeq || this.replaySourceKind() !== 'file') return;
+    this.applyReplayLoadResult(result, 'file');
+  }
+
+  protected returnToLive(): void {
+    this.cancelUrlLoad$.next();
+    this.fileLoadSeq += 1;
+    this.clearReplayState();
+    void this.router?.navigate(['/can'], {
+      queryParams: { timeline: null, at: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  }
+
+  protected focusAtFailure(): void {
+    const at = this.replayModel()?.failureAtMs ?? null;
+    if (at === null) return;
+    this.viewKind.set('trace');
+    this.focusAppliedKey = null;
+    this.pendingFocusScroll = true;
+    this.focusAtMs.set(at);
+    this.focusRequestSeq.update((v) => v + 1);
+  }
+
+  protected openTimelineAt(atMs: number | null): void {
+    if (atMs === null || !Number.isFinite(atMs) || atMs < 0) return;
+    void this.router?.navigate(['/'], { queryParams: { at: atMs } });
+  }
+
+  protected isFocusNearest(frame: CanFrame): boolean {
+    return this.focusMatch()?.nearestSeqs.has(frame.seq) ?? false;
   }
 
   protected togglePauseFollow(): void {
@@ -581,7 +875,7 @@ export class CanPage {
   }
 
   protected onTableScroll(): void {
-    if (this.viewKind() !== 'trace') return;
+    if (this.isReplay() || this.viewKind() !== 'trace') return;
     const el = this.tableWrapper()?.nativeElement;
     if (!el) return;
     const top = el.scrollTop;
@@ -606,7 +900,30 @@ export class CanPage {
   protected destText(frame: CanFrame): string {
     const j = frame.j1939;
     if (!j) return '—';
-    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '0xFF';
+    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '—';
     return '—';
+  }
+
+  private applyReplayLoadResult(result: CanReplayLoadResult, kind: 'url' | 'file'): void {
+    this.replayLoading.set(false);
+    if (result.ok) {
+      this.replaySourceKind.set(kind);
+      this.replayModel.set(result.model);
+      this.replayError.set(null);
+      return;
+    }
+    this.replaySourceKind.set(kind);
+    this.replayModel.set(null);
+    this.replayError.set(replayErrorText(result));
+  }
+
+  private clearReplayState(): void {
+    this.replaySourceKind.set(null);
+    this.replayModel.set(null);
+    this.replayError.set(null);
+    this.replayLoading.set(false);
+    this.focusAtMs.set(null);
+    this.focusAppliedKey = null;
+    this.pendingFocusScroll = false;
   }
 }

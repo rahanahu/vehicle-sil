@@ -16,7 +16,7 @@ import json
 import math
 import os
 import pathlib
-from typing import Any, Mapping, Sequence, Union
+from typing import Any, Literal, Mapping, Sequence, Union
 
 TIMELINE_FORMAT = 2
 
@@ -173,12 +173,14 @@ def _format_can_id_hex(can_id: int, extended: bool) -> str:
 
 
 def decode_j1939_id(can_id: int) -> dict[str, Any]:
-    """Decode a 29-bit extended CAN identifier into priority, PGN, SA, DA, and PDU1 flag.
+    """Decode a 29-bit extended CAN identifier into priority, PGN, SA, DA, DA kind, and PDU1 flag.
 
     Performs pure bit-field extraction on the 29-bit integer ``can_id`` (0..0x1FFFFFFF):
     bits 28..26 = priority, bit 25 = EDP, bit 24 = DP, bits 23..16 = PF, bits 15..8 = PS,
-    bits 7..0 = SA. When ``PF < 240`` (``pdu1=True``), ``DA = PS`` and the low 8 bits of
-    ``pgn`` are zero; otherwise (``pdu1=False``), ``DA = 0xFF`` and ``PS`` is part of ``pgn``.
+    bits 7..0 = SA. When ``PF < 240`` (``pdu1=True``), ``da = PS``, ``da_hex = f"0x{PS:02X}"``,
+    ``da_kind`` is ``"global"`` if ``PS == 0xFF`` else ``"specific"``, and the low 8 bits of
+    ``pgn`` are zero; otherwise (``pdu1=False``, PDU2), ``PS`` is a Group Extension in ``pgn``,
+    ``da = None``, ``da_hex = None``, and ``da_kind = "none"``.
     """
     if not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF:
         raise ValueError(f"29-bit CAN ID must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
@@ -190,7 +192,11 @@ def decode_j1939_id(can_id: int) -> dict[str, Any]:
     sa = can_id & 0xFF
     pdu1 = pf < 240
     pgn = (edp << 17) | (dp << 16) | (pf << 8) | (0 if pdu1 else ps)
-    da = ps if pdu1 else 0xFF
+    da: int | None = ps if pdu1 else None
+    da_hex: str | None = f"0x{ps:02X}" if pdu1 else None
+    da_kind: Literal["specific", "global", "none"] = (
+        ("global" if ps == 0xFF else "specific") if pdu1 else "none"
+    )
     return {
         "priority": priority,
         "pgn": pgn,
@@ -198,7 +204,8 @@ def decode_j1939_id(can_id: int) -> dict[str, Any]:
         "sa": sa,
         "sa_hex": f"0x{sa:02X}",
         "da": da,
-        "da_hex": f"0x{da:02X}",
+        "da_hex": da_hex,
+        "da_kind": da_kind,
         "pdu1": pdu1,
     }
 
@@ -1635,11 +1642,12 @@ class Timeline:
         pgn: int | None = None,
         sa: int | None = None,
         da: int | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
         from_ms: float | None = None,
         to_ms: float | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Filter recorded CAN frames by network, CAN ID, extended flag, J1939 PGN/SA/DA, and time range."""
+        """Filter recorded CAN frames by network, CAN ID, extended flag, J1939 PGN/SA/DA/DA kind, and time range."""
         limit = _validate_non_negative_int(limit, "limit")
         start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
         end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
@@ -1653,8 +1661,10 @@ class Timeline:
         for field_name, field_val, max_val in (("pgn", pgn, 0x3FFFF), ("sa", sa, 0xFF), ("da", da, 0xFF)):
             if field_val is not None and (not _is_strict_int(field_val) or field_val < 0 or field_val > max_val):
                 raise TimelineError(f"{field_name} must be an integer in 0..{max_val:#x}, got {field_val!r}")
+        if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
+            raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
 
-        need_j1939 = pgn is not None or sa is not None or da is not None
+        need_j1939 = pgn is not None or sa is not None or da is not None or da_kind is not None
         matched: list[dict[str, Any]] = []
         for fr in self._can_frames:
             t_val = fr["at_ms"]
@@ -1677,6 +1687,8 @@ class Timeline:
                 if sa is not None and j["sa"] != sa:
                     continue
                 if da is not None and j["da"] != da:
+                    continue
+                if da_kind is not None and j["da_kind"] != da_kind:
                     continue
             matched.append(copy.deepcopy(fr))
 
