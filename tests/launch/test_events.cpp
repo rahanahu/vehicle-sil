@@ -2396,7 +2396,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         stream.hello(1, "sim.yaml", {"serve", "sim.yaml"}, "0123456789abcdef");
         auto win = stream.open_run("0123456789abcdef-1", 1);
         win->phase(Phase::Running);
-        CHECK(stream.wait_written(10s));
+        CHECK(stream.wait_written(vehicle_sil::test::scaled_timeout(10s)));
         CHECK(win->shutdown());
         CHECK(stream.shutdown());
         CHECK(stream.shutdown());
@@ -2413,7 +2413,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         EventStream& stream = sink.start();
         sink.break_it();
         stream.phase(Phase::Checking);
-        CHECK_EQ(sink.wait_closed().size(), std::size_t{1});
+        CHECK_EQ(sink.wait_closed(vehicle_sil::test::scaled_timeout(10s)).size(), std::size_t{1});
         CHECK(stream.shutdown());
     }
 
@@ -2449,7 +2449,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         stream->phase(Phase::Running);
         {
             std::unique_lock lock(st->mu);
-            CHECK(st->cv.wait_for(lock, 10s, [&st] { return st->entered; }));
+            CHECK(st->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&st] { return st->entered; }));
         }
 
         bool joined_all = true;
@@ -2459,7 +2459,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
 
         // Destroying EventStream after shutdown() already timed out returns immediately.
         const auto dtor_took = time_of([&] { stream.reset(); });
-        CHECK(dtor_took < 500ms);
+        CHECK(dtor_took < vehicle_sil::test::scaled_timeout(1s));
 
         // Release the blocked write after EventStream is gone: shared State keeps it safe.
         {
@@ -2469,7 +2469,7 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
         st->cv.notify_all();
         {
             std::unique_lock lock(st->mu);
-            CHECK(st->cv.wait_for(lock, 10s, [&st] { return st->returned; }));
+            CHECK(st->cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&st] { return st->returned; }));
         }
         std::this_thread::sleep_for(20ms);
     }

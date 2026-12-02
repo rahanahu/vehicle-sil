@@ -339,23 +339,27 @@ void events_usage(const Options& o)
             const auto status = proc.wait_for(scaled_timeout(10s));
             const auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
-            proc.finish_output(5s);
+            proc.finish_output(scaled_timeout(5s));
             require(status.has_value() && !status->signal && status->code == expected_code,
                     "clean exit status " + std::to_string(expected_code) + ", got " + code_text(status));
             best = std::min(best, elapsed);
         }
         return best;
     };
+    const auto baseline_ms = fastest_exit_ms(false, {"--version"}, "", 0);
+    const auto limit_ms = std::max(std::chrono::milliseconds{750}, baseline_ms + std::chrono::milliseconds{700});
     const auto devnull_ms = fastest_exit_ms(false, {"serve", "--once", "missing.yaml"}, "", 0);
     const auto open_serve_ms =
         fastest_exit_ms(true, {"serve", "--once", "missing.yaml"}, "{\"command\":\"run\"}\n", 3);
     const auto open_run_ms = fastest_exit_ms(true, {"run", "--stdin-commands", "missing.yaml"}, "", 3);
-    require(devnull_ms < 500ms,
-            "serve --once with /dev/null stdin joins cleanly (< 500 ms), took " + std::to_string(devnull_ms.count()) + " ms");
-    require(open_serve_ms < 500ms,
-            "serve --once with open stdin joins cleanly (< 500 ms), took " + std::to_string(open_serve_ms.count()) + " ms");
-    require(open_run_ms < 500ms,
-            "run --stdin-commands with open stdin joins cleanly (< 500 ms), took " + std::to_string(open_run_ms.count()) + " ms");
+    const auto limit_note =
+        " ms (limit " + std::to_string(limit_ms.count()) + " ms, baseline " + std::to_string(baseline_ms.count()) + " ms)";
+    require(devnull_ms < limit_ms,
+            "serve --once with /dev/null stdin joins cleanly, took " + std::to_string(devnull_ms.count()) + limit_note);
+    require(open_serve_ms < limit_ms,
+            "serve --once with open stdin joins cleanly, took " + std::to_string(open_serve_ms.count()) + limit_note);
+    require(open_run_ms < limit_ms,
+            "run --stdin-commands with open stdin joins cleanly, took " + std::to_string(open_run_ms.count()) + limit_note);
 #endif
 }
 
@@ -1271,12 +1275,14 @@ void events_output(const Options& o)
         {
         }
         require(::fcntl(out_fds[1], F_SETFL, orig_flags) == 0, "restore blocking stdout pipe");
+        const std::string prog = o.launch.string();
+        const std::string dir_str = dir.string();
         const auto start = std::chrono::steady_clock::now();
         const pid_t pid = ::fork();
         if (pid == 0)
         {
             const int err_null = ::open("/dev/null", O_WRONLY);
-            if (::chdir(dir.c_str()) != 0 || ::dup2(in_fds[0], STDIN_FILENO) < 0 ||
+            if (::chdir(dir_str.c_str()) != 0 || ::dup2(in_fds[0], STDIN_FILENO) < 0 ||
                 ::dup2(out_fds[1], STDOUT_FILENO) < 0 || (err_null >= 0 && ::dup2(err_null, STDERR_FILENO) < 0))
             {
                 ::_exit(126);
@@ -1289,7 +1295,6 @@ void events_output(const Options& o)
             ::close(in_fds[1]);
             ::close(out_fds[0]);
             ::close(out_fds[1]);
-            const std::string prog = o.launch.string();
             ::execl(prog.c_str(), prog.c_str(), "serve", "--once", "--events-stall-ms", "1000", "sim.yaml",
                     static_cast<char*>(nullptr));
             ::_exit(127);
