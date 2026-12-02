@@ -1433,6 +1433,24 @@ struct RawAgent
         submitted_out->Publish(topics::span_of(bytes));
     }
     void step(const wire::Bytes& bytes) { step_out->Publish(topics::span_of(bytes)); }
+    /// Waits until the hub's subscriber on `kStepTopic` has discovered this agent's `step_out`
+    /// publisher (`history = 0`). Requires that `hello()` has already been accepted by the hub so
+    /// that an empty step message is counted as a known message rather than `unknown`.
+    [[nodiscard]] bool wait_step_connected(const HubTransport& hub_transport)
+    {
+        const std::vector<CommandResult> ping_result{CommandResult{}};
+        wire::Bytes ping;
+        wire::Bytes scratch;
+        wire::encode_step(session, at(0ms), false, ping_result, {}, nullptr, nullptr, wire::kMaxMessageBytes, scratch,
+                          [&](const wire::Bytes& m) { ping = m; });
+        const std::uint64_t before = hub_transport.stats().messages;
+        return eventually(
+            [&] {
+                step(ping);
+                return hub_transport.stats().messages > before;
+            },
+            30s);
+    }
     void submitted(const wire::SubmittedMessage& message)
     {
         wire::Bytes bytes;
@@ -1571,6 +1589,7 @@ TEST_CASE(samples_that_do_not_fit_are_dropped_and_counted)
     RawAgent fake("Fake", registry.uri, 0x1111);
     fake.hello(kVariables);
     CHECK(eventually([&] { return side.hub.peers().size() == 1; }, 30s));
+    CHECK(fake.wait_step_connected(*side.transport));
     auto& hub = side.hub;
     const auto unknown = [&] { return side.transport->stats().unknown; };
     const auto latest_sequence = [&] {
@@ -1881,6 +1900,7 @@ TEST_CASE(a_last_word_is_answered_also_for_a_session_that_has_ended_or_was_never
     };
     agent.hello(3);
     side.wait_ready({agent.name});
+    CHECK(agent.wait_step_connected(*side.transport));
     const auto last_word = [](std::uint64_t session) {
         wire::Bytes scratch;
         wire::Bytes out;
@@ -1918,6 +1938,7 @@ TEST_CASE(a_write_to_an_agent_that_has_not_said_it_receives_commands_is_refused_
     CHECK(eventually([&] { return hub.peers().size() == 1; }, 30s));
     // It is asked whether it receives commands (with its hello, and with what it sends).
     CHECK(eventually([&] { return quiet.probes.load() >= 1; }, 30s));
+    CHECK(quiet.wait_step_connected(*side.transport));
     for (std::uint64_t i = 1; i <= 20; ++i)
     {
         for (const auto& m : parts_of(quiet.session, sample_of(3, i)))
