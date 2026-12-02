@@ -1083,7 +1083,7 @@ async function main() {
           extra: { conditions: ['browser'] },
         },
       ];
-      const bundles = await Promise.all(
+      const bundleResults = await Promise.allSettled(
         runtimeSpecs.map(async (spec) => {
           const outfile = join(runtimeOutDir, `${spec.name}.bundle.js`);
           await esbuild.build({
@@ -1102,6 +1102,9 @@ async function main() {
           return { name: spec.name, bundlePath: outfile };
         }),
       );
+      const failedBundle = bundleResults.find((res) => res.status === 'rejected');
+      if (failedBundle) throw failedBundle.reason;
+      const bundles = bundleResults.map((res) => res.value);
 
       await runChromiumSmoke(bundles);
       const runtimeMs = performance.now() - tRuntime;
