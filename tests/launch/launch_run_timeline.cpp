@@ -1389,6 +1389,94 @@ void timeline_can(const Options& o)
                 expect_text(read_text(exDir / "budget_req.json"), read_text(exDir / "budget_cli.json"),
                             "request file can_max_bytes timeline parity with CLI");
                 check_canlog(exDir / "budget_req.canlog", 65536u, read_text(exDir / "budget_req.json"), "budget_req");
+
+                // C7 regression: under small --can-max-bytes 65536 eviction on a scenario run,
+                // post-scenario shutdown frames must not enter CanRingLog after the scenario ends;
+                // timeline.json can_frames[], limits.can_dropped, can_log, and sibling .canlog must agree exactly.
+                const fs::path evictDir = o.work_dir / "timeline_can_evict";
+                fs::remove_all(evictDir);
+                fs::create_directories(evictDir);
+                {
+                    write_file(evictDir / "Burst.behaviour",
+                               "scenario-variables talk CAN0 talk CAN1 talk CAN2 talk CAN3\n");
+                    write_file(evictDir / "sim_evict.yaml",
+                               "vehicle_sil_simulation: 2\n"
+                               "networks:\n"
+                               "  - name: CAN0\n"
+                               "    kind: can\n"
+                               "  - name: CAN1\n"
+                               "    kind: can\n"
+                               "  - name: CAN2\n"
+                               "    kind: can\n"
+                               "  - name: CAN3\n"
+                               "    kind: can\n"
+                               "participants:\n"
+                               "  - name: Burst\n"
+                               "    command: [\"" +
+                                   vehicle_sil::process::utf8_from_path(o.test_ecu) + "\"]\n");
+                    write_file(evictDir / "evict.yaml",
+                               "vehicle_sil_scenario: 1\n"
+                               "name: can ring eviction parity\n"
+                               "end_ms: 12000\n"
+                               "steps:\n"
+                               "  - set: { Burst.level: 10 }\n");
+
+                    const Captured evRun = launch(
+                        o,
+                        {"run", "sim_evict.yaml", "--scenario", "evict.yaml", "--speed", "max",
+                         "--record-can", "--can-max-bytes", "65536", "--timeline", "evict.json"},
+                        evictDir);
+                    expect_code(evRun, 0, "scenario run with --can-max-bytes 65536 eviction");
+                    const std::string evText = read_text(evictDir / "evict.json");
+                    const fs::path evCanlog = evictDir / "evict.canlog";
+                    require(fs::exists(evCanlog), "evict.canlog must exist");
+                    std::ifstream in(evCanlog, std::ios::binary);
+                    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    require(raw.size() >= 128 && raw.compare(0, 8, "VSLCAN01") == 0, "evict.canlog valid header");
+                    const std::size_t foff = raw.size() - 64;
+                    require(raw.compare(foff + 56, 8, "VSLEND01") == 0, "evict.canlog valid footer");
+                    const std::uint64_t totalRecorded = read_le64(raw, foff + 24);
+                    const std::uint64_t retained = read_le64(raw, foff + 32);
+                    const std::uint64_t dropped = totalRecorded >= retained ? (totalRecorded - retained) : 0;
+                    require(totalRecorded == 4800u && dropped > 0 && retained > 0 && retained < totalRecorded,
+                            "evict.canlog expected 4800 total frames with ring eviction (total=" +
+                                std::to_string(totalRecorded) + ", retained=" + std::to_string(retained) + ")");
+                    // Count objects inside timeline.json "can_frames": [...]
+                    const auto cfStart = evText.find("  \"can_frames\": [");
+                    const auto cfEnd = evText.find("  \"findings\": [", cfStart);
+                    require(cfStart != std::string::npos && cfEnd != std::string::npos, "missing can_frames in evict.json");
+                    const std::string cfSection = evText.substr(cfStart, cfEnd - cfStart);
+                    std::uint64_t jsonFrameCount = 0;
+                    for (std::size_t pos = 0; (pos = cfSection.find("\"network\": \"CAN", pos)) != std::string::npos;
+                         pos += 15)
+                    {
+                        ++jsonFrameCount;
+                    }
+                    require(jsonFrameCount == retained,
+                            "C7 parity: timeline.json can_frames count (" + std::to_string(jsonFrameCount) +
+                                ") must equal .canlog retained_frames (" + std::to_string(retained) + ")");
+                    // Sum per-network "dropped": <n> entries inside "can_dropped": [...]
+                    const auto cdStart = evText.find("    \"can_dropped\": [");
+                    const auto cdEnd = evText.find("  \"can_log\": {", cdStart);
+                    require(cdStart != std::string::npos && cdEnd != std::string::npos, "missing can_dropped in evict.json");
+                    const std::string cdSection = evText.substr(cdStart, cdEnd - cdStart);
+                    std::uint64_t jsonDroppedSum = 0;
+                    for (std::size_t pos = 0; (pos = cdSection.find("\"dropped\": ", pos)) != std::string::npos;)
+                    {
+                        pos += 11;
+                        jsonDroppedSum += std::stoull(cdSection.substr(pos));
+                    }
+                    require(jsonDroppedSum == dropped,
+                            "C7 parity: sum(limits.can_dropped) (" + std::to_string(jsonDroppedSum) +
+                                ") must equal ring dropped_frames (" + std::to_string(dropped) + ")");
+                    require(contains(evText, "  \"can_log\": {\n"
+                                             "    \"format\": 1,\n"
+                                             "    \"max_bytes\": 65536,\n"
+                                             "    \"total_frames\": " + std::to_string(totalRecorded) + ",\n"
+                                             "    \"retained_frames\": " + std::to_string(retained) + ",\n"
+                                             "    \"dropped_frames\": " + std::to_string(dropped) + ",\n"),
+                            "C7 parity: timeline.json can_log must match .canlog footer:\n" + evText);
+                }
             }
 
             // --record-can / --can-max-bytes refused on unsupported subcommands or invalid combinations (exit 4).

@@ -897,20 +897,36 @@ void RunScenario::loop(SimulationController& controller)
                     }
                     cutoff.strict_before_ns = to_ns(p);
                     can_cutoff_ = cutoff;
-                    populate_can_preview(can_cutoff_);
                     samples_.events_ends();
                     can_recorder_.timeline_ends();
                     pending_events_.clear();
                     pending_can_.clear();
                 }
                 if (ctx_.plan.after_scenario == config::AfterScenario::Pause &&
-                    engine_->run().status == scenario::ScenarioStatus::Passed &&
-                    TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p, quit_,
-                                                               samples_))
+                    engine_->run().status == scenario::ScenarioStatus::Passed)
                 {
-                    can_handover_ = true;
+                    // Snapshot timeline.json while still guarded at `p` so fast post-handover
+                    // clients cannot race with the cutoff preview.
+                    populate_can_preview(can_cutoff_);
+                    if (TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p,
+                                                                   quit_, samples_))
+                    {
+                        can_handover_ = true;
+                        return;
+                    }
+                    // Handover was declined (e.g. stop requested): stop recording into CanRingLog
+                    // and resync preview before marking the scenario over.
+                    can_recorder_.ring_ends();
+                    can_preview_populated_ = false;
+                    populate_can_preview(can_cutoff_);
+                    mark_over();
                     return;
                 }
+                // Not handing over: stop recording into CanRingLog before snapshotting timeline.json
+                // and signaling mark_over(), so post-scenario shutdown frames at t >= p cannot enter
+                // CanRingLog or evict in-scenario chunks before can_log_->close(can_cutoff_).
+                can_recorder_.ring_ends();
+                populate_can_preview(can_cutoff_);
                 // Over: the guard stays, so that the simulation stands at this step until the
                 // main thread has stopped it.
                 mark_over();
@@ -1020,6 +1036,7 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             drain(now);
             engine_->stopped_at(now);
             can_cutoff_ = scenario::CanCutoff{.max_at_ns = to_ns(now), .strict_before_ns = to_ns(now)};
+            can_recorder_.ring_ends();
             populate_can_preview(can_cutoff_);
         }
         else
@@ -1034,6 +1051,7 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
                 drain_can(std::nullopt);
             }
             engine_->cut_short();
+            can_recorder_.ring_ends();
             if (record_ != nullptr)
             {
                 std::optional<scenario::CanCutoff> cutoff;
