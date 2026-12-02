@@ -69,7 +69,7 @@ struct CanBusSimulatorOptions
     /// time.
     SimDuration future_limit{std::chrono::seconds(1)};
     /// Selective [from, until) wire-time communication fault rules evaluated in step().
-    std::vector<CanFaultRule> faults;
+    std::vector<CanFaultRule> faults = {};
 };
 
 /// What the simulator has done on one network. Counters only grow.
