@@ -19,6 +19,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -169,6 +170,10 @@ can::CanFaultRule parse_fault_rule(std::string_view spec)
         if (rule.controller.empty())
         {
             throw cli::UsageError("--fault controller after '/' must not be empty (got '" + std::string(spec) + "')");
+        }
+        if (rule.controller.find('/') != std::string::npos)
+        {
+            throw cli::UsageError("--fault controller must not contain '/' (got '" + std::string(spec) + "')");
         }
     }
     if (rule.participant.empty())

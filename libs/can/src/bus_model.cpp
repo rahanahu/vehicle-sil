@@ -186,6 +186,18 @@ void CanBusModel::set_bitrate(std::uint32_t bitrate)
     bitrate_ = bitrate;
 }
 
+void CanBusModel::truncate_bus_free(SimTime at)
+{
+    if (at < SimTime{})
+    {
+        throw std::invalid_argument("vehicle_sil::can::CanBusModel: bus_free time must be >= 0");
+    }
+    if (at < bus_free_)
+    {
+        bus_free_ = at;
+    }
+}
+
 std::size_t CanBusModel::queued(std::size_t sender) const
 {
     if (sender >= queues_.size())

@@ -90,7 +90,7 @@ std::string describe_rule(const CanFaultRule& rule)
 bool rule_matches_controller(const CanFaultRule& rule, std::string_view participantName,
                              std::string_view controllerName) noexcept
 {
-    const bool isTap = controllerName.rfind("vehicle_sil_can_tap_", 0) == 0;
+    const bool isTap = controllerName.starts_with("vehicle_sil_can_tap_");
     if (isTap && rule.preserve_tap && rule.controller != controllerName)
     {
         return false;
@@ -366,6 +366,13 @@ public:
                 {
                     if (c.model_index)
                     {
+                        if (inflight_cut_ && inflight_cut_->sender_index == *c.model_index)
+                        {
+                            rejected_.fetch_add(1, std::memory_order_relaxed);
+                            model_.truncate_bus_free(now);
+                            inflight_cut_.reset();
+                        }
+                        senders_[*c.model_index].removed = true;
                         // A disconnected controller transmits nothing more.
                         rejected_.fetch_add(model_.clear(*c.model_index), std::memory_order_relaxed);
                     }
@@ -445,19 +452,42 @@ public:
         };
 
         // Cancelled transmit requests (Reset()): the frames that wait for the bus go, before this
-        // step decides its transmissions.
+        // step decides its transmissions. Any straddling frame still in flight before its future
+        // fault cutoff is also canceled first at `now`, preserving per-sender FIFO ack order.
         for (const auto& [descriptor, index] : cancelled)
         {
+            if (inflight_cut_ && inflight_cut_->sender_index == index && now < inflight_cut_->cut_at)
+            {
+                refuse(descriptor, inflight_cut_->frame.id, inflight_cut_->user_context,
+                       sk::CanTransmitStatus::Canceled, now);
+                rejected_.fetch_add(1, std::memory_order_relaxed);
+                model_.truncate_bus_free(now);
+                inflight_cut_.reset();
+            }
             const auto removed = model_.clear(index, [&, sender = descriptor](const CanBusModel::Removed& r) {
                 refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context), sk::CanTransmitStatus::Canceled, now);
             });
             rejected_.fetch_add(removed, std::memory_order_relaxed);
         }
 
+        // Sever a straddling transmission once simulation time reaches its cutoff `cut_at`,
+        // truncating `model_.bus_free()` to `cut_at` so healthy controllers can use the freed bus.
+        const auto resolve_inflight_cut = [&](SimTime segStart) {
+            if (inflight_cut_ && inflight_cut_->cut_at <= segStart)
+            {
+                const SimTime cancelAt = std::max(inflight_cut_->cut_at, last_tx_end_[inflight_cut_->sender_index]);
+                fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                refuse(inflight_cut_->sender, inflight_cut_->frame.id, inflight_cut_->user_context,
+                       sk::CanTransmitStatus::Canceled, cancelAt);
+                model_.truncate_bus_free(inflight_cut_->cut_at);
+                inflight_cut_.reset();
+            }
+        };
+
         // Clear any queued frames in `model_` for controllers whose TX cut is active at `segStart`
-        // (boolean union across all rules; idempotent when queue is already empty). Running this
-        // at `now` BEFORE draining `inbox_` ensures older queued frames are canceled before newer
-        // requests drained at `now`.
+        // (boolean union across all rules; idempotent when queue is already empty). Running
+        // `resolve_inflight_cut(now)` and `cancel_active_tx(now)` BEFORE draining `inbox_` ensures
+        // in-flight and queued frames are canceled before newer requests drained at `now`.
         const auto cancel_active_tx = [&](SimTime segStart) {
             if (faults_.empty())
             {
@@ -465,9 +495,9 @@ public:
             }
             for (std::size_t idx = 0; idx < senders_.size(); ++idx)
             {
-                const ns::ControllerDescriptor sender = senders_[idx];
-                if (is_cut(sender, CanFaultDirection::Tx, segStart))
+                if (is_cut_sender(idx, CanFaultDirection::Tx, segStart))
                 {
+                    const ns::ControllerDescriptor sender = senders_[idx].descriptor;
                     const SimTime cancelAt = std::max(segStart, last_tx_end_[idx]);
                     const auto removed = model_.clear(idx, [&](const CanBusModel::Removed& r) {
                         refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context),
@@ -477,6 +507,7 @@ public:
                 }
             }
         };
+        resolve_inflight_cut(now);
         cancel_active_tx(now);
 
         inbox_.drain_before(now, [&](SimTime sent, Request& request) {
@@ -491,7 +522,7 @@ public:
                 }
                 return;
             }
-            if (is_cut(request.sender, CanFaultDirection::Tx, now))
+            if (is_cut_sender(*accepted.index, CanFaultDirection::Tx, now))
             {
                 const SimTime cancelAt = std::max(now, last_tx_end_[*accepted.index]);
                 fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
@@ -533,18 +564,18 @@ public:
             const SimTime segEnd = edges_[seg + 1];
             if (seg > 0)
             {
+                resolve_inflight_cut(segStart);
                 cancel_active_tx(segStart);
             }
             model_.run(segStart, segEnd, [&](const CanBusModel::Transmission& tx) {
-                const ns::ControllerDescriptor sender = senders_[tx.sender];
+                const ns::ControllerDescriptor sender = senders_[tx.sender].descriptor;
                 void* const userContext = reinterpret_cast<void*>(tx.context);
-                if (const auto cutAt = first_tx_cut(sender, tx.start, tx.end))
+                if (const auto cutAt = first_tx_cut(tx.sender, tx.start, tx.end))
                 {
-                    // Option A (physical wire cut): a frame straddling a TX/Both cutoff boundary
-                    // (tx.start < T1 <= tx.end) is destroyed before completion and canceled at T1.
-                    const SimTime cancelAt = std::max(*cutAt, last_tx_end_[tx.sender]);
-                    fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
-                    refuse(sender, tx.frame.id, userContext, sk::CanTransmitStatus::Canceled, cancelAt);
+                    // Physical wire cut: a frame straddling a TX/Both cutoff boundary
+                    // (tx.start < T1 <= tx.end) keeps the wire busy only until T1, where it is
+                    // destroyed before completion and acknowledged as Canceled.
+                    inflight_cut_ = InflightCut{tx.sender, sender, tx.frame, userContext, *cutAt};
                     return;
                 }
                 last_tx_end_[tx.sender] = tx.end;
@@ -564,7 +595,7 @@ public:
                     {
                         senderPresent = true;
                     }
-                    else if (is_cut_meta(pc.participant_name, pc.controller_name, CanFaultDirection::Rx, tx.end))
+                    else if (overlaps_rx_cut_meta(pc.participant_name, pc.controller_name, tx.start, tx.end))
                     {
                         fault_rx_suppressed_.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -671,17 +702,22 @@ private:
         std::string_view controller_name;
     };
 
-    [[nodiscard]] const PresentController* find_present(ns::ControllerDescriptor descriptor) const noexcept
+    struct SenderInfo
     {
-        for (const auto& pc : present_)
-        {
-            if (pc.descriptor == descriptor)
-            {
-                return &pc;
-            }
-        }
-        return nullptr;
-    }
+        ns::ControllerDescriptor descriptor{};
+        std::string participant_name;
+        std::string controller_name;
+        bool removed = false;
+    };
+
+    struct InflightCut
+    {
+        std::size_t sender_index = 0;
+        ns::ControllerDescriptor sender{};
+        Frame frame{};
+        void* user_context = nullptr;
+        SimTime cut_at{};
+    };
 
     [[nodiscard]] bool is_cut_meta(std::string_view participantName, std::string_view controllerName,
                                    CanFaultDirection dir, SimTime evalTime) const noexcept
@@ -704,29 +740,50 @@ private:
         return false;
     }
 
-    [[nodiscard]] bool is_cut(ns::ControllerDescriptor descriptor, CanFaultDirection dir, SimTime evalTime) const noexcept
+    [[nodiscard]] bool overlaps_rx_cut_meta(std::string_view participantName, std::string_view controllerName,
+                                            SimTime txStart, SimTime txEnd) const noexcept
+    {
+        for (const auto& rule : faults_)
+        {
+            if (rule.direction == CanFaultDirection::Tx)
+            {
+                continue;
+            }
+            if (!rule_matches_controller(rule, participantName, controllerName))
+            {
+                continue;
+            }
+            if (txStart < rule.until && rule.from <= txEnd)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool is_cut_sender(std::size_t senderIndex, CanFaultDirection dir, SimTime evalTime) const noexcept
     {
         if (faults_.empty())
         {
             return false;
         }
-        const PresentController* pc = find_present(descriptor);
-        if (!pc)
+        const SenderInfo& s = senders_[senderIndex];
+        if (s.removed)
         {
             return false;
         }
-        return is_cut_meta(pc->participant_name, pc->controller_name, dir, evalTime);
+        return is_cut_meta(s.participant_name, s.controller_name, dir, evalTime);
     }
 
-    [[nodiscard]] std::optional<SimTime> first_tx_cut(ns::ControllerDescriptor descriptor,
+    [[nodiscard]] std::optional<SimTime> first_tx_cut(std::size_t senderIndex,
                                                       SimTime txStart, SimTime txEnd) const noexcept
     {
         if (faults_.empty())
         {
             return std::nullopt;
         }
-        const PresentController* pc = find_present(descriptor);
-        if (!pc)
+        const SenderInfo& s = senders_[senderIndex];
+        if (s.removed)
         {
             return std::nullopt;
         }
@@ -737,7 +794,7 @@ private:
             {
                 continue;
             }
-            if (!rule_matches_controller(rule, pc->participant_name, pc->controller_name))
+            if (!rule_matches_controller(rule, s.participant_name, s.controller_name))
             {
                 continue;
             }
@@ -777,7 +834,7 @@ private:
         if (!it->second.model_index)
         {
             it->second.model_index = model_.add_sender();
-            senders_.push_back(descriptor);
+            senders_.push_back(SenderInfo{descriptor, it->second.participant_name, it->second.controller_name, false});
             last_tx_end_.push_back(SimTime{});
         }
         return {it->second.model_index, false};
@@ -806,8 +863,9 @@ private:
 
     // The step handler's thread only.
     CanBusModel model_;
-    std::vector<ns::ControllerDescriptor> senders_; ///< model index -> controller
+    std::vector<SenderInfo> senders_;               ///< model index -> controller & cached metadata
     std::vector<SimTime> last_tx_end_;              ///< model index -> latest completed tx.end
+    std::optional<InflightCut> inflight_cut_;       ///< straddling frame waiting to be severed at cut_at
     std::vector<PresentController> present_;        ///< connected controllers of this step
     std::vector<ns::ControllerDescriptor> others_;  ///< receivers of one transmission
     std::vector<SimTime> edges_;                    ///< split boundaries of one step
@@ -986,28 +1044,31 @@ std::vector<std::string> CanBusSimulator::networks() const
     return out;
 }
 
-CanBusSimulatorStatistics CanBusSimulator::statistics(std::string_view network) const
+namespace {
+
+const CanBusSimulator::Network& find_simulated_network(
+    const std::vector<std::shared_ptr<CanBusSimulator::Network>>& networks, std::string_view name)
 {
-    for (const auto& n : networks_)
+    for (const auto& n : networks)
     {
-        if (n->name() == network)
+        if (n->name() == name)
         {
-            return n->statistics();
+            return *n;
         }
     }
-    throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: '" + std::string(network) + "' is not simulated");
+    throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: '" + std::string(name) + "' is not simulated");
+}
+
+} // namespace
+
+CanBusSimulatorStatistics CanBusSimulator::statistics(std::string_view network) const
+{
+    return find_simulated_network(networks_, network).statistics();
 }
 
 std::vector<CanSimulatedControllerInfo> CanBusSimulator::controllers(std::string_view network) const
 {
-    for (const auto& n : networks_)
-    {
-        if (n->name() == network)
-        {
-            return n->controllers();
-        }
-    }
-    throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: '" + std::string(network) + "' is not simulated");
+    return find_simulated_network(networks_, network).controllers();
 }
 
 } // namespace vehicle_sil::can

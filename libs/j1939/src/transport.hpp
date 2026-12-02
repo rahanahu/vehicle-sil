@@ -43,11 +43,9 @@ public:
     /// A tagged control frame left the control queue (accepted, or failed and dropped).
     void on_control_sent(std::uint32_t session, std::uint32_t generation, can::SendResult result);
     /// Records a port event (correlated transmit completion/failure or overflow) for active BAM
-    /// transmit sessions. Never sends, allocates, or invokes handlers.
-    void on_port_event(const can::PortEvent& event) noexcept;
-    /// Finishes any BAM transmit sessions whose port-event outcomes were recorded in
-    /// on_port_event(). Called at the start of Network::process().
-    void process_port_events();
+    /// transmit sessions by arming the session's scheduled timer at the event's causal time.
+    /// Never sends, allocates, or invokes handlers.
+    void on_port_event(const can::PortEvent& event);
     /// A held control frame of `session` did not fit the control queue: a receive session is
     /// released (no timer would end it).
     void on_control_dropped(std::uint32_t session, std::uint32_t generation);
@@ -128,8 +126,7 @@ private:
             Failed,
         };
         BamOutcome bam_outcome = BamOutcome::None; ///< Pending correlated port-event outcome for BamTx.
-        SimTime bam_outcome_time{};
-        bool bam_awaiting_ack = false; ///< BamFinished waiting for correlated last-packet outcome.
+        bool bam_awaiting_ack = false;             ///< BamFinished waiting for correlated last-packet outcome.
         TimerId timer{};
         SimTime deadline{};             ///< The deadline of `timer`.
         std::vector<std::uint8_t> buffer;
@@ -219,7 +216,6 @@ private:
     std::vector<Response> responses_;
     std::uint64_t next_order_ = 1;
     std::uint64_t next_transfer_ = 1;
-    bool has_pending_bam_outcomes_ = false;
 };
 
 } // namespace vehicle_sil::j1939

@@ -21,20 +21,26 @@
 #include <silkit/services/can/all.hpp>
 
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 using vehicle_sil::test::scaled_timeout;
@@ -81,19 +87,50 @@ Frame make_seq_frame(std::uint32_t baseId, std::uint8_t seq, std::uint8_t tag = 
     f.id = baseId + seq;
     f.format = IdFormat::Extended;
     f.length = length;
-    f.data[0] = seq;
-    f.data[1] = tag;
+    if (length >= 1)
+    {
+        f.data[0] = seq;
+    }
+    if (length >= 2)
+    {
+        f.data[1] = tag;
+    }
     return f;
+}
+
+std::uint64_t current_pid() noexcept
+{
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
 }
 
 std::filesystem::path fault_scratch_dir()
 {
-    const auto dir = std::filesystem::temp_directory_path() / "vehicle_sil_can_netsim_fault_tests";
+    static std::atomic<std::uint64_t> counter{0};
+    const auto id = counter.fetch_add(1, std::memory_order_relaxed);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("vehicle_sil_can_netsim_faults_" + std::to_string(current_pid()) + "_" + std::to_string(id));
     std::filesystem::create_directories(dir);
     return dir;
 }
 
 void SilKitCALL noop_metadata_callback(void*, const char*, const char*, const char*) {}
+
+struct TapFramesState
+{
+    std::mutex mutex;
+    bool closed = false;
+    std::vector<std::pair<int, std::int64_t>> frames;
+};
+
+struct WarningLogState
+{
+    std::mutex mutex;
+    std::vector<std::string> warnings;
+};
 
 struct StraddleCaseResult
 {
@@ -106,26 +143,28 @@ struct StraddleCaseResult
     std::uint64_t port_uncorrelated = 0;
 };
 
-StraddleCaseResult run_straddle_case(const CanFaultRule& rule)
+StraddleCaseResult run_straddle_case(const CanFaultRule& rule, SimTime burstAt = SimTime{} + 290ms,
+                                     SimTime stopAt = SimTime{} + 350ms)
 {
     InProcessRegistry reg;
-    constexpr SimTime kStop = SimTime{} + 350ms;
 
     SimulationControllerOptions ctrlOpts;
     ctrlOpts.registry_uri = reg.uri;
     ctrlOpts.required_participants = {"NetSim", "Engine", "Dashboard", "Tap"};
-    ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+    ctrlOpts.stop_at = stopAt - SimTime{} + 20ms;
     SimulationController ctrl(ctrlOpts);
 
     CanBusSimulatorOptions simOpts;
     simOpts.default_bitrate = 500'000;
     simOpts.faults.push_back(rule);
 
-    ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
-    CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts);
-    nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+    // Declared before `nsRt` so `nsRt` stops and destroys its step handler before `sim`.
+    std::unique_ptr<CanBusSimulator> sim;
+    ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, stopAt}));
+    sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+    nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
-    ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+    ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{5ms, std::nullopt, stopAt}));
     auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
     SilKitCanPortOptions po;
     po.bitrate = 500'000;
@@ -136,7 +175,7 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule)
     engRaw.on_transmit([&](const TransmitEvent& e) { out.tx_events.push_back(e); });
     engHost.add(engRaw, engPort);
     engHost.set_application([&](SimTime now) {
-        if (now == at(290ms))
+        if (now == burstAt)
         {
             for (std::uint8_t seq = 0; seq < 25; ++seq)
             {
@@ -147,7 +186,7 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule)
     engRt.add_communication_ready_handler([&] { engPort.start(); });
     bind_host(engRt, engHost);
 
-    ParticipantRuntime dashRt(coordinated_options("Dashboard", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+    ParticipantRuntime dashRt(coordinated_options("Dashboard", reg.uri, VirtualTimeOptions{5ms, std::nullopt, stopAt}));
     auto* dashCan = dashRt.participant().CreateCanController("CAN1", "CAN1");
     SilKitCanPort dashPort(*dashCan, po);
     Host dashHost;
@@ -159,30 +198,48 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule)
     dashRt.add_communication_ready_handler([&] { dashPort.start(); });
     bind_host(dashRt, dashHost);
 
-    ParticipantRuntime tapRt(coordinated_options("Tap", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
+    auto tapState = std::make_shared<TapFramesState>();
+    ParticipantRuntime tapRt(coordinated_options("Tap", reg.uri, VirtualTimeOptions{5ms, std::nullopt, stopAt}));
     auto* tapCan = tapRt.participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
-    std::mutex tapMu;
     tapCan->AddFrameHandler(
-        [&](sk::ICanController*, const sk::CanFrameEvent& e) {
-            const std::lock_guard lk(tapMu);
-            out.tap_rx.emplace_back(static_cast<int>(e.frame.canId - 0x18FF1000u), e.timestamp.count());
+        [tapState](sk::ICanController*, const sk::CanFrameEvent& e) {
+            const std::lock_guard lk(tapState->mutex);
+            if (!tapState->closed)
+            {
+                tapState->frames.emplace_back(static_cast<int>(e.frame.canId - 0x18FF1000u), e.timestamp.count());
+            }
         },
         static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-    tapRt.add_communication_ready_handler([tapCan] { tapCan->Start(); });
+    tapRt.add_communication_ready_handler([tapCan, tapState] {
+        {
+            const std::lock_guard lk(tapState->mutex);
+            if (tapState->closed)
+            {
+                return;
+            }
+        }
+        tapCan->Start();
+    });
     tapRt.set_step_handler([](SimTime, SimDuration) {});
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt, &tapRt};
     start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
     {
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
         CHECK(state && *state == orch::ParticipantState::Shutdown);
     }
+    {
+        const std::lock_guard lk(tapState->mutex);
+        tapState->closed = true;
+        out.tap_rx = tapState->frames;
+    }
 
     out.port_outstanding = engPort.statistics().outstanding + dashPort.statistics().outstanding;
     out.raw_outstanding = engRaw.statistics().outstanding + dashRaw.statistics().outstanding;
     out.port_uncorrelated = engPort.statistics().tx_uncorrelated + dashPort.statistics().tx_uncorrelated;
-    out.sim_stats = sim.statistics("CAN1");
+    out.sim_stats = sim->statistics("CAN1");
 
     engPort.close();
     dashPort.close();
@@ -196,15 +253,16 @@ StraddleCaseResult run_straddle_case(const CanFaultRule& rule)
 TEST_CASE(controller_metadata_api_rejects_null_and_clears_output_on_miss)
 {
     SilKit_Bool found = SilKit_True;
-    auto* fakeSim = reinterpret_cast<SilKit_Experimental_NetworkSimulator*>(0x1);
+    alignas(std::max_align_t) unsigned char dummyStorage[sizeof(void*)]{};
+    auto* nonNullSim = reinterpret_cast<SilKit_Experimental_NetworkSimulator*>(dummyStorage);
     CHECK_EQ(SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
                  nullptr, 1, &found, nullptr, &noop_metadata_callback),
              SilKit_ReturnCode_BADPARAMETER);
     CHECK_EQ(SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
-                 fakeSim, 1, nullptr, nullptr, &noop_metadata_callback),
+                 nonNullSim, 1, nullptr, nullptr, &noop_metadata_callback),
              SilKit_ReturnCode_BADPARAMETER);
     CHECK_EQ(SilKit_Experimental_NetworkSimulator_GetControllerMetadata(
-                 fakeSim, 1, &found, nullptr, nullptr),
+                 nonNullSim, 1, &found, nullptr, nullptr),
              SilKit_ReturnCode_BADPARAMETER);
 
     InProcessRegistry reg;
@@ -227,7 +285,6 @@ TEST_CASE(controller_metadata_api_rejects_null_and_clears_output_on_miss)
 
 TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
 {
-    // Static validation before participant creation.
     CHECK(throws_with<std::invalid_argument>(
         [] {
             CanBusSimulator::validate_fault_rules(
@@ -265,7 +322,6 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
         },
         "0 <= from < until"));
 
-    // Constructor also enforces the rules directly.
     InProcessRegistry reg;
     auto cfg = SilKit::Config::ParticipantConfigurationFromString(vehicle_sil::default_participant_configuration(reg.uri));
     auto part = SilKit::CreateParticipant(cfg, "CtorValidation", reg.uri);
@@ -274,7 +330,6 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
     CHECK(throws_with<std::invalid_argument>(
         [&] { CanBusSimulator sim(*part, {"CAN1"}, badOpts); }, "participant must not be empty"));
 
-    // Standalone CLI --help and invalid --fault rejection.
     vehicle_sil::process::CaptureOptions capOpts;
     capOpts.timeout = scaled_timeout(15s);
 
@@ -298,6 +353,7 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
         "CAN1::tx:0:100",
         "CAN1:/CAN1_Primary:tx:0:100",
         "CAN1:DualCtrlPeer/:tx:0:100",
+        "CAN1:Engine/Ctrl1/Ctrl2:tx:0:100",
         "CAN1:DualCtrlPeer:CAN1_Primary:tx:0:100",
         "CAN1:Engine:bad_dir:0:100",
         "CAN1:Engine:tx:-5:100",
@@ -311,14 +367,13 @@ TEST_CASE(fault_rule_validation_rejects_invalid_rules_in_constructor_and_cli)
         CHECK(res.exit_code && *res.exit_code == 4);
     }
 
-    // Unknown network fails setup (exit 3) before attempting registry connection.
     const auto unknownNet = vehicle_sil::process::run_captured(
         VEHICLE_SIL_CAN_BUS_SIMULATOR, {"--fault", "TYPO_CAN:Engine:tx:0:100", cfgArg}, capOpts);
     CHECK(unknownNet.exit_code && *unknownNet.exit_code == 3);
     CHECK(unknownNet.standard_output.find("TYPO_CAN") != std::string::npos);
 }
 
-TEST_CASE(option_a_straddling_frame_preserves_fifo_order_zero_tap_leak_and_tx_rx_symmetry)
+TEST_CASE(wire_cut_straddling_frame_preserves_fifo_order_zero_tap_leak_and_tx_rx_symmetry)
 {
     // 25 extended 8-byte frames at 500 kbit/s (262 us each) sent at t = 290 ms with step_sim = 5 ms:
     // frames 0..18 finish in 295.262 .. 299.978 ms (< 300 ms); frame 19 starts at 299.978 ms and
@@ -330,14 +385,12 @@ TEST_CASE(option_a_straddling_frame_preserves_fifo_order_zero_tap_leak_and_tx_rx
     const auto bothCut =
         run_straddle_case({"CAN1", "Engine", "", CanFaultDirection::Both, at(300ms), at(900ms), true});
 
-    // Exact boundary symmetry across TX, RX, and Both: Dashboard receives seq 0..18 (19 frames).
     CHECK_EQ(txCut.dash_rx.size(), 19u);
     CHECK(txCut.dash_rx == rxCut.dash_rx);
     CHECK(txCut.dash_rx == bothCut.dash_rx);
     CHECK_EQ(txCut.dash_rx.back().first, 18);
     CHECK_EQ(txCut.dash_rx.back().second, 299'978'000LL);
 
-    // Zero tap frames inside [300, 900) ms under TX and Both cuts; all 25 visible on RX cut (preserve_tap = true).
     const auto count_in_window = [](const std::vector<std::pair<int, std::int64_t>>& frames) {
         return std::count_if(frames.begin(), frames.end(), [](const auto& p) {
             return p.second >= 300'000'000LL && p.second < 900'000'000LL;
@@ -350,7 +403,6 @@ TEST_CASE(option_a_straddling_frame_preserves_fifo_order_zero_tap_leak_and_tx_rx
     CHECK_EQ(rxCut.tap_rx.size(), 25u);
     CHECK_EQ(count_in_window(rxCut.tap_rx), 6);
 
-    // Strict FIFO TransmitEvent order: seq 0..18 Completed (< 300 ms), seq 19..24 Failed (== 300 ms).
     for (const auto* res : {&txCut, &bothCut})
     {
         CHECK_EQ(res->tx_events.size(), 25u);
@@ -389,9 +441,9 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
 {
     // Part A: 50 kbit/s (2.620 ms per 8-byte extended frame) with 1 ms steps and T1 = 100 ms.
     // Engine sends seq 0, 1, 2 at 98 ms and seq 3 at 99 ms:
-    // - At step 99 ms, seq 0 starts at 99.000 ms (straddling 100 ms -> canceled at 100 ms) while
+    // - At step 99 ms, seq 0 starts at 99.000 ms (straddling 100 ms -> held until 100 ms) while
     //   seq 1, 2 stay queued in CanBusModel.
-    // - At step 100 ms, seq 1, 2 (in CanBusModel) must be canceled BEFORE seq 3 (in StepInbox).
+    // - At step 100 ms, seq 0 (in flight) and seq 1, 2 (in CanBusModel) are canceled BEFORE seq 3 (in StepInbox).
     {
         InProcessRegistry reg;
         constexpr SimTime kStop = SimTime{} + 115ms;
@@ -406,9 +458,10 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         simOpts.default_bitrate = 50'000;
         simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(100ms), at(200ms), true});
 
+        std::unique_ptr<CanBusSimulator> sim;
         ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
-        CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts);
-        nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+        sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
         ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
         auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
@@ -436,25 +489,48 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         engRt.add_communication_ready_handler([&] { engPort.start(); });
         bind_host(engRt, engHost);
 
+        auto tapState = std::make_shared<TapFramesState>();
         ParticipantRuntime tapRt(coordinated_options("Tap", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
         auto* tapCan = tapRt.participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
-        std::atomic<int> tapCount{0};
-        tapCan->AddFrameHandler([&](sk::ICanController*, const sk::CanFrameEvent&) { tapCount.fetch_add(1); },
-                                static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-        tapRt.add_communication_ready_handler([tapCan] { tapCan->Start(); });
+        tapCan->AddFrameHandler(
+            [tapState](sk::ICanController*, const sk::CanFrameEvent& e) {
+                const std::lock_guard lk(tapState->mutex);
+                if (!tapState->closed)
+                {
+                    tapState->frames.emplace_back(static_cast<int>(e.frame.canId), e.timestamp.count());
+                }
+            },
+            static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
+        tapRt.add_communication_ready_handler([tapCan, tapState] {
+            {
+                const std::lock_guard lk(tapState->mutex);
+                if (tapState->closed)
+                {
+                    return;
+                }
+            }
+            tapCan->Start();
+        });
         tapRt.set_step_handler([](SimTime, SimDuration) {});
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &tapRt};
         start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
         {
             const auto state = rt->wait_until_finished(scaled_timeout(30s));
             CHECK(state && *state == orch::ParticipantState::Shutdown);
         }
+        std::size_t tapCount = 0;
+        {
+            const std::lock_guard lk(tapState->mutex);
+            tapState->closed = true;
+            tapCount = tapState->frames.size();
+        }
         engPort.close();
         CHECK(!engHost.failed());
 
-        CHECK_EQ(tapCount.load(), 0);
+        CHECK_EQ(tapCount, 0u);
         CHECK_EQ(events.size(), 4u);
         for (std::size_t i = 0; i < 4; ++i)
         {
@@ -462,14 +538,13 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
             CHECK_EQ(events[i].token, i);
             CHECK(events[i].time == at(100ms));
         }
-        CHECK_EQ(sim.statistics("CAN1").transmissions, 0u);
-        CHECK_EQ(sim.statistics("CAN1").fault_tx_canceled, 4u);
+        CHECK_EQ(sim->statistics("CAN1").transmissions, 0u);
+        CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 4u);
         CHECK_EQ(engPort.statistics().outstanding, 0u);
         CHECK_EQ(engRaw.statistics().outstanding, 0u);
     }
 
     // Part B: Mid-step split at T1 = 102 ms inside step_sim = 10 ms ([100, 110) ms) with 32-frame burst at 90 ms.
-    // Frames 0..6 finish at <= 101.834 ms; frame 7 (101.834 .. 102.096 ms) straddles 102 ms; frames 8..31 queued.
     {
         InProcessRegistry reg;
         constexpr SimTime kStop = SimTime{} + 130ms;
@@ -484,17 +559,19 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         simOpts.default_bitrate = 500'000;
         simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(102ms), at(200ms), true});
 
-        std::mutex warnMu;
-        std::vector<std::string> warnings;
+        auto warnState = std::make_shared<WarningLogState>();
+        std::unique_ptr<CanBusSimulator> sim;
         ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{10ms, std::nullopt, kStop}));
-        CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts, [&](CanBusSimulator::LogLevel lvl, std::string_view msg) {
-            if (lvl == CanBusSimulator::LogLevel::Warning)
-            {
-                const std::lock_guard lk(warnMu);
-                warnings.emplace_back(msg);
-            }
-        });
-        nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+        sim = std::make_unique<CanBusSimulator>(
+            nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts,
+            [warnState](CanBusSimulator::LogLevel lvl, std::string_view msg) {
+                if (lvl == CanBusSimulator::LogLevel::Warning)
+                {
+                    const std::lock_guard lk(warnState->mutex);
+                    warnState->warnings.emplace_back(msg);
+                }
+            });
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
         ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{10ms, std::nullopt, kStop}));
         auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
@@ -518,32 +595,56 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
         engRt.add_communication_ready_handler([&] { engPort.start(); });
         bind_host(engRt, engHost);
 
+        auto tapState = std::make_shared<TapFramesState>();
         ParticipantRuntime tapRt(coordinated_options("Tap", reg.uri, VirtualTimeOptions{10ms, std::nullopt, kStop}));
         auto* tapCan = tapRt.participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
-        std::mutex tapMu;
-        std::vector<std::int64_t> tapTimes;
         tapCan->AddFrameHandler(
-            [&](sk::ICanController*, const sk::CanFrameEvent& e) {
-                const std::lock_guard lk(tapMu);
-                tapTimes.push_back(e.timestamp.count());
+            [tapState](sk::ICanController*, const sk::CanFrameEvent& e) {
+                const std::lock_guard lk(tapState->mutex);
+                if (!tapState->closed)
+                {
+                    tapState->frames.emplace_back(static_cast<int>(e.frame.canId - 0x18FF3000u), e.timestamp.count());
+                }
             },
             static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-        tapRt.add_communication_ready_handler([tapCan] { tapCan->Start(); });
+        tapRt.add_communication_ready_handler([tapCan, tapState] {
+            {
+                const std::lock_guard lk(tapState->mutex);
+                if (tapState->closed)
+                {
+                    return;
+                }
+            }
+            tapCan->Start();
+        });
         tapRt.set_step_handler([](SimTime, SimDuration) {});
 
         std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &tapRt};
         start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
         for (auto* rt : runtimes)
         {
             const auto state = rt->wait_until_finished(scaled_timeout(30s));
             CHECK(state && *state == orch::ParticipantState::Shutdown);
         }
+        std::vector<std::pair<int, std::int64_t>> tapFrames;
+        {
+            const std::lock_guard lk(tapState->mutex);
+            tapState->closed = true;
+            tapFrames = tapState->frames;
+        }
+        std::vector<std::string> warnings;
+        {
+            const std::lock_guard lk(warnState->mutex);
+            warnings = warnState->warnings;
+        }
         engPort.close();
         CHECK(!engHost.failed());
 
-        CHECK_EQ(tapTimes.size(), 7u);
-        for (const auto ts : tapTimes)
+        CHECK_EQ(tapFrames.size(), 7u);
+        for (const auto& [seq, ts] : tapFrames)
         {
+            (void)seq;
             CHECK(ts < 102'000'000LL);
         }
         CHECK_EQ(events.size(), 32u);
@@ -561,11 +662,287 @@ TEST_CASE(cross_step_slow_bus_straddle_and_mid_step_split_keep_strict_fifo_order
                 CHECK(events[i].time == at(102ms));
             }
         }
-        CHECK_EQ(sim.statistics("CAN1").transmissions, 7u);
-        CHECK_EQ(sim.statistics("CAN1").fault_tx_canceled, 25u);
-        // 102 ms is not a multiple of step_sim = 10 ms, so the alignment diagnostic fired once.
+        CHECK_EQ(sim->statistics("CAN1").transmissions, 7u);
+        CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 25u);
         CHECK_EQ(warnings.size(), 1u);
-        CHECK(warnings[0].find("not aligned to simulator step") != std::string::npos);
+        if (!warnings.empty())
+        {
+            CHECK(warnings[0].find("not aligned to simulator step") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE(straddling_wire_cut_frees_bus_at_cutoff_and_defers_until_cutoff_preserving_reset_fifo)
+{
+    // Part A: At 10 kbit/s, an 8-byte extended frame takes 13.1 ms and a 0-byte standard frame
+    // takes 4.7 ms. FaultySender starts an extended frame at 99 ms (normal end 112.1 ms) and is
+    // cut by [100 ms, 101 ms). Truncating bus_free() to 100 ms allows HealthySender's urgent 0x001
+    // frame (ready at 100 ms) to transmit at [100.0 ms, 104.7 ms] instead of jamming until 112.1 ms.
+    {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 120ms;
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetSim", "FaultySender", "HealthySender", "Receiver"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+        SimulationController ctrl(ctrlOpts);
+
+        CanBusSimulatorOptions simOpts;
+        simOpts.default_bitrate = 10'000;
+        simOpts.faults.push_back({"CAN1", "FaultySender", "", CanFaultDirection::Tx, at(100ms), at(101ms), true});
+
+        std::unique_ptr<CanBusSimulator> sim;
+        ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
+
+        SilKitCanPortOptions po;
+        po.bitrate = 10'000;
+
+        ParticipantRuntime faultyRt(
+            coordinated_options("FaultySender", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        auto* faultyCan = faultyRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort faultyPort(*faultyCan, po);
+        Host faultyHost;
+        RawChannel faultyRaw;
+        std::vector<TransmitEvent> faultyEvents;
+        faultyRaw.on_transmit([&](const TransmitEvent& e) { faultyEvents.push_back(e); });
+        faultyHost.add(faultyRaw, faultyPort);
+        faultyHost.set_application([&](SimTime now) {
+            if (now == at(98ms))
+            {
+                CHECK(faultyRaw.send(make_seq_frame(0x18FF4000u, 0), 7) == RawSendStatus::Ok);
+            }
+        });
+        faultyRt.add_communication_ready_handler([&] { faultyPort.start(); });
+        bind_host(faultyRt, faultyHost);
+
+        ParticipantRuntime healthyRt(
+            coordinated_options("HealthySender", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        auto* healthyCan = healthyRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort healthyPort(*healthyCan, po);
+        Host healthyHost;
+        RawChannel healthyRaw;
+        healthyHost.add(healthyRaw, healthyPort);
+        healthyHost.set_application([&](SimTime now) {
+            if (now == at(99ms))
+            {
+                Frame urgent{};
+                urgent.id = 0x001u;
+                urgent.format = IdFormat::Standard;
+                urgent.length = 0;
+                CHECK(healthyRaw.send(urgent, 1) == RawSendStatus::Ok);
+            }
+        });
+        healthyRt.add_communication_ready_handler([&] { healthyPort.start(); });
+        bind_host(healthyRt, healthyHost);
+
+        ParticipantRuntime rxRt(coordinated_options("Receiver", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        auto* rxCan = rxRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort rxPort(*rxCan, po);
+        Host rxHost;
+        RawChannel rxRaw;
+        std::vector<TimedFrame> rxFrames;
+        rxRaw.on_frame([&](const TimedFrame& tf) { rxFrames.push_back(tf); });
+        rxHost.add(rxRaw, rxPort);
+        rxRt.add_communication_ready_handler([&] { rxPort.start(); });
+        bind_host(rxRt, rxHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&nsRt, &faultyRt, &healthyRt, &rxRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        for (auto* rt : runtimes)
+        {
+            const auto state = rt->wait_until_finished(scaled_timeout(30s));
+            CHECK(state && *state == orch::ParticipantState::Shutdown);
+        }
+
+        CHECK_EQ(faultyPort.statistics().outstanding, 0u);
+        CHECK_EQ(healthyPort.statistics().outstanding, 0u);
+        faultyPort.close();
+        healthyPort.close();
+        rxPort.close();
+
+        CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 1u);
+        CHECK_EQ(sim->statistics("CAN1").transmissions, 1u);
+        CHECK_EQ(faultyEvents.size(), 1u);
+        if (!faultyEvents.empty())
+        {
+            CHECK(faultyEvents[0].kind == TransmitEvent::Kind::Failed);
+            CHECK_EQ(faultyEvents[0].token, 7u);
+            CHECK(faultyEvents[0].time == at(100ms));
+        }
+        CHECK_EQ(rxFrames.size(), 1u);
+        if (!rxFrames.empty())
+        {
+            CHECK_EQ(rxFrames[0].frame.id, 0x001u);
+            CHECK_EQ(to_ns(rxFrames[0].time), 104'700'000LL);
+        }
+    }
+
+    // Part B: At 50 kbit/s (2.62 ms per frame), step_sim = 1 ms, Engine:tx:[101 ms, 200 ms).
+    // Engine sends token 0 and token 1 at 98 ms, then calls Reset() + Start() at 99 ms (before T1 = 101 ms).
+    // Deferring straddle cancellation until T1 = 101 ms ensures Reset() at 100 ms cancels token 0 BEFORE
+    // token 1 at 100 ms under rejected_requests (with fault_tx_canceled == 0).
+    {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 115ms;
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetSim", "Engine"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+        SimulationController ctrl(ctrlOpts);
+
+        CanBusSimulatorOptions simOpts;
+        simOpts.default_bitrate = 50'000;
+        simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(101ms), at(200ms), true});
+
+        std::unique_ptr<CanBusSimulator> sim;
+        ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
+
+        SilKitCanPortOptions po;
+        po.bitrate = 50'000;
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{1ms, std::nullopt, kStop}));
+        auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort engPort(*engCan, po);
+        Host engHost;
+        RawChannel engRaw;
+        std::vector<TransmitEvent> events;
+        engRaw.on_transmit([&](const TransmitEvent& e) { events.push_back(e); });
+        engHost.add(engRaw, engPort);
+        engHost.set_application([&](SimTime now) {
+            if (now == at(98ms))
+            {
+                CHECK(engRaw.send(make_seq_frame(0x18FF4100u, 0), 0) == RawSendStatus::Ok);
+                CHECK(engRaw.send(make_seq_frame(0x18FF4100u, 1), 1) == RawSendStatus::Ok);
+            }
+            else if (now == at(99ms))
+            {
+                engCan->Reset();
+                engCan->Start();
+            }
+        });
+        engRt.add_communication_ready_handler([&] { engPort.start(); });
+        bind_host(engRt, engHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        for (auto* rt : runtimes)
+        {
+            const auto state = rt->wait_until_finished(scaled_timeout(30s));
+            CHECK(state && *state == orch::ParticipantState::Shutdown);
+        }
+        CHECK_EQ(engPort.statistics().outstanding, 0u);
+        CHECK_EQ(engRaw.statistics().outstanding, 0u);
+        engPort.close();
+
+        CHECK_EQ(events.size(), 2u);
+        if (events.size() == 2)
+        {
+            CHECK(events[0].kind == TransmitEvent::Kind::Failed);
+            CHECK_EQ(events[0].token, 0u);
+            CHECK(events[1].kind == TransmitEvent::Kind::Failed);
+            CHECK_EQ(events[1].token, 1u);
+            CHECK(events[0].time <= events[1].time);
+        }
+        CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 0u);
+        CHECK_EQ(sim->statistics("CAN1").rejected_requests, 2u);
+    }
+}
+
+TEST_CASE(rx_cutoff_suppresses_t2_straddling_frames_with_per_frame_tx_rx_both_symmetry)
+{
+    // Part A: Periodic single frames across T2 = 200 ms at 50 kbit/s (2.62 ms/frame, step_sim = 2 ms).
+    // Frames sent at {94, 196, 200} ms occupy wire intervals [96.0, 98.62], [198.0, 200.62], [202.0, 204.62] ms.
+    // The 196 ms frame starts at 198.0 ms < T2 = 200 ms and ends at 200.62 ms > T2, so TX, RX, and Both
+    // rules on [100 ms, 200 ms) all suppress it and deliver the exact same {94, 200} ms set.
+    const auto run_single_t2 = [](const CanFaultRule& rule) {
+        InProcessRegistry reg;
+        constexpr SimTime kStop = SimTime{} + 220ms;
+
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = reg.uri;
+        ctrlOpts.required_participants = {"NetSim", "Engine", "Dashboard"};
+        ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
+        SimulationController ctrl(ctrlOpts);
+
+        CanBusSimulatorOptions simOpts;
+        simOpts.default_bitrate = 50'000;
+        simOpts.faults.push_back(rule);
+
+        std::unique_ptr<CanBusSimulator> sim;
+        ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{2ms, std::nullopt, kStop}));
+        sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+        nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
+
+        SilKitCanPortOptions po;
+        po.bitrate = 50'000;
+
+        ParticipantRuntime engRt(coordinated_options("Engine", reg.uri, VirtualTimeOptions{2ms, std::nullopt, kStop}));
+        auto* engCan = engRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort engPort(*engCan, po);
+        Host engHost;
+        RawChannel engRaw;
+        engHost.add(engRaw, engPort);
+        engHost.set_application([&](SimTime now) {
+            const auto ms = to_ns(now) / 1'000'000;
+            if (ms == 94 || ms == 196 || ms == 200)
+            {
+                CHECK(engRaw.send(make_seq_frame(0x18FF4200u, static_cast<std::uint8_t>(ms)),
+                                  static_cast<std::uint64_t>(ms)) == RawSendStatus::Ok);
+            }
+        });
+        engRt.add_communication_ready_handler([&] { engPort.start(); });
+        bind_host(engRt, engHost);
+
+        ParticipantRuntime dashRt(
+            coordinated_options("Dashboard", reg.uri, VirtualTimeOptions{2ms, std::nullopt, kStop}));
+        auto* dashCan = dashRt.participant().CreateCanController("CAN1", "CAN1");
+        SilKitCanPort dashPort(*dashCan, po);
+        Host dashHost;
+        RawChannel dashRaw;
+        std::vector<int> dashSentMs;
+        dashRaw.on_frame([&](const TimedFrame& tf) { dashSentMs.push_back(static_cast<int>(tf.frame.data[0])); });
+        dashHost.add(dashRaw, dashPort);
+        dashRt.add_communication_ready_handler([&] { dashPort.start(); });
+        bind_host(dashRt, dashHost);
+
+        std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &dashRt};
+        start_together(ctrl, runtimes, scaled_timeout(30s));
+        ctrl.wait_until_finished(scaled_timeout(30s));
+        for (auto* rt : runtimes)
+        {
+            const auto state = rt->wait_until_finished(scaled_timeout(30s));
+            CHECK(state && *state == orch::ParticipantState::Shutdown);
+        }
+        engPort.close();
+        dashPort.close();
+        return dashSentMs;
+    };
+
+    const auto txSingle = run_single_t2({"CAN1", "Engine", "", CanFaultDirection::Tx, at(100ms), at(200ms), true});
+    const auto rxSingle = run_single_t2({"CAN1", "Dashboard", "", CanFaultDirection::Rx, at(100ms), at(200ms), true});
+    const auto bothSingle = run_single_t2({"CAN1", "Engine", "", CanFaultDirection::Both, at(100ms), at(200ms), true});
+    CHECK(txSingle == (std::vector<int>{94, 200}));
+    CHECK(rxSingle == txSingle);
+    CHECK(bothSingle == txSingle);
+
+    // Part B: 25-frame burst at 890 ms across T2 = 900 ms under Dashboard:rx:[300 ms, 900 ms).
+    // Frames 0..18 finish < 900 ms, frame 19 straddles T2 (899.978 .. 900.240 ms) and is ALSO suppressed,
+    // while unfaulted Engine's remaining queued frames 20..24 start at >= 900.240 ms >= T2 and deliver.
+    const auto rxBurstAtT2 = run_straddle_case(
+        {"CAN1", "Dashboard", "", CanFaultDirection::Rx, at(300ms), at(900ms), true}, at(890ms), at(930ms));
+    CHECK_EQ(rxBurstAtT2.sim_stats.transmissions, 25u);
+    CHECK_EQ(rxBurstAtT2.sim_stats.fault_rx_suppressed, 20u);
+    CHECK_EQ(rxBurstAtT2.dash_rx.size(), 5u);
+    for (std::size_t i = 0; i < rxBurstAtT2.dash_rx.size(); ++i)
+    {
+        CHECK_EQ(rxBurstAtT2.dash_rx[i].first, static_cast<int>(20 + i));
     }
 }
 
@@ -585,9 +962,10 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
     simOpts.transmit_queue_capacity = 64;
     simOpts.faults.push_back({"CAN1", "Engine", "", CanFaultDirection::Tx, at(100ms), at(200ms), true});
 
+    std::unique_ptr<CanBusSimulator> sim;
     ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
-    CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts);
-    nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+    sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+    nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
     SilKitCanPortOptions po;
     po.bitrate = 500'000;
@@ -604,7 +982,6 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
     engHost.set_application([&](SimTime now) {
         if (now == at(90ms))
         {
-            // 6 low-priority frames held back by HighPrio bus saturation until T1 = 100 ms.
             for (std::uint8_t i = 0; i < 6; ++i)
             {
                 CHECK(engRaw.send(make_seq_frame(0x18FF5000u, i, 90), i) == RawSendStatus::Ok);
@@ -612,7 +989,6 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
         }
         else if (now == at(210ms))
         {
-            // Fresh post-recovery frame after T2 = 200 ms.
             CHECK(engRaw.send(make_seq_frame(0x18FF5000u, 99, 210), 99) == RawSendStatus::Ok);
         }
     });
@@ -629,7 +1005,6 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
         const auto ms = to_ns(now) / 1'000'000;
         if (ms >= 90 && ms <= 195)
         {
-            // 20 frames * 262 us = 5.24 ms > 5 ms step -> keeps bus 100% saturated with higher priority.
             for (std::uint8_t i = 0; i < 20; ++i)
             {
                 static_cast<void>(hpRaw.send(make_seq_frame(0x00010000u, i)));
@@ -660,6 +1035,7 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt, &hpRt, &dashRt};
     start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
     {
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
@@ -675,14 +1051,13 @@ TEST_CASE(congested_pre_fault_queue_produces_zero_post_recovery_zombie_frames)
     hpPort.close();
     dashPort.close();
 
-    // Zero stale 90 ms frames leaked during [100, 200) or burst after 200 ms; only the 210 ms frame arrived.
     CHECK_EQ(engFramesAtDash.size(), 1u);
     if (!engFramesAtDash.empty())
     {
         CHECK_EQ(engFramesAtDash[0].first, 210u);
         CHECK(engFramesAtDash[0].second > 215'000'000LL);
     }
-    CHECK_EQ(sim.statistics("CAN1").fault_tx_canceled, 6u);
+    CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 6u);
     CHECK_EQ(engTxEvents.size(), 7u);
     for (std::size_t i = 0; i < 6; ++i)
     {
@@ -705,28 +1080,40 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
     ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
     SimulationController ctrl(ctrlOpts);
 
+    auto tapState = std::make_shared<TapFramesState>();
+    auto* tapCan = ctrl.runtime().participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
+    tapCan->AddFrameHandler(
+        [tapState](sk::ICanController*, const sk::CanFrameEvent& e) {
+            const std::lock_guard lk(tapState->mutex);
+            if (!tapState->closed)
+            {
+                tapState->frames.emplace_back(static_cast<int>(e.frame.canId), e.timestamp.count());
+            }
+        },
+        static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
+    ctrl.runtime().add_communication_ready_handler([tapCan, tapState] {
+        {
+            const std::lock_guard lk(tapState->mutex);
+            if (tapState->closed)
+            {
+                return;
+            }
+        }
+        tapCan->Start();
+    });
+
     CanBusSimulatorOptions simOpts;
     simOpts.default_bitrate = 500'000;
     // Overlapping windows [30, 70) + [50, 90) = union [30, 90) on ONLY CAN1_Primary of DualCtrlPeer.
     simOpts.faults.push_back({"CAN1", "DualCtrlPeer", "CAN1_Primary", CanFaultDirection::Tx, at(30ms), at(70ms), true});
     simOpts.faults.push_back({"CAN1", "DualCtrlPeer", "CAN1_Primary", CanFaultDirection::Tx, at(50ms), at(90ms), true});
-    // Receiver RX rule with preserve_tap = false on Tap controller explicitly tested via controller filter.
-    auto* tapCan = ctrl.runtime().participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
-    std::mutex tapMu;
-    std::vector<std::uint32_t> tapIds;
-    tapCan->AddFrameHandler(
-        [&](sk::ICanController*, const sk::CanFrameEvent& e) {
-            const std::lock_guard lk(tapMu);
-            tapIds.push_back(e.frame.canId);
-        },
-        static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-    ctrl.runtime().add_communication_ready_handler([tapCan] { tapCan->Start(); });
-    //Participant-level RX rule on SimulationController with preserve_tap = true must NOT cut tapCan!
+    // Participant-level RX rule on SimulationController with preserve_tap = true keeps tapCan receiving.
     simOpts.faults.push_back({"CAN1", "SimulationController", "", CanFaultDirection::Rx, at(30ms), at(90ms), true});
 
+    std::unique_ptr<CanBusSimulator> sim;
     ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{5ms, std::nullopt, kStop}));
-    CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts);
-    nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+    sim = std::make_unique<CanBusSimulator>(nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts);
+    nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
     SilKitCanPortOptions po;
     po.bitrate = 500'000;
@@ -761,10 +1148,6 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
     dualHost.add(rBackup, pBackup);
     dualHost.set_application([&](SimTime now) {
         const int ms = static_cast<int>(to_ns(now) / 1'000'000);
-        // Sends at 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 ms:
-        // With step_sim = 5 ms, frames sent at 20 ms drain at 25 ms (< 30 ms -> OK),
-        // frames sent at 30..80 ms drain at 35..85 ms (in [30, 90) -> Canceled),
-        // frames sent at 90..100 ms drain at 95..105 ms (>= 90 ms -> OK).
         if (ms >= 10 && ms <= 100)
         {
             CHECK(rPrimary.send(make_seq_frame(0x18FFA000u, static_cast<std::uint8_t>(ms)), static_cast<std::uint64_t>(ms)) ==
@@ -802,10 +1185,17 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &dualRt, &rxRt};
     start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
     {
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
         CHECK(state && *state == orch::ParticipantState::Shutdown);
+    }
+    std::size_t tapTotal = 0;
+    {
+        const std::lock_guard lk(tapState->mutex);
+        tapState->closed = true;
+        tapTotal = tapState->frames.size();
     }
 
     CHECK_EQ(pPrimary.statistics().outstanding, 0u);
@@ -817,22 +1207,16 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
     pBackup.close();
     rxPort.close();
 
-    // CAN1_Primary cut on union [30, 90) -> 6 frames canceled (30..80 ms), 4 transmitted (10, 20, 90, 100 ms).
     CHECK(primaryOkMs == (std::vector<int>{10, 20, 90, 100}));
     CHECK(primaryFailMs == (std::vector<int>{30, 40, 50, 60, 70, 80}));
     CHECK_EQ(primaryRxCount, 4);
-
-    // CAN1_Backup on the same participant is completely unaffected -> all 10 frames transmitted!
     CHECK_EQ(backupOkMs.size(), 10u);
     CHECK_EQ(backupRxCount, 10);
+    CHECK_EQ(tapTotal, 14u);
+    CHECK_EQ(sim->statistics("CAN1").fault_tx_canceled, 6u);
+    CHECK_EQ(sim->statistics("CAN1").fault_rx_suppressed, 0u);
 
-    // Tap observer preserved despite SimulationController RX rule (preserve_tap = true), seeing all 14 frames!
-    CHECK_EQ(tapIds.size(), 14u);
-    CHECK_EQ(sim.statistics("CAN1").fault_tx_canceled, 6u);
-    CHECK_EQ(sim.statistics("CAN1").fault_rx_suppressed, 0u);
-
-    // Discovered controller metadata check: all 4 controllers resolved before step(0).
-    const auto discovered = sim.controllers("CAN1");
+    const auto discovered = sim->controllers("CAN1");
     CHECK_EQ(discovered.size(), 4u);
     for (const auto& info : discovered)
     {
@@ -840,9 +1224,7 @@ TEST_CASE(overlapping_rules_act_as_union_and_multi_controller_participant_isolat
         CHECK(info.discovered_before_step0);
         CHECK(info.network_name == "CAN1");
     }
-    // The SimulationController RX rule had preserve_tap = true and SimulationController only had tapCan,
-    // so report_unmatched_faults() reports that 1 rule matched 0 targetable controllers.
-    CHECK_EQ(sim.report_unmatched_faults(), 1u);
+    CHECK_EQ(sim->report_unmatched_faults(), 1u);
 }
 
 TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_with_faults_and_warnings)
@@ -859,9 +1241,6 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
                                  "  - Name: CAN1\n"
                                  "    Type: CAN\n";
 
-    // Standalone simulator executable with:
-    // 1) --fault CAN1:StandardPeer/StdCtrl:tx:40:80 (cuts standard SIL Kit participant's controller)
-    // 2) --fault CAN1:MissingParticipant:rx:13:500 (unaligned 13 ms AND unmatched -> both warnings!)
     vehicle_sil::process::ChildProcess simChild(
         VEHICLE_SIL_CAN_BUS_SIMULATOR,
         std::vector<std::string>{
@@ -892,7 +1271,8 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
         }
         if (simChild.poll() || std::chrono::steady_clock::now() > deadline)
         {
-            throw std::runtime_error("vehicle_sil_can_bus_simulator did not start, log: " + logPath.string());
+            throw std::runtime_error("vehicle_sil_can_bus_simulator did not start, log: " +
+                                     vehicle_sil::process::utf8_from_path(logPath));
         }
         std::this_thread::sleep_for(10ms);
     }
@@ -903,46 +1283,61 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
     ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
     SimulationController ctrl(ctrlOpts);
 
-    // Standard SIL Kit participant using ONLY public SIL Kit ICanController APIs (untagged userContext pointers).
+    struct StdPeerState
+    {
+        std::mutex mutex;
+        bool closed = false;
+        int user_cookie = 42;
+        int tx_ok = 0;
+        int tx_canceled = 0;
+        int echoed_cookie = 0;
+        int rx_engine = 0;
+    };
+    auto stdState = std::make_shared<StdPeerState>();
+
     ParticipantRuntime stdRt(coordinated_options("StandardPeer", reg.uri, VirtualTimeOptions{20ms, std::nullopt, kStop}));
     auto* stdCan = stdRt.participant().CreateCanController("StdCtrl", "CAN1");
-    int userCookie = 42;
-    std::mutex stdMu;
-    int stdTxOk = 0;
-    int stdTxCanceled = 0;
-    int stdEchoedCookie = 0;
-    int stdRxEngine = 0;
-    stdCan->AddFrameTransmitHandler([&](sk::ICanController*, const sk::CanFrameTransmitEvent& ack) {
-        const std::lock_guard lk(stdMu);
-        if (ack.userContext == &userCookie)
+    stdCan->AddFrameTransmitHandler([stdState](sk::ICanController*, const sk::CanFrameTransmitEvent& ack) {
+        const std::lock_guard lk(stdState->mutex);
+        if (stdState->closed)
         {
-            ++stdEchoedCookie;
+            return;
+        }
+        if (ack.userContext == &stdState->user_cookie)
+        {
+            ++stdState->echoed_cookie;
         }
         if (ack.status == sk::CanTransmitStatus::Transmitted)
         {
-            ++stdTxOk;
+            ++stdState->tx_ok;
         }
         else if (ack.status == sk::CanTransmitStatus::Canceled)
         {
-            ++stdTxCanceled;
+            ++stdState->tx_canceled;
         }
     });
     stdCan->AddFrameHandler(
-        [&](sk::ICanController*, const sk::CanFrameEvent& ev) {
-            if (ev.frame.canId == 0x18FF1000u)
+        [stdState](sk::ICanController*, const sk::CanFrameEvent& ev) {
+            const std::lock_guard lk(stdState->mutex);
+            if (!stdState->closed && ev.frame.canId == 0x18FF1000u)
             {
-                const std::lock_guard lk(stdMu);
-                ++stdRxEngine;
+                ++stdState->rx_engine;
             }
         },
         static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-    stdRt.add_communication_ready_handler([stdCan] {
+    stdRt.add_communication_ready_handler([stdCan, stdState] {
+        {
+            const std::lock_guard lk(stdState->mutex);
+            if (stdState->closed)
+            {
+                return;
+            }
+        }
         stdCan->SetBaudRate(500'000, 0, 0);
         stdCan->Start();
     });
-    stdRt.set_step_handler([&](SimTime now, SimDuration) {
+    stdRt.set_step_handler([stdCan, stdState](SimTime now, SimDuration) {
         const auto ms = to_ns(now) / 1'000'000;
-        // Sends at 20, 40, 60, 80, 100 ms (40 and 60 ms fall inside [40, 80) -> canceled!).
         if (ms >= 20 && ms <= 100)
         {
             const std::uint8_t payload[2] = {static_cast<std::uint8_t>(ms), 0xAB};
@@ -950,7 +1345,7 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
             f.canId = 0x200u;
             f.dlc = 2;
             f.dataField = SilKit::Util::Span<const std::uint8_t>(payload, 2);
-            stdCan->SendFrame(f, &userCookie);
+            stdCan->SendFrame(f, &stdState->user_cookie);
         }
     });
 
@@ -1001,10 +1396,24 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
 
     std::vector<ParticipantRuntime*> runtimes{&stdRt, &engRt, &dashRt};
     start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
     {
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
         CHECK(state && *state == orch::ParticipantState::Shutdown);
+    }
+
+    int stdTxOk = 0;
+    int stdTxCanceled = 0;
+    int stdEchoedCookie = 0;
+    int stdRxEngine = 0;
+    {
+        const std::lock_guard lk(stdState->mutex);
+        stdState->closed = true;
+        stdTxOk = stdState->tx_ok;
+        stdTxCanceled = stdState->tx_canceled;
+        stdEchoedCookie = stdState->echoed_cookie;
+        stdRxEngine = stdState->rx_engine;
     }
 
     CHECK_EQ(engPort.statistics().outstanding, 0u);
@@ -1015,8 +1424,6 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
     const auto exitCode = simChild.wait_for(scaled_timeout(30s));
     CHECK(exitCode && *exitCode == 0);
 
-    // StandardPeer had 20, 80, 100 ms transmitted (3) and 40, 60 ms canceled (2), all echoing &userCookie;
-    // StandardPeer also continued receiving all 5 Engine frames during its TX-only fault!
     CHECK_EQ(stdTxOk, 3);
     CHECK_EQ(stdTxCanceled, 2);
     CHECK_EQ(stdEchoedCookie, 5);
@@ -1033,7 +1440,7 @@ TEST_CASE(standard_silkit_participant_and_standalone_executable_interoperate_wit
     CHECK(logText.find("matched 0 controllers") != std::string::npos);
 }
 
-TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_explicit_tap_cut_works)
+TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_tap_override_modes_work)
 {
     InProcessRegistry reg;
     constexpr SimTime kStop = SimTime{} + 60ms;
@@ -1044,33 +1451,54 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_explicit_tap_cut_
     ctrlOpts.stop_at = kStop - SimTime{} + 20ms;
     SimulationController ctrl(ctrlOpts);
 
+    auto tapState = std::make_shared<TapFramesState>();
     auto* tapCan = ctrl.runtime().participant().CreateCanController("vehicle_sil_can_tap_CAN1", "CAN1");
-    std::atomic<int> tapCount{0};
-    tapCan->AddFrameHandler([&](sk::ICanController*, const sk::CanFrameEvent&) { tapCount.fetch_add(1); },
-                            static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-    ctrl.runtime().add_communication_ready_handler([tapCan] { tapCan->Start(); });
+    tapCan->AddFrameHandler(
+        [tapState](sk::ICanController*, const sk::CanFrameEvent& e) {
+            const std::lock_guard lk(tapState->mutex);
+            if (!tapState->closed)
+            {
+                tapState->frames.emplace_back(static_cast<int>(e.frame.canId), e.timestamp.count());
+            }
+        },
+        static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
+    ctrl.runtime().add_communication_ready_handler([tapCan, tapState] {
+        {
+            const std::lock_guard lk(tapState->mutex);
+            if (tapState->closed)
+            {
+                return;
+            }
+        }
+        tapCan->Start();
+    });
 
     CanBusSimulatorOptions simOpts;
     simOpts.default_bitrate = 500'000;
-    // Rule 0: Expired unmatched rule (until = 20 ms <= kStop = 60 ms) AND shorter than step_sim = 10 ms ([0, 5) ms).
+    // Rule 0: Expired unmatched rule (until = 5 ms <= kStop = 60 ms) AND shorter than step_sim = 10 ms ([0, 5) ms).
     simOpts.faults.push_back({"CAN1", "NoSuchPeerA", "", CanFaultDirection::Tx, at(0ms), at(5ms), true});
     // Rule 1: Unexpired unmatched rule at shutdown (until = 500 ms > kStop = 60 ms).
     simOpts.faults.push_back({"CAN1", "NoSuchPeerB", "", CanFaultDirection::Rx, at(10ms), at(500ms), true});
-    // Rule 2: Explicit controller name targeting the passive tap controller suppresses tap RX in [20, 40) ms.
+    // Rule 2: Explicit controller name targeting the passive tap controller suppresses tap RX in [20, 30) ms.
     simOpts.faults.push_back(
-        {"CAN1", "SimulationController", "vehicle_sil_can_tap_CAN1", CanFaultDirection::Rx, at(20ms), at(40ms), true});
+        {"CAN1", "SimulationController", "vehicle_sil_can_tap_CAN1", CanFaultDirection::Rx, at(20ms), at(30ms), true});
+    // Rule 3: Participant-level rule with preserve_tap = false also suppresses tap RX in [30, 40) ms.
+    simOpts.faults.push_back(
+        {"CAN1", "SimulationController", "", CanFaultDirection::Rx, at(30ms), at(40ms), false});
 
-    std::mutex warnMu;
-    std::vector<std::string> warnings;
+    auto warnState = std::make_shared<WarningLogState>();
+    std::unique_ptr<CanBusSimulator> sim;
     ParticipantRuntime nsRt(coordinated_options("NetSim", reg.uri, VirtualTimeOptions{10ms, std::nullopt, kStop}));
-    CanBusSimulator sim(nsRt.participant(), {"CAN1"}, simOpts, [&](CanBusSimulator::LogLevel lvl, std::string_view msg) {
-        if (lvl == CanBusSimulator::LogLevel::Warning)
-        {
-            const std::lock_guard lk(warnMu);
-            warnings.emplace_back(msg);
-        }
-    });
-    nsRt.set_step_handler([&](SimTime now, SimDuration step) { sim.step(now, step); });
+    sim = std::make_unique<CanBusSimulator>(
+        nsRt.participant(), std::vector<std::string>{"CAN1"}, simOpts,
+        [warnState](CanBusSimulator::LogLevel lvl, std::string_view msg) {
+            if (lvl == CanBusSimulator::LogLevel::Warning)
+            {
+                const std::lock_guard lk(warnState->mutex);
+                warnState->warnings.emplace_back(msg);
+            }
+        });
+    nsRt.set_step_handler([&sim](SimTime now, SimDuration step) { sim->step(now, step); });
 
     SilKitCanPortOptions po;
     po.bitrate = 500'000;
@@ -1083,7 +1511,7 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_explicit_tap_cut_
     engHost.set_application([&](SimTime now) {
         const auto ms = to_ns(now) / 1'000'000;
         // Sends at 0, 10, 20, 30, 40 ms -> drained at 10, 20, 30, 40, 50 ms:
-        // frames drained at 20 and 30 ms have tx.end in [20, 40) ms -> suppressed on explicit tap rule!
+        // drained at 20 ms suppressed by Rule 2 (explicit tap controller), drained at 30 ms suppressed by Rule 3 (preserve_tap = false).
         if (ms <= 40)
         {
             CHECK(engRaw.send(make_seq_frame(0x18FF9000u, static_cast<std::uint8_t>(ms)), static_cast<std::uint64_t>(ms)) ==
@@ -1095,26 +1523,36 @@ TEST_CASE(unmatched_and_short_window_diagnostics_warn_once_and_explicit_tap_cut_
 
     std::vector<ParticipantRuntime*> runtimes{&nsRt, &engRt};
     start_together(ctrl, runtimes, scaled_timeout(30s));
+    ctrl.wait_until_finished(scaled_timeout(30s));
     for (auto* rt : runtimes)
     {
         const auto state = rt->wait_until_finished(scaled_timeout(30s));
         CHECK(state && *state == orch::ParticipantState::Shutdown);
     }
+    std::size_t tapCount = 0;
+    {
+        const std::lock_guard lk(tapState->mutex);
+        tapState->closed = true;
+        tapCount = tapState->frames.size();
+    }
     engPort.close();
 
-    // During step(), Rule 0 emitted 1 alignment warning ([0, 5) < 10 ms) + 1 expired 0-match warning.
-    CHECK_EQ(warnings.size(), 2u);
+    {
+        const std::lock_guard lk(warnState->mutex);
+        CHECK_EQ(warnState->warnings.size(), 2u);
+    }
+    CHECK_EQ(sim->report_unmatched_faults(), 2u);
+    {
+        const std::lock_guard lk(warnState->mutex);
+        CHECK_EQ(warnState->warnings.size(), 3u);
+    }
+    CHECK_EQ(sim->report_unmatched_faults(), 2u);
+    {
+        const std::lock_guard lk(warnState->mutex);
+        CHECK_EQ(warnState->warnings.size(), 3u);
+    }
 
-    // At shutdown, report_unmatched_faults() returns 2 total unmatched rules (NoSuchPeerA + NoSuchPeerB)
-    // and emits the warning for NoSuchPeerB ONCE without duplicating NoSuchPeerA!
-    CHECK_EQ(sim.report_unmatched_faults(), 2u);
-    CHECK_EQ(warnings.size(), 3u);
-    // Calling report_unmatched_faults() a second time emits zero duplicate warnings.
-    CHECK_EQ(sim.report_unmatched_faults(), 2u);
-    CHECK_EQ(warnings.size(), 3u);
-
-    // 5 Engine frames transmitted; 2 in [20, 40) ms suppressed on tapCan -> tapCount == 3.
-    CHECK_EQ(sim.statistics("CAN1").transmissions, 5u);
-    CHECK_EQ(sim.statistics("CAN1").fault_rx_suppressed, 2u);
-    CHECK_EQ(tapCount.load(), 3);
+    CHECK_EQ(sim->statistics("CAN1").transmissions, 5u);
+    CHECK_EQ(sim->statistics("CAN1").fault_rx_suppressed, 2u);
+    CHECK_EQ(tapCount, 3u);
 }

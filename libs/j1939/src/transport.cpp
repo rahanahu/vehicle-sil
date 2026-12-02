@@ -109,7 +109,6 @@ Transport::Session* Transport::allocate(Kind kind) noexcept
             s.gap = false;
             s.ready = false;
             s.bam_outcome = Session::BamOutcome::None;
-            s.bam_outcome_time = SimTime{};
             s.bam_awaiting_ack = false;
             return &s;
         }
@@ -206,7 +205,6 @@ void Transport::release(Session& session) noexcept
     session.state = State::Free;
     session.node = -1;
     session.bam_outcome = Session::BamOutcome::None;
-    session.bam_outcome_time = SimTime{};
     session.bam_awaiting_ack = false;
     ++session.generation;
 }
@@ -668,18 +666,19 @@ void Transport::on_control_sent(std::uint32_t tag, std::uint32_t generation, can
     }
 }
 
-void Transport::on_port_event(const can::PortEvent& event) noexcept
+void Transport::on_port_event(const can::PortEvent& event)
 {
     if (event.kind == can::PortEvent::Kind::EventOverflow)
     {
+        // Correlation was lost for any awaiting BAM finish: never synthesize Completed; cancel
+        // conservatively at max(last_packet_send_time, overflow_time).
         for (auto& s : sessions_)
         {
             if (s.kind == Kind::BamTx && s.state == State::BamFinished && s.bam_awaiting_ack &&
                 s.bam_outcome == Session::BamOutcome::None)
             {
-                s.bam_outcome = Session::BamOutcome::Completed;
-                s.bam_outcome_time = s.deadline;
-                has_pending_bam_outcomes_ = true;
+                s.bam_outcome = Session::BamOutcome::Failed;
+                arm(s, TimerKind::Scheduled, std::max(s.deadline, event.time));
             }
         }
         return;
@@ -705,11 +704,10 @@ void Transport::on_port_event(const can::PortEvent& event) noexcept
         if (s->state == State::BamAnnounce || s->state == State::BamSending || s->state == State::BamFinished)
         {
             // TransmitFailed is sticky over Completed and keeps the earliest failure time.
-            if (s->bam_outcome != Session::BamOutcome::Failed)
+            if (s->bam_outcome != Session::BamOutcome::Failed || event.time < s->deadline)
             {
                 s->bam_outcome = Session::BamOutcome::Failed;
-                s->bam_outcome_time = event.time;
-                has_pending_bam_outcomes_ = true;
+                arm(*s, TimerKind::Scheduled, event.time);
             }
         }
         return;
@@ -720,54 +718,8 @@ void Transport::on_port_event(const can::PortEvent& event) noexcept
             s->bam_outcome == Session::BamOutcome::None)
         {
             s->bam_outcome = Session::BamOutcome::Completed;
-            s->bam_outcome_time = event.time;
-            has_pending_bam_outcomes_ = true;
+            arm(*s, TimerKind::Scheduled, event.time);
         }
-    }
-}
-
-void Transport::process_port_events()
-{
-    if (!has_pending_bam_outcomes_)
-    {
-        return;
-    }
-    has_pending_bam_outcomes_ = false;
-    while (true)
-    {
-        Session* next = nullptr;
-        for (auto& s : sessions_)
-        {
-            if (s.state == State::Free || s.bam_outcome == Session::BamOutcome::None)
-            {
-                continue;
-            }
-            if (next == nullptr || s.bam_outcome_time < next->bam_outcome_time ||
-                (s.bam_outcome_time == next->bam_outcome_time && s.order < next->order))
-            {
-                next = &s;
-            }
-        }
-        if (next == nullptr)
-        {
-            return;
-        }
-        const auto outcome = next->bam_outcome;
-        const SimTime time = next->bam_outcome_time;
-        next->bam_outcome = Session::BamOutcome::None;
-        network_.dispatching_ = true;
-        if (outcome == Session::BamOutcome::Failed)
-        {
-            ++network_.statistics_.transport_sessions_cancelled;
-            finish(*next, TransferResult::Cancelled, AbortReason::None, time);
-        }
-        else
-        {
-            finish(*next, TransferResult::Completed, AbortReason::None, time);
-        }
-        network_.dispatching_ = false;
-        network_.throw_if_failed_during_step();
-        network_.apply_pending();
     }
 }
 
@@ -1292,6 +1244,19 @@ void Transport::on_rts_data(Session& session, const Message& message, std::int32
 void Transport::on_timer(Session& session)
 {
     session.timer = {};
+    if (session.kind == Kind::BamTx && session.bam_outcome != Session::BamOutcome::None)
+    {
+        if (session.bam_outcome == Session::BamOutcome::Failed)
+        {
+            ++network_.statistics_.transport_sessions_cancelled;
+            finish(session, TransferResult::Cancelled, AbortReason::None, session.deadline);
+        }
+        else
+        {
+            finish(session, TransferResult::Completed, AbortReason::None, session.deadline);
+        }
+        return;
+    }
     switch (session.state)
     {
     case State::BamSending:

@@ -810,7 +810,6 @@ void Network::process()
             throw std::logic_error("vehicle_sil::j1939::Network: process() is only allowed once, after begin()");
         }
         phase_ = Phase::Processing;
-        transport_->process_port_events();
         // Local loopback after the external frames: for equal times and the same source address,
         // external frames come first.
         for (auto& looped : loopback_)

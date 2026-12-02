@@ -225,7 +225,7 @@ Writing false and then true in the same step counts as never having been disconn
 | J1939 `Network` | Counts the frame in `send_failures` and drops it (frames are not held, so they are not sent all at once on reconnection) |
 | Raw channel | Counts the frame in `frames_dropped` and emits `TransmitEvent::Kind::Failed` (`send_time = T`, `time = T`) in the next step's `process()` instead of leaking the token |
 | J1939 transport protocol | The peer's responses do not arrive, so the transfer ends by timeout |
-| Sender of a BAM | Counts as having finished sending, even though the packets are not sent |
+| Sender of a BAM | Ends as `Cancelled` (`all_packets_sent = false`) at the next step when a frame gets `SendResult::Failed` |
 | Bus state (`bus_state`) | Unchanged |
 
 If the virtual bus has a timing model (`CanBusModel`), frames accepted before the disconnection and still waiting in the transmit queue reach the bus after the disconnection. This differs from disconnecting a controller on real hardware.
