@@ -1,13 +1,22 @@
-import { Provider } from '@angular/core';
+import { Component, Provider, viewChild } from '@angular/core';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { BATCH_MS, SocketFactory } from '@vehicle-sil/gui-client';
+import { ControlBar } from '../control-bar';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { CHECK_DELAY_MS, RunPage } from './run-page';
 import { ACTION_GUARD } from './run-status';
+
+@Component({
+  imports: [ControlBar, RunPage],
+  template: `<app-control-bar /><app-run-page />`,
+})
+export class RunPageTestHost {
+  readonly runPage = viewChild.required(RunPage);
+}
 
 export interface FakeSocketLike {
   open(): void;
@@ -63,7 +72,7 @@ export class RunPageHarness<F extends FakeWebSocketsLike> {
     sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
     this.fake = this.createFake();
     await TestBed.configureTestingModule({
-      imports: [RunPage],
+      imports: [RunPageTestHost],
       providers: [
         provideRouter([]),
         provideHttpClient(withInterceptors([authInterceptor])),
@@ -84,14 +93,20 @@ export class RunPageHarness<F extends FakeWebSocketsLike> {
     localStorage.removeItem('vehicle-sil-gui-language');
   }
 
-  readonly text = (fixture: ComponentFixture<RunPage>, testId: string): string => {
+  readonly createFixture = (): ComponentFixture<RunPageTestHost> =>
+    TestBed.createComponent(RunPageTestHost);
+
+  readonly runPage = <T = RunPage>(fixture: ComponentFixture<RunPageTestHost>): T =>
+    fixture.componentInstance.runPage() as unknown as T;
+
+  readonly text = (fixture: ComponentFixture<unknown>, testId: string): string => {
     const element = fixture.nativeElement as HTMLElement;
     return (element.querySelector(`[data-testid="${testId}"]`)?.textContent ?? '')
       .replace(/\s+/g, ' ')
       .trim();
   };
 
-  readonly button = (fixture: ComponentFixture<RunPage>, testId: string): HTMLButtonElement => {
+  readonly button = (fixture: ComponentFixture<unknown>, testId: string): HTMLButtonElement => {
     const found = (fixture.nativeElement as HTMLElement).querySelector(`[data-testid="${testId}"]`);
     if (!(found instanceof HTMLButtonElement)) throw new Error(`no button ${testId}`);
     return found;
@@ -124,7 +139,7 @@ export class RunPageHarness<F extends FakeWebSocketsLike> {
     return this.http.expectOne('api/check');
   };
 
-  readonly toggle = (fixture: ComponentFixture<RunPage>, name: string): void => {
+  readonly toggle = (fixture: ComponentFixture<unknown>, name: string): void => {
     (fixture.nativeElement as HTMLElement)
       .querySelector<HTMLButtonElement>(
         `[data-testid="check-participant-${name}"] button[role="switch"]`,
@@ -134,8 +149,8 @@ export class RunPageHarness<F extends FakeWebSocketsLike> {
   };
 
   /** 画面を開き、サーバーの情報と一覧に答え、最初の照合の要求まで進める。 */
-  readonly openWithFiles = async (): Promise<ComponentFixture<RunPage>> => {
-    const fixture = TestBed.createComponent(RunPage);
+  readonly openWithFiles = async (): Promise<ComponentFixture<RunPageTestHost>> => {
+    const fixture = TestBed.createComponent(RunPageTestHost);
     TestBed.tick();
     this.http.expectOne('api/app').flush(this.response('app'));
     this.http.expectOne('api/configs').flush(this.response('configs'));

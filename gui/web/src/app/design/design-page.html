@@ -28,8 +28,8 @@
                   (selectionChange)="selectFile($event)"
                   data-testid="design-file"
                 >
-                  @for (config of configs.value().files; track config.path) {
-                    <mat-option [value]="config.path">{{ config.path }}</mat-option>
+                  @for (path of configOptions(); track path) {
+                    <mat-option [value]="path">{{ path }}</mat-option>
                   }
                 </mat-select>
               </mat-form-field>
@@ -54,8 +54,15 @@
                 ファイルを読み直す
               </button>
             </div>
-            @if (configs.value().files.length === 0) {
-              <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
+            @if (simulationConfigs().length === 0) {
+              @if (configs.value().files.length === 0) {
+                <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
+              } @else {
+                <p class="hint" data-testid="no-simulation-configs" i18n>
+                  シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
+                  .yml）が見つかりません。
+                </p>
+              }
             }
           } @else if (configs.error()) {
             <p class="error" role="alert" i18n>構成ファイルの一覧を取得できませんでした。</p>

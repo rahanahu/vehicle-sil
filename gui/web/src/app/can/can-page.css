@@ -275,10 +275,12 @@ th,
   outline: none;
 }
 
-.f-sel {
+.f-ctl select.f-sel {
   -webkit-appearance: none;
   -moz-appearance: none;
   appearance: none;
+  border: 0;
+  border-radius: 0;
   min-block-size: 28px;
   height: 28px;
   padding: 2px 26px 2px 8px;
@@ -287,15 +289,24 @@ th,
   background-repeat: no-repeat;
   background-position: right 8px center;
   background-size: 12px 8px;
+  box-shadow: none;
   font-size: 0.78rem;
   cursor: pointer;
 }
 
-.f-sel::-ms-expand {
+.f-ctl select.f-sel:hover:not(:disabled),
+.f-ctl select.f-sel:focus-visible {
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.f-ctl select.f-sel::-ms-expand,
+.f-ctl select.f-sel::picker-icon {
   display: none;
 }
 
-[dir='rtl'] .f-sel {
+[dir='rtl'] .f-ctl select.f-sel {
   padding: 2px 8px 2px 26px;
   background-position: left 8px center;
 }

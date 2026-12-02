@@ -194,6 +194,9 @@ Write a scenario that checks that the engine speed reaches 1800 rpm when the thr
 mkdir my_tests
 ```
 
+> [!NOTE]
+> This guide puts your new scenarios in `my_tests/` so they stay separate from the bundled `scenarios/` files when running CLI commands. The browser GUI (`vehicle-sil-gui`) discovers scenarios in `scenarios/` next to the configuration file by default, or in the directories listed under `paths.scenarios` in `vehicle-sil.yaml` (for example `paths.scenarios: [scenarios, my_tests]`; see "Scenarios" in [gui.md](../gui.md#scenarios)).
+
 <!-- examples/scenario_tests/my_tests/throttle_up.yaml -->
 ```yaml
 vehicle_sil_scenario: 1

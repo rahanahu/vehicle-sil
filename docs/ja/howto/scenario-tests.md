@@ -194,6 +194,9 @@ Engine の `variables` に、次の項目があります。
 mkdir my_tests
 ```
 
+> [!NOTE]
+> このガイドでは、CLI で試すシナリオを付属の `scenarios/` と分けるために `my_tests/` に置いています。ブラウザの GUI（`vehicle-sil-gui`）は既定で設定ファイルの隣の `scenarios/` を探索し、`vehicle-sil.yaml` に `paths.scenarios` を書いた場合はそのディレクトリ群（例: `paths.scenarios: [scenarios, my_tests]`）を探索します（[gui.md](../gui.md#シナリオ) の「シナリオ」）。
+
 <!-- examples/scenario_tests/my_tests/throttle_up.yaml -->
 ```yaml
 vehicle_sil_scenario: 1

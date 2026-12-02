@@ -14,7 +14,8 @@ Steps, in order:
            `python -m vehicle_sil_gui.openapi --write` (and exports build/gui-protocol/examples/ via
            `test_protocol_examples.py` when the server step did not run) and runs
            `npm --prefix gui/web run test:protocol-contract` to verify gui/client builders, readers, and TS
-           fixtures against the generated schemas and real Python captures; not with --skip-web or -k
+           fixtures against the generated schemas and real Python captures; skipped with --skip-contract, -k,
+           TEST targets, or --skip-web (unless --with-contract is passed)
   example the example clients in examples/gui_client (Node 22 or later) against the GUI server and the stand-in
           launcher: run.mjs (plain JavaScript, no library) and run-with-library.mjs (the bundled client library from
           the web step): a run that passes, runs that fail, a refused token; and variables.mjs (the library again:
@@ -27,7 +28,7 @@ Steps, in order:
           a participant left out, stop, failing checks, a failing run); needs the build of gui/web (the web step,
           or an earlier one); JUnit XML in build/logs/<tag>-real.junit.xml. Without a launcher it prints "skipped: no launcher" and does not fail
 
---skip-server leaves out the server step only (CI runs it in a job of its own, at the same time as the others).
+--skip-server leaves out the server step only (CI runs it in gui-server with --skip-web --with-contract, and runs the screen and examples in gui with --skip-server --skip-contract).
 
 With a real launcher, the server step also runs gui/server/tests/test_real_launcher.py, which checks the Events v4
 contract against the real launcher, and test_real_variables.py, which reads and writes the
@@ -94,6 +95,7 @@ class Step:
     name: str
     command: list[str]
     before: list[list[str]] = field(default_factory=list)
+    command_labels: list[str] = field(default_factory=list)
     env_overrides: dict[str, str] = field(default_factory=dict)
     clean_dirs: list[Path] = field(default_factory=list)
     ok: bool = True
@@ -104,6 +106,7 @@ class Step:
     summary: str = ""
     errors: list[str] = field(default_factory=list)
     substeps: list[dict] = field(default_factory=list)
+    timings: list[dict] = field(default_factory=list)
 
     def to_json(self) -> dict:
         out = {"step": self.name, "ok": self.ok, "exit_code": self.code, "seconds": round(self.seconds, 1),
@@ -112,6 +115,8 @@ class Step:
             out["junit"] = self.junit
         if self.substeps:
             out["steps"] = self.substeps
+        if self.timings:
+            out["timings"] = self.timings
         return out
 
 
@@ -166,10 +171,12 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
     group = verify_common.process_group_kwargs()
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         commands = [*step.before, step.command]
+        labels = step.command_labels if len(step.command_labels) == len(commands) else []
         out = None
-        for cmd in commands:
+        for idx, cmd in enumerate(commands):
             f.write("$ " + " ".join(cmd) + "\n")
             f.flush()
+            cmd_start = time.monotonic()
             # The web step's JSON summary is read from stdout; its own logs have the details.
             stdout = subprocess.PIPE if step.name == "web" else f
             process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=stdout, stderr=f,
@@ -180,6 +187,10 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
             except BaseException:
                 stop_group(process)
                 raise
+            cmd_seconds = time.monotonic() - cmd_start
+            if labels:
+                step.timings.append({"name": labels[idx], "seconds": round(cmd_seconds, 2)})
+                f.write(f"# {labels[idx]}: {cmd_seconds:.2f} s\n")
             if out is not None:
                 f.write(out.decode("utf-8", "replace"))
             if step.code != 0:
@@ -240,9 +251,14 @@ def main() -> int:
                         help="specific server pytest files or nodeids (implies server tests only)")
     parser.add_argument("--skip-web", action="store_true", help="do not run scripts/verify-web.py")
     parser.add_argument("--skip-server", action="store_true",
-                        help="do not run the server step (CI runs it in a job of its own, at the same time); the "
-                        "web, example and real steps still run; not with -k or TEST targets (with --skip-web, "
-                        "requires --launcher without --skip-e2e)")
+                        help="do not run the server step (CI runs it in gui-server); the "
+                        "web, contract (unless --skip-contract), example and real steps still run; not with -k or "
+                        "TEST targets (with --skip-web, requires --with-contract or --launcher without --skip-e2e)")
+    parser.add_argument("--skip-contract", action="store_true",
+                        help="do not run the protocol contract step (CI runs it in gui-server alongside the server step)")
+    parser.add_argument("--with-contract", action="store_true",
+                        help="run the protocol contract step even with --skip-web (reuses the server step's protocol "
+                        "example export; not with -k, TEST targets, or --skip-contract)")
     parser.add_argument("--launcher", metavar="PATH",
                         help="a real vehicle_sil_launch (build/<preset>/tools/launch/vehicle_sil_launch, with the "
                         "ecu_main example built next to it): also run the tests against it (default: "
@@ -259,8 +275,8 @@ def main() -> int:
                         help="do not run uv sync --locked (use the existing .venv)")
     parser.add_argument("-k", dest="keyword", help="only the server tests matching this pytest -k expression")
     parser.add_argument("-n", "--workers", type=int, metavar="N",
-                        help="pytest-xdist workers for the server step (default: up to 4 on a full run, serial with "
-                        "-k or TEST targets; 1 disables xdist)")
+                        help="pytest-xdist workers for pytest steps (server, example, contract export; default: up to 12 "
+                        "on a full run, serial with -k or TEST targets; 1 disables xdist)")
     parser.add_argument("--tag", default="gui", help="prefix of the log names (default: gui)")
     parser.add_argument("--json", action="store_true",
                         help='print the summary as JSON ({"vehicle_sil_verify_gui": 1, "ok": ..., "steps": [...]})')
@@ -273,6 +289,8 @@ def main() -> int:
         die_usage("--wait-limit must be 0 or more minutes")
     if args.workers is not None and args.workers < 1:
         die_usage("--workers must be 1 or more")
+    if args.skip_contract and args.with_contract:
+        die_usage("--skip-contract cannot be combined with --with-contract")
     real_specs: list[str] = []
     for raw_spec in args.real_spec or []:
         spec = raw_spec.strip()
@@ -283,8 +301,10 @@ def main() -> int:
     launcher = args.launcher or os.environ.get("VEHICLE_SIL_GUI_LAUNCHER") or None
     if args.skip_server and server_only:
         die_usage("--skip-server leaves out the server step: cannot be combined with -k or TEST targets")
-    if args.skip_server and args.skip_web and (launcher is None or args.skip_e2e):
-        die_usage("--skip-server with --skip-web leaves nothing to run (pass --launcher <path> without --skip-e2e to run real E2E only)")
+    if args.with_contract and server_only:
+        die_usage("--with-contract cannot be combined with -k or TEST targets")
+    if args.skip_server and args.skip_web and not args.with_contract and (launcher is None or args.skip_e2e):
+        die_usage("--skip-server with --skip-web leaves nothing to run (pass --with-contract, or --launcher <path> without --skip-e2e to run real E2E only)")
     verify_common.validate_tag("verify-gui", args.tag)
     uv = shutil.which("uv")
     if uv is None:
@@ -318,12 +338,12 @@ def main() -> int:
         pytest += ["-k", args.keyword]
     protocol_out = ROOT / "build" / "gui-protocol"
     examples_out = protocol_out / "examples"
-    default_workers = min(os.cpu_count() or 1, 4)
+    default_workers = min(os.cpu_count() or 1, 12)
     effective_workers = args.workers if args.workers is not None else default_workers
     if args.workers is not None:
         if args.workers > 1:
             pytest += ["-n", str(args.workers)]
-    elif not server_only:
+    elif not server_only and default_workers > 1:
         pytest += ["-n", str(default_workers)]
     steps = [] if args.no_sync else [Step("sync", [uv, "sync", "--locked"])]
     skipped_server = "--skip-server" if args.skip_server else None
@@ -333,7 +353,11 @@ def main() -> int:
         else "-k (only server tests)"
     )
     skipped_web = "--skip-web" if args.skip_web else (server_only_reason if server_only else None)
-    server_exports_examples = skipped_server is None and skipped_web is None
+    skipped_contract = (
+        "--skip-contract" if args.skip_contract
+        else (server_only_reason if server_only else ("--skip-web" if args.skip_web and not args.with_contract else None))
+    )
+    server_exports_examples = skipped_server is None and skipped_contract is None
     if skipped_server is None:
         steps.append(Step(
             "server",
@@ -346,17 +370,22 @@ def main() -> int:
         if shutil.which("node") is None:
             die_usage("node is not on PATH: the example step runs examples/gui_client/run.mjs (Node 22 or later; "
                       "or pass --skip-web)")
-    if skipped_web is None:
+    npm: str | None = None
+    if skipped_web is None or skipped_contract is None:
         npm = shutil.which("npm")
         if npm is None:
-            die_usage("npm is not on PATH: the web and contract steps run gui/web scripts (or pass --skip-web)")
+            die_usage("npm is not on PATH: the web and contract steps run gui/web scripts (or pass --skip-web without --with-contract)")
+    if skipped_web is None:
         web = [sys.executable, str(ROOT / "scripts" / "verify-web.py"), "--json", "--tag", f"{args.tag}-web"]
         web += ["--skip-install"] * args.skip_install + ["--skip-e2e"] * args.skip_e2e + ["--e2e-dev"] * args.e2e_dev
         web += ["--no-wait"] if args.no_wait else ["--wait-limit", f"{args.wait_limit:g}"]
         steps.append(Step("web", web))
+    if skipped_contract is None:
+        assert npm is not None
         contract_before = [
             [uv, "run", uv_run_flag, "python", "-m", "vehicle_sil_gui.openapi", "--write", "--out", str(protocol_out)],
         ]
+        contract_labels = ["openapi"]
         contract_env = {"VEHICLE_SIL_PROTOCOL_DIR": str(protocol_out)}
         contract_clean: list[Path] = []
         if not server_exports_examples:
@@ -365,17 +394,23 @@ def main() -> int:
                 export_cmd += ["-n", str(effective_workers)]
             export_cmd += ["gui/server/tests/test_protocol_examples.py", "-q"]
             contract_before.append(export_cmd)
+            contract_labels.append("examples")
             contract_env["VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES"] = str(examples_out)
             contract_clean.append(examples_out)
+        contract_labels.append("vitest")
         steps.append(Step(
             "contract",
             [npm, "--prefix", "gui/web", "run", "test:protocol-contract"],
             before=contract_before,
+            command_labels=contract_labels,
             env_overrides=contract_env,
             clean_dirs=contract_clean,
         ))
     if skipped_example is None:  # after web: it uses the library bundled there
-        steps.append(Step("example", [uv, "run", uv_run_flag, "pytest", example_tests, "-q", "-rs"]))
+        example_cmd = [uv, "run", uv_run_flag, "pytest", example_tests, "-q", "-rs", "--durations=10"]
+        if effective_workers > 1:
+            example_cmd += ["-n", str(effective_workers)]
+        steps.append(Step("example", example_cmd))
     skipped_real = None
     if launcher is None:
         skipped_real = "no launcher (--launcher <path> or VEHICLE_SIL_GUI_LAUNCHER)"
@@ -422,7 +457,11 @@ def main() -> int:
             done.append(step)
             if not args.json:
                 head = f"gui {step.name}: " + ("ok" if step.ok else f"FAILED (exit {step.code})")
-                head += f" ({step.seconds:.0f} s)"
+                if step.timings:
+                    parts = ", ".join(f"{t['name']} {t['seconds']:.1f}s" for t in step.timings)
+                    head += f" ({step.seconds:.0f} s: {parts})"
+                else:
+                    head += f" ({step.seconds:.0f} s)"
                 if step.summary:
                     head += f" - {step.summary}"
                 print(head)
@@ -445,7 +484,7 @@ def main() -> int:
 
     failed = [s for s in done if not s.ok]
     skipped = [(name, reason) for name, reason in (("server", skipped_server), ("web", skipped_web),
-                                                   ("contract", skipped_web), ("example", skipped_example),
+                                                   ("contract", skipped_contract), ("example", skipped_example),
                                                    ("real", skipped_real))
                if reason is not None]
     if not failed and not args.json:

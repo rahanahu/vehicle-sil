@@ -5,6 +5,7 @@
 //   node gui/timeline/build.mjs --check    (exit 1 when src/styles.ts or build/gui-timeline/ is missing or out of date)
 //
 // `npm run test:timeline` runs build.mjs, tsc, and the unit tests.
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -117,6 +118,40 @@ export async function buildTimelineEsm(outfile) {
   return output;
 }
 
+/**
+ * Writes `content` to `filePath` only when missing or different, using a same-directory temp file + atomic rename so
+ * concurrent readers/builders (e.g. parallel verify-web.py lanes) never see a truncated file or race on writes.
+ */
+function writeFileIfChanged(filePath, content) {
+  const next = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  try {
+    if (fs.readFileSync(filePath).equals(next)) return;
+  } catch {
+    // missing or unreadable: write below
+  }
+  const tmp = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmp, next);
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      if (fs.readFileSync(filePath).equals(next)) return;
+    } catch {
+      // fall through to rethrow the original error
+    }
+    throw error;
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // already moved into place
+    }
+  }
+}
+
 async function main(argv) {
   const check = argv.includes('--check');
   const stylesOnly = argv.includes('--styles-only');
@@ -126,7 +161,7 @@ async function main(argv) {
   }
   const stylesMade = buildStylesSource();
   if (stylesOnly) {
-    fs.writeFileSync(STYLES_OUT, stylesMade);
+    writeFileIfChanged(STYLES_OUT, stylesMade);
     return;
   }
   const made = await bundle();
@@ -164,10 +199,10 @@ async function main(argv) {
     return;
   }
   fs.mkdirSync(OUT_DIR, { recursive: true });
-  fs.writeFileSync(STYLES_OUT, stylesMade);
-  fs.writeFileSync(OUT, made);
+  writeFileIfChanged(STYLES_OUT, stylesMade);
+  writeFileIfChanged(OUT, made);
   for (const name of PAGE_ASSETS) {
-    fs.copyFileSync(path.join(HERE, name), path.join(OUT_DIR, name));
+    writeFileIfChanged(path.join(OUT_DIR, name), fs.readFileSync(path.join(HERE, name)));
   }
   console.log(`build-timeline: wrote ${path.relative(process.cwd(), OUT)}`);
 }

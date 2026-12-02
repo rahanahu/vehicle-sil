@@ -1,45 +1,30 @@
-import { Component, computed, signal } from '@angular/core';
+import { Component, Injectable, computed, inject, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { MatDialog } from '@angular/material/dialog';
 import { Subject } from 'rxjs';
 import {
+  ConnectionState,
   Control,
   FrontClock,
   FrontControls,
   FrontStatus,
   SessionSummary,
   SessionView,
+  isRunActive,
 } from '@vehicle-sil/gui-client';
 import { sessionViewFrom } from '@vehicle-sil/gui-client/testing';
+import { ControlBar } from '../control-bar';
+import { DraftSpeed, RunCommands } from '../core/session/run-commands';
+import { ServerConnection } from '../core/session/server-connection';
+import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { StopAction } from './run-session';
 import { ACTION_GUARD, RunStatus } from './run-status';
 
 /** 試験の中の、押せるようになってから押しても何もしない時間（本番より短く）。 */
 const GUARD_MS = 200;
 
-@Component({
-  imports: [RunStatus],
-  template: `
-    <app-run-status
-      [session]="session()"
-      [currentTarget]="currentTarget"
-      [status]="status()"
-      [controls]="controls()"
-      [clock]="clock()"
-      [ready]="ready()"
-      [starting]="starting()"
-      [stopping]="stopping()"
-      [stopWhileStarting]="stopWhileStarting()"
-      [elapsedMs]="null"
-      [blockedBy]="[]"
-      [otherFile]="otherFile()"
-      (start)="starts = starts + 1"
-      (stop)="stops = stops + 1"
-      (forceStop)="forces = forces + 1"
-    />
-  `,
-})
-class Host {
+@Injectable()
+class FakeRunStatusBackend {
   readonly session = signal<SessionView | null>(null);
   target = { run_id: '1', instance: 'one' };
   readonly currentTarget = () => this.target;
@@ -48,12 +33,17 @@ class Host {
   readonly starting = signal(false);
   readonly stopping = signal<StopAction | null>(null);
   readonly stopWhileStarting = signal(false);
-  readonly otherFile = signal(false);
+  readonly otherSelection = signal(false);
   /** 正面の口の `clock` を、この試験で直に決める（null: セッションの写しから組み立てる）。 */
   readonly clockGiven = signal<FrontClock | null>(null);
+  /** 正面の口の `status` を、この試験で直に決める（null: セッションの写しから組み立てる）。 */
+  readonly statusGiven = signal<FrontStatus | null>(null);
+  readonly connectionState = signal<ConnectionState>('open');
+  readonly stepText = signal(String(DEFAULT_STEP_MS));
+  readonly draftSpeed = signal<DraftSpeed | undefined>(undefined);
   starts = 0;
   stops = 0;
-  /** 正面の口の代わり: 仮想時刻と速さを、この試験のセッションから組み立てる。 */
+
   readonly clock = computed<FrontClock>(() => {
     const session = this.session();
     return (
@@ -65,7 +55,7 @@ class Host {
       }
     );
   });
-  /** 正面の口の代わり: 持ち主の言う可否を、この試験の状態から組み立てる（理由の code は持ち主のもの）。 */
+
   readonly controls = computed<FrontControls>(() => {
     const session = this.session();
     const running = session?.launcher.running ?? false;
@@ -99,9 +89,7 @@ class Host {
       save: yes,
     };
   });
-  /** 正面の口の `status` を、この試験で直に決める（null: セッションの写しから組み立てる）。 */
-  readonly statusGiven = signal<FrontStatus | null>(null);
-  /** 正面の口の `status` の代わり: 実行の状態と結果を、この試験のセッションから組み立てる。 */
+
   readonly status = computed<FrontStatus>(() => {
     const given = this.statusGiven();
     if (given) return given;
@@ -122,6 +110,80 @@ class Host {
     if (session.stopRequests > 0) return status('stopping');
     return status(session.launcherState?.paused ? 'paused' : 'running');
   });
+}
+
+@Component({
+  imports: [ControlBar, RunStatus],
+  template: `
+    <app-control-bar />
+    <app-run-status
+      [session]="backend.session()"
+      [currentTarget]="backend.currentTarget"
+      [status]="backend.status()"
+      [controls]="backend.controls()"
+      [ready]="backend.ready()"
+      [starting]="backend.starting()"
+      [stopping]="backend.stopping()"
+      [stopWhileStarting]="backend.stopWhileStarting()"
+      [elapsedMs]="null"
+      [blockedBy]="[]"
+      (forceStop)="backend.forces = backend.forces + 1"
+    />
+  `,
+})
+class Host {
+  readonly backend = inject(FakeRunStatusBackend);
+  get session() {
+    return this.backend.session;
+  }
+  get currentTarget() {
+    return this.backend.currentTarget;
+  }
+  get ready() {
+    return this.backend.ready;
+  }
+  get starting() {
+    return this.backend.starting;
+  }
+  get stopping() {
+    return this.backend.stopping;
+  }
+  get stopWhileStarting() {
+    return this.backend.stopWhileStarting;
+  }
+  get otherSelection() {
+    return this.backend.otherSelection;
+  }
+  get clockGiven() {
+    return this.backend.clockGiven;
+  }
+  get statusGiven() {
+    return this.backend.statusGiven;
+  }
+  get clock() {
+    return this.backend.clock;
+  }
+  get controls() {
+    return this.backend.controls;
+  }
+  get status() {
+    return this.backend.status;
+  }
+  get target() {
+    return this.backend.target;
+  }
+  set target(value: { run_id: string; instance: string }) {
+    this.backend.target = value;
+  }
+  get starts() {
+    return this.backend.starts;
+  }
+  get stops() {
+    return this.backend.stops;
+  }
+  get forces() {
+    return this.backend.forces;
+  }
 }
 
 const okAllow = { ok: true, reason: null, message: null };
@@ -195,7 +257,71 @@ describe('RunStatus', () => {
 
   beforeEach(async () => {
     vi.useFakeTimers();
-    TestBed.configureTestingModule({ providers: [{ provide: ACTION_GUARD, useValue: GUARD_MS }] });
+    TestBed.configureTestingModule({
+      providers: [
+        FakeRunStatusBackend,
+        { provide: ACTION_GUARD, useValue: GUARD_MS },
+        {
+          provide: RunCommands,
+          useFactory: (b: FakeRunStatusBackend) => ({
+            status: b.status,
+            controls: b.controls,
+            starting: b.starting,
+            stopping: b.stopping,
+            stopWhileStarting: b.stopWhileStarting,
+            draftSpeed: b.draftSpeed,
+            setDraftSpeed: (s: DraftSpeed | undefined) => b.draftSpeed.set(s),
+            launchDraft: computed(() => ({
+              file: 'sim.yaml',
+              intent: {},
+              pageBlocked: false,
+              otherSelection: b.otherSelection(),
+              onRunPage: true,
+            })),
+            start: () => {
+              b.starts += 1;
+            },
+            stop: () => {
+              b.stops += 1;
+            },
+          }),
+          deps: [FakeRunStatusBackend],
+        },
+        {
+          provide: SimulationTime,
+          useFactory: (b: FakeRunStatusBackend) => ({
+            target: computed(() => b.currentTarget()),
+            stepText: b.stepText,
+            simMs: computed(() => b.clock().sim_ms),
+            speed: computed(() => b.clock().speed),
+            actualSpeed: computed(() => b.clock().actual_speed),
+            paused: computed(() =>
+              isRunActive(b.session()) ? (b.session()!.launcherState?.paused ?? null) : null,
+            ),
+            paced: computed(() => b.clock().pacing === 'on-time'),
+            behind: signal(false),
+            lateness: signal(null),
+            controls: b.controls,
+            waiting: signal(false),
+            failure: signal(null),
+            answerTimeoutMs: 5000,
+            pause: () => Promise.resolve(),
+            resume: () => Promise.resolve(),
+            step: () => Promise.resolve(),
+            setSpeed: () => Promise.resolve(),
+          }),
+          deps: [FakeRunStatusBackend],
+        },
+        {
+          provide: ServerConnection,
+          useFactory: (b: FakeRunStatusBackend) => ({
+            connectionState: b.connectionState,
+            session: b.session,
+          }),
+          deps: [FakeRunStatusBackend],
+        },
+      ],
+    });
     fixture = TestBed.createComponent(Host);
     host = fixture.componentInstance;
     await settle();
@@ -228,7 +354,11 @@ describe('RunStatus', () => {
   it('keeps start and stop as two buttons in fixed places, and only one of them can be pressed', async () => {
     const [start, stop] = [startButton(), stopButton()];
     const order = () =>
-      [...(fixture.nativeElement as HTMLElement).querySelectorAll('.actions button')].slice(0, 2);
+      [
+        ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+          'app-control-bar [data-testid="start"], app-control-bar [data-testid="stop"]',
+        ),
+      ].slice(0, 2);
     expect(order()).toEqual([start, stop]);
     expect(start.textContent).toContain('開始');
     expect(start.getAttribute('aria-disabled')).not.toBe('true');
@@ -389,7 +519,7 @@ describe('RunStatus', () => {
     });
     await show(sessionViewFrom(summary({ time: time(), launcher_state: state(true) })));
     expect(query('outcome')?.textContent).toContain('一時停止中');
-    expect(query('speed')?.textContent).toContain('等速');
+    expect(query('header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
     expect(query('sim-time')?.textContent).toContain('0.000');
     expect(query('late')?.textContent?.trim()).toBe('');
     // 読み上げるのは、遅れが「ある」になったときの決まった文だけ（数は読み上げない）
@@ -439,11 +569,11 @@ describe('RunStatus', () => {
       ),
     );
     expect(query('late')?.textContent).toContain('実時間に遅れました');
-    expect(query('speed')?.textContent).toContain('最速');
+    expect(query('header-speed-max')?.getAttribute('aria-pressed')).toBe('true');
     // 時刻と速さは正面の口の `clock` のもの（時刻のカードと同じ値）
     host.clockGiven.set({ sim_ms: 1500, speed: 2, actual_speed: null, pacing: 'on-time' });
     await settle();
-    expect(query('speed')?.textContent).toContain('2 倍');
+    expect(query('header-speed-2')?.getAttribute('aria-pressed')).toBe('true');
     expect(query('sim-time')?.textContent).toContain('1.500');
   });
 
@@ -560,11 +690,11 @@ describe('RunStatus', () => {
       expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
     }
     // 前の実行の文の中では、英語の部分だけに lang="en"
-    host.otherFile.set(true);
+    host.otherSelection.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain(`前の実行: ${message}`);
     expect(query('outcome')?.querySelector('[lang="en"]')?.textContent).toBe(message);
-    host.otherFile.set(false);
+    host.otherSelection.set(false);
     await show(ended({ result: 'passed', end: 'completed', ok: true, message: 'm' }));
     expect(query('outcome')?.getAttribute('data-tone')).toBe('good');
     expect(query('outcome')?.textContent).toContain('✓成功');
@@ -672,7 +802,7 @@ describe('RunStatus', () => {
         }),
       ),
     );
-    host.otherFile.set(true);
+    host.otherSelection.set(true);
     await settle();
     expect(startButton().textContent).toContain('開始');
     expect(startButton().textContent).not.toContain('もう一度');

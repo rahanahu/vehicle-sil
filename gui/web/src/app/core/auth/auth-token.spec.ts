@@ -3,12 +3,16 @@ import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { authInterceptor } from './auth-interceptor';
-import { AuthToken } from './auth-token';
+import { AUTH_CHANNEL_NAME, AuthToken } from './auth-token';
 
 describe('AuthToken', () => {
   beforeEach(() => {
     sessionStorage.clear();
     history.replaceState(null, '', '/');
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
   });
 
   function create(): AuthToken {
@@ -33,6 +37,32 @@ describe('AuthToken', () => {
 
   it('has no token when the page was not opened from the server URL', () => {
     expect(create().token()).toBeNull();
+  });
+
+  it('replies to same-origin BroadcastChannel need-token requests with a valid nonce', async () => {
+    sessionStorage.setItem('vehicle-sil-gui-token', 'shared-secret');
+    const auth = create();
+    const peer = new BroadcastChannel(AUTH_CHANNEL_NAME);
+    try {
+      const reply = new Promise<unknown>((resolve) => {
+        peer.addEventListener('message', (event) => resolve(event.data), { once: true });
+      });
+      peer.postMessage({ type: 'need-token', nonce: 'n-123' });
+      expect(await reply).toEqual({ type: 'token', nonce: 'n-123', token: 'shared-secret' });
+
+      // Invalid nonces, array payloads, and rejected tokens do not receive a reply
+      const unexpected: unknown[] = [];
+      peer.addEventListener('message', (event) => unexpected.push(event.data));
+      peer.postMessage({ type: 'need-token', nonce: '' });
+      peer.postMessage({ type: 'need-token', nonce: 'x'.repeat(129) });
+      peer.postMessage(Object.assign([], { type: 'need-token', nonce: 'arr-nonce' }));
+      auth.markRejected();
+      peer.postMessage({ type: 'need-token', nonce: 'n-after-reject' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unexpected).toEqual([]);
+    } finally {
+      peer.close();
+    }
   });
 });
 

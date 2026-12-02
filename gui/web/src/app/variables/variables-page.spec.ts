@@ -238,7 +238,13 @@ describe('VariablesPage', () => {
         scenario: true,
         handed_over: true,
         scenario_over_at_ms: 500,
-        allowed: { write: ok, step: ok, resume: ok, pause: refusal('paused', 'paused') },
+        allowed: {
+          write: ok,
+          step: ok,
+          resume: ok,
+          speed: ok,
+          pause: refusal('paused', 'paused'),
+        },
         outside: [],
       },
     });
@@ -246,6 +252,8 @@ describe('VariablesPage', () => {
     TestBed.tick();
 
     expect(text('variables-notice')).toContain('500 ms で完了し、手動操作のため一時停止しています');
+    expect(text('variables-notice')).toContain('上部のバーからステップ送りや再開ができます');
+    expect(text('variables-notice')).toContain('目標速度が最速 (Max) のままです');
     expect(toggle.getAttribute('aria-disabled')).not.toBe('true');
     toggle.click();
     const write = http.expectOne('api/write');
@@ -256,10 +264,46 @@ describe('VariablesPage', () => {
     });
     write.flush({ run_id: '1', operation: 1 });
 
+    // Switching speed to 1x while still paused after handover clears the Max speed note
+    fake.last().send({
+      type: 'event',
+      stream_seq: 4,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq: 3,
+        t_ms: 500,
+        rev: 3,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 500,
+        holding: false,
+        speed: 1,
+        pacing: 'on-time',
+        stop: { requests: 0, by: null },
+        scenario: true,
+        handed_over: true,
+        scenario_over_at_ms: 500,
+        allowed: {
+          write: ok,
+          step: ok,
+          resume: ok,
+          speed: ok,
+          pause: refusal('paused', 'paused'),
+        },
+        outside: [],
+      },
+    });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    expect(text('variables-notice')).toContain('500 ms で完了し、手動操作のため一時停止しています');
+    expect(text('variables-notice')).toContain('上部のバーからステップ送りや再開ができます');
+    expect(text('variables-notice')).not.toContain('最速 (Max)');
+
     // Ended session never displays handover notice and blocks writes
     fake.last().send({
       type: 'variables',
-      stream_seq: 4,
+      stream_seq: 5,
       run_id: '1',
       variables: {
         state: 'ended',
@@ -297,6 +341,175 @@ describe('VariablesPage', () => {
     expect(text('variables-notice')).toContain('実行は終わりました');
     expect(text('variables-notice')).not.toContain('手動操作のため一時停止');
     expect(toggle.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('tells the user they can step or resume from the top bar when held before the first step or paused', async () => {
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send(
+      baseHello(
+        {
+          seq: 1,
+          rev: 1,
+          phase: 'running',
+          paused: true,
+          paused_at_ms: 0,
+          holding: true,
+          speed: 'max',
+          pacing: 'not-paced',
+          stop: { requests: 0, by: null },
+          scenario: false,
+          handed_over: false,
+          scenario_over_at_ms: null,
+          allowed: {
+            write: ok,
+            step: ok,
+            resume: ok,
+            speed: ok,
+            pause: refusal('paused', 'paused'),
+          },
+          outside: [],
+        },
+        { scenario: null, intent: { start_paused: true } },
+      ),
+    );
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+
+    expect(text('variables-notice')).toContain('最初のステップの前で止まっています');
+    expect(text('variables-notice')).toContain('上部のバーからステップ送りや再開ができます');
+    expect(text('variables-notice')).not.toContain('最速 (Max)');
+
+    // Regular pause after stepping (not holding, not handed over)
+    fake.last().send({
+      type: 'event',
+      stream_seq: 3,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq: 2,
+        t_ms: 100,
+        rev: 2,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 100,
+        holding: false,
+        speed: 'max',
+        pacing: 'not-paced',
+        stop: { requests: 0, by: null },
+        scenario: false,
+        handed_over: false,
+        scenario_over_at_ms: null,
+        allowed: {
+          write: ok,
+          step: ok,
+          resume: ok,
+          speed: ok,
+          pause: refusal('paused', 'paused'),
+        },
+        outside: [],
+      },
+    });
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    expect(text('variables-notice')).toContain('一時停止しています');
+    expect(text('variables-notice')).toContain('上部のバーからステップ送りや再開ができます');
+    expect(text('variables-notice')).not.toContain('最速 (Max)');
+  });
+
+  it('omits the handover Max-speed note when switching to 1x is disallowed', async () => {
+    http.expectOne('api/app').flush(app);
+    fake.last().open();
+    fake.last().send(
+      baseHello({
+        seq: 1,
+        rev: 1,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 500,
+        holding: false,
+        speed: 'max',
+        pacing: 'not-paced',
+        stop: { requests: 0, by: null },
+        scenario: true,
+        handed_over: true,
+        scenario_over_at_ms: 500,
+        allowed: {
+          write: ok,
+          step: ok,
+          resume: ok,
+          pause: refusal('paused', 'paused'),
+          speed: { ...ok, min: 2, max: 10 },
+        },
+        outside: [],
+      }),
+    );
+    fake.last().send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+    await advance(BATCH_MS);
+    TestBed.tick();
+    for (const req of http.match((r) => r.url.startsWith('api/dashboard'))) {
+      req.flush({
+        file: 'simulation.yaml',
+        path: 'simulation.dashboard.yaml',
+        found: false,
+        errors: [],
+        dashboard: null,
+      });
+    }
+    await advance(0);
+    TestBed.tick();
+
+    expect(text('variables-notice')).toContain('500 ms で完了し、手動操作のため一時停止しています');
+    expect(text('variables-notice')).not.toContain('最速 (Max)');
+
+    // Also omitted when speed changes are refused altogether
+    fake.last().send({
+      type: 'event',
+      stream_seq: 3,
+      run_id: '1',
+      event: {
+        event: 'state',
+        seq: 2,
+        t_ms: 500,
+        rev: 2,
+        phase: 'running',
+        paused: true,
+        paused_at_ms: 500,
+        holding: false,
+        speed: 'max',
+        pacing: 'not-paced',
+        stop: { requests: 0, by: null },
+        scenario: true,
+        handed_over: true,
+        scenario_over_at_ms: 500,
+        allowed: {
+          write: ok,
+          step: ok,
+          resume: ok,
+          pause: refusal('paused', 'paused'),
+          speed: refusal('outside-real-time', 'speed change refused'),
+        },
+        outside: [],
+      },
+    });
+    await advance(BATCH_MS);
+    TestBed.tick();
+
+    expect(text('variables-notice')).toContain('500 ms で完了し、手動操作のため一時停止しています');
+    expect(text('variables-notice')).not.toContain('最速 (Max)');
   });
 });
 

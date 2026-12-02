@@ -1,21 +1,30 @@
-import { ChangeDetectionStrategy, Component, computed, input, linkedSignal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  input,
+  linkedSignal,
+  signal,
+} from '@angular/core';
+import { MatButtonModule } from '@angular/material/button';
 import { MatSliderModule } from '@angular/material/slider';
-import { VariableRef, WriteBlock } from '@vehicle-sil/gui-client';
+import { VariableRef } from '@vehicle-sil/gui-client';
+import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
-
-type WriteBlockKey = WriteBlock | null;
 import { VariableFrame } from './variable-frame';
+import { parseNumber } from './variable-state';
 
 /**
  * スライダー: 範囲（min と max）が決まっている、書ける数。動かしている間は書かず、放したとき（キーボードでは
  * キーを押すたび）に書く。前の書き込みをサーバーが受け取る前に次を放したら、最後の値だけを送る。
- * 範囲のない変数と、値がまだない間（つまみを置く場所がない）は、操作させずに理由を出す。
+ * 範囲のない変数は操作させずに理由を出す。値がまだない間（t=0 など）はスライダーだけロックし、数値入力から
+ * 直接設定できるようにする（値が入るとスライダーもロック解除される）。
  * 設定（options）: `step`（刻み。正の数）。
  */
 @Component({
   selector: 'app-slider-widget',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatSliderModule, VariableFrame],
+  imports: [MatButtonModule, MatSliderModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
       <p class="value" data-testid="widget-value">
@@ -29,7 +38,7 @@ import { VariableFrame } from './variable-frame';
         [min]="min()"
         [max]="max()"
         [step]="step()"
-        [disabled]="variable.block() !== null"
+        [disabled]="sliderDisabled()"
         [displayWith]="valueText"
       >
         <input
@@ -38,7 +47,7 @@ import { VariableFrame } from './variable-frame';
           data-testid="widget-control"
           [value]="position()"
           [attr.aria-labelledby]="variable.id + '-name'"
-          [attr.aria-describedby]="variable.id + '-why'"
+          [attr.aria-describedby]="sliderDescribedBy()"
           (input)="dragging.set(thumb.valueAsNumber)"
           (change)="release(thumb.valueAsNumber)"
           (blur)="dragging.set(null)"
@@ -49,6 +58,47 @@ import { VariableFrame } from './variable-frame';
         <span>{{ variable.text(min()) }}</span>
         <span>{{ variable.text(max()) }}</span>
       </p>
+      @if (showSliderHint()) {
+        <p
+          class="slider-hint"
+          [id]="variable.id + '-slider-hint'"
+          data-testid="slider-hint"
+          i18n="@@sliderWaitingHint"
+        >
+          値が届くまでスライダーはロックされます。いまは数値入力から値を設定できます。
+        </p>
+      }
+      <!-- Enter は form の暗黙の送信で送る: 日本語入力の変換を確定する Enter では、ブラウザーは送らない -->
+      <form class="number-row" (submit)="sendNumber($event)">
+        <input
+          #numField
+          type="text"
+          inputmode="decimal"
+          class="num-input pw-mono"
+          data-testid="slider-number-input"
+          [attr.autocomplete]="'off'"
+          [attr.aria-label]="numberInputLabel"
+          [attr.placeholder]="numberInputLabel"
+          [value]="draft()"
+          [disabled]="variable.block() !== null"
+          [attr.aria-describedby]="variable.id + '-why'"
+          (input)="draft.set(numField.value)"
+        />
+        @if (unit()) {
+          <span class="num-unit" aria-hidden="true">{{ unit() }}</span>
+        }
+        <button
+          matButton="tonal"
+          type="submit"
+          class="num-submit"
+          data-testid="slider-number-submit"
+          [disabled]="variable.block() !== null"
+          [attr.aria-describedby]="variable.id + '-why'"
+          i18n="@@sliderNumberSubmit"
+        >
+          書く
+        </button>
+      </form>
     </app-variable-frame>
   `,
   styles: `
@@ -65,7 +115,9 @@ import { VariableFrame } from './variable-frame';
     }
 
     .unit,
-    .range {
+    .range,
+    .slider-hint,
+    .num-unit {
       color: var(--mat-sys-on-surface-variant);
     }
 
@@ -82,13 +134,59 @@ import { VariableFrame } from './variable-frame';
       justify-content: space-between;
       font: var(--mat-sys-body-small);
     }
+
+    .slider-hint {
+      margin: var(--app-space-1) 0 0;
+      font: var(--mat-sys-body-small);
+      overflow-wrap: anywhere;
+    }
+
+    .number-row {
+      margin-block-start: var(--app-space-2);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--app-space-2);
+      min-inline-size: 0;
+    }
+
+    .num-input {
+      flex: 1 1 6rem;
+      min-inline-size: 0;
+      inline-size: 6rem;
+      max-inline-size: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--mat-sys-outline);
+      border-radius: var(--mat-sys-corner-extra-small);
+      background: var(--mat-sys-surface);
+      color: var(--mat-sys-on-surface);
+      font-size: 0.875rem;
+      line-height: 1.25;
+      box-sizing: border-box;
+    }
+
+    .num-input:focus-visible {
+      outline: 2px solid var(--mat-sys-primary);
+      outline-offset: -1px;
+    }
+
+    .num-input:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .num-unit {
+      font: var(--mat-sys-body-small);
+      white-space: nowrap;
+    }
   `,
 })
 export class SliderWidget {
   readonly ref = input.required<VariableRef>();
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
-  protected readonly variable = bindVariable(this.ref, { needsRange: true, needsValue: true });
+  protected readonly variable = bindVariable(this.ref, { needsRange: true });
+  protected readonly numberInputLabel = $localize`書く値`;
 
   protected readonly min = computed(() => this.variable.info()?.min ?? 0);
   protected readonly max = computed(() => this.variable.info()?.max ?? 100);
@@ -102,18 +200,34 @@ export class SliderWidget {
     return (this.max() - this.min()) / 100;
   });
   protected readonly unit = computed(() => this.variable.info()?.unit ?? '');
+  protected readonly hasValue = computed(
+    () => this.variable.reading() !== undefined || this.variable.pending() !== null,
+  );
+  protected readonly sliderDisabled = computed(
+    () => this.variable.block() !== null || !this.hasValue(),
+  );
+  protected readonly showSliderHint = computed(
+    () => !this.hasValue() && this.variable.block() === null,
+  );
+  protected readonly sliderDescribedBy = computed(() =>
+    this.showSliderHint()
+      ? `${this.variable.id}-slider-hint ${this.variable.id}-why`
+      : `${this.variable.id}-why`,
+  );
+  /** 数値入力欄に入れている文字。 */
+  protected readonly draft = signal('');
 
   /**
-   * 動かしている途中の位置（放したら null）。書けなくなったら（実行が終わった、切れた、など）捨てる: 無効にした
-   * つまみには change が来ないことがあり、書いていない位置を値として出し続けないように。
+   * 動かしている途中の位置（放したら null）。スライダーを動かせなくなったら（実行が終わった、切れた、など）捨てる:
+   * 無効にしたつまみには change が来ないことがあり、書いていない位置を値として出し続けないように。
    */
-  protected readonly dragging = linkedSignal<WriteBlockKey, number | null>({
-    source: () => this.variable.block(),
+  protected readonly dragging = linkedSignal<boolean, number | null>({
+    source: () => this.sliderDisabled(),
     computation: () => null,
   });
-  /** 出す値: 動かしている途中の位置（書けるときだけ）、送っていて結果がまだの値、読んだ値の順。 */
+  /** 出す値: 動かしている途中の位置（スライダーを動かせるときだけ）、送っていて結果がまだの値、読んだ値の順。 */
   private readonly shown = computed(() => {
-    const dragging = this.variable.block() === null ? this.dragging() : null;
+    const dragging = !this.sliderDisabled() ? this.dragging() : null;
     return dragging ?? this.variable.pending() ?? this.variable.reading()?.value;
   });
   protected readonly position = computed(() => {
@@ -129,6 +243,21 @@ export class SliderWidget {
 
   protected release(value: number): void {
     this.dragging.set(null);
-    if (Number.isFinite(value)) this.variable.write(value);
+    if (!this.sliderDisabled() && this.hasValue() && Number.isFinite(value)) {
+      this.variable.write(value);
+    }
+  }
+
+  /** 数値入力欄の「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
+  protected sendNumber(event: Event): void {
+    event.preventDefault();
+    const info = this.variable.info();
+    if (!info || this.variable.block() !== null) return;
+    const parsed = parseNumber(info, this.draft());
+    if ('problem' in parsed) {
+      this.variable.reject(numberProblemText(parsed.problem, info));
+      return;
+    }
+    this.variable.write(parsed.value);
   }
 }

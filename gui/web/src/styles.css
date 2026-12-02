@@ -377,7 +377,8 @@ select:not([multiple]):not([size]) {
     background-color 120ms ease;
 }
 
-select:not([multiple]):not([size])::-ms-expand {
+select:not([multiple]):not([size])::-ms-expand,
+select:not([multiple]):not([size])::picker-icon {
   display: none;
 }
 

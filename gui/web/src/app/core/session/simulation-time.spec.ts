@@ -6,7 +6,7 @@ import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gu
 import { authInterceptor } from '../auth/auth-interceptor';
 import { SOCKET_FACTORY } from './gui-client';
 import { ServerInfo } from './server-info';
-import { ANSWER_TIMEOUT, SimulationTime } from './simulation-time';
+import { ANSWER_TIMEOUT, DEFAULT_STEP_MS, SimulationTime } from './simulation-time';
 
 /** 試験の中の、ランチャーの答えを待つ時間（本番より短く）。 */
 const ANSWER_MS = 1000;
@@ -123,5 +123,12 @@ describe('SimulationTime', () => {
       op: 'resume',
       problem: { code: 'not-paused', message: 'the simulation is not paused' },
     });
+  });
+
+  it('initializes stepText to DEFAULT_STEP_MS and persists updates on the root service', () => {
+    const time = TestBed.inject(SimulationTime);
+    expect(time.stepText()).toBe(String(DEFAULT_STEP_MS));
+    time.stepText.set('250');
+    expect(TestBed.inject(SimulationTime).stepText()).toBe('250');
   });
 });

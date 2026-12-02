@@ -71,23 +71,15 @@
     [currentTarget]="run.currentTarget"
     [status]="run.status()"
     [controls]="run.controls()"
-    [clock]="time.clock()"
     [ready]="run.ready()"
     [starting]="run.starting()"
     [stopping]="run.stopping()"
     [stopWhileStarting]="run.stopWhileStarting()"
     [elapsedMs]="run.elapsedMs()"
     [blockedBy]="blockedBy()"
-    [otherFile]="otherFile()"
-    (start)="start()"
-    (stop)="run.stop()"
     (forceStop)="run.forceStop($event)"
     (showDetails)="showDetails()"
-  >
-    @if (timeButtonsShown()) {
-      <app-time-buttons runStatusActions />
-    }
-  </app-run-status>
+  />
   @if (showCanChip()) {
     <div class="can-chip-bar" data-testid="run-can-chip">
       <span class="can-chip-badge" data-testid="run-can-count">
@@ -143,15 +135,24 @@
             <mat-card-title><h2 id="run-scenario" tabindex="-1" i18n>シナリオ</h2></mat-card-title>
           </mat-card-header>
           <mat-card-content>
+            @if (otherSelection()) {
+              <p class="stale-banner" role="status" data-testid="stale-scenario-result">
+                <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
+                <code lang="en">{{ sessionTargetText() }}</code>
+              </p>
+            }
             <app-scenario-panel
               [scenario]="scenario"
+              [variant]="sessionVariant()"
               [timelineUrl]="url"
               [initialCursor]="initialTimelineCursor()"
               [running]="runActive(session) && !session.result"
               [paused]="status.run === 'paused'"
               [crashed]="status.run === 'crashed'"
               [rerunAllowed]="!running() ? rerunAllowed() : null"
+              [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
               (rerun)="rerunSession()"
+              (rerunWithTail)="rerunSessionWithTail($event)"
             />
           </mat-card-content>
         </mat-card>
@@ -187,11 +188,24 @@
     1 列のときは、実行した後は「結果、状態、ログ」を「構成ファイルと照合」より先に並べる（CSS の order）。
     別のファイルを選んだら、選ぶ、照合を先に戻す。
   -->
-  <div class="columns" [class.after-run]="session() !== null && !otherFile()">
+  <div class="columns" [class.after-run]="session() !== null && !otherSelection()">
     <div class="column setup">
       <mat-card appearance="outlined" data-testid="config-card">
-        <mat-card-header>
+        <mat-card-header class="config-card-header">
           <mat-card-title><h2 i18n>構成ファイル</h2></mat-card-title>
+          @if (!running()) {
+            <button
+              matButton
+              type="button"
+              class="refresh-lists-btn"
+              data-testid="refresh-lists"
+              [disabled]="configs.isLoading() || scenarios.isLoading()"
+              (click)="refreshLists()"
+              i18n
+            >
+              一覧を更新
+            </button>
+          }
         </mat-card-header>
         <mat-card-content>
           @if (running()) {
@@ -204,13 +218,20 @@
                 (valueChange)="selectFile($event)"
                 data-testid="config-select"
               >
-                @for (config of configs.value().files; track config.path) {
-                  <mat-option [value]="config.path">{{ config.path }}</mat-option>
+                @for (path of configOptions(); track path) {
+                  <mat-option [value]="path">{{ path }}</mat-option>
                 }
               </mat-select>
             </mat-form-field>
-            @if (configs.value().files.length === 0) {
-              <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
+            @if (simulationConfigs().length === 0) {
+              @if (configs.value().files.length === 0) {
+                <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
+              } @else {
+                <p class="hint" data-testid="no-simulation-configs" i18n>
+                  シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
+                  .yml）が見つかりません。
+                </p>
+              }
             }
             @if (configs.value().truncated) {
               <p class="hint" data-testid="configs-truncated" i18n>
@@ -329,8 +350,10 @@
             </mat-form-field>
             @if (scenarios.value().scenarios.length === 0) {
               <p class="hint" data-testid="no-scenarios" i18n>
-                シナリオはありません。構成ファイルの隣の
-                <code>{{ scenarios.value().directory }}</code> に .yaml を置くと選べます。
+                シナリオはありません。<code>{{ scenarios.value().directory }}</code
+                >（既定では構成ファイルの隣の <code>scenarios/</code>、または
+                <code>vehicle-sil.yaml</code> の <code>paths.scenarios</code>）に .yaml
+                を置いて一覧を更新すると選べます。
               </p>
             } @else if (chosenScenario() !== null) {
               @if (caseOptions().length > 0) {
@@ -401,14 +424,6 @@
             つなぐ先が出る。照合は選んだファイルの最後のもの（走行中も替わらない）
           -->
           <app-outside-choice [check]="selectedCheck()" [file]="selected()" [hidden]="running()" />
-          <app-speed-picker
-            class="speed"
-            [min]="speedRange().speed_min"
-            [max]="speedRange().speed_max"
-            [locked]="running()"
-            [(speed)]="speed"
-            [(invalid)]="speedInvalid"
-          />
           <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
             <mat-label i18n>停止時刻（仮想時間 ms、任意）</mat-label>
             <input
@@ -572,6 +587,12 @@
               <mat-card-subtitle data-testid="result-file">{{ session.file }}</mat-card-subtitle>
             </mat-card-header>
             <mat-card-content>
+              @if (otherSelection()) {
+                <p class="stale-banner" role="status" data-testid="stale-run-result">
+                  <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
+                  <code lang="en">{{ sessionTargetText() }}</code>
+                </p>
+              }
               @if (launcherFinishing(session)) {
                 <p class="hint" data-testid="finishing" i18n>
                   結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。
@@ -580,6 +601,7 @@
               <app-result-panel
                 [result]="session.result"
                 [outcome]="status.result"
+                [variant]="sessionVariant()"
                 [rerunAllowed]="!running() && session.scenario ? rerunAllowed() : null"
                 (rerun)="rerunSession()"
               />
@@ -599,6 +621,12 @@
               <mat-card-subtitle>{{ session.file }}</mat-card-subtitle>
             </mat-card-header>
             <mat-card-content>
+              @if (otherSelection()) {
+                <p class="stale-banner" role="status" data-testid="stale-run-result">
+                  <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
+                  <code lang="en">{{ sessionTargetText() }}</code>
+                </p>
+              }
               <p class="crash-outcome" data-testid="crash">
                 <span class="mark" aria-hidden="true">✕</span>
                 @if (session.launcher.exitCode !== null) {
@@ -645,15 +673,26 @@
                 >
               </mat-card-header>
               <mat-card-content>
+                @if (otherSelection()) {
+                  <p class="stale-banner" role="status" data-testid="stale-scenario-result">
+                    <ng-container i18n
+                      >前の実行の結果です（現在の選択とは異なります）:</ng-container
+                    >
+                    <code lang="en">{{ sessionTargetText() }}</code>
+                  </p>
+                }
                 <app-scenario-panel
                   [scenario]="scenario"
+                  [variant]="sessionVariant()"
                   [timelineUrl]="session.timelineUrl"
                   [initialCursor]="initialTimelineCursor()"
                   [running]="runActive(session) && !session.result"
                   [paused]="status.run === 'paused'"
                   [crashed]="status.run === 'crashed'"
                   [rerunAllowed]="!running() ? rerunAllowed() : null"
+                  [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
                   (rerun)="rerunSession()"
+                  (rerunWithTail)="rerunSessionWithTail($event)"
                 />
               </mat-card-content>
             </mat-card>

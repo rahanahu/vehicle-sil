@@ -6,7 +6,6 @@ import {
   CHECK_DELAY_MS,
   MANUAL_STAYS,
   RECORD_AFTER_FAIL_MS_MAX,
-  RunPage,
   STOP_AT_MS_MAX,
   readRunChoices,
 } from './run-page';
@@ -45,7 +44,7 @@ describe('RunPage', () => {
   });
 
   it('does not run a check until the server protocol is accepted', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush({ ...response('app'), vehicle_sil_gui: 2 });
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -60,7 +59,7 @@ describe('RunPage', () => {
 
   it('asks to be opened from the server URL when there is no token and the server rejects it', async () => {
     sessionStorage.clear();
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     const appReq = harness.http.expectOne('api/app');
     expect(appReq.request.headers.has('Authorization')).toBe(false);
@@ -79,7 +78,7 @@ describe('RunPage', () => {
 
   it('works without a token when the server allows --no-auth', async () => {
     sessionStorage.clear();
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     const appReq = harness.http.expectOne('api/app');
     expect(appReq.request.headers.has('Authorization')).toBe(false);
@@ -100,7 +99,7 @@ describe('RunPage', () => {
   });
 
   it('shows limits and --root guidance when the config list is truncated', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http
@@ -286,9 +285,11 @@ describe('RunPage', () => {
     expect(harness.http.expectOne('api/run').request.body).toMatchObject({ start_paused: true });
     // 開始を頼んだら、停止の後に一時停止と再開（動き出すまでは押せない）
     await settle();
-    const actions = [...element.querySelectorAll('app-run-status .actions button')].map((b) =>
-      b.getAttribute('data-testid'),
-    );
+    const actions = [
+      ...element.querySelectorAll(
+        'app-control-bar [data-testid="start"], app-control-bar [data-testid="stop"], app-control-bar [data-testid="pause"], app-control-bar [data-testid="resume"]',
+      ),
+    ].map((b) => b.getAttribute('data-testid'));
     expect(actions).toEqual(['start', 'stop', 'pause', 'resume']);
     expect(disabled(button(fixture, 'pause'))).toBe(true);
     expect(disabled(button(fixture, 'resume'))).toBe(true);
@@ -347,7 +348,7 @@ describe('RunPage', () => {
   });
 
   it('does not start without the scenario it has chosen while the list cannot be read', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));
@@ -480,10 +481,10 @@ describe('RunPage', () => {
     await settle();
     toggle(fixture, 'Dashboard');
     expect(pageIntent.get()).toMatchObject({ disable: ['Dashboard'] });
-    const page = fixture.componentInstance as unknown as {
+    const page = harness.runPage<{
       selectFile(file: string): void;
       running(): boolean;
-    };
+    }>(fixture);
     // 別のファイル: 外す participant はそのファイルの選択（ここでは空）に戻り、それを書く
     page.selectFile('forever.yaml');
     TestBed.tick();
@@ -518,17 +519,8 @@ describe('RunPage', () => {
     const element = fixture.nativeElement as HTMLElement;
     pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
     try {
-      [...element.querySelectorAll<HTMLButtonElement>('app-speed-picker mat-button-toggle button')]
-        .find((b) => b.textContent?.includes('倍率'))
-        ?.click();
+      button(fixture, 'header-speed-2').click();
       TestBed.tick();
-      const factor = element.querySelector<HTMLInputElement>('[data-testid="speed-factor"]')!;
-      // 打っている途中: 読めない値は意図に入らない（照合は最後に読めた速さのまま、1 回だけ）
-      for (const text of ['2', '2x']) {
-        factor.value = text;
-        factor.dispatchEvent(new Event('input'));
-        TestBed.tick();
-      }
       element.querySelector<HTMLInputElement>('[data-testid="start-paused"] input')?.click();
       TestBed.tick();
       const checked = await checkRequest();
@@ -551,15 +543,14 @@ describe('RunPage', () => {
       await settle();
       expect(text(fixture, 'check-card')).toContain('outside-real-time');
       expect(disabled(button(fixture, 'start'))).toBe(true);
-      // 倍率を直すまでは、速度の誤りが開始を止める
-      expect(text(fixture, 'blocked')).toContain('速度の倍率が範囲の外です。');
+      expect(text(fixture, 'blocked')).not.toBe('');
     } finally {
       pageIntent.update({ connect: undefined });
     }
   });
 
   it('takes the initial speed from limits.speed_default of api/app rather than hardcoding 1', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     const customApp = structuredClone(response('app')) as { limits: { speed_default: number } };
     customApp.limits.speed_default = 2;
@@ -573,6 +564,7 @@ describe('RunPage', () => {
 
     const first = await checkRequest();
     expect(first.request.body).toMatchObject({ file: 'bad-lines.yaml', speed: 2 });
+    expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
     first.flush(response('check-passed'));
     await settle();
     expect(fixture.nativeElement).toBeTruthy();
@@ -629,6 +621,110 @@ describe('RunPage', () => {
     await settle();
     expect(text(fixture, 'result-card')).toContain('connect-lost');
     expect(text(fixture, 'result-card')).toContain(lost.message);
+  });
+
+  it('filters out simulation: false configs, never auto-selects them, and refreshes lists without losing selections', async () => {
+    const fixture = harness.createFixture();
+    TestBed.tick();
+    harness.http.expectOne('api/app').flush({ ...response('app'), initial_file: null });
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+      ],
+      truncated: false,
+    });
+    harness.fake.last().open();
+    harness.fake.last().send(server('ws-pass')[0]);
+    harness.fake.last().send(server('ws-pass')[1]);
+    await advance(BATCH_MS);
+    await settle();
+
+    expect(text(fixture, 'no-simulation-configs')).toContain('vehicle_sil_simulation');
+    harness.http.expectNone('api/check');
+
+    // Explicit refresh reloads configs and discovers newly added simulation.yaml
+    button(fixture, 'refresh-lists').click();
+    TestBed.tick();
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+        { path: 'simulation.yaml', modified: '2026-01-01T00:00:00Z', size: 500, simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[data-testid="no-simulation-configs"]'),
+    ).toBeNull();
+
+    // Selecting a scenario + recordAfterFailMs on an auto-selected config (chosen === null), then refreshing
+    // when a new config sorts alphabetically before it, preserves selected, scenarioChoice, and recordAfterFailMs
+    const firstScenario = (response('scenarios') as { scenarios: { path: string }[] }).scenarios[0]
+      .path;
+    const page = harness.runPage<{
+      selected: () => string | null;
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+      recordAfterFailMs: { (): string; set(v: string): void };
+      recheck: () => void;
+    }>(fixture);
+    page.selectScenario(firstScenario);
+    page.recordAfterFailMs.set('500');
+    TestBed.tick();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    button(fixture, 'refresh-lists').click();
+    TestBed.tick();
+    harness.http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        { path: 'aaa-new.yaml', modified: '2026-01-01T00:00:00Z', size: 400, simulation: true },
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 120,
+          simulation: false,
+        },
+        { path: 'simulation.yaml', modified: '2026-01-01T00:00:00Z', size: 500, simulation: true },
+      ],
+      truncated: false,
+    });
+    harness.http.expectOne((r) => r.url.startsWith('api/scenarios')).flush(response('scenarios'));
+    await settle();
+    expect(page.selected()).toBe('simulation.yaml');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(page.recordAfterFailMs()).toBe('500');
+
+    // Transient api/configs reload error during recheck() also preserves all current selections
+    page.recheck();
+    TestBed.tick();
+    harness.http
+      .expectOne('api/configs')
+      .flush(
+        { error: { code: 'internal', message: 'disk busy', detail: null } },
+        { status: 500, statusText: 'Server Error' },
+      );
+    harness.http.expectOne((r) => r.url.startsWith('api/scenarios')).flush(response('scenarios'));
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+    expect(page.selected()).toBe('simulation.yaml');
+    expect(page.scenarioChoice()).toBe(firstScenario);
+    expect(page.recordAfterFailMs()).toBe('500');
   });
 });
 

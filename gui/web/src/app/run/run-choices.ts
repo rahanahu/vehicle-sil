@@ -1,9 +1,11 @@
 import {
   AfterScenario,
+  ConfigFile,
   Intent,
   ScenarioParamValue,
   SessionView,
   Speed,
+  formatParamValue,
   isParamRecord,
 } from '@vehicle-sil/gui-client';
 
@@ -110,6 +112,27 @@ export function carriedStopFor(
     : null;
 }
 
+/** `simulation: true` の構成ファイルパス一覧を返す。 */
+export function simulationConfigPaths(files: readonly ConfigFile[]): string[] {
+  return files.filter((c) => c.simulation).map((c) => c.path);
+}
+
+/**
+ * 構成ファイル選択欄に出す候補一覧（`simulation: true` のもの）。
+ * 既に選択中のパス（`session.file`、`initial_file`、持ち越しなど）が一覧にない場合だけ末尾に補い、
+ * `<mat-select>` が空欄にならないようにする。
+ */
+export function selectableConfigPaths(
+  files: readonly ConfigFile[],
+  activePath: string | null,
+): string[] {
+  const paths = simulationConfigPaths(files);
+  if (activePath !== null && activePath !== '' && !paths.includes(activePath)) {
+    paths.push(activePath);
+  }
+  return paths;
+}
+
 /** 最初に選んでおくファイル: いまのセッションのもの、起動のときに渡されたもの、一覧の最初、の順。 */
 export function resolvePreferredFile(
   listed: readonly string[],
@@ -118,6 +141,74 @@ export function resolvePreferredFile(
 ): string | null {
   if (sessionFile !== null && listed.includes(sessionFile)) return sessionFile;
   return initialFile ?? listed[0] ?? null;
+}
+
+export type RunTargetField = 'file' | 'variant' | 'scenario' | 'case' | 'params';
+
+export interface RunTargetSelection {
+  file: string | null;
+  variant: string | null;
+  scenario: string | null;
+  case: string | null;
+  params: Readonly<Record<string, ScenarioParamValue>>;
+}
+
+function sameParamOverrides(
+  a: Readonly<Record<string, ScenarioParamValue>> | undefined,
+  b: Readonly<Record<string, ScenarioParamValue>> | undefined,
+): boolean {
+  const keysA = a ? Object.keys(a) : [];
+  const keysB = b ? Object.keys(b) : [];
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a![k] === b![k]);
+}
+
+/**
+ * 現在の選択とセッションが実行した対象（ファイル・バリアント・シナリオ・ケース・パラメータ）を比べ、
+ * 異なる項目の配列を返す（一致していれば空配列）。
+ */
+export function diffRunTarget(current: RunTargetSelection, session: SessionView): RunTargetField[] {
+  const diffs: RunTargetField[] = [];
+  if (current.file !== session.file) {
+    diffs.push('file');
+  }
+  const sessionVariant = session.intent?.variant ?? session.check?.variant ?? null;
+  if ((current.variant ?? null) !== sessionVariant) {
+    diffs.push('variant');
+  }
+  const sessionScenario = session.intent?.scenario ?? session.scenario?.file ?? null;
+  const currentScenario = current.scenario ?? null;
+  if (currentScenario !== sessionScenario) {
+    diffs.push('scenario');
+  } else if (currentScenario !== null) {
+    const sessionCase = session.intent?.case ?? session.scenario?.case ?? null;
+    if ((current.case ?? null) !== sessionCase) {
+      diffs.push('case');
+    }
+    if (!sameParamOverrides(current.params, session.intent?.params)) {
+      diffs.push('params');
+    }
+  }
+  return diffs;
+}
+
+/** セッションが実際に実行した対象を短い 1 行の識別文字列にまとめる（古い結果のバナー用）。 */
+export function formatRunTargetSummary(session: SessionView): string {
+  const variant = session.intent?.variant ?? session.check?.variant ?? null;
+  const scenario = session.intent?.scenario ?? session.scenario?.file ?? null;
+  const scenarioCase = session.intent?.case ?? session.scenario?.case ?? null;
+  const params = session.intent?.params;
+  const head = variant ? `${session.file} (variant: ${variant})` : session.file;
+  if (!scenario) return head;
+  const scenarioPart = scenarioCase ? `${scenario} [${scenarioCase}]` : scenario;
+  const paramEntries = params
+    ? Object.keys(params)
+        .sort()
+        .map((k) => `${k}=${formatParamValue(params[k]!)}`)
+    : [];
+  const tail =
+    paramEntries.length > 0 ? `${scenarioPart} (${paramEntries.join(', ')})` : scenarioPart;
+  return `${head} / ${tail}`;
 }
 
 function sessionScenarioFile(session: SessionView | null, file: string | null): string | null {
@@ -295,26 +386,17 @@ export function resolveParamOverridesSource(
 export function resolveRecordAfterFailSource(
   file: string | null,
   session: SessionView | null,
-  scenario: string | null,
   carried: RunChoices | null,
-): { file: string | null; id: string | null; scenario: string | null; value: string } {
+): { file: string | null; id: string | null; value: string } {
   const id = session?.id ?? null;
   const activeCarried = carriedFor(carried, id);
-  const sessionScenario = sessionScenarioFile(session, file);
   const sessionTail =
-    scenario !== null && scenario === sessionScenario
-      ? session?.intent?.record_after_fail_ms
-      : undefined;
+    session && session.file === file ? session.intent?.record_after_fail_ms : undefined;
   return {
     file,
     id,
-    scenario,
     value:
-      scenario !== null &&
-      activeCarried &&
-      activeCarried.file === file &&
-      activeCarried.scenario === scenario &&
-      activeCarried.recordAfterFailMs !== undefined
+      activeCarried && activeCarried.file === file && activeCarried.recordAfterFailMs !== undefined
         ? activeCarried.recordAfterFailMs
         : sessionTail !== undefined
           ? String(sessionTail)

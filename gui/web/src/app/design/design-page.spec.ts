@@ -425,4 +425,51 @@ describe('DesignPage', () => {
     http.expectOne((r) => r.url.startsWith('api/config?')).flush(response('config'));
     await settle();
   });
+
+  it('filters out simulation: false YAMLs and shows a hint without auto-selecting when none are simulation configs', async () => {
+    const fixture = TestBed.createComponent(DesignPage);
+    TestBed.tick();
+    http.expectOne('api/app').flush({ ...response('app'), initial_file: null });
+    http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'vehicle-sil.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 100,
+          simulation: false,
+        },
+        { path: 'notes.yaml', modified: '2026-01-01T00:00:00Z', size: 80, simulation: false },
+      ],
+      truncated: false,
+    });
+    await settle();
+    expect(text(fixture, 'no-simulation-configs')).toContain('vehicle_sil_simulation');
+    http.expectNone((r) => r.url.startsWith('api/config?'));
+  });
+
+  it('selects the first simulation: true config and skips simulation: false entries', async () => {
+    const fixture = TestBed.createComponent(DesignPage);
+    TestBed.tick();
+    http.expectOne('api/app').flush({ ...response('app'), initial_file: null });
+    http.expectOne('api/configs').flush({
+      root: '/path/to/root',
+      files: [
+        {
+          path: 'aaa-non-sim.yaml',
+          modified: '2026-01-01T00:00:00Z',
+          size: 100,
+          simulation: false,
+        },
+        { path: 'simulation.yaml', modified: '2026-01-01T00:00:00Z', size: 500, simulation: true },
+      ],
+      truncated: false,
+    });
+    await settle();
+    const req = http.expectOne((r) => r.url.startsWith('api/config?'));
+    expect(req.request.url).toContain('file=simulation.yaml');
+    req.flush(response('config'));
+    await settle();
+    expect(element(fixture).querySelector('[data-testid="no-simulation-configs"]')).toBeNull();
+  });
 });

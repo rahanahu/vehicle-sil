@@ -185,7 +185,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await expect(page.getByTestId('check-scenario')).toContainText('recorded_real.yaml');
     await page.getByTestId('after-scenario-stop').click();
     await page.getByTestId('stop-at-ms').fill('');
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const replayId = await start(page);
     await expect(result(page, replayId)).toContainText('成功', { timeout: RUN_TIMEOUT });
     const replaySession = (await (
@@ -208,7 +208,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await page.getByTestId('after-scenario-pause').click();
     await expect(page.getByTestId('stop-at-ms')).toBeDisabled();
     await expect(page.getByTestId('stop-at-ms')).toHaveValue('');
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const handoverReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
     );
@@ -262,7 +262,7 @@ test('real recording captures finalized end_ms, replays normally to that end tim
     await page.getByRole('combobox', { name: 'シナリオ' }).click();
     await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
     await page.getByTestId('after-scenario-pause').click();
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const failId = await start(page);
     await expect(result(page, failId)).toContainText('失敗', { timeout: RUN_TIMEOUT });
     await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
@@ -421,7 +421,7 @@ test('real multi-case scenario: variant/case selection, typed parameter override
     await expect(page.getByTestId('check-outcome')).toContainText('通った', {
       timeout: RUN_TIMEOUT,
     });
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
 
     // 4. Start run and verify typed params payload
     const firstReqPromise = page.waitForRequest(
@@ -619,7 +619,7 @@ test('real extra recorded signal: select unused ECU signal in Run setup, run sce
       timeout: RUN_TIMEOUT,
     });
 
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
     );
@@ -769,7 +769,7 @@ test('representative failing run: extra non-judgment signal plus post-failure ta
       timeout: RUN_TIMEOUT,
     });
 
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
     );
@@ -947,7 +947,7 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
 
     // Start paused at virtual time 0, write throttle changes, step to 600 ms, then stop cleanly
     await page.getByTestId('start-paused').getByRole('checkbox').check();
-    await page.getByTestId('config-card').getByRole('radio', { name: '最速', exact: true }).click();
+    await page.getByTestId('header-speed-max').click();
     const runReqPromise = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
     );

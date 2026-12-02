@@ -30,6 +30,7 @@ import { ServerInfo } from '../core/session/server-info';
 import { checkOutcomeLabel, checkStatusLabel } from '../widgets/check-labels';
 import { controlLine } from '../widgets/control-labels';
 import { FindingsList } from '../widgets/findings-list';
+import { selectableConfigPaths, simulationConfigPaths } from '../run/run-choices';
 import {
   ChannelView,
   DesignerModel,
@@ -112,12 +113,18 @@ export class DesignPage {
     loader: () => this.info.configs(),
   });
 
+  protected readonly simulationConfigs = computed(() =>
+    this.configs.hasValue() ? simulationConfigPaths(this.configs.value().files) : [],
+  );
   private readonly chosen = signal<string | null>(null);
   /** 選んでいる構成ファイル: 選んだもの、起動のときに渡されたもの、一覧の最初、の順。 */
   protected readonly file = computed(() => {
-    const listed = this.configs.hasValue() ? this.configs.value().files.map((c) => c.path) : [];
+    const listed = this.simulationConfigs();
     return this.chosen() ?? this.info.initialFile() ?? listed[0] ?? null;
   });
+  protected readonly configOptions = computed(() =>
+    this.configs.hasValue() ? selectableConfigPaths(this.configs.value().files, this.file()) : [],
+  );
 
   private readonly reloads = signal(0);
   /** 保存してあるファイルの文。 */

@@ -94,7 +94,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/session` | `{instance, session, allowed, runtime}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」） | `session-*.json` |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
-| `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios` のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
+| `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
 | `GET api/recording` | いまの（最後の）実行の、反映された書き込みをシナリオの YAML にしたもの: `{recording}`（実行がなければ `null`） | `recording.json` |
 | `GET api/timeline/<run_id>` | 時間の軸を記録した実行のファイル。ランチャーが書いたそのまま（オブジェクトで包まない） | — |
 
@@ -740,7 +740,7 @@ WebSocket 接続は認証後にオプトインできます:
 
 ### シナリオの一覧（`api/scenarios`）
 
-`GET api/scenarios?file=<configuration file>` は、設定ファイルの隣のディレクトリ `scenarios` の `.yaml` と `.yml` を返します（名前の順。200 個まで）。`file` は `api/check` と同じ検査を通ります。
+`GET api/scenarios?file=<configuration file>` は、既定では設定ファイルの隣のディレクトリ `scenarios` 直下の `.yaml` と `.yml` を返し、`--root` の `vehicle-sil.yaml`（`vehicle_sil_project: 1`）に `paths.scenarios` がある場合はそのルート相対ディレクトリ群直下の `.yaml` と `.yml` を返します（ディレクトリごとに名前の順。合計 200 個まで）。`file` は `api/check` と同じ検査を通ります。
 
 | フィールド | 内容 |
 |---|---|
@@ -804,7 +804,7 @@ WebSocket 接続は認証後にオプトインできます:
 - 実行が終わったら、ランチャーがファイルを全部書けていれば、サーバーはファイルを残します。ファイルが空でなく、結果に指摘 `timeline-write` がないことです。このとき、要約のトップレベルの `timeline_url` が `api/timeline/<run_id>` になります（それまでや時間の軸のない実行では `null`）。
 - `GET api/timeline/<run_id>` は、ファイルを `application/json` で、`Content-Disposition: inline; filename="<シナリオ名または構成ファイル名>.timeline.json"` を付けて返します。ほかの `api/` と同じく、トークンが要ります。残したファイルのない実行（`record`・`record_events`・`record_can` のいずれもない手動実行、まだ動いている、ファイルを全部書けなかった、サーバーが出していない id、消えたファイル）は 404 `no-timeline` です。
 - サーバーは、ファイルを書いた直近 `--keep-runs` 件（既定 4 件）の実行のファイルを残します。上限を超えると終了直後の run 以外から過去の成功 run を失敗 run より先に削除し、サーバー停止時に全部を消します。
-- ファイルを図にするページは、トークンなしで `timeline/` に配ります（`timeline/`、`timeline/timeline.html`、`timeline/page.js`、`timeline/vehicle-sil-timeline.js`。最後のものは要素 `<vehicle-sil-timeline>` で、サーバーの画面も読めます）。`Host` の確かめとヘッダーは、画面のファイルと同じです。ページは、画面と同じ所からトークンを読み（URL の `#token=`、なければタブの sessionStorage の、`takeToken` と同じ鍵）、`Authorization: Bearer` で送ります。開くときは `timeline/?src=/api/timeline/<run_id>` です。
+- ファイルを図にするページは、トークンなしで `timeline/` に配ります（`timeline/`、`timeline/timeline.html`、`timeline/page.js`、`timeline/vehicle-sil-timeline.js`。最後のものは要素 `<vehicle-sil-timeline>` で、サーバーの画面も読めます）。`Host` の確かめとヘッダーは、画面のファイルと同じです。ページは、画面と同じ所からトークンを読み（URL の `#token=`、なければタブの sessionStorage の `takeToken` と同じ鍵、それもなければ開いている同じ origin の GUI タブからの `BroadcastChannel` 引き継ぎ）、`Authorization: Bearer` で送ります。開くときは `timeline/?src=/api/timeline/<run_id>` です。
 
 ## 操作の記録（`api/recording`）
 
@@ -824,7 +824,7 @@ GUI サーバーは、実行ごとに、自分を通した書き込み（`api/wr
 
 - 入れなかった理由は YAML の先頭のコメントに書きます。理由は、上限の 2000 個を超えた、participant の名前に `.` がある、のどちらかです。シナリオでは最初の `.` までが participant の名前なので、`.` を含む名前の participant は指定できません。
 - `end_ms` が `null` のとき（実行中、または確定した `result.timing.sim_ms` がないとき）は、YAML から `end_ms` を省き、先頭のコメントに最後の手順（`<last> ms`）で終了することを記します。実行終了後に確定すると、トップレベルに `end_ms: <end_ms>` が入り、ダミーの書き込みや常に成功する `expect` 手順なしで記録元の終了仮想時刻まで再生されます。
-- YAML は `vehicle_sil_scenario: 1`、`name`、任意の `end_ms`、`steps` で、手順は `at_ms`（反映したステップの仮想時間）と `set` だけです。同じ時刻に反映された値は 1 つの `set` にまとめ、同じ変数の 2 つ目はその時刻の最後の値にします。
+- YAML は `vehicle_sil_scenario: 1`、`name`、任意の `end_ms`、`steps` で、最初の手順は `at_ms`（反映したステップの仮想時間）、2 番目以降の手順は前の手順からの相対時間 `after_ms`（手順の間に `expect` や `wait_until` を差し込んでも `scenario-time` にならない）、各手順の中身は `set` だけです。先頭コメントには `expect`（`within_ms`）と `wait_until`（`timeout_ms`）のコメントアウト例も含まれます。同じ時刻に反映された値は 1 つの `set` にまとめ、同じ変数の 2 つ目はその時刻の最後の値にします。
 - 変数は `<participant>.<variable name>`、列挙は項目の名前（いつも引用符つき。名前が 1 つに決まらなければ値）です。
 
 YAML の書き方は次のとおりです。

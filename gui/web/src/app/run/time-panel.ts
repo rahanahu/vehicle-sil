@@ -10,7 +10,6 @@ import { controlLine, reasonLine } from '../widgets/control-labels';
 import { failureLine, latenessText, speedLabel } from './labels';
 import { SpeedPicker } from './speed-picker';
 
-/** ステップ送りの量の最初の値（ミリ秒）。 */
 export { DEFAULT_STEP_MS };
 
 /**
@@ -288,8 +287,8 @@ export class TimePanel {
     return late ? latenessText(late) : null;
   });
 
-  /** ステップ送りの量の欄の文字（打っている途中もそのまま持つ）。 */
-  protected readonly stepText = signal(String(DEFAULT_STEP_MS));
+  /** ステップ送りの量の欄の文字（SimulationTime と共有し、画面を移っても保つ）。 */
+  protected readonly stepText = this.time.stepText;
   private readonly stepMs = computed(() => {
     const text = numberText(this.stepText());
     const ms = Number(text);

@@ -52,15 +52,32 @@ app-run-status {
   margin-block-end: var(--app-space-3);
 }
 
-.manual-timeline-header {
+.manual-timeline-header,
+.config-card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--app-space-2);
 }
 
-.manual-timeline-header .timeline-link {
+.manual-timeline-header .timeline-link,
+.config-card-header .refresh-lists-btn {
   white-space: nowrap;
+}
+
+.stale-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--app-space-1);
+  margin: 0 0 var(--app-space-2);
+  padding: var(--app-space-1) var(--app-space-2);
+  border-inline-start: 3px solid var(--mat-sys-tertiary, var(--mat-sys-outline));
+  border-radius: var(--mat-sys-corner-small);
+  background: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-small);
+  overflow-wrap: anywhere;
 }
 
 /*

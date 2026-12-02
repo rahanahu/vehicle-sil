@@ -1,6 +1,7 @@
 import {
   CUSTOM_ELEMENTS_SCHEMA,
   Component,
+  DestroyRef,
   ElementRef,
   computed,
   effect,
@@ -39,368 +40,427 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   host: {
     '(keydown)': 'onHostKeydown($event)',
+    '(document:keydown.escape)': 'onDocumentEscape($event)',
+    '(document:keyup.escape)': 'onDocumentEscapeUp()',
   },
   template: `
-    <div class="controls-row">
-      <button
-        mat-stroked-button
-        type="button"
-        class="compact-btn"
-        data-testid="timeline-toggle"
-        [attr.aria-expanded]="open()"
-        (click)="toggle()"
-      >
-        @if (open()) {
-          <ng-container i18n>時間の軸を閉じる</ng-container>
-        } @else {
-          <ng-container i18n>時間の軸をここに表示</ng-container>
-        }
-      </button>
-
-      @if (open() && meta()) {
-        <div class="nav-controls" role="group" [attr.aria-label]="navLabel">
-          @if (rangeText(); as range) {
-            <span class="range-text" data-testid="timeline-range">{{ range }}</span>
+    <dialog
+      #shellDialog
+      class="timeline-shell"
+      [class.expanded]="expanded()"
+      [attr.role]="expanded() ? 'dialog' : 'none'"
+      [attr.aria-modal]="expanded() ? 'true' : null"
+      [attr.aria-label]="expanded() ? expandedLabel : null"
+      (cancel)="onDialogCancel($event)"
+      (close)="onDialogClose()"
+      data-testid="timeline-shell"
+    >
+      <div class="controls-row">
+        <button
+          mat-stroked-button
+          type="button"
+          class="compact-btn"
+          data-testid="timeline-toggle"
+          [attr.aria-expanded]="open()"
+          (click)="toggle()"
+        >
+          @if (open()) {
+            <ng-container i18n>時間の軸を閉じる</ng-container>
+          } @else {
+            <ng-container i18n>時間の軸をここに表示</ng-container>
           }
-          <button
-            type="button"
-            class="nav-btn"
-            data-testid="timeline-pan-left"
-            [attr.aria-label]="panLeftLabel"
-            [title]="panLeftLabel"
-            [disabled]="atLeftEdge()"
-            (click)="pan(-0.25)"
-          >
-            {{ '◀' }}
-          </button>
-          <button
-            type="button"
-            class="nav-btn"
-            data-testid="timeline-pan-right"
-            [attr.aria-label]="panRightLabel"
-            [title]="panRightLabel"
-            [disabled]="atRightEdge()"
-            (click)="pan(0.25)"
-          >
-            {{ '▶' }}
-          </button>
-          <button
-            type="button"
-            class="nav-btn"
-            data-testid="timeline-zoom-out"
-            (click)="zoomOut()"
-            i18n
-          >
-            縮小
-          </button>
-          <button
-            type="button"
-            class="nav-btn"
-            data-testid="timeline-whole-run"
-            (click)="showWholeRun()"
-            i18n
-          >
-            全体
-          </button>
-          @if (cursor() !== null) {
+        </button>
+        <button
+          #expandBtn
+          mat-stroked-button
+          type="button"
+          class="compact-btn"
+          data-testid="timeline-expand"
+          [attr.aria-pressed]="expanded()"
+          (click)="toggleExpanded()"
+        >
+          @if (expanded()) {
+            <ng-container i18n>元に戻す</ng-container>
+          } @else {
+            <ng-container i18n>大きく表示</ng-container>
+          }
+        </button>
+
+        @if (open() && meta()) {
+          <div class="nav-controls" role="group" [attr.aria-label]="navLabel">
+            @if (rangeText(); as range) {
+              <span class="range-text" data-testid="timeline-range">{{ range }}</span>
+            }
             <button
               type="button"
               class="nav-btn"
-              data-testid="timeline-unpin"
-              (click)="unpinCursor()"
+              data-testid="timeline-pan-left"
+              [attr.aria-label]="panLeftLabel"
+              [title]="panLeftLabel"
+              [disabled]="atLeftEdge()"
+              (click)="pan(-0.25)"
+            >
+              {{ '◀' }}
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              data-testid="timeline-pan-right"
+              [attr.aria-label]="panRightLabel"
+              [title]="panRightLabel"
+              [disabled]="atRightEdge()"
+              (click)="pan(0.25)"
+            >
+              {{ '▶' }}
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              data-testid="timeline-zoom-out"
+              (click)="zoomOut()"
               i18n
             >
-              ピン解除
+              縮小
             </button>
-          }
-          @if (hasCanFrames()) {
             <button
               type="button"
               class="nav-btn"
-              data-testid="timeline-open-can"
-              (click)="openCanAt(cursor())"
+              data-testid="timeline-whole-run"
+              (click)="showWholeRun()"
+              i18n
             >
-              @if (cursor() !== null) {
-                <ng-container i18n>この時刻の CAN を開く</ng-container>
-              } @else {
-                <ng-container i18n>CAN 記録を開く</ng-container>
-              }
+              全体
             </button>
-          }
-          <button
-            type="button"
-            class="nav-btn"
-            data-testid="timeline-download"
-            (click)="downloadJson()"
-            i18n
-          >
-            JSON をダウンロード
-          </button>
-        </div>
-      }
-    </div>
-
-    @if (mounted() && defined()) {
-      <div class="analyzer-body" [hidden]="!open()">
-        @if (failure(); as f) {
-          <div class="failure-strip" role="status" data-testid="timeline-failure-strip">
-            <div class="failure-info">
-              <span class="failure-badge" aria-hidden="true">✕</span>
-              <strong class="failure-head">{{ failureHeading(f) }}</strong>
-              @if (failureSummary(f); as detail) {
-                <span class="failure-detail" lang="en" [title]="detail">{{ detail }}</span>
-              }
-            </div>
-            <div class="failure-actions">
+            @if (cursor() !== null) {
               <button
-                mat-flat-button
                 type="button"
-                class="compact-btn"
-                data-testid="timeline-jump-failure"
-                (click)="jumpToFailure()"
+                class="nav-btn"
+                data-testid="timeline-unpin"
+                (click)="unpinCursor()"
                 i18n
               >
-                失敗時刻へ移動
+                ピン解除
               </button>
-              @if (f.at !== null && hasCanFrames()) {
+            }
+            @if (hasCanFrames()) {
+              <button
+                type="button"
+                class="nav-btn"
+                data-testid="timeline-open-can"
+                (click)="openCanAt(cursor())"
+              >
+                @if (cursor() !== null) {
+                  <ng-container i18n>この時刻の CAN を開く</ng-container>
+                } @else {
+                  <ng-container i18n>CAN 記録を開く</ng-container>
+                }
+              </button>
+            }
+            <button
+              type="button"
+              class="nav-btn"
+              data-testid="timeline-download"
+              (click)="downloadJson()"
+              i18n
+            >
+              JSON をダウンロード
+            </button>
+          </div>
+        }
+      </div>
+
+      @if (mounted() && defined()) {
+        <div class="analyzer-body" [hidden]="!open()">
+          @if (failure(); as f) {
+            <div class="failure-strip" role="status" data-testid="timeline-failure-strip">
+              <div class="failure-info">
+                <span class="failure-badge" aria-hidden="true">✕</span>
+                <strong class="failure-head">{{ failureHeading(f) }}</strong>
+                @if (failureSummary(f); as detail) {
+                  <span class="failure-detail" lang="en" [title]="detail">{{ detail }}</span>
+                }
+              </div>
+              <div class="failure-actions">
                 <button
+                  mat-flat-button
                   type="button"
-                  class="nav-btn"
-                  data-testid="timeline-open-can-failure"
-                  (click)="openCanAt(f.at)"
+                  class="compact-btn"
+                  data-testid="timeline-jump-failure"
+                  (click)="jumpToFailure()"
                   i18n
                 >
-                  失敗時刻の CAN を開く
+                  失敗時刻へ移動
                 </button>
-              }
-              @if (f.at !== null) {
-                <div class="window-group" role="group" [attr.aria-label]="preFailureLabel">
-                  <span class="group-label" i18n>失敗前:</span>
+                @if (f.at !== null && hasCanFrames()) {
                   <button
                     type="button"
                     class="nav-btn"
-                    data-testid="timeline-window-150"
-                    (click)="showPreFailureWindow(150)"
+                    data-testid="timeline-open-can-failure"
+                    (click)="openCanAt(f.at)"
+                    i18n
                   >
-                    {{ '-150 ms' }}
+                    失敗時刻の CAN を開く
                   </button>
-                  <button
-                    type="button"
-                    class="nav-btn"
-                    data-testid="timeline-window-300"
-                    (click)="showPreFailureWindow(300)"
-                  >
-                    {{ '-300 ms' }}
-                  </button>
-                  @if (postFailureTailMs() !== null) {
+                }
+                @if (f.at !== null) {
+                  <div class="window-group" role="group" [attr.aria-label]="preFailureLabel">
+                    <span class="group-label" i18n>失敗前:</span>
                     <button
                       type="button"
                       class="nav-btn"
-                      data-testid="timeline-window-around-failure"
-                      (click)="showAroundFailure()"
+                      data-testid="timeline-window-150"
+                      (click)="showPreFailureWindow(150)"
+                    >
+                      {{ '-150 ms' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="nav-btn"
+                      data-testid="timeline-window-300"
+                      (click)="showPreFailureWindow(300)"
+                    >
+                      {{ '-300 ms' }}
+                    </button>
+                    @if (postFailureTailMs() !== null) {
+                      <button
+                        type="button"
+                        class="nav-btn"
+                        data-testid="timeline-window-around-failure"
+                        (click)="showAroundFailure()"
+                        i18n
+                      >
+                        失敗前後
+                      </button>
+                    }
+                    <button
+                      type="button"
+                      class="nav-btn"
+                      data-testid="timeline-window-all"
+                      (click)="showWholeRun()"
                       i18n
                     >
-                      失敗前後
+                      全体
                     </button>
-                  }
+                  </div>
+                }
+              </div>
+            </div>
+          }
+
+          @if (allVariables().length > 0) {
+            <div class="filter-bar" data-testid="timeline-filter-bar">
+              <div class="filter-group search-group">
+                <input
+                  #searchInput
+                  type="text"
+                  class="search-input"
+                  data-testid="timeline-signal-search"
+                  [attr.aria-label]="searchLabel"
+                  [placeholder]="searchPlaceholder"
+                  [value]="searchQuery()"
+                  (input)="onSearchInput($event)"
+                />
+                @if (searchQuery().length > 0) {
                   <button
                     type="button"
-                    class="nav-btn"
-                    data-testid="timeline-window-all"
-                    (click)="showWholeRun()"
-                    i18n
+                    class="search-clear"
+                    data-testid="timeline-signal-search-clear"
+                    [attr.aria-label]="clearSearchLabel"
+                    (click)="clearSearch()"
                   >
-                    全体
-                  </button>
-                </div>
-              }
-            </div>
-          </div>
-        }
-
-        @if (allVariables().length > 0) {
-          <div class="filter-bar" data-testid="timeline-filter-bar">
-            <div class="filter-group search-group">
-              <input
-                #searchInput
-                type="text"
-                class="search-input"
-                data-testid="timeline-signal-search"
-                [attr.aria-label]="searchLabel"
-                [placeholder]="searchPlaceholder"
-                [value]="searchQuery()"
-                (input)="onSearchInput($event)"
-              />
-              @if (searchQuery().length > 0) {
-                <button
-                  type="button"
-                  class="search-clear"
-                  data-testid="timeline-signal-search-clear"
-                  [attr.aria-label]="clearSearchLabel"
-                  (click)="clearSearch()"
-                >
-                  ×
-                </button>
-              }
-            </div>
-
-            <span class="divider" aria-hidden="true"></span>
-
-            <div class="filter-group preset-group" role="group" [attr.aria-label]="presetLabel">
-              <button
-                type="button"
-                class="chip-btn"
-                data-testid="timeline-preset-all"
-                [attr.aria-pressed]="preset() === 'all'"
-                (click)="setPreset('all')"
-                i18n
-              >
-                すべて
-              </button>
-              @if (failure()) {
-                <button
-                  type="button"
-                  class="chip-btn"
-                  data-testid="timeline-preset-related"
-                  [attr.aria-pressed]="preset() === 'related'"
-                  (click)="setPreset('related')"
-                  i18n
-                >
-                  失敗に関係
-                </button>
-                <button
-                  type="button"
-                  class="chip-btn"
-                  data-testid="timeline-preset-changed"
-                  [attr.aria-pressed]="preset() === 'changed'"
-                  (click)="setPreset('changed')"
-                  i18n
-                >
-                  失敗直前に変化
-                </button>
-              }
-              <button
-                type="button"
-                class="chip-btn"
-                data-testid="timeline-preset-inputs"
-                [attr.aria-pressed]="preset() === 'inputs'"
-                (click)="setPreset('inputs')"
-                i18n
-              >
-                入力
-              </button>
-              <button
-                type="button"
-                class="chip-btn"
-                data-testid="timeline-preset-outputs"
-                [attr.aria-pressed]="preset() === 'outputs'"
-                (click)="setPreset('outputs')"
-                i18n
-              >
-                出力
-              </button>
-            </div>
-
-            @if (participants().length >= 2) {
-              <span class="divider" aria-hidden="true"></span>
-              <div
-                class="filter-group participant-group"
-                role="group"
-                [attr.aria-label]="participantLabel"
-              >
-                @for (p of participants(); track p) {
-                  <button
-                    type="button"
-                    class="chip-btn"
-                    [attr.data-testid]="'timeline-participant-' + p"
-                    [attr.aria-pressed]="!hiddenParticipants().has(p)"
-                    (click)="toggleParticipant(p)"
-                  >
-                    {{ p }}
+                    ×
                   </button>
                 }
               </div>
-            }
 
-            <span class="visible-count" data-testid="timeline-visible-count">
-              {{ visibleVariables().length }} / {{ allVariables().length }}
-            </span>
-          </div>
+              <span class="divider" aria-hidden="true"></span>
 
-          @if (hasHiddenVariables()) {
-            <div class="hidden-strip" data-testid="timeline-hidden-strip">
-              <span class="group-label" i18n>非表示（{{ hiddenVariablesList().length }}）:</span>
-              @for (name of hiddenVariablesList(); track name) {
+              <div class="filter-group preset-group" role="group" [attr.aria-label]="presetLabel">
                 <button
                   type="button"
-                  class="restore-chip"
-                  data-testid="timeline-restore-var"
-                  [attr.data-variable]="name"
-                  (click)="restoreVariable(name)"
+                  class="chip-btn"
+                  data-testid="timeline-preset-all"
+                  [attr.aria-pressed]="preset() === 'all'"
+                  (click)="setPreset('all')"
+                  i18n
                 >
-                  {{ name }} ↺
+                  すべて
                 </button>
+                @if (failure()) {
+                  <button
+                    type="button"
+                    class="chip-btn"
+                    data-testid="timeline-preset-related"
+                    [attr.aria-pressed]="preset() === 'related'"
+                    (click)="setPreset('related')"
+                    i18n
+                  >
+                    失敗に関係
+                  </button>
+                  <button
+                    type="button"
+                    class="chip-btn"
+                    data-testid="timeline-preset-changed"
+                    [attr.aria-pressed]="preset() === 'changed'"
+                    (click)="setPreset('changed')"
+                    i18n
+                  >
+                    失敗直前に変化
+                  </button>
+                }
+                <button
+                  type="button"
+                  class="chip-btn"
+                  data-testid="timeline-preset-inputs"
+                  [attr.aria-pressed]="preset() === 'inputs'"
+                  (click)="setPreset('inputs')"
+                  i18n
+                >
+                  入力
+                </button>
+                <button
+                  type="button"
+                  class="chip-btn"
+                  data-testid="timeline-preset-outputs"
+                  [attr.aria-pressed]="preset() === 'outputs'"
+                  (click)="setPreset('outputs')"
+                  i18n
+                >
+                  出力
+                </button>
+              </div>
+
+              @if (participants().length >= 2) {
+                <span class="divider" aria-hidden="true"></span>
+                <div
+                  class="filter-group participant-group"
+                  role="group"
+                  [attr.aria-label]="participantLabel"
+                >
+                  @for (p of participants(); track p) {
+                    <button
+                      type="button"
+                      class="chip-btn"
+                      [attr.data-testid]="'timeline-participant-' + p"
+                      [attr.aria-pressed]="!hiddenParticipants().has(p)"
+                      (click)="toggleParticipant(p)"
+                    >
+                      {{ p }}
+                    </button>
+                  }
+                </div>
               }
-              <button
-                type="button"
-                class="restore-all-btn"
-                data-testid="timeline-restore-all"
-                (click)="restoreAllVariables()"
-                i18n
-              >
-                すべて戻す
-              </button>
+
+              <span class="visible-count" data-testid="timeline-visible-count">
+                {{ visibleVariables().length }} / {{ allVariables().length }}
+              </span>
             </div>
+
+            @if (hasHiddenVariables()) {
+              <div class="hidden-strip" data-testid="timeline-hidden-strip">
+                <span class="group-label" i18n>非表示（{{ hiddenVariablesList().length }}）:</span>
+                @for (name of hiddenVariablesList(); track name) {
+                  <button
+                    type="button"
+                    class="restore-chip"
+                    data-testid="timeline-restore-var"
+                    [attr.data-variable]="name"
+                    (click)="restoreVariable(name)"
+                  >
+                    {{ name }} ↺
+                  </button>
+                }
+                <button
+                  type="button"
+                  class="restore-all-btn"
+                  data-testid="timeline-restore-all"
+                  (click)="restoreAllVariables()"
+                  i18n
+                >
+                  すべて戻す
+                </button>
+              </div>
+            }
+
+            @if (noMatchingVariables()) {
+              <div class="empty-filter" role="status" data-testid="timeline-filter-empty">
+                <span i18n>条件に合う信号がありません。</span>
+                <button
+                  mat-stroked-button
+                  type="button"
+                  class="compact-btn"
+                  data-testid="timeline-filter-reset"
+                  (click)="resetFilters()"
+                  i18n
+                >
+                  絞り込みを解除
+                </button>
+              </div>
+            }
           }
 
-          @if (noMatchingVariables()) {
-            <div class="empty-filter" role="status" data-testid="timeline-filter-empty">
-              <span i18n>条件に合う信号がありません。</span>
-              <button
-                mat-stroked-button
-                type="button"
-                class="compact-btn"
-                data-testid="timeline-filter-reset"
-                (click)="resetFilters()"
-                i18n
-              >
-                絞り込みを解除
-              </button>
-            </div>
-          }
-        }
+          <vehicle-sil-timeline
+            #timelineEl
+            data-testid="timeline-element"
+            [src]="src()"
+            [lang]="language"
+            [token]="token()"
+            [compact]="true"
+            [hide]="hidden"
+            [variables]="boundVariables()"
+            (load)="onLoad($event)"
+            (cursorchange)="onCursor($event)"
+            (stepselect)="onStep($event)"
+            (viewchange)="onViewChange($event)"
+            (variablehide)="onVariableHide($event)"
+          />
 
-        <vehicle-sil-timeline
-          #timelineEl
-          data-testid="timeline-element"
-          [src]="src()"
-          [lang]="language"
-          [token]="token()"
-          [compact]="true"
-          [hide]="hidden"
-          [variables]="boundVariables()"
-          (load)="onLoad($event)"
-          (cursorchange)="onCursor($event)"
-          (stepselect)="onStep($event)"
-          (viewchange)="onViewChange($event)"
-          (variablehide)="onVariableHide($event)"
-        />
-
-        <p class="readout" data-testid="timeline-readout">
-          @if (cursor() !== null) {
-            <span i18n>カーソル: {{ cursor()?.toFixed(1) }} ms</span>
-          }
-          @if (step() !== null) {
-            <span i18n>選んだ手順: {{ step() }}</span>
-          }
-        </p>
-      </div>
-    }
+          <p class="readout" data-testid="timeline-readout">
+            @if (cursor() !== null) {
+              <span i18n>カーソル: {{ cursor()?.toFixed(1) }} ms</span>
+            }
+            @if (step() !== null) {
+              <span i18n>選んだ手順: {{ step() }}</span>
+            }
+          </p>
+        </div>
+      }
+    </dialog>
   `,
   styles: `
     :host {
       display: block;
       margin: 0 0 var(--app-space-2);
+    }
+    .timeline-shell {
+      all: unset;
+      display: block;
+    }
+    .timeline-shell.expanded {
+      position: fixed;
+      inset: 0;
+      box-sizing: border-box;
+      inline-size: 100vw;
+      block-size: 100dvh;
+      display: flex;
+      flex-direction: column;
+      gap: var(--app-space-2);
+      padding: var(--app-space-3);
+      background: var(--mat-sys-surface);
+      color: var(--mat-sys-on-surface);
+      overflow: auto;
+    }
+    .timeline-shell.expanded::backdrop {
+      background: rgb(0 0 0 / 0.45);
+    }
+    .timeline-shell.expanded .analyzer-body {
+      flex: 1 1 auto;
+      min-block-size: 0;
+    }
+    .timeline-shell.expanded vehicle-sil-timeline {
+      max-block-size: none;
+      min-block-size: 360px;
+      block-size: 100%;
     }
     .controls-row,
     .nav-controls,
@@ -606,8 +666,12 @@ export class TimelineView {
   /** 外部画面（`/can` など）から渡された初期カーソル時刻（仮想時間 ms、なければ null）。 */
   readonly initialCursor = input<number | null>(null);
 
+  private readonly shellDialog = viewChild<ElementRef<HTMLDialogElement>>('shellDialog');
   private readonly timelineEl = viewChild<ElementRef<VehicleSilTimelineElement>>('timelineEl');
   private readonly searchInput = viewChild<ElementRef<HTMLInputElement>>('searchInput');
+  private readonly expandBtn = viewChild('expandBtn', { read: ElementRef<HTMLButtonElement> });
+  private escapeConsumed = false;
+  private escapeClearTimer: ReturnType<typeof setTimeout> | null = null;
   private lastUrl: string | null = null;
   private autoExpandedUrl: string | null = null;
   private pendingStep: number | null = null;
@@ -619,6 +683,7 @@ export class TimelineView {
   protected readonly hidden = 'header summary help tables toolbar';
   protected readonly src = computed(() => `/${this.timelineUrl()}`);
   protected readonly open = signal(false);
+  protected readonly expanded = signal(false);
   protected readonly mounted = signal(false);
   protected readonly defined = signal(false);
 
@@ -643,6 +708,7 @@ export class TimelineView {
   protected readonly navLabel = $localize`時間軸の操作`;
   protected readonly panLeftLabel = $localize`左へ移動`;
   protected readonly panRightLabel = $localize`右へ移動`;
+  protected readonly expandedLabel = $localize`時間の軸（拡大表示）`;
 
   protected readonly allVariables = computed<VehicleSilTimelineLoadVariable[]>(
     () => this.meta()?.variables ?? [],
@@ -749,6 +815,8 @@ export class TimelineView {
         this.hiddenVariables.set(new Set());
         this.hiddenParticipants.set(new Set());
         this.open.set(shouldExpand);
+        this.expanded.set(false);
+        this.syncDialog(false);
         this.mounted.set(shouldExpand);
         const el = this.timelineEl()?.nativeElement;
         if (el) {
@@ -789,6 +857,13 @@ export class TimelineView {
         this.mounted.set(true);
         this.ensureDefined();
       }
+    });
+    inject(DestroyRef).onDestroy(() => {
+      if (this.escapeClearTimer !== null) {
+        clearTimeout(this.escapeClearTimer);
+        this.escapeClearTimer = null;
+      }
+      this.syncDialog(false);
     });
   }
 
@@ -897,7 +972,78 @@ export class TimelineView {
     if (next) {
       this.mounted.set(true);
       this.ensureDefined();
+    } else {
+      this.setExpanded(false);
     }
+  }
+
+  protected toggleExpanded(): void {
+    const next = !this.expanded();
+    this.setExpanded(next, !next);
+  }
+
+  protected onDialogCancel(event: Event): void {
+    event.preventDefault();
+    if (this.escapeConsumed) return;
+    this.setExpanded(false, true);
+  }
+
+  protected onDialogClose(): void {
+    if (this.expanded()) {
+      this.expanded.set(false);
+      this.expandBtn()?.nativeElement.focus();
+    }
+  }
+
+  protected onDocumentEscape(event: Event): void {
+    if (!this.expanded()) return;
+    if (event.defaultPrevented) {
+      this.markEscapeConsumed();
+      return;
+    }
+    this.escapeConsumed = false;
+    event.preventDefault();
+    this.setExpanded(false, true);
+  }
+
+  protected onDocumentEscapeUp(): void {
+    if (!this.escapeConsumed) return;
+    if (this.escapeClearTimer !== null) clearTimeout(this.escapeClearTimer);
+    this.escapeClearTimer = setTimeout(() => {
+      this.escapeConsumed = false;
+      this.escapeClearTimer = null;
+    }, 0);
+  }
+
+  private setExpanded(next: boolean, restoreFocus = false): void {
+    if (next) {
+      this.open.set(true);
+      this.mounted.set(true);
+      this.ensureDefined();
+    }
+    this.expanded.set(next);
+    this.syncDialog(next);
+    if (!next && restoreFocus) {
+      this.expandBtn()?.nativeElement.focus();
+    }
+  }
+
+  private syncDialog(open: boolean): void {
+    const dialog = this.shellDialog()?.nativeElement;
+    if (!dialog) return;
+    if (open && !dialog.open && typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }
+
+  private markEscapeConsumed(): void {
+    if (this.escapeClearTimer !== null) {
+      clearTimeout(this.escapeClearTimer);
+      this.escapeClearTimer = null;
+    }
+    this.escapeConsumed = true;
   }
 
   protected onSearchInput(event: Event): void {
@@ -1004,6 +1150,10 @@ export class TimelineView {
 
   protected onHostKeydown(event: KeyboardEvent): void {
     if (!this.open() || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'Escape' && event.defaultPrevented) {
+      this.markEscapeConsumed();
+      return;
+    }
     const target = (event.composedPath?.()[0] ?? event.target) as HTMLElement | null;
     const inField =
       target !== null &&
@@ -1012,8 +1162,14 @@ export class TimelineView {
         target.tagName === 'SELECT' ||
         target.isContentEditable);
     if (inField) {
-      if (event.key === 'Escape' && this.searchQuery().length > 0) {
+      if (
+        event.key === 'Escape' &&
+        target === this.searchInput()?.nativeElement &&
+        this.searchQuery().length > 0
+      ) {
         event.preventDefault();
+        event.stopPropagation();
+        this.markEscapeConsumed();
         this.clearSearch();
       }
       return;

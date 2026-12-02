@@ -2,7 +2,6 @@ import { TestBed } from '@angular/core/testing';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
-import { RunPage } from './run-page';
 import { createRunPageHarness } from './run-page-test-harness';
 
 describe('RunPage: stop-at lifecycle', () => {
@@ -36,7 +35,7 @@ describe('RunPage: stop-at lifecycle', () => {
     input.dispatchEvent(new Event('input'));
     TestBed.tick();
     expect(pageIntent.get().stop_at_ms).toBe(123);
-    const page = fixture.componentInstance as unknown as { selectFile(file: string): void };
+    const page = harness.runPage<{ selectFile(file: string): void }>(fixture);
     page.selectFile('forever.yaml');
     TestBed.tick();
     expect(input.value).toBe('');
@@ -68,7 +67,7 @@ describe('RunPage: stop-at lifecycle', () => {
   });
 
   it('disables the stop time until the first hello and replay have synchronized', async () => {
-    const fixture = TestBed.createComponent(RunPage);
+    const fixture = harness.createFixture();
     TestBed.tick();
     harness.http.expectOne('api/app').flush(response('app'));
     harness.http.expectOne('api/configs').flush(response('configs'));

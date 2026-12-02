@@ -1,4 +1,4 @@
-import { Injectable, computed, inject } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import {
   ActionError,
   CommandView,
@@ -48,6 +48,8 @@ export class SimulationTime {
   private readonly status = readableSignal(this.front.status);
   /** 仮想時間と速さ（正面の口の `clock`。状態の帯もこれを読む: 帯とカードで値がずれない）。 */
   readonly clock = readableSignal(this.front.clock);
+  /** ステップ送りの量の欄の文字（画面を移っても保ち、上部のバーと時刻のカードで揃える）。 */
+  readonly stepText = signal(String(DEFAULT_STEP_MS));
 
   /** いまのセッションの時刻（time の事象が来るまでは null）。 */
   readonly time = computed<TimeView | null>(() => this.state().time);

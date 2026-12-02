@@ -2,8 +2,8 @@ import { signal } from '@angular/core';
 import { Control, FrontControls, RunTarget } from '@vehicle-sil/gui-client';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { OperationFailure } from '../core/session/gui-client';
-import { SimulationTime } from '../core/session/simulation-time';
-import { TimePanel } from './time-panel';
+import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
+import { DEFAULT_STEP_MS as REEXPORTED_DEFAULT_STEP_MS, TimePanel } from './time-panel';
 
 describe('TimePanel: the step field', () => {
   let fixture: ComponentFixture<TimePanel>;
@@ -11,14 +11,17 @@ describe('TimePanel: the step field', () => {
   let targets: (RunTarget | null)[];
   const firstRun = { run_id: '1', instance: 'server' };
   const target = signal<RunTarget | null>(firstRun);
+  const stepText = signal(String(DEFAULT_STEP_MS));
 
   beforeEach(async () => {
     steps = [];
     targets = [];
     target.set(firstRun);
+    stepText.set(String(DEFAULT_STEP_MS));
     // 一時停止していて、ステップ送りができる時刻
     const time = {
       target,
+      stepText,
       simMs: signal(0),
       speed: signal(1),
       actualSpeed: signal(null),
@@ -122,6 +125,21 @@ describe('TimePanel: the step field', () => {
     expect(error().textContent).toContain('1 から 60000');
     expect(steps).toEqual([]);
   });
+
+  it('persists stepText via SimulationTime across remounts and re-exports DEFAULT_STEP_MS', async () => {
+    expect(REEXPORTED_DEFAULT_STEP_MS).toBe(DEFAULT_STEP_MS);
+    await type('250');
+    expect(stepText()).toBe('250');
+    fixture.destroy();
+
+    const remounted = TestBed.createComponent(TimePanel);
+    await remounted.whenStable();
+    const input = remounted.nativeElement.querySelector(
+      '[data-testid="step-ms"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('250');
+    remounted.destroy();
+  });
 });
 
 describe('TimePanel: why an operation cannot be used', () => {
@@ -155,6 +173,7 @@ describe('TimePanel: why an operation cannot be used', () => {
     speeds.length = 0;
     const time = {
       target: signal({ run_id: '1', instance: 'server' }),
+      stepText: signal(String(DEFAULT_STEP_MS)),
       simMs: signal(1000),
       speed: signal(1),
       actualSpeed: signal(1),

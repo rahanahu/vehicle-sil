@@ -414,6 +414,7 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             self.assertIn("ldconfig", script, step_name)
             self.assertIn(verify_marker, script, step_name)
             if "playwright" in verify_marker:
+                self.assertIn("--auto-deconfigure", script, step_name)
                 self.assertIn("fc-cache", script, step_name)
                 self.assertIn("npx playwright install-deps chromium", script, step_name)
             else:
@@ -425,7 +426,11 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             "${{ steps.setup-node.outputs.node-version }}-"
             "${{ hashFiles('gui/web/package-lock.json') }}"
         )
-        for name, job in (("ci:gui", JOBS["gui"]), ("release:web", RELEASE_WORKFLOW["jobs"]["web"])):
+        for name, job, expect_docs_guard in (
+            ("ci:gui", JOBS["gui"], False),
+            ("ci:gui-server", JOBS["gui-server"], True),
+            ("release:web", RELEASE_WORKFLOW["jobs"]["web"], False),
+        ):
             steps = job["steps"]
             setup_node = next(s for s in steps if str(s.get("uses", "")).startswith("actions/setup-node@"))
             self.assertEqual(setup_node.get("id"), "setup-node", name)
@@ -436,7 +441,36 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             self.assertEqual(nm_cache["with"]["key"], expected_key, name)
 
             install = next(s for s in steps if s.get("name") == "Install the packages")
-            self.assertEqual(install["if"], "steps.web-node-modules.outputs.cache-hit != 'true'", name)
+            if expect_docs_guard:
+                self.assertEqual(setup_node.get("if"), "needs.changes.outputs.docs_only != 'true'", name)
+                self.assertEqual(nm_cache.get("if"), "needs.changes.outputs.docs_only != 'true'", name)
+                self.assertEqual(
+                    install["if"],
+                    "needs.changes.outputs.docs_only != 'true' && steps.web-node-modules.outputs.cache-hit != 'true'",
+                    name,
+                )
+            else:
+                self.assertEqual(install["if"], "steps.web-node-modules.outputs.cache-hit != 'true'", name)
+
+    def test_gui_contract_runs_once_in_gui_server_and_gui_jobs_log_cpu(self):
+        gui_steps = JOBS["gui"]["steps"]
+        screen_step = next(s for s in gui_steps if s.get("name") == "Screen and examples")
+        self.assertIn("--skip-server", screen_step["run"])
+        self.assertIn("--skip-contract", screen_step["run"])
+        runner_img = next(s for s in gui_steps if s.get("id") == "runner-img")
+        self.assertIn("lscpu", runner_img["run"])
+        self.assertIn("runner-cpu:", runner_img["run"])
+
+        server_step = next(s for s in JOBS["gui-server"]["steps"] if s.get("name") == "Server")
+        self.assertEqual(server_step["env"]["DOCS_ONLY"], "${{ needs.changes.outputs.docs_only }}")
+        self.assertIn("--skip-web", server_step["run"])
+        self.assertIn("--with-contract", server_step["run"])
+        self.assertIn('if [ "$DOCS_ONLY" != "true" ]; then', server_step["run"])
+        self.assertIn("lscpu", server_step["run"])
+        self.assertIn("runner-cpu:", server_step["run"])
+
+        pw_cfg = (ROOT / "gui" / "web" / "playwright.config.ts").read_text(encoding="utf-8")
+        self.assertRegex(pw_cfg, r"process\.env\['CI'\]\s*\?\s*3\b")
 
         gui_steps = JOBS["gui"]["steps"]
         fixture_cache = next(s for s in gui_steps if s.get("id") == "consumer-fixture-modules")
@@ -455,6 +489,21 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
             self.assertIn(rel_nm, fixture_cache["with"]["path"])
         fixture_install = next(s for s in gui_steps if s.get("name") == "Install consumer fixture packages")
         self.assertIn("steps.consumer-fixture-modules.outputs.cache-hit != 'true'", fixture_install["if"])
+
+        wb_cache = next(s for s in gui_steps if s.get("id") == "workbench-node-modules")
+        self.assertEqual(wb_cache["if"], "needs.changes.outputs.docs_only != 'true'")
+        self.assertEqual(wb_cache["with"]["path"], "gui/web/workbench/node_modules")
+        self.assertEqual(
+            wb_cache["with"]["key"],
+            "workbench-node-modules-${{ runner.os }}-${{ runner.arch }}-"
+            "${{ steps.setup-node.outputs.node-version }}-"
+            "${{ hashFiles('gui/web/workbench/package-lock.json') }}",
+        )
+        wb_install = next(s for s in gui_steps if s.get("name") == "Install the packages of the Workbench")
+        self.assertEqual(
+            wb_install["if"],
+            "needs.changes.outputs.docs_only != 'true' && steps.workbench-node-modules.outputs.cache-hit != 'true'",
+        )
 
     def test_ci_sanitizers_use_o1_g1_and_tsan_warns_on_pr_failure(self):
         linux_run = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "Configure, build and test")["run"]
@@ -975,6 +1024,41 @@ class ChangesTruthTable(unittest.TestCase):
         for (description, event, _files, expected), actual in zip(cases, actuals, strict=True):
             with self.subTest(description=description, event=event):
                 self.assertEqual(actual, {"ctest_filter": "", **expected}, description)
+                # Invariant: whenever the full `gui` job runs (docs_only != true), `gui-server` MUST also run
+                # because `gui` passes --skip-contract and relies on `gui-server` running --with-contract.
+                if actual["docs_only"] != "true" and actual["gui"] == "true":
+                    self.assertEqual(
+                        actual["gui_server"],
+                        "true",
+                        f"{description}: gui runs with --skip-contract while gui_server is false (would drop contract)",
+                    )
+
+    def test_contract_sensitive_changes_always_run_gui_server_non_docs_only(self):
+        # Every file category that can affect OpenAPI/WS schemas, protocol examples, or client contract checks must
+        # route through gui-server with docs_only=false so `verify-gui.py --skip-web --with-contract` always runs.
+        contract_paths = [
+            "gui/server/src/vehicle_sil_gui/openapi.py",
+            "gui/server/src/vehicle_sil_gui/contracts/ws.py",
+            "gui/server/tests/test_protocol_examples.py",
+            "gui/client/src/protocol-contract.spec.ts",
+            "gui/client/src/protocol/server-http.ts",
+            "gui/client/src/testing/protocol-fixtures.ts",
+            "gui/client/vitest.contract.config.mjs",
+            "gui/protocol/dashboard.schema.json",
+            "gui/web/package.json",
+            "gui/web/package-lock.json",
+            "schema/simulation.schema.json",
+            "schema/run-request.schema.json",
+            "schema/shared-constants.json",
+            "examples/ecu_main/simulation.dashboard.yaml",
+            "examples/ecu_main/panels/rpm-bar.js",
+            "scripts/verify-gui.py",
+        ]
+        actuals = self.evaluate_many([("pull_request", [path]) for path in contract_paths])
+        for path, actual in zip(contract_paths, actuals, strict=True):
+            with self.subTest(path=path):
+                self.assertEqual(actual["docs_only"], "false", f"{path} must not be classified docs_only")
+                self.assertEqual(actual["gui_server"], "true", f"{path} must run gui-server (--with-contract)")
 
 
 if __name__ == "__main__":

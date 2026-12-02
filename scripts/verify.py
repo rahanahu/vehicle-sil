@@ -4,7 +4,7 @@
 The full output of every step goes to build/logs/<tag>-<preset>-{configure,build,test}.log and the
 test results to build/logs/<tag>-<preset>.junit.xml. The summary names the failed stage, the failed
 tests with the first lines of their output and the lines further down that say FAIL or Error, the
-first compiler errors and the log files.
+first compiler errors, the slowest CTest tests and the log files.
 
 Exit codes: 0 every preset passed, 1 a preset failed, 2 usage error.
 Requires Python 3.11+ (standard library only); runs on Linux and in MSYS2 on Windows.
@@ -41,9 +41,10 @@ MAX_FAIL_LINES = 5
 LINE_CHARS = 400
 MAX_ERRORS = 3
 ERROR_CONTEXT = 3
+MAX_SLOWEST_TESTS = 10
 
 # ctest's status line of one test, e.g. "  12/831 Test #823: name ....***Failed  0.00 sec".
-STATUS_LINE = re.compile(r"^\s*(?:\d+/\d+\s+)?Test\s+#\d+:\s+(\S+)\s+\.*\s*(\**)(.*?)\s+[\d.]+\s+sec\s*$")
+STATUS_LINE = re.compile(r"^\s*(?:\d+/\d+\s+)?Test\s+#\d+:\s+(\S+)\s+\.*\s*(\**)(.*?)\s+(\d+(?:\.\d+)?)\s+sec\s*$")
 START_LINE = re.compile(r"^\s+Start\s+\d+:\s")
 # CTest 4.4 and later leave out ", 0 tests failed" when none failed ("100% tests passed out of 12").
 SUMMARY_LINE = re.compile(r"^\d+% tests passed(?:, (\d+) tests? failed)? out of (\d+)")
@@ -72,6 +73,7 @@ class Result:
     total: int | None = None
     failed_tests: list[tuple[str, str]] = field(default_factory=list)  # (name, status)
     skipped_tests: list[str] = field(default_factory=list)
+    test_durations: dict[str, float] = field(default_factory=dict)  # test name -> total seconds
     outputs: dict[str, list[str]] = field(default_factory=dict)  # first lines of failed tests' output
     errors: list[list[str]] = field(default_factory=list)  # configure or build errors, with context
     note: str | None = None
@@ -90,7 +92,12 @@ class Result:
             parts.append(f"{skipped} skipped")
         return ", ".join(parts)
 
-    def to_json(self) -> dict:
+    def slowest_tests(self, limit: int = MAX_SLOWEST_TESTS) -> list[tuple[str, float]]:
+        if limit <= 0 or not self.test_durations:
+            return []
+        return sorted(self.test_durations.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+    def to_json(self, *, slowest: int = MAX_SLOWEST_TESTS) -> dict:
         return {
             "name": self.name,
             "kind": self.kind,
@@ -99,6 +106,8 @@ class Result:
             "total": self.total,
             "failed": [{"name": n, "status": s, "output": self.outputs.get(n, [])} for n, s in self.failed_tests],
             "skipped": self.skipped_tests,
+            "slowest": [{"name": n, "seconds": round(s, 2)} for n, s in self.slowest_tests(slowest)],
+            "test_duration_sum": round(sum(self.test_durations.values()), 2) if self.test_durations else None,
             "errors": self.errors,
             "note": self.note,
             "seconds": {k: round(v, 1) for k, v in self.seconds.items()},
@@ -120,6 +129,11 @@ def parse_ctest(text: str, result: Result) -> bool:
             result.total = int(m.group(2))
     if summary is None:
         return False
+    for line in lines[:summary]:
+        m = STATUS_LINE.match(line)
+        if m:
+            name = m.group(1)
+            result.test_durations[name] = result.test_durations.get(name, 0.0) + float(m.group(4))
     section = None
     for line in lines[summary + 1:]:
         if line.startswith("The following tests FAILED"):
@@ -475,7 +489,7 @@ def run_preset(preset: str, args: argparse.Namespace, test_jobs: int | None,
 # --- printing -----------------------------------------------------------------------------------
 
 
-def print_result(r: Result) -> None:
+def print_result(r: Result, *, slowest: int = MAX_SLOWEST_TESTS) -> None:
     times = ", ".join(f"{stage} {secs:.0f} s" for stage, secs in r.seconds.items())
     counts = r.counts()
     head = f"{r.name}: " + ("ok" if r.ok else f"FAILED ({r.stage})")
@@ -502,6 +516,13 @@ def print_result(r: Result) -> None:
         print("  ---")
         for ln in block:
             print("    " + ln)
+    top = r.slowest_tests(slowest)
+    if top:
+        total_secs = sum(r.test_durations.values())
+        print(f"  slowest tests (top {len(top)} of {len(r.test_durations)}, sum {total_secs:.2f} s):")
+        width = max(len(f"{secs:.2f}") for _, secs in top)
+        for name, secs in top:
+            print(f"    {secs:{width}.2f} s  {name}")
     if not r.ok:
         for kind, path in r.logs.items():
             print(f"  {kind}: {path}")
@@ -546,6 +567,8 @@ def main() -> int:
     parser.add_argument("--no-build", action="store_true", help="skip configure and build steps and run ctest only")
     parser.add_argument("--cmake-arg", action="append", metavar="ARG",
                         help="one more configure argument (repeatable, e.g. --cmake-arg=-DFOO=ON)")
+    parser.add_argument("--slowest", type=int, default=MAX_SLOWEST_TESTS, metavar="N",
+                        help=f"number of slowest CTest tests to show in the summary (default: {MAX_SLOWEST_TESTS}, 0 to hide)")
     parser.add_argument("--json", action="store_true", help='print the summary as JSON ({"vehicle_sil_verify": 1, ...})')
     raw_argv = []
     i = 1
@@ -557,6 +580,9 @@ def main() -> int:
             raw_argv.append(sys.argv[i])
             i += 1
     args = parser.parse_args(raw_argv)
+
+    if args.slowest < 0:
+        die_usage("--slowest must be 0 or more")
 
     if args.summarize:
         if args.presets or args.linux or args.all_linux:
@@ -599,7 +625,7 @@ def main() -> int:
                 r = run_preset(preset, args, test_jobs, tools.get("cmake"), tools["ctest"])
                 results.append(r)
                 if not args.json:
-                    print_result(r)
+                    print_result(r, slowest=args.slowest)
                     sys.stdout.flush()
         except KeyboardInterrupt:
             print("verify: interrupted", file=sys.stderr)
@@ -607,11 +633,15 @@ def main() -> int:
 
     failed = [r for r in results if not r.ok]
     if args.json:
-        print(json.dumps({"vehicle_sil_verify": 1, "ok": not failed, "results": [r.to_json() for r in results]}, indent=2))
+        print(json.dumps({
+            "vehicle_sil_verify": 1,
+            "ok": not failed,
+            "results": [r.to_json(slowest=args.slowest) for r in results],
+        }, indent=2))
     else:
         if args.summarize:
             for r in results:
-                print_result(r)
+                print_result(r, slowest=args.slowest)
         if failed:
             print("verify: FAILED " + ", ".join(f"{r.name} ({r.stage})" for r in failed))
         else:

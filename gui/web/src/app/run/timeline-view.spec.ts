@@ -536,4 +536,114 @@ describe('TimelineView', () => {
     await fixture.whenStable();
     expect(pinSpy).toHaveBeenLastCalledWith(340);
   });
+
+  it('toggles same-tab full-viewport expanded dialog with ARIA role and Escape handling', async () => {
+    emitLoad(makeLoadDetail());
+    await fixture.whenStable();
+
+    const shell = root().querySelector<HTMLDialogElement>('[data-testid="timeline-shell"]')!;
+    const expandBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-expand"]')!;
+    expect(shell.tagName).toBe('DIALOG');
+    expect(shell.open).toBe(false);
+    expect(shell.getAttribute('role')).toBe('none');
+    expect(expandBtn.textContent?.trim()).toBe('大きく表示');
+    expect(expandBtn.getAttribute('aria-pressed')).toBe('false');
+
+    expandBtn.click();
+    fixture.detectChanges();
+    expect(shell.open).toBe(true);
+    expect(shell.classList.contains('expanded')).toBe(true);
+    expect(shell.getAttribute('role')).toBe('dialog');
+    expect(shell.getAttribute('aria-modal')).toBe('true');
+    expect(expandBtn.textContent?.trim()).toBe('元に戻す');
+    expect(expandBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Escape inside non-empty search input clears search without closing the expanded dialog
+    const search = root().querySelector<HTMLInputElement>(
+      '[data-testid="timeline-signal-search"]',
+    )!;
+    search.value = 'Brake';
+    search.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    search.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    // Even if Chromium CloseWatcher fires a native cancel event on keyup, dialog stays open
+    shell.dispatchEvent(new Event('cancel', { cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+    expect(search.value).toBe('');
+    expect(shell.open).toBe(true);
+    expect(shell.classList.contains('expanded')).toBe(true);
+
+    // Escape from a non-search input (e.g. shadow-DOM drawer input) must not clear signal search
+    search.value = 'Engine';
+    search.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    const otherInput = document.createElement('input');
+    shell.appendChild(otherInput);
+    const preventedFromOther = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    preventedFromOther.preventDefault();
+    otherInput.dispatchEvent(preventedFromOther);
+    fixture.detectChanges();
+    expect(search.value).toBe('Engine');
+    expect(shell.open).toBe(true);
+    otherInput.remove();
+
+    // Default-prevented Escape (e.g. chart unpinning cursor) does not close expanded dialog
+    const chartEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    chartEsc.preventDefault();
+    document.dispatchEvent(chartEsc);
+    shell.dispatchEvent(new Event('cancel', { cancelable: true }));
+    fixture.detectChanges();
+    expect(shell.open).toBe(true);
+    expect(shell.classList.contains('expanded')).toBe(true);
+
+    // Unhandled Escape on document closes expanded view
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    fixture.detectChanges();
+    expect(shell.open).toBe(false);
+    expect(shell.classList.contains('expanded')).toBe(false);
+    expect(shell.getAttribute('role')).toBe('none');
+    expect(expandBtn.textContent?.trim()).toBe('大きく表示');
+
+    // Run change resets expanded state unconditionally even when autoExpand stays true
+    expandBtn.click();
+    fixture.detectChanges();
+    expect(shell.open).toBe(true);
+    fixture.componentInstance.url.set('api/timeline/next-fail');
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(shell.open).toBe(false);
+    expect(shell.classList.contains('expanded')).toBe(false);
+
+    // Expanding while collapsed opens the timeline in one click, and closing toggle exits expanded mode
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    fixture.detectChanges();
+    expect(
+      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
+    ).toBe('false');
+    expandBtn.click();
+    fixture.detectChanges();
+    expect(shell.open).toBe(true);
+    expect(shell.classList.contains('expanded')).toBe(true);
+    expect(
+      root().querySelector('[data-testid="timeline-toggle"]')?.getAttribute('aria-expanded'),
+    ).toBe('true');
+
+    root().querySelector<HTMLButtonElement>('[data-testid="timeline-toggle"]')!.click();
+    fixture.detectChanges();
+    expect(shell.open).toBe(false);
+    expect(shell.classList.contains('expanded')).toBe(false);
+  });
 });

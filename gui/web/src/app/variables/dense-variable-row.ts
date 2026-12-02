@@ -405,7 +405,7 @@ export function splitSignalName(name: string): readonly string[] {
       cursor: pointer;
     }
     .num-field,
-    .enum-select {
+    select.enum-select {
       border: 1px solid var(--pw-border);
       border-radius: 4px;
       background-color: var(--pw-control-bg);
@@ -418,7 +418,7 @@ export function splitSignalName(name: string): readonly string[] {
       min-inline-size: 5rem;
       text-align: end;
     }
-    .enum-select {
+    select.enum-select {
       -webkit-appearance: none;
       -moz-appearance: none;
       appearance: none;
@@ -431,10 +431,11 @@ export function splitSignalName(name: string): readonly string[] {
       background-size: 10px 7px;
       line-height: 1.3;
     }
-    .enum-select::-ms-expand {
+    select.enum-select::-ms-expand,
+    select.enum-select::picker-icon {
       display: none;
     }
-    :host-context([dir='rtl']) .enum-select {
+    :host-context([dir='rtl']) select.enum-select {
       padding: 2px 6px 2px 22px;
       background-position: left 6px center;
     }

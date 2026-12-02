@@ -49,8 +49,93 @@
 
   // The token of the GUI server that serves this page: "#token=" in the address, taken out of it at once and kept
   // in this tab under the GUI's key (takeToken of its client library), else the one the tab keeps. A tab that the
-  // GUI's "Timeline" link opens starts with a copy of the GUI tab's sessionStorage.
+  // GUI's "Timeline" link opens starts with a copy of the GUI tab's sessionStorage; if opened without opener (e.g.
+  // middle-click or Ctrl+click), request the token from an open same-origin GUI tab via BroadcastChannel.
   const TOKEN_KEY = 'vehicle-sil-gui-token';
+  const AUTH_CHANNEL = 'vehicle-sil-gui-auth';
+
+  function storeToken(token) {
+    try {
+      window.sessionStorage?.setItem(TOKEN_KEY, token);
+    } catch {
+      // kept in memory only
+    }
+  }
+
+  function needsApiToken(src) {
+    if (typeof src !== 'string' || src === '') return false;
+    if (src.startsWith('/api/')) return true;
+    if (typeof location.href === 'string' && location.href !== '') {
+      try {
+        const parsed = new URL(src, location.href);
+        return parsed.origin === location.origin && parsed.pathname.startsWith('/api/');
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function makeNonce() {
+    const c = window.crypto;
+    if (c && typeof c.randomUUID === 'function') {
+      return c.randomUUID();
+    }
+    if (c && typeof c.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      c.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  function requestTokenFromChannel(timeoutMs = 400) {
+    const Channel = window.BroadcastChannel;
+    if (typeof Channel !== 'function') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let channel = null;
+      let settled = false;
+      let timer = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) window.clearTimeout(timer);
+        try {
+          channel?.close();
+        } catch {
+          // ignore
+        }
+        resolve(value);
+      };
+      try {
+        channel = new Channel(AUTH_CHANNEL);
+      } catch {
+        finish(null);
+        return;
+      }
+      const nonce = makeNonce();
+      channel.addEventListener('message', (event) => {
+        const data = event.data;
+        if (
+          data &&
+          typeof data === 'object' &&
+          data.type === 'token' &&
+          data.nonce === nonce &&
+          typeof data.token === 'string' &&
+          data.token.length > 0
+        ) {
+          storeToken(data.token);
+          finish(data.token);
+        }
+      });
+      timer = window.setTimeout(() => finish(null), timeoutMs);
+      try {
+        channel.postMessage({ type: 'need-token', nonce });
+      } catch {
+        finish(null);
+      }
+    });
+  }
 
   function takeToken() {
     let storage = null;
@@ -69,11 +154,7 @@
         token = null;
       }
       if (token) {
-        try {
-          storage?.setItem(TOKEN_KEY, token);
-        } catch {
-          // kept in memory only
-        }
+        storeToken(token);
         return token;
       }
     }
@@ -154,18 +235,31 @@
     if (file) readFile(file);
   });
 
-  const token = takeToken();
-  if (token) timeline.token = token;
   const embedded = $('timeline-data');
   const src = params.get('src');
   if (embedded && embedded.textContent.trim() !== '') {
+    const token = takeToken();
+    if (token) timeline.token = token;
     timeline.data = embedded.textContent;
   } else if (src) {
-    timeline.src = src;
     // "#token=" added to the address after a 401 changes only the hash: load the file again with it.
     window.addEventListener('hashchange', () => {
       const again = /(?:^#|&)token=/.test(location.hash) ? takeToken() : null;
       if (again) timeline.token = again;
     });
+    const token = takeToken();
+    if (token || !needsApiToken(src) || typeof window.BroadcastChannel !== 'function') {
+      if (token) timeline.token = token;
+      timeline.src = src;
+    } else {
+      requestTokenFromChannel().then((received) => {
+        const active = received || takeToken();
+        if (active) timeline.token = active;
+        timeline.src = src;
+      });
+    }
+  } else {
+    const token = takeToken();
+    if (token) timeline.token = token;
   }
 })();

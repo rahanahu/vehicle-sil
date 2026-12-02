@@ -50,6 +50,14 @@ import { formatCallFrame } from './scenario-panel';
       }
     </div>
     <dl class="facts">
+      @if (variant(); as v) {
+        <div>
+          <dt i18n>バリアント</dt>
+          <dd data-testid="result-variant">
+            <code lang="en">{{ v }}</code>
+          </dd>
+        </div>
+      }
       @if (result().simulation; as simulation) {
         <div>
           <dt i18n>終わり方</dt>
@@ -303,6 +311,8 @@ export class ResultPanel {
   readonly result = input.required<RunResult>();
   /** 正面の口の `status.result`: 結果の色と文は、ここから決める。 */
   readonly outcome = input.required<FrontResult>();
+  /** 実行に使われたバリアント（なければ null）。 */
+  readonly variant = input<string | null>(null);
   /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
   readonly rerunAllowed = input<boolean | null>(null);
   /** 「同じ条件で再実行」が押された。 */

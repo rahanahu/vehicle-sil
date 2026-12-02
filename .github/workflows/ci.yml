@@ -975,7 +975,9 @@ jobs:
       - name: Runner image version
         id: runner-img
         if: needs.changes.outputs.docs_only != 'true'
-        run: echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          lscpu | awk -F: '/^Model name:/{gsub(/^[ \t]+/, "", $2); m=$2} /^CPU\(s\):/{gsub(/^[ \t]+/, "", $2); c=$2} END{printf "runner-cpu: %s (%s vCPU)\n", m, c}' || true
       - name: Playwright version
         id: pw-ver
         if: needs.changes.outputs.docs_only != 'true'
@@ -997,7 +999,7 @@ jobs:
           mkdir -p "$deb_dir"
           ok=false
           if [ "${{ steps.apt-pw.outputs.cache-hit }}" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
-            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
+            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers --auto-deconfigure "$deb_dir"/*.deb &&
                sudo ldconfig &&
                (! command -v fc-cache > /dev/null 2>&1 || sudo fc-cache) &&
                npx playwright install-deps --dry-run chromium > /dev/null 2>&1; then
@@ -1021,14 +1023,21 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
           fi
           npx playwright install --only-shell chromium
-      # The server's tests run in the job gui-server at the same time (the two take about as long as each other).
+      # The server's tests and cross-layer protocol contract check run in gui-server at the same time (reusing the
+      # server run's protocol example export instead of re-running test_protocol_examples.py here).
       - name: Screen and examples
         if: needs.changes.outputs.docs_only != 'true'
-        run: python3 scripts/verify-gui.py --skip-server --skip-install --no-wait --tag ci
+        run: python3 scripts/verify-gui.py --skip-server --skip-contract --skip-install --no-wait --tag ci
       # The Workbench example (gui/web/workbench) has its own packages and build, and its browser tests skip
       # themselves unless VEHICLE_SIL_VERIFY_WORKBENCH is set (verify-web.py --workbench sets it).
-      - name: Install the packages of the Workbench
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: workbench-node-modules
         if: needs.changes.outputs.docs_only != 'true'
+        with:
+          path: gui/web/workbench/node_modules
+          key: workbench-node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-node.outputs.node-version }}-${{ hashFiles('gui/web/workbench/package-lock.json') }}
+      - name: Install the packages of the Workbench
+        if: needs.changes.outputs.docs_only != 'true' && steps.workbench-node-modules.outputs.cache-hit != 'true'
         run: npm --prefix gui/web/workbench ci --no-fund --no-audit
       - name: Workbench (build and browser tests)
         if: needs.changes.outputs.docs_only != 'true'
@@ -1066,8 +1075,9 @@ jobs:
             gui/web/test-results
           retention-days: 14
 
-  # The GUI server's tests against the stand-in launcher (no Node, no C++ build). Apart from the job gui so that
-  # the two run at the same time; also runs when a pull request changes only documents that these tests read.
+  # The GUI server's tests against the stand-in launcher (no C++ build), plus the cross-layer protocol contract check
+  # on non-docs-only runs so the server step's protocol example export is reused once instead of re-running in `gui`.
+  # Apart from the job `gui` so the two run in parallel; on docs-only PRs that touch `gui_doc_reads`, runs server tests only (no Node).
   gui-server:
     needs: changes
     if: needs.changes.outputs.gui_server == 'true'
@@ -1080,9 +1090,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: setup-node
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          node-version-file: gui/web/.nvmrc
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: web-node-modules
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          path: gui/web/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-node.outputs.node-version }}-${{ hashFiles('gui/web/package-lock.json') }}
+      - name: Install the packages
+        if: needs.changes.outputs.docs_only != 'true' && steps.web-node-modules.outputs.cache-hit != 'true'
+        working-directory: gui/web
+        run: npm ci
       - name: Server
-        run: python3 scripts/verify-gui.py --skip-web --no-wait --tag ci
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+        run: |
+          lscpu | awk -F: '/^Model name:/{gsub(/^[ \t]+/, "", $2); m=$2} /^CPU\(s\):/{gsub(/^[ \t]+/, "", $2); c=$2} END{printf "runner-cpu: %s (%s vCPU)\n", m, c}' || true
+          extra=()
+          if [ "$DOCS_ONLY" != "true" ]; then
+            extra+=(--with-contract)
+          fi
+          python3 scripts/verify-gui.py --skip-web "${extra[@]}" --no-wait --tag ci
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

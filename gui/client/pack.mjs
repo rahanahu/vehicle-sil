@@ -11,7 +11,7 @@
 // examples/gui_starter/README.md (and of README.ja.md), the example of the parts section of README.md and a use of the element type-check with the module
 // resolutions nodenext and bundler.
 // Exit codes: 0 made, 1 failed, 2 usage error.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -24,6 +24,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { buildElements } from './build-elements.mjs';
 import { buildTimelineEsm, bundle as buildTimelineBundle } from '../timeline/build.mjs';
@@ -329,6 +330,24 @@ function node(script, args, cwd, what = null) {
   }
 }
 
+function nodeAsync(script, args, cwd) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      process.execPath,
+      [script, ...args],
+      { cwd, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const output = `${stdout ?? ''}${stderr ?? ''}`.trim();
+          rejectPromise(new Error(output || error.message));
+        } else {
+          resolvePromise(stdout);
+        }
+      },
+    );
+  });
+}
+
 /** tsc writes the specifiers as written ('./client'); Node and moduleResolution nodenext need './client.js'. */
 function addExtensions(directory) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -426,12 +445,33 @@ function elementsReadme() {
   return [match[1]];
 }
 
+function fmtSec(ms) {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 /** Installs the package as a user would (node_modules/@vehicle-sil/gui-client) and uses it. */
-function check(packageDir, checkDir, tsc) {
+async function check(packageDir, checkDir, tsc) {
   rmSync(checkDir, { recursive: true, force: true });
   cpSync(packageDir, join(checkDir, 'node_modules', ...NAME.split('/')), { recursive: true });
   writeFileSync(join(checkDir, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
   const examples = readmeExamples();
+  const others = [
+    { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
+    { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
+    ...elementsReadme().map((code) => ({
+      what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
+      code,
+    })),
+  ];
+  const blocks = [...examples, ...others];
+  const fileNames = [];
+  const labelByFile = new Map();
+  blocks.forEach(({ what, code }, index) => {
+    const fileName = `example-${index}.ts`;
+    fileNames.push(fileName);
+    labelByFile.set(fileName, what);
+    writeFileSync(join(checkDir, fileName), `export {};\n${code}`);
+  });
   const base = {
     strict: true,
     noEmit: true,
@@ -440,24 +480,40 @@ function check(packageDir, checkDir, tsc) {
     lib: ['ES2022', 'DOM'],
     types: [],
   };
-  for (const [mode, settings] of [
+  const modes = [
     ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
     ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
-  ]) {
+  ];
+  const tTsc = performance.now();
+  const modeConfigs = modes.map(([mode, settings]) => {
     const config = join(checkDir, `tsconfig.${mode}.json`);
     writeFileSync(
       config,
-      JSON.stringify({ compilerOptions: { ...base, ...settings }, files: ['main.ts'] }),
+      JSON.stringify({ compilerOptions: { ...base, ...settings }, files: fileNames }),
     );
-    const others = [TIMELINE_EXAMPLE, ELEMENTS_EXAMPLE, ...elementsReadme()].map((code) => ({
-      what: null,
-      code,
-    }));
-    for (const { what, code } of [...examples, ...others]) {
-      writeFileSync(join(checkDir, 'main.ts'), `export {};\n${code}`);
-      node(tsc, ['-p', config], checkDir, what);
+    return { mode, config };
+  });
+  const results = await Promise.allSettled(
+    modeConfigs.map(({ config }) => nodeAsync(tsc, ['-p', config], checkDir)),
+  );
+  const failures = [];
+  for (let i = 0; i < results.length; i++) {
+    const res = results[i];
+    if (res.status === 'rejected') {
+      const { mode, config } = modeConfigs[i];
+      const raw = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      const attributed = raw.replace(/\b(example-\d+\.ts)\b/g, (match) => {
+        const label = labelByFile.get(match);
+        return label ? `${match} [${label}]` : match;
+      });
+      failures.push(`${mode} (${relative(REPOSITORY, tsc)} -p ${config}):\n${attributed}`);
     }
   }
+  if (failures.length > 0) {
+    fail(failures.join('\n\n'));
+  }
+  const tscMs = performance.now() - tTsc;
+  const tProbe = performance.now();
   const probe =
     `const m = await import('${NAME}');` +
     "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText']) " +
@@ -493,6 +549,8 @@ function check(packageDir, checkDir, tsc) {
   } catch (error) {
     fail(`importing ${NAME} with Node: ${String(error.stderr ?? error).trim()}`);
   }
+  const probeMs = performance.now() - tProbe;
+  return { tscMs, probeMs };
 }
 
 async function main() {
@@ -502,6 +560,7 @@ async function main() {
   rmSync(packageDir, { recursive: true, force: true });
   mkdirSync(packageDir, { recursive: true });
 
+  const tBuild = performance.now();
   const esbuild = fromWeb('esbuild');
   esbuild.buildSync({
     entryPoints: [join(CLIENT, 'src', 'index.ts')],
@@ -576,11 +635,13 @@ async function main() {
   // README.md links to the Japanese edition, so it goes along.
   stageReadme('README.ja.md', packageDir);
   cpSync(join(REPOSITORY, 'LICENSE'), join(packageDir, 'LICENSE'));
+  const buildMs = performance.now() - tBuild;
 
   const checkDir = join(args.out, 'check');
-  check(packageDir, checkDir, tsc);
+  const { tscMs, probeMs } = await check(packageDir, checkDir, tsc);
   rmSync(checkDir, { recursive: true, force: true });
 
+  const tPack = performance.now();
   const npm = process.env['npm_execpath'];
   const packArgs = ['pack', '--json', '--pack-destination', args.out];
   let packed;
@@ -618,11 +679,11 @@ async function main() {
   ]) {
     if (!files.includes(needed)) fail(`the package has no ${needed}`);
   }
+  const packMs = performance.now() - tPack;
   const tgz = join(args.out, packed.filename);
   console.log(
     `pack-client: ${relative(process.cwd(), tgz)} (${NAME} ${version}, ${files.length} files; ` +
-      'imported with Node, the example of examples/gui_starter and the timeline element type-checked with ' +
-      'nodenext and bundler)',
+      `Node + nodenext/bundler checked; build ${fmtSec(buildMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)}, pack ${fmtSec(packMs)})`,
   );
 }
 
