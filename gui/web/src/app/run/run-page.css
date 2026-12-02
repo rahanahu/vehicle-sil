@@ -32,9 +32,10 @@ app-run-status {
   gap: var(--app-space-2);
   margin-block-end: var(--app-space-3);
   padding: var(--app-space-2) var(--app-space-3);
-  border: 1px solid var(--mat-sys-outline-variant);
-  border-radius: var(--mat-sys-corner-small);
-  background: var(--mat-sys-surface-container-low);
+  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+  border-radius: 8px;
+  background: var(--pw-surface, var(--mat-sys-surface-container-low));
+  box-shadow: var(--pw-shadow-sm);
 }
 
 .can-chip-badge {
@@ -98,7 +99,6 @@ mat-card {
 }
 
 mat-card-content {
-  padding-block-start: var(--app-space-2);
   overflow-wrap: anywhere;
 }
 

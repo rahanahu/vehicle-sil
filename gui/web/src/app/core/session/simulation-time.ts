@@ -14,6 +14,9 @@ import { ServerInfo } from './server-info';
 
 export { ANSWER_TIMEOUT } from './gui-client';
 
+/** Default virtual-time step increment (ms) shared by header and TimePanel step controls. */
+export const DEFAULT_STEP_MS = 100;
+
 /**
  * シミュレーションの時刻の、Angular の包み: いまの仮想時間、速さ、一時停止、実際の速さ、遅れの数、最後の命令の結果を
  * signal で出し、時刻の命令（一時停止、再開、ステップ送り、速さの変更）を GUI サーバーへ送る。アプリ全体で 1 つ。

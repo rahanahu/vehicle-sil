@@ -82,10 +82,11 @@ import { VariableBinding } from './variable-binding';
     .frame {
       display: grid;
       gap: var(--app-space-1);
-      padding: var(--app-space-3);
-      border: 1px solid var(--mat-sys-outline-variant);
+      padding: 10px 12px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
       border-radius: var(--mat-sys-corner-medium);
-      background: var(--mat-sys-surface);
+      background: var(--pw-surface, var(--mat-sys-surface));
+      box-shadow: var(--pw-shadow-sm);
       min-inline-size: 0;
     }
 

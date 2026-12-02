@@ -831,7 +831,20 @@ export class RunPage {
     effect(() => {
       if (!this.running()) pageIntent.update(own());
     });
-    inject(DestroyRef).onDestroy(() => pageIntent.update(CLEARED_PAGE_INTENT));
+    effect(() => {
+      const file = this.selected();
+      if (this.running()) return;
+      this.run.setLaunchDraft({
+        file,
+        intent: this.intent(),
+        pageBlocked: this.blockedBy().length > 0,
+      });
+    });
+    const destroyRef = inject(DestroyRef);
+    destroyRef.onDestroy(() => {
+      pageIntent.update(CLEARED_PAGE_INTENT);
+      this.run.clearPageBlocking();
+    });
   }
 
   protected selectFile(file: string): void {

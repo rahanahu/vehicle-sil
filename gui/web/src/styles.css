@@ -50,25 +50,44 @@ mat-card.mat-mdc-card-outlined {
   box-shadow: var(--mat-sys-level1);
 }
 
-.mat-mdc-card-header {
-  padding: 12px 14px 0;
+mat-card .mat-mdc-card-header {
+  padding: 9px 14px;
+  background: var(--pw-surface-2);
+  border-block-end: 1px solid var(--pw-border-subtle);
+  border-start-start-radius: 7px;
+  border-start-end-radius: 7px;
+  align-items: center;
+  gap: 8px 10px;
 }
 
-.mat-mdc-card-content {
-  padding: 0 14px;
+mat-card .mat-mdc-card-header-text {
+  min-inline-size: 0;
+  flex: 1 1 auto;
 }
 
-.mat-mdc-card-content:first-child {
+mat-card .mat-mdc-card-header .mat-mdc-card-title {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--pw-text);
+}
+
+mat-card .mat-mdc-card-content {
+  padding: 12px 14px;
+}
+
+mat-card .mat-mdc-card-content:first-child {
   padding-top: 12px;
 }
 
-.mat-mdc-card-content:last-child {
+mat-card .mat-mdc-card-content:last-child {
   padding-bottom: 12px;
 }
 
-.mat-mdc-card-actions {
-  min-height: 40px;
-  padding: 6px 14px 10px;
+mat-card .mat-mdc-card-actions {
+  min-height: 38px;
+  padding: 8px 14px;
+  border-block-start: 1px solid var(--pw-border-subtle);
   gap: 8px;
 }
 
@@ -78,14 +97,38 @@ mat-card.mat-mdc-card-outlined {
   margin: 0;
 }
 
-/* Crisp workbench buttons */
+/* Crisp unified workbench buttons matching mockup .btn / .btn-primary */
 .mat-mdc-button-base.mdc-button {
   min-width: 48px;
   letter-spacing: 0.01em;
 }
 
-.mat-mdc-outlined-button:not(:disabled) {
+.mat-mdc-button-base.mat-mdc-outlined-button,
+.mat-mdc-button-base.mat-tonal-button {
   background-color: var(--pw-surface);
+  color: var(--pw-text);
+  border: 1px solid var(--pw-border);
+}
+
+.mat-mdc-button-base.mat-mdc-outlined-button:not(:disabled):not(.mat-mdc-button-disabled):hover,
+.mat-mdc-button-base.mat-tonal-button:not(:disabled):not(.mat-mdc-button-disabled):hover {
+  background-color: var(--pw-surface-2);
+}
+
+.mat-mdc-button-base.mat-mdc-outlined-button:is(:disabled, .mat-mdc-button-disabled),
+.mat-mdc-button-base.mat-tonal-button:is(:disabled, .mat-mdc-button-disabled) {
+  opacity: 0.48;
+}
+
+.mat-mdc-button-base.mat-mdc-unelevated-button:not(:disabled):not(.mat-mdc-button-disabled):hover {
+  filter: brightness(1.07);
+}
+
+.mat-mdc-button-base.mat-mdc-unelevated-button:is(:disabled, .mat-mdc-button-disabled) {
+  background-color: var(--pw-surface-muted);
+  color: var(--pw-text-muted);
+  border: 1px solid var(--pw-border-subtle);
+  opacity: 0.65;
 }
 
 button.mat-mdc-button-base:focus-visible,
@@ -94,13 +137,34 @@ a.mat-mdc-button-base:focus-visible {
   outline-offset: 2px;
 }
 
-/* Segmented button-toggle groups matching Tier 2 header controls */
-.mat-button-toggle-group-appearance-standard {
+/* Segmented button-toggle groups matching Tier 2 speed selector */
+mat-button-toggle-group.mat-button-toggle-group-appearance-standard {
+  padding: 2px;
+  gap: 2px;
   border-color: var(--pw-border);
+  border-radius: 6px;
+  background-color: var(--pw-surface-2);
 }
 
-.mat-button-toggle-appearance-standard .mat-button-toggle-label-content {
-  padding: 0 10px;
+mat-button-toggle-group.mat-button-toggle-group-appearance-standard
+  .mat-button-toggle
+  + .mat-button-toggle {
+  border-inline-start: none;
+}
+
+mat-button-toggle.mat-button-toggle-appearance-standard {
+  border-radius: 4px;
+}
+
+mat-button-toggle.mat-button-toggle-appearance-standard .mat-button-toggle-label-content {
+  padding: 0 9px;
+}
+
+mat-button-toggle.mat-button-toggle-appearance-standard:not(.mat-button-toggle-checked):not(
+    .mat-button-toggle-disabled
+  ):hover {
+  background-color: var(--pw-surface-muted);
+  color: var(--pw-text);
 }
 
 /* Compact workbench slide toggles */
@@ -116,7 +180,7 @@ a.mat-mdc-button-base:focus-visible {
 .mat-mdc-form-field.mat-form-field-appearance-fill
   .mat-mdc-text-field-wrapper.mdc-text-field--filled {
   height: auto;
-  min-height: var(--mat-form-field-container-height, 38px);
+  min-height: var(--mat-form-field-container-height, 40px);
   padding-inline: 10px;
   border: 1px solid var(--pw-border);
   border-radius: 6px;
@@ -186,7 +250,7 @@ a.mat-mdc-button-base:focus-visible {
 .mat-mdc-form-field.mat-form-field-appearance-fill
   .mdc-text-field--filled
   .mdc-floating-label--float-above {
-  transform: translateY(-16.5px) scale(0.75);
+  transform: translateY(-14.5px) scale(0.75);
 }
 
 .mat-mdc-form-field .mat-mdc-form-field-subscript-wrapper .mat-mdc-form-field-hint-wrapper,
@@ -194,46 +258,96 @@ a.mat-mdc-button-base:focus-visible {
   padding: 2px 4px 0;
 }
 
-/* Crisp select dropdowns, menus, and dialogs */
-div.mat-mdc-select-panel {
+/* Unified mat-select chevron & CDK overlay panels */
+.mat-mdc-form-field .mdc-text-field--no-label {
+  --mat-select-arrow-transform: none;
+}
+
+.mat-mdc-form-field .mat-mdc-select-arrow {
+  inline-size: 16px;
+  block-size: 16px;
+  margin-inline-start: 6px;
+  background: var(--pw-select-chevron) center / 12px 8px no-repeat;
+}
+
+.mat-mdc-form-field .mat-mdc-select-arrow svg {
+  opacity: 0;
+  pointer-events: none;
+}
+
+div.mat-mdc-select-panel,
+.cdk-overlay-pane .mat-mdc-select-panel,
+.mat-mdc-menu-panel,
+.cdk-overlay-pane .mat-mdc-menu-panel,
+.mat-mdc-autocomplete-panel,
+.cdk-overlay-pane .mat-mdc-autocomplete-panel {
+  background-color: var(--pw-surface);
+  color: var(--pw-text);
   border: 1px solid var(--pw-border);
   border-radius: 6px;
-  padding: 4px 0;
-  box-shadow: var(--pw-shadow-sm);
+  padding: 4px;
+  box-shadow: var(--pw-shadow-md);
+}
+
+.mat-mdc-menu-panel .mat-mdc-menu-content {
+  padding: 0;
 }
 
 .mat-mdc-option {
-  min-height: 36px;
-  font-size: 0.84375rem;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--pw-text);
 }
 
-.mat-mdc-menu-panel {
-  border: 1px solid var(--pw-border);
-  box-shadow: var(--pw-shadow-sm);
+.mat-mdc-option:hover:not(.mdc-list-item--disabled),
+.mat-mdc-option.mat-mdc-option-active:not(.mdc-list-item--disabled) {
+  background-color: var(--pw-surface-2);
+}
+
+.mat-mdc-option.mdc-list-item--selected:not(.mat-mdc-option-multiple):not(
+    .mdc-list-item--disabled
+  ) {
+  background-color: var(--pw-accent-soft);
+  color: var(--pw-accent-ink);
+  font-weight: 600;
+}
+
+.mat-mdc-menu-panel .mat-mdc-menu-item {
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 0.8125rem;
+}
+
+.mat-mdc-menu-panel .mat-mdc-menu-item:hover:not([disabled]) {
+  background-color: var(--pw-accent-soft);
 }
 
 .mat-mdc-dialog-surface {
   border: 1px solid var(--pw-border);
+  background-color: var(--pw-surface);
+  color: var(--pw-text);
 }
 
 /* Cohesive native <select> styling matching mat-select and Precision Workbench inputs */
 :where(select) {
   appearance: none;
   box-sizing: border-box;
-  min-block-size: 36px;
+  min-block-size: 30px;
   max-inline-size: 100%;
-  padding: 6px 28px 6px 10px;
+  padding: 4px 26px 4px 10px;
   border: 1px solid var(--pw-border);
   border-radius: 6px;
   background-color: var(--pw-surface-2);
   background-image: var(--pw-select-chevron);
   background-repeat: no-repeat;
-  background-position: right 10px center;
+  background-position: right 9px center;
   background-size: 12px 8px;
   color: var(--pw-text);
   font: inherit;
-  font-size: 0.84375rem;
-  line-height: 1.25rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
   cursor: pointer;
   transition:
     border-color 120ms ease,
@@ -242,8 +356,8 @@ div.mat-mdc-select-panel {
 }
 
 [dir='rtl'] :where(select) {
-  padding: 6px 10px 6px 28px;
-  background-position: left 10px center;
+  padding: 4px 10px 4px 26px;
+  background-position: left 9px center;
 }
 
 :where(select):hover:not(:disabled) {

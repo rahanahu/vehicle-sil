@@ -42,6 +42,16 @@ describe('App', () => {
     max: 1000,
     fastest: true,
   });
+  const startControl = signal({ ok: false, reason: null, caution: null });
+  const stopControl = signal({ ok: false, reason: null, caution: null });
+  const pauseControl = signal({ ok: false, reason: null, caution: null });
+  const resumeControl = signal({ ok: false, reason: null, caution: null });
+  const stepControl = signal({ ok: false, reason: null, caution: null, min_ms: 1, max_ms: 10_000 });
+  const launchDraft = signal<{
+    file: string | null;
+    intent: Record<string, unknown>;
+    pageBlocked: boolean;
+  } | null>(null);
   const target = signal<RunTarget | null>(null);
   const connectionState = signal<ConnectionState>('open');
   const session = signal<SessionView | null>(null);
@@ -54,6 +64,11 @@ describe('App', () => {
   });
   const starting = signal(false);
   let setSpeedCalls: { value: number | 'max'; target: RunTarget | null | undefined }[];
+  let startCalls: { intent: Record<string, unknown>; file: string }[];
+  let stopCount: number;
+  let pauseTargets: (RunTarget | null | undefined)[];
+  let resumeTargets: (RunTarget | null | undefined)[];
+  let stepCalls: { ms: number; target: RunTarget | null | undefined }[];
 
   beforeEach(async () => {
     localStorage.removeItem(THEME_STORAGE_KEY);
@@ -74,13 +89,32 @@ describe('App', () => {
       max: 1000,
       fastest: true,
     });
+    startControl.set({ ok: false, reason: null, caution: null });
+    stopControl.set({ ok: false, reason: null, caution: null });
+    pauseControl.set({ ok: false, reason: null, caution: null });
+    resumeControl.set({ ok: false, reason: null, caution: null });
+    stepControl.set({ ok: false, reason: null, caution: null, min_ms: 1, max_ms: 10_000 });
+    launchDraft.set(null);
     target.set(null);
     connectionState.set('open');
     session.set(null);
     status.set({ link: 'online', run: 'none', file: null, result: null, problem: null });
     starting.set(false);
     setSpeedCalls = [];
+    startCalls = [];
+    stopCount = 0;
+    pauseTargets = [];
+    resumeTargets = [];
+    stepCalls = [];
 
+    const controlsFn = () => ({
+      start: startControl(),
+      stop: stopControl(),
+      pause: pauseControl(),
+      resume: resumeControl(),
+      step: stepControl(),
+      speed: speedControl(),
+    });
     const mockTime = {
       target,
       simMs,
@@ -90,13 +124,36 @@ describe('App', () => {
       paced,
       behind,
       lateness,
-      controls: () => ({ speed: speedControl() }),
+      controls: controlsFn,
+      pause: (runTarget?: RunTarget | null) => {
+        pauseTargets.push(runTarget);
+        return Promise.resolve();
+      },
+      resume: (runTarget?: RunTarget | null) => {
+        resumeTargets.push(runTarget);
+        return Promise.resolve();
+      },
+      step: (ms: number, runTarget?: RunTarget | null) => {
+        stepCalls.push({ ms, target: runTarget });
+        return Promise.resolve();
+      },
       setSpeed: (value: number | 'max', runTarget?: RunTarget | null) => {
         setSpeedCalls.push({ value, target: runTarget });
         return Promise.resolve();
       },
     };
-    const mockRunCommands = { status, starting };
+    const mockRunCommands = {
+      status,
+      starting,
+      controls: controlsFn,
+      launchDraft,
+      start: (intent: Record<string, unknown>, file: string) => {
+        startCalls.push({ intent, file });
+      },
+      stop: () => {
+        stopCount += 1;
+      },
+    };
     const mockServer = { connectionState, session };
 
     await TestBed.configureTestingModule({
@@ -325,5 +382,77 @@ describe('App', () => {
     // Navigating to another route without fragment resets scrollTop to 0
     await router.navigateByUrl('/run');
     expect(mockScrollTop).toBe(0);
+  });
+
+  it('wires Tier 2 execution buttons (header-start, header-pause, header-step, header-stop) across states', async () => {
+    const runTarget = { run_id: 'run-42', instance: 'inst-1' };
+    target.set(runTarget);
+    status.set({ link: 'online', run: 'none', file: 'sim.yaml', result: null, problem: null });
+    launchDraft.set({ file: 'custom.yaml', intent: { variant: 'fast' }, pageBlocked: false });
+    startControl.set({ ok: true, reason: null, caution: null });
+
+    const fixture = TestBed.createComponent(App);
+    const element = fixture.nativeElement as HTMLElement;
+    await fixture.whenStable();
+
+    const startBtn = () => query(element, 'header-start') as HTMLButtonElement;
+    const pauseBtn = () => query(element, 'header-pause') as HTMLButtonElement;
+    const stepBtn = () => query(element, 'header-step') as HTMLButtonElement;
+    const stopBtn = () => query(element, 'header-stop') as HTMLButtonElement;
+
+    // Idle with ready draft: Start enabled, Pause/Step/Stop disabled
+    expect(startBtn().disabled).toBe(false);
+    expect(startBtn().textContent).toContain('開始');
+    expect(pauseBtn().disabled).toBe(true);
+    expect(stepBtn().disabled).toBe(true);
+    expect(stopBtn().disabled).toBe(true);
+
+    startBtn().click();
+    expect(startCalls).toEqual([{ intent: { variant: 'fast' }, file: 'custom.yaml' }]);
+
+    // Running state: Start disabled, Pause and Stop enabled
+    startControl.set({ ok: false, reason: null, caution: null });
+    stopControl.set({ ok: true, reason: null, caution: null });
+    pauseControl.set({ ok: true, reason: null, caution: null });
+    paused.set(false);
+    status.set({
+      link: 'online',
+      run: 'running',
+      file: 'custom.yaml',
+      result: null,
+      problem: null,
+    });
+    await fixture.whenStable();
+
+    expect(startBtn().disabled).toBe(true);
+    expect(pauseBtn().disabled).toBe(false);
+    expect(stepBtn().disabled).toBe(true);
+    expect(stopBtn().disabled).toBe(false);
+
+    pauseBtn().click();
+    expect(pauseTargets).toEqual([runTarget]);
+
+    // Paused state: header-start switches to Resume and Step becomes enabled
+    paused.set(true);
+    status.set({ link: 'online', run: 'paused', file: 'custom.yaml', result: null, problem: null });
+    pauseControl.set({ ok: false, reason: null, caution: null });
+    resumeControl.set({ ok: true, reason: null, caution: null });
+    stepControl.set({ ok: true, reason: null, caution: null, min_ms: 10, max_ms: 500 });
+    await fixture.whenStable();
+
+    expect(startBtn().disabled).toBe(false);
+    expect(startBtn().textContent).toContain('再開');
+    expect(pauseBtn().disabled).toBe(true);
+    expect(stepBtn().disabled).toBe(false);
+    expect(stopBtn().disabled).toBe(false);
+
+    stepBtn().click();
+    expect(stepCalls).toEqual([{ ms: 100, target: runTarget }]);
+
+    startBtn().click();
+    expect(resumeTargets).toEqual([runTarget]);
+
+    stopBtn().click();
+    expect(stopCount).toBe(1);
   });
 });

@@ -455,22 +455,22 @@ interface Notice {
       appearance: none;
       display: inline-flex;
       align-items: center;
-      min-block-size: 30px;
+      min-block-size: 28px;
       border: 1px solid var(--pw-border);
-      border-radius: 999px;
-      background: var(--pw-surface-2);
+      border-radius: 6px;
+      background: var(--pw-surface);
       color: var(--pw-text-muted);
       font-size: 0.8125rem;
       font-weight: 600;
       line-height: 1.25;
-      padding: 4px 12px;
+      padding: 4px 11px;
       cursor: pointer;
       max-inline-size: 100%;
       overflow-wrap: anywhere;
     }
 
     .ecu-pill:hover {
-      background: var(--pw-surface-muted);
+      background: var(--pw-surface-2);
       color: var(--pw-text);
     }
 
@@ -491,12 +491,13 @@ interface Notice {
 
     .segmented {
       display: inline-flex;
-      align-items: stretch;
-      block-size: 30px;
+      align-items: center;
+      padding: 2px;
+      gap: 2px;
+      min-block-size: 30px;
       border: 1px solid var(--pw-border);
       border-radius: 6px;
-      background: var(--pw-surface-subtle);
-      overflow: hidden;
+      background: var(--pw-surface-2);
       max-inline-size: 100%;
     }
 
@@ -504,20 +505,17 @@ interface Notice {
       appearance: none;
       display: inline-flex;
       align-items: center;
+      min-block-size: 24px;
       border: 0;
-      border-inline-end: 1px solid var(--pw-border-subtle);
+      border-radius: 4px;
       background: transparent;
       color: var(--pw-text-muted);
-      font-size: 0.78rem;
+      font-size: 0.75rem;
       font-weight: 600;
-      line-height: 1;
-      padding: 0 10px;
+      line-height: 1.25;
+      padding: 3px 9px;
       cursor: pointer;
       white-space: nowrap;
-    }
-
-    .seg-btn:last-child {
-      border-inline-end: 0;
     }
 
     .seg-btn:hover {
@@ -549,9 +547,9 @@ interface Notice {
       flex: 1 1 11rem;
       max-inline-size: 20rem;
       min-inline-size: 0;
-      --mat-form-field-container-height: 34px;
-      --mat-form-field-filled-with-label-container-padding-top: 13px;
-      --mat-form-field-filled-with-label-container-padding-bottom: 1px;
+      --mat-form-field-container-height: 36px;
+      --mat-form-field-filled-with-label-container-padding-top: 14px;
+      --mat-form-field-filled-with-label-container-padding-bottom: 2px;
     }
 
     .count,

@@ -15,6 +15,9 @@
   <div class="workspace" [class.has-editor]="draft() !== null">
     <div class="workspace-main">
       <mat-card appearance="outlined">
+        <mat-card-header>
+          <mat-card-title><h2 i18n>構成ファイル</h2></mat-card-title>
+        </mat-card-header>
         <mat-card-content>
           @if (configs.hasValue()) {
             <div class="bar">
@@ -124,8 +127,10 @@
         }
 
         <mat-card appearance="outlined">
+          <mat-card-header>
+            <mat-card-title><h2 i18n>照合の結果</h2></mat-card-title>
+          </mat-card-header>
           <mat-card-content>
-            <h2 i18n>照合の結果</h2>
             @if (outcome(); as label) {
               <p data-testid="design-outcome" [attr.data-result]="answer()?.result?.result">
                 {{ label }}
@@ -183,8 +188,10 @@
 
         @if (design(); as d) {
           <mat-card appearance="outlined">
+            <mat-card-header>
+              <mat-card-title><h2 i18n>ネットワーク</h2></mat-card-title>
+            </mat-card-header>
             <mat-card-content>
-              <h2 i18n>ネットワーク</h2>
               <ul class="rows" data-testid="design-networks">
                 @for (network of d.networks; track network.name) {
                   <li class="row" [attr.data-testid]="'network-' + network.name">
@@ -267,8 +274,10 @@
           </mat-card>
 
           <mat-card appearance="outlined">
+            <mat-card-header>
+              <mat-card-title><h2 i18n>participant のチャネル</h2></mat-card-title>
+            </mat-card-header>
             <mat-card-content>
-              <h2 i18n>participant のチャネル</h2>
               @for (p of d.participants; track p.name) {
                 <section class="participant" [attr.data-testid]="'participant-' + p.name">
                   <div class="row">
@@ -376,8 +385,10 @@
     @if (draft() !== null) {
       <div class="workspace-side">
         <mat-card appearance="outlined" class="editor-card">
+          <mat-card-header>
+            <mat-card-title><h2 i18n>文</h2></mat-card-title>
+          </mat-card-header>
           <mat-card-content>
-            <h2 i18n>文</h2>
             <textarea
               #editor
               class="editor"

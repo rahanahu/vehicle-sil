@@ -618,6 +618,30 @@
       "source": "停止中",
       "target": "Stopping"
     },
+    "headerExecGroupLabel": {
+      "source": "実行操作",
+      "target": "Execution controls"
+    },
+    "headerStart": {
+      "source": "開始",
+      "target": "Start"
+    },
+    "headerResume": {
+      "source": "再開",
+      "target": "Resume"
+    },
+    "headerPause": {
+      "source": "一時停止",
+      "target": "Pause"
+    },
+    "headerStep": {
+      "source": "ステップ",
+      "target": "Step"
+    },
+    "headerStop": {
+      "source": "停止",
+      "target": "Stop"
+    },
     "1483151911201142225": {
       "source": "一時停止中",
       "target": "Paused"

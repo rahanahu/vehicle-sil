@@ -1,4 +1,4 @@
-import { Injectable, computed, inject } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import {
   ActionError,
   CheckResult,
@@ -7,6 +7,13 @@ import {
   RunTarget,
 } from '@vehicle-sil/gui-client';
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
+
+/** Active Run-page launch target and validation state shared with Tier 2 header controls. */
+export interface LaunchDraft {
+  readonly file: string | null;
+  readonly intent: Intent;
+  readonly pageBlocked: boolean;
+}
 
 /**
  * 実行の照合と操作（開始、順に止める、待たずに止める）の、Angular の包み。アプリ全体で 1 つ。操作の可否と理由は
@@ -29,6 +36,10 @@ export class RunCommands {
   readonly stopping = readableSignal(this.control.currentStopping);
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
+
+  private readonly draftState = signal<LaunchDraft | null>(null);
+  /** Latest configuration file and intent selected on the Run page, if any. */
+  readonly launchDraft = this.draftState.asReadonly();
 
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
   /**
@@ -63,6 +74,18 @@ export class RunCommands {
   /** 待たずに止める（participant を強制終了する）。 */
   forceStop(target?: RunTarget): void {
     this.send('force_stop', () => this.front.run.forceStop(target));
+  }
+
+  /** Publish the Run page's selected file, intent, and whether page validation currently blocks start. */
+  setLaunchDraft(draft: LaunchDraft): void {
+    this.draftState.set(draft);
+  }
+
+  /** Clear transient page-level check/validation blocking when leaving the Run page. */
+  clearPageBlocking(): void {
+    this.draftState.update((current) =>
+      current && current.pageBlocked ? { ...current, pageBlocked: false } : current,
+    );
   }
 
   private send(op: OperationName, operation: () => Promise<void>): void {

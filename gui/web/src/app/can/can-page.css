@@ -21,6 +21,8 @@ h1 {
 
 h2 {
   font: var(--mat-sys-title-medium);
+  font-size: 0.8125rem;
+  font-weight: 700;
 }
 
 p,
@@ -49,9 +51,10 @@ p,
 }
 
 .box {
-  border: 1px solid var(--b);
-  border-radius: var(--r);
-  background: var(--mat-sys-surface-container-lowest);
+  border: 1px solid var(--pw-border, var(--b));
+  border-radius: 8px;
+  background: var(--pw-surface, var(--mat-sys-surface-container-lowest));
+  box-shadow: var(--pw-shadow-sm);
 }
 
 .pad {
@@ -150,12 +153,13 @@ th,
 
 .seg {
   display: inline-flex;
-  align-items: stretch;
-  block-size: 30px;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  min-block-size: 30px;
   border: 1px solid var(--pw-border, var(--b));
   border-radius: 6px;
-  background: var(--pw-surface-subtle, var(--mat-sys-surface-container-low));
-  overflow: hidden;
+  background: var(--pw-surface-2, var(--mat-sys-surface-container-low));
   max-inline-size: 100%;
 }
 
@@ -165,21 +169,18 @@ th,
   font: inherit;
   font-size: 0.78rem;
   font-weight: 600;
-  line-height: 1;
-  padding: 0 11px;
+  line-height: 1.25;
+  padding: 3px 10px;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .seg-btn {
+  min-block-size: 24px;
   border: 0;
-  border-inline-end: 1px solid var(--pw-border-subtle, var(--b));
+  border-radius: 4px;
   background: transparent;
   color: var(--m);
-}
-
-.seg-btn:last-child {
-  border-inline-end: 0;
 }
 
 .seg-btn:hover:not(:disabled):not([aria-pressed='true']),
@@ -196,18 +197,21 @@ th,
 .tool-btn {
   display: inline-flex;
   align-items: center;
+  min-block-size: 30px;
   block-size: 30px;
   border: 1px solid var(--pw-border, var(--b));
   border-radius: 6px;
   background: var(--pw-surface, var(--mat-sys-surface));
   color: var(--mat-sys-on-surface);
+  font-size: 0.8125rem;
+  font-weight: 500;
   text-decoration: none;
 }
 
 .tool-btn[aria-pressed='true'] {
   border-color: var(--pw-accent, var(--mat-sys-primary));
-  background: var(--mat-sys-secondary-container);
-  color: var(--mat-sys-on-secondary-container);
+  background: var(--pw-accent-soft, var(--mat-sys-secondary-container));
+  color: var(--pw-accent-ink, var(--mat-sys-on-secondary-container));
 }
 
 .tool-btn:disabled {
@@ -263,7 +267,7 @@ th,
   min-inline-size: 0;
   block-size: 100%;
   border: 0;
-  background: transparent;
+  background-color: transparent;
   color: var(--mat-sys-on-surface);
   font: inherit;
   font-size: 0.8rem;
@@ -272,10 +276,18 @@ th,
 }
 
 .f-sel {
+  min-block-size: 28px;
   height: 28px;
-  padding-inline: 8px 24px;
+  padding: 2px 26px 2px 8px;
+  background-color: transparent;
+  background-position: right 8px center;
   font-size: 0.78rem;
   cursor: pointer;
+}
+
+[dir='rtl'] .f-sel {
+  padding: 2px 8px 2px 26px;
+  background-position: left 8px center;
 }
 
 .f-sel option {

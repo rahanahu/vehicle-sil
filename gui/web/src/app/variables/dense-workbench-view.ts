@@ -166,13 +166,13 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      min-block-size: 28px;
-      padding: 3px 10px;
+      min-block-size: 26px;
+      padding: 3px 9px;
       border: 1px solid var(--pw-border);
-      border-radius: 999px;
-      background: var(--pw-surface-2);
+      border-radius: 5px;
+      background: var(--pw-surface);
       color: var(--pw-text-muted);
-      font-size: 0.78rem;
+      font-size: 0.75rem;
       font-weight: 600;
       line-height: 1.25;
       cursor: pointer;
@@ -180,7 +180,7 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
     }
 
     .filter-chip:hover {
-      background: var(--pw-surface-muted);
+      background: var(--pw-surface-2);
       color: var(--pw-text);
     }
 
@@ -246,7 +246,7 @@ const FILTER_CHIPS: readonly FilterChipSpec[] = [
     .ecu-count {
       font-size: 0.75rem;
       padding: 1px 7px;
-      border-radius: 999px;
+      border-radius: 4px;
       background: var(--pw-surface-muted);
       color: var(--pw-text-muted);
       font-weight: 600;

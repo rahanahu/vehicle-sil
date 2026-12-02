@@ -12,9 +12,9 @@
   align-items: center;
   gap: var(--app-space-2) var(--app-space-3);
   padding: var(--app-space-2) var(--app-space-3);
-  border: 1px solid var(--mat-sys-outline-variant);
+  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
   border-radius: var(--mat-sys-corner-medium);
-  background: var(--mat-sys-surface-container);
+  background: var(--pw-surface, var(--mat-sys-surface-container));
   color: var(--mat-sys-on-surface);
   box-shadow: var(--mat-sys-level1);
 }
@@ -25,9 +25,10 @@
   gap: var(--app-space-2);
 }
 
-.stop {
-  --mat-button-filled-container-color: var(--mat-sys-error);
-  --mat-button-filled-label-text-color: var(--mat-sys-on-error);
+.stop:not(:disabled):not(.mat-mdc-button-disabled) {
+  --mat-button-filled-container-color: var(--pw-error-soft, var(--mat-sys-error));
+  --mat-button-filled-label-text-color: var(--pw-error, var(--mat-sys-on-error));
+  border: 1px solid var(--pw-error-border, var(--mat-sys-error));
 }
 
 /*
@@ -45,8 +46,8 @@
 }
 
 .force {
-  --mat-button-outlined-label-text-color: var(--mat-sys-error);
-  --mat-button-outlined-outline-color: var(--mat-sys-error);
+  --mat-button-outlined-label-text-color: var(--pw-error, var(--mat-sys-error));
+  --mat-button-outlined-outline-color: var(--pw-error-border, var(--mat-sys-error));
 }
 
 .state {
