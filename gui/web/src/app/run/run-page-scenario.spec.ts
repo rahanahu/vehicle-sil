@@ -1141,9 +1141,15 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(page.scenarioChoice()).toBe(firstScenario);
     expect(disabled(button(fixture, 'start'))).toBe(true);
 
-    // Enable Tier 2 FreeRun override -> RunPage keeps its saved scenario, but Start unblocks and strips scenario fields
+    // Enable Tier 2 FreeRun override -> check re-runs without scenario fields, RunPage keeps saved scenario, Start unblocks
     freeRunBtn.click();
     TestBed.tick();
+    const freeRunCheck = await checkRequest();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['case']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    freeRunCheck.flush(response('check-passed'));
+    await settle();
     await advance(1);
     await settle();
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
@@ -1160,5 +1166,74 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       'true',
     );
     expect(page.scenarioChoice()).toBe(firstScenario);
+  });
+
+  it('rechecks FreeRun intent and enables Start when a scenario fails check with missing required params', async () => {
+    const fixture = await openWithFiles();
+    (await checkRequest()).flush(response('check-passed'));
+    await settle();
+
+    const scenariosList = (response('scenarios') as { scenarios: { path: string }[] }).scenarios;
+    const firstScenario = scenariosList[0].path;
+    const page = harness.runPage<{
+      scenarioChoice: () => string | null;
+      selectScenario: (s: string | null) => void;
+    }>(fixture);
+    const freeRunBtn = button(fixture, 'header-freerun');
+    const baseCheck = response('check-passed') as { check: Record<string, unknown> };
+
+    page.selectScenario(firstScenario);
+    TestBed.tick();
+    const scenarioCheck = await checkRequest();
+    expect(scenarioCheck.request.body).toMatchObject({ scenario: firstScenario });
+    scenarioCheck.flush({
+      check: {
+        ...baseCheck.check,
+        result: 'failed',
+        errors: 1,
+        findings: [
+          {
+            severity: 'error',
+            code: 'missing-scenario-param',
+            file: firstScenario,
+            line: null,
+            participant: null,
+            network: null,
+            message: 'missing required parameter throttle',
+            detail: null,
+          },
+        ],
+        scenario: {
+          file: firstScenario,
+          name: 'fails',
+          case: null,
+          cases: [],
+          steps: 0,
+          params: [],
+          param_meta: [{ name: 'throttle', type: 'integer', required: true }],
+          missing_params: ['throttle'],
+        },
+      },
+    });
+    await settle();
+    expect(button(fixture, 'start').getAttribute('aria-disabled')).toBe('true');
+
+    freeRunBtn.click();
+    TestBed.tick();
+    const freeRunCheck = await checkRequest();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((freeRunCheck.request.body as Record<string, unknown>)['params']).toBeUndefined();
+    freeRunCheck.flush(response('check-passed'));
+    await settle();
+    await advance(1);
+    await settle();
+
+    expect(button(fixture, 'start').getAttribute('aria-disabled')).toBeNull();
+    expect(page.scenarioChoice()).toBe(firstScenario);
+
+    button(fixture, 'start').click();
+    const runReq = harness.http.expectOne('api/run');
+    expect((runReq.request.body as Record<string, unknown>)['scenario']).toBeUndefined();
+    expect((runReq.request.body as Record<string, unknown>)['params']).toBeUndefined();
   });
 });

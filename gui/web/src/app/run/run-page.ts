@@ -44,6 +44,7 @@ import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
+import { withoutScenarioFields } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CheckPanel } from './check-panel';
@@ -702,7 +703,10 @@ export class RunPage {
         this.running()
       )
         return undefined;
-      return { file, intent: this.intent(), again: this.rechecks() };
+      const intent = this.run.freeRunOverride()
+        ? withoutScenarioFields(this.intent())
+        : this.intent();
+      return { file, intent, again: this.rechecks() };
     },
     loader: async ({ params, abortSignal }) => {
       await wait(CHECK_DELAY_MS, abortSignal);
@@ -803,7 +807,6 @@ export class RunPage {
       checkIsLoading: this.check.isLoading(),
       checkError: this.check.error(),
       shownCheck: this.shownCheck(),
-      ignoreScenarioGuidance: freeRun,
     });
   });
 
@@ -999,7 +1002,13 @@ export class RunPage {
     // 画面の欄を pageIntent に書く（外につなぐ先は部品が書く）。走行中は書かない（部品は隠れていて、照合もしない）。
     // ページを離れたら消す（ほかのページや次の読み込みに残さない）。構成ファイルを替えたら、欄はそのファイルの選択に
     // 戻り、それを書く
-    const own = computed(() => ownPageIntent(this.intent()), { equal: sameIntent });
+    const own = computed(
+      () =>
+        ownPageIntent(
+          this.run.freeRunOverride() ? withoutScenarioFields(this.intent()) : this.intent(),
+        ),
+      { equal: sameIntent },
+    );
     effect(() => {
       if (!this.running()) pageIntent.update(own());
     });
