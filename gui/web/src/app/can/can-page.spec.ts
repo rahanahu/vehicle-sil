@@ -1021,4 +1021,113 @@ describe('CanPage replay & cross-navigation', () => {
     expect(byId('can-replay-error')).not.toBeNull();
     expect(rows()).toHaveLength(0);
   });
+
+  it('re-focuses failure frame from replay banner button even when focusAtMs already equals failureAtMs', () => {
+    const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
+      at_ms: i + 1,
+      network: 'J1939_CAN',
+      id: 0x18ef2100 + i,
+      extended: true,
+      dlc: 2,
+      data: 'AA01',
+    }));
+
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fail-run', at: '50' }));
+    TestBed.tick();
+    httpMock
+      .expectOne('api/timeline/fail-run')
+      .flush(JSON.stringify(timelineDoc({ can_frames: frames })));
+    TestBed.tick();
+
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Selecting another row and then clicking the failure button re-selects the failure frame
+    const rendered = rows();
+    rendered[rendered.length - 1].click();
+    TestBed.tick();
+    expect(text('inspector-time')).toBe('340.000');
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Closing Inspector and then clicking the failure button re-opens Inspector at the failure frame
+    byId('inspector-close')?.click();
+    TestBed.tick();
+    expect(byId('can-inspector')).toBeNull();
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(byId('can-inspector')).not.toBeNull();
+    expect(text('inspector-time')).toBe('50.000');
+
+    // Switching to Latest view, clicking a row, then clicking the failure button returns to Trace and clears latest metadata
+    byId('view-latest')?.click();
+    TestBed.tick();
+    const latest = el().querySelector<HTMLElement>('[data-testid="can-latest-row"]');
+    expect(latest).not.toBeNull();
+    latest?.click();
+    TestBed.tick();
+    expect(byId('inspector-latest-meta')).not.toBeNull();
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(byId('can-trace-table')).not.toBeNull();
+    expect(byId('inspector-latest-meta')).toBeNull();
+    expect(text('inspector-time')).toBe('50.000');
+  });
+
+  it('does not bounce back on can-reset-window during ?at= replay and re-expands on failure button click', () => {
+    const frames = Array.from({ length: DEFAULT_RENDER_WINDOW + 40 }, (_, i) => ({
+      at_ms: i + 1,
+      network: 'J1939_CAN',
+      id: 0x18ef2100,
+      extended: true,
+      dlc: 2,
+      data: 'AA01',
+    }));
+
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fail-window', at: '10' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/fail-window').flush(
+      JSON.stringify(
+        timelineDoc({
+          scenario: {
+            file: 'scenarios/fails.yaml',
+            name: 'window test',
+            status: 'failed',
+            over_at_ms: 10,
+          },
+          steps: [
+            {
+              index: 1,
+              kind: 'expect',
+              status: 'failed',
+              start_ms: 10,
+              at_ms: 10,
+              failed: { at_ms: 10 },
+            },
+          ],
+          can_frames: frames,
+        }),
+      ),
+    );
+    TestBed.tick();
+
+    expect(rows()).toHaveLength(331);
+
+    // Load all 340 frames so can-reset-window appears (hiddenEarlierCount === 0), then reset to DEFAULT_RENDER_WINDOW
+    byId('can-load-earlier')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(340);
+
+    byId('can-reset-window')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(DEFAULT_RENDER_WINDOW);
+
+    byId('can-replay-failure-btn')?.click();
+    TestBed.tick();
+    expect(rows()).toHaveLength(331);
+    expect(text('inspector-time')).toBe('10.000');
+  });
 });

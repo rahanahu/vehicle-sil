@@ -8,6 +8,7 @@ import {
   inject,
   linkedSignal,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
@@ -243,6 +244,7 @@ export class CanPage {
 
   /** リプレイ時のフォーカス仮想時刻（`?at=<ms>`）。 */
   protected readonly focusAtMs = signal<number | null>(null);
+  private readonly focusRequestSeq = signal(0);
 
   /** 表示ビュー: 時系列 Trace（既定）または ID 別最新値。 */
   protected readonly viewKind = signal<CanViewKind>('trace');
@@ -566,7 +568,13 @@ export class CanPage {
     const target = this.inspectorTimelineUrl();
     const sessionUrl = normalizeTimelineApiPath(this.server.session()?.timelineUrl ?? null);
     const frame = this.selectedFrame();
-    return target !== null && sessionUrl !== null && target === sessionUrl && frame?.atMs !== null;
+    return (
+      target !== null &&
+      sessionUrl !== null &&
+      target === sessionUrl &&
+      frame !== null &&
+      frame.atMs !== null
+    );
   });
 
   /** 選択中フレームの時刻を別タブのスタンドアロン時間の軸ページで開く URL。 */
@@ -613,6 +621,7 @@ export class CanPage {
           if (modeParam) this.mode.set(modeParam);
           const nextAt = parseFiniteNonNegativeMs(params.get('at'));
           this.focusAtMs.set(nextAt);
+          if (nextAt !== null) this.focusRequestSeq.update((v) => v + 1);
 
           const rawTimeline = params.get('timeline');
           if (rawTimeline === null) {
@@ -654,18 +663,18 @@ export class CanPage {
       if (!this.isReplay()) return;
       const atMs = this.focusAtMs();
       const model = this.replayModel();
+      const reqSeq = this.focusRequestSeq();
       if (atMs === null || !model) return;
       const filtered = this.filteredFrames();
       const match = findNearestFrameMatch(filtered, atMs);
       if (!match) return;
 
-      const needed = filtered.length - match.primaryIndex;
-      if (this.renderWindow() < needed) {
-        this.renderWindow.set(needed);
-      }
-
-      const key = `${this.replayVersion()}:${atMs}`;
+      const key = `${this.replayVersion()}:${atMs}:${reqSeq}`;
       if (this.focusAppliedKey !== key) {
+        const needed = filtered.length - match.primaryIndex;
+        if (untracked(() => this.renderWindow()) < needed) {
+          this.renderWindow.set(needed);
+        }
         this.focusAppliedKey = key;
         this.selectedFrame.set(filtered[match.primaryIndex]);
         this.selectedLatestMeta.set(null);
@@ -681,8 +690,9 @@ export class CanPage {
       if (!el || rows.length === 0) return;
 
       if (this.isReplay()) {
-        // focusMatch() を購読し、フォーカス更新後に最寄り行を中央へスクロールする
+        // focusMatch() と focusRequestSeq() を購読し、フォーカス更新後に最寄り行を中央へスクロールする
         this.focusMatch();
+        this.focusRequestSeq();
         if (!this.pendingFocusScroll) return;
         const target = el.querySelector<HTMLElement>(
           '[data-testid="can-row"][data-focus-nearest="true"]',
@@ -772,6 +782,7 @@ export class CanPage {
     this.focusAppliedKey = null;
     this.pendingFocusScroll = true;
     this.focusAtMs.set(at);
+    this.focusRequestSeq.update((v) => v + 1);
   }
 
   protected openTimelineAt(atMs: number | null): void {
@@ -889,7 +900,7 @@ export class CanPage {
   protected destText(frame: CanFrame): string {
     const j = frame.j1939;
     if (!j) return '—';
-    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '0xFF';
+    if (j.daKind === 'global' || j.daKind === 'specific') return j.daHex ?? '—';
     return '—';
   }
 

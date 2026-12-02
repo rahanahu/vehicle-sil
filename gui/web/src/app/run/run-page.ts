@@ -9,6 +9,7 @@ import {
   linkedSignal,
   resource,
   signal,
+  untracked,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
@@ -18,7 +19,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatRadioModule } from '@angular/material/radio';
 import { MatSelectModule } from '@angular/material/select';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
   AfterScenario,
   CaseOption,
@@ -170,6 +171,7 @@ export class RunPage {
   private readonly language = inject(LanguageChoice);
   private readonly locale = inject(LOCALE_ID);
   private readonly route = inject(ActivatedRoute, { optional: true });
+  private readonly router = inject(Router, { optional: true });
   /** クエリ引数 `?at=<ms>` で指定されたタイムライン初期カーソル時刻（なければ null）。 */
   protected readonly initialTimelineCursor = signal<number | null>(
     parseFiniteNonNegativeMs(this.route?.snapshot.queryParamMap.get('at') ?? null),
@@ -786,6 +788,14 @@ export class RunPage {
     this.route?.queryParamMap.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
     });
+    let lastSessionId: string | null = null;
+    effect(() => {
+      const id = this.session()?.id ?? null;
+      if (id !== null && lastSessionId !== null && id !== lastSessionId) {
+        untracked(() => this.clearInitialTimelineCursor());
+      }
+      if (id !== null) lastSessionId = id;
+    });
     this.language.keep(
       'run',
       (): RunChoices => ({
@@ -834,6 +844,7 @@ export class RunPage {
   protected start(): void {
     const file = this.selected();
     if (file === null) return;
+    this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     this.run.start(this.intent(), file);
   }
@@ -881,8 +892,23 @@ export class RunPage {
   protected rerunSession(): void {
     const session = this.session();
     if (!session?.intent || !this.rerunAllowed()) return;
+    this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     this.run.start({ ...session.intent }, session.file);
+  }
+
+  private clearInitialTimelineCursor(): void {
+    if (this.initialTimelineCursor() !== null) {
+      this.initialTimelineCursor.set(null);
+    }
+    if (this.route?.snapshot.queryParamMap.has('at')) {
+      void this.router?.navigate([], {
+        relativeTo: this.route,
+        queryParams: { at: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+    }
   }
 
   /** 手動実行のタイムラインを別タブの時間の軸ページで開く URL。 */
