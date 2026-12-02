@@ -56,24 +56,32 @@ set_tests_properties(serve.tools PROPERTIES
 
 _vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 600)
 
-# #1 (50 Run 1-ECU + 20 Run 10-ECU vt=0), #2 (Cold equivalence, protocols, faults, binary swap),
+# #1 (50 Run 1-ECU and 20 Run 10-ECU vt=0), #2 (Cold equivalence, protocols, faults, binary swap),
 # #10 (fixed registry refusal, manual refusal, LIN repetitions), #11 (prepare/status/stop/force).
-# Split across 3 parallel CTest entries with isolated scratch directories so the 10-ECU repetition
-# run and the equivalence/extension runs overlap on multi-core runners.
+# Split across 4 parallel CTest entries with isolated scratch directories; only the 10-ECU
+# repetition run reserves 2 slots under TSan.
 add_test(NAME serve.basic
          COMMAND "${_serve_python}" -m unittest -v
-           test_serve_basic.ServeBasicAcceptanceTest.test_01_many_runs_same_launcher_vt0_1ecu_and_10ecu
+           test_serve_basic.ServeBasicAcceptanceTest.test_01a_many_runs_same_launcher_vt0_1ecu
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.basic PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 25
-  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_basic_vt0;${_serve_common_env}")
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 12
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_basic_vt0_1ecu;${_serve_common_env}")
+
+add_test(NAME serve.basic_10ecu
+         COMMAND "${_serve_python}" -m unittest -v
+           test_serve_basic.ServeBasicAcceptanceTest.test_01b_many_runs_same_launcher_vt0_10ecu
+         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(serve.basic_10ecu PROPERTIES
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 16
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_basic_vt0_10ecu;${_serve_common_env}")
 
 add_test(NAME serve.basic_equivalence
          COMMAND "${_serve_python}" -m unittest -v
            test_serve_basic.ServeBasicAcceptanceTest.test_02_cold_equivalence_aba_protocols_faults_and_binary_swap
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.basic_equivalence PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 15
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 22
   ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_basic_equivalence;${_serve_common_env}")
 
 add_test(NAME serve.basic_extensions
@@ -82,32 +90,54 @@ add_test(NAME serve.basic_extensions
            test_serve_basic.ServeBasicAcceptanceTest.test_11_prepare_status_stop_force_and_inline_intent_equivalence
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.basic_extensions PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 15
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 15
   ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_basic_extensions;${_serve_common_env}")
 
 # #3 (stale stdin), #4 (event window isolation & log-dir), #6 (idle signals & run/SIGINT race),
 # #7 (stop vs launcher end & close_cut), #8 (H2 not_closed_ms Cold fallback), #9 (trace refusal & resources).
 # All checks use ephemeral ports, isolated scratch directories, and own-PID resource inspection
-# (no wall-clock speed bounds), so they run in parallel across 2 split CTest entries.
+# (no wall-clock speed bounds), so they run in parallel across 5 split CTest entries.
 add_test(NAME serve.isolation
          COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_03_stale_stdin_stop_and_time_refused_50_runs
+         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(serve.isolation PROPERTIES
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 10
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_stale;${_serve_common_env}")
+
+add_test(NAME serve.isolation_events
+         COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_04_events_isolation_and_per_run_log_dir
            test_serve_isolation.ServeIsolationAcceptanceTest.test_07_stop_vs_launcher_end_and_close_cut
            test_serve_isolation.ServeIsolationAcceptanceTest.test_08_not_closed_ms_contaminates_and_fresh_launcher_matches_cold
+         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(serve.isolation_events PROPERTIES
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 14
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_events;${_serve_common_env}")
+
+add_test(NAME serve.isolation_resources
+         COMMAND "${_serve_python}" -m unittest -v
            test_serve_isolation.ServeIsolationAcceptanceTest.test_09_trace_refused_and_bounded_resources
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-set_tests_properties(serve.isolation PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 25
-  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_runs;${_serve_common_env}")
+set_tests_properties(serve.isolation_resources PROPERTIES
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 12
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_resources;${_serve_common_env}")
 
 add_test(NAME serve.isolation_signals
          COMMAND "${_serve_python}" -m unittest -v
-           test_serve_isolation.ServeIsolationAcceptanceTest.test_06_idle_signals_eof_stdout_closed_and_run_sigint_race
+           test_serve_isolation.ServeIsolationAcceptanceTest.test_06a_idle_signals_eof_stdout_closed_and_run_sigint_race_part1
          WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(serve.isolation_signals PROPERTIES
-  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} ${_vehicle_sil_tsan_processors} COST 30
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 18
   ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_signals;${_serve_common_env}")
+
+add_test(NAME serve.isolation_signals_race
+         COMMAND "${_serve_python}" -m unittest -v
+           test_serve_isolation.ServeIsolationAcceptanceTest.test_06b_run_sigint_race_part2
+         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(serve.isolation_signals_race PROPERTIES
+  LABELS "serve;launch;integration;python" TIMEOUT ${_serve_long_timeout} COST 18
+  ENVIRONMENT "VEHICLE_SIL_SERVE_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch_isolation_signals_race;${_serve_common_env}")
 
 # #11: Windows-specific handle/thread/Job Object/CTRL_BREAK/fixed-port gRPC acceptance test.
 # Uses ephemeral ports, own-PID handles/threads/children, and CREATE_NEW_PROCESS_GROUP.

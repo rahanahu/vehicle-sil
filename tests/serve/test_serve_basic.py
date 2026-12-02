@@ -47,7 +47,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
         self.assertEqual(digest(cold_run.result, cold_run.timeline),
                          digest(serve_run.result, serve_run.timeline), label)
 
-    def test_01_many_runs_same_launcher_vt0_1ecu_and_10ecu(self) -> None:
+    def test_01a_many_runs_same_launcher_vt0_1ecu(self) -> None:
         # 1 ECU: 50 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_1), every Run starts at vt=0.
         n1 = runs("VEHICLE_SIL_SERVE_RUNS_1", 50)
         scratch = Scratch("basic_vt0_1ecu")
@@ -89,6 +89,7 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
         say(f"[perf] 1-ECU ({n1} hot vs 3 cold): hot median={statistics.median(hot_times):.1f}ms "
             f"p90={percentile(hot_times, 90):.1f}ms | cold median={statistics.median(cold_times):.1f}ms")
 
+    def test_01b_many_runs_same_launcher_vt0_10ecu(self) -> None:
         # 10 ECU: 20 Runs (configurable via VEHICLE_SIL_SERVE_RUNS_10).
         n10 = runs("VEHICLE_SIL_SERVE_RUNS_10", 20)
         scratch10 = Scratch("basic_vt0_10ecu")

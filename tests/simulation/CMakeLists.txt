@@ -20,14 +20,10 @@ if(TARGET vehicle_sil_can_netsim)
   target_link_libraries(vehicle_sil_simulation_tests PRIVATE vehicle_sil::can_netsim)
   target_compile_definitions(vehicle_sil_simulation_tests PRIVATE VEHICLE_SIL_HAS_CAN_NETSIM=1)
 endif()
-set_tests_properties(simulation.ecu_main_start_timeout_and_start_failure PROPERTIES ${_vehicle_sil_tsan_processors} COST 6)
+set_tests_properties(simulation.ecu_main_start_timeout_and_start_failure PROPERTIES COST 6)
 set_tests_properties(simulation.ecu_main_j1939_node_changes_the_nodes_of_the_run
                      simulation.ecu_main_map_network_renames_the_networks_of_the_run
-                     PROPERTIES ${_vehicle_sil_tsan_processors} COST 25)
-if(_vehicle_sil_tsan_processors)
-  set_tests_properties(simulation.ecu_main_j1939_node_leaves_a_node_added_in_a_step_as_its_code_has_it
-                       PROPERTIES ${_vehicle_sil_tsan_processors})
-endif()
+                     PROPERTIES COST 25)
 set_tests_properties(simulation.ecu_main_gives_the_silkit_configuration_to_its_participant PROPERTIES COST 5)
 set_tests_properties(simulation.simulation_stops_everything_when_the_start_times_out PROPERTIES COST 6)
 

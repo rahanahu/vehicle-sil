@@ -147,7 +147,31 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
         for rid in (run_ids[0], run_ids[-1]):
             self.assertTrue((log_dir / rid / "T1.log").is_file(), f"missing log for {rid}")
 
-    def test_06_idle_signals_eof_stdout_closed_and_run_sigint_race(self) -> None:
+    def _run_sigint_race(self, cfg: pathlib.Path, req_long: pathlib.Path, indices: range) -> None:
+        # A-M1 race: send run command and SIGINT concurrently, repeated.
+        for i in indices:
+            with Serve(self.launch, cfg, keep_logs=False) as srv:
+                srv.ready()
+                pid = srv.process.pid
+                srv.send(run_command(req_long, command_id=1))
+                if i % 3 == 1:
+                    time.sleep(0.002)
+                elif i % 3 == 2:
+                    time.sleep(0.010)
+                srv.signal(signal.SIGINT)
+                code = srv.wait(30)
+                self.assertEqual(code, EXIT_INTERRUPTED, f"race iteration {i}")
+                self.assertEqual(descendants(pid), [], f"descendants left in race {i}")
+                ev = srv.snapshot()
+                self.assertEqual(stream_problems(ev), [], f"stream broken in race {i}")
+                starts = [e for e in ev if e.get("event") == "run_start"]
+                if starts:
+                    results = [e for e in ev if e.get("event") == "result"]
+                    self.assertEqual(len(results), 1)
+                    self.assertTrue(results[0]["launcher_ends"])
+                    self.assertEqual(results[0]["result"]["result"], "interrupted")
+
+    def test_06a_idle_signals_eof_stdout_closed_and_run_sigint_race_part1(self) -> None:
         scratch = Scratch("iso_idle_end")
         cfg = fx.bench(scratch, ["T1"])
         long_scen = fx.long_scenario(scratch)
@@ -200,29 +224,20 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
-        # A-M1 race: send run command and SIGINT concurrently, repeated.
         n_race = runs("VEHICLE_SIL_SERVE_RUNS_RACE", 25)
-        for i in range(n_race):
-            with Serve(self.launch, cfg, keep_logs=False) as srv:
-                srv.ready()
-                pid = srv.process.pid
-                srv.send(run_command(req_long, command_id=1))
-                if i % 3 == 1:
-                    time.sleep(0.002)
-                elif i % 3 == 2:
-                    time.sleep(0.010)
-                srv.signal(signal.SIGINT)
-                code = srv.wait(30)
-                self.assertEqual(code, EXIT_INTERRUPTED, f"race iteration {i}")
-                self.assertEqual(descendants(pid), [], f"descendants left in race {i}")
-                ev = srv.snapshot()
-                self.assertEqual(stream_problems(ev), [], f"stream broken in race {i}")
-                starts = [e for e in ev if e.get("event") == "run_start"]
-                if starts:
-                    results = [e for e in ev if e.get("event") == "result"]
-                    self.assertEqual(len(results), 1)
-                    self.assertTrue(results[0]["launcher_ends"])
-                    self.assertEqual(results[0]["result"]["result"], "interrupted")
+        split = max(0, n_race // 2 - 2)
+        self._run_sigint_race(cfg, req_long, range(0, split))
+
+    def test_06b_run_sigint_race_part2(self) -> None:
+        if WINDOWS:
+            return
+        scratch = Scratch("iso_sigint_race")
+        cfg = fx.bench(scratch, ["T1"])
+        long_scen = fx.long_scenario(scratch)
+        req_long = scratch.request("long", scenario=long_scen.name)
+        n_race = runs("VEHICLE_SIL_SERVE_RUNS_RACE", 25)
+        split = max(0, n_race // 2 - 2)
+        self._run_sigint_race(cfg, req_long, range(split, n_race))
 
     def test_07_stop_vs_launcher_end_and_close_cut(self) -> None:
         scratch = Scratch("iso_stop")

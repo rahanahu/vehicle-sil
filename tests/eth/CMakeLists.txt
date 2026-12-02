@@ -1,7 +1,7 @@
 # vehicle_sil::eth: frame values, the virtual network and the channel as a step::Member on a
 # step::Host. Links only vehicle_sil::eth, so building it checks that the library needs no SIL Kit.
 vehicle_sil_add_harness_tests(vehicle_sil_eth_tests
-  PREFIX eth LABELS unit eth TIMEOUT 60 BATCHABLE
+  PREFIX eth LABELS unit eth TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   SOURCES
     test_eth_channel.cpp
     test_eth_values_and_bus.cpp

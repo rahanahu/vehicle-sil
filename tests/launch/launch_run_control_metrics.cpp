@@ -243,6 +243,7 @@ void control_metrics(const Options& o)
         // --timeout-ms abort: transport created -> available, simulation aborted, failed, exit 1.
         const fs::path timeout_dir = scenario_dir(o,
                                                   "vehicle_sil_simulation: 2\n"
+                                                  "# run-option --participant-stop-timeout-ms 500\n"
                                                   "networks: []\n"
                                                   "participants:\n"
                                                   "  - name: Engine\n"

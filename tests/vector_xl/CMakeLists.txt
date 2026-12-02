@@ -23,7 +23,10 @@ set(_can_bridge_tests "${PROJECT_SOURCE_DIR}/tests/can_bridge")
 
 # In-process tests, one CTest test per case (each in its own process).
 vehicle_sil_add_harness_tests(vehicle_sil_vector_xl_tests
-  PREFIX vector_xl LABELS vector_xl unit TIMEOUT 60 BATCHABLE
+  PREFIX vector_xl LABELS vector_xl unit TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_TSAN_BATCH_SOURCES
+    test_bridge_silkit.cpp
+    test_xl_port.cpp
   SOURCES
     test_bridge_options.cpp
     test_bridge_silkit.cpp

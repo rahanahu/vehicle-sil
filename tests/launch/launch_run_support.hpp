@@ -747,6 +747,9 @@ void test_interrupt(const Options& o);
 
 // launch_run_timeline.cpp
 void timeline(const Options& o);
+void timeline_record(const Options& o);
+void timeline_events(const Options& o);
+void timeline_can(const Options& o);
 
 // launch_run_control_metrics.cpp
 void control_metrics(const Options& o);

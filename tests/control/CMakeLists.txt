@@ -2,7 +2,13 @@
 # owned and driven by an ECU (vehicle_sil::Ecu: Peer with an in-process registry, LocalBench,
 # Simulation on both).
 vehicle_sil_add_harness_tests(vehicle_sil_control_tests
-  PREFIX control LABELS unit control TIMEOUT 120 BATCHABLE
+  PREFIX control LABELS unit control TIMEOUT 120 BATCHABLE TSAN_BATCHABLE
+  NO_TSAN_BATCH_SOURCES
+    test_agent.cpp
+    test_ecu_variables.cpp
+    test_hub.cpp
+    test_peer_agent.cpp
+    test_variable_map.cpp
   SOURCES
     test_agent.cpp
     test_ecu_variables.cpp
