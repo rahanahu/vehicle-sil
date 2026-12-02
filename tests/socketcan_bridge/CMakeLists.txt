@@ -13,7 +13,8 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 vehicle_sil_add_harness_tests(vehicle_sil_socketcan_tests
-  PREFIX socketcan_bridge LABELS socketcan_bridge unit TIMEOUT 60 BATCHABLE
+  PREFIX socketcan_bridge LABELS socketcan_bridge unit TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_TSAN_BATCH_SOURCES test_socketcan_port.cpp
   SOURCES
     test_bridge_options.cpp
     test_can_interfaces.cpp

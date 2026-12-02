@@ -4,7 +4,11 @@
 # with real SIL Kit (in-process registry on a free port) and a fake link, and two bridges on pcap
 # links on one device of the fake pcap library (tests/eth_link/fake_pcap).
 vehicle_sil_add_harness_tests(vehicle_sil_ethernet_bridge_tests
-  PREFIX ethernet_bridge LABELS unit ethernet_bridge TIMEOUT 60 BATCHABLE
+  PREFIX ethernet_bridge LABELS unit ethernet_bridge TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_TSAN_BATCH_SOURCES
+    test_bridge_on_pcap.cpp
+    test_bridge_silkit.cpp
+    test_ethernet_bridge.cpp
   SOURCES
     test_bridge_app.cpp
     test_bridge_format.cpp

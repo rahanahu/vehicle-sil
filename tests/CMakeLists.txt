@@ -10,12 +10,11 @@ set(VEHICLE_SIL_TESTED_DOCS "${PROJECT_SOURCE_DIR}/docs")
 # the areas share. A new area needs no line here: every directory below that has a CMakeLists.txt
 # is added (see the end of this file).
 
-# ThreadSanitizer runs have high per-thread CPU/memory overhead: limit heavy multi-ECU
-# tests to 2 slots on TSan builds while letting normal builds use all cores.
+# ThreadSanitizer runs have high per-thread CPU/memory overhead: limit genuinely heavy multi-ECU
+# tests (10-ECU serve, benchmark determinism, multi-host) to 2 slots on TSan builds while letting
+# normal builds and 1-2 ECU tests use all cores.
 set(_vehicle_sil_tsan_processors "")
-if("thread" IN_LIST VEHICLE_SIL_SANITIZERS
-   OR CMAKE_CXX_FLAGS MATCHES "fsanitize=thread"
-   OR CMAKE_C_FLAGS MATCHES "fsanitize=thread")
+if(_vehicle_sil_tsan_enabled)
   set(_vehicle_sil_tsan_processors PROCESSORS 2)
 endif()
 

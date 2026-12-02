@@ -6,7 +6,13 @@ endif()
 
 vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
   REGISTRATION launch.registration.vehicle_sil_runner_tests
-  PREFIX launch LABELS unit launch runner TIMEOUT 60 BATCHABLE
+  PREFIX launch LABELS unit launch runner TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_TSAN_BATCH_SOURCES
+    test_control_rules.cpp
+    test_run.cpp
+    test_run_controls.cpp
+    test_stop_requests.cpp
+    test_traffic.cpp
   SOURCES
     test_control_rules.cpp
     test_run.cpp

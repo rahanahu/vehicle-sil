@@ -21,5 +21,6 @@ set_tests_properties(
   PROPERTIES
     LABELS "integration;benchmark"
     TIMEOUT ${_bench_timeout}
+    COST 15
     ${_vehicle_sil_tsan_processors})
 _vehicle_sil_tell_ctest_timeout_factor(benchmark.smoke_determinism)

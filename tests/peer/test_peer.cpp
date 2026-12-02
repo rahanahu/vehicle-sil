@@ -75,19 +75,56 @@ PeerOptions coordinated(std::string name, const std::string& uri, SimDuration st
 void start_and_wait_for_the_error(SimulationController& controller, Peer& body, const vehicle_sil::unit::StateLog& log)
 {
     std::string start = "returned";
+    std::exception_ptr bodyError;
+    std::thread starter([&] {
+        try
+        {
+            body.start(30s);
+        }
+        catch (...)
+        {
+            bodyError = std::current_exception();
+        }
+    });
+    struct Joiner
+    {
+        std::thread& thread;
+        ~Joiner()
+        {
+            if (thread.joinable())
+            {
+                thread.join();
+            }
+        }
+    } joiner{starter};
+    const auto give_up = [&] {
+        return log.reached(orch::ParticipantState::Error) ? std::string("peer errored") : std::string{};
+    };
     try
     {
-        start_together(controller, {&body}, 30s);
+        controller.start(30s, give_up);
     }
     catch (const std::exception& e)
     {
         // The start fails with the participant; what is checked is how the failure is reported.
         start = std::string("threw \"") + e.what() + "\"";
     }
+    starter.join();
+    if (start == "returned" && bodyError)
+    {
+        try
+        {
+            std::rethrow_exception(bodyError);
+        }
+        catch (const std::exception& e)
+        {
+            start = std::string("threw \"") + e.what() + "\"";
+        }
+    }
     if (!vehicle_sil::unit::eventually([&] { return log.reached(orch::ParticipantState::Error); }, 20s))
     {
         throw vehicle_sil::unit::Failure(
-            "others did not see the participant in Error; the states they saw: " + log.text() + "; start_together() " + start +
+            "others did not see the participant in Error; the states they saw: " + log.text() + "; start " + start +
             "; the participant's own state: " + orch::to_string(body.runtime().state()));
     }
 }

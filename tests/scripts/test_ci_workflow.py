@@ -538,9 +538,13 @@ class WorkflowCachesAndSanitizers(unittest.TestCase):
         )
         self.assertIn("-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON", oldest_step["run"])
 
-        # TSan stays unbatched to avoid libstdc++ trivial ~std::mutex() stack-slot aliasing in TSan's deadlock detector.
+        # TSan enables unit test batching ONLY for explicit TSAN_BATCHABLE pure suites; mutex-using
+        # unit suites stay per-case in VehicleSilTestHelpers.cmake to keep detect_deadlocks=1 clean.
         tsan_step = next(s for s in JOBS["linux-tsan"]["steps"] if s.get("name") == "Configure, build and test")
-        self.assertNotIn("VEHICLE_SIL_BATCH_UNIT_TESTS=ON", tsan_step["run"])
+        self.assertIn("-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON", tsan_step["run"])
+        helpers = (ROOT / "cmake" / "VehicleSilTestHelpers.cmake").read_text(encoding="utf-8")
+        self.assertIn("TSAN_BATCHABLE", helpers)
+        self.assertIn("_vehicle_sil_tsan_enabled", helpers)
 
         contract_step = next(
             s for s in JOBS["linux"]["steps"] if s.get("name") == "The GUI's Events v4 contract against this launcher"

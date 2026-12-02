@@ -2,12 +2,16 @@
 //
 // The launch_run scenarios about run --scenario --timeline: the timeline file of a run:
 //
-//   timeline     run --scenario --timeline: the file of a run that passes (the same file from a
-//                second run and at a speed; the run's own output is what it is without --timeline,
-//                but for the file's name), of a run that fails, a file that cannot be opened
-//                (nothing starts, exit code 3), runs that stop_at_ms and --timeout-ms end and one
-//                that does not start, a file that cannot be written (Linux: /dev/full), the
-//                command line
+//   timeline         run --scenario --timeline: the file of a run that passes (the same file from a
+//                    second run and at a speed; the run's own output is what it is without --timeline,
+//                    but for the file's name), of a run that fails, a file that cannot be opened
+//                    (nothing starts, exit code 3), runs that stop_at_ms and --timeout-ms end and one
+//                    that does not start, a file that cannot be written (Linux: /dev/full), the
+//                    command line
+//   timeline_record  --record, optional record-only ECU invariance, --record-after-fail-ms, manual
+//                    run --record + --timeline, and --after-scenario pause handover
+//   timeline_events  virtual-timestamped structured ECU events (--record-events)
+//   timeline_can     virtual-timestamped CAN frame recording (--record-can)
 #include "launch_run_support.hpp"
 
 /// vehicle_sil_launch test: every scenario of a directory with every variant, one run after the
@@ -246,7 +250,10 @@ void timeline(const Options& o)
     require(contains(lf(checked.standard_error), "error: unknown option --timeline\n"),
             "check --timeline:\n" + lf(checked.standard_error));
     require(!fs::exists(dir / "x.json"), "a wrong command line writes no file");
+}
 
+void timeline_record(const Options& o)
+{
     // Extra signal recording (--record / request "record" / serve inline intent.record):
     // 1. Run a Body-only scenario with --record on Door.mode_now (not in scenario), Door.ecu.connected,
     //    and Body.level (written-only in scenario) -> timeline records all of them with recorded: true.
@@ -876,17 +883,22 @@ void timeline(const Options& o)
             expect_code(missingRec, 4, "--timeline without --record, --record-events or --scenario");
             require(!fs::exists(exDir / "manual_none.json"), "usage error must not create manual_none.json");
         }
+    }
+}
 
-        // Virtual-timestamped structured ECU events (--record-events / request "record_events" / serve inline intent):
-        // 1. engine_disconnect.yaml (native J1939 address claims + ecu.connected bus disconnect/reconnect events):
-        //    - baseline without --record-events omits "events" and "events_per_participant" completely.
-        //    - with --record-events: records real virtual-timestamped events from Engine & Dashboard (at 300ms disconnect,
-        //      reconnect, J1939 address claim), deterministic across repeated runs & speeds, and identical via --request and serve --once.
-        //    - raw child stdout/stderr lines (e.g. "t=100 ms") NEVER appear in "events".
-        // 2. Failing scenario with --record-after-fail-ms + --record-events captures ECU events occurring DURING FailingTail!
-        // 3. Manual run with --record-events (without --record!) produces valid manual timeline with recorded events.
-        // 4. --record-events refused on test, serve, connections (exit 4).
-        {
+void timeline_events(const Options& o)
+{
+    const fs::path exDir = example_copy(o);
+    // Virtual-timestamped structured ECU events (--record-events / request "record_events" / serve inline intent):
+    // 1. engine_disconnect.yaml (native J1939 address claims + ecu.connected bus disconnect/reconnect events):
+    //    - baseline without --record-events omits "events" and "events_per_participant" completely.
+    //    - with --record-events: records real virtual-timestamped events from Engine & Dashboard (at 300ms disconnect,
+    //      reconnect, J1939 address claim), deterministic across repeated runs & speeds, and identical via --request and serve --once.
+    //    - raw child stdout/stderr lines (e.g. "t=100 ms") NEVER appear in "events".
+    // 2. Failing scenario with --record-after-fail-ms + --record-events captures ECU events occurring DURING FailingTail!
+    // 3. Manual run with --record-events (without --record!) produces valid manual timeline with recorded events.
+    // 4. --record-events refused on test, serve, connections (exit 4).
+    {
             fs::create_directories(exDir / "scenarios");
             write_file(exDir / "scenarios" / "engine_disconnect.yaml",
                        lf(read_text(o.example_dir / "scenarios" / "engine_disconnect.yaml")));
@@ -1059,19 +1071,45 @@ void timeline(const Options& o)
                 expect_code(bad, 4, "refuse --record-events on unsupported subcommand");
             }
         }
+}
 
-        // Virtual-timestamped CAN frame recording (--record-can / request "record_can" / serve inline intent):
-        // 1. Direct SIL Kit CAN on examples/ecu_main (engine_disconnect.yaml):
-        //    - baseline without --record-can omits "can_frames" and "can_frames_per_network" completely.
-        //    - with --record-can: records real J1939 CAN frames on J1939_CAN (extended: true, dlc: 8, uppercase hex),
-        //      deterministic across --speed max vs --speed 1, and identical via --request and serve --once.
-        // 2. end_ms < p boundary determinism (end_ms: 250 across --speed max vs --speed 1: zero frames >= 250ms).
-        // 3. FailingTail + --record-can captures post-failure CAN frames emitted after t=100ms up to 400ms.
-        // 4. Manual --record-can alone (zero --scenario, zero --record, zero --record-events) with --stop-at-ms
-        //    and with --stdin-commands stop produces scenario: null, non-empty can_frames[], and non-null recorded_to_ms.
-        // 5. Absent optional required: false ECU invariance under --strict with --record-can.
-        // 6. --record-can refused on test, serve, connections, and duplicate --record-can refused (exit 4).
-        {
+void timeline_can(const Options& o)
+{
+    const fs::path exDir = example_copy(o);
+    fs::create_directories(exDir / "scenarios");
+    write_file(exDir / "scenarios" / "engine_disconnect.yaml",
+               lf(read_text(o.example_dir / "scenarios" / "engine_disconnect.yaml")));
+    write_file(exDir / "fail_before_claim.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "name: fail before j1939 claim\n"
+               "steps:\n"
+               "  - at_ms: 100\n"
+               "    expect: { Engine.engine.speed: { ge: 9999 } }\n");
+    write_file(exDir / "end_at_claim.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "name: end at j1939 claim boundary\n"
+               "end_ms: 250\n"
+               "steps:\n"
+               "  - set: { Engine.engine.throttle: 20 }\n");
+
+    // Virtual-timestamped CAN frame recording (--record-can / request "record_can" / serve inline intent):
+    // 1. Direct SIL Kit CAN on examples/ecu_main (engine_disconnect.yaml):
+    //    - baseline without --record-can omits "can_frames" and "can_frames_per_network" completely.
+    //    - with --record-can: records real J1939 CAN frames on J1939_CAN (extended: true, dlc: 8, uppercase hex),
+    //      deterministic across --speed max vs --speed 1, and identical via --request and serve --once.
+    // 2. end_ms < p boundary determinism (end_ms: 250 across --speed max vs --speed 1: zero frames >= 250ms).
+    // 3. FailingTail + --record-can captures post-failure CAN frames emitted after t=100ms up to 400ms.
+    // 4. Manual --record-can alone (zero --scenario, zero --record, zero --record-events) with --stop-at-ms
+    //    and with --stdin-commands stop produces scenario: null, non-empty can_frames[], and non-null recorded_to_ms.
+    // 5. Absent optional required: false ECU invariance under --strict with --record-can.
+    // 6. --record-can refused on test, serve, connections, and duplicate --record-can refused (exit 4).
+    {
+            const Captured baseDisc = launch(
+                o,
+                {"run", "simulation.yaml", "--scenario", "scenarios/engine_disconnect.yaml",
+                 "--timeline", "disc_base.json"},
+                exDir);
+            expect_code(baseDisc, 0, "engine_disconnect baseline without --record-can");
             const std::string baseDiscText = read_text(exDir / "disc_base.json");
             require(!contains(baseDiscText, "\"can_frames\"") && !contains(baseDiscText, "\"can_frames_per_network\"") &&
                         !contains(baseDiscText, "\"can_frames_total\"") && !contains(baseDiscText, "\"can_dropped\""),
@@ -1288,5 +1326,4 @@ void timeline(const Options& o)
                 expect_code(bad, 4, "refuse --record-can on unsupported subcommand or duplicate");
             }
         }
-    }
 }

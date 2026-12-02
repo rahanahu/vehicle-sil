@@ -6,7 +6,7 @@ endif()
 
 vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
   REGISTRATION launch.registration.vehicle_sil_scenario_tests
-  PREFIX launch LABELS unit launch scenario TIMEOUT 60 BATCHABLE
+  PREFIX launch LABELS unit launch scenario TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   SOURCES
     scenario_test_support.cpp
     test_scenario_cases_inspect.cpp

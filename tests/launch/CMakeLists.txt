@@ -4,7 +4,24 @@ if(NOT TARGET vehicle_sil::launch)
   return()
 endif()
 vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
-  PREFIX launch LABELS unit launch TIMEOUT 60
+  PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_BATCH_SOURCES
+    test_batch.cpp
+    test_check_parallel.cpp
+    test_check_reports.cpp
+    test_config_executables.cpp
+    test_connect_tool.cpp
+    test_control_metrics.cpp
+    test_events.cpp
+    test_execution_runtime.cpp
+    test_request.cpp
+    test_request_file.cpp
+    test_run.cpp
+    test_run_controls.cpp
+    test_run_sink.cpp
+    test_serve.cpp
+    test_sha256.cpp
+    test_traffic.cpp
   SOURCES
     test_batch.cpp
     test_check_parallel.cpp
@@ -409,6 +426,9 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       test_interrupt
       time_usage
       timeline
+      timeline_can
+      timeline_events
+      timeline_record
       timeout
       traffic
       usage
@@ -466,7 +486,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
                    -DDOC=${VEHICLE_SIL_TESTED_DOCS}/howto/scenario-tests.md
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/scenario_guide
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/scenario_guide.cmake)
-  set_tests_properties(launch_run.scenario_guide PROPERTIES LABELS "integration;launch" TIMEOUT ${_launch_script_timeout} ${_vehicle_sil_tsan_processors} COST 6)
+  set_tests_properties(launch_run.scenario_guide PROPERTIES LABELS "integration;launch" TIMEOUT ${_launch_script_timeout} COST 6)
   # The profiling trace of a whole run (docs/internals/trace.md): the files of the launcher and the two
   # ECUs, written at exit, with their records; scripts/trace-report.py summarises them when there is a
   # Python.
@@ -525,33 +545,14 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
   set_tests_properties(launch_run.manual_frozen PROPERTIES COST 32)
   set_tests_properties(launch_run.connect_bus_off_lost PROPERTIES COST 30)
   set_tests_properties(launch_run.scenario_time_commands_same PROPERTIES COST 22)
-  set_tests_properties(launch_run.connect_device_shared_later PROPERTIES COST 12)
+  set_tests_properties(launch_run.connect_device_shared_later launch_run.connect_speed PROPERTIES COST 12)
   set_tests_properties(launch_run.stand_still PROPERTIES COST 11)
-  set_tests_properties(launch_run.manual_late launch_run.events_stalled launch_run.manual PROPERTIES COST 10)
-  set_tests_properties(launch_run.not_joined PROPERTIES COST 9)
-  set_tests_properties(launch_run.paused_failures launch_run.stall PROPERTIES COST 8)
+  set_tests_properties(launch_run.manual_late launch_run.events_stalled launch_run.manual
+                       launch_run.timeline_record PROPERTIES COST 10)
+  set_tests_properties(launch_run.not_joined launch_run.timeline launch_run.timeline_can PROPERTIES COST 9)
+  set_tests_properties(launch_run.paused_failures launch_run.stall launch_run.control_metrics PROPERTIES COST 8)
   set_tests_properties(launch_run.scenario_failures launch_run.timeout launch_run.control
-                       launch_run.connect_nothing_received launch_run.timeline PROPERTIES COST 6)
-  # Under TSan, throttle concurrency (PROCESSORS 2) only on genuinely CPU/multi-ECU-heavy
-  # scenarios; sleep/timeout-bound and short CLI scenarios use 1 slot so CI cores stay busy.
-  if(_vehicle_sil_tsan_processors)
-    set_tests_properties(
-      launch_run.docs
-      launch_run.traffic
-      launch_run.scenario_time_commands_same
-      launch_run.scenario_failures
-      launch_run.scenario_samples
-      launch_run.scenario_wave
-      launch_run.timeline
-      launch_run.control_metrics
-      launch_run.connect_time_locked
-      launch_run.connect_speed
-      launch_run.connect_roundtrip
-      launch_run.paused_failures
-      launch_run.events_slow
-      launch_run.events_stalled
-      PROPERTIES ${_vehicle_sil_tsan_processors})
-  endif()
+                       launch_run.connect_nothing_received launch_run.timeline_events PROPERTIES COST 6)
 endif()
 
 # The run of vehicle_sil_launch as a library, whose hub the caller keeps from the start window on:
@@ -596,6 +597,6 @@ if(TARGET vehicle_sil_launch_test_ecu)
   endforeach()
   set_tests_properties(launch_control.the_ecus_wait_as_long_as_the_run_stands_still PROPERTIES COST 15)
   set_tests_properties(launch_control.a_write_in_the_start_window_reaches_each_process_before_its_first_step
-                       PROPERTIES COST 12 ${_vehicle_sil_tsan_processors})
+                       PROPERTIES COST 12)
   set_tests_properties(launch_control.the_start_is_limited_before_and_after_the_hold_but_not_in_it PROPERTIES COST 15)
 endif()

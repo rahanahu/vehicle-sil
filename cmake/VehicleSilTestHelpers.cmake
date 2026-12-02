@@ -14,8 +14,20 @@ set(VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT "1" CACHE STRING
 # Opt-in batching of pure unit TEST_CASE entries per source file into fewer CTest processes
 # (for CI, where sanitizer and Windows process startup dominates thousands of tiny unit tests).
 # Kept OFF by default so local `ctest -R <prefix>.<case>` and per-case crash isolation stay unchanged.
+# Under ThreadSanitizer, libstdc++'s trivial ~std::mutex() skips pthread_mutex_destroy(), so TSan's
+# deadlock detector retains destroyed stack mutex addresses across sequential TEST_CASE calls in one
+# process. Therefore under TSan, batching applies ONLY to targets/files that explicitly opt in via
+# TSAN_BATCHABLE (and are not listed in NO_TSAN_BATCH_SOURCES) because they use no nested/concurrent
+# mutexes.
 option(VEHICLE_SIL_BATCH_UNIT_TESTS
        "Batch fast unit test cases per source file into fewer CTest processes (for CI)" OFF)
+
+set(_vehicle_sil_tsan_enabled FALSE)
+if("thread" IN_LIST VEHICLE_SIL_SANITIZERS
+   OR CMAKE_CXX_FLAGS MATCHES "fsanitize=thread"
+   OR CMAKE_C_FLAGS MATCHES "fsanitize=thread")
+  set(_vehicle_sil_tsan_enabled TRUE)
+endif()
 
 # <out_factor> = <text> rounded up to a whole factor, at least 1 and at most 1000000000 (1e9, matching
 # whole_timeout_factor in tests/unit/test_timeout_scale.hpp), and <out_ok> = TRUE when <text>
@@ -112,16 +124,30 @@ endfunction()
 #   vehicle_sil_add_harness_tests(<target>
 #     PREFIX <prefix> LABELS <label>... TIMEOUT <seconds>
 #     SOURCES <file>... LINK <target>...
-#     [BATCHABLE]                   # opt in to per-file batching when VEHICLE_SIL_BATCH_UNIT_TESTS=ON
-#     [NO_BATCH_SOURCES <file>...]  # sources kept per-case even when BATCHABLE (e.g. Skipped / process-global state)
-#     [RUN_SERIAL <regex>]          # tests whose name matches run alone (wall-clock sensitive)
-#     [REGISTRATION <name>])        # the name of the check below, when one prefix is shared by targets of
-#                                   # several directories (a directory cannot see the tests of another)
+#     [BATCHABLE]                        # opt in to per-file batching when VEHICLE_SIL_BATCH_UNIT_TESTS=ON
+#     [TSAN_BATCHABLE]                   # also allow per-file batching under TSan (single-threaded, no nested/concurrent mutexes)
+#     [NO_BATCH_SOURCES <file>...]       # sources kept per-case even when BATCHABLE (e.g. Skipped / process-global state)
+#     [NO_TSAN_BATCH_SOURCES <file>...]  # sources kept per-case under TSan even when TSAN_BATCHABLE (e.g. mutex/thread/SIL Kit)
+#     [RUN_SERIAL <regex>]               # tests whose name matches run alone (wall-clock sensitive)
+#     [REGISTRATION <name>])             # the name of the check below, when one prefix is shared by targets of
+#                                        # several directories (a directory cannot see the tests of another)
 function(vehicle_sil_add_harness_tests target)
-  cmake_parse_arguments(ARG "BATCHABLE" "PREFIX;TIMEOUT;RUN_SERIAL;REGISTRATION" "LABELS;SOURCES;LINK;NO_BATCH_SOURCES" ${ARGN})
+  cmake_parse_arguments(ARG "BATCHABLE;TSAN_BATCHABLE" "PREFIX;TIMEOUT;RUN_SERIAL;REGISTRATION"
+                        "LABELS;SOURCES;LINK;NO_BATCH_SOURCES;NO_TSAN_BATCH_SOURCES" ${ARGN})
+  if(ARG_TSAN_BATCHABLE AND NOT ARG_BATCHABLE)
+    message(FATAL_ERROR "vehicle_sil_add_harness_tests(${target}): TSAN_BATCHABLE requires BATCHABLE")
+  endif()
+  if(ARG_NO_TSAN_BATCH_SOURCES AND NOT ARG_TSAN_BATCHABLE)
+    message(FATAL_ERROR "vehicle_sil_add_harness_tests(${target}): NO_TSAN_BATCH_SOURCES requires TSAN_BATCHABLE")
+  endif()
   foreach(_nb IN LISTS ARG_NO_BATCH_SOURCES)
     if(NOT "${_nb}" IN_LIST ARG_SOURCES)
       message(FATAL_ERROR "vehicle_sil_add_harness_tests(${target}): NO_BATCH_SOURCES entry '${_nb}' is not in SOURCES")
+    endif()
+  endforeach()
+  foreach(_nb IN LISTS ARG_NO_TSAN_BATCH_SOURCES)
+    if(NOT "${_nb}" IN_LIST ARG_SOURCES)
+      message(FATAL_ERROR "vehicle_sil_add_harness_tests(${target}): NO_TSAN_BATCH_SOURCES entry '${_nb}' is not in SOURCES")
     endif()
   endforeach()
   _vehicle_sil_scaled_ctest_timeout(timeout ${ARG_TIMEOUT})
@@ -136,8 +162,14 @@ function(vehicle_sil_add_harness_tests target)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
     file(STRINGS "${path}" cases REGEX "^[ \t]*TEST_CASE[ \t]*\\([ \t]*[A-Za-z0-9_]+[ \t]*\\)")
     set(_can_batch_source FALSE)
-    if(VEHICLE_SIL_BATCH_UNIT_TESTS AND ARG_BATCHABLE AND NOT "${source}" IN_LIST ARG_NO_BATCH_SOURCES)
-      set(_can_batch_source TRUE)
+    if(VEHICLE_SIL_BATCH_UNIT_TESTS AND NOT "${source}" IN_LIST ARG_NO_BATCH_SOURCES)
+      if(_vehicle_sil_tsan_enabled)
+        if(ARG_TSAN_BATCHABLE AND NOT "${source}" IN_LIST ARG_NO_TSAN_BATCH_SOURCES)
+          set(_can_batch_source TRUE)
+        endif()
+      elseif(ARG_BATCHABLE)
+        set(_can_batch_source TRUE)
+      endif()
     endif()
     set(_individual "")
     set(_batchable "")
