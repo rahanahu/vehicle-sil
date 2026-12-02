@@ -5,7 +5,7 @@
 // and of the page in Japanese.
 import { Page, expect, test } from '@playwright/test';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
-import { RUN_TIMEOUT, inSync } from './support/run-page';
+import { RUN_TIMEOUT, inSync, selectRunTab } from './support/run-page';
 
 const shots = process.env['VEHICLE_SIL_GUI_SHOTS'];
 const FAILS = 'scenarios/fails.yaml';
@@ -41,7 +41,9 @@ async function runFailingScenario(page: Page): Promise<string> {
   await page.getByRole('option', { name: 'simulation.yaml', exact: true }).click();
   await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText(FAILS);
+  await selectRunTab(page, 'overview');
   const start = page.getByTestId('start');
   await expect(start).toHaveAttribute('data-armed', 'true');
   const response = page.waitForResponse((r) => r.url().endsWith('/api/run'));

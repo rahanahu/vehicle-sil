@@ -7,9 +7,11 @@ import {
   WORDS,
   choose,
   chosenFile,
+  openAdvancedOptions,
   openRun,
   press,
   result,
+  selectRunTab,
   serverSession,
   start,
   startButton,
@@ -46,6 +48,7 @@ test('the run screen is in English: words, the status band, findings as they are
 
   // 照合: 所見の文はランチャーの英語のまま
   await choose(page, 'check-error.yaml', 'en');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-outcome')).toHaveText(
     /Check: Failed \(errors: \d+, warnings: \d+, notes: \d+\)/,
   );
@@ -58,17 +61,22 @@ test('the run screen is in English: words, the status band, findings as they are
 
   // 実行: 状態の帯、段階、結果、ログの行数（複数形）
   await choose(page, 'simulation.yaml', 'en');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-outcome')).toContainText('Check: Passed');
   const session = await start(page);
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(result(page, session).getByTestId('result')).toContainText('Passed');
   await expect(page.getByTestId('outcome')).toContainText('Passed');
   await expect(
     page.getByRole('list', { name: 'Phase' }).locator('[aria-current="step"]'),
   ).toHaveText(/\bEnd\s*$/);
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Engine')).toContainText('Ended');
   await expect(page.getByTestId('sim-time')).toHaveText(/^\d+\.\d{3} s$/);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-count')).toHaveText(/^\s*\d+ lines?\b/);
   await expect(startButton(page)).toHaveText(/Run again/);
   // 日本語の文字が残っていない（participant の名前とログはランチャーのもの）
@@ -80,6 +88,7 @@ test('the choice of connecting a network outside is in English, and the part kee
   page,
 }) => {
   await choose(page, 'connect.yaml', 'en');
+  await openAdvancedOptions(page);
   const card = page.getByTestId('config-card');
   await expect(card.getByRole('heading', { name: 'Connect outside' })).toBeVisible();
   await expect(page.getByTestId('connect-ETH_EXT').locator('option[value="none"]')).toHaveText(
@@ -91,6 +100,7 @@ test('the choice of connecting a network outside is in English, and the part kee
 test('the dialog to stop without waiting is in English', async ({ page }) => {
   await choose(page, 'ignore-stop.yaml', 'en');
   await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await press(stopButton(page));
   await expect(stopButton(page)).toHaveText(/Stopping…/);
@@ -132,6 +142,7 @@ test('the choice is remembered, and wins over the browser language', async ({ pa
 test('switching the language during a run keeps the run and the choices', async ({ page }) => {
   await choose(page, 'forever.yaml', 'en');
   const session = await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').nth(3)).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(page.getByTestId('outcome')).toContainText('Running');
 
@@ -141,21 +152,26 @@ test('switching the language during a run keeps the run and the choices', async 
   expect(after?.id).toBe(session);
   expect(after?.state).toBe('running');
   await expect(page.getByTestId('outcome')).toContainText('実行中');
-  await expect(page.getByTestId('session-file')).toHaveText('forever.yaml');
   await expect(page.getByTestId('log-line').first()).toBeVisible();
+  await selectRunTab(page, 'overview');
+  await expect(page.getByTestId('session-file')).toHaveText('forever.yaml');
   await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
   // 画面から止められる
   await press(stopButton(page));
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
 
   // まだ送っていない選択（ファイル、外した participant）も持ち越す
   await choose(page, 'simulation.yaml', 'ja');
   // 「使う」（その後に「自分で起動する」が並ぶ）
+  await selectRunTab(page, 'diagnostics');
   const logger = page.getByTestId('check-participant-Logger').getByRole('switch').first();
   await logger.click();
   await expect(logger).not.toBeChecked();
   await switchTo(page, 'English');
+  await selectRunTab(page, 'overview');
   await expect(chosenFile(page, 'en')).toHaveText('simulation.yaml');
+  await selectRunTab(page, 'diagnostics');
   await expect(
     page.getByTestId('check-participant-Logger').getByRole('switch').first(),
   ).not.toBeChecked();

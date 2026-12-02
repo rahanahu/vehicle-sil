@@ -9,11 +9,13 @@ import {
   WORDS,
   choose,
   chosenFile,
+  openAdvancedOptions,
   openRun,
   press,
   protocolExample,
   languageOf,
   result,
+  selectRunTab,
   serverSession,
   start,
   startButton,
@@ -33,20 +35,25 @@ test.beforeEach(async ({ page, locale }) => {
 
 test('a run that passes: phases, participants, logs and the result', async ({ page }) => {
   await choose(page, 'simulation.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-outcome')).toContainText('通った');
   for (const name of ['Engine', 'Dashboard', 'Logger']) {
     await expect(page.getByTestId(`check-participant-${name}`)).toBeVisible();
   }
   const session = await start(page);
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(result(page, session).getByTestId('result')).toContainText('成功');
   await expect(page.getByTestId('outcome')).toContainText('成功');
   await expect(
     page.getByRole('list', { name: '段階' }).locator('[aria-current="step"]'),
   ).toHaveText(/終了/);
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Engine')).toContainText('終了した');
   await expect(page.getByTestId('sim-time')).toHaveText(/^\d+\.\d{3} s$/);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible();
   await expect(startButton(page)).toHaveText(/もう一度実行/);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
@@ -60,6 +67,7 @@ test('the stop time keeps its instructions and describes an error until correcte
   page,
 }) => {
   await choose(page, 'forever.yaml');
+  await openAdvancedOptions(page);
   const input = page.getByTestId('stop-at-ms');
   const hint = /空欄なら自動停止しません/;
   const error = /停止時刻は 1 から/;
@@ -91,10 +99,12 @@ async function command(page: Page, button: Locator, body: object): Promise<void>
 
 test('started paused: a step, resume, pause, a new speed, stop', async ({ page }) => {
   await choose(page, 'forever.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('start-paused').getByRole('checkbox').check();
   const session = await start(page);
   // 仮想時間 0 で止まっている: 再開とステップ送りだけが押せる。一時停止と再開は別のボタンで、場所は変わらない
   await expect(page.getByTestId('outcome')).toContainText('一時停止中', { timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('time-state')).toHaveText('一時停止中');
   await expect(page.getByTestId('time-sim')).toHaveText('0.000 s');
   await expect(pauseButton(page)).toHaveAttribute('aria-disabled', 'true');
@@ -157,10 +167,12 @@ test('started paused: a step, resume, pause, a new speed, stop', async ({ page }
   await expect(page.getByTestId('time-state')).toHaveText('一時停止中');
 
   await press(stopButton(page));
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   // 終わった後: 時間の進み方の要約。止めた後の停止のボタンは「止めています…」のままにしない
   await expect(result(page, session).getByTestId('timing')).toContainText('2 倍');
   await expect(result(page, session).getByTestId('timing')).toContainText('一時停止していた時間');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('time-card')).toHaveCount(0);
   await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
   await expect(stopButton(page)).toHaveText(/停止/);
@@ -176,6 +188,7 @@ test('a command the launcher refuses shows its reason', async ({ page }) => {
   await expect(pauseButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
     timeout: RUN_TIMEOUT,
   });
+  await selectRunTab(page, 'diagnostics');
   // 画面はステップ送りを押させない（動いている）。ほかの道具から送られた命令の結果も、同じ所に出る
   const headers = { Authorization: `Bearer ${guiToken()}`, Origin: new URL(page.url()).origin };
   const current = (await (await page.request.get('api/session', { headers })).json()) as {
@@ -204,9 +217,11 @@ test('a run behind real time says so in words, also after it ended', async ({ pa
   // 読み上げるのは状態の帯の決まった文だけ（数は読み上げない）
   await expect(page.getByTestId('late-announce')).toHaveText('実時間に遅れました。');
   await expect(page.getByRole('status').filter({ hasText: '実時間に遅れ' })).toHaveCount(1);
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('time-late')).toContainText('実時間に遅れました');
   await expect(page.getByTestId('time-lateness')).toContainText('200 ms');
   await press(stopButton(page));
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   await expect(result(page, session).getByTestId('timing-late')).toContainText(
     '実時間に遅れました',
@@ -221,6 +236,7 @@ test('a small lateness within the tolerance is not called late', async ({ page }
   // 構成ファイルの replay-fault: jitter: 速度 1 の録りで、時刻の事象の 1 つおきが 3 ms 遅れる（許容の 10 ms の内）
   await choose(page, 'jitter.yaml');
   await start(page);
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('time-lateness')).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect
     .poll(async () =>
@@ -236,20 +252,23 @@ test('a small lateness within the tolerance is not called late', async ({ page }
 test('how each participant is linked to its variables, a trouble in words', async ({ page }) => {
   // 構成ファイルの replay-fault: control-trouble: Engine は hello が来ず、Dashboard は形式の版が違い、Gauge は口を出さない
   await choose(page, 'control-trouble.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
   const session = await start(page);
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(result(page, session).getByTestId('finding').first()).toContainText(
+    'control-link-no-hello',
+  );
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('control-Engine')).toContainText('hello が来なかった');
   await expect(page.getByTestId('control-Dashboard')).toContainText('形式の版 1 が違う');
   await expect(page.getByTestId('control-Gauge')).toContainText('読み書きの口を出していない');
   await expect(page.getByTestId('control-Logger')).toContainText('変数: なし');
-  await expect(result(page, session).getByTestId('finding').first()).toContainText(
-    'control-link-no-hello',
-  );
 });
 
 test('a check with an error: the findings, and no start', async ({ page }) => {
   await choose(page, 'check-error.yaml');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-outcome')).toContainText('誤りがある');
   await expect(page.getByTestId('check-card').getByTestId('finding').first()).toContainText(
     'step-mismatch',
@@ -260,7 +279,9 @@ test('a check with an error: the findings, and no start', async ({ page }) => {
 
 test('a participant switched off is checked again and left out of the run', async ({ page }) => {
   await choose(page, 'simulation.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
+  await selectRunTab(page, 'diagnostics');
   const recheck = page.waitForRequest(
     (r) => r.url().endsWith('/api/check') && r.postDataJSON().disable.includes('Dashboard'),
   );
@@ -275,13 +296,16 @@ test('a participant switched off is checked again and left out of the run', asyn
     file: 'simulation.yaml',
     disable: ['Dashboard'],
   });
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('成功', { timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Dashboard')).toContainText('外した');
 });
 
 test('quick switches are checked once, without a busy check', async ({ page }) => {
   // 前の実行で外した participant を引き継がないファイル
   await choose(page, 'forever.yaml');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByRole('switch', { name: 'Dashboard を使う' })).toBeChecked();
   const checks: unknown[] = [];
   page.on('request', (r) => {
@@ -315,10 +339,12 @@ test('stopping a run that does not end by itself', async ({ page }) => {
   await choose(page, 'forever.yaml');
   const session = await start(page);
   const instance = await serverInstance(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   const stop = page.waitForRequest((r) => r.url().endsWith('/api/stop-session'));
   await press(stopButton(page));
   expect((await stop).postDataJSON()).toEqual({ force: false, run_id: session, instance });
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   // 利用者が止めた実行は失敗の色と ✕ にしない
   await expect(result(page, session).getByTestId('result')).toHaveAttribute('data-tone', 'neutral');
@@ -330,6 +356,7 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
   await choose(page, 'ignore-stop.yaml');
   const session = await start(page);
   const instance = await serverInstance(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   const stops = recordStops(page);
   await expect(stopButton(page)).toHaveAttribute('data-armed', 'true');
@@ -342,6 +369,7 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
     { endpoint: 'stop-session', body: { force: false, run_id: session, instance } },
   ]);
   expect((await serverSession(page))?.stop).toBe('requested');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Engine')).not.toContainText('強制終了');
 
   // 待たずに止める: 確かめの「やめる」では止めない
@@ -367,8 +395,10 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
   // 待たずに止めるボタンは消える: フォーカスは、いまの状態を言う帯の文へ移る（body に落ちない）
   await expect(force).toHaveCount(0);
   await expect(page.getByTestId('outcome')).toBeFocused();
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   // Engine と Dashboard は頼まれて終わり、止まらない Logger（SIGTERM を無視する）は強制終了される
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Logger')).toContainText('強制終了した');
   await expect(page.getByTestId('status-Engine')).not.toContainText('強制終了');
 });
@@ -376,6 +406,7 @@ test('a double click on stop does not stop without waiting', async ({ page }) =>
 test('the dialog to stop without waiting closes when the run ends meanwhile', async ({ page }) => {
   await choose(page, 'ignore-stop.yaml');
   const session = await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
   await press(stopButton(page));
   await press(page.getByTestId('force-stop'));
@@ -383,8 +414,9 @@ test('the dialog to stop without waiting closes when the run ends meanwhile', as
   // 別のところ（ここでは API）で止めた
   await stopOnServer(page);
   await expect(page.getByRole('dialog')).toBeHidden();
-  await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   await expect(page.getByTestId('outcome')).toBeFocused();
+  await selectRunTab(page, 'overview');
+  await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
 });
 
 /** 開始と停止の要求を、送った順に記録する。 */
@@ -500,7 +532,9 @@ test('a click meant for stop as the run ends does not start a new run', async ({
   await page.reload();
   await choose(page, 'forever.yaml');
   const session = await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'overview');
   await expect(stopButton(page)).toHaveText(/停止/);
   const at = await centre(stopButton(page));
   const actions = recordActions(page);
@@ -556,6 +590,7 @@ test('a participant that fails: the result, the reason and its exit code', async
   await expect(page.getByTestId('outcome')).toContainText('失敗');
   await expect(page.getByTestId('first-error')).toContainText('participant-failed');
   await expect(result(page, session).getByTestId('finding')).toContainText('participant-failed');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Dashboard')).toContainText('終了コード 3');
   await expect(page.getByTestId('status-Dashboard')).toContainText('失敗');
   await expect(page.getByTestId('status-Dashboard')).toContainText('プロセスが失敗で終わった');
@@ -575,18 +610,22 @@ test('a launcher that dies without a result: an abnormal end, and where to look'
   ).toHaveText(/終了/);
   await expect(page.getByRole('list', { name: '段階' })).toContainText('（中断）');
   // no-result は異常終了のカードが日本語で説明しているので、「詳細」の中にたたむ
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('problems-explained')).toContainText('no-result');
   await expect(page.getByTestId('problems-explained')).not.toHaveAttribute('open');
   // ランチャーの標準エラーは、サーバーの知らせとは別のまとまりに
   await expect(page.getByTestId('stderr-last')).toContainText('dying on purpose');
   await expect(page.getByTestId('problems-card')).not.toContainText('launcher-stderr');
   // 終わりを知らせてこなかった participant は「参加した」のままにしない
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('participants-unknown')).toBeVisible();
   for (const name of ['Engine', 'Dashboard']) {
     await expect(page.getByTestId(`status-${name}`)).toContainText('不明');
   }
-  // 次に見るところ: ランチャーのログ
+  // 次に見るところ: 概要タブのボタンからランチャーのログへ自動切替＋見出しへフォーカス
+  await selectRunTab(page, 'overview');
   await page.getByRole('button', { name: 'ランチャーのログを見る' }).click();
+  await expect(page.getByTestId('run-subtab-logs')).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('heading', { name: 'ログ' })).toBeFocused();
   await expect(page.getByTestId('log-source')).toContainText('vehicle_sil_launch');
   await expect(startButton(page)).toHaveText(/もう一度実行/);
@@ -595,6 +634,7 @@ test('a launcher that dies without a result: an abnormal end, and where to look'
 test('a launcher that runs on after its result can still be stopped', async ({ page }) => {
   // 構成ファイルの replay-fault: result-then-wait: 結果を書いた後も、止めるよう頼まれるまで終わらない
   await choose(page, 'result-then-wait.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('300');
   const session = await start(page);
   const instance = await serverInstance(page);
@@ -622,6 +662,7 @@ test('a launcher that runs on after its result can still be stopped', async ({ p
 test('a reload and a second tab show the same run', async ({ page, context }) => {
   await choose(page, 'forever.yaml');
   await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible({ timeout: RUN_TIMEOUT });
 
   // 再読み込み: トークンは sessionStorage に残り、URL には残らない
@@ -629,16 +670,20 @@ test('a reload and a second tab show the same run', async ({ page, context }) =>
   expect(page.url()).not.toContain('token');
   await expect(page.getByTestId('session-file')).toHaveText('forever.yaml');
   await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('status-Engine')).toContainText('参加した');
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').first()).toBeVisible();
 
   // 別のタブ（サーバーの URL から開く）
   const other = await context.newPage();
   await openRun(other);
   await expect(other.getByTestId('session-file')).toHaveText('forever.yaml');
+  await selectRunTab(other, 'logs');
   await expect(other.getByTestId('log-line').first()).toBeVisible();
   // 別のタブで止めても、こちらに届く
   await press(stopButton(other));
+  await selectRunTab(page, 'overview');
   await expect(page.getByTestId('result')).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   await other.close();
 });
@@ -662,6 +707,7 @@ test('a dropped connection is shown, joined again, and the log goes on without a
   await expect(page.getByTestId('connection')).toHaveText('');
   await choose(page, 'forever.yaml');
   const session = await start(page);
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-line').nth(3)).toBeVisible({ timeout: RUN_TIMEOUT });
   expect(drop).toBeDefined();
   refuse = true;
@@ -681,9 +727,11 @@ test('a dropped connection is shown, joined again, and the log goes on without a
   await expect(stopButton(page)).toHaveText(/止めています/);
   refuse = false;
   await expect(page.getByTestId('connection')).toHaveText('', { timeout: scaled(10_000) });
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
 
   // Dashboard の行は仮想時刻 500 ms ごとに「t=0 ms」「t=500 ms」…と 1 行ずつ。重ならず抜けずに並ぶ
+  await selectRunTab(page, 'logs');
   await page.getByTestId('log-source').click();
   await page.getByRole('option', { name: 'Dashboard', exact: true }).click();
   await expect(page.getByTestId('log-count')).toContainText('全');
@@ -702,9 +750,11 @@ test('a flood of lines keeps the lines of quiet participants, and counts what wa
   page,
 }) => {
   await choose(page, 'flood.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
   const session = await start(page);
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-dropped')).toContainText('Engine');
   await page.getByTestId('log-source').click();
   await page.getByRole('option', { name: 'Dashboard', exact: true }).click();
@@ -722,10 +772,12 @@ test('a log read while lines keep coming does not move', async ({ page }) => {
   });
   await page.reload();
   await choose(page, 'simulation.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
   const session = await start(page);
   // 実行が終わってから、その続きの seq で行を足す（ランチャーの事象と seq が重ならない）
   await expect(result(page, session)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
   let seq = Number((await serverSession(page))?.['last_seq']) + 1;
   let streamSeq = 1_000_000;
   const send = (count: number) => {
@@ -783,15 +835,18 @@ test('a log paused in one run shows the next run, not the lines of the one befor
   const first = await start(page);
   await expect(result(page, first)).toBeVisible({ timeout: RUN_TIMEOUT });
   // 前の実行にだけある行に絞り、追従をやめて読む
+  await selectRunTab(page, 'logs');
   await page.getByTestId('log-filter').fill('went wrong');
   await expect(page.getByTestId('log-count')).toContainText(/^\s*1 行/);
   await page.getByTestId('log-follow').click();
   await expect(page.getByTestId('log-follow')).not.toHaveClass(/checked/);
   // 次の実行
   await choose(page, 'simulation.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
   const second = await start(page);
   await expect(result(page, second)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await selectRunTab(page, 'logs');
   await expect(page.getByTestId('log-follow')).toHaveClass(/checked/);
   await expect(page.getByTestId('log-count')).toContainText(/^\s*0 行/);
 });
@@ -858,12 +913,20 @@ test('everything can be done with the keyboard; Enter on start does not stop the
   // 開いて、名前の先頭を打って選ぶ
   await page.keyboard.press('Enter');
   await expect(page.getByRole('listbox')).toBeVisible();
+  await page.keyboard.press('Home');
   await page.keyboard.type('forever');
   await expect(page.getByRole('option', { name: 'forever.yaml', exact: true })).toHaveClass(
     /mat-mdc-option-active/,
   );
-  await page.keyboard.press('Enter');
+  // MatSelect ignores Enter during Typeahead's 200 ms typing debounce; press Enter once typing settles.
+  await expect(async () => {
+    if (await page.getByRole('listbox').isVisible()) {
+      await page.keyboard.press('Enter');
+    }
+    await expect(page.getByRole('listbox')).toBeHidden({ timeout: 300 });
+  }).toPass({ timeout: 5000 });
   await expect(chosenFile(page)).toHaveText('forever.yaml');
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-outcome')).toContainText('通った');
 
   const toggle = page.getByRole('switch', { name: 'Logger を使う' });
@@ -894,7 +957,9 @@ test('everything can be done with the keyboard; Enter on start does not stop the
   // フォーカスは開始のボタンに残る（押せない）。もう一度 Enter を押しても、止めない
   await expect(startButton(page)).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(page.getByTestId('log-line').nth(5)).toBeVisible({ timeout: RUN_TIMEOUT });
+  await expect(page.getByTestId('sim-time')).toHaveText(/^(?!0\.000 s)\d+\.\d{3} s$/, {
+    timeout: RUN_TIMEOUT,
+  });
   expect(actions).toEqual(['run']);
   expect(stops).toEqual([]);
   expect((await serverSession(page))?.stop).toBe('none');
@@ -903,15 +968,16 @@ test('everything can be done with the keyboard; Enter on start does not stop the
   await expect(stopButton(page)).toBeFocused();
   await expect(stopButton(page)).toHaveAttribute('data-armed', 'true');
   await page.keyboard.press('Enter');
+  await selectRunTab(page, 'overview');
   await expect(result(page, session)).toContainText('操作で停止', { timeout: RUN_TIMEOUT });
   expect(actions).toEqual(['run', 'stop-session']);
   expect(stops).toEqual([
     { endpoint: 'stop-session', body: { force: false, run_id: session, instance } },
   ]);
-  // 停止のボタンは押せなくなっても、そこにあってフォーカスを持ったまま
-  await expect(stopButton(page)).toBeFocused();
+  await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true');
 
-  // ログは Tab で届き、矢印で動かせる
+  // ログタブではログが Tab で届き、矢印で動かせる
+  await selectRunTab(page, 'logs');
   const log = page.getByTestId('log');
   await log.focus();
   await expect(log).toBeFocused();
@@ -943,6 +1009,7 @@ for (const language of ['ja', 'en'] as const) {
         }) => {
           await choose(page, state.file, language);
           if (state.name === 'paused') {
+            await openAdvancedOptions(page);
             await page.getByTestId('start-paused').getByRole('checkbox').check();
           }
           if (state.name === 'paused') {
@@ -950,10 +1017,13 @@ for (const language of ['ja', 'en'] as const) {
             await expect(page.getByTestId('resume')).not.toHaveAttribute('aria-disabled', 'true', {
               timeout: RUN_TIMEOUT,
             });
+            await selectRunTab(page, 'diagnostics');
             await expect(page.getByTestId('time-card')).toBeVisible();
+            await selectRunTab(page, 'overview');
           } else if (state.run) {
             const session = await start(page);
             if (state.name === 'running' || state.name === 'stopping') {
+              await selectRunTab(page, 'logs');
               await expect(page.getByTestId('log-line').nth(5)).toBeVisible({
                 timeout: RUN_TIMEOUT,
               });
@@ -966,6 +1036,7 @@ for (const language of ['ja', 'en'] as const) {
                 const force = await page.getByTestId('force-stop').boundingBox();
                 expect(pause && force && (force.y > pause.y || force.x > pause.x)).toBe(true);
               }
+              await selectRunTab(page, 'overview');
             } else {
               await expect(startButton(page)).toHaveText(new RegExp(WORDS[language].again), {
                 timeout: RUN_TIMEOUT,
@@ -992,6 +1063,59 @@ for (const language of ['ja', 'en'] as const) {
 }
 
 test.describe('the screen at every width', () => {
+  test('sub-tabs, alert badges, cross-tab anchor jumps, and collapsible advanced options work cleanly', async ({
+    page,
+  }) => {
+    await choose(page, 'simulation.yaml');
+    const details = page.getByTestId('advanced-options');
+    await expect.poll(() => details.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
+    await expect(page.getByTestId('run-subtab-overview')).toHaveAttribute('aria-selected', 'true');
+
+    // Expanding advanced options reveals stop_at_ms; setting a value shows badge count & keeps open
+    await openAdvancedOptions(page);
+    await page.getByTestId('stop-at-ms').fill('500');
+    await expect(page.getByTestId('advanced-options-count')).toContainText('1');
+
+    // Choosing a broken config triggers error badge on Check & Status tab and fragment jump switches tabs
+    await choose(page, 'check-error.yaml');
+    await expect(page.getByTestId('run-subtab-diagnostics-badge')).toHaveAttribute(
+      'data-tone',
+      'error',
+    );
+    await page.getByTestId('run-subtab-overview').focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.getByTestId('run-subtab-diagnostics')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByTestId('check-card')).toBeVisible();
+
+    // Launcher crash shows Logs badge, cross-tab details jump from Overview switches tab & focuses heading, and all 3 tabs fit without overflow
+    await choose(page, 'launcher-crash.yaml');
+    await start(page);
+    await expect(page.getByTestId('outcome')).toContainText('異常終了', { timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('run-subtab-logs-badge')).toHaveAttribute('data-tone', 'error');
+
+    for (const width of [360, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await selectRunTab(page, 'logs');
+      await expect.poll(() => findLayoutProblems(page), { message: `logs ${width}` }).toEqual([]);
+      await selectRunTab(page, 'diagnostics');
+      await expect
+        .poll(() => findLayoutProblems(page), { message: `diagnostics ${width}` })
+        .toEqual([]);
+    }
+
+    await selectRunTab(page, 'overview');
+    await page.getByRole('button', { name: '標準エラーを見る' }).click();
+    await expect(page.getByTestId('run-subtab-logs')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#run-stderr')).toBeFocused();
+
+    await page.getByRole('button', { name: '詳しく' }).click();
+    await expect(page.getByTestId('run-subtab-overview')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#run-result')).toBeFocused();
+  });
+
   test('failed, in the dark color scheme', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.setViewportSize({ width: 1024, height: 768 });

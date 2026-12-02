@@ -175,7 +175,9 @@ export class OutsideChoice {
     @if (rows().length > 0) {
       <mat-card appearance="outlined" data-testid="outside-card">
         <mat-card-header>
-          <mat-card-title><h2 i18n>外につないだネットワーク</h2></mat-card-title>
+          <mat-card-title
+            ><h2 id="run-outside" tabindex="-1" i18n>外につないだネットワーク</h2></mat-card-title
+          >
         </mat-card-header>
         <mat-card-content>
           <div [appPart]="'vsil-outside'" data-testid="outside"></div>

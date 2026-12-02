@@ -11,6 +11,7 @@ import {
   choose,
   press,
   start,
+  selectRunTab,
   startButton,
   stopButton,
 } from './support/run-page';
@@ -37,7 +38,9 @@ async function reach(page: Page, state: (typeof STATES)[number]): Promise<void> 
   if (state.name === 'chosen') return;
   await start(page);
   if (state.name === 'running' || state.name === 'stopping') {
+    await selectRunTab(page, 'logs');
     await expect(page.getByTestId('log-line').nth(5)).toBeVisible({ timeout: RUN_TIMEOUT });
+    await selectRunTab(page, 'overview');
     if (state.name === 'stopping') {
       await press(stopButton(page));
       await expect(page.getByTestId('force-stop')).toHaveAttribute('data-armed', 'true');

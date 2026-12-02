@@ -10,7 +10,7 @@ import {
   REPOSITORY,
   launchGuiServer,
 } from './support/gui-server';
-import { RUN_TIMEOUT, inSync } from './support/run-page';
+import { RUN_TIMEOUT, inSync, selectRunTab } from './support/run-page';
 
 test.describe('GUI server --no-auth', () => {
   test.beforeEach(() => {
@@ -39,7 +39,9 @@ test.describe('GUI server --no-auth', () => {
 
       await page.getByRole('combobox', { name: 'シナリオ' }).click();
       await page.getByRole('option', { name: 'fails.yaml', exact: true }).click();
+      await selectRunTab(page, 'diagnostics');
       await expect(page.getByTestId('check-scenario')).toContainText('scenarios/fails.yaml');
+      await selectRunTab(page, 'overview');
       const start = page.getByTestId('start');
       await expect(start).toHaveAttribute('data-armed', 'true');
       await start.click();

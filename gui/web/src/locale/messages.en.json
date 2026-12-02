@@ -1826,17 +1826,21 @@
       "source": "操作を受け付けられませんでした:",
       "target": "The request was refused:"
     },
-    "8272081683521140291": {
-      "source": "前の実行の結果です（現在の選択とは異なります）:",
-      "target": "Result from a previous run (differs from the current selection):"
+    "8828543873829819289": {
+      "source": "実行・シナリオ",
+      "target": "Overview / Scenario"
     },
-    "6150533291622650402": {
-      "source": "時間の軸",
-      "target": "Timeline"
+    "1718192977184200664": {
+      "source": "件の標準エラー・知らせ",
+      "target": "alerts or problems"
     },
-    "7320582354976429030": {
-      "source": "記録した信号を時間の軸の図で見る（新しいタブ）",
-      "target": "See the recorded signals on a timeline chart (new tab)"
+    "6089066980255086644": {
+      "source": "チェック・状態",
+      "target": "Check & Status"
+    },
+    "8066724645374044341": {
+      "source": "件の注意・誤り",
+      "target": "warnings or errors"
     },
     "2087017814750198809": {
       "source": " 一覧を更新 ",
@@ -1910,6 +1914,14 @@
       "source": "シナリオの一覧を取得できませんでした:",
       "target": "Could not get the list of scenarios:"
     },
+    "3116075343507207241": {
+      "source": "詳細オプション（外部接続・停止時刻・録画）",
+      "target": "Advanced options (connect outside, stop time, recording)"
+    },
+    "7891088228513601249": {
+      "source": "{$INTERPOLATION} 件設定中",
+      "target": "{$INTERPOLATION} set"
+    },
     "6990660249857497852": {
       "source": "停止時刻（仮想時間 ms、任意）",
       "target": "Stop at (virtual ms)"
@@ -1950,37 +1962,13 @@
       "source": "仮想時刻付き CAN フレームを記録",
       "target": "Record virtual-time CAN frames"
     },
-    "804579770293364110": {
-      "source": "シナリオ {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE}（ケース {$START_TAG_CODE}{$INTERPOLATION_1}{$CLOSE_TAG_CODE}）も照合しました（{$INTERPOLATION_2} 手順）。",
-      "target": "The scenario {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} (case {$START_TAG_CODE}{$INTERPOLATION_1}{$CLOSE_TAG_CODE}) was checked too (steps: {$INTERPOLATION_2})."
-    },
-    "6751644102157707021": {
-      "source": "シナリオ {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} も照合しました（{$INTERPOLATION_1} 手順）。",
-      "target": "The scenario {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} was checked too (steps: {$INTERPOLATION_1})."
-    },
-    "5988127550695008293": {
-      "source": "この実行の照合の結果はありません。",
-      "target": "No check result for this run."
-    },
-    "4443246497430797772": {
-      "source": "照合できませんでした。",
-      "target": "The check could not run."
-    },
-    "347102029828925097": {
-      "source": "構成ファイルを選ぶと照合します。",
-      "target": "Choose a configuration file to check it."
-    },
-    "143689126225118142": {
-      "source": " 照合し直す ",
-      "target": " Check again "
-    },
     "2342610381360105341": {
       "source": "結果",
       "target": "Result"
     },
-    "8605946730764086024": {
-      "source": " 結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。 ",
-      "target": " The result is in, but the launcher has not exited yet. If it does not exit, stop it with Stop above. "
+    "8272081683521140291": {
+      "source": "前の実行の結果です（現在の選択とは異なります）:",
+      "target": "Result from a previous run (differs from the current selection):"
     },
     "1607626622383920310": {
       "source": "異常終了: ランチャーが結果を出さずに終わりました（終了コード {$INTERPOLATION}）。",
@@ -2010,9 +1998,37 @@
       "source": " サーバーの知らせを見る ",
       "target": " Show server messages "
     },
+    "6150533291622650402": {
+      "source": "時間の軸",
+      "target": "Timeline"
+    },
+    "7320582354976429030": {
+      "source": "記録した信号を時間の軸の図で見る（新しいタブ）",
+      "target": "See the recorded signals on a timeline chart (new tab)"
+    },
+    "8605946730764086024": {
+      "source": " 結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。 ",
+      "target": " The result is in, but the launcher has not exited yet. If it does not exit, stop it with Stop above. "
+    },
     "3846480251725526630": {
       "source": "操作をシナリオに",
       "target": "Save as a scenario"
+    },
+    "4610069235562877842": {
+      "source": " 手動シミュレーションを実行中です。ログや時刻の操作・participant の状態は上のタブから確認できます。 ",
+      "target": " Manual simulation is running. Check the tabs above for logs, time controls, and participant status. "
+    },
+    "135509826437709625": {
+      "source": " ログを見る ",
+      "target": " Show logs "
+    },
+    "1292819583698697492": {
+      "source": " チェック・状態を見る ",
+      "target": " Show check & status "
+    },
+    "1764899934697717616": {
+      "source": " まだ実行していません。構成ファイルやシナリオを選んで始めると、進行と結果がここに出ます。 ",
+      "target": " Nothing has run yet. Choose a configuration file or scenario and start to see progress and results here. "
     },
     "2325964529765656107": {
       "source": "ランチャーの標準エラー",
@@ -2050,17 +2066,49 @@
       "source": "{VAR_PLURAL, plural, other {ほかに {INTERPOLATION} 件あります（出していません）。}}",
       "target": "{VAR_PLURAL, plural, other {{INTERPOLATION} more not shown.}}"
     },
+    "8206462077605503226": {
+      "source": " まだ実行していません。始めると、ログ、ランチャーの標準エラー、サーバーの知らせがここに出ます。 ",
+      "target": " Nothing has run yet. Start a run to see logs, launcher stderr, and server messages here. "
+    },
+    "804579770293364110": {
+      "source": "シナリオ {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE}（ケース {$START_TAG_CODE}{$INTERPOLATION_1}{$CLOSE_TAG_CODE}）も照合しました（{$INTERPOLATION_2} 手順）。",
+      "target": "The scenario {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} (case {$START_TAG_CODE}{$INTERPOLATION_1}{$CLOSE_TAG_CODE}) was checked too (steps: {$INTERPOLATION_2})."
+    },
+    "6751644102157707021": {
+      "source": "シナリオ {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} も照合しました（{$INTERPOLATION_1} 手順）。",
+      "target": "The scenario {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} was checked too (steps: {$INTERPOLATION_1})."
+    },
+    "5988127550695008293": {
+      "source": "この実行の照合の結果はありません。",
+      "target": "No check result for this run."
+    },
+    "4443246497430797772": {
+      "source": "照合できませんでした。",
+      "target": "The check could not run."
+    },
+    "347102029828925097": {
+      "source": "構成ファイルを選ぶと照合します。",
+      "target": "Choose a configuration file to check it."
+    },
+    "143689126225118142": {
+      "source": " 照合し直す ",
+      "target": " Check again "
+    },
     "5354570056559896268": {
       "source": "時刻",
       "target": "Time"
     },
-    "8297317269179257969": {
-      "source": " まだ実行していません。始めると、participant の状態とログがここに出ます。 ",
-      "target": " Nothing has run yet. When you start a run, participant status and the log appear here. "
+    "1576321367310285060": {
+      "source": " まだ実行していません。始めると、participant の状態や時刻操作がここに出ます。 ",
+      "target": " Nothing has run yet. Start a run to see participant status and time controls here. "
     },
     "478554458320405936": {
       "source": "選べる範囲のパスをコピー",
       "target": "Copy the folder path"
+    },
+    "681326535292530893": {
+      "source": "実行画面のセクション",
+      "target": "Run page sections"
     },
     "8399729224319913431": {
       "source": "段階",

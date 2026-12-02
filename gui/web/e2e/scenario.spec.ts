@@ -7,7 +7,14 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
-import { RUN_TIMEOUT, inSync, press, stopButton } from './support/run-page';
+import {
+  RUN_TIMEOUT,
+  inSync,
+  openAdvancedOptions,
+  press,
+  selectRunTab,
+  stopButton,
+} from './support/run-page';
 import {
   Target,
   openVariables,
@@ -70,7 +77,10 @@ async function chooseScenario(page: Page, target: Target, scenario: string) {
   await page.getByRole('combobox', { name: 'シナリオ' }).click();
   await page.getByRole('option', { name: scenario.split('/').pop(), exact: true }).click();
   await checked;
+  await selectRunTab(page, 'diagnostics');
   await expect(page.getByTestId('check-scenario')).toContainText(scenario);
+  await selectRunTab(page, 'overview');
+  await openAdvancedOptions(page);
   await expect(page.getByTestId('start-paused')).toHaveClass(/mat-mdc-checkbox-disabled/);
 }
 
@@ -230,6 +240,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
 }) => {
   await page.goto(`${target.base}#token=${target.token}`);
   await inSync(page);
+  await openAdvancedOptions(page);
   await page.getByTestId('stop-at-ms').fill('1000');
 
   await page.getByRole('combobox', { name: '構成ファイル' }).click();
@@ -288,6 +299,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
   // Return to Run page on the same run_id and Step
   await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
   await expect(page.getByTestId('scenario-handover')).toBeVisible();
+  await selectRunTab(page, 'diagnostics');
   await page.getByTestId('step-ms').fill('100');
   await page.getByTestId('step').click();
   await expect(page.getByTestId('sim-time')).toHaveText('1.100 s', { timeout: RUN_TIMEOUT });
@@ -305,6 +317,7 @@ test('handover selection disables stop_at_ms, pauses at end even at speed=max, a
 
   // Clicking Stop on the same handed-over run clears the handover badge immediately
   await press(stopButton(page));
+  await selectRunTab(page, 'overview');
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
   await expect(page.getByTestId('result-card')).toBeVisible({ timeout: RUN_TIMEOUT });
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
@@ -397,39 +410,49 @@ test('selects variant, case (with only disabled), typed parameters, and reruns w
     await page.getByRole('option', { name: 'variants.yaml', exact: true }).click();
 
     // Variant usage shows calm guidance, not red error count
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('バリアントを選んでください。');
     await expect(page.getByTestId('check-outcome')).not.toHaveClass(/failed/);
     await expect(page.getByTestId('blocked')).toContainText('バリアントを選んでください。');
 
     // Choose variant small
+    await selectRunTab(page, 'overview');
     await page.getByTestId('variant-select').click();
     await page.getByRole('option', { name: 'small', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った');
 
     // Choose multi-case scenario -> calm case guidance
+    await selectRunTab(page, 'overview');
     await page.getByTestId('scenario-select').click();
     await page.getByRole('option', { name: 'cases_typed.yaml', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText(
       'シナリオのケースを選んでください。',
     );
     await expect(page.getByTestId('blocked')).toContainText('シナリオのケースを選んでください。');
 
     // Open case select -> big_only is disabled with variant reason; choose normal
+    await selectRunTab(page, 'overview');
     await page.getByTestId('case-select').click();
     const bigOption = page.getByRole('option', { name: /big_only/ });
     await expect(bigOption).toHaveAttribute('aria-disabled', 'true');
     await expect(bigOption).toContainText('バリアント big のみ対象');
     await page.getByRole('option', { name: 'normal', exact: true }).click();
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った');
     await expect(page.getByTestId('check-scenario')).toContainText('normal');
 
     // Edit typed parameters: string "0123" stays string, integer 75 becomes number, boolean false
+    await selectRunTab(page, 'overview');
     await page.getByTestId('param-input-code').fill('0123');
     await page.getByTestId('param-input-throttle').fill('75');
     await page.getByTestId('param-input-flag').click();
     await page.getByRole('option', { name: 'false', exact: true }).click();
     await expect(page.getByTestId('param-badge-throttle')).toHaveText('上書き');
+    await selectRunTab(page, 'diagnostics');
     await expect(page.getByTestId('check-outcome')).toContainText('通った');
+    await selectRunTab(page, 'overview');
 
     // Start run and check POST /api/run JSON payload types
     const firstReq = page.waitForRequest(
