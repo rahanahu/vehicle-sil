@@ -317,6 +317,15 @@ export class CanPage {
   /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
   protected readonly allLatestEntries = this.monitor.displayLatest;
 
+  /** ID 別最新値に集計された総フレーム数（リング押し出しの影響を受けない）。 */
+  protected readonly latestTotalFrames = computed(() => {
+    let total = 0;
+    for (const entry of this.allLatestEntries()) {
+      total += entry.count;
+    }
+    return total;
+  });
+
   /**
    * 停滞判定の基準仮想時刻。
    * 追従を一時停止中は停止時点の時刻（`pausedSimMs` / `displayMaxAtMs`）を保持し、

@@ -549,6 +549,40 @@ describe('CanPage', () => {
     expect(text('inspector-prev-data')).toBe('11 22 33 44');
   });
 
+  it('clears Latest Values rows even when UI follow is paused, and shows arriving frames on resume', async () => {
+    fake.last().open();
+    sendHello(baseCanSummary());
+    sendFrames([
+      [1, 10.0, 0, 0x100, 0, 2, '1122'],
+      [2, 20.0, 0, 0x200, 0, 2, '3344'],
+    ]);
+    await advance();
+
+    switchToLatestView();
+    expect(latestRows()).toHaveLength(2);
+
+    // Pause follow then click Clear display -> Latest rows & Clear button must both reset cleanly
+    byId('can-pause-follow')?.click();
+    TestBed.tick();
+    byId('can-clear')?.click();
+    TestBed.tick();
+
+    expect(latestRows()).toHaveLength(0);
+    expect((byId('can-clear') as HTMLButtonElement).disabled).toBe(true);
+    expect(byId('can-filtered-empty')).toBeNull();
+
+    // Subsequent arriving frames are held behind pause banner until resumed
+    sendFrames([[3, 30.0, 0, 0x300, 0, 2, '5566']]);
+    await advance();
+    expect(latestRows()).toHaveLength(0);
+    expect(text('can-paused-badge')).toContain('+1');
+
+    byId('can-resume-follow')?.click();
+    TestBed.tick();
+    expect(latestRows()).toHaveLength(1);
+    expect(latestRows()[0].textContent).toContain('0x300');
+  });
+
   it('detects stale IDs as simulation advances, suppresses false stale when paused, and preserves pre-end staleness on ended runs', async () => {
     fake.last().open();
     sendHello(baseCanSummary());

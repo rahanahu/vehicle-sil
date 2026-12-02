@@ -81,7 +81,8 @@
           [disabled]="
             displayFrames().length === 0 &&
             snapshot().frames.length === 0 &&
-            allLatestEntries().length === 0
+            allLatestEntries().length === 0 &&
+            snapshot().latest.length === 0
           "
           (click)="clearBuffer()"
           i18n
@@ -440,14 +441,14 @@
           @if (latestRows().length !== allLatestEntries().length) {
             <ng-container i18n
               >{{ allLatestEntries().length }} 件の ID 中 {{ latestRows().length }} 件を表示（{{
-                displayFrames().length
+                latestTotalFrames()
               }}
               フレームから集計）</ng-container
             >
           } @else {
             <ng-container i18n
               >{{ latestRows().length }} 件の ID（{{
-                displayFrames().length
+                latestTotalFrames()
               }}
               フレームから集計）</ng-container
             >
@@ -493,8 +494,9 @@
   <div class="workspace" [class.has-inspector]="selectedFrame() !== null">
     <div class="min0">
       @if (
-        displayFrames().length > 0 &&
-        (viewKind() === 'trace' ? filteredFrames().length === 0 : latestRows().length === 0)
+        viewKind() === 'trace'
+          ? displayFrames().length > 0 && filteredFrames().length === 0
+          : allLatestEntries().length > 0 && latestRows().length === 0
       ) {
         <div class="empty-filtered" data-testid="can-filtered-empty">
           @if (viewKind() === 'trace') {

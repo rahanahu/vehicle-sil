@@ -153,6 +153,9 @@ export class CanMonitor {
     this.client.clear();
     if (this.pausedState()) {
       this.frozenFrames.set([]);
+      this.frozenLatest.set([]);
+      this.frozenMaxAtMs.set(null);
+      this.frozenSimMs.set(null);
       this.pausedAtSeq.set(this.liveSnapshot().latestSeq);
     }
   }
