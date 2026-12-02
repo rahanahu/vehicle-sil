@@ -1155,6 +1155,13 @@ def test_can_long_recording_contracts() -> None:
     for bad in (None, True, False, 0, C.CAN_MAX_BYTES_MIN - 1, C.CAN_MAX_BYTES_MAX + 1, 65536.5, "65536"):
         with pytest.raises(ValidationError):
             C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True, "can_max_bytes": bad})
+    # B3: can_max_bytes requires record_can: true on RunRequest / CheckFileRequest
+    for no_rec in (
+        {"file": "simulation.yaml", "can_max_bytes": 131_072},
+        {"file": "simulation.yaml", "record_can": False, "can_max_bytes": 131_072},
+    ):
+        with pytest.raises(ValidationError, match="record_can"):
+            C.RunRequest.model_validate(no_rec)
 
     # SessionIntentSummary accepts can_max_bytes
     intent = C.SessionIntentSummary.model_validate({"record_can": True, "can_max_bytes": 131_072})

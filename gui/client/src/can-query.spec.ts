@@ -514,4 +514,420 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(ctrl.state().hasNewer).toBe(true);
     ctrl.dispose();
   });
+
+  it('pins from_ns and to_ns from hop 1 across bucket continuation hops (B1)', async () => {
+    const receivedParams: Record<string, unknown>[] = [];
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      async getCanBuckets(_runId, params = {}) {
+        receivedParams.push({ ...params });
+        if (receivedParams.length === 1) {
+          return {
+            retention: makeRetention({ latest_at_ns: 10_000_000_000, latest_ms: 10_000 }),
+            from_ns: 0,
+            to_ns: 10_000_000_000,
+            from_ms: 0,
+            to_ms: 10_000,
+            buckets: [
+              {
+                from_ns: 0,
+                to_ns: 5_000_000_000,
+                from_ms: 0,
+                to_ms: 5_000,
+                count: 50,
+                first_seq: 1,
+                last_seq: 50,
+              },
+              {
+                from_ns: 5_000_000_000,
+                to_ns: 10_000_000_000,
+                from_ms: 5_000,
+                to_ms: 10_000,
+                count: 0,
+                first_seq: 0,
+                last_seq: 0,
+              },
+            ],
+            approximate: false,
+            complete: false,
+            cursor_seq: 500,
+          };
+        }
+        // Even if the live run advanced to 20s, hop 2 received pinned from_ns/to_ns from hop 1.
+        expect(params.from_ns).toBe(0);
+        expect(params.to_ns).toBe(10_000_000_000);
+        expect(params.after_seq).toBe(500);
+        return {
+          retention: makeRetention({ latest_at_ns: 20_000_000_000, latest_ms: 20_000 }),
+          from_ns: 0,
+          to_ns: 10_000_000_000,
+          from_ms: 0,
+          to_ms: 10_000,
+          buckets: [
+            {
+              from_ns: 0,
+              to_ns: 5_000_000_000,
+              from_ms: 0,
+              to_ms: 5_000,
+              count: 5,
+              first_seq: 501,
+              last_seq: 505,
+            },
+            {
+              from_ns: 5_000_000_000,
+              to_ns: 10_000_000_000,
+              from_ms: 5_000,
+              to_ms: 10_000,
+              count: 45,
+              first_seq: 506,
+              last_seq: 550,
+            },
+          ],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-live-buckets');
+    const merged = await ctrl.loadBuckets({}, { bucketCount: 2, scanLimitChunks: 2 });
+    expect(receivedParams).toHaveLength(2);
+    expect(merged?.to_ms).toBe(10_000);
+    expect(ctrl.state().bucketsRangeMs).toEqual({ fromMs: 0, toMs: 10_000 });
+    expect(ctrl.state().buckets.at(-1)?.to_ms).toBe(10_000);
+    expect(ctrl.state().buckets.map((b) => b.count)).toEqual([55, 45]);
+    ctrl.dispose();
+  });
+
+  it('clears old-filter frames on filter switch and preserves partial results on cancel() without mixing filters (B2)', async () => {
+    let hop2Started!: () => void;
+    const hop2Promise = new Promise<void>((r) => {
+      hop2Started = r;
+    });
+    let call = 0;
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}, options) {
+        call += 1;
+        // Call 1: initial CAN_A queryLatest
+        if (call === 1) {
+          return {
+            retention: makeRetention(),
+            networks: ['CAN_A'],
+            items: [
+              { ...makeQueryItem(10, 10), network: 'CAN_A' },
+              { ...makeQueryItem(20, 20), network: 'CAN_A' },
+            ],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        // Call 2: hop 1 of CAN_B queryLatest (scan_limited: true with 2 partial items)
+        if (call === 2) {
+          expect(params.networks).toEqual(['CAN_B']);
+          return {
+            retention: makeRetention(),
+            networks: ['CAN_B'],
+            items: [
+              { ...makeQueryItem(50, 50), network: 'CAN_B' },
+              { ...makeQueryItem(60, 60), network: 'CAN_B' },
+            ],
+            has_more: true,
+            scan_limited: true,
+            cursor_seq: 49,
+            scanned_chunks: 2,
+            skipped_chunks: 0,
+            total_chunks_in_range: 5,
+            requested_evicted: false,
+          };
+        }
+        // Call 3: hop 2 of CAN_B queryLatest (hangs until cancel)
+        if (call === 3) {
+          hop2Started();
+          return new Promise<CanFramesQueryResponse>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => reject(new HttpError(0, 'aborted', null)),
+              { once: true },
+            );
+          });
+        }
+        // Call 4: subsequent loadNewer() after cancel must use CAN_B filter and merge only CAN_B frames
+        expect(params.networks).toEqual(['CAN_B']);
+        expect(params.after_seq).toBe(60);
+        return {
+          retention: makeRetention(),
+          networks: ['CAN_B'],
+          items: [{ ...makeQueryItem(70, 70), network: 'CAN_B' }],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { pageSize: 10 });
+    ctrl.setRun('run-b2');
+
+    await ctrl.queryLatest({ networks: ['CAN_A'] });
+    expect(ctrl.state().frames.map((f) => [f.network, f.seq])).toEqual([
+      ['CAN_A', 10],
+      ['CAN_A', 20],
+    ]);
+
+    const switchPromise = ctrl.queryLatest({ networks: ['CAN_B'] });
+    // Old CAN_A frames are cleared immediately when starting the new filter
+    expect(ctrl.state().frames).toEqual([]);
+    await hop2Promise;
+    // Hop 1 partial CAN_B items are already committed while hop 2 is in flight
+    expect(ctrl.state().frames.map((f) => [f.network, f.seq])).toEqual([
+      ['CAN_B', 50],
+      ['CAN_B', 60],
+    ]);
+
+    ctrl.cancel();
+    await switchPromise;
+    expect(ctrl.state().loading).toBe(false);
+    expect(ctrl.state().progress).toBeNull();
+    expect(ctrl.state().filter).toEqual({ networks: ['CAN_B'] });
+    expect(ctrl.state().frames.map((f) => [f.network, f.seq])).toEqual([
+      ['CAN_B', 50],
+      ['CAN_B', 60],
+    ]);
+
+    await ctrl.loadNewer();
+    expect(ctrl.state().frames.map((f) => [f.network, f.seq])).toEqual([
+      ['CAN_B', 50],
+      ['CAN_B', 60],
+      ['CAN_B', 70],
+    ]);
+    ctrl.dispose();
+  });
+
+  it('guards against oscillating cursors, backward cursor_seq=0, and excessive hops (B6)', async () => {
+    const sentBeforeSeqs: (number | undefined)[] = [];
+    let frameCalls = 0;
+    let bucketCalls = 0;
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        frameCalls += 1;
+        sentBeforeSeqs.push(params.before_seq);
+        if (params.direction === 'backward') {
+          // Return cursor_seq=0 on backward scan_limited: must stop without sending before_seq=0
+          return {
+            retention: makeRetention(),
+            networks: ['J1939_CAN'],
+            items: [makeQueryItem(1, 1)],
+            has_more: false,
+            scan_limited: true,
+            cursor_seq: 0,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        // Forward oscillating cursor: 100 -> 200 -> 100 -> must stop on call 3
+        const oscillating = [100, 200, 100, 200];
+        return {
+          retention: makeRetention(),
+          networks: ['J1939_CAN'],
+          items: [],
+          has_more: true,
+          scan_limited: true,
+          cursor_seq: oscillating[(frameCalls - 1) % oscillating.length],
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 10,
+          requested_evicted: false,
+        };
+      },
+      async getCanBuckets() {
+        bucketCalls += 1;
+        // Oscillating cursor: 100 -> 200 -> 100 -> must stop on call 3
+        const oscillating = [100, 200, 100, 200];
+        return {
+          retention: makeRetention(),
+          from_ns: 0,
+          to_ns: 1_000_000_000,
+          from_ms: 0,
+          to_ms: 1_000,
+          buckets: [
+            {
+              from_ns: 0,
+              to_ns: 1_000_000_000,
+              from_ms: 0,
+              to_ms: 1_000,
+              count: 1,
+              first_seq: 1,
+              last_seq: 1,
+            },
+          ],
+          approximate: false,
+          complete: false,
+          cursor_seq: oscillating[(bucketCalls - 1) % oscillating.length],
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { maxScanHops: 5 });
+    ctrl.setRun('run-b6');
+
+    await ctrl.queryLatest();
+    expect(sentBeforeSeqs).toEqual([undefined]);
+    expect(ctrl.state().error).toBeNull();
+    expect(ctrl.state().hasOlder).toBe(false);
+
+    frameCalls = 0;
+    await ctrl.loadNewer();
+    expect(frameCalls).toBe(3);
+
+    await ctrl.loadBuckets();
+    expect(bucketCalls).toBe(3);
+
+    // Monotonically advancing server still bounded by maxScanHops
+    let monotonicCalls = 0;
+    const runawayClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        monotonicCalls += 1;
+        return {
+          retention: makeRetention(),
+          networks: ['J1939_CAN'],
+          items: [],
+          has_more: true,
+          scan_limited: true,
+          cursor_seq: monotonicCalls * 10,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1000,
+          requested_evicted: false,
+        };
+      },
+    };
+    const bounded = createCanQueryController(runawayClient, { maxScanHops: 4 });
+    bounded.setRun('run-cap');
+    await bounded.loadNewer();
+    expect(monotonicCalls).toBe(4);
+    ctrl.dispose();
+    bounded.dispose();
+  });
+
+  it('clears conflicting time bounds and preserves targetMs frame on forward jumpToTime and filter on loadOlder', async () => {
+    const receivedParams: Record<string, unknown>[] = [];
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames(_runId, params = {}) {
+        receivedParams.push({ ...params });
+        if (params.direction === 'forward') {
+          return {
+            retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+            networks: ['CAN_A'],
+            items: [
+              makeQueryItem(20, 500),
+              makeQueryItem(21, 501),
+              makeQueryItem(22, 502),
+              makeQueryItem(23, 503),
+              makeQueryItem(24, 504),
+            ],
+            has_more: false,
+            scan_limited: false,
+            cursor_seq: null,
+            scanned_chunks: 1,
+            skipped_chunks: 0,
+            total_chunks_in_range: 1,
+            requested_evicted: false,
+          };
+        }
+        return {
+          retention: makeRetention({ oldest_seq: 1, latest_seq: 100 }),
+          networks: ['CAN_A'],
+          items: [makeQueryItem(5, 50)],
+          has_more: false,
+          scan_limited: false,
+          cursor_seq: null,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 1,
+          requested_evicted: false,
+        };
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient, { maxWindowRows: 3, pageSize: 5 });
+    ctrl.setRun('run-jump-trim');
+
+    await ctrl.jumpToTime(500, {
+      filter: { networks: ['CAN_A'], from_ns: 100_000_000, to_ms: 200 },
+    });
+    expect(receivedParams[0]).toMatchObject({
+      networks: ['CAN_A'],
+      from_ms: 500,
+      direction: 'forward',
+    });
+    expect(receivedParams[0]['from_ns']).toBeUndefined();
+    expect(receivedParams[0]['to_ms']).toBeUndefined();
+    // Forward jump keeps the targetMs frame (seq 20) and trims the far/newer end (23, 24)
+    expect(ctrl.state().frames.map((f) => f.seq)).toEqual([20, 21, 22]);
+    expect(ctrl.state().hasNewer).toBe(true);
+
+    // Transitioning live -> scrollback via loadOlder preserves the passed filter
+    ctrl.returnToLive();
+    const seed = createLazyCanFrame(
+      {
+        seq: 10,
+        atMs: 100,
+        deltaMs: null,
+        netIdx: 0,
+        id: 0x100,
+        flags: 0,
+        dlc: 1,
+        dataHex: '01',
+      },
+      ['CAN_A'],
+    );
+    await ctrl.loadOlder([seed], { filter: { networks: ['CAN_A'] } });
+    expect(receivedParams[1]).toMatchObject({
+      networks: ['CAN_A'],
+      before_seq: 10,
+      direction: 'backward',
+    });
+    expect(ctrl.state().filter).toEqual({ networks: ['CAN_A'] });
+    ctrl.dispose();
+  });
 });

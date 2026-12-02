@@ -1402,6 +1402,7 @@ void timeline_can(const Options& o)
                      {"connections", "simulation.yaml", "--record-can"},
                      {"run", "simulation.yaml", "--record-can", "--record-can"},
                      {"run", "simulation.yaml", "--can-max-bytes", "65536", "--timeline", "bad.json"},
+                     {"run", "simulation.yaml", "--request", "req_can.json", "--can-max-bytes", "65536"},
                      {"run", "simulation.yaml", "--record-can", "--can-max-bytes", "1024", "--timeline", "bad.json"}})
             {
                 const Captured bad = vehicle_sil::process::run_captured(o.launch, badArgs, rawOpts);

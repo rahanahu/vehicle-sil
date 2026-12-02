@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import Field, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator
+from pydantic import Field, StrictStr, TypeAdapter, ValidationError, ValidationInfo, field_validator, model_validator
 
 from .base import (
     AtMs,
@@ -181,6 +181,12 @@ class RunRequest(PrepareRequest):
     start_paused: OmitBool = False
     stop_at_ms: OmitStepMs = None
     late_tolerance_ms: OmitAtMs = None
+
+    @model_validator(mode="after")
+    def _check_can_max_bytes_requires_record_can(self) -> RunRequest:
+        if self.can_max_bytes is not None and not self.record_can:
+            raise ValueError("can_max_bytes requires record_can: true")
+        return self
 
 
 CheckFileRequest = RunRequest

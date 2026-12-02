@@ -334,24 +334,18 @@ class RunManager:
             if op == "summary":
                 return tl.can_summary()
             if op == "buckets":
-                from_ms = params["from_ns"] / 1_000_000 if params.get("from_ns") is not None else None
-                to_ms = params["to_ns"] / 1_000_000 if params.get("to_ns") is not None else None
-                can_ids = params.get("can_ids")
-                pgns = params.get("pgns")
-                sas = params.get("sas")
-                das = params.get("das")
                 return tl.can_buckets(
                     network=params.get("networks"),
-                    can_id=can_ids[0] if can_ids and len(can_ids) == 1 else None,
+                    can_ids=params.get("can_ids"),
                     extended=params.get("extended"),
                     rtr=params.get("rtr"),
                     fd=params.get("fd"),
-                    pgn=pgns[0] if pgns and len(pgns) == 1 else None,
-                    sa=sas[0] if sas and len(sas) == 1 else None,
-                    da=das[0] if das and len(das) == 1 else None,
+                    pgns=params.get("pgns"),
+                    sas=params.get("sas"),
+                    das=params.get("das"),
                     da_kind=params.get("da_kind"),
-                    from_ms=from_ms,
-                    to_ms=to_ms,
+                    from_ns=params.get("from_ns"),
+                    to_ns=params.get("to_ns"),
                     bucket_count=params.get("bucket_count", 120),
                     scan_limit_chunks=params.get("scan_limit_chunks"),
                     after_seq=params.get("after_seq"),
@@ -419,10 +413,10 @@ class RunManager:
             has_more = len(matched) > limit
             if direction == "backward":
                 items = matched[-limit:] if limit > 0 else []
-                cursor_seq = items[0]["seq"] if items else None
+                cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
             else:
                 items = matched[:limit]
-                cursor_seq = items[-1]["seq"] if items else None
+                cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
             return {
                 "retention": retention,
                 "networks": networks_list,
@@ -438,6 +432,10 @@ class RunManager:
 
     def _has_current_can_session(self, run_id: str) -> bool:
         return self.session is not None and self.session.id == run_id
+
+    @staticmethod
+    def _is_missing_timeline_error(exc: BaseException) -> bool:
+        return isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
 
     async def get_can_summary(self, run_id: str) -> dict[str, Any]:
         """Returns normalized CAN retention & network summary for ``run_id`` (live RPC -> .canlog -> fallback)."""
@@ -459,10 +457,12 @@ class RunManager:
         if tl_entry is not None:
             try:
                 inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "summary", {})
-            except TimelineError as exc:
-                raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
-            if inline["retention"]["total_frames"] > 0 or not is_current:
-                return inline
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
         if is_current and self.session is not None:
             return self.session.can_trace.can_summary()
         raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
@@ -481,7 +481,7 @@ class RunManager:
         try:
             disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "query", **params)
         except CanLogError as exc:
-            raise Refused(400, "invalid-field", str(exc)) from None
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
         if disk is not None:
             return disk
         is_current = self._has_current_can_session(run_id)
@@ -491,10 +491,12 @@ class RunManager:
         if tl_entry is not None:
             try:
                 inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "query", params)
-            except TimelineError as exc:
-                raise Refused(400, "invalid-field", str(exc)) from None
-            if inline["retention"]["total_frames"] > 0 or not is_current:
-                return inline
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
         if is_current and self.session is not None:
             return self.session.can_trace.query(**params)
         raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
@@ -513,7 +515,7 @@ class RunManager:
         try:
             disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "buckets", **params)
         except CanLogError as exc:
-            raise Refused(400, "invalid-field", str(exc)) from None
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
         if disk is not None:
             return disk
         is_current = self._has_current_can_session(run_id)
@@ -526,10 +528,12 @@ class RunManager:
         if tl_entry is not None:
             try:
                 inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "buckets", params)
-            except TimelineError as exc:
-                raise Refused(400, "invalid-field", str(exc)) from None
-            if inline["retention"]["total_frames"] > 0 or not is_current:
-                return inline
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
         if is_current and self.session is not None:
             try:
                 return self.session.can_trace.buckets(**params)
@@ -666,8 +670,6 @@ class RunManager:
         intent, disable, manual = await self._configs.build_intent(
             config, req, scenario, known_participants=known_participants, fetch_names=False,
         )
-        if req.can_max_bytes is not None and req.record_can:
-            intent["can_max_bytes"] = req.can_max_bytes
         intent.setdefault("speed", SPEED_DEFAULT)
         return _ResolvedRun(
             config, scenario, intent, disable, manual, inspection.hot,

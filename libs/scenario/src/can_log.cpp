@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace vehicle_sil::scenario {
@@ -25,6 +26,51 @@ constexpr SimTime from_ns(std::int64_t ns) noexcept
 constexpr std::uint64_t align8(std::uint64_t n) noexcept
 {
     return (n + 7u) & ~std::uint64_t{7};
+}
+
+// Portable exact floor((a * b) / d) using 64x64->128-bit product + 128/64 long division (no __int128,
+// works identically on GCC, Clang, and MSVC with zero signed or unsigned overflow UB).
+std::uint64_t mul_div_u64(std::uint64_t a, std::uint64_t b, std::uint64_t d) noexcept
+{
+    if (d == 0 || a == 0 || b == 0)
+    {
+        return 0;
+    }
+    const std::uint64_t a_lo = a & 0xFFFFFFFFULL;
+    const std::uint64_t a_hi = a >> 32;
+    const std::uint64_t b_lo = b & 0xFFFFFFFFULL;
+    const std::uint64_t b_hi = b >> 32;
+
+    const std::uint64_t p0 = a_lo * b_lo;
+    const std::uint64_t p1 = a_lo * b_hi;
+    const std::uint64_t p2 = a_hi * b_lo;
+    const std::uint64_t p3 = a_hi * b_hi;
+
+    const std::uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+    const std::uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    const std::uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+
+    if (hi == 0)
+    {
+        return lo / d;
+    }
+    if (hi >= d)
+    {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    std::uint64_t rem = hi;
+    std::uint64_t quot = 0;
+    for (int bit = 63; bit >= 0; --bit)
+    {
+        const std::uint64_t carry = rem >> 63;
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (carry != 0 || rem >= d)
+        {
+            rem -= d;
+            quot |= (std::uint64_t{1} << bit);
+        }
+    }
+    return quot;
 }
 
 void put_u16_le(std::uint8_t* dst, std::uint16_t v) noexcept
@@ -599,6 +645,11 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     const std::uint32_t scan_limit =
         req.scan_limit_chunks == 0 ? kDefaultCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
 
+    if (req.after_seq && *req.after_seq == std::numeric_limits<std::uint64_t>::max())
+    {
+        return res;
+    }
+
     if (retention.dropped_frames > 0)
     {
         if (req.after_seq && (*req.after_seq + 1 < retention.oldest_seq || retention.retained_frames == 0))
@@ -626,10 +677,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     std::uint64_t min_seq = retention.oldest_seq;
     if (req.after_seq)
     {
-        if (*req.after_seq == std::numeric_limits<std::uint64_t>::max())
-        {
-            return res;
-        }
         min_seq = std::max(min_seq, *req.after_seq + 1);
     }
     std::uint64_t max_seq = retention.latest_seq;
@@ -681,20 +728,7 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
         }
     }
     const std::size_t last_ci = lo - 1;
-
-    for (std::size_t ci = first_ci; ci <= last_ci; ++ci)
-    {
-        const CanChunkHeader& h = get_header(ci);
-        if (cf.from_ns && h.max_at_ns < *cf.from_ns)
-        {
-            continue;
-        }
-        if (cf.to_ns && h.min_at_ns > *cf.to_ns)
-        {
-            continue;
-        }
-        ++res.total_chunks_in_range;
-    }
+    res.total_chunks_in_range = static_cast<std::uint32_t>(last_ci - first_ci + 1);
 
     std::vector<std::uint8_t> scratch;
     if (req.direction == CanScanDirection::Forward)
@@ -874,14 +908,15 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
 
     const std::uint32_t bcount =
         req.bucket_count == 0 ? kDefaultCanBucketCount : std::min(req.bucket_count, kMaxCanBucketCount);
-    const std::uint64_t span = static_cast<std::uint64_t>(range_to - range_from);
+    const std::uint64_t u_from = static_cast<std::uint64_t>(range_from);
+    const std::uint64_t span = static_cast<std::uint64_t>(range_to) - u_from;
 
     res.buckets.resize(bcount);
     for (std::uint32_t i = 0; i < bcount; ++i)
     {
-        const std::int64_t b_from = range_from + static_cast<std::int64_t>((span * i) / bcount);
+        const std::int64_t b_from = static_cast<std::int64_t>(u_from + mul_div_u64(span, i, bcount));
         const std::int64_t b_to =
-            (i + 1 == bcount) ? range_to : (range_from + static_cast<std::int64_t>((span * (i + 1)) / bcount));
+            (i + 1 == bcount) ? range_to : static_cast<std::int64_t>(u_from + mul_div_u64(span, i + 1, bcount));
         res.buckets[i].from_ns = b_from;
         res.buckets[i].to_ns = b_to;
     }
@@ -895,8 +930,8 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
         {
             return bcount - 1;
         }
-        const std::uint64_t rel = static_cast<std::uint64_t>(at_ns - range_from);
-        const std::uint64_t idx = (rel * bcount) / (span + 1u);
+        const std::uint64_t rel = static_cast<std::uint64_t>(at_ns) - u_from;
+        const std::uint64_t idx = mul_div_u64(rel, bcount, span);
         return static_cast<std::uint32_t>(std::min<std::uint64_t>(idx, bcount - 1));
     };
 
@@ -953,6 +988,11 @@ CanBucketsResult run_buckets_engine(const CanRetention& retention, const std::ve
 
     // Exact filtered path with bounded scan_limit_chunks.
     res.approximate = false;
+    if (req.after_seq && *req.after_seq == std::numeric_limits<std::uint64_t>::max())
+    {
+        res.complete = true;
+        return res;
+    }
     const std::uint32_t scan_limit =
         req.scan_limit_chunks == 0 ? kMaxCanScanLimitChunks : std::min(req.scan_limit_chunks, kMaxCanScanLimitChunks);
     const std::uint64_t min_seq = req.after_seq ? (*req.after_seq + 1) : retention.oldest_seq;
@@ -1117,6 +1157,61 @@ std::string write_canlog_stream(std::ostream& out, const std::vector<std::string
         return "writing CAN log binary file failed";
     }
     return {};
+}
+
+// Splits a boundary chunk around rejected interior records so surviving frames keep their
+// exact canonical frame_seq without renumbering or creating intra-chunk sequence drift.
+template <typename Container>
+void append_admitted_runs(const CanChunk& src, const CanCutoff& cutoff, std::size_t num_networks, Container& dst,
+                          std::uint64_t& new_bytes, std::uint64_t& trimmed_total,
+                          std::vector<std::uint64_t>& trimmed_per_net)
+{
+    std::unique_ptr<CanChunk> run;
+    const auto flush_run = [&] {
+        if (run && run->header.frame_count > 0)
+        {
+            run->header.payload_size = static_cast<std::uint32_t>(run->payload.size());
+            run->header.uncompressed_size = run->header.payload_size;
+            run->header.payload_crc32 = can_log_crc32(run->payload);
+            std::shared_ptr<const CanChunk> finalized(std::move(run));
+            new_bytes += finalized->stored_bytes();
+            dst.push_back(std::move(finalized));
+        }
+        run.reset();
+    };
+    std::size_t off = 0;
+    for (std::uint32_t r = 0; r < src.header.frame_count; ++r)
+    {
+        const std::uint64_t seq = src.header.first_seq + r;
+        CanFrameRecord rec{};
+        std::size_t next_off = 0;
+        if (!decode_record_at(src.payload, off, seq, rec, next_off))
+        {
+            break;
+        }
+        off = next_off;
+        if (cutoff.admits(rec.at_ns))
+        {
+            if (!run)
+            {
+                run = std::make_unique<CanChunk>();
+                run->net_counts.assign(num_networks, 0);
+                run->net_min_at_ns.assign(num_networks, 0);
+            }
+            append_record_to_chunk(*run, seq, rec.at_ns, rec.net_idx, rec.id, rec.extended(), rec.rtr(), rec.fd(),
+                                   rec.dlc, std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
+        }
+        else
+        {
+            flush_run();
+            ++trimmed_total;
+            if (rec.net_idx < trimmed_per_net.size())
+            {
+                ++trimmed_per_net[rec.net_idx];
+            }
+        }
+    }
+    flush_run();
 }
 
 } // namespace
@@ -1314,45 +1409,8 @@ void CanRingLog::close(std::optional<CanCutoff> cutoff)
                 kept.push_back(chunk);
                 continue;
             }
-            // Boundary or post-cutoff chunk: decode and retain only admitted frames.
-            auto rebuilt = std::make_unique<CanChunk>();
-            rebuilt->net_counts.assign(networks_.size(), 0);
-            rebuilt->net_min_at_ns.assign(networks_.size(), 0);
-            std::size_t off = 0;
-            for (std::uint32_t r = 0; r < chunk->header.frame_count; ++r)
-            {
-                const std::uint64_t seq = chunk->header.first_seq + r;
-                CanFrameRecord rec{};
-                std::size_t next_off = 0;
-                if (!decode_record_at(chunk->payload, off, seq, rec, next_off))
-                {
-                    break;
-                }
-                off = next_off;
-                if (cutoff->admits(rec.at_ns))
-                {
-                    append_record_to_chunk(*rebuilt, seq, rec.at_ns, rec.net_idx, rec.id, rec.extended(), rec.rtr(),
-                                           rec.fd(), rec.dlc,
-                                           std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
-                }
-                else
-                {
-                    ++trimmed_total;
-                    if (rec.net_idx < trimmed_per_net.size())
-                    {
-                        ++trimmed_per_net[rec.net_idx];
-                    }
-                }
-            }
-            if (rebuilt->header.frame_count > 0)
-            {
-                rebuilt->header.payload_size = static_cast<std::uint32_t>(rebuilt->payload.size());
-                rebuilt->header.uncompressed_size = rebuilt->header.payload_size;
-                rebuilt->header.payload_crc32 = can_log_crc32(rebuilt->payload);
-                std::shared_ptr<const CanChunk> finalized(std::move(rebuilt));
-                new_sealed_bytes += finalized->stored_bytes();
-                kept.push_back(std::move(finalized));
-            }
+            append_admitted_runs(*chunk, *cutoff, networks_.size(), kept, new_sealed_bytes, trimmed_total,
+                                 trimmed_per_net);
         }
         sealed_chunks_ = std::move(kept);
         retained_sealed_bytes_ = new_sealed_bytes;
@@ -1431,46 +1489,17 @@ CanRingLog::Snapshot CanRingLog::take_snapshot_locked(std::optional<CanCutoff> c
         filtered.reserve(snap.chunks.size());
         std::uint64_t trimmed_total = 0;
         std::vector<std::uint64_t> trimmed_per_net(networks_.size(), 0);
+        std::uint64_t filtered_bytes = 0;
         for (const auto& chunk : snap.chunks)
         {
             if (cutoff->admits(chunk->header.max_at_ns))
             {
+                filtered_bytes += chunk->stored_bytes();
                 filtered.push_back(chunk);
                 continue;
             }
-            auto rebuilt = std::make_unique<CanChunk>();
-            rebuilt->net_counts.assign(networks_.size(), 0);
-            rebuilt->net_min_at_ns.assign(networks_.size(), 0);
-            std::size_t off = 0;
-            for (std::uint32_t r = 0; r < chunk->header.frame_count; ++r)
-            {
-                const std::uint64_t seq = chunk->header.first_seq + r;
-                CanFrameRecord rec{};
-                std::size_t next_off = 0;
-                if (!decode_record_at(chunk->payload, off, seq, rec, next_off))
-                {
-                    break;
-                }
-                off = next_off;
-                if (cutoff->admits(rec.at_ns))
-                {
-                    append_record_to_chunk(*rebuilt, seq, rec.at_ns, rec.net_idx, rec.id, rec.extended(), rec.rtr(),
-                                           rec.fd(), rec.dlc,
-                                           std::span<const std::uint8_t>(rec.data.data(), rec.data_len));
-                }
-                else
-                {
-                    ++trimmed_total;
-                    if (rec.net_idx < trimmed_per_net.size())
-                    {
-                        ++trimmed_per_net[rec.net_idx];
-                    }
-                }
-            }
-            if (rebuilt->header.frame_count > 0)
-            {
-                filtered.push_back(std::shared_ptr<const CanChunk>(std::move(rebuilt)));
-            }
+            append_admitted_runs(*chunk, *cutoff, networks_.size(), filtered, filtered_bytes, trimmed_total,
+                                 trimmed_per_net);
         }
         snap.chunks = std::move(filtered);
         snap.retention.retained_frames -= trimmed_total;
@@ -1783,7 +1812,12 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
     }
 
     // Read Network Table.
-    const std::size_t net_table_bytes = static_cast<std::size_t>(chunks_offset - net_table_offset);
+    const std::uint64_t net_table_bytes_u64 = chunks_offset - net_table_offset;
+    if (network_count > net_table_bytes_u64 / 2u)
+    {
+        return "invalid CAN log network count";
+    }
+    const std::size_t net_table_bytes = static_cast<std::size_t>(net_table_bytes_u64);
     std::vector<std::uint8_t> net_buf(net_table_bytes);
     in.seekg(static_cast<std::streamoff>(net_table_offset), std::ios::beg);
     if (net_table_bytes > 0)
@@ -1836,10 +1870,13 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
             const std::uint64_t oldest_seq = get_u64_le(footer.data() + 40);
             const std::uint64_t latest_seq = get_u64_le(footer.data() + 48);
 
+            const std::uint64_t footer_offset = file_size - kCanLogFileFooterBytes;
             const std::uint64_t index_bytes = static_cast<std::uint64_t>(chunk_count) * kCanLogChunkHeaderBytes;
             const std::uint64_t drop_bytes = static_cast<std::uint64_t>(network_count) * kCanLogDropEntryBytes;
-            if (index_offset >= chunks_offset && index_offset + index_bytes <= drop_table_offset &&
-                drop_table_offset + drop_bytes <= file_size - kCanLogFileFooterBytes)
+            if (index_offset >= chunks_offset && index_offset <= footer_offset &&
+                drop_table_offset >= index_offset && drop_table_offset <= footer_offset &&
+                index_bytes <= drop_table_offset - index_offset &&
+                drop_bytes <= footer_offset - drop_table_offset)
             {
                 chunk_index_.resize(chunk_count);
                 if (index_bytes > 0)
@@ -1851,17 +1888,44 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
                     {
                         return "failed to read CAN log chunk index";
                     }
+                    std::uint64_t prev_last_seq = 0;
                     for (std::uint32_t i = 0; i < chunk_count; ++i)
                     {
+                        CanChunkHeader& ch = chunk_index_[i];
                         if (!decode_chunk_header(idx_buf.data() + static_cast<std::size_t>(i) * kCanLogChunkHeaderBytes,
-                                                 chunk_index_[i]))
+                                                 ch))
                         {
                             return "corrupt CAN log chunk index entry";
                         }
-                        if (chunk_index_[i].codec != kCanLogCodecNone)
+                        if (ch.codec != kCanLogCodecNone)
                         {
                             return "unsupported CAN log chunk codec";
                         }
+                        if (ch.payload_size != ch.uncompressed_size)
+                        {
+                            return "invalid CAN log chunk uncompressed size";
+                        }
+                        if (ch.frame_count == 0 || ch.frame_count > ch.payload_size / kRecordHeaderBytes)
+                        {
+                            return "invalid CAN log chunk frame count";
+                        }
+                        if (ch.first_seq == 0 || ch.first_seq <= prev_last_seq ||
+                            static_cast<std::uint64_t>(ch.frame_count - 1) >
+                                std::numeric_limits<std::uint64_t>::max() - ch.first_seq)
+                        {
+                            return "invalid CAN log chunk sequence range";
+                        }
+                        if (ch.file_offset < chunks_offset || ch.file_offset > index_offset ||
+                            index_offset - ch.file_offset < kCanLogChunkHeaderBytes ||
+                            index_offset - ch.file_offset - kCanLogChunkHeaderBytes < ch.payload_size)
+                        {
+                            return "invalid CAN log chunk file offset or payload size";
+                        }
+                        if (ch.min_at_ns > ch.max_at_ns)
+                        {
+                            return "invalid CAN log chunk time range";
+                        }
+                        prev_last_seq = ch.last_seq();
                     }
                 }
                 network_summaries_.resize(network_count);
@@ -1922,7 +1986,8 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
         std::array<std::uint8_t, kCanLogChunkHeaderBytes> ch_buf{};
         std::vector<std::uint8_t> payload_buf;
         std::uint64_t retained = 0;
-        while (cursor + kCanLogChunkHeaderBytes <= file_size)
+        std::uint64_t prev_last_seq = 0;
+        while (cursor <= file_size && file_size - cursor >= kCanLogChunkHeaderBytes)
         {
             in.clear();
             in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
@@ -1932,11 +1997,17 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
                 break;
             }
             CanChunkHeader ch{};
-            if (!decode_chunk_header(ch_buf.data(), ch) || ch.codec != kCanLogCodecNone)
+            if (!decode_chunk_header(ch_buf.data(), ch) || ch.codec != kCanLogCodecNone ||
+                ch.payload_size != ch.uncompressed_size || ch.frame_count == 0 ||
+                ch.frame_count > ch.payload_size / kRecordHeaderBytes || ch.first_seq == 0 ||
+                ch.first_seq <= prev_last_seq ||
+                static_cast<std::uint64_t>(ch.frame_count - 1) >
+                    std::numeric_limits<std::uint64_t>::max() - ch.first_seq ||
+                ch.min_at_ns > ch.max_at_ns)
             {
                 break;
             }
-            if (cursor + kCanLogChunkHeaderBytes + ch.payload_size > file_size)
+            if (file_size - cursor - kCanLogChunkHeaderBytes < ch.payload_size)
             {
                 break;
             }
@@ -1948,25 +2019,31 @@ std::string CanLogFileReader::open(const std::filesystem::path& path)
                 {
                     break;
                 }
-                if (ch.payload_crc32 != 0 && can_log_crc32(payload_buf) != ch.payload_crc32)
+                if (can_log_crc32(payload_buf) != ch.payload_crc32)
                 {
                     break;
                 }
             }
             ch.file_offset = cursor;
+            prev_last_seq = ch.last_seq();
             chunk_index_.push_back(ch);
             retained += ch.frame_count;
             cursor = align8(cursor + kCanLogChunkHeaderBytes + ch.payload_size);
         }
         retention_.chunk_count = static_cast<std::uint32_t>(chunk_index_.size());
         retention_.retained_frames = retained;
-        retention_.total_frames = retained;
-        retention_.dropped_frames = 0;
         retention_.untimed_dropped = 0;
         if (!chunk_index_.empty())
         {
             retention_.oldest_seq = chunk_index_.front().first_seq;
             retention_.latest_seq = chunk_index_.back().last_seq();
+            retention_.dropped_frames = retention_.oldest_seq > 1 ? (retention_.oldest_seq - 1) : 0;
+            retention_.total_frames = retained + retention_.dropped_frames;
+        }
+        else
+        {
+            retention_.dropped_frames = 0;
+            retention_.total_frames = 0;
         }
     }
 
@@ -2018,10 +2095,15 @@ CanQueryResult CanLogFileReader::query(const CanQueryRequest& request) const
             in.clear();
             in.seekg(static_cast<std::streamoff>(hdr.file_offset + kCanLogChunkHeaderBytes), std::ios::beg);
             in.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(hdr.payload_size));
-            if (!in || (hdr.payload_crc32 != 0 && can_log_crc32(scratch) != hdr.payload_crc32))
+            if (!in)
             {
-                scratch.clear();
-                return {};
+                throw std::runtime_error("failed to read CAN log chunk payload at offset " +
+                                         std::to_string(hdr.file_offset));
+            }
+            if (can_log_crc32(scratch) != hdr.payload_crc32)
+            {
+                throw std::runtime_error("corrupt CAN log chunk payload (CRC-32 mismatch) at offset " +
+                                         std::to_string(hdr.file_offset));
             }
             return scratch;
         },
@@ -2050,10 +2132,15 @@ CanBucketsResult CanLogFileReader::buckets(const CanBucketsRequest& request) con
             in.clear();
             in.seekg(static_cast<std::streamoff>(hdr.file_offset + kCanLogChunkHeaderBytes), std::ios::beg);
             in.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(hdr.payload_size));
-            if (!in || (hdr.payload_crc32 != 0 && can_log_crc32(scratch) != hdr.payload_crc32))
+            if (!in)
             {
-                scratch.clear();
-                return {};
+                throw std::runtime_error("failed to read CAN log chunk payload at offset " +
+                                         std::to_string(hdr.file_offset));
+            }
+            if (can_log_crc32(scratch) != hdr.payload_crc32)
+            {
+                throw std::runtime_error("corrupt CAN log chunk payload (CRC-32 mismatch) at offset " +
+                                         std::to_string(hdr.file_offset));
             }
             return scratch;
         },

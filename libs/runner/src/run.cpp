@@ -267,7 +267,7 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
     {
         return nullptr;
     }
-    if (plan_.record_can)
+    if (plan_.record_can && (!plan_.timeline.empty() || plan_.live_can || plan_.control_server))
     {
         scenario::CanRingOptions can_opts;
         can_opts.max_bytes = plan_.can_max_bytes > 0 ? plan_.can_max_bytes : scenario::kDefaultCanMaxBytes;

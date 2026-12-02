@@ -145,6 +145,7 @@ export {
 export type { CanLatestEntry } from './can-latest';
 export {
   DEFAULT_CAN_BUCKET_COUNT,
+  DEFAULT_CAN_MAX_SCAN_HOPS,
   DEFAULT_CAN_QUERY_PAGE_SIZE,
   DEFAULT_CAN_SCAN_LIMIT_CHUNKS,
   createCanQueryController,

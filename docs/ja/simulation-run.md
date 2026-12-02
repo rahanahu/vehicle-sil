@@ -421,7 +421,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | つなぐネットワークが設定ファイルにない | 誤り `connect-network` | 注記 `connect-network-unused` を出して、そのネットワークを外します（1 つのファイルを複数の設定ファイルで使うため） |
 | シナリオにないパラメーター | 使い方の誤り | ファイルが自分でシナリオを書いているときは使い方の誤り（`params idle_rmp in bench.json: …`）。そうでないとき（シナリオは `--scenario` からで、ファイルのシナリオを置き換えます）は無視して、注意 `request-params-unused` を出します（1 つのファイルを複数のシナリオで使うため） |
 | シナリオなしのパラメーター | 使い方の誤り | 無視して、注意 `request-params-unused` を出します（1 つのファイルを、シナリオのある実行とない実行で使うため） |
-| `--timeline` なしの `run` での記録オプション（`record`、`record_after_fail_ms`、`record_events`、`record_can`） | 使い方の誤り（終了コード 4。`--record-events=false` / `--record-can=false` は該当しません） | 許可され、注記 `request-record-unused` を出します（`--strict` で失敗にせず、`check` では出力されません） |
+| `--timeline` なしの `run` での記録オプション（`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`） | 使い方の誤り（終了コード 4。`--record-can` / `--can-max-bytes` は `--control` 指定時は `--timeline` なしでも許可され、`--record-events=false` / `--record-can=false` は該当しません） | 許可され、注記 `request-record-unused` を出します（`--control` 指定時の `record_can` / `can_max_bytes` では省略。`--strict` で失敗にせず、`check` では出力されません） |
 
 `disable`、`enable`、`manual` の participant が設定ファイルにないときは、引数のときと同じく、ファイルから来ても使い方の誤りです。文はキーとファイル名を書きます（`manual Engine in bench.json: …`）。
 

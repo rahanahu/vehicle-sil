@@ -149,7 +149,7 @@ def can_log_path_for(timeline_path: _PathLike) -> pathlib.Path:
     """
     path = pathlib.Path(timeline_path)
     name = path.name
-    if name.endswith(".json"):
+    if name.lower().endswith(".json"):
         return path.with_name(name[:-5] + ".canlog")
     return path.with_name(name + ".canlog")
 
@@ -561,7 +561,7 @@ class CanLogReader:
                 self._recover_chunks_forward()
 
             self._first_seqs = [c.first_seq for c in self._chunks]
-            self._retained_bytes: int = sum(c.payload_size for c in self._chunks)
+            self._retained_bytes: int = sum(CHUNK_HEADER_SIZE + c.payload_size for c in self._chunks)
             self._dropped_frames: int = max(0, self._total_frames - self._retained_frames)
             self._untimed_dropped: int = sum(s.untimed_dropped for s in self._net_stats)
             self._oldest_at_ns: int | None = (
@@ -1169,13 +1169,13 @@ class CanLogReader:
                         )
                     else:
                         has_more = True
-                        cursor_seq = items[-1]["seq"] if items else (seq - 1)
+                        cursor_seq = items[-1]["seq"] if (limit > 0 and items) else None
                         stop_scan = True
                         break
                 if stop_scan:
                     break
-            if not has_more:
-                cursor_seq = items[-1]["seq"] if items else None
+            if not has_more or limit == 0:
+                cursor_seq = None
         else:
             rev_items: list[dict[str, Any]] = []
             for ci in range(ci_hi - 1, ci_lo - 1, -1):
@@ -1232,9 +1232,9 @@ class CanLogReader:
                     break
             rev_items.reverse()
             items = rev_items
-            if has_more and not scan_limited:
-                cursor_seq = items[0]["seq"] if items else None
-            elif not has_more:
+            if not has_more or limit == 0:
+                cursor_seq = None
+            elif not scan_limited:
                 cursor_seq = items[0]["seq"] if items else None
 
         return {
@@ -1315,22 +1315,30 @@ class CanLogReader:
         range_from_ns = flt.from_ns if flt.from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = flt.to_ns if flt.to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
         if range_from_ns > range_to_ns:
-            raise CanLogError(f"from_ns ({range_from_ns}) must be <= to_ns ({range_to_ns})")
+            return {
+                "retention": retention,
+                "from_ns": range_from_ns,
+                "to_ns": range_to_ns,
+                "from_ms": range_from_ns / _NS_PER_MS,
+                "to_ms": range_to_ns / _NS_PER_MS,
+                "buckets": [],
+                "approximate": False,
+                "complete": True,
+                "cursor_seq": None,
+            }
 
-        span = max(1, range_to_ns - range_from_ns)
+        span = range_to_ns - range_from_ns
         counts = [0] * bucket_count
         first_seqs = [0] * bucket_count
         last_seqs = [0] * bucket_count
 
         def _bucket_index(at_ns: int) -> int:
-            if range_to_ns == range_from_ns:
+            if span == 0 or at_ns <= range_from_ns:
                 return 0
-            idx = ((at_ns - range_from_ns) * bucket_count) // span
-            if idx < 0:
-                return 0
-            if idx >= bucket_count:
+            if at_ns >= range_to_ns:
                 return bucket_count - 1
-            return idx
+            idx = ((at_ns - range_from_ns) * bucket_count) // span
+            return bucket_count - 1 if idx >= bucket_count else idx
 
         complete = True
         cursor_seq: int | None = None
@@ -1401,8 +1409,7 @@ class CanLogReader:
         bucket_list: list[dict[str, Any]] = []
         for b in range(bucket_count):
             b_from = range_from_ns + (span * b) // bucket_count
-            b_next = range_from_ns + (span * (b + 1)) // bucket_count
-            b_to = range_to_ns if b == bucket_count - 1 else max(b_from, b_next - 1)
+            b_to = range_to_ns if b + 1 == bucket_count else range_from_ns + (span * (b + 1)) // bucket_count
             bucket_list.append({
                 "from_ns": b_from,
                 "to_ns": b_to,

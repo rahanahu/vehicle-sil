@@ -167,6 +167,8 @@ struct RunPlan
     bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunChoices::live_can).
     bool live_can = false;
+    /// True when a control server is attached (RunHost::control or lent RunLent::control_endpoint).
+    bool control_server = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
 

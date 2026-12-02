@@ -265,6 +265,14 @@ TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)
         CHECK(parsedCanControl.request.intent.record_can);
         CHECK(parsedCanControl.request.intent.can_max_bytes == std::optional<std::uint64_t>{1048576});
 
+        // --can-max-bytes without --timeline and without --control is refused even when --request sets record_can.
+        const RequestEnv env_req_can =
+            fake_env(true, {{"rc.json", R"({"vehicle_sil_run_request": 1, "record_can": true})"}});
+        const cli::Args reqCanMaxOnly =
+            parse_args(Subcommand::Run, {"--request", "rc.json", "--can-max-bytes", "131072", "sim.yaml"});
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(build_run_request(reqCanMaxOnly, env_req_can)); }),
+                       "--can-max-bytes writes to a timeline file and requires --timeline <file>"));
+
         // --can-max-bytes requires --record-can and enforces [65536, 4294967296] range.
         const cli::Args noRecordCan =
             parse_args(Subcommand::Run, {"--can-max-bytes", "1048576", "--timeline", "tl.json", "sim.yaml"});

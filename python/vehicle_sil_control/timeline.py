@@ -1807,20 +1807,26 @@ class Timeline:
         *,
         network: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
+        can_ids: Sequence[int] | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
         pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
         sa: int | None = None,
+        sas: Sequence[int] | None = None,
         da: int | None = None,
+        das: Sequence[int] | None = None,
         da_kind: Literal["specific", "global", "none"] | None = None,
         from_ms: float | None = None,
         to_ms: float | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
         bucket_count: int = 120,
         scan_limit_chunks: int | None = None,
         after_seq: int | None = None,
     ) -> dict[str, Any]:
-        """Compute time-bucket CAN frame density across ``[from_ms, to_ms]``.
+        """Compute time-bucket CAN frame density across ``[from_ms, to_ms]`` / ``[from_ns, to_ns]``.
 
         Uses the sibling ``.canlog`` binary file when present; otherwise aggregates
         inline ``can_frames`` from ``timeline.json``.
@@ -1831,19 +1837,46 @@ class Timeline:
             raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
         if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
             raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+        if from_ns is not None and from_ms is not None:
+            raise TimelineError("cannot specify both from_ns and from_ms")
+        if to_ns is not None and to_ms is not None:
+            raise TimelineError("cannot specify both to_ns and to_ms")
+        if from_ns is not None and not _is_strict_int(from_ns):
+            raise TimelineError(f"from_ns must be an integer, got {from_ns!r}")
+        if to_ns is not None and not _is_strict_int(to_ns):
+            raise TimelineError(f"to_ns must be an integer, got {to_ns!r}")
         start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
         end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
-        if start is not None and end is not None and start > end:
-            raise TimelineError(f"from_ms ({start}) must be <= to_ms ({end})")
+        explicit_from_ns = from_ns if from_ns is not None else (int(round(start * 1_000_000)) if start is not None else None)
+        explicit_to_ns = to_ns if to_ns is not None else (int(round(end * 1_000_000)) if end is not None else None)
+        if explicit_from_ns is not None and explicit_to_ns is not None and explicit_from_ns > explicit_to_ns:
+            raise TimelineError(f"from_ns ({explicit_from_ns}) must be <= to_ns ({explicit_to_ns})")
         net_filter = _normalize_filter(network, "network")
-        if can_id is not None and (not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF):
-            raise TimelineError(f"can_id must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
+
+        def _collect_ints(single: int | None, many: Sequence[int] | None, name: str, max_val: int) -> set[int] | None:
+            if single is None and many is None:
+                return None
+            out: set[int] = set()
+            if single is not None:
+                if not _is_strict_int(single) or single < 0 or single > max_val:
+                    raise TimelineError(f"{name} must be an integer in 0..{max_val:#x}, got {single!r}")
+                out.add(single)
+            if many is not None:
+                if isinstance(many, (str, bytes)):
+                    raise TimelineError(f"{name}s must be a sequence of integers")
+                for val in many:
+                    if not _is_strict_int(val) or val < 0 or val > max_val:
+                        raise TimelineError(f"{name}s element must be an integer in 0..{max_val:#x}, got {val!r}")
+                    out.add(val)
+            return out
+
+        id_set = _collect_ints(can_id, can_ids, "can_id", 0x1FFFFFFF)
+        pgn_set = _collect_ints(pgn, pgns, "pgn", 0x3FFFF)
+        sa_set = _collect_ints(sa, sas, "sa", 0xFF)
+        da_set = _collect_ints(da, das, "da", 0xFF)
         for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
             if flag_val is not None and not isinstance(flag_val, bool):
                 raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
-        for field_name, field_val, max_val in (("pgn", pgn, 0x3FFFF), ("sa", sa, 0xFF), ("da", da, 0xFF)):
-            if field_val is not None and (not _is_strict_int(field_val) or field_val < 0 or field_val > max_val):
-                raise TimelineError(f"{field_name} must be an integer in 0..{max_val:#x}, got {field_val!r}")
         if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
             raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
 
@@ -1853,13 +1886,19 @@ class Timeline:
                 return reader.buckets(
                     network=network,
                     can_id=can_id,
+                    can_ids=can_ids,
                     extended=extended,
                     rtr=rtr,
                     fd=fd,
                     pgn=pgn,
+                    pgns=pgns,
                     sa=sa,
+                    sas=sas,
                     da=da,
+                    das=das,
                     da_kind=da_kind,
+                    from_ns=from_ns,
+                    to_ns=to_ns,
                     from_ms=start,
                     to_ms=end,
                     bucket_count=bucket_count,
@@ -1873,20 +1912,26 @@ class Timeline:
         retention = summary["retention"]
         oldest_ns = retention["oldest_at_ns"]
         latest_ns = retention["latest_at_ns"]
-        range_from_ns = (
-            int(round(start * 1_000_000)) if start is not None else (oldest_ns if oldest_ns is not None else 0)
-        )
-        range_to_ns = (
-            int(round(end * 1_000_000)) if end is not None else (latest_ns if latest_ns is not None else range_from_ns)
-        )
+        range_from_ns = explicit_from_ns if explicit_from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
+        range_to_ns = explicit_to_ns if explicit_to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
         if range_from_ns > range_to_ns:
-            raise TimelineError(f"from_ms ({range_from_ns / 1e6}) must be <= to_ms ({range_to_ns / 1e6})")
+            return {
+                "retention": retention,
+                "from_ns": range_from_ns,
+                "to_ns": range_to_ns,
+                "from_ms": range_from_ns / 1_000_000,
+                "to_ms": range_to_ns / 1_000_000,
+                "buckets": [],
+                "approximate": False,
+                "complete": True,
+                "cursor_seq": None,
+            }
 
-        span = max(1, range_to_ns - range_from_ns)
+        span = range_to_ns - range_from_ns
         counts = [0] * bucket_count
         first_seqs = [0] * bucket_count
         last_seqs = [0] * bucket_count
-        need_j1939 = pgn is not None or sa is not None or da is not None or da_kind is not None
+        need_j1939 = pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None
 
         for idx, fr in enumerate(self._can_frames):
             seq = idx + 1
@@ -1897,7 +1942,7 @@ class Timeline:
                 continue
             if net_filter is not None and fr["network"] not in net_filter:
                 continue
-            if can_id is not None and fr["id"] != can_id:
+            if id_set is not None and fr["id"] not in id_set:
                 continue
             if extended is not None and fr["extended"] is not extended:
                 continue
@@ -1909,17 +1954,20 @@ class Timeline:
                 j = fr["j1939"]
                 if j is None:
                     continue
-                if pgn is not None and j["pgn"] != pgn:
+                if pgn_set is not None and j["pgn"] not in pgn_set:
                     continue
-                if sa is not None and j["sa"] != sa:
+                if sa_set is not None and j["sa"] not in sa_set:
                     continue
-                if da is not None and j["da"] != da:
+                if da_set is not None and (j["da"] is None or j["da"] not in da_set):
                     continue
                 if da_kind is not None and j["da_kind"] != da_kind:
                     continue
-            b = 0 if range_to_ns == range_from_ns else min(
-                bucket_count - 1, max(0, ((at_ns - range_from_ns) * bucket_count) // span)
-            )
+            if span == 0 or at_ns <= range_from_ns:
+                b = 0
+            elif at_ns >= range_to_ns:
+                b = bucket_count - 1
+            else:
+                b = min(bucket_count - 1, ((at_ns - range_from_ns) * bucket_count) // span)
             counts[b] += 1
             if first_seqs[b] == 0:
                 first_seqs[b] = seq
@@ -1928,8 +1976,7 @@ class Timeline:
         bucket_list: list[dict[str, Any]] = []
         for b in range(bucket_count):
             b_from = range_from_ns + (span * b) // bucket_count
-            b_next = range_from_ns + (span * (b + 1)) // bucket_count
-            b_to = range_to_ns if b == bucket_count - 1 else max(b_from, b_next - 1)
+            b_to = range_to_ns if b + 1 == bucket_count else range_from_ns + (span * (b + 1)) // bucket_count
             bucket_list.append({
                 "from_ns": b_from,
                 "to_ns": b_to,
@@ -2071,17 +2118,21 @@ class Timeline:
                     continue
             item = copy.deepcopy(fr)
             item["seq"] = seq
+            item["at_ns"] = int(round(item["at_ms"] * 1_000_000))
             matched.append(item)
 
+        summary = self._inline_can_summary()
         total = len(matched)
         has_more = total > limit
         if direction == "backward":
             items = matched[-limit:] if limit > 0 else []
-            cursor_seq = items[0]["seq"] if items else None
+            cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
         else:
             items = matched[:limit]
-            cursor_seq = items[-1]["seq"] if items else None
+            cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
         return {
+            "retention": summary["retention"],
+            "networks": [n["name"] for n in summary["networks"]],
             "items": items,
             "total": total,
             "limit": limit,

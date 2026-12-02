@@ -446,7 +446,7 @@ class CanTraceStore:
         oldest_ns = int(round(oldest_ms * _NS_PER_MS)) if oldest_ms is not None else None
         latest_ns = int(round(latest_ms * _NS_PER_MS)) if latest_ms is not None else None
         retained = len(self._frames)
-        dropped = max(0, self._total_frames - retained) + self._drop_queue + self._drop_stream
+        dropped = max(0, self._total_frames - retained, self._drop_buffer + self._drop_queue + self._drop_stream)
         return {
             "available": self.state != "off" or self._total_frames > 0,
             "recording": self.state == "recording",
@@ -631,10 +631,10 @@ class CanTraceStore:
         has_more = len(matched) > limit
         if direction == "backward":
             items = matched[-limit:] if limit > 0 else []
-            cursor_seq = items[0]["seq"] if items else None
+            cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
         else:
             items = matched[:limit]
-            cursor_seq = items[-1]["seq"] if items else None
+            cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
 
         return {
             "retention": retention,
@@ -669,15 +669,27 @@ class CanTraceStore:
     ) -> dict[str, Any]:
         """Normalized time-bucket density aggregation over the in-memory tail store."""
         _ = scan_limit_chunks
+        if from_ns is not None and to_ns is not None and from_ns > to_ns:
+            raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
         retention = self._retention_dict()
         oldest_ns = retention["oldest_at_ns"]
         latest_ns = retention["latest_at_ns"]
         range_from_ns = from_ns if from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
         range_to_ns = to_ns if to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
         if range_from_ns > range_to_ns:
-            raise ValueError(f"from_ns ({range_from_ns}) must be <= to_ns ({range_to_ns})")
+            return {
+                "retention": retention,
+                "from_ns": range_from_ns,
+                "to_ns": range_to_ns,
+                "from_ms": range_from_ns / _NS_PER_MS,
+                "to_ms": range_to_ns / _NS_PER_MS,
+                "buckets": [],
+                "approximate": False,
+                "complete": True,
+                "cursor_seq": None,
+            }
 
-        span = max(1, range_to_ns - range_from_ns)
+        span = range_to_ns - range_from_ns
         counts = [0] * bucket_count
         first_seqs = [0] * bucket_count
         last_seqs = [0] * bucket_count
@@ -712,9 +724,12 @@ class CanTraceStore:
                 to_ns=range_to_ns,
             ):
                 continue
-            b = 0 if range_to_ns == range_from_ns else min(
-                bucket_count - 1, max(0, ((at_ns - range_from_ns) * bucket_count) // span)
-            )
+            if span == 0 or at_ns <= range_from_ns:
+                b = 0
+            elif at_ns >= range_to_ns:
+                b = bucket_count - 1
+            else:
+                b = min(bucket_count - 1, ((at_ns - range_from_ns) * bucket_count) // span)
             counts[b] += 1
             if first_seqs[b] == 0:
                 first_seqs[b] = seq
@@ -723,8 +738,7 @@ class CanTraceStore:
         bucket_list: list[dict[str, Any]] = []
         for b in range(bucket_count):
             b_from = range_from_ns + (span * b) // bucket_count
-            b_next = range_from_ns + (span * (b + 1)) // bucket_count
-            b_to = range_to_ns if b == bucket_count - 1 else max(b_from, b_next - 1)
+            b_to = range_to_ns if b + 1 == bucket_count else range_from_ns + (span * (b + 1)) // bucket_count
             bucket_list.append({
                 "from_ns": b_from,
                 "to_ns": b_to,
@@ -904,7 +918,8 @@ def parse_can_query_params(
             else 120
         )
     else:
-        direction = getone("direction") or "forward"
+        direction_raw = getone("direction")
+        direction = "forward" if direction_raw is None else direction_raw
         if direction not in ("forward", "backward"):
             raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
         before_seq_s = getone("before_seq")

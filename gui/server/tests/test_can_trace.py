@@ -986,3 +986,128 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
 
     asyncio.run(scenario())
 
+
+def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path: Path) -> None:
+    """Regression suite covering Challenger B3, B4, B5, B7, B9, OD1, and empty ?direction=."""
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.refusal import Refused
+    from vehicle_sil_gui.timelines import can_log_path_for
+
+    # B7: CanTraceStore._retention_dict must not double-count launcher queue drops with canonical seq jumps
+    store = CanTraceStore(record_can=True, supported=True)
+    store.on_status("recording", ["CAN_A"])
+    store.add_dropped({"CAN_A": 10}, {}, {})
+    store.add_batch(["CAN_A"], [[10.0, 0, 0x100, 0, 1, "AA"], [20.0, 0, 0x101, 0, 1, "BB"]], seqs=[11, 12])
+    ret = store.can_summary()["retention"]
+    assert ret["total_frames"] == 12 and ret["retained_frames"] == 2
+    assert ret["dropped_frames"] == 10
+
+    # OD1: cursor_seq is None when has_more is False or limit == 0
+    q_all = store.query(limit=10)
+    assert q_all["has_more"] is False and q_all["cursor_seq"] is None
+    q_zero = store.query(limit=0)
+    assert q_zero["items"] == [] and q_zero["has_more"] is True and q_zero["cursor_seq"] is None
+
+    # B5: CanTraceStore.buckets half-open bounds + single-sided out-of-range empty buckets
+    bk_ok = store.buckets(bucket_count=2)
+    assert [(b["from_ns"], b["to_ns"]) for b in bk_ok["buckets"]] == [
+        (10_000_000, 15_000_000),
+        (15_000_000, 20_000_000),
+    ]
+    bk_after = store.buckets(from_ns=999_000_000, bucket_count=2)
+    assert bk_after["buckets"] == [] and bk_after["complete"] is True
+    with pytest.raises(ValueError):
+        store.buckets(from_ns=20_000_000, to_ns=10_000_000, bucket_count=2)
+
+    async def scenario() -> None:
+        async with in_process_gui() as g:
+            # B3: both POST /api/check and POST /api/run reject can_max_bytes without record_can: true
+            for endpoint in ("api/check", "api/run"):
+                for bad_body in (
+                    {"file": "simulation.yaml", "can_max_bytes": 131_072},
+                    {"file": "simulation.yaml", "record_can": False, "can_max_bytes": 131_072},
+                ):
+                    st_b3, body_b3 = await g.client.post(endpoint, bad_body)
+                    assert (st_b3, body_b3["error"]["code"]) == (400, "invalid-field"), (endpoint, bad_body, body_b3)
+
+            # B3: ConfigService.build_intent forwards can_max_bytes when record_can=True and rejects otherwise
+            cfg = g.server.configs.resolve("simulation.yaml")
+            req_ok = C.RunRequest.model_validate({"file": "simulation.yaml", "record_can": True, "can_max_bytes": 131_072})
+            intent_ok, _, _ = await g.server.configs.build_intent(cfg, req_ok, None, fetch_names=False)
+            assert intent_ok["can_max_bytes"] == 131_072
+            req_bypass = C.RunRequest.model_construct(file="simulation.yaml", record_can=False, can_max_bytes=131_072)
+            with pytest.raises(Refused) as exc_b3:
+                await g.server.configs.build_intent(cfg, req_bypass, None, fetch_names=False)
+            assert exc_b3.value.status == 400 and exc_b3.value.code == "invalid-field"
+
+            # Finish run 1 with inline timeline containing 4 IDs (for B4 + B5 + B9)
+            st1, r1 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st1 == 200
+            rid1 = r1["run_id"]
+            run1 = g.runtime.runs[-1]
+            await run1.started.wait()
+            tl1 = run1.spec.timeline
+            assert tl1 is not None
+            tl1.write_text(
+                json.dumps({
+                    "vehicle_sil_timeline": 2, "vehicle_sil": "0.1.0", "file": "simulation.yaml",
+                    "variant": None, "params": [], "time_step_ms": 5, "scenario": None, "recorded_to_ms": 100,
+                    "variables": [], "steps": [], "series": [], "lines": [], "findings": [],
+                    "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+                    "can_frames": [
+                        {"at_ms": 0.0, "network": "CAN_A", "id": 0x100, "extended": False, "rtr": False, "dlc": 1, "data": "01"},
+                        {"at_ms": 20.0, "network": "CAN_A", "id": 0x200, "extended": False, "rtr": False, "dlc": 1, "data": "02"},
+                        {"at_ms": 40.0, "network": "CAN_A", "id": 0x300, "extended": False, "rtr": False, "dlc": 1, "data": "03"},
+                        {"at_ms": 60.0, "network": "CAN_A", "id": 0x400, "extended": False, "rtr": False, "dlc": 1, "data": "04"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            run1.emit("run_start", run=rid1, id=1)
+            run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
+            await run1.finish()
+            await asyncio.sleep(0.05)
+
+            # Non-blocking: empty ?direction= rejected with 400 invalid-field
+            st_dir, body_dir = await g.client.get(f"api/runs/{rid1}/can/frames?direction=")
+            assert (st_dir, body_dir["error"]["code"]) == (400, "invalid-field")
+
+            # B4: inline-timeline /can/buckets supports multi-value can_id filters matching /can/frames
+            st_f4, body_f4 = await g.client.get(f"api/runs/{rid1}/can/frames?can_id=0x100&can_id=0x200")
+            st_b4, body_b4 = await g.client.get(f"api/runs/{rid1}/can/buckets?can_id=0x100&can_id=0x200&bucket_count=4")
+            assert st_f4 == 200 and st_b4 == 200
+            assert len(body_f4["items"]) == 2
+            assert sum(b["count"] for b in body_b4["buckets"]) == 2
+
+            # B5: single-sided from_ms > latest_ms returns 200 empty buckets
+            st_b5, body_b5 = await g.client.get(f"api/runs/{rid1}/can/buckets?from_ms=99999&bucket_count=4")
+            assert st_b5 == 200 and body_b5["buckets"] == []
+
+            # Start & finish run 2 with a CORRUPT .canlog sidecar -> B9: all 3 endpoints return 500 internal
+            st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
+            assert st2 == 200
+            rid2 = r2["run_id"]
+            run2 = g.runtime.runs[-1]
+            await run2.started.wait()
+            tl2 = run2.spec.timeline
+            assert tl2 is not None
+            tl2.write_text('{"vehicle_sil_timeline": 2}', encoding="utf-8")
+            can_log_path_for(tl2).write_bytes(b"CORRUPT_CANLOG_BYTES")
+            run2.emit("run_start", run=rid2, id=2)
+            run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
+            await run2.finish()
+            await asyncio.sleep(0.05)
+
+            for sub in ("summary", "frames", "buckets"):
+                st_cor, body_cor = await g.client.get(f"api/runs/{rid2}/can/{sub}")
+                assert (st_cor, body_cor["error"]["code"]) == (500, "internal"), (sub, st_cor, body_cor)
+
+            # B9: inline-timeline eviction race (unlink tl1 while still registered in Timelines) -> 404 not-found
+            tl1.unlink()
+            for sub in ("summary", "frames", "buckets"):
+                st_ev, body_ev = await g.client.get(f"api/runs/{rid1}/can/{sub}")
+                assert (st_ev, body_ev["error"]["code"]) == (404, "not-found"), (sub, st_ev, body_ev)
+
+    asyncio.run(scenario())
+
+

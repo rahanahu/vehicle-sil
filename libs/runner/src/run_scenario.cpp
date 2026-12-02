@@ -217,99 +217,29 @@ void RunScenario::drain_events(std::optional<SimTime> before)
 
 void RunScenario::drain_can(std::optional<SimTime> before)
 {
-    if (!record_ || !record_->can_enabled())
+    if (!record_ || !record_->can_enabled() || can_recorder_.ring_log() != nullptr)
     {
         return;
     }
-    if (const std::shared_ptr<scenario::CanRingLog> ring = can_recorder_.ring_log())
+    RunCanRecorder::Taken taken = can_recorder_.take_timeline();
+    for (std::size_t i = 0; i < taken.queue_dropped.size(); ++i)
     {
-        // Sync per-network eviction and untimed drop deltas from the authoritative CanRingLog.
-        const scenario::CanSummaryResult sum = ring->summary();
-        if (seen_can_ring_dropped_.size() < sum.can_networks.size())
+        if (taken.queue_dropped[i] > 0)
         {
-            seen_can_ring_dropped_.resize(sum.can_networks.size(), 0);
-            seen_can_untimed_dropped_.resize(sum.can_networks.size(), 0);
-        }
-        for (std::size_t i = 0; i < sum.can_networks.size(); ++i)
-        {
-            const auto& ns = sum.can_networks[i];
-            if (ns.dropped_frames > seen_can_ring_dropped_[i])
-            {
-                const std::uint64_t delta = ns.dropped_frames - seen_can_ring_dropped_[i];
-                seen_can_ring_dropped_[i] = ns.dropped_frames;
-                record_->note_can_dropped(
-                    ns.name, delta,
-                    ns.dropped_from_ns ? std::optional<SimTime>(SimTime{SimDuration{*ns.dropped_from_ns}})
-                                       : std::nullopt);
-            }
-            if (ns.untimed_dropped > seen_can_untimed_dropped_[i])
-            {
-                const std::uint64_t delta = ns.untimed_dropped - seen_can_untimed_dropped_[i];
-                seen_can_untimed_dropped_[i] = ns.untimed_dropped;
-                record_->note_untimed_can_dropped(ns.name, delta);
-            }
-        }
-        while (true)
-        {
-            scenario::CanQueryRequest req;
-            req.direction = scenario::CanScanDirection::Forward;
-            req.after_seq = can_ring_cursor_;
-            req.limit = scenario::kMaxCanQueryLimit;
-            req.scan_limit_chunks = scenario::kMaxCanScanLimitChunks;
-            const scenario::CanQueryResult res = ring->query(req);
-            for (const scenario::CanFrameRecord& rf : res.items)
-            {
-                can_ring_cursor_ = rf.seq;
-                CapturedCanFrame cf{};
-                cf.at = SimTime{SimDuration{rf.at_ns}};
-                cf.seq = rf.seq;
-                cf.net_idx = rf.net_idx;
-                cf.id = rf.id;
-                cf.flags = rf.flags;
-                cf.dlc = rf.dlc;
-                cf.data_len = rf.data_len;
-                if (rf.data_len > 0)
-                {
-                    std::copy_n(rf.data.data(), rf.data_len, cf.data.begin());
-                }
-                pending_can_.push_back(cf);
-            }
-            if (!res.has_more)
-            {
-                break;
-            }
-            if (res.cursor_seq)
-            {
-                can_ring_cursor_ = res.cursor_seq;
-            }
-            else
-            {
-                break;
-            }
+            record_->note_can_dropped(
+                can_recorder_.network_name(static_cast<std::uint16_t>(i)), taken.queue_dropped[i],
+                i < taken.queue_dropped_from.size() ? taken.queue_dropped_from[i] : std::nullopt);
         }
     }
-    else
+    for (std::size_t i = 0; i < taken.untimed_dropped.size(); ++i)
     {
-        RunCanRecorder::Taken taken = can_recorder_.take_timeline();
-        for (std::size_t i = 0; i < taken.queue_dropped.size(); ++i)
+        if (taken.untimed_dropped[i] > 0)
         {
-            if (taken.queue_dropped[i] > 0)
-            {
-                record_->note_can_dropped(
-                    can_recorder_.network_name(static_cast<std::uint16_t>(i)), taken.queue_dropped[i],
-                    i < taken.queue_dropped_from.size() ? taken.queue_dropped_from[i] : std::nullopt);
-            }
+            record_->note_untimed_can_dropped(can_recorder_.network_name(static_cast<std::uint16_t>(i)),
+                                              taken.untimed_dropped[i]);
         }
-        for (std::size_t i = 0; i < taken.untimed_dropped.size(); ++i)
-        {
-            if (taken.untimed_dropped[i] > 0)
-            {
-                record_->note_untimed_can_dropped(can_recorder_.network_name(static_cast<std::uint16_t>(i)),
-                                                  taken.untimed_dropped[i]);
-            }
-        }
-        pending_can_.insert(pending_can_.end(), taken.frames.begin(), taken.frames.end());
     }
+    pending_can_.insert(pending_can_.end(), taken.frames.begin(), taken.frames.end());
     const auto push_frame = [this](const CapturedCanFrame& f) {
         const std::string_view net = can_recorder_.network_name(f.net_idx);
         record_->can_frame(net, f.at, f.id, f.extended(), f.rtr(), f.fd(), f.dlc,
@@ -337,6 +267,21 @@ void RunScenario::drain_can(std::optional<SimTime> before)
         }
     }
     pending_can_ = std::move(remaining);
+}
+
+void RunScenario::populate_can_preview(std::optional<scenario::CanCutoff> cutoff)
+{
+    if (can_preview_populated_ || !record_ || !record_->can_enabled())
+    {
+        return;
+    }
+    if (const std::shared_ptr<scenario::CanRingLog> ring = can_recorder_.ring_log())
+    {
+        can_preview_populated_ = true;
+        record_->populate_can_after_close([&ring, &cutoff](scenario::TimelineRecord& rec) {
+            ring->populate_timeline_preview(rec, cutoff);
+        });
+    }
 }
 
 void RunScenario::drain(std::optional<SimTime> before)
@@ -952,6 +897,7 @@ void RunScenario::loop(SimulationController& controller)
                     }
                     cutoff.strict_before_ns = to_ns(p);
                     can_cutoff_ = cutoff;
+                    populate_can_preview(can_cutoff_);
                     samples_.events_ends();
                     can_recorder_.timeline_ends();
                     pending_events_.clear();
@@ -1074,6 +1020,7 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             drain(now);
             engine_->stopped_at(now);
             can_cutoff_ = scenario::CanCutoff{.max_at_ns = to_ns(now), .strict_before_ns = to_ns(now)};
+            populate_can_preview(can_cutoff_);
         }
         else
         {
@@ -1087,6 +1034,15 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
                 drain_can(std::nullopt);
             }
             engine_->cut_short();
+            if (record_ != nullptr)
+            {
+                std::optional<scenario::CanCutoff> cutoff;
+                if (record_->recorded_to())
+                {
+                    cutoff = scenario::CanCutoff{.max_at_ns = to_ns(*record_->recorded_to())};
+                }
+                populate_can_preview(cutoff);
+            }
         }
     }
     if (watched.end == WatchEnd::Failed && !had_failing_tail)

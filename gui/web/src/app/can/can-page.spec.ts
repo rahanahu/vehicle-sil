@@ -1740,4 +1740,118 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
     expect(byId('can-paused-banner')).toBeNull();
     expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4999', '5000']);
   });
+
+  it('preserves active UI filter on live->scrollback Load earlier and refreshes density buckets when clearing filter in live mode', async () => {
+    startRun('run-filter-scroll');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    httpMock.expectOne('api/runs/run-filter-scroll/can/summary').flush({
+      format: 1,
+      retention: makeRetention(),
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 5_000,
+          dropped_frames: 200,
+          untimed_dropped: 0,
+          dropped_from_ns: 0,
+          dropped_before_ns: 200_000_000,
+          dropped_from_ms: 0,
+          dropped_before_ms: 200,
+        },
+      ],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-filter-scroll/can/buckets'))
+      .flush({
+        retention: makeRetention(),
+        from_ns: 200_000_000,
+        to_ns: 5_000_000_000,
+        from_ms: 200,
+        to_ms: 5_000,
+        buckets: [
+          {
+            from_ns: 200_000_000,
+            to_ns: 5_000_000_000,
+            from_ms: 200,
+            to_ms: 5_000,
+            count: 4_800,
+            first_seq: 201,
+            last_seq: 5_000,
+          },
+        ],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+
+    // Select bus filter in live mode and immediately click Load earlier (before debounce fires)
+    const busSelect = byId('filter-bus') as HTMLSelectElement;
+    busSelect.value = 'J1939_CAN';
+    busSelect.dispatchEvent(new Event('change'));
+    await settle();
+
+    byId('can-load-earlier')?.click();
+    await settle();
+
+    const olderReq = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-filter-scroll/can/frames') &&
+        r.url.includes('network=J1939_CAN') &&
+        r.url.includes('before_seq=4999') &&
+        r.url.includes('direction=backward'),
+    );
+    olderReq.flush({
+      retention: makeRetention(),
+      networks: ['J1939_CAN'],
+      items: [makeQueryItem(4_998, 4_998)],
+      has_more: true,
+      scan_limited: false,
+      cursor_seq: 4_998,
+      scanned_chunks: 1,
+      skipped_chunks: 0,
+      total_chunks_in_range: 4,
+      requested_evicted: false,
+    });
+    await settle();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4998', '4999', '5000']);
+
+    // Return to live tail, then clear filter -> refreshes density bar buckets back to unfiltered
+    byId('can-return-live-tail')?.click();
+    await settle();
+    expect(byId('can-paused-banner')).toBeNull();
+
+    busSelect.value = '';
+    busSelect.dispatchEvent(new Event('change'));
+    await settle();
+
+    const refreshBuckets = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-filter-scroll/can/buckets') && !r.url.includes('network='),
+    );
+    refreshBuckets.flush({
+      retention: makeRetention(),
+      from_ns: 200_000_000,
+      to_ns: 5_000_000_000,
+      from_ms: 200,
+      to_ms: 5_000,
+      buckets: [
+        {
+          from_ns: 200_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 200,
+          to_ms: 5_000,
+          count: 4_800,
+          first_seq: 201,
+          last_seq: 5_000,
+        },
+      ],
+      approximate: false,
+      complete: true,
+      cursor_seq: null,
+    });
+    await settle();
+  });
 });

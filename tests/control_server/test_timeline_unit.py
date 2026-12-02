@@ -1598,6 +1598,52 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         lines = [json.loads(ln) for ln in out.strip().splitlines()]
         self.assertEqual([x["kind"] for x in lines], ["peer", "values", "event", "operation", "peer_removed"])
 
+    def test_inline_timeline_can_regressions_b4_b5_od1_od2(self) -> None:
+        doc = {
+            "vehicle_sil_timeline": 2,
+            "vehicle_sil": "0.1.0",
+            "file": "sim.yaml",
+            "variant": None,
+            "params": [],
+            "time_step_ms": 5,
+            "scenario": None,
+            "recorded_to_ms": 100,
+            "variables": [],
+            "steps": [],
+            "series": [],
+            "lines": [],
+            "findings": [],
+            "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+            "can_frames": [
+                {"at_ms": 0.0, "network": "CAN_A", "id": 0x100, "extended": False, "rtr": False, "dlc": 1, "data": "AA"},
+                {"at_ms": 40.0, "network": "CAN_A", "id": 0x200, "extended": False, "rtr": False, "dlc": 1, "data": "BB"},
+                {"at_ms": 80.0, "network": "CAN_A", "id": 0x300, "extended": False, "rtr": False, "dlc": 1, "data": "CC"},
+                {"at_ms": 100.0, "network": "CAN_A", "id": 0x0CF00400, "extended": True, "rtr": False, "dlc": 8, "data": "00" * 8},
+            ],
+        }
+        tl = Timeline.from_dict(doc)
+        # B4: multi-value can_ids filter in Timeline.can_buckets
+        bk_multi = tl.can_buckets(can_ids=[0x100, 0x200], bucket_count=5)
+        self.assertEqual(sum(b["count"] for b in bk_multi["buckets"]), 2)
+        # B5: half-open bucket bounds and single-sided out-of-range empty buckets
+        self.assertEqual(
+            [(b["from_ns"], b["to_ns"]) for b in bk_multi["buckets"][:2]],
+            [(0, 20_000_000), (20_000_000, 40_000_000)],
+        )
+        bk_empty = tl.can_buckets(from_ms=500.0, bucket_count=5)
+        self.assertEqual(bk_empty["buckets"], [])
+        self.assertTrue(bk_empty["complete"])
+        # OD1 & OD2: inline can_frames includes retention, networks, per-item at_ns, and cursor_seq=None when not has_more or limit==0
+        q_all = tl.can_frames(limit=10)
+        self.assertEqual(q_all["networks"], ["CAN_A"])
+        self.assertEqual(q_all["retention"]["total_frames"], 4)
+        self.assertEqual([it["at_ns"] for it in q_all["items"]], [0, 40_000_000, 80_000_000, 100_000_000])
+        self.assertFalse(q_all["has_more"])
+        self.assertIsNone(q_all["cursor_seq"])
+        q_zero = tl.can_frames(limit=0)
+        self.assertTrue(q_zero["has_more"])
+        self.assertIsNone(q_zero["cursor_seq"])
+
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
     """Ensure every public class, function, method, and property in timeline.py has docstrings & annotations."""

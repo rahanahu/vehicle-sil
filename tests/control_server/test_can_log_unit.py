@@ -610,6 +610,75 @@ class CanLogUnitTest(unittest.TestCase):
             sig = inspect.signature(fn)
             self.assertIsNot(sig.return_annotation, inspect.Signature.empty)
 
+    def test_challenger_regressions_b5_b8_od1_od4(self) -> None:
+        # B8: case-insensitive .json suffix matching C++ can_log_path_for
+        self.assertEqual(
+            can_log_path_for("/tmp/UPPERCASE.timeline.JSON"),
+            pathlib.Path("/tmp/UPPERCASE.timeline.canlog"),
+        )
+        self.assertEqual(
+            can_log_path_for("mixed.Json"),
+            pathlib.Path("mixed.canlog"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = [
+                _RawFrame(at_ns=0, net_idx=0, can_id=0x100, data=b"\x01\x02"),
+                _RawFrame(at_ns=40_000_000, net_idx=0, can_id=0x101, data=b"\x03\x04"),
+                _RawFrame(at_ns=80_000_000, net_idx=0, can_id=0x102, data=b"\x05\x06"),
+                _RawFrame(at_ns=100_000_000, net_idx=0, can_id=0x103, data=b"\x07\x08"),
+            ]
+            path = write_test_canlog(pathlib.Path(tmp) / "reg.canlog", ["CAN0"], [frames[:2], frames[2:]])
+            with CanLogReader(path) as r:
+                # OD4: retained_bytes includes CHUNK_HEADER_SIZE (192) per chunk + payload_size
+                expected_payload = sum(16 + len(f.data) for f in frames)
+                expected_retained = 2 * CHUNK_HEADER_SIZE + expected_payload
+                self.assertEqual(r.summary()["retention"]["retained_bytes"], expected_retained)
+
+                # OD1: cursor_seq is None whenever has_more is False or limit == 0
+                q_all_fwd = r.query(direction="forward", limit=10)
+                self.assertFalse(q_all_fwd["has_more"])
+                self.assertIsNone(q_all_fwd["cursor_seq"])
+
+                q_all_bwd = r.query(direction="backward", limit=10)
+                self.assertFalse(q_all_bwd["has_more"])
+                self.assertIsNone(q_all_bwd["cursor_seq"])
+
+                for direction in ("forward", "backward"):
+                    q_zero = r.query(direction=direction, limit=0)
+                    self.assertEqual(q_zero["items"], [])
+                    self.assertTrue(q_zero["has_more"])
+                    self.assertIsNone(q_zero["cursor_seq"])
+
+                # B5: half-open bucket bounds [b_from, b_to) with last bucket closed at range_to_ns
+                bk = r.buckets(bucket_count=5)
+                bounds = [(b["from_ns"], b["to_ns"]) for b in bk["buckets"]]
+                self.assertEqual(
+                    bounds,
+                    [
+                        (0, 20_000_000),
+                        (20_000_000, 40_000_000),
+                        (40_000_000, 60_000_000),
+                        (60_000_000, 80_000_000),
+                        (80_000_000, 100_000_000),
+                    ],
+                )
+                # 0 -> b0, 40ms -> b2, 80ms -> b4, 100ms -> b4
+                self.assertEqual([b["count"] for b in bk["buckets"]], [1, 0, 1, 0, 2])
+
+                # B5: single-sided out-of-range bounds return empty buckets (no CanLogError)
+                bk_after = r.buckets(from_ms=999_999.0, bucket_count=5)
+                self.assertEqual(bk_after["buckets"], [])
+                self.assertTrue(bk_after["complete"])
+
+                bk_before = r.buckets(to_ms=-1.0, bucket_count=5)
+                self.assertEqual(bk_before["buckets"], [])
+                self.assertTrue(bk_before["complete"])
+
+                # Explicit invalid from_ms > to_ms still raises CanLogError
+                with self.assertRaises(CanLogError):
+                    r.buckets(from_ms=50.0, to_ms=10.0, bucket_count=5)
+
 
 if __name__ == "__main__":
     unittest.main()

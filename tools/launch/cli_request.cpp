@@ -527,6 +527,10 @@ ParsedRun build_run_request(const cli::Args& args, const RequestEnv& env)
         {
             record_opts.emplace_back("--record-can");
         }
+        if (args.has("can-max-bytes") && !request.host.control.has_value())
+        {
+            record_opts.emplace_back("--can-max-bytes");
+        }
         if (!record_opts.empty())
         {
             std::string list;

@@ -404,7 +404,9 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
     [[nodiscard]] const std::vector<std::string>& networks() const noexcept { return networks_; }
     [[nodiscard]] CanSummaryResult summary() const;
+    /// Queries retained frames. Throws `std::runtime_error` if an on-disk chunk fails read or CRC-32 verification.
     [[nodiscard]] CanQueryResult query(const CanQueryRequest& request) const;
+    /// Computes time-bucket density. Throws `std::runtime_error` if an on-disk chunk fails read or CRC-32 verification.
     [[nodiscard]] CanBucketsResult buckets(const CanBucketsRequest& request) const;
 
 private:

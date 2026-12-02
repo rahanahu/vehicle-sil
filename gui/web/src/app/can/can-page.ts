@@ -855,7 +855,12 @@ export class CanPage {
       }
       if (key === this.lastServerFilterKey) return;
       this.lastServerFilterKey = key;
-      if (!activeFilters && !untracked(() => this.isScrollback())) return;
+      if (!activeFilters && !untracked(() => this.isScrollback())) {
+        // ライブ末尾復帰後にフィルターを解除した場合も、密度バーを無フィルターへ戻す
+        this.clearServerFilterTimer();
+        void this.queryController.loadBuckets(filter);
+        return;
+      }
 
       this.clearServerFilterTimer();
       this.serverFilterTimer = setTimeout(() => {
@@ -1231,6 +1236,7 @@ export class CanPage {
 
   protected jumpToBucketMs(targetMs: number): void {
     if (this.isReplay()) return;
+    this.clearServerFilterTimer();
     if (this.isLiveRunning() && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
@@ -1315,11 +1321,22 @@ export class CanPage {
   }
 
   private triggerServerLoadOlder(): void {
+    this.clearServerFilterTimer();
     if (this.isLiveRunning() && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
     this.renderWindow.set(MAX_WINDOW_ROWS);
-    void this.queryController.loadOlder(this.throttledLive().frames);
+    if (this.isScrollback()) {
+      void this.queryController.loadOlder();
+      return;
+    }
+    const filter = this.serverFilterParams();
+    const filteredLive = this.filteredFrames();
+    if (Object.keys(filter).length > 0 && filteredLive.length === 0) {
+      void this.queryController.queryLatest(filter);
+      return;
+    }
+    void this.queryController.loadOlder(filteredLive, { filter });
   }
 
   protected syncTraceHeaderOffset(): void {

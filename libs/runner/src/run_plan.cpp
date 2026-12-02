@@ -180,6 +180,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.timing.coarse_step_checked = std::any_of(plan.check.findings.begin(), plan.check.findings.end(),
                                                   [](const config::Finding& f) { return f.code == "coarse-time-step"; });
     plan.strict = choices.strict;
+    plan.control_server = control_server;
     plan.holds_before_start = choices.start_paused && control_server;
     plan.log_dir = choices.log_dir;
     plan.timeline = process::path_from_utf8(choices.timeline);

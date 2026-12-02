@@ -421,7 +421,7 @@ Where a request file differs from the arguments:
 | A network to connect that the configuration file does not have | The error `connect-network` | The note `connect-network-unused`; the network is left out (one file serves several configuration files) |
 | A parameter that the scenario does not have | Usage error | Usage error if the file names the scenario itself (`params idle_rmp in bench.json: …`). Otherwise (the scenario is from `--scenario`, which replaces the file's) ignored, with the note `request-params-unused` (one file serves several scenarios) |
 | Parameters without a scenario | Usage error | Ignored, with the note `request-params-unused` (one file serves runs with and without a scenario) |
-| Recording options (`record`, `record_after_fail_ms`, `record_events`, `record_can`) on `run` without `--timeline` | Usage error (exit code 4; `--record-events=false` / `--record-can=false` do not trigger it) | Allowed; emits the note `request-record-unused` (never fails `--strict`, and never emitted by `check`) |
+| Recording options (`record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`) on `run` without `--timeline` | Usage error (exit code 4; `--record-can` / `--can-max-bytes` are accepted without `--timeline` when `--control` is given, and `--record-events=false` / `--record-can=false` do not trigger it) | Allowed; emits the note `request-record-unused` (omitted for `record_can` / `can_max_bytes` when `--control` is given; never fails `--strict`, and never emitted by `check`) |
 
 A participant in `disable`, `enable` or `manual` that the configuration file does not have is a usage error from the file too, as it is from an argument; the message names the key and the file (`manual Engine in bench.json: …`).
 

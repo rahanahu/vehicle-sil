@@ -148,6 +148,8 @@ private:
     /// Drains queued CAN frames into pending_can_ and flushes frames with time < *before
     /// (or all pending frames if `before` is empty) into the TimelineRecord (if enabled).
     void drain_can(std::optional<SimTime> before);
+    /// Populates the closed TimelineRecord's CAN preview once from CanRingLog at scenario close.
+    void populate_can_preview(std::optional<scenario::CanCutoff> cutoff);
     void loop(SimulationController& controller);
     void dynamic_loop(SimulationController& controller);
     void run_dynamic_job(SimulationController& controller);
@@ -178,11 +180,9 @@ private:
     /// Drained CAN frames with time >= the current controller tick, held until a later tick so the
     /// scenario's `< p` virtual-time boundary matches ScenarioEngine::observe(p). Touched as engine_ is.
     std::vector<CapturedCanFrame> pending_can_;
-    std::optional<std::uint64_t> can_ring_cursor_{};
-    std::vector<std::uint64_t> seen_can_ring_dropped_{};
-    std::vector<std::uint64_t> seen_can_untimed_dropped_{};
     std::optional<scenario::CanCutoff> can_cutoff_{};
     bool can_handover_ = false;
+    bool can_preview_populated_ = false;
     std::unique_ptr<scenario::ScenarioEngine> engine_; ///< the window's thread, then the scenario's, then main
     /// begin() found these and made no engine (the scenario does not begin). Touched as engine_ is.
     std::vector<ScenarioNotObserved> not_observed_;
