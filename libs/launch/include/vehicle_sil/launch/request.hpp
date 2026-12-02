@@ -81,6 +81,8 @@ struct RunIntent
     /// Prepare the run to execute dynamic scenarios submitted via `run_scenario` commands
     /// (opt-in; false by default; enables --sample-every-step on supporting participants).
     bool allow_scenarios = false;
+    /// Selective CAN communication fault rules declared in the run request ("faults").
+    std::vector<config::CanFaultConfig> faults{};
 };
 
 /// run --control: where the run's control server listens and the files it reads, as the caller

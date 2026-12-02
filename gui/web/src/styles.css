@@ -202,9 +202,10 @@ mat-button-toggle.mat-button-toggle-appearance-standard:not(.mat-button-toggle-c
   height: auto;
   min-height: var(--mat-form-field-container-height, 40px);
   padding-inline: 10px;
-  border: 1px solid var(--pw-border);
+  border: 1px solid var(--pw-input-border);
   border-radius: 6px;
-  background-color: var(--pw-surface-2);
+  background-color: var(--pw-input-bg);
+  box-shadow: var(--pw-input-shadow);
   transition:
     border-color 120ms ease,
     box-shadow 120ms ease,
@@ -225,13 +226,13 @@ mat-button-toggle.mat-button-toggle-appearance-standard:not(.mat-button-toggle-c
 
 .mat-mdc-form-field.mat-form-field-appearance-fill:not(.mat-form-field-disabled):not(.mat-focused)
   .mdc-text-field--filled:hover {
-  border-color: var(--pw-text-muted);
+  border-color: var(--pw-input-border-hover);
 }
 
 .mat-mdc-form-field.mat-form-field-appearance-fill.mat-focused .mdc-text-field--filled {
   border-color: var(--pw-accent);
   box-shadow: 0 0 0 1px var(--pw-accent);
-  background-color: var(--pw-control-bg);
+  background-color: var(--pw-input-bg);
 }
 
 .mat-mdc-form-field.mat-form-field-appearance-fill.mat-form-field-invalid:not(
@@ -276,6 +277,10 @@ mat-button-toggle.mat-button-toggle-appearance-standard:not(.mat-button-toggle-c
 .mat-mdc-form-field .mat-mdc-form-field-subscript-wrapper .mat-mdc-form-field-hint-wrapper,
 .mat-mdc-form-field .mat-mdc-form-field-subscript-wrapper .mat-mdc-form-field-error-wrapper {
   padding: 2px 4px 0;
+}
+
+.mat-mdc-form-field .mat-mdc-form-field-hint {
+  color: var(--pw-text-muted);
 }
 
 /* Unified mat-select chevron & CDK overlay panels */
@@ -359,13 +364,14 @@ select:not([multiple]):not([size]) {
   min-block-size: 30px;
   max-inline-size: 100%;
   padding: 4px 26px 4px 10px;
-  border: 1px solid var(--pw-border);
+  border: 1px solid var(--pw-input-border);
   border-radius: 6px;
-  background-color: var(--pw-surface-2);
+  background-color: var(--pw-input-bg);
   background-image: var(--pw-select-chevron);
   background-repeat: no-repeat;
   background-position: right 9px center;
   background-size: 12px 8px;
+  box-shadow: var(--pw-input-shadow);
   color: var(--pw-text);
   font: inherit;
   font-size: 0.8125rem;
@@ -377,7 +383,10 @@ select:not([multiple]):not([size]) {
     background-color 120ms ease;
 }
 
-select:not([multiple]):not([size])::-ms-expand,
+select:not([multiple]):not([size])::-ms-expand {
+  display: none;
+}
+
 select:not([multiple]):not([size])::picker-icon {
   display: none;
 }
@@ -388,14 +397,14 @@ select:not([multiple]):not([size])::picker-icon {
 }
 
 select:not([multiple]):not([size]):hover:not(:disabled) {
-  border-color: var(--pw-text-muted);
+  border-color: var(--pw-input-border-hover);
 }
 
 select:not([multiple]):not([size]):focus-visible {
   outline: none;
   border-color: var(--pw-accent);
   box-shadow: 0 0 0 1px var(--pw-accent);
-  background-color: var(--pw-control-bg);
+  background-color: var(--pw-input-bg);
 }
 
 select:not([multiple]):not([size]):disabled {

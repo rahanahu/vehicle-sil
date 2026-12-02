@@ -2481,3 +2481,201 @@ TEST_CASE(time_plan_validates_timing_ranges_and_stop_step_alignment)
                "E 0 usage: describe timeout must be an integer from 1 to 1000000000000 ms\n"
                "E 0 usage: time_step_ms must be an integer from 1 to 1000000000000\n");
 }
+
+TEST_CASE(plan_time_step_keeps_known_true_when_can_faults_are_declared)
+{
+    // Declaring CAN faults does NOT inject a describe: false participant into config.participants,
+    // so plan_time_step() preserves known == true: automatic time_step_ms stays at the ECU gcd
+    // (does not degrade to 1 ms) and coarse-time-step warnings are never suppressed.
+    Setup s;
+    s.network("J1939_CAN", NetworkKind::Can, 3)
+        .described(participant("Engine", 6), ecu("Engine", 10ms, {on_j1939("J1939_CAN", {node(0x00, kEngineName)})}))
+        .described(participant("Dashboard", 9), ecu("Dashboard", 10ms, {on_j1939("J1939_CAN", {node(0x28)})}));
+    s.config.faults.push_back(CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Both, 100, 500, 12});
+
+    CheckReport rep;
+    rep.config = s.config;
+    rep.participants = s.results;
+
+    const RunTiming auto_timing = config::detail::plan_time_step(s.config, rep);
+    CHECK_EQ(auto_timing.fine_step_ms, std::int64_t{10});
+    CHECK_EQ(auto_timing.time_step_ms, std::int64_t{10});
+    CHECK(auto_timing.ecu_step_ns == std::optional<std::int64_t>{10'000'000});
+    CHECK(auto_timing.step_delay_ns == std::optional<std::int64_t>{0});
+
+    // With a 5 ms ECU and explicit time_step_ms: 10 at speed 1, coarse-time-step still fires.
+    s.results[1].ecu->description.step = 5ms;
+    s.config.time_step_ms = 10;
+    rep.config = s.config;
+    rep.participants = s.results;
+    RunTiming coarse = config::detail::plan_time_step(s.config, rep);
+    coarse.speed = 1.0;
+    CHECK_EQ(coarse.fine_step_ms, std::int64_t{5});
+    CHECK_EQ(coarse.time_step_ms, std::int64_t{10});
+    CHECK(coarse.ecu_step_ns == std::optional<std::int64_t>{5'000'000});
+    CHECK(coarse.step_delay_ns == std::optional<std::int64_t>{5'000'000});
+    const std::optional<Finding> warning = config::detail::coarse_time_step(coarse);
+    CHECK(warning.has_value() && warning->severity == Severity::Warning && warning->code == "coarse-time-step");
+}
+
+TEST_CASE(check_faults_validates_intervals_networks_participants_controllers_timing_and_tool)
+{
+    Setup s;
+    s.network("J1939_CAN", NetworkKind::Can, 3)
+        .network("Body_LIN", NetworkKind::Lin, 4)
+        .network("Eth", NetworkKind::Ethernet, 5);
+    ParticipantConfig eng = participant("Engine", 6);
+    eng.network_names.push_back(NetworkName{"J1939_CAN", "ExecCAN", 7});
+    s.described(eng, ecu("Engine", 10ms,
+                         {on_j1939("ExecCAN", {node(0x00, kEngineName)}),
+                          NetworkDescription{"ExecCAN", NetworkUse::Raw, {}}}));
+    s.described(participant("Dashboard", 10), ecu("Dashboard", 10ms, {on_j1939("J1939_CAN", {node(0x28)})}));
+    ParticipantConfig off = participant("OffEcu", 13);
+    off.enabled = false;
+    s.config.participants.push_back(off);
+    s.results.push_back(ParticipantResult{ParticipantStatus::Disabled, std::nullopt});
+    s.unchecked("Logger", 16);
+
+    RunTiming timing10;
+    timing10.time_step_ms = 10;
+    timing10.ecu_step_ns = 10'000'000;
+
+    FaultTools found_tool;
+    found_tool.find = [](std::string_view name) -> std::optional<std::filesystem::path> {
+        CHECK(name == kCanBusSimulatorTool);
+        return std::filesystem::path("/tools/vehicle_sil_can_bus_simulator");
+    };
+    found_tool.launcher_dir = "/tools";
+
+    FaultTools missing_tool;
+    missing_tool.find = [](std::string_view) -> std::optional<std::filesystem::path> { return std::nullopt; };
+    missing_tool.launcher_dir = "/tools";
+
+    // 1. Valid fault rules (matching both J1939 executable_name and Raw executable_name.raw, and unchecked participant).
+    const std::vector<FaultEntry> ok_entries = {
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Both, 0, 100, 20}, "", 0},
+        {CanFaultConfig{"J1939_CAN", "Engine", "ExecCAN", CanFaultDirection::Tx, 100, 200, 21}, "", 1},
+        {CanFaultConfig{"J1939_CAN", "Engine", "ExecCAN.raw", CanFaultDirection::Rx, 200, 300, 22}, "", 2},
+        // describe: false participant has no controller description, so specifying controller does not warn.
+        {CanFaultConfig{"J1939_CAN", "Logger", "CustomCtrl", CanFaultDirection::Both, 0, 50, 23}, "", 3},
+    };
+    check_text(lines(check_faults(s.config, s.results, timing10, ok_entries, &found_tool)), "");
+
+    // 2. Missing tool is an Error when faults are non-empty; empty entries never look for tool.
+    check_text(lines(check_faults(s.config, s.results, timing10, {}, &missing_tool)), "");
+    const std::vector<Finding> no_tool = check_faults(s.config, s.results, timing10, ok_entries, &missing_tool);
+    CHECK_EQ(no_tool.size(), std::size_t{1});
+    CHECK(no_tool[0].severity == Severity::Error && no_tool[0].code == "fault-tool-missing");
+
+    // 3. Interval errors (from_ms < 0, until_ms == from_ms, until_ms < from_ms) -> Error.
+    const std::vector<FaultEntry> bad_intervals = {
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Tx, -5, 100, 30}, "", 0},
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Tx, 100, 100, 31}, "", 1},
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Tx, 200, 100, 32}, "", 2},
+    };
+    const std::vector<Finding> int_findings = check_faults(s.config, s.results, timing10, bad_intervals, nullptr);
+    CHECK_EQ(int_findings.size(), std::size_t{3});
+    for (const Finding& f : int_findings)
+    {
+        CHECK(f.severity == Severity::Error && f.code == "fault-interval");
+    }
+
+    // 4. Unknown network & non-CAN networks -> Error.
+    const std::vector<FaultEntry> bad_nets = {
+        {CanFaultConfig{"J1939_CA", "Engine", std::nullopt, CanFaultDirection::Tx, 0, 100, 40}, "", 0},
+        {CanFaultConfig{"Body_LIN", "Engine", std::nullopt, CanFaultDirection::Tx, 0, 100, 41}, "", 1},
+        {CanFaultConfig{"Eth", "Engine", std::nullopt, CanFaultDirection::Tx, 0, 100, 42}, "", 2},
+    };
+    const std::vector<Finding> net_findings = check_faults(s.config, s.results, timing10, bad_nets, nullptr);
+    CHECK_EQ(net_findings.size(), std::size_t{3});
+    CHECK(net_findings[0].severity == Severity::Error && net_findings[0].code == "fault-network" &&
+          net_findings[0].message.find("did you mean 'J1939_CAN'?") != std::string::npos);
+    CHECK(net_findings[1].severity == Severity::Error && net_findings[1].code == "fault-network-kind");
+    CHECK(net_findings[2].severity == Severity::Error && net_findings[2].code == "fault-network-kind");
+
+    // 5. Unknown participant, disabled participant, and missing controller on described participant -> Warning.
+    const std::vector<FaultEntry> bad_targets = {
+        {CanFaultConfig{"J1939_CAN", "Engin", std::nullopt, CanFaultDirection::Tx, 0, 100, 50}, "", 0},
+        {CanFaultConfig{"J1939_CAN", "OffEcu", std::nullopt, CanFaultDirection::Tx, 0, 100, 51}, "", 1},
+        {CanFaultConfig{"J1939_CAN", "Engine", "WrongCtrl", CanFaultDirection::Tx, 0, 100, 52}, "", 2},
+    };
+    const std::vector<Finding> target_findings = check_faults(s.config, s.results, timing10, bad_targets, nullptr);
+    CHECK_EQ(target_findings.size(), std::size_t{3});
+    CHECK(target_findings[0].severity == Severity::Warning && target_findings[0].code == "fault-participant" &&
+          target_findings[0].message.find("did you mean 'Engine'?") != std::string::npos);
+    CHECK(target_findings[1].severity == Severity::Warning && target_findings[1].code == "fault-participant" &&
+          target_findings[1].message.find("disabled") != std::string::npos);
+    CHECK(target_findings[2].severity == Severity::Warning && target_findings[2].code == "fault-controller" &&
+          target_findings[2].message.find("ExecCAN, ExecCAN.raw") != std::string::npos);
+
+    // 6. step_sim duration (< step_sim), alignment (% step_sim != 0), and coarse step (step_sim > min ECU step) -> Warning.
+    const std::vector<FaultEntry> short_and_misaligned = {
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Both, 5, 10, 60}, "s.yaml", 0},
+    };
+    const std::vector<Finding> step_findings = check_faults(s.config, s.results, timing10, short_and_misaligned, nullptr);
+    CHECK_EQ(step_findings.size(), std::size_t{2});
+    CHECK(step_findings[0].severity == Severity::Warning && step_findings[0].code == "fault-duration-short" &&
+          step_findings[0].file == "s.yaml");
+    CHECK(step_findings[1].severity == Severity::Warning && step_findings[1].code == "fault-step-alignment" &&
+          step_findings[1].file == "s.yaml");
+
+    // step_sim > min(known ECU step) even when another participant has describe: false.
+    s.results[1].ecu->description.step = 5ms;
+    const std::vector<FaultEntry> aligned = {
+        {CanFaultConfig{"J1939_CAN", "Engine", std::nullopt, CanFaultDirection::Both, 0, 100, 70}, "", 0},
+    };
+    RunTiming timing10_unknown_overall;
+    timing10_unknown_overall.time_step_ms = 10; // ecu_step_ns intentionally unset (as when Logger is describe: false)
+    const std::vector<Finding> coarse_findings =
+        check_faults(s.config, s.results, timing10_unknown_overall, aligned, nullptr);
+    CHECK_EQ(coarse_findings.size(), std::size_t{1});
+    CHECK(coarse_findings[0].severity == Severity::Warning && coarse_findings[0].code == "fault-coarse-step");
+}
+
+TEST_CASE(check_faults_rejects_cli_delimiters)
+{
+    Setup s;
+    s.network("CAN:1", NetworkKind::Can, 3).network("CAN/1", NetworkKind::Can, 4);
+    s.described(participant("Engine", 5), ecu("Engine", 10ms, {on_j1939("CAN/1", {node(0x00, kEngineName)})}));
+    s.unchecked("Engine/Main", 6);
+    s.unchecked("Engine:1", 7);
+    s.unchecked("Engine/1:2", 8);
+
+    RunTiming timing10;
+    timing10.time_step_ms = 10;
+
+    // '/' in network name is allowed because '--fault' only splits <participant>/<controller> on '/'.
+    const std::vector<FaultEntry> ok_slash_net = {
+        {CanFaultConfig{"CAN/1", "Engine", std::nullopt, CanFaultDirection::Tx, 0, 100, 10}, "", 0},
+    };
+    check_text(lines(check_faults(s.config, s.results, timing10, ok_slash_net, nullptr)), "");
+
+    // ':' in network, ':' or '/' in participant, and ':' or '/' in controller (described and describe: false) are Errors.
+    const std::vector<FaultEntry> bad_delims = {
+        {CanFaultConfig{"CAN:1", "Engine", std::nullopt, CanFaultDirection::Tx, 0, 100, 20}, "", 0},
+        {CanFaultConfig{"CAN/1", "Engine/Main", std::nullopt, CanFaultDirection::Tx, 0, 100, 21}, "", 1},
+        {CanFaultConfig{"CAN/1", "Engine:1", std::nullopt, CanFaultDirection::Tx, 0, 100, 22}, "", 2},
+        {CanFaultConfig{"CAN/1", "Engine/1:2", std::nullopt, CanFaultDirection::Tx, 0, 100, 23}, "", 3},
+        {CanFaultConfig{"CAN/1", "Engine", "CAN/0", CanFaultDirection::Tx, 0, 100, 24}, "", 4},
+        {CanFaultConfig{"CAN/1", "Engine", "CAN:0", CanFaultDirection::Tx, 0, 100, 25}, "", 5},
+    };
+    const std::vector<Finding> findings = check_faults(s.config, s.results, timing10, bad_delims, nullptr);
+    const auto delimiter_errors = std::count_if(findings.begin(), findings.end(), [](const Finding& f) {
+        return f.severity == Severity::Error && f.code == "fault-delimiter";
+    });
+    CHECK_EQ(delimiter_errors, 6);
+    // Described participant with invalid controller delimiter should not also emit a noisy fault-controller warning.
+    CHECK(std::none_of(findings.begin(), findings.end(), [](const Finding& f) { return f.code == "fault-controller"; }));
+    const auto both_err = std::find_if(findings.begin(), findings.end(), [](const Finding& f) {
+        return f.code == "fault-delimiter" && f.participant == "Engine/1:2";
+    });
+    CHECK(both_err != findings.end() && both_err->message.find("':' and '/'") != std::string::npos);
+
+    // Programmatic empty controller is rejected as an Error.
+    const std::vector<FaultEntry> empty_ctrl = {
+        {CanFaultConfig{"CAN/1", "Engine", std::string{}, CanFaultDirection::Tx, 0, 100, 30}, "", 0},
+    };
+    const std::vector<Finding> empty_findings = check_faults(s.config, s.results, timing10, empty_ctrl, nullptr);
+    CHECK_EQ(empty_findings.size(), std::size_t{1});
+    CHECK(empty_findings[0].severity == Severity::Error && empty_findings[0].code == "fault-controller");
+}

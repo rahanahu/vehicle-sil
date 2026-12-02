@@ -228,6 +228,7 @@ def simulation_mappings() -> dict[str, dict]:
         "j1939 node": definitions["j1939_nodes"]["items"],
         "can external": definitions["external_can"],
         "ethernet external": definitions["external_ethernet"],
+        "fault": definitions["can_fault"],
     }
 
 
@@ -272,6 +273,7 @@ def scenario_mappings() -> dict[str, dict]:
         "wave points file": definitions["points_file"],
         "input": SCENARIO["properties"]["inputs"]["additionalProperties"],
         "dither": definitions["overlay"],
+        "fault": definitions["can_fault"],
     }
 
 
@@ -540,6 +542,39 @@ CONFIG_SAMPLES = [
      CONFIG_HEAD + P + "    j1939_nodes: [{ network: Bodi, address: 1 }]\n", "check only"),
     ("two entries of j1939_nodes for one node",
      CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, from: 0, address: 1 }, { network: Body, from: 0x00, address: 2 }]\n",
+     "check only"),
+    ("can faults valid with and without controller",
+     CONFIG_HEAD + P + "faults:\n"
+     "  - { network: Body, participant: Tool, direction: both, from_ms: 0, until_ms: 100 }\n"
+     "  - { network: Body, participant: Tool, controller: CAN1, direction: tx, from_ms: 20, until_ms: 200 }\n"
+     "  - { network: Body, participant: Tool, direction: rx, from_ms: 50, until_ms: 150 }\n", "valid"),
+    ("can faults empty list", CONFIG_HEAD + P + "faults: []\n", "valid"),
+    ("can faults unknown key",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: both, from_ms: 0, until_ms: 100, mode: x }]\n",
+     "invalid"),
+    ("can faults bad direction",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: all, from_ms: 0, until_ms: 100 }]\n",
+     "invalid"),
+    ("can faults negative from_ms",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: tx, from_ms: -1, until_ms: 100 }]\n",
+     "invalid"),
+    ("can faults zero until_ms",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: tx, from_ms: 0, until_ms: 0 }]\n",
+     "invalid"),
+    ("can faults empty controller",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, controller: \"\", direction: tx, from_ms: 0, until_ms: 100 }]\n",
+     "invalid"),
+    ("can faults numeric network",
+     CONFIG_HEAD + P + "faults: [{ network: 7, participant: Tool, direction: tx, from_ms: 0, until_ms: 100 }]\n",
+     "invalid"),
+    ("can faults missing participant",
+     CONFIG_HEAD + P + "faults: [{ network: Body, direction: tx, from_ms: 0, until_ms: 100 }]\n",
+     "invalid"),
+    ("can faults inverted interval",
+     CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: tx, from_ms: 200, until_ms: 100 }]\n",
+     "check only"),
+    ("can faults unknown network",
+     CONFIG_HEAD + P + "faults: [{ network: MissingCAN, participant: Tool, direction: tx, from_ms: 0, until_ms: 100 }]\n",
      "check only"),
 ]
 
@@ -890,6 +925,18 @@ SCENARIO_SAMPLES = [
      S + "  - expect: { Engine.ecu.connected: { eq: { variable: Engine.engine.speed } } }\n", "check only"),
     ("ordered comparison of bool variables",
      S + "  - expect: { Dashboard.dashboard.engine_lost: { ge: { variable: Engine.ecu.connected } } }\n", "check only"),
+    ("scenario can faults valid",
+     "vehicle_sil_scenario: 1\nfaults:\n"
+     "  - { network: J1939_CAN, participant: Engine, direction: tx, from_ms: 0, until_ms: 100 }\n"
+     "  - { network: J1939_CAN, participant: Dashboard, controller: J1939_CAN, direction: rx, from_ms: 50, until_ms: 200 }\n"
+     "steps:\n" + SET, "valid"),
+    ("scenario can faults empty list", "vehicle_sil_scenario: 1\nfaults: []\nsteps:\n" + SET, "valid"),
+    ("scenario can faults bad direction",
+     "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: TX, from_ms: 0, until_ms: 100 }]\nsteps:\n" + SET,
+     "invalid"),
+    ("scenario can faults inverted interval",
+     "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 100, until_ms: 100 }]\nsteps:\n" + SET,
+     "check only"),
 ]
 
 T = "vehicle_sil_scenario_template: 1\n"
@@ -956,10 +1003,24 @@ TEMPLATE_SAMPLES = [
 # --- the launcher ---------------------------------------------------------------------------------------------
 
 
+def _launcher_env() -> dict[str, str]:
+    """Environment for invoking LAUNCH from a build tree where sibling tools live beside tools/launch."""
+    env = os.environ.copy()
+    if LAUNCH:
+        sibling = Path(LAUNCH).resolve().parent.parent / "can_bus_simulator"
+        if sibling.is_dir():
+            path = env.get("PATH", "")
+            parts = path.split(os.pathsep) if path else []
+            s = str(sibling)
+            if s not in parts:
+                env["PATH"] = s + (os.pathsep + path if path else "")
+    return env
+
+
 def check(*arguments: str) -> dict:
     """The report of `vehicle_sil_launch check <arguments> --json`."""
     proc = subprocess.run([LAUNCH, "check", *arguments, "--json"], capture_output=True, text=True, encoding="utf-8",
-                          stdin=subprocess.DEVNULL, timeout=120)
+                          stdin=subprocess.DEVNULL, timeout=120, env=_launcher_env())
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -1476,6 +1537,14 @@ REQUEST_SAMPLES = [
     ("allow_scenarios int", "{" + R + ', "allow_scenarios": 1}', "invalid"),
     ("allow_scenarios string", "{" + R + ', "allow_scenarios": "true"}', "invalid"),
     ("allow_scenarios null", "{" + R + ', "allow_scenarios": null}', "invalid"),
+    ("faults valid", "{" + R + ', "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "both", "from_ms": 0, "until_ms": 100}, {"network": "J1939_CAN", "participant": "Dashboard", "controller": "CAN1", "direction": "rx", "from_ms": 10, "until_ms": 50}]}', "valid"),
+    ("faults empty", "{" + R + ', "faults": []}', "valid"),
+    ("faults not array", "{" + R + ', "faults": {}}', "invalid"),
+    ("faults null", "{" + R + ', "faults": null}', "invalid"),
+    ("faults bad direction", "{" + R + ', "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "in", "from_ms": 0, "until_ms": 100}]}', "invalid"),
+    ("faults negative from_ms", "{" + R + ', "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "tx", "from_ms": -5, "until_ms": 100}]}', "invalid"),
+    ("faults missing until_ms", "{" + R + ', "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "tx", "from_ms": 0}]}', "invalid"),
+    ("faults unknown key", "{" + R + ', "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "tx", "from_ms": 0, "until_ms": 100, "extra": 1}]}', "invalid"),
 ]
 
 
@@ -1655,6 +1724,7 @@ class TimelineSchema(unittest.TestCase):
             ("", "events"),
             ("", "can_frames"),
             ("", "can_log"),
+            ("", "faults"),
             ("scenario.", "case"),
             ("variables.", "recorded"),
             ("steps.", "file"),
@@ -1668,6 +1738,8 @@ class TimelineSchema(unittest.TestCase):
             ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
             ("can_frames.", "fd"),
+            ("faults.", "controller"),
+            ("faults.", "requested_end_ms"),
             ("limits.", "events_per_participant"),
             ("limits.", "events_total"),
             ("limits.", "events_dropped"),
@@ -1776,6 +1848,19 @@ class TimelineSchema(unittest.TestCase):
             "scenario that is a string": lambda d: d.update(scenario="manual"),
             "top-level recorded_to_ms that is a string": lambda d: d.update(recorded_to_ms="200"),
             "negative recorded_to_ms": lambda d: d.update(recorded_to_ms=-1),
+            "fault entry missing requested_start_ms": lambda d: d.update(faults=[{
+                "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                "direction": "tx", "requested_end_ms": 700, "effective_start_ms": 300, "effective_end_ms": 700,
+                "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": 4, "rx_suppressed": 0},
+                "matched_controllers": 1,
+            }]),
+            "fault entry with negative tx_canceled": lambda d: d.update(faults=[{
+                "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
+                "effective_start_ms": 300, "effective_end_ms": 700,
+                "end_reason": "scheduled_end", "drop_counts": {"tx_canceled": -1, "rx_suppressed": 0},
+                "matched_controllers": 1,
+            }]),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -1890,6 +1975,26 @@ class TimelineSchema(unittest.TestCase):
             "the writes of a failed step": lambda d: failed_step(d)["failed"].update(
                 write=None, writes=[{"variable": "Body.ratio", "at_ms": 20, "value": 0.6, "point": 2, "applied": None},
                                     {"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": False}]),
+            "faults with scheduled and open-ended entries": lambda d: d.update(faults=[
+                {
+                    "index": 0, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                    "controller": "J1939_CAN", "direction": "tx", "requested_start_ms": 300, "requested_end_ms": 700,
+                    "effective_start_ms": 300, "effective_end_ms": 700, "end_reason": "scheduled_end",
+                    "drop_counts": {"tx_canceled": 4, "rx_suppressed": 0}, "matched_controllers": 1,
+                },
+                {
+                    "index": 1, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Ghost",
+                    "direction": "both", "requested_start_ms": 500, "requested_end_ms": None,
+                    "effective_start_ms": None, "effective_end_ms": None, "end_reason": "run_ended",
+                    "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0}, "matched_controllers": 0,
+                },
+                {
+                    "index": 2, "placement": "can_bus_simulator", "network": "J1939_CAN", "participant": "Engine",
+                    "direction": "rx", "requested_start_ms": 200,
+                    "effective_start_ms": 200, "effective_end_ms": 450, "end_reason": "cleared",
+                    "drop_counts": {"tx_canceled": 0, "rx_suppressed": 3}, "matched_controllers": 1,
+                },
+            ]),
         }
         for what, change in additions.items():
             self.assertEqual(changed(change), [], f"the schema refuses a timeline with {what}")
@@ -2200,6 +2305,49 @@ class TimelineOfARun(unittest.TestCase):
         }]
         self.assertTrue(problems(TIMELINE, bad_can))
 
+    def test_the_timeline_with_faults_is_valid(self):
+        example = Path(EXAMPLE_DIR)
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-faults-") as directory:
+            scen = Path(directory) / "fault_disconnect.yaml"
+            scen.write_text(
+                "vehicle_sil_scenario: 1\n"
+                "name: live timeline faults schema check\n"
+                "faults:\n"
+                "  - network: J1939_CAN\n"
+                "    participant: Engine\n"
+                "    direction: tx\n"
+                "    from_ms: 300\n"
+                "    until_ms: 750\n"
+                "steps:\n"
+                "  - at_ms: 200\n"
+                "    expect: { Dashboard.dashboard.engine_lost: false }\n"
+                "  - at_ms: 300\n"
+                "    expect: { Dashboard.dashboard.engine_lost: true }\n"
+                "    within_ms: 450\n"
+                "  - after_ms: 0\n"
+                "    expect: { Dashboard.dashboard.engine_lost: false }\n"
+                "    within_ms: 500\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            out = Path(directory) / "faults.timeline.json"
+            proc = subprocess.run(
+                [LAUNCH, "run", "simulation.yaml", "--scenario", str(scen),
+                 "--record-can", "--timeline", str(out)],
+                cwd=example, capture_output=True, text=True, encoding="utf-8",
+                stdin=subprocess.DEVNULL, timeout=120, env=_launcher_env(),
+            )
+            self.assertEqual(proc.returncode, 0, f"run with faults failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
+            data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(problems(TIMELINE, data), [],
+                         "live run timeline with faults[] failed schema/timeline.schema.json")
+        self.assertEqual(len(data.get("faults", [])), 1)
+        f0 = data["faults"][0]
+        self.assertEqual(f0["placement"], "can_bus_simulator")
+        self.assertEqual(f0["end_reason"], "scheduled_end")
+        self.assertEqual(f0["matched_controllers"], 1)
+        self.assertGreater(f0["drop_counts"]["tx_canceled"], 0)
+
 
 class ControlMetricsSchema(unittest.TestCase):
     maxDiff = None
@@ -2492,6 +2640,7 @@ class SchemaAndLauncher(unittest.TestCase):
             "j1939 node": CONFIG_HEAD + P + "    j1939_nodes: [{ network: Body, zz_probe: 1 }]\n",
             "can external": CONFIG_HEAD.replace("can }", "can, external: { zz_probe: 1 } }") + P,
             "ethernet external": CONFIG_HEAD.replace("can }", "ethernet, external: { zz_probe: 1 } }") + P,
+            "fault": CONFIG_HEAD + P + "faults: [{ network: Body, participant: Tool, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\n",
         }
         mappings = simulation_mappings()
         self.assertEqual(set(probes), set(mappings))
@@ -2517,6 +2666,7 @@ class SchemaAndLauncher(unittest.TestCase):
             "input": "vehicle_sil_scenario: 1\ninputs: { Engine.engine.throttle: { dither: { triangle: { amplitude: 1, period_ms: 100 } }, "
                      "zz_probe: 1 } }\nsteps:\n" + SET,
             "dither": S + "  - dither: { Engine.engine.throttle: { triangle: { amplitude: 1, period_ms: 100 }, zz_probe: 1 } }\n",
+            "fault": "vehicle_sil_scenario: 1\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\nsteps:\n" + SET,
         }
         mappings = scenario_mappings()
         self.assertEqual(set(probes), set(mappings))

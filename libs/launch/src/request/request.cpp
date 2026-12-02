@@ -466,6 +466,15 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
     {
         origin.fields.emplace_back("record");
     }
+    std::vector<config::CanFaultConfig> merged_faults;
+    merged_faults.reserve(written.faults.size() + given.faults.size());
+    merged_faults.insert(merged_faults.end(), written.faults.begin(), written.faults.end());
+    merged_faults.insert(merged_faults.end(), given.faults.begin(), given.faults.end());
+    intent.faults = std::move(merged_faults);
+    if (!written.faults.empty())
+    {
+        origin.fields.emplace_back("faults");
+    }
     return out;
 }
 

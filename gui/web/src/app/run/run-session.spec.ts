@@ -149,4 +149,49 @@ describe('RunSession', () => {
     expect(time.failure()).toMatchObject({ op: 'speed', problem: { code: 'not-running' } });
     expect(run.failure()).toBeNull();
   });
+
+  it('strips scenario fields when freeRunOverride is enabled and preserves it across start', () => {
+    run.toggleFreeRunOverride();
+    expect(run.freeRunOverride()).toBe(true);
+    run.start(
+      {
+        disable: ['B'],
+        variant: 'small',
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+        params: { k: 1 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 250,
+      },
+      'a.yaml',
+    );
+    const freeReq = http.expectOne('api/run');
+    expect(freeReq.request.body).toEqual({
+      file: 'a.yaml',
+      disable: ['B'],
+      variant: 'small',
+    });
+    expect(run.freeRunOverride()).toBe(true);
+    freeReq.flush(examples.get('run')?.response as object);
+  });
+
+  it('leaves scenario fields untouched when preserveScenario is set even with freeRunOverride on', () => {
+    run.setFreeRunOverride(true);
+    run.start(
+      {
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+      },
+      'a.yaml',
+      { preserveScenario: true },
+    );
+    const preserveReq = http.expectOne('api/run');
+    expect(preserveReq.request.body).toEqual({
+      file: 'a.yaml',
+      disable: [],
+      scenario: 'scenarios/a.yaml',
+      case: 'c1',
+    });
+    preserveReq.flush(examples.get('run')?.response as object);
+  });
 });

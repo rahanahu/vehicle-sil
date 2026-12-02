@@ -854,7 +854,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 | 前提が破れたとき | ランチャーが警告 `control-link-late-values` を表示し、`consistent` が真でも、値が欠けていることがあります。 |
 | 「ステップの値」 | その時刻より前に読んだ最後のサンプルです（Agent が読むのは `sample_period` ごとで、ステップより長いことがあります）。 |
 | 実時間の Peer（`peers()` の `virtual_time` が偽）の値 | 保証がありません（`consistent` は、その値を見ずに決めます）。 |
-| 切断された Peer | 最後の値が、そのまま入っています（接続しているかは `c.peers()` で確認します）。 |
+| 切断された Peer | 古い最後の値は `GetSnapshot` や `GetValues` でライブ値として返しません（再接続後に新しいサンプルが届く前も同じ）。`GetSnapshotReply.values` では `snapshot` が省かれ、`GetValues` は `has_values = false`、Python の `snapshot().values` にも入りません（接続しているかは `c.peers()` で確認します）。 |
 
 `values` に入る Peer は、次のとおりです。
 
@@ -863,7 +863,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 | Python の `values` | 値を持つ Peer だけが入ります（まだ値のない Peer、Agent のない participant、知らない名前は入りません）。 |
 | gRPC のレスポンス（`GetSnapshotReply.values`）で、名前を挙げたとき | 挙げた順に 1 つずつです（同じ名前は 1 回）。 |
 | gRPC のレスポンスで、名前を挙げなかったとき | Agent を持つ Peer を、名前の順に並べます。 |
-| 値のない Peer | `snapshot` がありません。 |
+| ライブ値のない Peer | `snapshot` がありません（まだサンプルがない、切断された、または再接続後に新しいサンプルが未着）。 |
 | Agent のない名前 | `incarnation` も空です。 |
 | 値の並び | その `incarnation` のスキーマ（`ListPeers`）の順です。 |
 

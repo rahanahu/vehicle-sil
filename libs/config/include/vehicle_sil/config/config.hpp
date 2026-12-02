@@ -394,6 +394,39 @@ struct VariantConfig
     std::vector<ParamValue> params{}; ///< over the common "params", by name
 };
 
+/// Direction of a selective CAN communication fault rule.
+enum class CanFaultDirection
+{
+    Tx,
+    Rx,
+    Both,
+};
+
+/// The CAN fault directions in the order messages list them, and their names in YAML/JSON.
+inline constexpr CanFaultDirection kCanFaultDirections[] = {
+    CanFaultDirection::Tx,
+    CanFaultDirection::Rx,
+    CanFaultDirection::Both,
+};
+[[nodiscard]] const char* to_string(CanFaultDirection direction);
+/// "tx", "rx", or "both"; empty for anything else.
+[[nodiscard]] std::optional<CanFaultDirection> can_fault_direction_named(std::string_view name) noexcept;
+
+/// One declared selective CAN communication fault rule over the half-open virtual-time interval
+/// [from_ms, until_ms).
+struct CanFaultConfig
+{
+    std::string network;
+    std::string participant;
+    std::optional<std::string> controller{};
+    CanFaultDirection direction = CanFaultDirection::Both;
+    std::int64_t from_ms = 0;
+    std::int64_t until_ms = 0;
+    std::size_t line = 0; ///< 1-based line in the declaring file (0 if unset)
+
+    friend bool operator==(const CanFaultConfig&, const CanFaultConfig&) = default;
+};
+
 struct SimulationConfig
 {
     /// Where the registry of the simulation listens ("silkit://<host>:<port>"); empty: a free port
@@ -411,6 +444,8 @@ struct SimulationConfig
     std::string variant{};
     /// The scenarios' parameters ("params"); with a variant, its params laid over them.
     std::vector<ParamValue> params{};
+    /// Selective CAN communication fault rules declared in the configuration ("faults").
+    std::vector<CanFaultConfig> faults{};
 };
 
 /// The coarsest automatic controller step, in milliseconds.

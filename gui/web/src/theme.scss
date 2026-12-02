@@ -58,6 +58,14 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --pw-border-dark: #263248;
   --pw-border-subtle-light: #e2e8f0;
   --pw-border-subtle-dark: #1e293b;
+  --pw-input-bg-light: #ffffff;
+  --pw-input-bg-dark: #0a101d;
+  --pw-input-border-light: #94a3b8;
+  --pw-input-border-dark: #3b4c68;
+  --pw-input-border-hover-light: #64748b;
+  --pw-input-border-hover-dark: #5b7194;
+  --pw-input-shadow-light: inset 0 1px 2px rgb(15 23 42 / 0.06);
+  --pw-input-shadow-dark: inset 0 1px 2px rgb(0 0 0 / 0.35);
 
   --pw-accent-light: #0284c7;
   --pw-accent-dark: #38bdf8;
@@ -132,6 +140,10 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --pw-text-muted: var(--pw-text-muted-light);
   --pw-border: var(--pw-border-light);
   --pw-border-subtle: var(--pw-border-subtle-light);
+  --pw-input-bg: var(--pw-input-bg-light);
+  --pw-input-border: var(--pw-input-border-light);
+  --pw-input-border-hover: var(--pw-input-border-hover-light);
+  --pw-input-shadow: var(--pw-input-shadow-light);
   --pw-accent: var(--pw-accent-light);
   --pw-on-accent: var(--pw-on-accent-light);
   --pw-accent-soft: var(--pw-accent-soft-light);
@@ -173,6 +185,10 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
     --pw-text-muted: var(--pw-text-muted-dark);
     --pw-border: var(--pw-border-dark);
     --pw-border-subtle: var(--pw-border-subtle-dark);
+    --pw-input-bg: var(--pw-input-bg-dark);
+    --pw-input-border: var(--pw-input-border-dark);
+    --pw-input-border-hover: var(--pw-input-border-hover-dark);
+    --pw-input-shadow: var(--pw-input-shadow-dark);
     --pw-accent: var(--pw-accent-dark);
     --pw-on-accent: var(--pw-on-accent-dark);
     --pw-accent-soft: var(--pw-accent-soft-dark);
@@ -213,6 +229,13 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
     --pw-text-muted: light-dark(var(--pw-text-muted-light), var(--pw-text-muted-dark));
     --pw-border: light-dark(var(--pw-border-light), var(--pw-border-dark));
     --pw-border-subtle: light-dark(var(--pw-border-subtle-light), var(--pw-border-subtle-dark));
+    --pw-input-bg: light-dark(var(--pw-input-bg-light), var(--pw-input-bg-dark));
+    --pw-input-border: light-dark(var(--pw-input-border-light), var(--pw-input-border-dark));
+    --pw-input-border-hover: light-dark(
+      var(--pw-input-border-hover-light),
+      var(--pw-input-border-hover-dark)
+    );
+    --pw-input-shadow: light-dark(var(--pw-input-shadow-light), var(--pw-input-shadow-dark));
     --pw-accent: light-dark(var(--pw-accent-light), var(--pw-accent-dark));
     --pw-on-accent: light-dark(var(--pw-on-accent-light), var(--pw-on-accent-dark));
     --pw-accent-soft: light-dark(var(--pw-accent-soft-light), var(--pw-accent-soft-dark));
@@ -336,13 +359,13 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --mat-button-protected-label-text-weight: 500;
   --mat-button-protected-touch-target-display: none;
 
-  // Form fields, Select & Dropdown overlays: compact 1px-bordered inputs matching --pw-surface-2 and --pw-border
+  // Form fields, Select & Dropdown overlays: crisp 1px-bordered inputs with clear Light/Dark contrast
   --mat-form-field-container-height: 40px;
   --mat-form-field-container-vertical-padding: 8px;
   --mat-form-field-filled-with-label-container-padding-top: 16px;
   --mat-form-field-filled-with-label-container-padding-bottom: 4px;
   --mat-form-field-filled-container-shape: 6px;
-  --mat-form-field-filled-container-color: var(--pw-surface-2);
+  --mat-form-field-filled-container-color: var(--pw-input-bg);
   --mat-form-field-filled-disabled-container-color: var(--pw-surface-subtle);
   --mat-form-field-filled-input-text-color: var(--pw-text);
   --mat-form-field-filled-input-text-placeholder-color: var(--pw-text-muted);
@@ -354,8 +377,8 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --mat-form-field-container-text-line-height: 1.35;
   --mat-form-field-filled-label-text-size: 0.78rem;
   --mat-form-field-outlined-container-shape: 6px;
-  --mat-form-field-outlined-outline-color: var(--pw-border);
-  --mat-form-field-outlined-hover-outline-color: var(--pw-text-muted);
+  --mat-form-field-outlined-outline-color: var(--pw-input-border);
+  --mat-form-field-outlined-hover-outline-color: var(--pw-input-border-hover);
   --mat-form-field-outlined-focus-outline-color: var(--pw-accent);
   --mat-form-field-outlined-focus-outline-width: 1.5px;
   --mat-form-field-outlined-label-text-size: 0.78rem;

@@ -3,7 +3,7 @@ import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-si
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { numberText } from './core/format/number-text';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands } from './core/session/run-commands';
+import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
@@ -28,7 +28,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
 /**
  * Tier 2 persistent simulation control, telemetry, and status bar.
- * Single authoritative home for Start/Run again, Stop, Pause, Resume, Step, Target speed,
+ * Single authoritative home for Start, Stop, Pause, Resume, Step, Target speed,
  * Virtual time, Actual speed, Lag, and Outcome pill across all routes.
  */
 @Component({
@@ -57,11 +57,11 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             [attr.data-armed]="startArmed()"
             [attr.aria-disabled]="startArmed() ? null : 'true'"
             [attr.aria-describedby]="startDescribedBy()"
-            [attr.title]="startBlocked() ?? startText()"
+            [attr.title]="startBlocked() ?? startLabel"
             (click)="pressStart()"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
-            <span>{{ startText() }}</span>
+            <span>{{ startLabel }}</span>
           </button>
 
           <button
@@ -71,42 +71,53 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             [attr.data-armed]="stopArmed()"
             [attr.aria-disabled]="stopArmed() ? null : 'true'"
             [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
-            [attr.title]="stopBlocked() ?? stopText()"
+            [attr.title]="stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel)"
             (click)="pressStop()"
           >
             <span class="btn-mark" aria-hidden="true">■</span>
-            <span>{{ stopText() }}</span>
+            <span>{{ stopLabel }}</span>
           </button>
 
-          @if (timeButtonsShown()) {
-            <button
-              type="button"
-              class="transport-btn"
-              data-testid="pause"
-              [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
-              [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
-              [attr.aria-label]="pauseLabel"
-              [attr.title]="pauseWhy()?.text ?? pauseLabel"
-              (click)="pause(target)"
-            >
-              <span class="btn-mark" aria-hidden="true">‖</span>
-              <span class="btn-label">{{ pauseLabel }}</span>
-            </button>
+          <button
+            type="button"
+            class="transport-btn freerun-toggle"
+            data-testid="header-freerun"
+            [attr.aria-pressed]="effectiveFreeRun()"
+            [disabled]="isRunActiveOrStarting() || !hasSelectedScenario()"
+            [attr.title]="freeRunTitle()"
+            (click)="runCommands.toggleFreeRunOverride?.()"
+          >
+            <span class="btn-mark" aria-hidden="true">◎</span>
+            <span class="freerun-label" i18n="@@headerFreeRun">フリーラン</span>
+          </button>
 
-            <button
-              type="button"
-              class="transport-btn"
-              data-testid="resume"
-              [attr.aria-disabled]="time.controls().resume.ok ? null : 'true'"
-              [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
-              [attr.aria-label]="resumeLabel"
-              [attr.title]="resumeWhy()?.text ?? resumeLabel"
-              (click)="resume(target)"
-            >
-              <span class="btn-mark" aria-hidden="true">▶</span>
-              <span class="btn-label">{{ resumeLabel }}</span>
-            </button>
-          }
+          <button
+            type="button"
+            class="transport-btn"
+            data-testid="pause"
+            [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
+            [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
+            [attr.aria-label]="pauseLabel"
+            [attr.title]="pauseWhy()?.text ?? pauseLabel"
+            (click)="pause(target)"
+          >
+            <span class="btn-mark" aria-hidden="true">‖</span>
+            <span class="btn-label">{{ pauseLabel }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="transport-btn"
+            data-testid="resume"
+            [attr.aria-disabled]="time.controls().resume.ok ? null : 'true'"
+            [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
+            [attr.aria-label]="resumeLabel"
+            [attr.title]="resumeWhy()?.text ?? resumeLabel"
+            (click)="resume(target)"
+          >
+            <span class="btn-mark" aria-hidden="true">▶</span>
+            <span class="btn-label">{{ resumeLabel }}</span>
+          </button>
 
           @if (showHandoverSpeedWarn()) {
             <span class="handover-warn" data-testid="header-handover-speed-warn" role="status">
@@ -238,18 +249,17 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
           id="run-outcome"
           class="status-pill"
           role="status"
-          tabindex="-1"
+          tabindex="0"
           data-testid="outcome"
           [attr.data-tone]="outcome().tone"
+          [attr.title]="outcomeFullText()"
         >
-          @if (outcome().mark) {
-            <span class="pill-mark" aria-hidden="true">{{ outcome().mark }}</span>
-          }
-          <span
+          <span class="pill-mark" aria-hidden="true">{{ outcomeGlyph() }}</span><span
+            class="sr-only"
             >{{ outcome().before
             }}<span [attr.lang]="outcome().english ? 'en' : null">{{ outcome().text }}</span
             >{{ outcome().after }}</span
-          >
+          ><span class="status-tooltip" aria-hidden="true">{{ outcomeFullText() }}</span>
         </div>
       </div>
     </div>
@@ -324,16 +334,18 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
     .exec-btn:hover:not(:disabled):not([aria-disabled='true']),
     .transport-btn:hover:not(:disabled):not([aria-disabled='true']) {
-      background: var(--pw-surface-muted);
+      background-color: var(--pw-surface-muted);
     }
 
-    .exec-primary {
+    .exec-primary,
+    .freerun-toggle[aria-pressed='true'] {
       background: var(--pw-accent);
       border-color: var(--pw-accent);
       color: var(--pw-on-accent);
     }
 
-    .exec-primary:hover:not([aria-disabled='true']) {
+    .exec-primary:hover:not([aria-disabled='true']),
+    .transport-btn.freerun-toggle[aria-pressed='true']:hover:not(:disabled) {
       background: var(--pw-accent);
       filter: brightness(1.07);
     }
@@ -366,6 +378,21 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       outline-offset: -2px;
     }
 
+    .freerun-toggle {
+      white-space: nowrap;
+    }
+
+    .freerun-toggle[aria-pressed='true'] {
+      box-shadow:
+        0 0 10px var(--pw-accent-soft),
+        0 0 0 1px var(--pw-accent);
+    }
+
+    .transport-btn.freerun-toggle[aria-pressed='true']:disabled {
+      opacity: 0.95;
+      cursor: not-allowed;
+    }
+
     .btn-mark,
     .pill-mark {
       font-size: 0.7rem;
@@ -384,9 +411,10 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      border: 1px solid var(--pw-border);
+      border: 1px solid var(--pw-input-border);
       border-radius: 6px;
-      background: var(--pw-surface-2);
+      background: var(--pw-input-bg);
+      box-shadow: var(--pw-input-shadow);
       padding: 0 6px;
       min-block-size: 27px;
       box-sizing: border-box;
@@ -519,6 +547,16 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       font-size: 0.75rem;
       font-weight: 700;
       color: var(--pw-text);
+      text-align: end;
+    }
+
+    [data-testid='header-actual-speed'] .telemetry-value,
+    [data-testid='header-lag'] .telemetry-value {
+      min-inline-size: 5ch;
+    }
+
+    [data-testid='header-sim-time'] .telemetry-value {
+      min-inline-size: 7ch;
     }
 
     .telemetry-item[data-behind='true'] {
@@ -539,20 +577,50 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       --pill-bg: var(--pw-surface-2);
       --pill-fg: var(--pw-text-muted);
       --pill-bd: var(--pw-border);
+      position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      justify-content: center;
+      flex: none;
+      inline-size: 28px;
+      block-size: 27px;
       margin-inline-start: auto;
-      padding: 3px 10px;
+      padding: 0;
       border-radius: 999px;
       border: 1px solid var(--pill-bd);
       background: var(--pill-bg);
       color: var(--pill-fg);
-      font-size: 0.72rem;
+      font-size: 0.78rem;
       font-weight: 700;
+      line-height: 1;
+      cursor: default;
+    }
+
+    .status-tooltip {
+      display: none;
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-end: 0;
+      z-index: 50;
+      pointer-events: none;
+      background: var(--pw-surface-raised, var(--pw-surface));
+      color: var(--pw-text);
+      border: 1px solid var(--pw-border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      box-shadow: var(--pw-shadow-md);
+      font-size: 0.72rem;
+      font-weight: 600;
       line-height: 1.35;
-      max-inline-size: 100%;
-      overflow-wrap: anywhere;
+      white-space: normal;
+      inline-size: max-content;
+      max-inline-size: min(26rem, 80vw);
+      text-align: start;
+    }
+
+    .status-pill:hover .status-tooltip,
+    .status-pill:focus-visible .status-tooltip {
+      display: block;
     }
 
     .status-pill[data-tone='good'] {
@@ -610,12 +678,14 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 
     @media (forced-colors: active) {
       .exec-primary:not([aria-disabled='true']),
+      .freerun-toggle[aria-pressed='true'],
       .speed-btn[aria-pressed='true'] {
         background: Highlight;
         color: HighlightText;
       }
 
       .status-pill,
+      .status-tooltip,
       .exec-btn,
       .transport-btn,
       .handover-warn,
@@ -635,6 +705,10 @@ export class ControlBar {
 
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
+  protected readonly startLabel = $localize`開始`;
+  private readonly freeRunNoScenarioTitle = $localize`:@@headerFreeRunNoScenarioTitle:フリーラン（シナリオ未選択）`;
+  private readonly freeRunOverrideTitle = $localize`:@@headerFreeRunOverrideTitle:フリーラン上書き中 — クリックでシナリオに戻す`;
+  private readonly freeRunScenarioTitle = $localize`:@@headerFreeRunScenarioTitle:シナリオ選択中 — クリックでフリーランに切り替え`;
   protected readonly targetSpeedLabel = $localize`目標速度`;
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
@@ -642,6 +716,7 @@ export class ControlBar {
   protected readonly stepLabel = $localize`:@@headerStep:ステップ`;
   protected readonly stepMsLabel = $localize`:@@headerStepMsLabel:ステップ送りの量（ms）`;
   protected readonly stopLabel = $localize`:@@headerStop:停止`;
+  protected readonly stoppingLabel = $localize`止めています…`;
   protected readonly switchTo1xLabel = $localize`:@@headerHandoverSpeed1xAria:目標速度を 1x に変更`;
 
   private readonly speedRange = computed(() => {
@@ -665,19 +740,45 @@ export class ControlBar {
         ? { ...session.intent }
         : {};
     const draftSpeed = this.runCommands.draftSpeed?.();
-    const intent =
+    const rawIntent =
       draftSpeed !== undefined && baseIntent.speed === undefined
         ? { ...baseIntent, speed: draftSpeed }
         : baseIntent;
+    const freeRun = this.runCommands.freeRunOverride?.() ?? false;
+    const intent = freeRun ? withoutScenarioFields(rawIntent) : rawIntent;
+    const sessionDiffersOffRunPage =
+      freeRun &&
+      session !== null &&
+      !isRunActive(session) &&
+      this.runCommands.status().run !== 'starting' &&
+      session.scenario != null;
     return {
       file,
       intent,
+      hasSelectedScenario: Boolean(rawIntent.scenario),
       hasDraftOrServerFile: draft !== null || file !== null || !this.info,
       pageBlocked: draft?.pageBlocked ?? false,
       blockedReason: draft?.blockedReason ?? null,
-      otherSelection: draft?.otherSelection ?? false,
+      otherSelection: (draft?.otherSelection ?? false) || sessionDiffersOffRunPage,
       onRunPage: draft?.onRunPage ?? false,
     };
+  });
+
+  protected readonly hasSelectedScenario = computed(() => this.launchTarget().hasSelectedScenario);
+
+  protected readonly effectiveFreeRun = computed(() => {
+    const session = this.server.session();
+    if (isRunActive(session) && !session!.result) {
+      return !session!.intent?.scenario && !session!.scenario;
+    }
+    return (this.runCommands.freeRunOverride?.() ?? false) || !this.hasSelectedScenario();
+  });
+
+  protected readonly freeRunTitle = computed(() => {
+    if (!this.effectiveFreeRun()) return this.freeRunScenarioTitle;
+    return this.hasSelectedScenario() && (this.runCommands.freeRunOverride?.() ?? false)
+      ? this.freeRunOverrideTitle
+      : this.freeRunNoScenarioTitle;
   });
 
   protected readonly timeButtonsShown = computed(() => {
@@ -694,13 +795,17 @@ export class ControlBar {
     );
   });
 
+  protected readonly isRunActiveOrStarting = computed(
+    () => this.timeButtonsShown() || this.runCommands.starting(),
+  );
+
   private readonly stopRequestCount = computed(() =>
     stopRequestsOf(this.server.session(), this.runCommands.controls(), this.runCommands.starting()),
   );
 
   protected readonly stopInProgress = computed(
     () =>
-      (this.timeButtonsShown() || this.runCommands.starting()) &&
+      this.isRunActiveOrStarting() &&
       (this.stopRequestCount() >= 1 ||
         (this.runCommands.stopping?.() ?? null) !== null ||
         (this.runCommands.stopWhileStarting?.() ?? false)),
@@ -740,15 +845,6 @@ export class ControlBar {
     if (this.stopApplies()) return 'run-outcome';
     return this.launchTarget().onRunPage ? 'run-reason' : 'header-start-why';
   });
-
-  protected readonly startText = computed(() =>
-    this.server.session() && !this.launchTarget().otherSelection
-      ? $localize`もう一度実行`
-      : $localize`開始`,
-  );
-  protected readonly stopText = computed(() =>
-    this.stopInProgress() ? $localize`止めています…` : this.stopLabel,
-  );
 
   protected readonly pauseWhy = computed(() => this.timeWhy('pause'));
   protected readonly resumeWhy = computed(() => this.timeWhy('resume'));
@@ -813,6 +909,17 @@ export class ControlBar {
       otherSelection: this.launchTarget().otherSelection,
     }),
   );
+
+  protected readonly outcomeFullText = computed(() => {
+    const o = this.outcome();
+    return `${o.before ?? ''}${o.text}${o.after ?? ''}`;
+  });
+
+  protected readonly outcomeGlyph = computed(() => {
+    const { mark, tone } = this.outcome();
+    if (mark) return mark;
+    return tone === 'active' || tone === 'good' || tone === 'warn' || tone === 'bad' ? '●' : '○';
+  });
 
   private timeWhy(op: 'pause' | 'resume'): { text: string; english: boolean } | null {
     if (this.time.waiting?.()) return { text: WAITING_TEXT, english: false };

@@ -15,6 +15,7 @@
 #include "run_can_recorder.hpp"
 #include "run_connection.hpp"
 #include "run_control.hpp"
+#include "run_faults.hpp"
 #include "run_notes.hpp"
 #include "run_participants.hpp"
 #include "run_scenario.hpp"
@@ -135,10 +136,11 @@ void check_start_boundary(bool deadline)
     RunSamples samples({}, {});
     RunCanRecorder can_recorder;
     RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -2386,11 +2388,12 @@ TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_
             RunSamples samples({}, {});
             RunCanRecorder can_recorder;
             RunParticipants participants(ctx, output, outcome, plan.base);
+            RunFaultSimulator fault_sim(ctx, output);
             RunNotes notes(ctx, participants);
             RunScenario scenario(ctx, output, control, samples, can_recorder);
             RunRecorder recorder(ctx, control, samples, can_recorder);
-            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
-            RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
+            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+            RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
             vehicle_sil::unit::InProcessRegistry registry;
             SimulationControllerOptions options;
@@ -3159,11 +3162,12 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunSamples samples({"Member"}, TrafficPlan{});
         RunCanRecorder can_recorder;
         RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
-        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -3253,11 +3257,12 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunSamples samples({"Member"}, TrafficPlan{});
         RunCanRecorder can_recorder;
         RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, outcome);
-        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;

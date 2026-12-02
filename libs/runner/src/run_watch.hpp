@@ -6,6 +6,7 @@
 #pragma once
 
 #include "run_context.hpp"
+#include "run_faults.hpp"
 #include "run_notes.hpp"
 #include "run_output.hpp"
 #include "run_participants.hpp"
@@ -61,9 +62,9 @@ class RunWatch
 public:
     RunWatch(const RunContext& ctx, RunOutput& out, RunNotes& notes, RunSamples& samples, RunScenario& scenario,
              RunRecorder& recorder, RunCanRecorder& can_recorder, const RunStart& start, RunParticipants& participants,
-             RunOutcome& outcome) :
+             RunFaultSimulator& fault_sim, RunOutcome& outcome) :
       ctx_(ctx), out_(out), notes_(notes), samples_(samples), scenario_(scenario), recorder_(recorder),
-      can_recorder_(can_recorder), start_(start), participants_(participants), outcome_(outcome)
+      can_recorder_(can_recorder), start_(start), participants_(participants), fault_sim_(fault_sim), outcome_(outcome)
     {
     }
 
@@ -103,6 +104,7 @@ private:
     RunCanRecorder& can_recorder_;
     const RunStart& start_;
     RunParticipants& participants_;
+    RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's
     StandStill stand_still_;
 };

@@ -78,8 +78,8 @@ export class RunSession {
   }
 
   /** `file` の実行を `intent` で始める。 */
-  start(intent: Intent, file: string): void {
-    this.commands.start(intent, file);
+  start(intent: Intent, file: string, options?: { preserveScenario?: boolean }): void {
+    this.commands.start(intent, file, options);
   }
 
   /** 確認した停止先が変わっていないか調べる。 */
@@ -106,6 +106,19 @@ export class RunSession {
   /** Update or clear the Tier 2 idle target speed override. */
   setDraftSpeed(speed: DraftSpeed | undefined): void {
     this.commands.setDraftSpeed(speed);
+  }
+
+  /** Whether Tier 2 FreeRun override strips scenario fields on Start. */
+  readonly freeRunOverride = this.commands.freeRunOverride;
+
+  /** Enable or disable Tier 2 FreeRun launch override. */
+  setFreeRunOverride(enabled: boolean): void {
+    this.commands.setFreeRunOverride(enabled);
+  }
+
+  /** Toggle Tier 2 FreeRun launch override. */
+  toggleFreeRunOverride(): void {
+    this.commands.toggleFreeRunOverride();
   }
 
   /** Clear transient Run-page validation blocking on route unmount. */

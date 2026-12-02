@@ -325,6 +325,8 @@ struct Scenario
     std::vector<config::ParamValue> params{};
     ScenarioSamples samples = ScenarioSamples::EveryStep; ///< its "samples"
     std::optional<std::int64_t> end_ms{};                 ///< optional "end_ms": virtual end time in ms
+    /// Selective CAN communication fault rules declared in the scenario ("faults").
+    std::vector<config::CanFaultConfig> faults{};
     std::vector<ScenarioParticipant> participants{};
     std::vector<ScenarioVariable> variables{};
     /// The dithers the file declares (its "inputs"), in the order of the file: each is on its

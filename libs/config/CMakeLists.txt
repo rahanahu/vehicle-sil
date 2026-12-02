@@ -9,6 +9,7 @@ endif()
 
 add_library(vehicle_sil_config STATIC
   src/check_connect.cpp
+  src/check_faults.cpp
   src/check_networks.cpp
   src/check_report.cpp
   src/check_rules.cpp

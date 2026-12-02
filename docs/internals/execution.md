@@ -230,6 +230,8 @@ Writing false and then true in the same step counts as never having been disconn
 
 If the virtual bus has a timing model (`CanBusModel`), frames accepted before the disconnection and still waiting in the transmit queue reach the bus after the disconnection. This differs from disconnecting a controller on real hardware.
 
+While `ecu.connected == false` (or under `CanBusSimulator` TX suppression), `RawChannel` and `eth::Channel` emit only `TransmitEvent::Kind::Failed` at the end of the step and never `TransmitEvent::Kind::Completed` (`TxConfirmation`). Senders that release transmit mailboxes only on `TxConfirmation` or retry indefinitely can fill their transmit buffer; use an `rx`-only fault on the receiver in `CanBusSimulator` when verifying receiver timeout without stalling the sender.
+
 #### Ethernet
 
 `detail::GatedEthPort` forwards `transmit_capabilities()` and 2-arg `send(frame, token)`. The timing rules are the same as for CAN.
@@ -252,6 +254,8 @@ With `Announce`, the node's address and state stay as they are, and there is no 
 
 There is no option to restart address claiming from the beginning (including the wait), because there is no public function that restarts a node's claim.
 
+Note the layer difference: `on_reconnect` (`detail::announce_again()`) fires only on `ecu.connected` `false` → `true` inside `Ecu`. Selective CAN fault injection in `CanBusSimulator` (`faults`) operates on the simulated bus while `ecu.connected` stays `true`, so ending a bus fault window does not trigger `announce_again()`.
+
 #### LIN
 
 | Disconnected ECU | What happens |
@@ -261,6 +265,10 @@ There is no option to restart address claiming from the beginning (including the
 
 - Sleep and wakeup requests of a disconnected ECU do not reach the bus either.
 - If the master goes to sleep while disconnected, the SIL Kit controller stays operational and may not match the state of the `LinMaster` (wakeup after that has not been verified).
+
+#### Control Peer disconnection (`PeerDisconnected`)
+
+Disconnecting an ECU from a bus (`ecu.connected == false` or CAN `faults`) leaves its Control link connected. In contrast, when a Control Peer itself disconnects (`PeerInfo::connected` transitions `true` → `false`), `control::Hub` notifies its disconnect tap under `Hub::mutex_` (without re-entering `Hub`, preserving lock order `Hub::mutex_ -> RunSamples::mutex_`). `RunSamples` stamps the event with the controller's lock-free virtual time `now_()`, and `RunScenario::drain(before)` delivers disconnect events with `at < *before` synchronously at virtual-time step boundaries to `ScenarioEngine::peer_disconnected()`. `ScenarioEngine` interleaves disconnects with samples in virtual-time order and treats that participant's variables as unavailable (`PeerDisconnected`) until a newer sample with `t > t_disc` arrives; `Hub::latest_of()`, `GetSnapshot`, and `GetValues` likewise omit stale cached values while `PeerInfo::connected == false`.
 
 ### `describe()` output
 

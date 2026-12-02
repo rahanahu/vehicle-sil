@@ -249,9 +249,10 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
            ctx_.plan.allow_scenarios),
   can_recorder_(), notes_(ctx_, participants_),
   scenario_(ctx_, out_, control_, samples_, can_recorder_), recorder_(ctx_, control_, samples_, can_recorder_),
-  start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, participants_, outcome_),
-  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, outcome_),
-  participants_(ctx_, out_, outcome_, plan_.base)
+  start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, participants_, fault_sim_, outcome_),
+  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, fault_sim_, outcome_),
+  participants_(ctx_, out_, outcome_, plan_.base),
+  fault_sim_(ctx_, out_)
 {
 }
 
@@ -263,7 +264,7 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
         return nullptr;
     }
     ctx_.controls.set_phase(Phase::Starting);
-    if (!out_.open_logs(outcome_) || !open_timeline())
+    if (!out_.open_logs(outcome_) || !open_timeline() || !fault_sim_.prepare(outcome_))
     {
         return nullptr;
     }
@@ -398,6 +399,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 c.required_participants.push_back(p.name);
             }
         }
+        if (fault_sim_.active())
+        {
+            c.required_participants.emplace_back(kFaultSimulatorName);
+        }
         if (ctx_.plan.stop_at_ms)
         {
             c.stop_at = std::chrono::milliseconds(*ctx_.plan.stop_at_ms);
@@ -479,7 +484,9 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
     // take part in the coordinated start (it runs in real time), so it does not hold it up.
     if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
-        start_.wait_for_bridges(*connection->controller) && participants_.start_children(uri, RunParticipants::Which::Others))
+        start_.wait_for_bridges(*connection->controller) &&
+        fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
+        participants_.start_children(uri, RunParticipants::Which::Others))
     {
         ctx_.controls.set_phase(Phase::Waiting);
         if (start_.wait_for_start(*connection->controller, *connection->transport))
@@ -512,10 +519,13 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // participants end.
     publish_findings(false);
     ctx_.controls.set_phase(Phase::Stopping);
-    participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_);
+    participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_, &fault_sim_);
     participants_.end_manual(*connection->controller, ran || start_.before_start_failed(), interrupts_at_end_);
     // Their output is read to the end: the line connect-failed and connect-lost quote.
     participants_.note_last_lines();
+    // Read --fault-report JSON (or build fallback telemetry), emit Events v4 "fault" events while
+    // the run window is open, and remove the per-run temporary fault simulator directory.
+    fault_sim_.collect_report(outcome_, ran);
     // The agents have said their last word and waited for this side's answer (their processes
     // have ended); what is still open in the hub (of a process that was killed, or whose last
     // word did not arrive within its wait) is settled here. No sample is taken any more: the

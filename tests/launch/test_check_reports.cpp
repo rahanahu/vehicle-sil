@@ -2308,3 +2308,225 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     CHECK(healthyOk.passed());
     CHECK(healthyOk.scenario && healthyOk.scenario->case_name == "idle");
 }
+
+TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_with_strict_and_tool)
+{
+    const std::filesystem::path dir =
+        std::filesystem::path(VEHICLE_SIL_LAUNCH_SCRATCH) / "check_reports" / "can_faults";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "tools");
+    std::filesystem::create_directories(dir / "empty_tools");
+    const vehicle_sil::config::test::InDirectory there(dir);
+
+    const auto make_exe = [](const std::filesystem::path& p) {
+        std::ofstream(p, std::ios::binary) << "#!/bin/sh\n";
+        std::filesystem::permissions(p, std::filesystem::perms::owner_all);
+    };
+#ifdef _WIN32
+    const std::filesystem::path tool_exe = dir / "tools" / "vehicle_sil_can_bus_simulator.exe";
+    const std::filesystem::path ecu_exe = dir / "dummy_ecu.exe";
+#else
+    const std::filesystem::path tool_exe = dir / "tools" / "vehicle_sil_can_bus_simulator";
+    const std::filesystem::path ecu_exe = dir / "dummy_ecu";
+#endif
+    make_exe(tool_exe);
+    make_exe(ecu_exe);
+
+    // Save descriptions for Engine (10 ms, J1939_CAN) and Dashboard (10 ms, J1939_CAN).
+    const std::optional<ExecutableStamp> stamp = executable_stamp(ecu_exe);
+    CHECK(stamp.has_value());
+    if (!stamp)
+    {
+        return;
+    }
+    const std::string ecu_cmd = ecu_exe.filename().string();
+    EcuDescription eng_desc{"Engine", 10ms, {on_j1939("J1939_CAN", {node(0x00, kEngineName)})}, {variable("v")}};
+    eng_desc.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion),
+                                    static_cast<int>(control::wire::kRevision)};
+    EcuDescription dash_desc{"Dashboard", 10ms, {on_j1939("J1939_CAN", {node(0x28)})}, {variable("v")}};
+    dash_desc.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion),
+                                     static_cast<int>(control::wire::kRevision)};
+    std::vector<SavedDescription> saved(2);
+    saved[0] = SavedDescription{"Engine", {ecu_cmd}, *stamp, to_json(eng_desc)};
+    saved[1] = SavedDescription{"Dashboard", {ecu_cmd}, *stamp, to_json(dash_desc)};
+    CHECK(write_saved_descriptions(dir / "descriptions.json", saved).empty());
+
+    const auto write_file = [&](const std::string& name, const std::string& content) {
+        std::ofstream(dir / name, std::ios::binary) << content;
+    };
+    const auto has_finding = [](const Checked& rep, Severity sev, std::string_view code) {
+        return std::any_of(rep.findings.begin(), rep.findings.end(),
+                           [&](const Finding& f) { return f.severity == sev && f.code == code; });
+    };
+
+    const std::string sim_head =
+        "vehicle_sil_simulation: 2\n"
+        "networks:\n"
+        "  - name: J1939_CAN\n"
+        "    kind: can\n"
+        "  - name: Body_LIN\n"
+        "    kind: lin\n"
+        "participants:\n"
+        "  - name: Engine\n"
+        "    command: [" + ecu_cmd + "]\n"
+        "  - name: Dashboard\n"
+        "    command: [" + ecu_cmd + "]\n";
+
+    // 1. Clean faults across config + scenario + request file pass (also with --strict).
+    write_file("sim_ok.yaml",
+               sim_head +
+                   "faults:\n"
+                   "  - { network: J1939_CAN, participant: Engine, controller: J1939_CAN, direction: tx, from_ms: 0, until_ms: 100 }\n");
+    write_file("scen_ok.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "faults:\n"
+               "  - { network: J1939_CAN, participant: Dashboard, direction: rx, from_ms: 100, until_ms: 200 }\n"
+               "steps:\n"
+               "  - set: { Engine.v: 1 }\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_ok.yaml";
+        req.host.descriptions = "descriptions.json";
+        req.intent.scenario = "scen_ok.yaml";
+        req.intent.strict = true;
+        const RequestFile rf = *read_request_file(
+            R"({"vehicle_sil_run_request": 1, "faults": [{"network": "J1939_CAN", "participant": "Engine", "direction": "both", "from_ms": 200, "until_ms": 300}]})",
+            "req.json").file;
+        const Checked rep = check_file(with_request_file(req, rf));
+        CHECK_EQ(rep.errors(), std::size_t{0});
+        // Unused LIN network warning is unrelated; no fault-* findings at all.
+        CHECK(std::none_of(rep.findings.begin(), rep.findings.end(),
+                           [](const Finding& f) { return f.code.rfind("fault-", 0) == 0; }));
+        CHECK(rep.scenario && rep.scenario->scenario && rep.scenario->scenario->faults.size() == 1);
+        CHECK(rep.run_timing && rep.run_timing->time_step_ms == 10 &&
+              rep.run_timing->ecu_step_ns == std::optional<std::int64_t>{10'000'000});
+    }
+
+    // 2. Scenario fault error (inverted interval) & non-CAN network error fail check and attribute file.
+    write_file("scen_bad.yaml",
+               "vehicle_sil_scenario: 1\n"
+               "faults:\n"
+               "  - { network: J1939_CAN, participant: Engine, direction: tx, from_ms: 200, until_ms: 100 }\n"
+               "  - { network: Body_LIN, participant: Engine, direction: rx, from_ms: 0, until_ms: 100 }\n"
+               "steps:\n"
+               "  - set: { Engine.v: 1 }\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_ok.yaml";
+        req.host.descriptions = "descriptions.json";
+        req.intent.scenario = "scen_bad.yaml";
+        const Checked rep = check_file(req);
+        CHECK(!rep.passed());
+        CHECK_EQ(check_exit_code(rep), 1);
+        CHECK(has_finding(rep, Severity::Error, "fault-interval"));
+        CHECK(has_finding(rep, Severity::Error, "fault-network-kind"));
+        const auto inv = std::find_if(rep.findings.begin(), rep.findings.end(),
+                                      [](const Finding& f) { return f.code == "fault-interval"; });
+        CHECK(inv != rep.findings.end() && inv->file == "scen_bad.yaml");
+    }
+
+    // 3. Warnings (misaligned step, short duration, wrong controller, unknown participant) pass without --strict and fail with --strict.
+    write_file("sim_warn.yaml",
+               "vehicle_sil_simulation: 2\n"
+               "networks:\n"
+               "  - { name: J1939_CAN, kind: can }\n"
+               "participants:\n"
+               "  - { name: Engine, command: [" + ecu_cmd + "] }\n"
+               "  - { name: Dashboard, command: [" + ecu_cmd + "] }\n"
+               "faults:\n"
+               "  - { network: J1939_CAN, participant: Engine, controller: BadCtrl, direction: tx, from_ms: 5, until_ms: 10 }\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_warn.yaml";
+        req.host.descriptions = "descriptions.json";
+        const Checked relaxed = check_file(req);
+        CHECK(relaxed.passed());
+        CHECK_EQ(check_exit_code(relaxed), 0);
+        CHECK(has_finding(relaxed, Severity::Warning, "fault-controller"));
+        CHECK(has_finding(relaxed, Severity::Warning, "fault-duration-short"));
+        CHECK(has_finding(relaxed, Severity::Warning, "fault-step-alignment"));
+
+        req.intent.strict = true;
+        const Checked strict = check_file(req);
+        CHECK(!strict.passed());
+        CHECK_EQ(check_exit_code(strict), 1);
+    }
+
+    // 4. Live tool check (without --descriptions): found in tool_directory passes; missing fails with fault-tool-missing;
+    //    empty tool_directory skips tool check for unit-test compatibility.
+    write_file("sim_tool.yaml",
+               "vehicle_sil_simulation: 2\n"
+               "networks:\n"
+               "  - { name: J1939_CAN, kind: can }\n"
+               "participants:\n"
+               "  - { name: Tool, command: [" + ecu_cmd + "], describe: false }\n"
+               "faults:\n"
+               "  - { network: J1939_CAN, participant: Tool, direction: both, from_ms: 0, until_ms: 10 }\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_tool.yaml";
+        req.host.tool_directory = dir / "tools";
+        const Checked ok = check_file(req);
+        CHECK(ok.passed());
+        CHECK(!has_finding(ok, Severity::Error, "fault-tool-missing"));
+
+        req.host.tool_directory = dir / "empty_tools";
+        const Checked missing = check_file(req);
+        CHECK(!missing.passed());
+        CHECK(has_finding(missing, Severity::Error, "fault-tool-missing"));
+
+        // Empty tool_directory preserves existing unit-test behavior (no fault-tool-missing).
+        req.host.tool_directory.clear();
+        const Checked no_dir = check_file(req);
+        CHECK(no_dir.passed());
+        CHECK(!has_finding(no_dir, Severity::Error, "fault-tool-missing"));
+
+        // --descriptions skips tool check even when tool_directory points to empty_tools.
+        req.host.tool_directory = dir / "empty_tools";
+        req.host.descriptions = "descriptions.json";
+        const Checked with_saved = check_file(req);
+        CHECK(!has_finding(with_saved, Severity::Error, "fault-tool-missing"));
+    }
+
+    // 5. Delimiter collisions (':' in network/participant/controller, '/' in participant/controller) fail check
+    //    across simulation.yaml, scenario.yaml, and run-request (both full check and --file-only).
+    write_file("sim_delim.yaml",
+               "vehicle_sil_simulation: 2\n"
+               "networks:\n"
+               "  - { name: \"CAN:1\", kind: can }\n"
+               "  - { name: J1939_CAN, kind: can }\n"
+               "participants:\n"
+               "  - { name: \"Engine/Main\", command: [" + ecu_cmd + "], describe: false }\n"
+               "faults:\n"
+               "  - { network: \"CAN:1\", participant: \"Engine/Main\", direction: tx, from_ms: 0, until_ms: 100 }\n");
+    {
+        RunRequest req;
+        req.host.config = "sim_delim.yaml";
+        const Checked full = check_file(req);
+        CHECK(!full.passed());
+        CHECK_EQ(check_exit_code(full), 1);
+        CHECK(has_finding(full, Severity::Error, "fault-delimiter"));
+
+        CheckOptions file_only;
+        file_only.file_only = true;
+        const Checked quick = check_file(req, file_only);
+        CHECK(!quick.passed());
+        CHECK_EQ(check_exit_code(quick), 1);
+        CHECK(has_finding(quick, Severity::Error, "fault-delimiter"));
+    }
+    {
+        RunRequest req;
+        req.host.config = "sim_ok.yaml";
+        req.host.descriptions = "descriptions.json";
+        const RequestFile rf = *read_request_file(
+            R"({"vehicle_sil_run_request": 1, "faults": [{"network": "J1939_CAN", "participant": "Engine", "controller": "CAN/0", "direction": "tx", "from_ms": 0, "until_ms": 100}]})",
+            "delim_req.json").file;
+        const Checked rep = check_file(with_request_file(req, rf));
+        CHECK(!rep.passed());
+        CHECK_EQ(check_exit_code(rep), 1);
+        const auto delim = std::find_if(rep.findings.begin(), rep.findings.end(), [](const Finding& f) {
+            return f.severity == Severity::Error && f.code == "fault-delimiter";
+        });
+        CHECK(delim != rep.findings.end() && delim->file == "delim_req.json");
+    }
+}

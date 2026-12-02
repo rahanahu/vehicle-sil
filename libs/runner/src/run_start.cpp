@@ -177,9 +177,10 @@ void wait_for_pause_at_start(SimulationController& controller)
 } // namespace
 
 RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-                   RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants, RunOutcome& outcome) :
+                   RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
+                   RunFaultSimulator& fault_sim, RunOutcome& outcome) :
   ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), participants_(participants),
-  outcome_(outcome), window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
+  fault_sim_(fault_sim), outcome_(outcome), window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
 {
 }
 
@@ -273,6 +274,10 @@ bool StrangerWait::look(const std::string& name, State state, std::chrono::stead
 void RunStart::tell_strangers(SimulationController& controller)
 {
     std::vector<std::string> ours{std::string(config::kControllerName)};
+    if (fault_sim_.active())
+    {
+        ours.emplace_back(kFaultSimulatorName);
+    }
     std::vector<std::string> waited;
     for (const auto& p : ctx_.config.participants)
     {
@@ -498,6 +503,16 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
             return false;
         }
+        if (fault_sim_.active())
+        {
+            if (const auto fault_exit = fault_sim_.poll_exited(); fault_exit && !late)
+            {
+                outcome_.end.failed_participant = std::string(kFaultSimulatorName);
+                outcome_.end.failure_reason = "its process " + exit_text(*fault_exit);
+                notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+                return false;
+            }
+        }
         if (missing.empty())
         {
             break;
@@ -531,6 +546,12 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                     run.missing_at_start = true;
                     names += (names.empty() ? "" : ", ") + run.name;
                 }
+            }
+            if (fault_sim_.active() &&
+                std::find(missing.begin(), missing.end(), std::string(kFaultSimulatorName)) != missing.end())
+            {
+                outcome_.fault_simulator_missing = true;
+                names += (names.empty() ? "" : ", ") + std::string(kFaultSimulatorName);
             }
             out_.say("the simulation did not start: not joined within " + std::to_string(ctx_.plan.start_timeout_ms) +
                 " ms: " + names);
@@ -588,6 +609,16 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             outcome_.end.failed_participant = outcome_.participants[static_cast<std::size_t>(gone)].name;
             notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
             return false;
+        }
+        if (fault_sim_.active())
+        {
+            if (const auto fault_exit = fault_sim_.poll_exited())
+            {
+                outcome_.end.failed_participant = std::string(kFaultSimulatorName);
+                outcome_.end.failure_reason = "its process " + exit_text(*fault_exit);
+                notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+                return false;
+            }
         }
         outcome_.start.error = one_line(e.what());
         out_.say("the simulation did not start: " + outcome_.start.error);

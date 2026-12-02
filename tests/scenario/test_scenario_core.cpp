@@ -73,7 +73,7 @@ TEST_CASE(scenario_file_errors_say_the_line_what_is_wrong_and_how_to_fix_it)
                "E 1 format-version: vehicle_sil_scenario is 2, but this vehicle_sil_launch reads format 1 only: use the "
                "vehicle-sil that the file was written for\n");
     check_text(errors("steps:\n  - set: { Body.level: 1 }\nstep: 1\n"),
-               "E 3 unknown-key: unknown key 'step': did you mean 'steps'? (the keys here: vehicle_sil_scenario, name, samples, only, params, cases, inputs, end_ms, steps)\n"
+               "E 3 unknown-key: unknown key 'step': did you mean 'steps'? (the keys here: vehicle_sil_scenario, name, samples, only, params, cases, inputs, end_ms, faults, steps)\n"
                "E 0 missing-key: the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: 1\n");
     check_text(errors(kHead + "  - sets: { Body.level: 1 }\n"),
                "E 3 unknown-key: unknown key 'sets': did you mean 'set'? (the keys here: name, at_ms, after_ms, set, ramp, wave, dither, "
@@ -1171,6 +1171,40 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         CHECK(!r.findings.empty());
         check_text(r.findings[0].code, "scenario-not-writable");
         CHECK(r.findings[0].message.find("parameter") != std::string::npos);
+    }
+
+    // 1b. ScenarioContext::dynamic rejects top-level faults (both non-empty and empty lists),
+    //     while static scenarios continue to read faults normally.
+    {
+        const std::string with_fault =
+            "vehicle_sil_scenario: 1\n"
+            "faults:\n"
+            "  - { network: J1939_CAN, participant: Body, direction: tx, from_ms: 0, until_ms: 100 }\n"
+            "steps:\n"
+            "  - set: { Body.level: 10 }\n";
+        ScenarioContext dyn_ctx;
+        dyn_ctx.dynamic = true;
+        const ScenarioRead r_dyn = read_scenario(with_fault, catalog(), dyn_ctx);
+        CHECK(!r_dyn.scenario.has_value());
+        CHECK(std::any_of(r_dyn.findings.begin(), r_dyn.findings.end(), [](const config::Finding& f) {
+            return f.severity == config::Severity::Error && f.code == "scenario-faults-dynamic" && f.line == 2;
+        }));
+
+        const std::string empty_faults =
+            "vehicle_sil_scenario: 1\n"
+            "faults: []\n"
+            "steps:\n"
+            "  - set: { Body.level: 10 }\n";
+        const ScenarioRead r_empty = read_scenario(empty_faults, catalog(), dyn_ctx);
+        CHECK(!r_empty.scenario.has_value());
+        CHECK(std::any_of(r_empty.findings.begin(), r_empty.findings.end(), [](const config::Finding& f) {
+            return f.severity == config::Severity::Error && f.code == "scenario-faults-dynamic" && f.line == 2;
+        }));
+
+        ScenarioContext static_ctx;
+        const ScenarioRead r_static = read_scenario(with_fault, catalog(), static_ctx);
+        CHECK(r_static.scenario.has_value());
+        CHECK_EQ(r_static.scenario->faults.size(), std::size_t{1});
     }
 
     // 2. Dynamic anchor T_base = P + tick shifts at_ms, end_ms, and start_at; ramp without from:

@@ -45,6 +45,7 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `can_batch` | Live CAN frames (`record_can`) were captured | `networks`, `frames`, optional `seqs` |
 | `can_dropped` | CAN frames were dropped in the capture ring, rejected as untimed, or skipped because the reader is slow | `count`, `queue`, `stream`, `untimed` |
 | `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
+| `fault` | A run with selective CAN fault rules records per-rule telemetry (inside the active run window, before `result`) | `index`, `placement`, `network`, `participant`, `controller` (when set), `direction`, `requested_start_ms`, `requested_end_ms`, `effective_start_ms`, `effective_end_ms`, `end_reason`, `drop_counts`, `matched_controllers` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
 | `scenario_start` | A dynamic `run_scenario` command starts a scenario | `id`, `scenario_id`, `file`, `name`, `case` (when set), `steps`, `end_ms`, `params` (when set) |
 | `scenario_step` | A step of the `--scenario` or active dynamic scenario starts or is decided | `scenario_id` (dynamic scenarios only), plus the same keys as one entry of `scenario.steps[]` in the result (without `failure`) |
@@ -127,6 +128,22 @@ The phases advance in this order and never go back. A phase can be skipped: if t
 | `can_dropped` | `queue` | Object of frames overwritten in the launcher's fixed capture ring per network |
 | `can_dropped` | `stream` | Object of frames dropped from `can_batch` events because the reader is slow, per network |
 | `can_dropped` | `untimed` | Object of frames rejected because SIL Kit delivered `timestamp < 0`, per network |
+
+`fault` (emitted inside the active run window, before `result`, once per rule in deterministic `index` order when the run declared selective CAN fault rules):
+
+| Key | Value |
+|---|---|
+| `index` | 0-based rule index in the run's merged fault list |
+| `placement` | Where the fault was applied (`"can_bus_simulator"`) |
+| `network`, `participant`, `controller` | Target CAN network, participant, and optional controller (`controller` is omitted when unset) |
+| `direction` | `"tx"`, `"rx"`, or `"both"` |
+| `requested_start_ms`, `requested_end_ms` | Requested half-open fault window in virtual ms (`requested_end_ms` is nullable) |
+| `effective_start_ms`, `effective_end_ms` | Virtual-time step boundaries (ms) where the fault actually applied (`null` if never active or unmatched) |
+| `end_reason` | `"scheduled_end"`, `"cleared"`, `"run_ended"`, or `"aborted"` |
+| `drop_counts` | `{ "tx_canceled": <int>, "rx_suppressed": <int> }` |
+| `matched_controllers` | Number of SIL Kit CAN controllers matched (`0` when unmatched) |
+
+For field semantics and Tap placement asymmetry, see [Selective CAN faults (`faults[]`)](timeline.md#selective-can-faults-faults).
 
 The keys of `finding` are `severity`, `code`, `file`, `line`, `participant`, `network`, `message` and `detail`.
 
@@ -385,6 +402,7 @@ The first line is `hello` and the last line is `result`. Nothing is written afte
 | `participant` of a bridge of `--connect` (`bridge.<network>`) | Its `started` and `joined` come before the `started` of any participant of the file (see "Connecting a bus outside" in [simulation-connect.md](simulation-connect.md)) |
 | `log` of a participant | After that participant's `started` |
 | `outside` | After the `started` of that network's bridge, and before `result` (see [Counts of a connected network (`outside`)](#counts-of-a-connected-network-outside)) |
+| `fault` | Inside the active run window, before `result`, in rule `index` order (only when the run declared selective CAN fault rules) |
 | `participant` with `joined` | Only for participants that join through the SIL Kit lifecycle |
 | `control_link` | After `joined` of all required participants and before `phase` `running`, in configuration file order |
 | `can_status` | With `"recording"` or `"no_can_networks"` before `phase` `running`; with `"ended"` when live recording ends, before `phase` `stopping` |
@@ -764,6 +782,7 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "record-can",
     "dynamic-scenarios",
     "can-live",
+    "faults",
     "can-ring-log"
   ]
 }
@@ -846,6 +865,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `record-can` | `--record-can` on `check` and `run`, `"record_can"` in request files and `serve` inline `intent`, and bounded virtual-timestamped CAN frames (`can_frames[]` and `limits.can_*`) via passive SIL Kit CAN observers in `--timeline` |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` commands during free-run, `scenario_start` / `scenario_result` events, `scenario_step.scenario_id`, and `result.scenarios[]` |
 | `can-live` | Live CAN events (`can_status`, `can_batch`, `can_dropped`) in `serve` and `serve --once` when `record_can` is `true`, decoupled from `--timeline` |
+| `faults` | Selective CAN communication fault rules (`faults` in `simulation.yaml`, scenarios, and run requests), per-run `vehicle_sil_can_bus_simulator` management, `--timeline` `faults[]`, and Events v4 `"fault"` events |
 | `can-ring-log` | `--can-max-bytes` on `check` and `run`, `"can_max_bytes"` (`65536..4294967296`, default `67108864`) in request files and `serve` inline `intent`, byte-budgeted C++ CAN ring buffer, `.canlog` v1 sidecar files alongside `--timeline`, and Control Server CAN query RPCs |
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
@@ -887,6 +907,7 @@ Each name indicates that the following are present:
 | `record-can` | `--record-can`, `"record_can"` in request files and `serve` `intent`, `--timeline` without `--scenario` when `record_can` is true, and optional `can_frames[]`, `limits.can_frames_per_network`, `limits.can_frames_total` and `limits.can_dropped[]` in `--timeline` |
 | `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`, stdin `run_scenario` (`scenario`, `yaml`, `case`, `params`, `cli_params`, `files_beside`), events `scenario_start` and `scenario_result`, `scenario_step.scenario_id`, `result.scenarios[]`, and reason codes `scenarios-not-allowed`, `scenario-busy`, and `scenario-check-failed` |
 | `can-live` | The events `can_status`, `can_batch`, and `can_dropped` in `serve [--once]` when `record_can` is `true` (with or without `timeline`), bounded `can_batch` stream drop coalescing, and uninterrupted live CAN streaming across `after_scenario: "pause"` handover |
+| `faults` | Top-level `faults` in `simulation.yaml`, scenarios, and request files / `serve` `intent`, check findings `fault-*`, optional `faults[]` in `--timeline`, and the `"fault"` event emitted inside the active run window before `result` |
 | `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"` (`65536..4294967296`, default `67108864`), `--record-can` on `run --control` without `--timeline`, sibling `.canlog` v1 files and top-level `can_log` metadata in `--timeline`, additive `can_status.max_bytes` and `can_batch.seqs`, and Control Server `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` RPCs |
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).

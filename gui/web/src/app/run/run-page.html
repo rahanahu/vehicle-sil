@@ -126,591 +126,718 @@
     }
   </p>
 
-  @if (session(); as session) {
-    @if (session.scenario; as scenario) {
-      @if (session.timelineUrl; as url) {
-        @let status = run.status();
-        <mat-card appearance="outlined" class="wide-scenario-card" data-testid="scenario-card">
-          <mat-card-header>
-            <mat-card-title><h2 id="run-scenario" tabindex="-1" i18n>シナリオ</h2></mat-card-title>
+  <div
+    class="subtabs"
+    role="tablist"
+    data-testid="run-subtabs"
+    data-scroll-x
+    [attr.aria-label]="subtabsLabel"
+  >
+    <button
+      #subtabBtn
+      type="button"
+      role="tab"
+      id="run-tab-overview"
+      class="subtab"
+      data-testid="run-subtab-overview"
+      [attr.aria-selected]="activeTab() === 'overview'"
+      [attr.tabindex]="activeTab() === 'overview' ? 0 : -1"
+      (click)="selectTab('overview')"
+      (keydown)="onTabKeydown($event, 0)"
+    >
+      <span i18n>実行・シナリオ</span>
+    </button>
+    <button
+      #subtabBtn
+      type="button"
+      role="tab"
+      id="run-tab-logs"
+      class="subtab"
+      data-testid="run-subtab-logs"
+      [attr.aria-selected]="activeTab() === 'logs'"
+      [attr.tabindex]="activeTab() === 'logs' ? 0 : -1"
+      (click)="selectTab('logs')"
+      (keydown)="onTabKeydown($event, 1)"
+    >
+      <span i18n>ログ</span>
+      @if (logsAlertCount(); as alertCount) {
+        <span class="subtab-badge" [attr.data-tone]="'error'" data-testid="run-subtab-logs-badge">
+          <span aria-hidden="true">⚠</span>
+          <span>{{ alertCount }}</span>
+          <span class="visually-hidden" i18n>件の標準エラー・知らせ</span>
+        </span>
+      }
+    </button>
+    <button
+      #subtabBtn
+      type="button"
+      role="tab"
+      id="run-tab-diagnostics"
+      class="subtab"
+      data-testid="run-subtab-diagnostics"
+      [attr.aria-selected]="activeTab() === 'diagnostics'"
+      [attr.tabindex]="activeTab() === 'diagnostics' ? 0 : -1"
+      (click)="selectTab('diagnostics')"
+      (keydown)="onTabKeydown($event, 2)"
+    >
+      <span i18n>チェック・状態</span>
+      @if (diagnosticsBadge(); as badge) {
+        <span
+          class="subtab-badge"
+          [attr.data-tone]="badge.tone"
+          data-testid="run-subtab-diagnostics-badge"
+        >
+          <span aria-hidden="true">{{ badge.tone === 'error' ? '✕' : '⚠' }}</span>
+          <span>{{ badge.count }}</span>
+          <span class="visually-hidden" i18n>件の注意・誤り</span>
+        </span>
+      }
+    </button>
+  </div>
+
+  <section
+    role="tabpanel"
+    aria-labelledby="run-tab-overview"
+    data-testid="run-tabpanel-overview"
+    [hidden]="activeTab() !== 'overview'"
+  >
+    @if (session(); as session) {
+      @let status = run.status();
+      @if (session.scenario; as scenario) {
+        @if (session.timelineUrl; as url) {
+          <mat-card appearance="outlined" class="wide-scenario-card" data-testid="scenario-card">
+            <mat-card-header>
+              <mat-card-title
+                ><h2 id="run-scenario" tabindex="-1" i18n>シナリオ</h2></mat-card-title
+              >
+            </mat-card-header>
+            <mat-card-content>
+              @if (otherSelection()) {
+                <p class="stale-banner" role="status" data-testid="stale-scenario-result">
+                  <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
+                  <code lang="en">{{ sessionTargetText() }}</code>
+                </p>
+              }
+              <app-scenario-panel
+                [scenario]="scenario"
+                [variant]="sessionVariant()"
+                [timelineUrl]="url"
+                [initialCursor]="initialTimelineCursor()"
+                [running]="runActive(session) && !session.result"
+                [paused]="status.run === 'paused'"
+                [crashed]="status.run === 'crashed'"
+                [rerunAllowed]="!running() ? rerunAllowed() : null"
+                [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
+                (rerun)="rerunSession()"
+                (rerunWithTail)="rerunSessionWithTail($event)"
+              />
+            </mat-card-content>
+          </mat-card>
+        }
+      } @else if (session.timelineUrl; as url) {
+        <mat-card
+          appearance="outlined"
+          class="wide-scenario-card"
+          data-testid="manual-timeline-card"
+        >
+          <mat-card-header class="manual-timeline-header">
+            <mat-card-title>
+              <h2 id="run-timeline" tabindex="-1" i18n>時間の軸</h2>
+            </mat-card-title>
+            <a
+              class="timeline-link"
+              [href]="manualTimelineHref(url)"
+              target="_blank"
+              rel="opener"
+              data-testid="manual-timeline-link"
+              i18n-title
+              title="記録した信号を時間の軸の図で見る（新しいタブ）"
+              i18n
+              >時間の軸</a
+            >
           </mat-card-header>
           <mat-card-content>
-            @if (otherSelection()) {
-              <p class="stale-banner" role="status" data-testid="stale-scenario-result">
-                <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
-                <code lang="en">{{ sessionTargetText() }}</code>
-              </p>
-            }
-            <app-scenario-panel
-              [scenario]="scenario"
-              [variant]="sessionVariant()"
+            <app-timeline-view
               [timelineUrl]="url"
+              [autoExpand]="true"
               [initialCursor]="initialTimelineCursor()"
-              [running]="runActive(session) && !session.result"
-              [paused]="status.run === 'paused'"
-              [crashed]="status.run === 'crashed'"
-              [rerunAllowed]="!running() ? rerunAllowed() : null"
-              [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
-              (rerun)="rerunSession()"
-              (rerunWithTail)="rerunSessionWithTail($event)"
             />
           </mat-card-content>
         </mat-card>
       }
-    } @else if (session.timelineUrl; as url) {
-      <mat-card appearance="outlined" class="wide-scenario-card" data-testid="manual-timeline-card">
-        <mat-card-header class="manual-timeline-header">
-          <mat-card-title><h2 id="run-timeline" tabindex="-1" i18n>時間の軸</h2></mat-card-title>
-          <a
-            class="timeline-link"
-            [href]="manualTimelineHref(url)"
-            target="_blank"
-            rel="opener"
-            data-testid="manual-timeline-link"
-            i18n-title
-            title="記録した信号を時間の軸の図で見る（新しいタブ）"
-            i18n
-            >時間の軸</a
-          >
-        </mat-card-header>
-        <mat-card-content>
-          <app-timeline-view
-            [timelineUrl]="url"
-            [autoExpand]="true"
-            [initialCursor]="initialTimelineCursor()"
-          />
-        </mat-card-content>
-      </mat-card>
     }
-  }
 
-  <!--
-    1 列のときは、実行した後は「結果、状態、ログ」を「構成ファイルと照合」より先に並べる（CSS の order）。
-    別のファイルを選んだら、選ぶ、照合を先に戻す。
-  -->
-  <div class="columns" [class.after-run]="session() !== null && !otherSelection()">
-    <div class="column setup">
-      <mat-card appearance="outlined" data-testid="config-card">
-        <mat-card-header class="config-card-header">
-          <mat-card-title><h2 i18n>構成ファイル</h2></mat-card-title>
-          @if (!running()) {
-            <button
-              matButton
-              type="button"
-              class="refresh-lists-btn"
-              data-testid="refresh-lists"
-              [disabled]="configs.isLoading() || scenarios.isLoading()"
-              (click)="refreshLists()"
-              i18n
+    <!--
+      1 列のときは、実行した後は結果・シナリオを先に並べる（CSS の order）。
+      別のファイルを選んだら、構成ファイルを先に戻す。
+    -->
+    <div class="columns" [class.after-run]="session() !== null && !otherSelection()">
+      <div class="column setup">
+        <mat-card appearance="outlined" data-testid="config-card">
+          <mat-card-header class="config-card-header">
+            <mat-card-title
+              ><h2 id="run-config" tabindex="-1" i18n>構成ファイル</h2></mat-card-title
             >
-              一覧を更新
-            </button>
-          }
-        </mat-card-header>
-        <mat-card-content>
-          @if (running()) {
-            <p class="file" data-testid="session-file">{{ session()?.file }}</p>
-          } @else if (configs.hasValue()) {
-            <mat-form-field class="picker" subscriptSizing="dynamic">
-              <mat-label i18n>構成ファイル</mat-label>
-              <mat-select
-                [value]="selected()"
-                (valueChange)="selectFile($event)"
-                data-testid="config-select"
-              >
-                @for (path of configOptions(); track path) {
-                  <mat-option [value]="path">{{ path }}</mat-option>
-                }
-              </mat-select>
-            </mat-form-field>
-            @if (simulationConfigs().length === 0) {
-              @if (configs.value().files.length === 0) {
-                <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
-              } @else {
-                <p class="hint" data-testid="no-simulation-configs" i18n>
-                  シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
-                  .yml）が見つかりません。
-                </p>
-              }
-            }
-            @if (configs.value().truncated) {
-              <p class="hint" data-testid="configs-truncated" i18n>
-                上限（最大 1000 件・50,000 エントリ・深さ 6
-                階層）に達したため、一覧を途中で打ち切りました。--root &lt;dir&gt;
-                でディレクトリを絞り込んでください。
-              </p>
-            }
-          } @else if (configs.error()) {
-            <p class="error" role="alert" i18n>構成ファイルの一覧を取得できませんでした。</p>
-          } @else {
-            <p class="hint" i18n>一覧を取得しています。</p>
-          }
-          @if (root(); as root) {
-            <p class="hint root">
-              <ng-container i18n>選べる範囲:</ng-container>
-              <code [title]="root.full" data-testid="root">{{ root.short }}</code>
+            @if (!running()) {
               <button
                 matButton
                 type="button"
-                class="copy"
-                (click)="copyRoot(root.full)"
-                [attr.aria-label]="copyLabel"
+                class="refresh-lists-btn"
+                data-testid="refresh-lists"
+                [disabled]="configs.isLoading() || scenarios.isLoading()"
+                (click)="refreshLists()"
+                i18n
               >
-                @if (copied()) {
-                  <ng-container i18n>コピーしました</ng-container>
-                } @else {
-                  <ng-container i18n>コピー</ng-container>
-                }
+                一覧を更新
               </button>
-            </p>
-          }
-          @if (runtimeNote(); as note) {
-            <p class="hint" data-testid="runtime-note">{{ note }}</p>
-          }
-          @if (running()) {
-            @if (sessionVariant(); as variant) {
-              <p class="file" data-testid="session-variant">
-                <ng-container i18n>バリアント:</ng-container>
-                <code lang="en">{{ variant }}</code>
-              </p>
             }
-          } @else if (availableVariants().length > 0) {
-            <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
-              <mat-label i18n>バリアント</mat-label>
-              <mat-select
-                [value]="variantChoice()"
-                (valueChange)="selectVariant($event)"
-                data-testid="variant-select"
-              >
-                @for (variant of availableVariants(); track variant) {
-                  <mat-option [value]="variant">{{ variant }}</mat-option>
-                }
-              </mat-select>
-            </mat-form-field>
-          }
-          @if (running()) {
-            <p class="file" data-testid="session-scenario">
-              <ng-container i18n>シナリオ:</ng-container>
-              @if (session()?.scenario; as scenario) {
-                <code>{{ scenario.file }}</code>
-                @if (scenario.case) {
-                  <span class="case-tag" lang="en" data-testid="session-case"
-                    >[{{ scenario.case }}]</span
-                  >
-                }
-              } @else {
-                <ng-container i18n>なし</ng-container>
-              }
-            </p>
-            @if (sessionRecordSignals().length > 0) {
-              <p class="file record-session" data-testid="session-record">
-                <ng-container i18n>追加で記録する信号:</ng-container>
-                <code lang="en">{{ sessionRecordSignals().join(', ') }}</code>
-              </p>
-            }
-            @if (sessionRecordAfterFailMs(); as tailMs) {
-              <p class="file record-session" data-testid="session-record-after-fail">
-                <ng-container i18n>失敗後の追加記録 (ms):</ng-container>
-                <code lang="en">{{ tailMs }}</code>
-              </p>
-            }
-            @if (sessionRecordEvents()) {
-              <p class="file record-session" data-testid="session-record-events" i18n>
-                仮想時刻付き ECU イベントを記録
-              </p>
-            }
-            @if (sessionRecordCan()) {
-              <p class="file record-session" data-testid="session-record-can" i18n>
-                仮想時刻付き CAN フレームを記録
-              </p>
-            }
-          } @else if (scenarios.hasValue()) {
-            <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
-              <mat-label i18n>シナリオ</mat-label>
-              <mat-select
-                [value]="scenarioChoice()"
-                (valueChange)="selectScenario($event)"
-                data-testid="scenario-select"
-              >
-                <mat-option [value]="null" i18n>なし（自分で操作する）</mat-option>
-                @for (scenario of scenarios.value().scenarios; track scenario.path) {
-                  <mat-option
-                    [value]="scenario.path"
-                    [attr.aria-label]="scenario.name"
-                    [attr.aria-description]="scenario.title"
-                    >{{ scenario.name }}
-                    @if (scenario.title) {
-                      <span class="scenario-title" data-testid="scenario-option-title">
-                        — {{ scenario.title }}</span
-                      >
-                    }
-                  </mat-option>
-                }
-              </mat-select>
-            </mat-form-field>
-            @if (scenarios.value().scenarios.length === 0) {
-              <p class="hint" data-testid="no-scenarios" i18n>
-                シナリオはありません。<code>{{ scenarios.value().directory }}</code
-                >（既定では構成ファイルの隣の <code>scenarios/</code>、または
-                <code>vehicle-sil.yaml</code> の <code>paths.scenarios</code>）に .yaml
-                を置いて一覧を更新すると選べます。
-              </p>
-            } @else if (chosenScenario() !== null) {
-              @if (caseOptions().length > 0) {
-                <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
-                  <mat-label i18n>ケース</mat-label>
-                  <mat-select
-                    [value]="caseChoice()"
-                    (valueChange)="selectCase($event)"
-                    data-testid="case-select"
-                  >
-                    @for (option of caseOptions(); track option.name) {
-                      <mat-option
-                        [value]="option.name"
-                        [disabled]="option.disabled"
-                        [attr.title]="caseDisabledReason(option)"
-                      >
-                        {{ option.name }}
-                        @if (caseDisabledReason(option); as reason) {
-                          <span class="case-reason">（{{ reason }}）</span>
-                        }
-                      </mat-option>
-                    }
-                  </mat-select>
-                </mat-form-field>
-              }
-              <app-scenario-params
-                [scenario]="editableScenario()"
-                [(overrides)]="paramOverrides"
-                [locked]="running()"
-                (invalidChange)="paramInvalid.set($event)"
-              />
-              <div class="after-scenario">
-                <span id="after-scenario-label" class="after-scenario-label" i18n
-                  >シナリオ終了後</span
+          </mat-card-header>
+          <mat-card-content>
+            @if (running()) {
+              <p class="file" data-testid="session-file">{{ session()?.file }}</p>
+            } @else if (configs.hasValue()) {
+              <mat-form-field class="picker" subscriptSizing="dynamic">
+                <mat-label i18n>構成ファイル</mat-label>
+                <mat-select
+                  [value]="selected()"
+                  (valueChange)="selectFile($event)"
+                  data-testid="config-select"
                 >
-                <mat-radio-group
-                  aria-labelledby="after-scenario-label"
-                  data-testid="after-scenario"
-                  [value]="afterScenario()"
-                  (change)="selectAfterScenario($event.value)"
-                >
-                  <mat-radio-button [value]="'stop'" data-testid="after-scenario-stop" i18n
-                    >停止して終了する</mat-radio-button
-                  >
-                  <mat-radio-button [value]="'pause'" data-testid="after-scenario-pause" i18n
-                    >一時停止して手動操作へ引き継ぐ</mat-radio-button
-                  >
-                </mat-radio-group>
-              </div>
-              @if (pauseAfterScenario()) {
-                <p class="hint" data-testid="scenario-handover-hint" i18n>
-                  シナリオが通ると、終了仮想時刻で一時停止して同じ実行のまま手動操作へ引き継ぎます。シナリオの実行中は、変数を書けません。
-                </p>
-              } @else {
-                <p class="hint" i18n>
-                  シナリオを最後まで進めると、ランチャーが止めて合否を出します。シナリオの実行中は、変数を書けません。
+                  @for (path of configOptions(); track path) {
+                    <mat-option [value]="path">{{ path }}</mat-option>
+                  }
+                </mat-select>
+              </mat-form-field>
+              @if (simulationConfigs().length === 0) {
+                @if (configs.value().files.length === 0) {
+                  <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
+                } @else {
+                  <p class="hint" data-testid="no-simulation-configs" i18n>
+                    シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
+                    .yml）が見つかりません。
+                  </p>
+                }
+              }
+              @if (configs.value().truncated) {
+                <p class="hint" data-testid="configs-truncated" i18n>
+                  上限（最大 1000 件・50,000 エントリ・深さ 6
+                  階層）に達したため、一覧を途中で打ち切りました。--root &lt;dir&gt;
+                  でディレクトリを絞り込んでください。
                 </p>
               }
-            }
-          } @else if (scenarios.error(); as error) {
-            <p class="error" role="alert">
-              <ng-container i18n>シナリオの一覧を取得できませんでした:</ng-container>
-              <span lang="en">{{ error.message }}</span>
-            </p>
-          }
-          <!--
-            走行中も部品を残して隠すだけ（外すと部品が選択を消す）。実行の後も同じ先が選ばれたままで、開始のボタンの下に
-            つなぐ先が出る。照合は選んだファイルの最後のもの（走行中も替わらない）
-          -->
-          <app-outside-choice [check]="selectedCheck()" [file]="selected()" [hidden]="running()" />
-          <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
-            <mat-label i18n>停止時刻（仮想時間 ms、任意）</mat-label>
-            <input
-              matInput
-              type="text"
-              inputmode="numeric"
-              data-testid="stop-at-ms"
-              [value]="pauseAfterScenario() ? '' : stopAt()"
-              [disabled]="running() || !run.ready() || pauseAfterScenario()"
-              [attr.aria-invalid]="!pauseAfterScenario() && stopAtTouched() && stopAtInvalid()"
-              [aria-describedby]="
-                !pauseAfterScenario() && stopAtTouched() && stopAtInvalid() ? 'stop-at-error' : ''
-              "
-              #stopAtInput
-              (input)="stopAtEdited.set(true); stopAt.set(stopAtInput.value)"
-              (blur)="stopAtTouched.set(true)"
-            />
-            @if (pauseAfterScenario()) {
-              <mat-hint i18n>引き継ぎを選ぶと、停止時刻は使えません。</mat-hint>
+            } @else if (configs.error()) {
+              <p class="error" role="alert" i18n>構成ファイルの一覧を取得できませんでした。</p>
             } @else {
-              <mat-hint i18n>空欄なら自動停止しません。1〜1000000000000 ms。</mat-hint>
+              <p class="hint" i18n>一覧を取得しています。</p>
             }
-          </mat-form-field>
-          @if (!pauseAfterScenario() && stopAtTouched() && stopAtInvalid()) {
-            <p id="stop-at-error" class="error" role="status" i18n>
-              停止時刻は 1 から 1000000000000 までの整数にしてください。
-            </p>
-          }
-          <mat-checkbox
-            class="start-paused"
-            data-testid="start-paused"
-            [checked]="startPaused() && chosenScenario() === null"
-            [disabled]="running() || chosenScenario() !== null"
-            (change)="startPaused.set($event.checked)"
-            i18n
-            >止めた状態で始める（仮想時間 0 で止まり、再開かステップ送りを待つ）</mat-checkbox
-          >
-          @if (!running() && chosenScenario() !== null) {
-            <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
-              <mat-label i18n>失敗後の追加記録 (ms)</mat-label>
-              <input
-                matInput
-                type="text"
-                inputmode="numeric"
-                data-testid="record-after-fail-ms"
-                [value]="recordAfterFailMs()"
-                [disabled]="running() || !run.ready()"
-                [attr.aria-invalid]="recordAfterFailTouched() && recordAfterFailInvalid()"
-                [aria-describedby]="
-                  recordAfterFailTouched() && recordAfterFailInvalid()
-                    ? 'record-after-fail-error'
-                    : ''
-                "
-                #recordAfterFailInput
-                (input)="recordAfterFailMs.set(recordAfterFailInput.value)"
-                (blur)="recordAfterFailTouched.set(true)"
-              />
-              <mat-hint i18n>空欄なら失敗時点で記録を終了します。1〜600000 ms。</mat-hint>
-            </mat-form-field>
-            @if (recordAfterFailTouched() && recordAfterFailInvalid()) {
-              <p id="record-after-fail-error" class="error" role="status" i18n>
-                失敗後の追加記録は 1 から 600000 までの整数にしてください。
-              </p>
-            }
-          }
-          @if (!running()) {
-            <mat-checkbox
-              class="record-events"
-              data-testid="record-events"
-              [checked]="recordEvents()"
-              [disabled]="running()"
-              (change)="recordEvents.set($event.checked)"
-              i18n
-              >仮想時刻付き ECU イベントを記録</mat-checkbox
-            >
-            <mat-checkbox
-              class="record-can"
-              data-testid="record-can"
-              [checked]="recordCan()"
-              [disabled]="running()"
-              (change)="recordCan.set($event.checked)"
-              i18n
-              >仮想時刻付き CAN フレームを記録</mat-checkbox
-            >
-            <app-record-signals
-              [file]="selected()"
-              [check]="selectedCheck()"
-              [disabled]="disabled()"
-              [(selected)]="recordedSignals"
-            />
-          }
-        </mat-card-content>
-      </mat-card>
-
-      <mat-card appearance="outlined" data-testid="check-card">
-        <mat-card-header>
-          <mat-card-title><h2 i18n>照合</h2></mat-card-title>
-        </mat-card-header>
-        <mat-card-content>
-          @if (shownCheck(); as check) {
-            @if (check.scenario; as scenario) {
-              <p class="hint" data-testid="check-scenario">
-                @if (scenario.case) {
-                  <ng-container i18n
-                    >シナリオ <code>{{ scenario.file }}</code>（ケース
-                    <code>{{ scenario.case }}</code>）も照合しました（{{
-                      scenario.steps
-                    }}
-                    手順）。</ng-container
-                  >
-                } @else {
-                  <ng-container i18n
-                    >シナリオ <code>{{ scenario.file }}</code> も照合しました（{{
-                      scenario.steps
-                    }}
-                    手順）。</ng-container
-                  >
-                }
-              </p>
-            }
-            <app-check-panel
-              [check]="check"
-              [(disabled)]="disabled"
-              [(manual)]="manual"
-              [locked]="running()"
-            />
-          } @else if (running()) {
-            <p class="hint" i18n>この実行の照合の結果はありません。</p>
-          } @else if (check.isLoading()) {
-            <p class="hint" i18n>照合しています。</p>
-          } @else if (check.error()) {
-            <p class="error" i18n>照合できませんでした。</p>
-          } @else {
-            <p class="hint" i18n>構成ファイルを選ぶと照合します。</p>
-          }
-        </mat-card-content>
-        @if (!running() && selected() !== null) {
-          <mat-card-actions>
-            <button matButton type="button" [disabled]="check.isLoading()" (click)="recheck()" i18n>
-              照合し直す
-            </button>
-          </mat-card-actions>
-        }
-      </mat-card>
-    </div>
-
-    <div class="column watch">
-      @if (session(); as session) {
-        <!-- 結果か異常終了かは、正面の口の status。結果の中身（所見、時間の進み方）はセッションの写しから -->
-        @let status = run.status();
-        @if (status.run === 'ended' && status.result && session.result) {
-          <mat-card
-            appearance="outlined"
-            data-testid="result-card"
-            [attr.data-session]="session.id"
-          >
-            <mat-card-header>
-              <mat-card-title>
-                <h2 id="run-result" tabindex="-1" i18n>結果</h2>
-              </mat-card-title>
-              <mat-card-subtitle data-testid="result-file">{{ session.file }}</mat-card-subtitle>
-            </mat-card-header>
-            <mat-card-content>
-              @if (otherSelection()) {
-                <p class="stale-banner" role="status" data-testid="stale-run-result">
-                  <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
-                  <code lang="en">{{ sessionTargetText() }}</code>
-                </p>
-              }
-              @if (launcherFinishing(session)) {
-                <p class="hint" data-testid="finishing" i18n>
-                  結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。
-                </p>
-              }
-              <app-result-panel
-                [result]="session.result"
-                [outcome]="status.result"
-                [variant]="sessionVariant()"
-                [rerunAllowed]="!running() && session.scenario ? rerunAllowed() : null"
-                (rerun)="rerunSession()"
-              />
-            </mat-card-content>
-          </mat-card>
-        } @else if (status.run === 'crashed') {
-          <mat-card
-            appearance="outlined"
-            class="crash"
-            data-testid="crash-card"
-            [attr.data-session]="session.id"
-          >
-            <mat-card-header>
-              <mat-card-title>
-                <h2 id="run-result" tabindex="-1" i18n>結果</h2>
-              </mat-card-title>
-              <mat-card-subtitle>{{ session.file }}</mat-card-subtitle>
-            </mat-card-header>
-            <mat-card-content>
-              @if (otherSelection()) {
-                <p class="stale-banner" role="status" data-testid="stale-run-result">
-                  <ng-container i18n>前の実行の結果です（現在の選択とは異なります）:</ng-container>
-                  <code lang="en">{{ sessionTargetText() }}</code>
-                </p>
-              }
-              <p class="crash-outcome" data-testid="crash">
-                <span class="mark" aria-hidden="true">✕</span>
-                @if (session.launcher.exitCode !== null) {
-                  <ng-container i18n
-                    >異常終了: ランチャーが結果を出さずに終わりました（終了コード
-                    {{ session.launcher.exitCode }}）。</ng-container
-                  >
-                } @else if (session.launcher.signal !== null) {
-                  <ng-container i18n
-                    >異常終了: ランチャーが結果を出さずに終わりました（シグナル
-                    {{ session.launcher.signal }}）。</ng-container
-                  >
-                } @else {
-                  <ng-container i18n
-                    >異常終了: ランチャーが結果を出さずに終わりました。</ng-container
-                  >
-                }
-              </p>
-              <p i18n>理由は、次のどれかに出ていることがあります。</p>
-              <div class="next">
-                @if (stderr()) {
-                  <button matButton="tonal" type="button" (click)="showStderr()" i18n>
-                    標準エラーを見る
-                  </button>
-                }
-                <button matButton="tonal" type="button" (click)="showLauncherLog()" i18n>
-                  ランチャーのログを見る
+            @if (root(); as root) {
+              <p class="hint root">
+                <ng-container i18n>選べる範囲:</ng-container>
+                <code [title]="root.full" data-testid="root">{{ root.short }}</code>
+                <button
+                  matButton
+                  type="button"
+                  class="copy"
+                  (click)="copyRoot(root.full)"
+                  [attr.aria-label]="copyLabel"
+                >
+                  @if (copied()) {
+                    <ng-container i18n>コピーしました</ng-container>
+                  } @else {
+                    <ng-container i18n>コピー</ng-container>
+                  }
                 </button>
-                @if (hasProblems()) {
-                  <button matButton="tonal" type="button" (click)="showProblems()" i18n>
-                    サーバーの知らせを見る
-                  </button>
+              </p>
+            }
+            @if (runtimeNote(); as note) {
+              <p class="hint" data-testid="runtime-note">{{ note }}</p>
+            }
+            @if (running()) {
+              @if (sessionVariant(); as variant) {
+                <p class="file" data-testid="session-variant">
+                  <ng-container i18n>バリアント:</ng-container>
+                  <code lang="en">{{ variant }}</code>
+                </p>
+              }
+            } @else if (availableVariants().length > 0) {
+              <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
+                <mat-label i18n>バリアント</mat-label>
+                <mat-select
+                  [value]="variantChoice()"
+                  (valueChange)="selectVariant($event)"
+                  data-testid="variant-select"
+                >
+                  @for (variant of availableVariants(); track variant) {
+                    <mat-option [value]="variant">{{ variant }}</mat-option>
+                  }
+                </mat-select>
+              </mat-form-field>
+            }
+            @if (running()) {
+              <p class="file" data-testid="session-scenario">
+                <ng-container i18n>シナリオ:</ng-container>
+                @if (session()?.scenario; as scenario) {
+                  <code>{{ scenario.file }}</code>
+                  @if (scenario.case) {
+                    <span class="case-tag" lang="en" data-testid="session-case"
+                      >[{{ scenario.case }}]</span
+                    >
+                  }
+                } @else {
+                  <ng-container i18n>なし</ng-container>
+                }
+              </p>
+              @if (sessionRecordSignals().length > 0) {
+                <p class="file record-session" data-testid="session-record">
+                  <ng-container i18n>追加で記録する信号:</ng-container>
+                  <code lang="en">{{ sessionRecordSignals().join(', ') }}</code>
+                </p>
+              }
+              @if (sessionRecordAfterFailMs(); as tailMs) {
+                <p class="file record-session" data-testid="session-record-after-fail">
+                  <ng-container i18n>失敗後の追加記録 (ms):</ng-container>
+                  <code lang="en">{{ tailMs }}</code>
+                </p>
+              }
+              @if (sessionRecordEvents()) {
+                <p class="file record-session" data-testid="session-record-events" i18n>
+                  仮想時刻付き ECU イベントを記録
+                </p>
+              }
+              @if (sessionRecordCan()) {
+                <p class="file record-session" data-testid="session-record-can" i18n>
+                  仮想時刻付き CAN フレームを記録
+                </p>
+              }
+            } @else if (scenarios.hasValue()) {
+              <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
+                <mat-label i18n>シナリオ</mat-label>
+                <mat-select
+                  [value]="scenarioChoice()"
+                  (valueChange)="selectScenario($event)"
+                  data-testid="scenario-select"
+                >
+                  <mat-option [value]="null" i18n>なし（自分で操作する）</mat-option>
+                  @for (scenario of scenarios.value().scenarios; track scenario.path) {
+                    <mat-option
+                      [value]="scenario.path"
+                      [attr.aria-label]="scenario.name"
+                      [attr.aria-description]="scenario.title"
+                      >{{ scenario.name }}
+                      @if (scenario.title) {
+                        <span class="scenario-title" data-testid="scenario-option-title">
+                          — {{ scenario.title }}</span
+                        >
+                      }
+                    </mat-option>
+                  }
+                </mat-select>
+              </mat-form-field>
+              @if (scenarios.value().scenarios.length === 0) {
+                <p class="hint" data-testid="no-scenarios" i18n>
+                  シナリオはありません。<code>{{ scenarios.value().directory }}</code
+                  >（既定では構成ファイルの隣の <code>scenarios/</code>、または
+                  <code>vehicle-sil.yaml</code> の <code>paths.scenarios</code>）に .yaml
+                  を置いて一覧を更新すると選べます。
+                </p>
+              } @else if (chosenScenario() !== null) {
+                @if (caseOptions().length > 0) {
+                  <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
+                    <mat-label i18n>ケース</mat-label>
+                    <mat-select
+                      [value]="caseChoice()"
+                      (valueChange)="selectCase($event)"
+                      data-testid="case-select"
+                    >
+                      @for (option of caseOptions(); track option.name) {
+                        <mat-option
+                          [value]="option.name"
+                          [disabled]="option.disabled"
+                          [attr.title]="caseDisabledReason(option)"
+                        >
+                          {{ option.name }}
+                          @if (caseDisabledReason(option); as reason) {
+                            <span class="case-reason">（{{ reason }}）</span>
+                          }
+                        </mat-option>
+                      }
+                    </mat-select>
+                  </mat-form-field>
+                }
+                <app-scenario-params
+                  [scenario]="editableScenario()"
+                  [(overrides)]="paramOverrides"
+                  [locked]="running()"
+                  (invalidChange)="paramInvalid.set($event)"
+                />
+                <div class="after-scenario">
+                  <span id="after-scenario-label" class="after-scenario-label" i18n
+                    >シナリオ終了後</span
+                  >
+                  <mat-radio-group
+                    aria-labelledby="after-scenario-label"
+                    data-testid="after-scenario"
+                    [value]="afterScenario()"
+                    (change)="selectAfterScenario($event.value)"
+                  >
+                    <mat-radio-button [value]="'stop'" data-testid="after-scenario-stop" i18n
+                      >停止して終了する</mat-radio-button
+                    >
+                    <mat-radio-button [value]="'pause'" data-testid="after-scenario-pause" i18n
+                      >一時停止して手動操作へ引き継ぐ</mat-radio-button
+                    >
+                  </mat-radio-group>
+                </div>
+                @if (pauseAfterScenario()) {
+                  <p class="hint" data-testid="scenario-handover-hint" i18n>
+                    シナリオが通ると、終了仮想時刻で一時停止して同じ実行のまま手動操作へ引き継ぎます。シナリオの実行中は、変数を書けません。
+                  </p>
+                } @else {
+                  <p class="hint" i18n>
+                    シナリオを最後まで進めると、ランチャーが止めて合否を出します。シナリオの実行中は、変数を書けません。
+                  </p>
+                }
+              }
+            } @else if (scenarios.error(); as error) {
+              <p class="error" role="alert">
+                <ng-container i18n>シナリオの一覧を取得できませんでした:</ng-container>
+                <span lang="en">{{ error.message }}</span>
+              </p>
+            }
+
+            <details
+              class="advanced-options"
+              data-testid="advanced-options"
+              [open]="advancedOpen()"
+              (toggle)="onAdvancedToggle($event)"
+            >
+              <summary class="advanced-options-summary" data-testid="advanced-options-summary">
+                <span class="advanced-chevron" aria-hidden="true">▸</span>
+                <span class="advanced-summary-title" i18n
+                  >詳細オプション（外部接続・停止時刻・録画）</span
+                >
+                @if (activeAdvancedCount() > 0) {
+                  <span class="advanced-badge" data-testid="advanced-options-count" i18n
+                    >{{ activeAdvancedCount() }} 件設定中</span
+                  >
+                }
+              </summary>
+              <div class="advanced-options-body">
+                <!--
+                  走行中も部品を残して隠すだけ（外すと部品が選択を消す）。実行の後も同じ先が選ばれたままで、開始のボタンの下に
+                  つなぐ先が出る。照合は選んだファイルの最後のもの（走行中も替わらない）
+                -->
+                <app-outside-choice
+                  [check]="selectedCheck()"
+                  [file]="selected()"
+                  [hidden]="running()"
+                />
+                <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
+                  <mat-label i18n>停止時刻（仮想時間 ms、任意）</mat-label>
+                  <input
+                    matInput
+                    type="text"
+                    inputmode="numeric"
+                    data-testid="stop-at-ms"
+                    [value]="pauseAfterScenario() ? '' : stopAt()"
+                    [disabled]="running() || !run.ready() || pauseAfterScenario()"
+                    [attr.aria-invalid]="
+                      !pauseAfterScenario() && stopAtTouched() && stopAtInvalid()
+                    "
+                    [aria-describedby]="
+                      !pauseAfterScenario() && stopAtTouched() && stopAtInvalid()
+                        ? 'stop-at-error'
+                        : ''
+                    "
+                    #stopAtInput
+                    (input)="stopAtEdited.set(true); stopAt.set(stopAtInput.value)"
+                    (blur)="stopAtTouched.set(true)"
+                  />
+                  @if (pauseAfterScenario()) {
+                    <mat-hint i18n>引き継ぎを選ぶと、停止時刻は使えません。</mat-hint>
+                  } @else {
+                    <mat-hint i18n>空欄なら自動停止しません。1〜1000000000000 ms。</mat-hint>
+                  }
+                </mat-form-field>
+                @if (!pauseAfterScenario() && stopAtTouched() && stopAtInvalid()) {
+                  <p id="stop-at-error" class="error" role="status" i18n>
+                    停止時刻は 1 から 1000000000000 までの整数にしてください。
+                  </p>
+                }
+                <mat-checkbox
+                  class="start-paused"
+                  data-testid="start-paused"
+                  [checked]="startPaused() && chosenScenario() === null"
+                  [disabled]="running() || chosenScenario() !== null"
+                  (change)="startPaused.set($event.checked)"
+                  i18n
+                  >止めた状態で始める（仮想時間 0 で止まり、再開かステップ送りを待つ）</mat-checkbox
+                >
+                @if (!running() && chosenScenario() !== null) {
+                  <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
+                    <mat-label i18n>失敗後の追加記録 (ms)</mat-label>
+                    <input
+                      matInput
+                      type="text"
+                      inputmode="numeric"
+                      data-testid="record-after-fail-ms"
+                      [value]="recordAfterFailMs()"
+                      [disabled]="running() || !run.ready()"
+                      [attr.aria-invalid]="recordAfterFailTouched() && recordAfterFailInvalid()"
+                      [aria-describedby]="
+                        recordAfterFailTouched() && recordAfterFailInvalid()
+                          ? 'record-after-fail-error'
+                          : ''
+                      "
+                      #recordAfterFailInput
+                      (input)="recordAfterFailMs.set(recordAfterFailInput.value)"
+                      (blur)="recordAfterFailTouched.set(true)"
+                    />
+                    <mat-hint i18n>空欄なら失敗時点で記録を終了します。1〜600000 ms。</mat-hint>
+                  </mat-form-field>
+                  @if (recordAfterFailTouched() && recordAfterFailInvalid()) {
+                    <p id="record-after-fail-error" class="error" role="status" i18n>
+                      失敗後の追加記録は 1 から 600000 までの整数にしてください。
+                    </p>
+                  }
+                }
+                @if (!running()) {
+                  <mat-checkbox
+                    class="record-events"
+                    data-testid="record-events"
+                    [checked]="recordEvents()"
+                    [disabled]="running()"
+                    (change)="recordEvents.set($event.checked)"
+                    i18n
+                    >仮想時刻付き ECU イベントを記録</mat-checkbox
+                  >
+                  <mat-checkbox
+                    class="record-can"
+                    data-testid="record-can"
+                    [checked]="recordCan()"
+                    [disabled]="running()"
+                    (change)="recordCan.set($event.checked)"
+                    i18n
+                    >仮想時刻付き CAN フレームを記録</mat-checkbox
+                  >
+                  <app-record-signals
+                    [file]="selected()"
+                    [check]="selectedCheck()"
+                    [disabled]="disabled()"
+                    [(selected)]="recordedSignals"
+                  />
                 }
               </div>
-            </mat-card-content>
-          </mat-card>
-        }
-        @if (session.scenario; as scenario) {
-          @if (!session.timelineUrl) {
-            <mat-card appearance="outlined" data-testid="scenario-card">
+            </details>
+          </mat-card-content>
+        </mat-card>
+      </div>
+
+      <div class="column watch">
+        @if (session(); as session) {
+          @let status = run.status();
+          @let hasEndedResult = status.run === 'ended' && !!status.result && !!session.result;
+          @let hasCrash = status.run === 'crashed';
+          @let hasScenario = !!session.scenario;
+          @let hasManualTimeline = !session.scenario && !!session.timelineUrl;
+          @let hasRecording = !session.scenario && recordable();
+
+          @if (hasCrash) {
+            <mat-card
+              appearance="outlined"
+              class="crash"
+              data-testid="crash-card"
+              [attr.data-session]="session.id"
+            >
               <mat-card-header>
-                <mat-card-title
-                  ><h2 id="run-scenario" tabindex="-1" i18n>シナリオ</h2></mat-card-title
-                >
+                <mat-card-title>
+                  <h2 id="run-result" tabindex="-1" i18n>結果</h2>
+                </mat-card-title>
+                <mat-card-subtitle>{{ session.file }}</mat-card-subtitle>
               </mat-card-header>
               <mat-card-content>
                 @if (otherSelection()) {
-                  <p class="stale-banner" role="status" data-testid="stale-scenario-result">
+                  <p class="stale-banner" role="status" data-testid="stale-run-result">
                     <ng-container i18n
                       >前の実行の結果です（現在の選択とは異なります）:</ng-container
                     >
                     <code lang="en">{{ sessionTargetText() }}</code>
                   </p>
                 }
-                <app-scenario-panel
-                  [scenario]="scenario"
+                <p class="crash-outcome" data-testid="crash">
+                  <span class="mark" aria-hidden="true">✕</span>
+                  @if (session.launcher.exitCode !== null) {
+                    <ng-container i18n
+                      >異常終了: ランチャーが結果を出さずに終わりました（終了コード
+                      {{ session.launcher.exitCode }}）。</ng-container
+                    >
+                  } @else if (session.launcher.signal !== null) {
+                    <ng-container i18n
+                      >異常終了: ランチャーが結果を出さずに終わりました（シグナル
+                      {{ session.launcher.signal }}）。</ng-container
+                    >
+                  } @else {
+                    <ng-container i18n
+                      >異常終了: ランチャーが結果を出さずに終わりました。</ng-container
+                    >
+                  }
+                </p>
+                <p i18n>理由は、次のどれかに出ていることがあります。</p>
+                <div class="next">
+                  @if (stderr()) {
+                    <button matButton="tonal" type="button" (click)="showStderr()" i18n>
+                      標準エラーを見る
+                    </button>
+                  }
+                  <button matButton="tonal" type="button" (click)="showLauncherLog()" i18n>
+                    ランチャーのログを見る
+                  </button>
+                  @if (hasProblems()) {
+                    <button matButton="tonal" type="button" (click)="showProblems()" i18n>
+                      サーバーの知らせを見る
+                    </button>
+                  }
+                </div>
+              </mat-card-content>
+            </mat-card>
+          }
+
+          @if (session.scenario; as scenario) {
+            @if (!session.timelineUrl) {
+              <mat-card appearance="outlined" data-testid="scenario-card">
+                <mat-card-header>
+                  <mat-card-title>
+                    <h2 id="run-scenario" tabindex="-1" i18n>シナリオ</h2>
+                  </mat-card-title>
+                </mat-card-header>
+                <mat-card-content>
+                  @if (otherSelection()) {
+                    <p class="stale-banner" role="status" data-testid="stale-scenario-result">
+                      <ng-container i18n
+                        >前の実行の結果です（現在の選択とは異なります）:</ng-container
+                      >
+                      <code lang="en">{{ sessionTargetText() }}</code>
+                    </p>
+                  }
+                  <app-scenario-panel
+                    [scenario]="scenario"
+                    [variant]="sessionVariant()"
+                    [timelineUrl]="null"
+                    [initialCursor]="initialTimelineCursor()"
+                    [running]="runActive(session) && !session.result"
+                    [paused]="status.run === 'paused'"
+                    [crashed]="status.run === 'crashed'"
+                    [rerunAllowed]="!running() ? rerunAllowed() : null"
+                    [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
+                    (rerun)="rerunSession()"
+                    (rerunWithTail)="rerunSessionWithTail($event)"
+                  />
+                </mat-card-content>
+              </mat-card>
+            }
+          }
+
+          @if (hasEndedResult && status.result && session.result) {
+            <mat-card
+              appearance="outlined"
+              data-testid="result-card"
+              [attr.data-session]="session.id"
+            >
+              <mat-card-header>
+                <mat-card-title>
+                  <h2 id="run-result" tabindex="-1" i18n>結果</h2>
+                </mat-card-title>
+                <mat-card-subtitle data-testid="result-file">{{ session.file }}</mat-card-subtitle>
+              </mat-card-header>
+              <mat-card-content>
+                @if (otherSelection()) {
+                  <p class="stale-banner" role="status" data-testid="stale-run-result">
+                    <ng-container i18n
+                      >前の実行の結果です（現在の選択とは異なります）:</ng-container
+                    >
+                    <code lang="en">{{ sessionTargetText() }}</code>
+                  </p>
+                }
+                @if (launcherFinishing(session)) {
+                  <p class="hint" data-testid="finishing" i18n>
+                    結果は出ましたが、ランチャーはまだ終わっていません。終わらないときは、上の「停止」で止めてください。
+                  </p>
+                }
+                <app-result-panel
+                  [result]="session.result"
+                  [outcome]="status.result"
                   [variant]="sessionVariant()"
-                  [timelineUrl]="session.timelineUrl"
-                  [initialCursor]="initialTimelineCursor()"
-                  [running]="runActive(session) && !session.result"
-                  [paused]="status.run === 'paused'"
-                  [crashed]="status.run === 'crashed'"
-                  [rerunAllowed]="!running() ? rerunAllowed() : null"
-                  [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
+                  [rerunAllowed]="!running() && session.scenario ? rerunAllowed() : null"
                   (rerun)="rerunSession()"
-                  (rerunWithTail)="rerunSessionWithTail($event)"
                 />
               </mat-card-content>
             </mat-card>
           }
-        } @else if (recordable()) {
-          <mat-card appearance="outlined" data-testid="recording-card">
-            <mat-card-header>
-              <mat-card-title><h2 i18n>操作をシナリオに</h2></mat-card-title>
-            </mat-card-header>
+
+          @if (hasRecording) {
+            <mat-card appearance="outlined" data-testid="recording-card">
+              <mat-card-header>
+                <mat-card-title>
+                  <h2 id="run-recording" tabindex="-1" i18n>操作をシナリオに</h2>
+                </mat-card-title>
+              </mat-card-header>
+              <mat-card-content>
+                <app-recording-panel
+                  [session]="session.id"
+                  [running]="runActive(session)"
+                  [hasResult]="!!session.result"
+                />
+              </mat-card-content>
+            </mat-card>
+          }
+
+          @if (
+            !hasCrash && !hasScenario && !hasManualTimeline && !hasEndedResult && !hasRecording
+          ) {
+            <mat-card appearance="outlined" data-testid="overview-running">
+              <mat-card-content>
+                <p class="hint" i18n>
+                  手動シミュレーションを実行中です。ログや時刻の操作・participant
+                  の状態は上のタブから確認できます。
+                </p>
+                <div class="next quick-jumps">
+                  <button matButton="tonal" type="button" (click)="jumpTo('run-log')" i18n>
+                    ログを見る
+                  </button>
+                  <button
+                    matButton="tonal"
+                    type="button"
+                    (click)="jumpTo(timeCardShown() ? 'run-time' : 'run-participants')"
+                    i18n
+                  >
+                    チェック・状態を見る
+                  </button>
+                </div>
+              </mat-card-content>
+            </mat-card>
+          }
+        } @else {
+          <mat-card appearance="outlined" data-testid="overview-empty">
             <mat-card-content>
-              <app-recording-panel
-                [session]="session.id"
-                [running]="runActive(session)"
-                [hasResult]="!!session.result"
-              />
+              <p class="hint" i18n>
+                まだ実行していません。構成ファイルやシナリオを選んで始めると、進行と結果がここに出ます。
+              </p>
             </mat-card-content>
           </mat-card>
         }
+      </div>
+    </div>
+  </section>
+
+  <section
+    role="tabpanel"
+    aria-labelledby="run-tab-logs"
+    data-testid="run-tabpanel-logs"
+    [hidden]="activeTab() !== 'logs'"
+    [attr.tabindex]="activeTab() === 'logs' && !session() ? 0 : null"
+  >
+    <div class="stack">
+      @if (session(); as session) {
         @if (stderr(); as stderr) {
           <mat-card appearance="outlined" data-testid="stderr-card">
             <mat-card-header>
@@ -795,42 +922,7 @@
             </mat-card-content>
           </mat-card>
         }
-        <app-outside-rows />
-        @if (timeCardShown()) {
-          <mat-card appearance="outlined" data-testid="time-card">
-            <mat-card-header>
-              <mat-card-title><h2 id="run-time" tabindex="-1" i18n>時刻</h2></mat-card-title>
-            </mat-card-header>
-            <mat-card-content>
-              <app-time-panel />
-            </mat-card-content>
-          </mat-card>
-        }
-        <mat-card appearance="outlined">
-          <mat-card-header>
-            <mat-card-title><h2 i18n>participant の状態</h2></mat-card-title>
-          </mat-card-header>
-          <mat-card-content>
-            <app-participant-status
-              [participants]="session.participants"
-              [interrupted]="interrupted()"
-              [launcherGone]="launcherGone()"
-              [ended]="!!session.result"
-              [stays]="manualStays()"
-            />
-          </mat-card-content>
-        </mat-card>
-        @if (!session.result && session.findings.length > 0) {
-          <mat-card appearance="outlined">
-            <mat-card-header>
-              <mat-card-title><h2 i18n>実行の所見</h2></mat-card-title>
-            </mat-card-header>
-            <mat-card-content>
-              <app-findings-list [findings]="session.findings" />
-            </mat-card-content>
-          </mat-card>
-        }
-        <mat-card appearance="outlined" class="log-card">
+        <mat-card appearance="outlined" class="log-card" data-testid="log-card">
           <mat-card-header>
             <mat-card-title><h2 id="run-log" tabindex="-1" i18n>ログ</h2></mat-card-title>
           </mat-card-header>
@@ -840,18 +932,142 @@
               [lines]="session.logs"
               [sources]="session.logSources"
               [(source)]="logSource"
+              [active]="activeTab() === 'logs'"
             />
           </mat-card-content>
         </mat-card>
       } @else {
-        <mat-card appearance="outlined">
+        <mat-card appearance="outlined" data-testid="logs-empty">
           <mat-card-content>
             <p class="hint" i18n>
-              まだ実行していません。始めると、participant の状態とログがここに出ます。
+              まだ実行していません。始めると、ログ、ランチャーの標準エラー、サーバーの知らせがここに出ます。
             </p>
           </mat-card-content>
         </mat-card>
       }
     </div>
-  </div>
+  </section>
+
+  <section
+    role="tabpanel"
+    aria-labelledby="run-tab-diagnostics"
+    data-testid="run-tabpanel-diagnostics"
+    [hidden]="activeTab() !== 'diagnostics'"
+  >
+    <div
+      class="columns diagnostics-columns"
+      [class.after-run]="session() !== null && !otherSelection()"
+    >
+      <div class="column setup">
+        <mat-card appearance="outlined" data-testid="check-card">
+          <mat-card-header>
+            <mat-card-title><h2 id="run-check" tabindex="-1" i18n>照合</h2></mat-card-title>
+          </mat-card-header>
+          <mat-card-content>
+            @if (shownCheck(); as check) {
+              @if (check.scenario; as scenario) {
+                <p class="hint" data-testid="check-scenario">
+                  @if (scenario.case) {
+                    <ng-container i18n
+                      >シナリオ <code>{{ scenario.file }}</code>（ケース
+                      <code>{{ scenario.case }}</code>）も照合しました（{{
+                        scenario.steps
+                      }}
+                      手順）。</ng-container
+                    >
+                  } @else {
+                    <ng-container i18n
+                      >シナリオ <code>{{ scenario.file }}</code> も照合しました（{{
+                        scenario.steps
+                      }}
+                      手順）。</ng-container
+                    >
+                  }
+                </p>
+              }
+              <app-check-panel
+                [check]="check"
+                [(disabled)]="disabled"
+                [(manual)]="manual"
+                [locked]="running()"
+              />
+            } @else if (running()) {
+              <p class="hint" i18n>この実行の照合の結果はありません。</p>
+            } @else if (check.isLoading()) {
+              <p class="hint" i18n>照合しています。</p>
+            } @else if (check.error()) {
+              <p class="error" i18n>照合できませんでした。</p>
+            } @else {
+              <p class="hint" i18n>構成ファイルを選ぶと照合します。</p>
+            }
+          </mat-card-content>
+          @if (!running() && selected() !== null) {
+            <mat-card-actions>
+              <button
+                matButton
+                type="button"
+                [disabled]="check.isLoading()"
+                (click)="recheck()"
+                i18n
+              >
+                照合し直す
+              </button>
+            </mat-card-actions>
+          }
+        </mat-card>
+      </div>
+
+      <div class="column watch">
+        @if (session(); as session) {
+          <app-outside-rows />
+          @if (timeCardShown()) {
+            <mat-card appearance="outlined" data-testid="time-card">
+              <mat-card-header>
+                <mat-card-title><h2 id="run-time" tabindex="-1" i18n>時刻</h2></mat-card-title>
+              </mat-card-header>
+              <mat-card-content>
+                <app-time-panel />
+              </mat-card-content>
+            </mat-card>
+          }
+          <mat-card appearance="outlined" data-testid="participant-status-card">
+            <mat-card-header>
+              <mat-card-title>
+                <h2 id="run-participants" tabindex="-1" i18n>participant の状態</h2>
+              </mat-card-title>
+            </mat-card-header>
+            <mat-card-content>
+              <app-participant-status
+                [participants]="session.participants"
+                [interrupted]="interrupted()"
+                [launcherGone]="launcherGone()"
+                [ended]="!!session.result"
+                [stays]="manualStays()"
+              />
+            </mat-card-content>
+          </mat-card>
+          @if (!session.result && session.findings.length > 0) {
+            <mat-card appearance="outlined" data-testid="findings-card">
+              <mat-card-header>
+                <mat-card-title>
+                  <h2 id="run-findings" tabindex="-1" i18n>実行の所見</h2>
+                </mat-card-title>
+              </mat-card-header>
+              <mat-card-content>
+                <app-findings-list [findings]="session.findings" />
+              </mat-card-content>
+            </mat-card>
+          }
+        } @else {
+          <mat-card appearance="outlined" data-testid="diagnostics-empty">
+            <mat-card-content>
+              <p class="hint" i18n>
+                まだ実行していません。始めると、participant の状態や時刻操作がここに出ます。
+              </p>
+            </mat-card-content>
+          </mat-card>
+        }
+      </div>
+    </div>
+  </section>
 }

@@ -9,6 +9,7 @@
 
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/timeline_format.hpp"
+#include "run_faults.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
@@ -3085,4 +3086,187 @@ TEST_CASE(timeline_json_records_nested_template_failed_line_and_finding_call_sta
     CHECK(findingsPos != std::string::npos);
     CHECK(tl.find("\"file\": \"scenarios/test (cold).yaml\"", findingsPos) != std::string::npos);
     CHECK(tl.find("\"file\": \"scenarios/templates/outer (stage 1).yaml\"", findingsPos) != std::string::npos);
+}
+
+TEST_CASE(timeline_faults_format_and_runner_fault_helpers)
+{
+    // 1. Clean run (0 faults) omits top-level "faults".
+    {
+        TimelineInput clean;
+        clean.file = "simulation.yaml";
+        clean.time_step_ms = 5;
+        const std::string json = format_timeline_json(clean);
+        CHECK(json.find("\"faults\"") == std::string::npos);
+    }
+
+    // 2. Run with faults writes deterministic faults[] with requested_start_ms, nullable requested_end_ms,
+    //    effective_start_ms, effective_end_ms, end_reason, drop_counts, matched_controllers.
+    {
+        TimelineInput withFaults;
+        withFaults.file = "simulation.yaml";
+        withFaults.time_step_ms = 5;
+
+        runner::FaultRun f0;
+        f0.index = 0;
+        f0.placement = "can_bus_simulator";
+        f0.network = "J1939_CAN";
+        f0.participant = "Engine";
+        f0.controller = "J1939_CAN";
+        f0.direction = config::CanFaultDirection::Tx;
+        f0.requested_start_ms = 300;
+        f0.requested_end_ms = 700;
+        f0.effective_start_ms = 300.0;
+        f0.effective_end_ms = 700.0;
+        f0.end_reason = runner::FaultEndReason::ScheduledEnd;
+        f0.drop_counts = {4, 0};
+        f0.matched_controllers = 1;
+        f0.from_report = true;
+
+        runner::FaultRun f1;
+        f1.index = 1;
+        f1.placement = "can_bus_simulator";
+        f1.network = "J1939_CAN";
+        f1.participant = "Ghost";
+        f1.direction = config::CanFaultDirection::Both;
+        f1.requested_start_ms = 100;
+        f1.requested_end_ms = std::nullopt;
+        f1.effective_start_ms = std::nullopt;
+        f1.effective_end_ms = std::nullopt;
+        f1.end_reason = runner::FaultEndReason::Cleared;
+        f1.drop_counts = {0, 0};
+        f1.matched_controllers = 0;
+        f1.from_report = true;
+
+        withFaults.faults = {f0, f1};
+        const std::string json = format_timeline_json(withFaults);
+        CHECK(json.find("\"faults\": [") != std::string::npos);
+        CHECK(json.find("\"requested_start_ms\": 300,") != std::string::npos);
+        CHECK(json.find("\"requested_end_ms\": 700,") != std::string::npos);
+        CHECK(json.find("\"effective_start_ms\": 300,") != std::string::npos);
+        CHECK(json.find("\"effective_end_ms\": 700,") != std::string::npos);
+        CHECK(json.find("\"end_reason\": \"scheduled_end\",") != std::string::npos);
+        CHECK(json.find("\"tx_canceled\": 4,") != std::string::npos);
+        CHECK(json.find("\"matched_controllers\": 1") != std::string::npos);
+        CHECK(json.find("\"requested_end_ms\": null,") != std::string::npos);
+        CHECK(json.find("\"end_reason\": \"cleared\",") != std::string::npos);
+        CHECK(json.find("\"controller\": \"J1939_CAN\"") != std::string::npos);
+    }
+
+    // 3. Runner fault helpers: netsim YAML, --fault CLI spec, JSON report parsing, fallback, and 0-match finding.
+    {
+        const std::string yaml = runner::detail::format_can_netsim_yaml(5, {"J1939_CAN", "CAN2"});
+        CHECK(yaml.find("SchemaVersion: 1\n") != std::string::npos);
+        CHECK(yaml.find("SimulationStepSizeNanoseconds: 5000000\n") != std::string::npos);
+        CHECK(yaml.find("  - Name: \"J1939_CAN\"\n    Type: CAN\n") != std::string::npos);
+        CHECK(yaml.find("  - Name: \"CAN2\"\n    Type: CAN\n") != std::string::npos);
+
+        config::CanFaultConfig rule;
+        rule.network = "J1939_CAN";
+        rule.participant = "Engine";
+        rule.controller = "J1939_CAN";
+        rule.direction = config::CanFaultDirection::Tx;
+        rule.from_ms = 300;
+        rule.until_ms = 700;
+        rule.line = 12;
+        CHECK(runner::detail::format_can_fault_spec(rule) == "J1939_CAN:Engine/J1939_CAN:tx:300:700");
+
+        config::CanFaultConfig noCtrl = rule;
+        noCtrl.controller.reset();
+        noCtrl.direction = config::CanFaultDirection::Both;
+        CHECK(runner::detail::format_can_fault_spec(noCtrl) == "J1939_CAN:Engine:both:300:700");
+
+        const std::vector<config::FaultEntry> entries{config::FaultEntry{rule, "scen.yaml", 0}};
+        const std::string reportJson =
+            R"({"faults":[{"index":0,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Engine","controller":"J1939_CAN","direction":"tx","requested_start_ms":300,"requested_end_ms":700,"effective_start_ms":300.25,"effective_end_ms":699.5,"end_reason":"scheduled_end","drop_counts":{"tx_canceled":4,"rx_suppressed":0},"matched_controllers":1}]})";
+        const auto parsed = runner::detail::parse_fault_report_json(reportJson, entries);
+        CHECK(parsed.has_value());
+        CHECK_EQ(parsed->size(), std::size_t{1});
+        CHECK_EQ((*parsed)[0].requested_start_ms, std::int64_t{300});
+        CHECK((*parsed)[0].requested_end_ms == std::optional<std::int64_t>{700});
+        CHECK((*parsed)[0].effective_start_ms == std::optional<double>{300.25});
+        CHECK((*parsed)[0].effective_end_ms == std::optional<double>{699.5});
+        CHECK((*parsed)[0].end_reason == runner::FaultEndReason::ScheduledEnd);
+        CHECK_EQ((*parsed)[0].drop_counts.tx_canceled, std::uint64_t{4});
+        CHECK_EQ((*parsed)[0].matched_controllers, std::uint64_t{1});
+        CHECK_EQ((*parsed)[0].line, std::size_t{12});
+        CHECK((*parsed)[0].file == "scen.yaml");
+
+        // Fallback leaves both effective_start_ms and effective_end_ms unset (nullopt) and matched_controllers == 0.
+        const auto fb = runner::detail::fallback_fault_runs(entries);
+        CHECK_EQ(fb.size(), std::size_t{1});
+        CHECK(fb[0].end_reason == runner::FaultEndReason::Aborted);
+        CHECK(!fb[0].effective_start_ms.has_value());
+        CHECK(!fb[0].effective_end_ms.has_value());
+        CHECK_EQ(fb[0].matched_controllers, std::uint64_t{0});
+        CHECK(!fb[0].from_report);
+
+        // assess_run produces fault-unmatched warning when from_report && matched_controllers == 0.
+        runner::RunOutcome outcome;
+        outcome.end.simulation = runner::SimulationEnd::Ended;
+        runner::FaultRun unmatched = (*parsed)[0];
+        unmatched.matched_controllers = 0;
+        outcome.faults = {unmatched};
+        const auto findings = runner::assess_run(outcome);
+        const bool hasUnmatched = std::any_of(findings.begin(), findings.end(), [](const config::Finding& f) {
+            return f.code == "fault-unmatched" && f.severity == config::Severity::Warning &&
+                   f.file == "scen.yaml" && f.line == 12;
+        });
+        CHECK(hasUnmatched);
+
+        // assess_run produces fault-simulator-failed Error on non-zero exit, signal, force kill, or missing/corrupt report.
+        auto has_sim_failed = [](const runner::RunOutcome& o) {
+            const auto fs = runner::assess_run(o);
+            return std::any_of(fs.begin(), fs.end(), [](const config::Finding& f) {
+                return f.code == "fault-simulator-failed" && f.severity == config::Severity::Error;
+            });
+        };
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::Ended;
+            o.fault_simulator_exit = process::ExitStatus{.code = 1, .signal = std::nullopt};
+            CHECK(has_sim_failed(o));
+        }
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::Ended;
+            o.fault_simulator_exit = process::ExitStatus{.code = 139, .signal = 11};
+            CHECK(has_sim_failed(o));
+        }
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::Ended;
+            o.fault_simulator_killed = true;
+            CHECK(has_sim_failed(o));
+        }
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::Ended;
+            o.fault_simulator_exit = process::ExitStatus{.code = 0, .signal = std::nullopt};
+            o.fault_simulator_report_error = "fault report JSON is malformed";
+            CHECK(has_sim_failed(o));
+        }
+        // Launcher-initiated pre-start teardown (!ran && fault_simulator_stopped) must not emit
+        // fault-simulator-failed on SIGTERM, whereas ran==true or !fault_simulator_stopped still must.
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::NotStarted;
+            o.fault_simulator_exit = process::ExitStatus{.code = 143, .signal = 15};
+            o.fault_simulator_stopped = true;
+            CHECK(!has_sim_failed(o));
+        }
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::NotStarted;
+            o.fault_simulator_exit = process::ExitStatus{.code = 143, .signal = 15};
+            o.fault_simulator_stopped = false;
+            CHECK(has_sim_failed(o));
+        }
+        {
+            runner::RunOutcome o;
+            o.end.simulation = runner::SimulationEnd::Ended;
+            o.fault_simulator_exit = process::ExitStatus{.code = 143, .signal = 15};
+            o.fault_simulator_stopped = true;
+            CHECK(has_sim_failed(o));
+        }
+    }
 }

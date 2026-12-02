@@ -106,7 +106,7 @@ launch::RunRequest RequestArgument::over(const launch::RunRequest& arguments, co
         return arguments;
     }
     launch::RunRequest request = launch::with_request_file(arguments, *file, overrides);
-    if (!request.intent.connect.empty())
+    if (request.host.tool_directory.empty())
     {
         request.host.tool_directory = resolve_tool_directory(env);
     }
@@ -358,10 +358,7 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     }
     require_valid(request, command, asked);
     intent.connect = read_connect_arguments(args);
-    if (!intent.connect.empty())
-    {
-        host.tool_directory = resolve_tool_directory(env);
-    }
+    host.tool_directory = resolve_tool_directory(env);
     if (args.has("time-policy"))
     {
         const std::optional<config::TimePolicy> policy = config::time_policy_named(args.str("time-policy", ""));

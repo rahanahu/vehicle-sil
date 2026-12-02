@@ -2,7 +2,10 @@ import {
   Component,
   DOCUMENT,
   DestroyRef,
+  ElementRef,
+  Injector,
   LOCALE_ID,
+  afterNextRender,
   computed,
   effect,
   inject,
@@ -10,6 +13,7 @@ import {
   resource,
   signal,
   untracked,
+  viewChildren,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
@@ -28,9 +32,11 @@ import {
   ScenarioParamValue,
   Speed,
   caseOptionsFor,
+  checkSelectionGuidance,
   errorMessage,
   isLauncherFinishing,
   isRunActive,
+  severityRank,
 } from '@vehicle-sil/gui-client';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import { AuthToken } from '../core/auth/auth-token';
@@ -38,6 +44,7 @@ import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
+import { withoutScenarioFields } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CheckPanel } from './check-panel';
@@ -46,7 +53,7 @@ import { cutShort, failureLine, resultTone } from './labels';
 import { launcherStderr } from './launcher-stderr';
 import { LogView } from './log-view';
 import { OutsideChoice, OutsideRows, connectChoice, connectText } from './outside-connect';
-import { ParticipantStatus } from './participant-status';
+import { ParticipantStatus, countParticipantIssues } from './participant-status';
 import { RecordSignals } from './record-signals';
 import { RecordingPanel } from './recording-panel';
 import { ResultPanel } from './result-panel';
@@ -54,6 +61,7 @@ import {
   CLEARED_PAGE_INTENT,
   RECORD_AFTER_FAIL_MS_MAX,
   RunChoices,
+  RunSubTab,
   STOP_AT_MS_MAX,
   buildRunIntent,
   carriedFor,
@@ -98,6 +106,28 @@ import { TimePanel } from './time-panel';
 import { TimelineView } from './timeline-view';
 
 export { MANUAL_STAYS, RECORD_AFTER_FAIL_MS_MAX, STOP_AT_MS_MAX, readRunChoices };
+export type { RunSubTab };
+
+const SUBTABS: readonly RunSubTab[] = ['overview', 'logs', 'diagnostics'];
+
+const ANCHOR_TABS: Readonly<Record<string, RunSubTab>> = {
+  overview: 'overview',
+  'run-config': 'overview',
+  'run-result': 'overview',
+  'run-scenario': 'overview',
+  'run-timeline': 'overview',
+  'run-recording': 'overview',
+  logs: 'logs',
+  'run-log': 'logs',
+  'run-stderr': 'logs',
+  'run-problems': 'logs',
+  diagnostics: 'diagnostics',
+  'run-check': 'diagnostics',
+  'run-time': 'diagnostics',
+  'run-participants': 'diagnostics',
+  'run-findings': 'diagnostics',
+  'run-outside': 'diagnostics',
+};
 
 /** 「使う」を切り替えてから照合を頼むまでの間（ミリ秒）。続けて切り替えたら、最後の組み合わせで 1 回だけ照合する。 */
 export const CHECK_DELAY_MS = 300;
@@ -159,9 +189,14 @@ const sameStringSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
   providers: [RunSession],
   templateUrl: './run-page.html',
   styleUrl: './run-page.css',
+  host: {
+    '(click)': 'onHostClick($event)',
+  },
 })
 export class RunPage {
   private readonly document = inject(DOCUMENT);
+  private readonly injector = inject(Injector);
+  private readonly destroyRef = inject(DestroyRef);
   protected readonly auth = inject(AuthToken);
   protected readonly run = inject(RunSession);
   private readonly canMonitor = inject(CanMonitor);
@@ -178,6 +213,12 @@ export class RunPage {
   );
   /** 言語を変える前の選択（なければ null）。 */
   private readonly carried = readRunChoices(this.language.take('run'));
+  private readonly tabButtons = viewChildren<ElementRef<HTMLButtonElement>>('subtabBtn');
+  protected readonly subtabs = SUBTABS;
+  /** 実行画面で開いているサブタブ。 */
+  protected readonly activeTab = signal<RunSubTab>(this.carried?.tab ?? 'overview');
+  /** 詳細オプション（外部接続・停止時刻・録画）の開閉状態。非既定値が設定されたら自動で開く。 */
+  protected readonly advancedOpen = signal(false);
 
   /** サーバーとランチャーの情報（アプリ全体で 1 つ。ほかの部品も ServerInfo から同じものを読む）。 */
   protected readonly app = this.info.app;
@@ -251,18 +292,19 @@ export class RunPage {
     const effectiveVariant =
       this.variantChoice() ??
       (this.selected() === session.file ? (this.selectedCheck()?.variant ?? null) : null);
-    return (
+    const effectiveScenario = this.run.freeRunOverride() ? null : this.scenarioChoice();
+    const sameTarget =
       diffRunTarget(
         {
           file: this.selected(),
           variant: effectiveVariant,
-          scenario: this.scenarioChoice(),
-          case: this.caseChoice(),
-          params: this.paramOverrides(),
+          scenario: effectiveScenario,
+          case: effectiveScenario !== null ? this.caseChoice() : null,
+          params: effectiveScenario !== null ? this.paramOverrides() : {},
         },
         session,
-      ).length > 0
-    );
+      ).length > 0;
+    return sameTarget;
   });
   /** 前の実行で実際に動かした対象の短い表示（古い結果バナー用）。 */
   protected readonly sessionTargetText = computed(() => {
@@ -590,7 +632,7 @@ export class RunPage {
 
   /**
    * 次の実行で外につなぐ先（部品 <vsil-connect> が選ぶ。最初は空 = つながない）。同じページの間は実行の後も残り
-   * （「もう一度実行」も同じ先につなぐ。開始のボタンの下の 1 行がそう言う）、構成ファイルを替えると消える。言語を
+   * （再実行も同じ先につなぐ。開始のボタンの下の 1 行がそう言う）、構成ファイルを替えると消える。言語を
    * 変えて読み込み直したときは持ち越さない（黙って実機につないで始めない）。
    */
   private readonly connect = connectChoice();
@@ -661,7 +703,10 @@ export class RunPage {
         this.running()
       )
         return undefined;
-      return { file, intent: this.intent(), again: this.rechecks() };
+      const intent = this.run.freeRunOverride()
+        ? withoutScenarioFields(this.intent())
+        : this.intent();
+      return { file, intent, again: this.rechecks() };
     },
     loader: async ({ params, abortSignal }) => {
       await wait(CHECK_DELAY_MS, abortSignal);
@@ -745,24 +790,25 @@ export class RunPage {
   });
 
   /** 始められない理由（なければ空）。ランチャーやサーバーが断る理由は、帯が正面の口の `controls.start` から出す。 */
-  protected readonly blockedBy = computed<string[]>(() =>
-    blockedByReasons({
+  protected readonly blockedBy = computed<string[]>(() => {
+    const freeRun = this.run.freeRunOverride();
+    return blockedByReasons({
       selected: this.selected(),
       speedInvalid: false,
-      pauseAfterScenario: this.pauseAfterScenario(),
+      pauseAfterScenario: freeRun ? false : this.pauseAfterScenario(),
       stopAtInvalid: this.stopAtInvalid(),
-      chosenScenario: this.chosenScenario(),
-      recordAfterFailInvalid: this.recordAfterFailInvalid(),
-      paramInvalid: this.paramInvalid(),
-      scenarioChoice: this.scenarioChoice(),
+      chosenScenario: freeRun ? null : this.chosenScenario(),
+      recordAfterFailInvalid: freeRun ? false : this.recordAfterFailInvalid(),
+      paramInvalid: freeRun ? false : this.paramInvalid(),
+      scenarioChoice: freeRun ? null : this.scenarioChoice(),
       scenariosError: this.scenarios.error(),
       scenariosHasValue: this.scenarios.hasValue(),
       scenariosIsLoading: this.scenarios.isLoading(),
       checkIsLoading: this.check.isLoading(),
       checkError: this.check.error(),
       shownCheck: this.shownCheck(),
-    }),
-  );
+    });
+  });
 
   protected readonly connectionText = computed(() =>
     connectionBannerText({
@@ -813,10 +859,108 @@ export class RunPage {
   /** ログで絞る出どころ（「ランチャーのログを見る」で選ぶ）。 */
   protected readonly logSource = signal(this.carried?.logSource ?? '');
   protected readonly copyLabel = $localize`選べる範囲のパスをコピー`;
+  protected readonly subtabsLabel = $localize`実行画面のセクション`;
+
+  /** 起動したランチャーの詳細オプションに非既定値がある件数。1 件以上なら詳細オプションを自動で開く。 */
+  protected readonly activeAdvancedCount = computed(() => {
+    let count = 0;
+    if (!this.pauseAfterScenario() && this.stopAt().trim() !== '') count++;
+    if (this.startPaused() && this.chosenScenario() === null) count++;
+    if (this.connectToSend() !== null) count++;
+    if (this.chosenScenario() !== null && this.recordAfterFailMs().trim() !== '') count++;
+    if (this.recordEvents()) count++;
+    if (this.recordCan()) count++;
+    if (this.recordedSignals().size > 0) count++;
+    return count;
+  });
+  protected readonly hasActiveAdvancedOptions = computed(() => this.activeAdvancedCount() > 0);
+
+  /** 「ログ」タブのバッジ件数（標準エラーとサーバーの知らせがあるとき）。 */
+  protected readonly logsAlertCount = computed(() => {
+    const stderrCount = this.stderr() !== null ? 1 : 0;
+    const problems = this.problemGroups();
+    return stderrCount + problems.groups.length + problems.explained.length;
+  });
+
+  /** 「チェック・状態」タブの警告・エラーバッジ（照合・participant・実行中所見・遅延の問題があるとき）。 */
+  protected readonly diagnosticsBadge = computed<{ tone: 'error' | 'warn'; count: number } | null>(
+    () => {
+      let errors = 0;
+      let warnings = 0;
+      if (this.check.error()) {
+        errors++;
+      } else {
+        const check = this.shownCheck();
+        if (check) {
+          const guidance = checkSelectionGuidance(check);
+          if (guidance !== null) {
+            warnings++;
+          } else {
+            errors += check.errors;
+            warnings += check.warnings;
+          }
+        }
+      }
+      const session = this.session();
+      if (session) {
+        const participantIssues = countParticipantIssues(session.participants, {
+          interrupted: this.interrupted(),
+          launcherGone: this.launcherGone(),
+          stays: this.manualStays(),
+        });
+        errors += participantIssues.errors;
+        warnings += participantIssues.warnings;
+        if (!session.result) {
+          for (const f of session.findings) {
+            const rank = severityRank(f.severity);
+            if (rank === 0) errors++;
+            else if (rank === 1) warnings++;
+          }
+          if (this.timeCardShown() && this.time.behind()) {
+            warnings++;
+          }
+        }
+      }
+      const count = errors + warnings;
+      if (count === 0) return null;
+      return { tone: errors > 0 ? 'error' : 'warn', count };
+    },
+  );
 
   constructor() {
-    this.route?.queryParamMap.pipe(takeUntilDestroyed()).subscribe((params) => {
+    this.route?.queryParamMap?.pipe(takeUntilDestroyed()).subscribe((params) => {
       this.initialTimelineCursor.set(parseFiniteNonNegativeMs(params.get('at')));
+    });
+    this.route?.fragment?.pipe(takeUntilDestroyed()).subscribe((fragment) => {
+      if (fragment && !fragment.startsWith('token=')) this.jumpTo(fragment);
+    });
+    const view = this.document.defaultView;
+    if (view) {
+      const onHashChange = () => {
+        const hash = view.location.hash.replace(/^#/, '');
+        if (hash && !hash.startsWith('token=')) this.jumpTo(hash);
+      };
+      if (view.location.hash) {
+        const initialHash = view.location.hash.replace(/^#/, '');
+        if (initialHash && !initialHash.startsWith('token=')) this.jumpTo(initialHash);
+      }
+      view.addEventListener('hashchange', onHashChange);
+      this.destroyRef.onDestroy(() => view.removeEventListener('hashchange', onHashChange));
+    }
+    let lastAdvancedFile: string | null | undefined = undefined;
+    let prevHasAdvanced = false;
+    effect(() => {
+      const file = this.selected();
+      const active = this.hasActiveAdvancedOptions();
+      untracked(() => {
+        if (file !== lastAdvancedFile) {
+          lastAdvancedFile = file;
+          this.advancedOpen.set(active);
+        } else if (active && !prevHasAdvanced) {
+          this.advancedOpen.set(true);
+        }
+        prevHasAdvanced = active;
+      });
     });
     let lastSessionId: string | null = null;
     effect(() => {
@@ -850,14 +994,21 @@ export class RunPage {
           : {}),
         afterScenario: this.afterScenario(),
         startPaused: this.startPaused(),
+        tab: this.activeTab(),
         logSource: this.logSource(),
       }),
-      inject(DestroyRef),
+      this.destroyRef,
     );
     // 画面の欄を pageIntent に書く（外につなぐ先は部品が書く）。走行中は書かない（部品は隠れていて、照合もしない）。
     // ページを離れたら消す（ほかのページや次の読み込みに残さない）。構成ファイルを替えたら、欄はそのファイルの選択に
     // 戻り、それを書く
-    const own = computed(() => ownPageIntent(this.intent()), { equal: sameIntent });
+    const own = computed(
+      () =>
+        ownPageIntent(
+          this.run.freeRunOverride() ? withoutScenarioFields(this.intent()) : this.intent(),
+        ),
+      { equal: sameIntent },
+    );
     effect(() => {
       if (!this.running()) pageIntent.update(own());
     });
@@ -881,8 +1032,7 @@ export class RunPage {
         onRunPage: true,
       });
     });
-    const destroyRef = inject(DestroyRef);
-    destroyRef.onDestroy(() => {
+    this.destroyRef.onDestroy(() => {
       pageIntent.update(CLEARED_PAGE_INTENT);
       this.run.clearPageBlocking();
     });
@@ -941,7 +1091,7 @@ export class RunPage {
     if (!session?.intent || !this.rerunAllowed()) return;
     this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start({ ...session.intent }, session.file);
+    this.run.start({ ...session.intent }, session.file, { preserveScenario: true });
   }
 
   /** 失敗後の追加記録を付けて同じセッションを再実行する。 */
@@ -953,7 +1103,9 @@ export class RunPage {
     }
     this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file);
+    this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file, {
+      preserveScenario: true,
+    });
   }
 
   private clearInitialTimelineCursor(): void {
@@ -1000,23 +1152,75 @@ export class RunPage {
     this.rechecks.update((n) => n + 1);
   }
 
+  protected selectTab(tab: RunSubTab, focusButton = false): void {
+    this.activeTab.set(tab);
+    if (focusButton) {
+      const idx = SUBTABS.indexOf(tab);
+      const btn = this.tabButtons()[idx]?.nativeElement;
+      if (btn) {
+        btn.focus();
+        btn.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+  }
+
+  protected onTabKeydown(event: KeyboardEvent, index: number): void {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % SUBTABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + SUBTABS.length) % SUBTABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = SUBTABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    this.selectTab(SUBTABS[nextIndex], true);
+  }
+
+  protected onAdvancedToggle(event: Event): void {
+    if (event.target instanceof HTMLDetailsElement) {
+      this.advancedOpen.set(event.target.open);
+    }
+  }
+
+  protected onHostClick(event: Event): void {
+    const target = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null;
+    const href = target?.getAttribute('href');
+    if (href && ANCHOR_TABS[href.slice(1)]) {
+      event.preventDefault();
+      this.jumpTo(href.slice(1));
+    }
+  }
+
+  /** フラグメント・見出し ID に対応するサブタブへ切り替え、見出しへフォーカス・スクロールする。 */
+  protected jumpTo(targetId: string): void {
+    const id = targetId.replace(/^#/, '');
+    const tab = ANCHOR_TABS[id];
+    if (!tab) return;
+    const switched = this.activeTab() !== tab;
+    if (switched) {
+      this.activeTab.set(tab);
+    }
+    if (id !== tab) {
+      this.reveal(id, switched);
+    }
+  }
+
   /** 結果（または異常終了）のカードへ移る。 */
   protected showDetails(): void {
-    this.reveal('run-result');
+    this.jumpTo('run-result');
   }
 
   /** ランチャー自身のログに絞って、ログへ移る。 */
   protected showLauncherLog(): void {
     this.logSource.set(LAUNCHER_SOURCE);
-    this.reveal('run-log');
+    this.jumpTo('run-log');
   }
 
   protected showProblems(): void {
-    this.reveal('run-problems');
+    this.jumpTo('run-problems');
   }
 
   protected showStderr(): void {
-    this.reveal('run-stderr');
+    this.jumpTo('run-stderr');
   }
 
   protected copyRoot(path: string): void {
@@ -1025,11 +1229,22 @@ export class RunPage {
 
   /**
    * 見出しへフォーカスを移す（スクロールもする）。上に貼り付いた帯の高さは幅と中身で変わるので、見出しを窓の
-   * 真ん中へ送る（帯に隠れない）。
+   * 真ん中へ送る（帯に隠れない）。サブタブを切り替えた直後は、描画後に `[hidden]` が外れてから移す。
    */
-  private reveal(id: string): void {
-    const heading = this.document.getElementById(id);
-    heading?.focus({ preventScroll: true });
-    heading?.scrollIntoView({ block: 'center' });
+  private reveal(id: string, deferForRender = false): void {
+    const focusTarget = () => {
+      const heading = this.document.getElementById(id);
+      if (!heading || heading.closest('[hidden]')) return false;
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: 'center' });
+      return true;
+    };
+    if (!deferForRender && focusTarget()) return;
+    afterNextRender(
+      () => {
+        focusTarget();
+      },
+      { injector: this.injector },
+    );
   }
 }

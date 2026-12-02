@@ -28,6 +28,8 @@
 
 namespace vehicle_sil::runner::detail {
 
+class RunFaultSimulator;
+
 /// Per-run 0700 directory for managed child participants' POSIX local-domain sockets
 /// (`vsil-<16hex>.silkit`), cleaned up with fd-anchored checks once all children are reaped.
 /// Empty no-op on Windows.
@@ -241,11 +243,16 @@ public:
     /// connection end before the process can be waited for). -1 if none ended.
     [[nodiscard]] int gone_process(bool left);
 
-    /// Ends every participant: after a simulation, first gives the required ones stop_timeout_ms
-    /// to end by themselves; then asks the rest to stop, waits stop_timeout_ms, and ends what is
-    /// left with the processes it started. `interrupts_at_end`: the stop requests that had come
-    /// when the simulation had ended (one more cuts the first wait short).
-    void end_children(bool ran, int interrupts_at_end);
+    /// Ensures the per-run POSIX socket directory exists (when the registry is local) and returns
+    /// its path (empty on Windows or for network registries).
+    [[nodiscard]] std::string ensure_socket_dir();
+
+    /// Ends every participant (and any managed `fault_sim` child): after a simulation, first gives
+    /// the required ones stop_timeout_ms to end by themselves; then asks the rest to stop, waits
+    /// stop_timeout_ms, and ends what is left with the processes it started. `interrupts_at_end`:
+    /// the stop requests that had come when the simulation had ended (one more cuts the first wait
+    /// short).
+    void end_children(bool ran, int interrupts_at_end, RunFaultSimulator* fault_sim = nullptr);
 
     /// The participants someone started by hand: the launcher cannot end their processes. If the
     /// simulation did not start, they still wait for it: the controller aborts it, which ends them

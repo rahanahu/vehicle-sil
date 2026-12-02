@@ -69,13 +69,14 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 | `lines[]` | 入力ごとの線: 手順が置いた値と動き（下の「入力の線」） |
 | `events[]` | 省略可能（`--record-events` / `"record_events"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付きの構造化 ECU イベント（`at_ms`、`participant`、`level`、`text`。下の「仮想時刻付き ECU イベント」） |
 | `can_frames[]` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は完全に省略）: 仮想時刻付き CAN フレームの上限付き JSON プレビュー（`at_ms`、`network`、`id`、`extended`、`dlc`、`data`、省略可能な `rtr` / `fd`。下の「仮想時刻付き CAN フレーム」） |
+| `faults[]` | 省略可能（Run に選択的な CAN 障害ルールが 1 件以上宣言されているときだけ出力し、それ以外は完全に省略）: 同じ仮想時刻軸上のルール別障害コマンドおよび実効適用実績（下の「CAN 選択通信障害」） |
 | `findings[]` | 照合と実行の指摘のうち、`code` が `scenario-` で始まるもの（`run --json` と同じ形）。ECU の値が約束より遅れて届いたことを言う指摘 `control-link-late-values` は、`severity` と `code` だけで、ほかのキーは `null`（この指摘のある実行は、記録が実行ごとに違いえます）。実時間の速さの指摘（`behind-real-time`）など、ほかの指摘は入りません |
 | `limits` | 点の数の上限、捨てた点、および（有効なとき）ECU イベントや CAN フレームの上限と破棄記録（下の「上限」） |
 | `can_log` | 省略可能（`--record-can` / `"record_can"` が有効なときだけ出力し、それ以外は省略）: 併設される `.canlog` バイナリファイルの要約メタデータ（`format`、`max_bytes`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_ms`、`latest_ms`。ファイル名を含まないため同一実行は出力パスによらずバイト一致します。[バイナリ CAN リングログ（`.canlog`、形式 1）](#バイナリ-can-リングログcanlog形式-1)） |
 
 読む側は、知らないキーを無視します。知らない値（系列の `source` と `encoding`、`watch` の `mode`、条件の `op`、手順の `kind`、線の `kind` と `base_source`、`shape` の `type`）は、その部分を描かずに名前と `text` を出します。形式のバージョンを上げずに、キーと値が増えることがあります。手順の `status` は、これに入りません。[結果を決める値](scenario.md#結果を決める値)を見てください。
 
-この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
+この節のキーは、どのファイルにも全部あります。当てはまらないキーの値は `null` です。例外は最上位の `events` と `limits.events_per_participant`・`limits.events_total`・`limits.events_dropped`（`--record-events` / `"record_events"` が有効なときだけ）、最上位の `can_frames`（およびフレーム要素の省略可能な `rtr` / `fd`）、最上位の `can_log` と `limits.can_frames_per_network`・`limits.can_frames_total`・`limits.can_dropped`（`--record-can` / `"record_can"` が有効なときだけ）、最上位の `faults`（および障害要素の省略可能な `controller`・`requested_end_ms`。Run に障害ルールが 1 件以上あるときだけ）、変数の `recorded`、手順の `expect_skipped`、`file`、`name`、`call_stack`、`watch.conditions[].compare[]` の `variable`、`failed.conditions[]` の `compared`、線の `file`、`scenario` の `case` で、該当するときだけ書きます。
 
 手順の `lines` は、その手順が置いた線の、いちばん上の `lines[]` の中の位置（0 から）の配列です（書かない手順、時刻が `recorded_to_ms` より後の手順、書き込みを 1 つも送らなかった手順では空）。
 
@@ -365,6 +366,56 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
   - チャンク列（各チャンク先頭 8 バイト境界整列）: 192 バイトチャンクヘッダー（`magic = "CHNK"`、`codec = 0` 無圧縮・`1 = LZ4_BLOCK` と `2 = ZLIB_DEFLATE` は予約済み、`chunk_flags`、`first_seq`、`frame_count`、`payload_size`、`uncompressed_size`、IEEE `payload_crc32`、`min_at_ns`、`max_at_ns`、`net_mask`、`file_offset`、SplitMix64 512 ビット `id_bloom`、256 ビット `pgn_bloom`、256 ビット厳密 `sa_bitmap`）に続けて `payload_size` 分のフレームレコード（`int64 at_ns`、`uint32 id`、`uint16 net_idx`、`uint8 flags_dlc`、`uint8 data_len`、`uint8[data_len] data`）。
   - EOF Chunk Index Table（`chunk_count × 192` バイト）、Per-Network Drop Table（`network_count × 40` バイト: `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_ns`、`dropped_before_ns`）、および 64 バイトファイルフッター（`index_offset`、`drop_table_offset`、`chunk_count`、ビット `0` に `clean_close` を持つ `footer_flags`、`total_frames`、`retained_frames`、`oldest_seq`、`latest_seq`、`magic = "VSLEND01"`）。フッター書き込み前に異常終了して切り詰められたファイルでも、リーダーは先頭から健全なチャンクを順方向リカバリし `clean_close: false` として報告します。
 - **オフラインのカーソルページング・要約・密度バケット:** `Timeline.load(path)` は併設 `.canlog` が存在すれば遅延 `CanLogReader` を自動接続します（`Timeline.can_summary()`、`Timeline.can_frames(...)`、`Timeline.can_buckets(...)`。終了時は `Timeline.close()` または `with Timeline.load(...) as tl:` を使用）。`Timeline` と `python -S -m vehicle_sil_control timeline can <file>`（`*.timeline.json` と `*.canlog` の両方を受理）は、単調増加 `frame_seq` によるカーソルページング（`--after-seq`、`--before-seq`、`--direction forward|backward`。返却 `items` は常に `seq` 昇順）、チャンク走査上限付き継続カーソル（`--scan-limit-chunks`、応答に `scan_limited` と `cursor_seq`）、破棄範囲の警告（`requested_evicted`）、`--summary`、`--buckets <N>` を備えています（[タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline)）。
+
+## CAN 選択通信障害（`faults[]`）
+
+Run に 1 件以上の CAN 選択通信障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent`）、`vehicle_sil_timeline: 2` は最上位に `faults[]` 配列を含めます。障害ルールが 0 件の Run では `faults` を完全に省略し、正常 Run の出力を変えません。
+
+`can_frames[]`、`series[]`、`events[]`、`steps[]` と組み合わせることで、同一仮想時刻軸（ms）上の 4 層観測性を提供します。
+
+1. **Command（要求）**: 指定された対象・方向・区間（`network`、`participant`、任意の `controller`、`direction`、`requested_start_ms`、任意・nullable の `requested_end_ms`）。
+2. **Effective Application（実効適用）**: どこで・いつ実際に適用され、なぜ終了し、何件の配送に影響したか（`placement`、`effective_start_ms`、`effective_end_ms`、`end_reason`、`drop_counts`、`matched_controllers`）。
+3. **Bus Observer View（`can_frames[]` 無改変）**: バス観測結果である `can_frames[]` は `faults[]` によって一切改変・合成されません。
+4. **ECU Reaction（ECU 反応）**: 同じ仮想時刻軸上の ECU 変数遷移・ログ・シナリオ判定（`series[]`、`events[]`、`steps[]`）。
+
+```json
+{
+  "index": 0,
+  "placement": "can_bus_simulator",
+  "network": "J1939_CAN",
+  "participant": "Engine",
+  "controller": "J1939_CAN",
+  "direction": "tx",
+  "requested_start_ms": 200,
+  "requested_end_ms": 800,
+  "effective_start_ms": 200,
+  "effective_end_ms": 800,
+  "end_reason": "scheduled_end",
+  "drop_counts": {
+    "tx_canceled": 6,
+    "rx_suppressed": 0
+  },
+  "matched_controllers": 1
+}
+```
+
+| キー | 値 |
+|---|---|
+| `index` | Run の統合済み決定論的障害リスト（`simulation.yaml`、シナリオ、要求ファイルの順）における 0 始まりのルール添字 |
+| `placement` | シミュレーション構成上で障害が適用された位置（現在は `"can_bus_simulator"`） |
+| `network` | 対象の CAN ネットワーク名 |
+| `participant` | 対象の SIL Kit participant 名 |
+| `controller` | 省略可能: `participant` 上の対象 SIL Kit CAN コントローラー名。`network` 上の当該 `participant` の全 CAN コントローラーに適用する場合は省略 |
+| `direction` | 遮断するフレーム方向: `"tx"`、`"rx"`、または `"both"` |
+| `requested_start_ms` | 要求された半開障害区間の開始時刻（仮想ミリ秒、0 以上の整数） |
+| `requested_end_ms` | 省略可能 / nullable: 要求された半開障害区間の終了時刻（仮想ミリ秒、0 以上の整数。終端未指定の障害では `null` または省略） |
+| `effective_start_ms` | 障害ルールが実際に適用された最初の仮想時刻ステップ境界（ms）。一度も適用されなかった場合や `matched_controllers` が `0` の場合は `null` |
+| `effective_end_ms` | 障害ルールの適用が終わった仮想時刻境界（ms。予定終了・解除時刻・Run 終了時刻）。一度も適用されなかった場合は `null` |
+| `end_reason` | 障害ルールの終了理由: `"scheduled_end"`、`"cleared"`、`"run_ended"`、または `"aborted"` |
+| `drop_counts` | `{ "tx_canceled": <整数>, "rx_suppressed": <整数> }` のオブジェクト。このルールに一致したコントローラーでキャンセルされた送信要求数と抑止された受信配送数 |
+| `matched_controllers` | Run 中にこのルールと一致した SIL Kit CAN コントローラー数（`0` は未一致を示す） |
+
+- **Tap 配置の非対称性**: `can_frames[]` は `vehicle_sil_can_bus_simulator` で保護される受動バスオブザーバー（`vehicle_sil_can_tap_<network>`）が記録します。送信側への `"tx"` または `"both"` 遮断では送信前にフレームがキャンセルされるため、`[effective_start_ms, effective_end_ms)` の間はその送信元のフレームが `can_frames[]` に現れません。一方、受信側のみへの `"rx"` 遮断では送信側がバスへフレームを出し続けるため、対象受信側で `drop_counts.rx_suppressed` が増えていても `can_frames[]` にはそのフレームが記録され続けます。
 
 ## 上限
 

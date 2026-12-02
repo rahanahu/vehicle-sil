@@ -493,3 +493,81 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
     engine_link.reset();
     body_link.reset();
 }
+
+TEST_CASE(control_server_snapshot_and_values_omit_stale_values_of_disconnected_peers)
+{
+    SetTime time;
+    time.set(at(100ms), true);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time});
+    FedPeer engine(server.hub(), "Engine", "e1");
+    FedPeer body(server.hub(), "Body", "b1");
+    engine.sample(at(90ms), 11.5);
+    body.sample(at(90ms), 22.5);
+    const Client client(server);
+
+    const auto get_values = [&](const std::string& peer, v1::GetValuesReply& out) {
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        v1::GetValuesRequest req;
+        req.set_peer(peer);
+        out.Clear();
+        return client.stub->GetValues(&ctx, req, &out);
+    };
+
+    // Before disconnect: both GetSnapshot and GetValues return live values.
+    v1::GetSnapshotReply snap;
+    CHECK(client.snapshot({}, snap).ok());
+    CHECK(snap.consistent());
+    CHECK_EQ(snap.values_size(), 2);
+    CHECK(snap.values(0).peer() == "Body" && snap.values(0).has_snapshot());
+    CHECK(snap.values(1).peer() == "Engine" && snap.values(1).has_snapshot());
+    v1::GetValuesReply vals;
+    CHECK(get_values("Engine", vals).ok() && vals.has_values());
+
+    // After disconnect: GetSnapshot (all and named) and GetValues must NOT serve Engine's stale value.
+    server.hub().agent_disconnected(engine.connection);
+    CHECK(client.snapshot({}, snap).ok());
+    CHECK(snap.consistent());
+    CHECK_EQ(snap.values_size(), 2);
+    CHECK(snap.values(0).peer() == "Body" && snap.values(0).has_snapshot() &&
+          snap.values(0).snapshot().values(0).d() == 22.5);
+    CHECK(snap.values(1).peer() == "Engine" && snap.values(1).incarnation() == "e1" && !snap.values(1).has_snapshot());
+
+    CHECK(client.snapshot({"Engine"}, snap).ok());
+    CHECK_EQ(snap.values_size(), 1);
+    CHECK(snap.values(0).peer() == "Engine" && snap.values(0).incarnation() == "e1" && !snap.values(0).has_snapshot());
+
+    CHECK(get_values("Engine", vals).ok() && !vals.has_values());
+
+    // Reconnecting the same incarnation still omits stale pre-disconnect values until a fresh sample arrives.
+    double v = 0.0;
+    control::Agent agent;
+    agent.output("value", &v);
+    agent.complete_schema();
+    engine.connection = server.hub().agent_connected(control::PeerHello{"Engine", "e1", agent.schema(), 4},
+                                                     std::make_shared<SilentLink>());
+    CHECK(client.snapshot({"Engine"}, snap).ok());
+    CHECK(!snap.values(0).has_snapshot());
+    CHECK(get_values("Engine", vals).ok() && !vals.has_values());
+
+    // Once a new sample arrives on the reconnected session, live values resume.
+    engine.sample(at(100ms), 33.5);
+    CHECK(client.snapshot({"Engine"}, snap).ok());
+    CHECK(snap.consistent());
+    CHECK(snap.values(0).has_snapshot() && snap.values(0).snapshot().values(0).d() == 33.5);
+    CHECK(get_values("Engine", vals).ok() && vals.has_values() && vals.snapshot().values(0).d() == 33.5);
+
+    // Same-incarnation connection replacement WITHOUT a prior agent_disconnected() also hides stale
+    // pre-replacement values from GetSnapshot and GetValues until a fresh sample arrives on the new link.
+    const auto replaced_conn = engine.connection;
+    engine.connection = server.hub().agent_connected(control::PeerHello{"Engine", "e1", agent.schema(), 4},
+                                                     std::make_shared<SilentLink>());
+    server.hub().agent_disconnected(replaced_conn);
+    CHECK(client.snapshot({"Engine"}, snap).ok());
+    CHECK(!snap.values(0).has_snapshot());
+    CHECK(get_values("Engine", vals).ok() && !vals.has_values());
+    engine.sample(at(100ms), 44.5);
+    CHECK(client.snapshot({"Engine"}, snap).ok());
+    CHECK(snap.values(0).has_snapshot() && snap.values(0).snapshot().values(0).d() == 44.5);
+    CHECK(get_values("Engine", vals).ok() && vals.has_values() && vals.snapshot().values(0).d() == 44.5);
+}

@@ -11,6 +11,17 @@ import {
 export type DraftSpeed = Exclude<Speed, null>;
 import { GUI_FRONT, lastOperation, readableSignal } from './gui-client';
 
+/** Removes scenario-specific fields from an intent when Tier 2 FreeRun override is active. */
+export function withoutScenarioFields(intent: Intent): Intent {
+  const next: Intent = { ...intent };
+  delete next.scenario;
+  delete next.case;
+  delete next.params;
+  delete next.after_scenario;
+  delete next.record_after_fail_ms;
+  return next;
+}
+
 /** Active Run-page launch target and validation state shared with Tier 2 header controls. */
 export interface LaunchDraft {
   readonly file: string | null;
@@ -51,6 +62,10 @@ export class RunCommands {
   /** Target speed chosen in Tier 2 while idle (controls initial launch speed on and off /). */
   readonly draftSpeed = this.draftSpeedState.asReadonly();
 
+  private readonly freeRunOverrideState = signal(false);
+  /** Whether Tier 2 FreeRun override strips scenario fields on Start without altering / selection. */
+  readonly freeRunOverride = this.freeRunOverrideState.asReadonly();
+
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`（いつ消えるかは正面の口が決める: 次の
@@ -72,12 +87,15 @@ export class RunCommands {
   }
 
   /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
-  start(intent: Intent, file: string): void {
+  start(intent: Intent, file: string, options: { preserveScenario?: boolean } = {}): void {
     const draftSpeed = this.draftSpeedState();
-    const effective =
+    let effective =
       draftSpeed !== undefined && intent.speed === undefined
         ? { ...intent, speed: draftSpeed }
         : intent;
+    if (!options.preserveScenario && this.freeRunOverrideState()) {
+      effective = withoutScenarioFields(effective);
+    }
     this.draftSpeedState.set(undefined);
     this.send('start', () => this.front.run.start(effective, { file }));
   }
@@ -100,6 +118,16 @@ export class RunCommands {
   /** Set or clear the Tier 2 idle target speed override used for the next launch. */
   setDraftSpeed(speed: DraftSpeed | undefined): void {
     this.draftSpeedState.set(speed);
+  }
+
+  /** Enable or disable Tier 2 FreeRun launch override. */
+  setFreeRunOverride(enabled: boolean): void {
+    this.freeRunOverrideState.set(enabled);
+  }
+
+  /** Toggle Tier 2 FreeRun launch override. */
+  toggleFreeRunOverride(): void {
+    this.freeRunOverrideState.update((value) => !value);
   }
 
   /** Clear transient page-level check/validation blocking when leaving the Run page. */

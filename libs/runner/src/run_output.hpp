@@ -98,6 +98,9 @@ public:
     /// also kept for last_line(), and a statistics line with its counts is not shown (see above).
     void on_line(std::size_t index, std::string_view line);
 
+    /// A line written by a runner-managed infrastructure child (such as vehicle_sil_can_bus_simulator).
+    void on_extra_line(const std::string& source, std::string_view line);
+
     /// serve / serve --once: writes the event "outside" of each bridge whose counts were held back and are
     /// due at `now` (OutsideNote::due()). The thread that watches the simulation, at each look.
     void outside_due(std::chrono::steady_clock::time_point now);

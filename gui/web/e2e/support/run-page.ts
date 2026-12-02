@@ -22,16 +22,22 @@ export const WORDS = {
     title: '実行 - vehicle-sil',
     configFile: '構成ファイル',
     recheck: '照合し直す',
-    again: 'もう一度実行',
+    start: '開始',
     syncing: 'サーバーと揃うまで',
+    subtabOverview: '実行・シナリオ',
+    subtabLogs: 'ログ',
+    subtabDiagnostics: 'チェック・状態',
   },
   en: {
     run: 'Run',
     title: 'Run - vehicle-sil',
     configFile: 'Configuration file',
     recheck: 'Check again',
-    again: 'Run again',
+    start: 'Start',
     syncing: 'in sync with the server',
+    subtabOverview: 'Overview / Scenario',
+    subtabLogs: 'Logs',
+    subtabDiagnostics: 'Check & Status',
   },
 } as const;
 
@@ -45,12 +51,12 @@ export async function openRun(page: Page, language: Language = 'ja'): Promise<vo
   await expect(page).toHaveTitle(WORDS[language].title);
 }
 
-/** 状態の帯の開始のボタン（開始 / もう一度実行）。 */
+/** 状態の帯の開始のボタン。 */
 export function startButton(page: Page) {
   return page.getByTestId('start');
 }
 
-/** 状態の帯の停止のボタン（停止 / 止めています）。開始とは別の要素で、いつも開始の後ろにある。 */
+/** 状態の帯の停止のボタン。開始とは別の要素で、いつも開始の後ろにある。 */
 export function stopButton(page: Page) {
   return page.getByTestId('stop');
 }
@@ -111,9 +117,35 @@ export async function selectOption(
   await expect(panel).toHaveCount(0);
 }
 
+/** 実行画面のサブタブ名。 */
+export type RunSubTab = 'overview' | 'logs' | 'diagnostics';
+
+/** 実行画面のサブタブを切り替える。 */
+export async function selectRunTab(page: Page, tab: RunSubTab): Promise<void> {
+  const button = page.getByTestId(`run-subtab-${tab}`);
+  if ((await button.getAttribute('aria-selected')) !== 'true') {
+    await button.click();
+  }
+  await expect(button).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId(`run-tabpanel-${tab}`)).toBeVisible();
+}
+
+/** 構成ファイルカード内の「詳細オプション」を開く（すでに開いていればそのまま）。 */
+export async function openAdvancedOptions(page: Page): Promise<Locator> {
+  await selectRunTab(page, 'overview');
+  const details = page.getByTestId('advanced-options');
+  const isOpen = await details.evaluate((el) => (el as HTMLDetailsElement).open);
+  if (!isOpen) {
+    await page.getByTestId('advanced-options-summary').click();
+  }
+  await expect.poll(() => details.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+  return details;
+}
+
 /** 構成ファイルを選び、その照合の結果が出るまで待つ。 */
 export async function choose(page: Page, file: string, language: Language = 'ja'): Promise<void> {
   await inSync(page, language);
+  await selectRunTab(page, 'overview');
   const select = page.getByRole('combobox', { name: WORDS[language].configFile });
   await expect(select).toBeEnabled();
   if ((await chosenFile(page, language).textContent())?.trim() !== file) {
@@ -124,8 +156,10 @@ export async function choose(page: Page, file: string, language: Language = 'ja'
     await checked;
   }
   await expect(chosenFile(page, language)).toHaveText(file);
-  await expect(page.getByTestId('check-outcome')).toBeVisible();
-  await expect(page.getByRole('button', { name: WORDS[language].recheck })).toBeEnabled();
+  await expect(page.getByTestId('check-outcome')).toBeAttached();
+  await expect(
+    page.getByTestId('check-card').locator('button', { hasText: WORDS[language].recheck }),
+  ).toBeEnabled();
 }
 
 /** 始めて、サーバーが付けた実行の識別子を返す。 */

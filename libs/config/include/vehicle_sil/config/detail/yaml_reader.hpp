@@ -180,6 +180,285 @@ protected:
                read_number(detail::to_string(tree().val(node)), value);
     }
 
+    /// True if an unquoted YAML 1.2 Core Schema scalar would be parsed as null, bool, int, or float
+    /// rather than a string (matches CoreLoader in tests/schema/test_schemas.py).
+    static bool is_yaml12_non_string(std::string_view text)
+    {
+        if (text.empty() || text == "~" || text == "null" || text == "Null" || text == "NULL" ||
+            text == "true" || text == "True" || text == "TRUE" || text == "false" || text == "False" ||
+            text == "FALSE" || text == ".nan" || text == ".NaN" || text == ".NAN")
+        {
+            return true;
+        }
+        std::size_t i = 0;
+        if (text[i] == '+' || text[i] == '-')
+        {
+            ++i;
+        }
+        if (i == text.size())
+        {
+            return false;
+        }
+        const std::string_view body = text.substr(i);
+        if (body == ".inf" || body == ".Inf" || body == ".INF")
+        {
+            return true;
+        }
+        if (i == 0 && text.size() > 2 && text[0] == '0' && text[1] == 'o')
+        {
+            return std::all_of(text.begin() + 2, text.end(), [](char c) { return c >= '0' && c <= '7'; });
+        }
+        if (i == 0 && text.size() > 2 && text[0] == '0' && text[1] == 'x')
+        {
+            return std::all_of(text.begin() + 2, text.end(),
+                               [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+        }
+        if (std::all_of(body.begin(), body.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
+        {
+            return true;
+        }
+        std::size_t p = 0;
+        if (body[p] == '.')
+        {
+            ++p;
+            if (p == body.size() || std::isdigit(static_cast<unsigned char>(body[p])) == 0)
+            {
+                return false;
+            }
+            while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p])) != 0)
+            {
+                ++p;
+            }
+        }
+        else if (std::isdigit(static_cast<unsigned char>(body[p])) != 0)
+        {
+            while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p])) != 0)
+            {
+                ++p;
+            }
+            if (p < body.size() && body[p] == '.')
+            {
+                ++p;
+                while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p])) != 0)
+                {
+                    ++p;
+                }
+            }
+        }
+        else
+        {
+            return false;
+        }
+        if (p < body.size())
+        {
+            if (body[p] != 'e' && body[p] != 'E')
+            {
+                return false;
+            }
+            ++p;
+            if (p < body.size() && (body[p] == '+' || body[p] == '-'))
+            {
+                ++p;
+            }
+            if (p == body.size() || std::isdigit(static_cast<unsigned char>(body[p])) == 0)
+            {
+                return false;
+            }
+            while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p])) != 0)
+            {
+                ++p;
+            }
+        }
+        return p == body.size();
+    }
+
+    // --- CAN selective fault rules ---
+
+    /// Reads a "faults" list (of simulation.yaml, a scenario, or a run request). Rejects unknown
+    /// keys, duplicate keys, missing required keys, and invalid types/ranges. Entries with valid
+    /// field syntax are returned (cross-field / topology rules are checked by check_faults()).
+    std::vector<CanFaultConfig> read_faults(ryml::id_type node, const std::string& prefix = {},
+                                            bool require_quoted_strings = false)
+    {
+        static const std::vector<std::string> kFaultKeys = {
+            "network", "participant", "controller", "direction", "from_ms", "until_ms"};
+        std::vector<CanFaultConfig> out;
+        if (!tree().is_seq(node))
+        {
+            error("value", doc().line(node),
+                  prefix + "faults must be a list of CAN fault rules ([{ network: CAN1, participant: Engine, direction: "
+                           "both, from_ms: 100, until_ms: 500 }]), not " +
+                      shown_value(node));
+            return out;
+        }
+        const auto read_non_empty_string = [&](ryml::id_type child, const std::string& at, const std::string& key,
+                                               std::string& value) -> bool {
+            if (!is_scalar(child) || is_null(child))
+            {
+                error("value", doc().line(child), at + ": " + key + " must be a non-empty string, not " + shown_value(child));
+                return false;
+            }
+            const bool isQuoted = tree().is_val_quoted(child);
+            if (require_quoted_strings && !isQuoted)
+            {
+                error("value", doc().line(child), at + ": " + key + " must be a non-empty string, not " + shown_value(child));
+                return false;
+            }
+            const std::string text = detail::to_string(tree().val(child));
+            if (text.empty() || (!require_quoted_strings && !isQuoted && is_yaml12_non_string(text)))
+            {
+                error("value", doc().line(child), at + ": " + key + " must be a non-empty string, not " + shown_value(child));
+                return false;
+            }
+            const auto control = std::find_if(text.begin(), text.end(), [](char c) {
+                return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+            });
+            if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
+            {
+                error("value", doc().line(child),
+                      at + ": " + key + " must be UTF-8 text on one line without control characters");
+                return false;
+            }
+            value = text;
+            return true;
+        };
+        std::size_t index = 0;
+        for (auto item = tree().first_child(node); item != ryml::NONE; item = tree().next_sibling(item), ++index)
+        {
+            const std::string at = prefix + "faults[" + std::to_string(index) + "]";
+            const std::size_t itemLine = doc().line(item);
+            if (!tree().is_map(item))
+            {
+                error("value", itemLine,
+                      at + " must be a mapping with network, participant, direction, from_ms and until_ms, not " +
+                          shown_value(item));
+                continue;
+            }
+            CanFaultConfig entry;
+            entry.line = itemLine;
+            bool ok = true;
+            bool hasNetwork = false;
+            bool hasParticipant = false;
+            bool hasDirection = false;
+            bool hasFrom = false;
+            bool hasUntil = false;
+            std::map<std::string, std::size_t> seen;
+            for (auto child = tree().first_child(item); child != ryml::NONE; child = tree().next_sibling(child))
+            {
+                const std::string key = detail::to_string(tree().key(child));
+                if (!first_occurrence(seen, key, child, at + ": "))
+                {
+                    ok = false;
+                    continue;
+                }
+                if (key == "network")
+                {
+                    hasNetwork = true;
+                    ok = read_non_empty_string(child, at, key, entry.network) && ok;
+                }
+                else if (key == "participant")
+                {
+                    hasParticipant = true;
+                    ok = read_non_empty_string(child, at, key, entry.participant) && ok;
+                }
+                else if (key == "controller")
+                {
+                    std::string controller;
+                    if (read_non_empty_string(child, at, key, controller))
+                    {
+                        entry.controller = std::move(controller);
+                    }
+                    else
+                    {
+                        ok = false;
+                    }
+                }
+                else if (key == "direction")
+                {
+                    hasDirection = true;
+                    const bool validScalar = is_scalar(child) && !is_null(child) &&
+                                             (!require_quoted_strings || tree().is_val_quoted(child));
+                    const std::optional<CanFaultDirection> dir =
+                        validScalar ? can_fault_direction_named(detail::to_string(tree().val(child))) : std::nullopt;
+                    if (dir)
+                    {
+                        entry.direction = *dir;
+                    }
+                    else
+                    {
+                        error("value", doc().line(child),
+                              at + ": direction must be tx, rx or both, not " + shown_value(child));
+                        ok = false;
+                    }
+                }
+                else if (key == "from_ms" || key == "until_ms")
+                {
+                    const bool isFrom = key == "from_ms";
+                    if (isFrom)
+                    {
+                        hasFrom = true;
+                    }
+                    else
+                    {
+                        hasUntil = true;
+                    }
+                    const std::int64_t min = isFrom ? 0 : 1;
+                    std::int64_t value = 0;
+                    if (!plain_integer(child, value) || value < min || value > kMaxMillis)
+                    {
+                        error("value", doc().line(child),
+                              at + ": " + key + " must be an integer from " + std::to_string(min) + " to " +
+                                  std::to_string(kMaxMillis) + ", not " + shown_value(child));
+                        ok = false;
+                    }
+                    else if (isFrom)
+                    {
+                        entry.from_ms = value;
+                    }
+                    else
+                    {
+                        entry.until_ms = value;
+                    }
+                }
+                else
+                {
+                    unknown_key(child, key, at + ": ", kFaultKeys);
+                    ok = false;
+                }
+            }
+            if (!hasNetwork)
+            {
+                error("missing-key", itemLine, at + " has no network: add network: <CAN network name>");
+                ok = false;
+            }
+            if (!hasParticipant)
+            {
+                error("missing-key", itemLine, at + " has no participant: add participant: <participant name>");
+                ok = false;
+            }
+            if (!hasDirection)
+            {
+                error("missing-key", itemLine, at + " has no direction: add direction: tx, rx or both");
+                ok = false;
+            }
+            if (!hasFrom)
+            {
+                error("missing-key", itemLine, at + " has no from_ms: add from_ms: <start time in ms>");
+                ok = false;
+            }
+            if (!hasUntil)
+            {
+                error("missing-key", itemLine, at + " has no until_ms: add until_ms: <end time in ms>");
+                ok = false;
+            }
+            if (ok)
+            {
+                out.push_back(std::move(entry));
+            }
+        }
+        return out;
+    }
+
     // --- parameters ---
 
     /// A "params" mapping (of the configuration, of a variant, of a scenario): each name with its

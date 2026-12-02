@@ -147,7 +147,7 @@ TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
 {
     check_text(errors_of("{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}"),
                "bench.json, line 3: unknown key 'conect': did you mean 'connect'? (the keys here: vehicle_sil_run_request, "
-               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios)\n");
+               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, faults)\n");
     // What the caller decides is not in the file.
     CHECK(errors_of(with("\"timeline\": \"t.json\"")).find("unknown key 'timeline'") != std::string::npos);
     CHECK(errors_of(with("\"file\": \"sim.yaml\"")).find("unknown key 'file'") != std::string::npos);
@@ -1254,4 +1254,49 @@ TEST_CASE(allow_scenarios_request_file_validation_and_run_wide_params)
         const Checked checked = check_file(r);
         CHECK(codes(checked, "request-params-unused").empty());
     }
+}
+
+TEST_CASE(request_file_reads_and_merges_can_faults)
+{
+    const RequestFile file = file_of(
+        with(R"("faults": [
+          {"network": "J1939_CAN", "participant": "Engine", "direction": "both", "from_ms": 0, "until_ms": 100},
+          {"network": "J1939_CAN", "participant": "Dashboard", "controller": "CAN1", "direction": "rx", "from_ms": 50, "until_ms": 200}
+        ])"));
+    CHECK_EQ(file.intent.faults.size(), std::size_t{2});
+    CHECK(file.intent.faults[0].network == "J1939_CAN" && file.intent.faults[0].participant == "Engine" &&
+          !file.intent.faults[0].controller.has_value() && file.intent.faults[0].direction == CanFaultDirection::Both &&
+          file.intent.faults[0].from_ms == 0 && file.intent.faults[0].until_ms == 100);
+    CHECK(file.intent.faults[1].controller == std::optional<std::string>("CAN1") &&
+          file.intent.faults[1].direction == CanFaultDirection::Rx && file.intent.faults[1].from_ms == 50 &&
+          file.intent.faults[1].until_ms == 200);
+    CHECK(file.fields == list("faults"));
+
+    // Inline serve intent also accepts faults.
+    const RequestFileRead inlineRead = read_request_intent(
+        R"({"faults": [{"network": "CAN1", "participant": "A", "direction": "tx", "from_ms": 10, "until_ms": 20}]})",
+        "intent");
+    CHECK(inlineRead.file && inlineRead.file->intent.faults.size() == 1 &&
+          inlineRead.file->intent.faults[0].direction == CanFaultDirection::Tx);
+
+    // Merge preserves request-file faults followed by caller faults and records origin.
+    RunRequest caller;
+    caller.intent.faults.push_back(CanFaultConfig{"CAN2", "Brake", std::nullopt, CanFaultDirection::Tx, 10, 30, 0});
+    const RunRequest merged = with_request_file(caller, file);
+    CHECK_EQ(merged.intent.faults.size(), std::size_t{3});
+    CHECK(merged.intent.faults[0].participant == "Engine" && merged.intent.faults[2].participant == "Brake");
+    CHECK(merged.origin.has("faults"));
+
+    // Rejects invalid fault entries in JSON (unquoted strings, bad direction, unknown keys, missing keys, bad range).
+    CHECK(errors_of(with("\"faults\": {}")).find("faults must be a list") != std::string::npos);
+    CHECK(errors_of(with(R"("faults": [{"network": 1, "participant": "Engine", "direction": "tx", "from_ms": 0, "until_ms": 10}])"))
+              .find("network must be a non-empty string") != std::string::npos);
+    CHECK(errors_of(with(R"("faults": [{"network": "CAN1", "participant": "Engine", "direction": "all", "from_ms": 0, "until_ms": 10}])"))
+              .find("direction must be tx, rx or both") != std::string::npos);
+    CHECK(errors_of(with(R"("faults": [{"network": "CAN1", "participant": "Engine", "direction": "tx", "from_ms": -1, "until_ms": 10}])"))
+              .find("from_ms must be an integer from 0") != std::string::npos);
+    CHECK(errors_of(with(R"("faults": [{"network": "CAN1", "participant": "Engine", "direction": "tx", "from_ms": 0, "until_ms": 10, "bad": 1}])"))
+              .find("unknown key 'bad'") != std::string::npos);
+    CHECK(errors_of(with(R"("faults": [{"network": "CAN1", "direction": "tx", "from_ms": 0, "until_ms": 10}])"))
+              .find("faults[0] has no participant") != std::string::npos);
 }

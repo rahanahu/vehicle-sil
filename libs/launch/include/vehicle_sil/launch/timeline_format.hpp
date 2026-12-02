@@ -7,6 +7,7 @@
 #pragma once
 
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/runner/run_outcome.hpp"
 #include "vehicle_sil/scenario/can_log.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
@@ -47,6 +48,8 @@ struct TimelineInput
     bool record_events = false;
     /// Opt-in virtual-timestamped CAN frames requested via RunIntent::record_can.
     bool record_can = false;
+    /// Per-rule selective CAN fault command and effective application telemetry (empty = omitted).
+    std::vector<runner::FaultRun> faults{};
     /// The findings of the check and of the run; the file takes those of the scenario
     /// (timeline_takes_finding()).
     std::vector<config::Finding> findings{};

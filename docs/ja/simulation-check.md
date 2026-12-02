@@ -230,6 +230,17 @@
 | `record-participant-unusable` | エラー | `--record` / `"record"` の participant はサンプリングできません（無効、機種で除外、`describe: false`、`--describe` 失敗、`--no-control`、未対応の制御バージョン・トランスポート、ステップ幅のない実時間動作）。 | ステップ動作する SIL Kit 制御対応の participant を有効・記述済みにするか、`--record` / `"record"` から外します。 |
 | `record-variable-absent` | エラー | `--record` / `"record"` の変数が、この機種の participant の `variables` 対応で `absent: true` になっています。 | この機種の指定から外すか、`variables` の対応を見直します。 |
 | `record-unknown-variable` | エラー | `--record` / `"record"` に書かれた変数がその participant にありません。 | 変数名を直します（指摘の文が近い名前を挙げます）。 |
+| `fault-interval` | エラー | `faults` のエントリの半開区間 `[from_ms, until_ms)` が不正です（`from_ms < 0`、`until_ms <= from_ms`、または `10^12` ms を超過）。 | `0 <= from_ms < until_ms <= 10^12` を満たすように指定します。 |
+| `fault-delimiter` | エラー | `faults` のエントリに予約区切り文字（`network` / `participant` / `controller` 内の `:`、または `participant` / `controller` 内の `/`）が含まれています。 | 対象名から `:` や `/` を除いて指定します。 |
+| `fault-network` | エラー | `faults` のエントリの `network` が `networks` にありません。 | `network` を直すか（指摘の文が近い名前を挙げます）、`networks` に追加します。 |
+| `fault-network-kind` | エラー | `faults` のエントリの `network` が CAN 以外です（選択的な `faults` は CAN ネットワークのみ対象です）。 | CAN ネットワークを指定するか、エントリを削除します。 |
+| `fault-tool-missing` | エラー | `faults` ルールの実行に必要な `vehicle_sil_can_bus_simulator` が、`vehicle_sil_launch` の隣にも `PATH` の絶対パスディレクトリにも見つかりません。 | `vehicle_sil_can_bus_simulator` をビルドし、`vehicle_sil_launch` の隣または `PATH` 上に配置します。 |
+| `fault-participant` | 警告（`--strict` で失敗。空文字時はエラー） | `faults` のエントリの `participant` が `participants` にないか無効化されているため（`enabled: false` / `--disable`）、コントローラーに 0 件一致になり得ます。 | `participant` を直すか（指摘の文が近い名前を挙げます）、participant を有効にします。 |
+| `fault-participant-network` | 警告（`--strict` で失敗） | `--describe` 済みの対象 `participant` が `network` 上に CAN コントローラーを持たないため（`controller` 省略時）、0 件一致になります。 | `network`・`participant`（または `network_names`）を確認します。 |
+| `fault-controller` | 警告（`--strict` で失敗） | `--describe` 済みの対象 `participant` の `network` 上に、指定された `controller` が見つかりません（J1939 は実行ファイルのネットワーク名、Raw CAN は `<name>.raw`）。 | `controller` を直すか（指摘の文が候補一覧と近い名前を挙げます）、`controller` を省略してそのネットワーク上の全 CAN コントローラーを対象にします。 |
+| `fault-duration-short` | 警告（`--strict` で失敗） | 障害区間の長さ `until_ms - from_ms` が `time_step_ms`（`step_sim`）より短いため、効果がないか量子化され得ます。 | `[from_ms, until_ms)` を `time_step_ms` 以上に広げるか、`time_step_ms` を小さくします。 |
+| `fault-step-alignment` | 警告（`--strict` で失敗） | `from_ms` または `until_ms` が `time_step_ms`（`step_sim`）の倍数ではありません。障害境界はシミュレーターのステップ境界で評価されます。 | `from_ms` と `until_ms` を `time_step_ms` の倍数に揃えるか、`time_step_ms` を小さくします。 |
+| `fault-coarse-step` | 警告（`--strict` で失敗） | CAN `faults` 指定時に `time_step_ms` が既知の最小 ECU ステップ幅より大きく、CAN フレーム時刻と障害区間が `time_step_ms` に量子化されます。 | 指摘の文が示す値へ `time_step_ms` を下げるか、`time_step_ms` を省略して自動決定を使います。 |
 | `usage` | エラー | 引数のエラーです（`--json` のときの JSON だけ）。 | 標準エラーの使い方に従って、引数を直します。 |
 | `internal` | エラー | `vehicle_sil_launch` 自身の想定外の失敗です（`--json` のときの JSON だけ）。 | 標準エラーの理由を確認します。 |
 

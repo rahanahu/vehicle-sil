@@ -15,13 +15,14 @@ h2 {
   margin: 0;
 }
 
-h2:focus-visible {
-  outline: 2px solid var(--mat-sys-primary);
+h2:focus-visible,
+[role='tabpanel']:focus-visible {
+  outline: 2px solid var(--pw-accent);
   outline-offset: 2px;
 }
 
 app-run-status {
-  margin-block-end: var(--app-space-3);
+  margin-block-end: var(--app-space-2);
 }
 
 .can-chip-bar {
@@ -30,11 +31,11 @@ app-run-status {
   align-items: center;
   justify-content: space-between;
   gap: var(--app-space-2);
-  margin-block-end: var(--app-space-3);
+  margin-block-end: var(--app-space-2);
   padding: var(--app-space-2) var(--app-space-3);
-  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
+  border: 1px solid var(--pw-border);
   border-radius: 8px;
-  background: var(--pw-surface, var(--mat-sys-surface-container-low));
+  background: var(--pw-surface);
   box-shadow: var(--pw-shadow-sm);
 }
 
@@ -52,6 +53,109 @@ app-run-status {
   margin-block-end: var(--app-space-3);
 }
 
+.subtabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin-block-end: var(--app-space-3);
+  border-block-end: 1px solid var(--pw-border);
+}
+
+.subtabs::-webkit-scrollbar {
+  display: none;
+}
+
+.subtab {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--pw-text-muted);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.subtab:hover:not([aria-selected='true']) {
+  color: var(--pw-text);
+  background: var(--pw-surface-2);
+}
+
+.subtab[aria-selected='true'] {
+  color: var(--pw-accent-ink);
+  background: var(--pw-accent-soft);
+}
+
+.subtab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--pw-accent);
+}
+
+.subtab:focus-visible,
+.advanced-options-summary:focus-visible {
+  outline: 2px solid var(--pw-accent);
+  outline-offset: -2px;
+}
+
+.subtab-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid var(--pw-warn-border);
+  border-radius: 999px;
+  background: var(--pw-warn-soft);
+  color: var(--pw-warn-ink);
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.subtab-badge[data-tone='error'] {
+  border-color: var(--pw-error-border);
+  background: var(--pw-error-soft);
+  color: var(--pw-error-ink);
+}
+
+.visually-hidden,
+.banner:not(.shown),
+.action-error:empty {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+[role='tabpanel'][hidden] {
+  display: none;
+}
+
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--app-space-3);
+}
+
 .manual-timeline-header,
 .config-card-header {
   display: flex;
@@ -60,8 +164,8 @@ app-run-status {
   gap: var(--app-space-2);
 }
 
-.manual-timeline-header .timeline-link,
-.config-card-header .refresh-lists-btn {
+.timeline-link,
+.refresh-lists-btn {
   white-space: nowrap;
 }
 
@@ -72,7 +176,7 @@ app-run-status {
   gap: 2px var(--app-space-1);
   margin: 0 0 var(--app-space-2);
   padding: var(--app-space-1) var(--app-space-2);
-  border-inline-start: 3px solid var(--mat-sys-tertiary, var(--mat-sys-outline));
+  border-inline-start: 3px solid var(--mat-sys-tertiary);
   border-radius: var(--mat-sys-corner-small);
   background: var(--mat-sys-surface-container-high);
   color: var(--mat-sys-on-surface);
@@ -80,10 +184,7 @@ app-run-status {
   overflow-wrap: anywhere;
 }
 
-/*
- * 中身の領域が広ければ 2 列（左: 選ぶ、照合。右: 実行の様子）、狭ければ 1 列。
- * 1 列のとき、実行した後は実行の様子を先に並べる（列の箱を display: contents にして、order で並べ替える）。
- */
+/* 広いときは 2 列、狭いときは 1 列にして実行結果を上に出す */
 .columns {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -100,7 +201,11 @@ app-run-status {
 
 @container content (inline-size >= 1000px) {
   .columns {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    grid-template-columns: minmax(0, 4.5fr) minmax(0, 7.5fr);
+  }
+
+  .diagnostics-columns {
+    grid-template-columns: minmax(0, 5.5fr) minmax(0, 6.5fr);
   }
 
   .column {
@@ -119,7 +224,6 @@ mat-card-content {
   overflow-wrap: anywhere;
 }
 
-/* 知らせの帯。読み上げの領域（接続）は中身がない間も置き、見た目からは消す */
 .banner {
   display: flex;
   flex-wrap: wrap;
@@ -134,17 +238,6 @@ mat-card-content {
   overflow-wrap: anywhere;
 }
 
-.banner:not(.shown),
-.action-error:empty {
-  position: absolute;
-  inline-size: 1px;
-  block-size: 1px;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-
 .banner.error {
   background: var(--mat-sys-error-container);
   color: var(--mat-sys-on-error-container);
@@ -154,15 +247,14 @@ mat-card-content {
   margin: 0;
 }
 
-.connect-summary {
-  margin: 0 0 var(--app-space-3);
+.connect-summary,
+.action-error {
+  margin: 0 0 var(--app-space-2);
   overflow-wrap: anywhere;
 }
 
 .action-error {
-  margin: 0 0 var(--app-space-3);
   color: var(--mat-sys-error);
-  overflow-wrap: anywhere;
 }
 
 .picker {
@@ -226,6 +318,72 @@ mat-card-content {
   gap: var(--app-space-1) var(--app-space-3);
 }
 
+.advanced-options {
+  margin-block-start: var(--app-space-3);
+  border: 1px solid var(--pw-border-subtle);
+  border-radius: 6px;
+  background: var(--pw-surface-2);
+}
+
+.advanced-options-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--app-space-1) var(--app-space-2);
+  min-block-size: 36px;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  list-style: none;
+  font: var(--mat-sys-label-large);
+  color: var(--pw-text);
+}
+
+.advanced-options-summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-chevron {
+  display: inline-block;
+  flex: none;
+  color: var(--pw-text-muted);
+  transition: transform 120ms ease;
+}
+
+.advanced-options[open] > .advanced-options-summary > .advanced-chevron {
+  transform: rotate(90deg);
+}
+
+.advanced-options-summary:hover {
+  background: var(--pw-surface-muted);
+}
+
+.advanced-options[open] > .advanced-options-summary:hover {
+  border-radius: 5px 5px 0 0;
+}
+
+.advanced-summary-title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.advanced-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--pw-border);
+  border-radius: 999px;
+  background: var(--pw-accent-soft);
+  color: var(--pw-accent-ink);
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.advanced-options-body {
+  padding: var(--app-space-2) 10px 10px;
+  border-block-start: 1px solid var(--pw-border-subtle);
+}
+
 .start-paused,
 .record-events,
 .record-can {
@@ -260,6 +418,10 @@ mat-card-content {
   gap: var(--app-space-2);
 }
 
+.quick-jumps {
+  margin-block-start: var(--app-space-2);
+}
+
 .problems {
   margin: 0;
   padding-inline-start: 1.25em;
@@ -276,7 +438,6 @@ mat-card-content {
   color: var(--mat-sys-on-surface-variant);
 }
 
-/* ランチャーの標準エラー: 最後の行を目立たせ、最初の行はたたむ。長い行は折り返す（横にはみ出さない） */
 .stderr {
   margin: var(--app-space-2) 0 0;
   padding: var(--app-space-2);
@@ -286,7 +447,7 @@ mat-card-content {
   background: var(--mat-sys-surface-container-low);
   color: var(--mat-sys-on-surface-variant);
   font: var(--mat-sys-body-small);
-  font-family: ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+  font-family: var(--app-font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -311,4 +472,10 @@ mat-card-content {
 
 .scenario-title {
   opacity: 0.7;
+}
+
+@media (forced-colors: active) {
+  .subtab[aria-selected='true']::after {
+    border-block-end-color: Highlight;
+  }
 }

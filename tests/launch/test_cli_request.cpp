@@ -103,7 +103,7 @@ TEST_CASE(cli_request_check_maps_all_fields_and_merges_request_file)
             "record_can": true
         })"}});
 
-    // Pure CLI without --request or --connect leaves tool_directory empty.
+    // Pure CLI without --request or --connect still resolves tool_directory (used for CAN fault simulator lookup).
     {
         const cli::Args args = parse_args(
             Subcommand::Check,
@@ -118,7 +118,7 @@ TEST_CASE(cli_request_check_maps_all_fields_and_merges_request_file)
         CHECK(parsed.file_only);
         const launch::RunRequest& r = parsed.request;
         check_text(r.host.config, "sim.yaml");
-        CHECK(r.host.tool_directory.empty());
+        CHECK(r.host.tool_directory == std::filesystem::path("/fake/launcher/bin"));
         CHECK(r.host.describe_timeout == std::chrono::milliseconds(1500));
         CHECK_EQ(r.host.start_timeout_ms, std::int64_t{4000});
         CHECK_EQ(r.host.stop_timeout_ms, std::int64_t{3000});

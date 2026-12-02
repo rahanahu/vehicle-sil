@@ -39,7 +39,7 @@ inline constexpr int kEventsFormat = 4;
 inline constexpr int kVersionFormat = 1;
 /// What this launcher can do, by name, for a reader that asks "is it there" instead of comparing
 /// versions (`version --json`'s "features"). Names are only added.
-inline constexpr std::array<std::string_view, 45> kFeatures{"events",
+inline constexpr std::array<std::string_view, 46> kFeatures{"events",
                                                             "stdin-commands",
                                                             "check-variables",
                                                             "speed",
@@ -83,6 +83,7 @@ inline constexpr std::array<std::string_view, 45> kFeatures{"events",
                                                             "record-can",
                                                             "dynamic-scenarios",
                                                             "can-live",
+                                                            "faults",
                                                             "can-ring-log"};
 
 /// `version`: "vehicle_sil_launch <version>\n".
@@ -307,6 +308,9 @@ public:
     /// "outside" (run --connect): what the bridge of `network` has counted so far (the result's
     /// outside[].to_outside and from_outside). Not dropped, unlike "log".
     void outside(const std::string& network, std::uint64_t to_outside, std::uint64_t from_outside) override;
+    /// "fault": per-rule selective CAN fault command and effective application telemetry, emitted
+    /// inside the active run window before the run's result.
+    void fault(const runner::FaultRun& fault) override;
     /// One of the run's findings, with the fields of the results' "findings".
     void finding(const std::string& file, const config::Finding& finding) override;
     /// The simulation's virtual time as the controller sees it, and how it goes.

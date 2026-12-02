@@ -25,6 +25,56 @@
 
 namespace vehicle_sil::runner {
 
+/// Fixed SIL Kit participant name used by the runner-managed CAN bus simulator.
+inline constexpr std::string_view kFaultSimulatorName = "vehicle_sil_can_bus_simulator";
+
+/// How a selective CAN fault rule ended in a run.
+enum class FaultEndReason : std::uint8_t
+{
+    ScheduledEnd,
+    Cleared,
+    RunEnded,
+    Aborted,
+};
+
+/// "scheduled_end", "cleared", "run_ended", or "aborted".
+[[nodiscard]] const char* fault_end_reason_name(FaultEndReason reason) noexcept;
+[[nodiscard]] std::optional<FaultEndReason> fault_end_reason_named(std::string_view name) noexcept;
+
+/// Per-rule drop counters reported by the fault injector.
+struct FaultDropCounts
+{
+    std::uint64_t tx_canceled = 0;
+    std::uint64_t rx_suppressed = 0;
+
+    friend bool operator==(const FaultDropCounts&, const FaultDropCounts&) = default;
+};
+
+/// Per-rule selective CAN fault command and effective application telemetry for one run.
+struct FaultRun
+{
+    std::size_t index = 0;
+    std::string placement{"can_bus_simulator"};
+    std::string network;
+    std::string participant;
+    std::optional<std::string> controller{};
+    config::CanFaultDirection direction = config::CanFaultDirection::Both;
+    std::int64_t requested_start_ms = 0;
+    std::optional<std::int64_t> requested_end_ms{};
+    std::optional<double> effective_start_ms{};
+    std::optional<double> effective_end_ms{};
+    FaultEndReason end_reason = FaultEndReason::Aborted;
+    FaultDropCounts drop_counts{};
+    std::uint64_t matched_controllers = 0;
+    /// True when populated from vehicle_sil_can_bus_simulator's --fault-report JSON; false on fallback.
+    bool from_report = false;
+    /// Declaring source provenance for findings (1-based line, declaring file or "" for simulation config).
+    std::size_t line = 0;
+    std::string file{};
+
+    friend bool operator==(const FaultRun&, const FaultRun&) = default;
+};
+
 /// How the launcher asks a participant to stop, in messages: "SIGTERM" (POSIX) or "Ctrl+Break"
 /// (Windows).
 [[nodiscard]] std::string_view stop_request_name();
@@ -403,6 +453,22 @@ struct RunOutcome
     std::vector<std::string> real_time_peers{};
     /// What went over the networks; empty if the simulation did not start.
     std::optional<RunTraffic> traffic{};
+    /// Per-rule selective CAN fault command and effective application telemetry, in rule order.
+    /// Empty when the run declared no fault rules.
+    std::vector<FaultRun> faults{};
+    /// Managed vehicle_sil_can_bus_simulator exit status if it exited during the run (for failure diagnostics).
+    std::optional<process::ExitStatus> fault_simulator_exit{};
+    /// Managed vehicle_sil_can_bus_simulator did not join within start_timeout_ms.
+    bool fault_simulator_missing = false;
+    /// Managed vehicle_sil_can_bus_simulator was asked to stop by the launcher (SIGTERM / Ctrl+Break)
+    /// while still running (mirrors ParticipantRun::ending == Ending::Stopped).
+    bool fault_simulator_stopped = false;
+    /// Managed vehicle_sil_can_bus_simulator had to be terminated by force during shutdown.
+    bool fault_simulator_killed = false;
+    /// Non-empty when the simulator ran but --fault-report was missing, unreadable, or malformed.
+    std::string fault_simulator_report_error{};
+    /// Last error line emitted by vehicle_sil_can_bus_simulator, if any (for failure diagnostics).
+    std::string fault_simulator_last_line{};
 };
 
 /// Judges a run: the errors (they fail it), warnings and notes, each about the participant (with

@@ -21,7 +21,7 @@ const std::vector<std::string> kKeys{"vehicle_sil_run_request", "variant",      
                                      "connect",                 "time_policy",  "speed",       "start_paused",
                                      "strict",                  "stop_at_ms",   "late_tolerance_ms", "after_scenario",
                                      "record",                  "record_after_fail_ms", "record_events", "record_can",
-                                     "can_max_bytes",           "allow_scenarios"};
+                                     "can_max_bytes",           "allow_scenarios",      "faults"};
 
 class Reader : private config::detail::YamlReader
 {
@@ -232,6 +232,10 @@ public:
             else if (key == "allow_scenarios")
             {
                 intent.allow_scenarios = flag(child, key);
+            }
+            else if (key == "faults")
+            {
+                intent.faults = read_faults(child, "", /*require_quoted_strings=*/true);
             }
             if (findings_.size() == before)
             {

@@ -3,7 +3,7 @@
 // させるので、この試験だけの GUI サーバーを起動する。
 import { expect, test } from '@playwright/test';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
-import { RUN_TIMEOUT, WORDS, choose, result, start } from './support/run-page';
+import { RUN_TIMEOUT, WORDS, choose, openAdvancedOptions, result, start } from './support/run-page';
 import { stopRun } from './support/variables-page';
 
 const CONTROL_FEATURES =
@@ -24,6 +24,7 @@ test('started paused with a control server: it waits before the first step, and 
     await page.goto(server.url);
     await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
     await choose(page, 'simulation.yaml');
+    await openAdvancedOptions(page);
     await page.getByTestId('stop-at-ms').fill('1000');
     await page.getByTestId('start-paused').getByRole('checkbox').check();
     const request = page.waitForRequest(

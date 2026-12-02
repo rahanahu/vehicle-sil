@@ -126,6 +126,8 @@ steps:
     within_ms: 200
 ```
 
+To suppress CAN traffic selectively by network, participant, controller, and direction (`tx`, `rx`, or `both`) without editing `simulation.yaml`, declare top-level `faults` directly in the scenario file (usable with `check`, `run`, and `test`).
+
 ## File format
 
 A scenario is written in YAML (or in JSON, if the file starts with `{`). Keep it in a file of its own, separate from the configuration file.
@@ -148,6 +150,7 @@ How the format grows:
 | `cases` | No | Named execution cases (`<name>: { params?, only? }`). Overrides parameters per case and optionally narrows `only`. See [Named cases (`cases`, `--case`)](#named-cases-cases---case). |
 | `inputs` | No | Declarations per input (variable → `{ dither: <waveform> }`). Overlays a fine dither on the input from the start of the scenario. See [Overlaying a dither](#overlaying-a-dither-dither). |
 | `end_ms` | No | Optional virtual end time in milliseconds (`0` to `10^12`). When all steps pass, the scenario holds until `end_ms` before finishing. Must not be earlier than the static end of the steps. |
+| `faults` | No | Selective CAN communication fault rules (`network`, `participant`, optional `controller`, `direction`: `tx`/`rx`/`both`, `from_ms`, `until_ms`). Declaring `faults` in a scenario lets `check`, `run`, and `test` run fault injection without editing `simulation.yaml`. See [Selective CAN fault injection](simulation-config.md#selective-can-fault-injection-faults). |
 | `steps` | Yes | The list of steps (at least 1). They run in order from the top. |
 
 ### Step keys
@@ -379,6 +382,14 @@ To check that a value was applied in such a scenario, use `expect` with `within_
 ### Participants with a variable map (`variables`)
 
 If a participant in the configuration file has `variables` (a variable map), the scenario uses the names and values after mapping (see [simulation-config.md](simulation-config.md#matching-variable-names-and-values-variables)). The configuration file absorbs the differences in names and units between executables, so one scenario is enough. A variable converted with a linear expression becomes a real, and rounding can make the value read back differ from the value written. Compare such values with `near` and `tolerance`.
+
+### Disconnected Control peers (`PeerDisconnected`)
+
+When a Control Peer disconnects (`PeerInfo::connected == false`), its cached last value is invalidated at the virtual disconnect time `t_disc` (delivered synchronously at virtual-time step boundaries). Until the same participant reconnects and sends a newer sample (`t > t_disc`), its variables are treated as unavailable (`PeerDisconnected`):
+
+- `expect`, `wait_until`, `within_ms`, `hold_for_ms`, and `expect` beside `ramp`/`wave` (including variable-to-variable comparisons on either side) never pass on stale cached values from before `t_disc`; failure details report `participant '<name>' disconnected at <t> ms`.
+- Likewise, Control Server `GetSnapshot` and `GetValues` omit stale cached values of disconnected peers (`PeerInfo::connected == false`).
+- **Scope**: This guard applies specifically to **Control Peer disconnection** (`PeerInfo::connected == false`). A live ECU disconnected only from the CAN bus (by `ecu.connected: false` or CAN `faults`) keeps its Control link open and continues reporting its own variables. Scenarios verifying bus loss on live ECUs should therefore assert an explicit timeout or loss-detection state variable on the receiving ECU (such as `Dashboard.dashboard.engine_lost: true`).
 
 ## Writes
 
@@ -1425,6 +1436,7 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 | `scenario-variable-compare` | Runtime variable-to-variable comparisons (`{ variable: <participant>.<variable> }`) in `expect` and `wait_until` | `variable` in a condition is an unknown-key or type error. |
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` post-failure passive tail recording into `--timeline` | `--record-after-fail-ms` is a usage error and `"record_after_fail_ms"` is an unknown-key error. |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` during free-run, `scenario_start` / `scenario_result` events, and `result.scenarios[]` | `--allow-scenarios` is a usage error, `"allow_scenarios"` is an unknown-key error, and `run_scenario` is an unknown command. |
+| `faults` | Top-level `faults` in `simulation.yaml`, scenarios, and run requests, per-run `vehicle_sil_can_bus_simulator` management, `faults[]` in `timeline.json`, and `"fault"` events in Events v4 | `faults` is an unknown-key error. |
 
 [simulation-events.md](simulation-events.md) lists every `features` name.
 

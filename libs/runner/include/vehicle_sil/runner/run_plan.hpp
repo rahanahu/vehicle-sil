@@ -92,6 +92,12 @@ struct RunChoices
     bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunIntent::record_can when RunLent::events is present).
     bool live_can = false;
+    /// Per-run selective CAN fault rules from RunIntent::faults.
+    std::vector<config::CanFaultConfig> faults{};
+    /// Declaring file for `faults` (request file path if from --request, else empty).
+    std::string intent_faults_file{};
+    /// Resolved executable path for vehicle_sil_can_bus_simulator (used only when merged faults are non-empty).
+    std::filesystem::path can_bus_simulator_executable{};
 };
 
 /// What the plan knows of one participant of the run beside its entry in the configuration: what
@@ -171,6 +177,11 @@ struct RunPlan
     bool control_server = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
+    /// Merged selective CAN fault rules for this run in deterministic order
+    /// (config.faults, then scenario.faults, then intent.faults). Isolated per run.
+    std::vector<config::FaultEntry> faults{};
+    /// Resolved executable path of vehicle_sil_can_bus_simulator (empty when `faults` is empty).
+    std::filesystem::path can_bus_simulator_executable{};
 
     /// The configuration of `check` (a check that passed has one).
     [[nodiscard]] const config::SimulationConfig& config() const { return *check.config; }

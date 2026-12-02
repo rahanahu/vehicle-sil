@@ -6,6 +6,7 @@ import {
   RUN_TIMEOUT,
   choose,
   languageOf,
+  openAdvancedOptions,
   openRun,
   start,
   stopIfRunning,
@@ -53,6 +54,7 @@ test('shows unattached and not-recording banners, Run-page CAN chip, and live Ra
   // 3. 実行の画面で CAN 記録を有効にするとチップが出て、開始後にフレーム数と /can へのリンクが出る
   await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
   await choose(page, 'forever.yaml');
+  await openAdvancedOptions(page);
   await page.getByTestId('record-can').getByRole('checkbox').check();
   await expect(page.getByTestId('run-can-chip')).toBeVisible();
   await start(page);

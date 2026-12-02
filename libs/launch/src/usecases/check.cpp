@@ -50,6 +50,34 @@ std::vector<std::string> outside_names(const std::vector<config::NetworkOutside>
     return names;
 }
 
+/// Collects all declared CAN fault rules from configuration, scenario (if present), and run intent.
+std::vector<config::FaultEntry> collect_fault_entries(const config::SimulationConfig& config,
+                                                      const std::optional<scenario::ScenarioCheck>& scenario_check,
+                                                      const RunIntent& intent,
+                                                      const config::RequestOrigin& origin)
+{
+    std::vector<config::FaultEntry> out;
+    for (std::size_t i = 0; i < config.faults.size(); ++i)
+    {
+        out.push_back(config::FaultEntry{config.faults[i], {}, i});
+    }
+    if (scenario_check && scenario_check->scenario)
+    {
+        const auto& sf = scenario_check->scenario->faults;
+        for (std::size_t i = 0; i < sf.size(); ++i)
+        {
+            out.push_back(config::FaultEntry{sf[i], scenario_check->file, i});
+        }
+    }
+    for (std::size_t i = 0; i < intent.faults.size(); ++i)
+    {
+        const std::string file =
+            origin.has("faults") && !origin.file.empty() && intent.faults[i].line > 0 ? origin.file : std::string{};
+        out.push_back(config::FaultEntry{intent.faults[i], file, i});
+    }
+    return out;
+}
+
 /// Empties NetworkOutside::arguments of a network that an error about connecting it is about: a
 /// command that a run cannot use is not shown.
 void drop_unusable_commands(config::CheckReport& report)
@@ -558,13 +586,24 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             return usage;
         }
     }
-    if (report.config && options.file_only && !connect.empty())
+    if (report.config && options.file_only)
     {
-        // Only the form and the names: no tool is looked for.
-        config::ConnectCheck checked = config::check_connections(*report.config, {}, connect, nullptr);
-        report.findings.insert(report.findings.end(), checked.findings.begin(), checked.findings.end());
-        report.outside = std::move(checked.outside);
-        drop_unusable_commands(report);
+        if (!connect.empty())
+        {
+            // Only the form and the names: no tool is looked for.
+            config::ConnectCheck checked = config::check_connections(*report.config, {}, connect, nullptr);
+            report.findings.insert(report.findings.end(), checked.findings.begin(), checked.findings.end());
+            report.outside = std::move(checked.outside);
+            drop_unusable_commands(report);
+        }
+        const std::vector<config::FaultEntry> fault_entries =
+            collect_fault_entries(*report.config, std::nullopt, intent, request.origin);
+        if (!fault_entries.empty())
+        {
+            std::vector<config::Finding> fault_findings =
+                config::check_faults(*report.config, {}, std::nullopt, fault_entries, nullptr);
+            report.findings.insert(report.findings.end(), fault_findings.begin(), fault_findings.end());
+        }
     }
     if (!report.config || options.file_only)
     {
@@ -855,6 +894,25 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                 list + " in " + request.origin.file + (unused_record.size() == 1 ? " is" : " are") +
                     " not used because no --timeline file was given; pass --timeline <file> to write a timeline",
                 0, "", ""});
+        }
+    }
+    {
+        const std::vector<config::FaultEntry> fault_entries =
+            collect_fault_entries(*report.config, report.scenario, intent, request.origin);
+        if (!fault_entries.empty())
+        {
+            std::optional<config::FaultTools> fault_tools;
+            if (host.descriptions.empty() && !host.tool_directory.empty())
+            {
+                config::FaultTools ft;
+                ft.launcher_dir = host.tool_directory;
+                ft.find = [dir = host.tool_directory](std::string_view name) { return find_tool(name, dir); };
+                fault_tools = std::move(ft);
+            }
+            std::vector<config::Finding> fault_findings =
+                config::check_faults(*report.config, report.participants, report.run_timing, fault_entries,
+                                     fault_tools ? &*fault_tools : nullptr);
+            report.findings.insert(report.findings.end(), fault_findings.begin(), fault_findings.end());
         }
     }
     finalize(report);

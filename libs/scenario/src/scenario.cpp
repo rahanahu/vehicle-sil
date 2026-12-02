@@ -114,6 +114,19 @@ void Reader::read()
         out_.params_incomplete = true;
         return;
     }
+    if (decl.faults_node != ryml::NONE)
+    {
+        if (context_.dynamic)
+        {
+            error("scenario-faults-dynamic", doc().line(decl.faults_node),
+                  "faults cannot be declared in a dynamic scenario (run_scenario): declare CAN fault rules before "
+                  "the run starts in simulation.yaml, a static scenario, or the run request");
+        }
+        else
+        {
+            scenario_.faults = read_faults(decl.faults_node, "");
+        }
+    }
     out_.cases = decl.case_names;
     scenario_.cases = decl.case_names;
     bool rootParamsIncomplete = decl.params_incomplete;
