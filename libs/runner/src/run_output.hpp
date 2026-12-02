@@ -32,13 +32,15 @@ namespace vehicle_sil::runner::detail {
 ///
 /// Lock: `mutex_` guards the order of the lines (one line at a time, a participant's line with
 /// its log file) and the log files. It is taken last but for the event stream's own mutex,
-/// RunObservers::write_line and, to tell the state of the bridges, TimeCommands' mutex (through
-/// RunControls::set_outside(), then the event stream's, as TimeCommands' mutex always does): the
-/// order is `mutex_`, then TimeCommands'. The reverse never happens: what runs under TimeCommands'
-/// mutex (the command and state observers, `accepted`, on_detach) writes events and never calls
-/// this object. No other lock of the run is taken while `mutex_` is held. hold() gives it to
-/// the caller, who then must not call say(), on_line() or anything that takes another lock of the
-/// run. event() does not take it (the RunEvents keep themselves).
+/// RunObservers::write_line, ChildOutputGate's mutex (when releasing buffered startup lines after
+/// emitting `participant_started`), and, to tell the state of the bridges, TimeCommands' mutex
+/// (through RunControls::set_outside(), then the event stream's, as TimeCommands' mutex always
+/// does): the order is `mutex_`, then ChildOutputGate's or TimeCommands'. The reverse never
+/// happens: ChildOutputGate releases its own mutex before calling on_line(), and what runs under
+/// TimeCommands' mutex (the command and state observers, `accepted`, on_detach) writes events and
+/// never calls this object. hold() gives `mutex_` to the caller, who then must not call say(),
+/// on_line() or anything that violates this lock order. event() does not take it (the RunEvents
+/// keep themselves).
 ///
 /// The bridges of --connect: their statistics lines that read_outside_counts() reads are the
 /// launcher's to read while the bridge runs: they go to the log file, and their counts to the event
@@ -63,6 +65,8 @@ public:
     public:
         /// As RunOutput::say().
         void say(const std::string& text) const { out_.say_held(text); }
+        /// As RunOutput::on_line(), when the output lock is already held.
+        void on_line(std::size_t index, std::string_view line) const { out_.on_line_held(index, line); }
 
     private:
         friend class RunOutput;
@@ -137,6 +141,7 @@ public:
 private:
     void write(const std::string& line) const;
     void say_held(const std::string& text) const;
+    void on_line_held(std::size_t index, std::string_view line);
     /// The line of participant `index` as people see it: a "log" event, or a line with its tag. Under the lock.
     void show(std::size_t index, std::string_view line) const;
     /// What the plan says the participant `index` connects (RunPlan::members: fixed before the run,

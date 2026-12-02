@@ -167,6 +167,11 @@ bool RunOutput::open_logs(RunOutcome& outcome)
 void RunOutput::on_line(std::size_t index, std::string_view line)
 {
     const std::lock_guard lock(mutex_);
+    on_line_held(index, line);
+}
+
+void RunOutput::on_line_held(std::size_t index, std::string_view line)
+{
     if (logs_[index])
     {
         *logs_[index] << line << '\n' << std::flush;

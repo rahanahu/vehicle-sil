@@ -9,9 +9,12 @@
 #include <silkit/services/orchestration/string_utils.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <exception>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #ifndef _WIN32
@@ -328,9 +331,222 @@ std::vector<std::string> participant_arguments(const config::SimulationConfig& c
     return arguments;
 }
 
+std::size_t start_worker_count(std::size_t task_count, unsigned int hardware_threads) noexcept
+{
+    if (task_count <= 1)
+    {
+        return task_count;
+    }
+    const std::size_t cap = std::clamp<std::size_t>(hardware_threads, 1, kMaxStartConcurrency);
+    return std::min(task_count, cap);
+}
+
+ChildOutputGate::ChildOutputGate(LineSink forward, std::size_t max_buffered_lines) :
+  forward_(std::move(forward)), max_buffered_lines_(max_buffered_lines)
+{
+}
+
+void ChildOutputGate::on_line(std::string_view line)
+{
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (state_ == State::Buffering)
+        {
+            if (early_lines_.size() < max_buffered_lines_)
+            {
+                early_lines_.emplace_back(line);
+                return;
+            }
+            cv_.wait(lock, [this] { return state_ != State::Buffering; });
+        }
+        if (state_ != State::Released)
+        {
+            return;
+        }
+    }
+    if (forward_)
+    {
+        forward_(line);
+    }
+}
+
+std::vector<std::string> ChildOutputGate::release()
+{
+    std::vector<std::string> buffered;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        state_ = State::Released;
+        buffered = std::move(early_lines_);
+    }
+    cv_.notify_all();
+    return buffered;
+}
+
+void ChildOutputGate::abandon() noexcept
+{
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != State::Buffering)
+        {
+            return;
+        }
+        state_ = State::Abandoned;
+        early_lines_.clear();
+    }
+    cv_.notify_all();
+}
+
+std::vector<StartSlot> run_start_tasks(const std::vector<StartTask>& tasks, const StartTaskSpawner& spawn,
+                                       bool allow_parallel, std::size_t max_workers_override)
+{
+    std::vector<StartSlot> slots(tasks.size());
+    if (tasks.empty())
+    {
+        return slots;
+    }
+
+    struct AbandonOnException
+    {
+        const std::vector<StartTask>& task_list;
+        bool completed = false;
+        ~AbandonOnException()
+        {
+            if (completed)
+            {
+                return;
+            }
+            for (const StartTask& task : task_list)
+            {
+                if (task.gate)
+                {
+                    task.gate->abandon();
+                }
+            }
+        }
+    } guard{tasks};
+
+    std::atomic<bool> stop_spawning{false};
+    const auto run_one = [&](std::size_t task_index) {
+        const StartTask& task = tasks[task_index];
+        StartSlot& slot = slots[task_index];
+        slot.skipped = false;
+        try
+        {
+            slot.pid = spawn(task_index, task);
+            slot.started = true;
+        }
+        catch (const process::StartError& e)
+        {
+            slot.start_error = one_line(e.what());
+            if (task.stops_on_failure)
+            {
+                stop_spawning.store(true, std::memory_order_release);
+            }
+        }
+    };
+
+    const std::size_t worker_count = [&]() -> std::size_t {
+        if (!allow_parallel || tasks.size() <= 1)
+        {
+            return 1;
+        }
+        if (max_workers_override > 0)
+        {
+            return std::min(tasks.size(), std::clamp<std::size_t>(max_workers_override, 1, kMaxStartConcurrency));
+        }
+        return start_worker_count(tasks.size(), std::thread::hardware_concurrency());
+    }();
+
+    if (worker_count <= 1)
+    {
+        for (std::size_t i = 0; i < tasks.size(); ++i)
+        {
+            if (stop_spawning.load(std::memory_order_acquire))
+            {
+                break;
+            }
+            run_one(i);
+        }
+        guard.completed = true;
+        return slots;
+    }
+
+    std::atomic<std::size_t> next{0};
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+
+    const auto worker = [&] {
+        try
+        {
+            for (;;)
+            {
+                if (stop_spawning.load(std::memory_order_acquire))
+                {
+                    return;
+                }
+                const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= tasks.size() || stop_spawning.load(std::memory_order_acquire))
+                {
+                    return;
+                }
+                run_one(index);
+            }
+        }
+        catch (...)
+        {
+            stop_spawning.store(true, std::memory_order_release);
+            const std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error)
+            {
+                first_error = std::current_exception();
+            }
+        }
+    };
+
+    struct JoinAll
+    {
+        std::vector<std::thread> threads;
+        ~JoinAll()
+        {
+            for (std::thread& t : threads)
+            {
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        }
+    };
+
+    {
+        JoinAll pool;
+        pool.threads.reserve(worker_count - 1);
+        for (std::size_t w = 1; w < worker_count; ++w)
+        {
+            try
+            {
+                pool.threads.emplace_back(worker);
+            }
+            catch (...)
+            {
+                break;
+            }
+        }
+        worker();
+    }
+
+    if (first_error)
+    {
+        std::rethrow_exception(first_error);
+    }
+    guard.completed = true;
+    return slots;
+}
+
 RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutcome& outcome, std::filesystem::path base) :
   ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base))
 {
+    gates_.resize(ctx.config.participants.size());
     children_.resize(ctx.config.participants.size());
 }
 
@@ -360,11 +576,89 @@ Waited RunParticipants::wait_until(std::chrono::milliseconds timeout, int interr
 
 bool RunParticipants::start_children(const std::string& uri, Which which)
 {
+    std::vector<std::unique_ptr<process::Process>> staged(ctx_.config.participants.size());
+    const StartTaskSpawner spawn = [&staged](std::size_t /*task_index*/, const StartTask& task) -> long {
+        process::ProcessOptions options;
+        options.working_directory = task.working_directory;
+        const std::shared_ptr<ChildOutputGate> gate = task.gate;
+        options.on_line = [gate](process::Stream, std::string_view line) { gate->on_line(line); };
+        options.environment = task.environment;
+        try
+        {
+            auto proc = std::make_unique<process::Process>(task.executable, task.arguments, std::move(options));
+            const long pid = proc->id();
+            staged[task.participant_index] = std::move(proc);
+            return pid;
+        }
+        catch (const process::StartError&)
+        {
+            throw;
+        }
+        catch (const std::system_error& e)
+        {
+            throw process::StartError(e.what(), process::StartError::Cause::System);
+        }
+    };
+    const auto claim = [this, &staged](std::size_t /*task_index*/, std::size_t participant_index) {
+        children_[participant_index] = std::move(staged[participant_index]);
+    };
+    return start_children_with(uri, which, spawn, claim, kPlatformAllowsParallelProcessStart);
+}
+
+bool RunParticipants::start_children_with(
+    const std::string& uri, Which which, const StartTaskSpawner& spawn,
+    const std::function<void(std::size_t task_index, std::size_t participant_index)>& claim,
+    bool allow_parallel, std::size_t max_workers_override)
+{
+    enum class EntryKind
+    {
+        OtherPass,
+        Disabled,
+        Manual,
+        Task,
+    };
+    struct EntryPlan
+    {
+        EntryKind kind = EntryKind::OtherPass;
+        std::size_t task_index = 0;
+        std::filesystem::path executable{};
+        std::string written_executable{};
+        std::vector<std::string> arguments{};
+    };
+
     const auto workDir = without_dots(std::filesystem::absolute(base_));
+#ifndef _WIN32
+    if (!config::registry_on_network(ctx_.config))
+    {
+        for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
+        {
+            const config::ParticipantConfig& p = ctx_.config.participants[i];
+            if (ctx_.plan.members[i].outside.has_value() == (which == Which::Bridges) && p.enabled && !p.manual)
+            {
+                socket_dir_.ensure_created();
+                break;
+            }
+        }
+    }
+#endif
+
+    const auto normalize_participant_executable = [](const std::filesystem::path& path) {
+#ifdef _WIN32
+        return process::normalize_executable_path(path);
+#else
+        return without_dots(std::filesystem::absolute(path));
+#endif
+    };
+    const std::string listen_value(config::listen_variable_value(ctx_.config));
+
+    // Prepare (main thread, configuration order): classify participants and build StartTasks
+    // without emitting events or holding RunOutput's lock.
+    std::vector<EntryPlan> entries(ctx_.config.participants.size());
+    std::vector<StartTask> tasks;
+    tasks.reserve(ctx_.config.participants.size());
     for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
     {
         const config::ParticipantConfig& p = ctx_.config.participants[i];
-        ParticipantRun& run = outcome_.participants[i];
         const std::optional<config::NetworkOutside>& outside = ctx_.plan.members[i].outside;
         const bool bridge = outside.has_value();
         if (bridge != (which == Which::Bridges))
@@ -373,7 +667,7 @@ bool RunParticipants::start_children(const std::string& uri, Which which)
         }
         if (!p.enabled)
         {
-            out_.say("not starting " + p.name + ": disabled");
+            entries[i].kind = EntryKind::Disabled;
             continue;
         }
         // The one list for the process, the command to start it by hand and the events. A bridge's
@@ -390,67 +684,133 @@ bool RunParticipants::start_children(const std::string& uri, Which which)
                                               ctx_.plan.ecu_start_margin.count());
         }
         const std::filesystem::path& checked_executable = ctx_.check.participants[i].executable;
-        const auto normalize_participant_executable = [](const std::filesystem::path& path) {
-#ifdef _WIN32
-            return process::normalize_executable_path(path);
-#else
-            return without_dots(std::filesystem::absolute(path));
-#endif
-        };
         if (p.manual)
         {
-            const std::filesystem::path executable =
+            entries[i].kind = EntryKind::Manual;
+            entries[i].executable =
                 checked_executable.empty() ? std::filesystem::path{} : normalize_participant_executable(checked_executable);
-            const std::string written =
+            entries[i].written_executable =
                 p.command.empty() ? std::string{} : config::expand_placeholders({p.command.front()}, "", "").front();
-            show_manual(p, executable, written, arguments, workDir);
+            entries[i].arguments = std::move(arguments);
             continue;
         }
+
         const std::filesystem::path executable = normalize_participant_executable(checked_executable);
-#ifndef _WIN32
-        if (!config::registry_on_network(ctx_.config))
-        {
-            socket_dir_.ensure_created();
-        }
-#endif
-        out_.say("starting " + p.name + ": " + command_text(executable, arguments));
-        process::ProcessOptions options;
+        StartTask task;
+        task.participant_index = i;
+        task.stops_on_failure = p.required || bridge;
+        task.executable = executable;
+        task.arguments = std::move(arguments);
         // A bridge in its own directory (bridge_working_directory()), a participant of the file in
         // the configuration file's.
-        options.working_directory = bridge ? config::bridge_working_directory(executable) : workDir;
-        options.on_line = [this, i](process::Stream, std::string_view line) { out_.on_line(i, line); };
+        task.working_directory = bridge ? config::bridge_working_directory(executable) : workDir;
         // Always, so that the value decides and not one that the launcher inherited: "1" if other
         // computers may reach the registry, although these participants connect to it at a loopback
         // address (uri_for_participants()), so that they do not listen on loopback only; else "0".
-        options.environment.emplace_back(kListenOnNetworkVariable, config::listen_variable_value(ctx_.config));
+        task.environment.emplace_back(kListenOnNetworkVariable, listen_value);
 #ifndef _WIN32
         // Always, so that an inherited value does not leak into network runs or when no per-run
         // directory was created (an empty value clears any inherited one).
-        options.environment.emplace_back(kSocketDirectoryVariable, socket_dir_.path());
+        task.environment.emplace_back(kSocketDirectoryVariable, socket_dir_.path());
 #endif
-        try
+        task.gate = std::make_shared<ChildOutputGate>([this, i](std::string_view line) { out_.on_line(i, line); });
+        entries[i].kind = EntryKind::Task;
+        entries[i].task_index = tasks.size();
+        tasks.push_back(std::move(task));
+    }
+
+    struct AbandonUnclaimedGates
+    {
+        const std::vector<StartTask>& task_list;
+        ~AbandonUnclaimedGates()
         {
-            // Its lines wait (RunOutput::on_line() takes the output's lock) until its "started" event is out.
-            const auto held = out_.hold();
-            children_[i] = std::make_unique<process::Process>(executable, arguments, std::move(options));
-            out_.event([&](RunEvents& e) {
-                std::vector<std::string> command{process::shown_path(executable)};
-                command.insert(command.end(), arguments.begin(), arguments.end());
-                e.participant_started(p.name, children_[i]->id(), command, run.log);
-            });
-        }
-        catch (const std::exception& e)
-        {
-            run.start_error = one_line(e.what());
-            out_.event([&](RunEvents& stream) { stream.participant_not_started(p.name, run.start_error); });
-            out_.say(p.name + " could not be started: " + run.start_error);
-            if (p.required || bridge)
+            for (const StartTask& task : task_list)
             {
-                return false;
+                if (task.gate)
+                {
+                    task.gate->abandon();
+                }
             }
         }
+    } abandon_unclaimed{tasks};
+
+    // Execute child starts (bounded parallel on Windows, main-thread sequential on POSIX).
+    const std::vector<StartSlot> slots = run_start_tasks(tasks, spawn, allow_parallel, max_workers_override);
+
+    std::size_t first_fatal_index = ctx_.config.participants.size();
+    for (std::size_t t = 0; t < tasks.size(); ++t)
+    {
+        if (!slots[t].start_error.empty() && tasks[t].stops_on_failure)
+        {
+            first_fatal_index = std::min(first_fatal_index, tasks[t].participant_index);
+        }
     }
-    return true;
+
+    // Fold in configuration order (main thread): emit disabled/manual/started/not_started in
+    // file order, claim every started child so end_children() reaps it even on partial failure, and
+    // drain each child's ChildOutputGate under RunOutput::hold() right after its `started` event.
+    bool ok = true;
+    for (std::size_t i = 0; i < entries.size(); ++i)
+    {
+        const config::ParticipantConfig& p = ctx_.config.participants[i];
+        ParticipantRun& run = outcome_.participants[i];
+        switch (entries[i].kind)
+        {
+        case EntryKind::OtherPass:
+            break;
+        case EntryKind::Disabled:
+            if (i < first_fatal_index)
+            {
+                out_.say("not starting " + p.name + ": disabled");
+            }
+            break;
+        case EntryKind::Manual:
+            if (i < first_fatal_index)
+            {
+                show_manual(p, entries[i].executable, entries[i].written_executable, entries[i].arguments, workDir);
+            }
+            break;
+        case EntryKind::Task:
+        {
+            const std::size_t t = entries[i].task_index;
+            const StartTask& task = tasks[t];
+            const StartSlot& slot = slots[t];
+            if (slot.skipped)
+            {
+                break;
+            }
+            out_.say("starting " + p.name + ": " + command_text(task.executable, task.arguments));
+            if (slot.started)
+            {
+                const auto held = out_.hold();
+                gates_[i] = task.gate;
+                claim(t, i);
+                out_.event([&](RunEvents& e) {
+                    std::vector<std::string> command{process::shown_path(task.executable)};
+                    command.insert(command.end(), task.arguments.begin(), task.arguments.end());
+                    e.participant_started(p.name, slot.pid, command, run.log);
+                });
+                const std::vector<std::string> early_lines = task.gate->release();
+                for (const std::string& line : early_lines)
+                {
+                    held.on_line(i, line);
+                }
+            }
+            else
+            {
+                run.start_error = slot.start_error;
+                out_.event([&](RunEvents& stream) { stream.participant_not_started(p.name, run.start_error); });
+                out_.say(p.name + " could not be started: " + run.start_error);
+                if (task.stops_on_failure)
+                {
+                    ok = false;
+                }
+            }
+            break;
+        }
+        }
+    }
+    return ok;
 }
 
 void RunParticipants::show_manual(const config::ParticipantConfig& p, const std::filesystem::path& executable,
