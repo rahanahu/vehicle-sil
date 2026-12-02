@@ -140,6 +140,28 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
         out.push_back(usage("test does not accept " + can_opt +
                             ": run one simulation with vehicle_sil_launch run --record-can"));
     }
+    if (intent.can_max_bytes)
+    {
+        const std::string max_opt = origin.named("can_max_bytes", "--can-max-bytes", "can_max_bytes");
+        if (command == RequestCommand::Test)
+        {
+            out.push_back(usage("test does not accept " + max_opt +
+                                ": run one simulation with vehicle_sil_launch run --record-can --can-max-bytes <bytes>"));
+        }
+        else
+        {
+            if (*intent.can_max_bytes < kMinCanMaxBytes || *intent.can_max_bytes > kMaxCanMaxBytes)
+            {
+                out.push_back(usage(max_opt + " must be between " + std::to_string(kMinCanMaxBytes) + " and " +
+                                    std::to_string(kMaxCanMaxBytes) + " bytes"));
+            }
+            if (!intent.record_can)
+            {
+                out.push_back(usage(max_opt + " requires --record-can (or \"record_can\": true): enable CAN recording or leave " +
+                                    max_opt + " out"));
+            }
+        }
+    }
     if (intent.allow_scenarios)
     {
         const std::string allow_opt = origin.named("allow_scenarios", "--allow-scenarios", "allow_scenarios");
@@ -375,6 +397,11 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
     {
         intent.record_can = true;
         origin.fields.emplace_back("record_can");
+    }
+    if (!given.can_max_bytes && written.can_max_bytes)
+    {
+        intent.can_max_bytes = written.can_max_bytes;
+        origin.fields.emplace_back("can_max_bytes");
     }
     if (!overrides.allow_scenarios && !given.allow_scenarios && written.allow_scenarios)
     {

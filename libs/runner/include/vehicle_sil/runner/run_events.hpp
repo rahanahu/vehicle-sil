@@ -50,6 +50,7 @@ struct CapturedCanFrame
     static constexpr std::uint8_t kFlagFd = 1u << 2;
 
     SimTime at{};
+    std::uint64_t seq = 0; ///< canonical 1-based monotonic frame_seq from CanRingLog (0 if unset)
     std::uint16_t net_idx = 0;
     std::uint32_t id = 0;
     std::uint8_t dlc = 0;
@@ -174,6 +175,12 @@ public:
     /// Live CAN capture lifecycle status ("recording", "no_can_networks", "ended") and the
     /// tapped CAN network names indexed by CapturedCanFrame::net_idx.
     virtual void can_status(std::string_view state, const std::vector<std::string>& networks) = 0;
+    /// Optional extended lifecycle status carrying the C++ ring buffer's configured `max_bytes`.
+    virtual void can_status_with_budget(std::string_view state, const std::vector<std::string>& networks,
+                                        std::optional<std::uint64_t> /*max_bytes*/)
+    {
+        can_status(state, networks);
+    }
     /// A batch of virtual-timestamped CAN frames observed on `networks` (droppable on slow
     /// readers, coalesced into `can_dropped`).
     virtual void can_batch(const std::vector<std::string>& networks,

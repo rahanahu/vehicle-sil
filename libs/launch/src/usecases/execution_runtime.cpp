@@ -800,6 +800,7 @@ ExecutionEnd ExecutionRuntime::run_loop()
         if (report.run)
         {
             report.run->scenario.timeline_record.reset();
+            report.run->scenario.can_log.reset();
         }
         std::unique_ptr<RunEventSink> window = std::move(run->window);
         std::string finished_id = std::move(run->id);

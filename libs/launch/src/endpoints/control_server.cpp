@@ -19,6 +19,7 @@
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control_grpc/server.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 
 #include <algorithm>
@@ -348,6 +349,156 @@ std::string actual_address(const std::string& listen, int port)
     return listen.substr(0, listen.rfind(':') + 1) + std::to_string(port);
 }
 
+/// Bridges control_grpc::CanQuerySource to the run's shared scenario::CanRingLog.
+/// Holds its own shared_ptr so queries stay safe across concurrent eviction and run teardown.
+class LaunchCanQuerySource final : public control_grpc::CanQuerySource
+{
+public:
+    explicit LaunchCanQuerySource(std::shared_ptr<scenario::CanRingLog> ring) : ring_(std::move(ring)) {}
+
+    control_grpc::CanSummaryResult summary() const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        const scenario::CanSummaryResult in = ring_->summary();
+        control_grpc::CanSummaryResult out;
+        out.retention = convert_retention(in.retention);
+        out.can_networks.reserve(in.can_networks.size());
+        for (const auto& ns : in.can_networks)
+        {
+            out.can_networks.push_back(control_grpc::CanNetworkSummary{
+                ns.name, ns.total_frames, ns.dropped_frames, ns.untimed_dropped, ns.dropped_from_ns,
+                ns.dropped_before_ns});
+        }
+        return out;
+    }
+
+    control_grpc::CanQueryResult query(const control_grpc::CanQueryRequest& req) const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        scenario::CanQueryRequest sreq;
+        sreq.filter = convert_filter(req.filter);
+        sreq.direction = req.direction == control_grpc::CanScanDirection::Backward
+                             ? scenario::CanScanDirection::Backward
+                             : scenario::CanScanDirection::Forward;
+        sreq.after_seq = req.after_seq;
+        sreq.before_seq = req.before_seq;
+        sreq.limit = req.limit;
+        sreq.scan_limit_chunks = req.scan_limit_chunks;
+        const scenario::CanQueryResult in = ring_->query(sreq);
+        control_grpc::CanQueryResult out;
+        out.retention = convert_retention(in.retention);
+        out.can_networks = in.can_networks;
+        out.items.reserve(in.items.size());
+        for (const auto& f : in.items)
+        {
+            control_grpc::CanFrameRecord rec;
+            rec.seq = f.seq;
+            rec.at_ns = f.at_ns;
+            rec.net_idx = f.net_idx;
+            rec.id = f.id;
+            rec.flags = f.flags;
+            rec.dlc = f.dlc;
+            rec.data_len = f.data_len;
+            rec.data = f.data;
+            out.items.push_back(rec);
+        }
+        out.has_more = in.has_more;
+        out.scan_limited = in.scan_limited;
+        out.cursor_seq = in.cursor_seq;
+        out.scanned_chunks = in.scanned_chunks;
+        out.skipped_chunks = in.skipped_chunks;
+        out.total_chunks_in_range = in.total_chunks_in_range;
+        out.requested_evicted = in.requested_evicted;
+        return out;
+    }
+
+    control_grpc::CanBucketsResult buckets(const control_grpc::CanBucketsRequest& req) const override
+    {
+        if (!ring_)
+        {
+            return {};
+        }
+        scenario::CanBucketsRequest sreq;
+        sreq.filter = convert_filter(req.filter);
+        sreq.from_ns = req.from_ns;
+        sreq.to_ns = req.to_ns;
+        sreq.bucket_count = req.bucket_count;
+        sreq.scan_limit_chunks = req.scan_limit_chunks;
+        sreq.after_seq = req.after_seq;
+        sreq.exact = req.exact;
+        const scenario::CanBucketsResult in = ring_->buckets(sreq);
+        control_grpc::CanBucketsResult out;
+        out.retention = convert_retention(in.retention);
+        out.buckets.reserve(in.buckets.size());
+        for (const auto& b : in.buckets)
+        {
+            out.buckets.push_back(control_grpc::CanBucket{b.from_ns, b.to_ns, b.count, b.first_seq, b.last_seq});
+        }
+        out.approximate = in.approximate;
+        out.complete = in.complete;
+        out.cursor_seq = in.cursor_seq;
+        out.scanned_chunks = in.scanned_chunks;
+        out.skipped_chunks = in.skipped_chunks;
+        return out;
+    }
+
+private:
+    static control_grpc::CanRetention convert_retention(const scenario::CanRetention& in)
+    {
+        control_grpc::CanRetention out;
+        out.available = in.available;
+        out.recording = in.recording;
+        out.closed = in.closed;
+        out.clean_close = in.clean_close;
+        out.max_bytes = in.max_bytes;
+        out.retained_bytes = in.retained_bytes;
+        out.chunk_count = in.chunk_count;
+        out.chunk_target_bytes = in.chunk_target_bytes;
+        out.total_frames = in.total_frames;
+        out.retained_frames = in.retained_frames;
+        out.dropped_frames = in.dropped_frames;
+        out.untimed_dropped = in.untimed_dropped;
+        out.oldest_seq = in.oldest_seq;
+        out.latest_seq = in.latest_seq;
+        out.oldest_at_ns = in.oldest_at_ns;
+        out.latest_at_ns = in.latest_at_ns;
+        return out;
+    }
+
+    static scenario::CanFilter convert_filter(const control_grpc::CanFilter& in)
+    {
+        scenario::CanFilter out;
+        out.can_networks = in.can_networks;
+        out.can_ids = in.can_ids;
+        out.extended = in.extended;
+        out.rtr = in.rtr;
+        out.fd = in.fd;
+        out.pgns = in.pgns;
+        out.sas = in.sas;
+        out.das = in.das;
+        if (in.da_kind)
+        {
+            switch (*in.da_kind)
+            {
+            case control_grpc::CanDaKind::Specific: out.da_kind = scenario::CanDaKind::Specific; break;
+            case control_grpc::CanDaKind::Global: out.da_kind = scenario::CanDaKind::Global; break;
+            case control_grpc::CanDaKind::None: out.da_kind = scenario::CanDaKind::None; break;
+            }
+        }
+        out.from_ns = in.from_ns;
+        out.to_ns = in.to_ns;
+        return out;
+    }
+
+    std::shared_ptr<scenario::CanRingLog> ring_;
+};
+
 class Server final : public ControlEndpoint
 {
 public:
@@ -357,12 +508,21 @@ public:
     }
     ~Server() override { end(); }
 
+    void set_can_log(std::shared_ptr<scenario::CanRingLog> can_log) override
+    {
+        can_log_ = std::move(can_log);
+    }
+
     runner::ControlServerInfo start(std::shared_ptr<control::Hub> hub) override
     {
         hub_ = std::move(hub);
         control_grpc::ServerOptions o = options_;
         o.external_hub = hub_.get();
         o.time = time_.get();
+        if (can_log_)
+        {
+            o.can_query = std::make_shared<LaunchCanQuerySource>(can_log_);
+        }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));
         runner::ControlServerInfo info;
         info.address = actual_address(options_.listen, server_->port());
@@ -390,6 +550,7 @@ private:
     std::mutex end_mutex_;
     control_grpc::ServerOptions options_;
     std::unique_ptr<LaunchTimeControl> time_; ///< outlives the server
+    std::shared_ptr<scenario::CanRingLog> can_log_;
     std::shared_ptr<control::Hub> hub_; ///< the run's, from start(); before server_, which serves it: it goes after it
     std::unique_ptr<control_grpc::ControlServer> server_;
 };

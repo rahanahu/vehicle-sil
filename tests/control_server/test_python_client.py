@@ -442,6 +442,171 @@ class LaunchedTest(unittest.TestCase):
             self.assertEqual(unmatched.time, before + ms(35))
             self.assertEqual(len(unmatched.samples), 4)
 
+    def test_live_can_query_and_canlog_cross_language_interop(self):
+        """Real C++ vehicle_sil_launch live CAN gRPC RPCs + C++ .canlog -> Python CanLogReader/Timeline interop."""
+        from vehicle_sil_control.can_log import CanLogReader, can_log_path_for
+        from vehicle_sil_control.timeline import Timeline
+
+        scratch = pathlib.Path(os.environ["VEHICLE_SIL_LAUNCH_SCRATCH"])
+        tl_path = scratch / "can_interop.timeline.json"
+        canlog_path = can_log_path_for(tl_path)
+        for p in (tl_path, canlog_path):
+            if p.exists():
+                p.unlink()
+
+        with Launch(
+            os.environ["VEHICLE_SIL_LAUNCH_EXE"],
+            self.config,
+            start_paused=True,
+            stop_at_ms=250,
+            speed="max",
+            record_can=True,
+            can_max_bytes=65_536,
+            timeline=tl_path,
+        ) as run:
+            with run.control() as c:
+                c.sim.wait_paused(scaled(30.0))
+                c.sim.step_and_wait(ms(150), timeout=scaled(30.0))
+
+                # Live gRPC summary
+                live_sum = c.can_summary()
+                self.assertEqual(live_sum["format"], 1)
+                ret = live_sum["retention"]
+                self.assertTrue(ret["available"])
+                self.assertTrue(ret["recording"])
+                self.assertFalse(ret["closed"])
+                self.assertEqual(ret["max_bytes"], 65_536)
+                self.assertGreaterEqual(ret["total_frames"], 2)
+                self.assertGreaterEqual(ret["retained_frames"], 2)
+                self.assertEqual([n["name"] for n in live_sum["networks"]], ["J1939_CAN"])
+
+                # Live gRPC forward & backward frame queries
+                page1 = c.query_can_frames(network="J1939_CAN", limit=2)
+                self.assertEqual(len(page1["items"]), 2)
+                self.assertEqual([it["seq"] for it in page1["items"]], [1, 2])
+                self.assertTrue(all(it["extended"] and it["j1939"] is not None for it in page1["items"]))
+
+                page2 = c.query_can_frames(network="J1939_CAN", after_seq=page1["cursor_seq"], limit=50)
+                if page2["items"]:
+                    self.assertGreater(page2["items"][0]["seq"], page1["items"][-1]["seq"])
+
+                back = c.query_can_frames(direction="backward", before_seq=ret["latest_seq"] + 1, limit=2)
+                self.assertEqual(len(back["items"]), 2)
+                self.assertEqual(back["items"][-1]["seq"], ret["latest_seq"])
+                self.assertLess(back["items"][0]["seq"], back["items"][1]["seq"])
+
+                # Live gRPC limit=0 parity
+                zero = c.query_can_frames(limit=0)
+                self.assertEqual(zero["items"], [])
+                self.assertTrue(zero["has_more"])
+
+                # Live gRPC buckets
+                live_bk = c.can_buckets(bucket_count=5)
+                self.assertEqual(len(live_bk["buckets"]), 5)
+                self.assertEqual(sum(b["count"] for b in live_bk["buckets"]), ret["retained_frames"])
+
+                # Resume to stop_at_ms=250 so C++ flushes & closes the .canlog sidecar
+                c.sim.resume()
+            result = run.wait(timeout=scaled(30.0))
+            self.assertEqual(result["result"], "passed", result)
+
+        self.assertTrue(tl_path.is_file(), f"missing timeline file {tl_path}")
+        self.assertTrue(canlog_path.is_file(), f"missing sidecar .canlog file {canlog_path}")
+
+        # Bit-exact C++ .canlog -> Python CanLogReader verification
+        with CanLogReader(canlog_path) as reader:
+            self.assertTrue(reader.clean_close)
+            disk_sum = reader.summary()
+            self.assertEqual(disk_sum["format"], 1)
+            self.assertTrue(disk_sum["retention"]["closed"])
+            self.assertTrue(disk_sum["retention"]["clean_close"])
+            self.assertEqual(disk_sum["retention"]["max_bytes"], 65_536)
+            self.assertGreaterEqual(disk_sum["retention"]["total_frames"], ret["total_frames"])
+
+            all_q = reader.query(network="J1939_CAN", limit=2000)
+            self.assertEqual(len(all_q["items"]), disk_sum["retention"]["retained_frames"])
+            # First two frames match the live gRPC query bit-for-bit!
+            self.assertEqual(all_q["items"][:2], page1["items"])
+
+            # Bloom / SA filtering on real J1939 PGN from Engine (0xFF10 / SA 0x00)
+            first_pgn = all_q["items"][0]["j1939"]["pgn"]
+            pgn_q = reader.query(pgn=first_pgn, sa=all_q["items"][0]["j1939"]["sa"])
+            self.assertGreaterEqual(len(pgn_q["items"]), 1)
+            self.assertTrue(all(it["j1939"]["pgn"] == first_pgn for it in pgn_q["items"]))
+
+            # Non-existent ID pruned cleanly
+            miss_q = reader.query(can_id=0x7FF, extended=False)
+            self.assertEqual(miss_q["items"], [])
+
+            disk_bk = reader.buckets(bucket_count=4)
+            self.assertEqual(len(disk_bk["buckets"]), 4)
+            self.assertEqual(sum(b["count"] for b in disk_bk["buckets"]), disk_sum["retention"]["retained_frames"])
+
+        # Timeline.load() auto-attaches sidecar .canlog and delegates can_summary/can_frames/can_buckets
+        with Timeline.load(tl_path) as tl:
+            self.assertIsNotNone(tl.can_log)
+            self.assertEqual(tl.can_summary()["retention"]["total_frames"], disk_sum["retention"]["total_frames"])
+            tl_page = tl.can_frames(direction="backward", limit=2)
+            self.assertEqual(len(tl_page["items"]), 2)
+            self.assertEqual(tl_page["items"][-1]["seq"], disk_sum["retention"]["latest_seq"])
+            tl_bk = tl.can_buckets(bucket_count=4)
+            self.assertEqual(sum(b["count"] for b in tl_bk["buckets"]), disk_sum["retention"]["retained_frames"])
+
+    def test_canlog_eviction_cross_language_interop(self):
+        """Real C++ vehicle_sil_launch with --can-max-bytes 65536 triggers multi-chunk eviction verified by Python CanLogReader."""
+        from vehicle_sil_control.can_log import CanLogReader, can_log_path_for
+
+        scratch = pathlib.Path(os.environ["VEHICLE_SIL_LAUNCH_SCRATCH"])
+        tl_path = scratch / "can_eviction.timeline.json"
+        canlog_path = can_log_path_for(tl_path)
+        for p in (tl_path, canlog_path):
+            if p.exists():
+                p.unlink()
+
+        proc = subprocess.run(
+            [
+                os.environ["VEHICLE_SIL_LAUNCH_EXE"],
+                "run",
+                str(self.config),
+                "--stop-at-ms",
+                "500000",
+                "--speed",
+                "max",
+                "--record-can",
+                "--can-max-bytes",
+                "65536",
+                "--timeline",
+                str(tl_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=scaled(60.0),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(canlog_path.is_file())
+
+        with CanLogReader(canlog_path) as reader:
+            self.assertTrue(reader.clean_close)
+            s = reader.summary()
+            ret = s["retention"]
+            self.assertEqual(ret["max_bytes"], 65_536)
+            self.assertLessEqual(ret["retained_bytes"], 65_536)
+            self.assertGreater(ret["dropped_frames"], 0)
+            self.assertGreater(ret["oldest_seq"], 1)
+            self.assertEqual(ret["oldest_seq"], ret["dropped_frames"] + 1)
+            self.assertEqual(ret["retained_frames"] + ret["dropped_frames"], ret["total_frames"])
+            self.assertEqual(s["networks"][0]["dropped_frames"], ret["dropped_frames"])
+            self.assertIsNotNone(s["networks"][0]["dropped_from_ns"])
+            self.assertIsNotNone(s["networks"][0]["dropped_before_ns"])
+
+            q = reader.query(after_seq=0, limit=5)
+            self.assertTrue(q["requested_evicted"])
+            self.assertEqual(q["items"][0]["seq"], ret["oldest_seq"])
+
+            bk = reader.buckets(bucket_count=10)
+            self.assertEqual(sum(b["count"] for b in bk["buckets"]), ret["retained_frames"])
+
 
 class ConversionTest(unittest.TestCase):
     """What the client makes of the server's messages, without a server."""
@@ -1179,6 +1344,51 @@ class ClientSdkUnitTest(unittest.TestCase):
         self.assertIs(l_ctx.exception.operation, op_late)
         self.assertEqual(l_ctx.exception.failed, op_late.targets)
         self.assertIn("now + ms(", str(l_ctx.exception))
+
+    def test_can_proto_request_builders_and_validation(self):
+        from vehicle_sil_control import client
+        from vehicle_sil_control._stubs import pb
+
+        req, lim = client._build_can_query_request(
+            pb,
+            network="CAN_A",
+            can_id=0x123,
+            extended=False,
+            from_ms=10.0,
+            to_ms=20.0,
+            direction="backward",
+            before_seq=50,
+            limit=0,
+            scan_limit_chunks=8,
+        )
+        self.assertEqual(lim, 0)
+        self.assertEqual(req.limit, 1)  # wire limit=1 so proto 0 doesn't mean default 500
+        self.assertEqual(req.direction, pb.CAN_SCAN_DIRECTION_BACKWARD)
+        self.assertEqual(list(req.filter.networks), ["CAN_A"])
+        self.assertEqual(list(req.filter.can_ids), [0x123])
+        self.assertEqual(req.filter.from_ns, 10_000_000)
+        self.assertEqual(req.filter.to_ns, 20_000_000)
+        self.assertEqual(req.before_seq, 50)
+        self.assertEqual(req.scan_limit_chunks, 8)
+
+        breq, f_ns, t_ns = client._build_can_buckets_request(
+            pb, pgn=0xF004, sa=0x00, from_ns=1_000, to_ns=9_000, bucket_count=10, exact=True
+        )
+        self.assertEqual((f_ns, t_ns), (1_000, 9_000))
+        self.assertEqual((breq.from_ns, breq.to_ns, breq.bucket_count, breq.exact), (1_000, 9_000, 10, True))
+        self.assertEqual(list(breq.filter.pgns), [0xF004])
+
+        for bad in (
+            lambda: client._build_can_query_request(pb, direction="sideways"),
+            lambda: client._build_can_query_request(pb, limit=-1),
+            lambda: client._build_can_query_request(pb, limit=2001),
+            lambda: client._build_can_query_request(pb, from_ns=10, to_ns=5),
+            lambda: client._build_can_query_request(pb, from_ns=10, from_ms=1.0),
+            lambda: client._build_can_buckets_request(pb, bucket_count=0),
+            lambda: client._build_can_buckets_request(pb, bucket_count=501),
+        ):
+            with self.assertRaises(ValueError):
+                bad()
 
 
 if __name__ == "__main__":

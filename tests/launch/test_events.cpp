@@ -1843,13 +1843,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "record-can",
     "dynamic-scenarios",
     "can-live",
-    "faults"
+    "faults",
+    "can-ring-log"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"can-ring-log\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2284,6 +2285,37 @@ can_status "run":"run-42","state":"recording","networks":["CAN_A","CAN_B"]}
 can_batch "run":"run-42","networks":["CAN_A","CAN_B"],"frames":[[0,0,291,0,2,"0ABC"],[12.5,1,419361024,5,9,"101112131415161718191A1B"],[25,0,801,2,4,""]]}
 can_dropped "run":"run-42","count":12,"queue":{"CAN_A":10},"stream":{},"untimed":{"CAN_B":2}}
 can_status "run":"run-42","state":"ended","networks":["CAN_A","CAN_B"]}
+)");
+    }
+
+    // 1b. Additive can_status "max_bytes" and can_batch "seqs" when ring-log sequence numbers are present.
+    {
+        Sink sink;
+        EventStream& stream = sink.start();
+        auto win = stream.open_run("run-43", 8);
+
+        win->can_status_with_budget("recording", {"CAN_A"}, std::uint64_t{67108864});
+        CapturedCanFrame f1{};
+        f1.at = SimTime{10ms};
+        f1.net_idx = 0;
+        f1.id = 0x100u;
+        f1.dlc = 1;
+        f1.data_len = 1;
+        f1.data[0] = 0x42u;
+        f1.seq = 101;
+        CapturedCanFrame f2 = f1;
+        f2.at = SimTime{20ms};
+        f2.seq = 102;
+        const std::vector<CapturedCanFrame> batch{f1, f2};
+        win->can_batch({"CAN_A"}, batch);
+        CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
+
+        const auto lines = sink.lines();
+        CHECK_EQ(lines.size(), std::size_t{4});
+        check_text(shape(lines).substr(0, shape(lines).rfind("result ")),
+                   R"(run_start "run":"run-43","id":8}
+can_status "run":"run-43","state":"recording","networks":["CAN_A"],"max_bytes":67108864}
+can_batch "run":"run-43","networks":["CAN_A"],"frames":[[10,0,256,0,1,"42"],[20,0,256,0,1,"42"]],"seqs":[101,102]}
 )");
     }
 

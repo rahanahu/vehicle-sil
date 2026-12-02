@@ -171,10 +171,11 @@ Where to change:
 | What | Location |
 |---|---|
 | The record, its limits and the rule that drops the older points | `TimelineRecord` in `libs/scenario/src/timeline.cpp` |
+| Byte-budgeted CAN ring log, `.canlog` v1 binary codec, and Bloom/SA query engine | `CanRingLog`, `CanLogFileReader`, and `can_log_path_for()` in `libs/scenario/include/vehicle_sil/scenario/can_log.hpp` and `libs/scenario/src/can_log.cpp` (tests: `tests/scenario/test_can_log.cpp`), tapped passively by `RunCanRecorder` (`libs/runner/src/run_can_recorder.{hpp,cpp}`) |
 | Where the engine records | In `scenario_run_writes.cpp`: `submit_one()` (writes) and `place()` (the input lines `lines[]`; the contents of `shape` are `ScenarioMotion::described`, which the scenario's reader fills when it reads the scenario); in `scenario_run_observe.cpp`: `observe()` and `observe_extra()` (samples); in `scenario_run_steps.cpp`: `issue_step()` (watches) and `fail()` (what failed; what it says comes from `scenario_failure.cpp`); in `scenario_run_record.cpp`: `observe_tail()` / `record_tail_sample()` (post-failure tail samples) and `close_record()` / `finish_failing_tail()` (the end of the record, `recorded_to_ms`) |
-| The file format | `format_timeline_json()` in `timeline_format.cpp` |
+| The file format | `format_timeline_json()` in `timeline_format.cpp` (including additive `can_log` metadata) |
 | One point per line | `JsonWriter::begin_array_on_one_line()` in `libs/json/include/vehicle_sil/json/json_writer.hpp` |
-| Opening and writing the file | `RunnerImpl::open_timeline()` and `write_timeline()` in `run.cpp`. `run_file()` (`run_file.cpp`) makes the text (it calls `format_timeline_json()`) and gives it to `write_timeline()` |
+| Opening and writing the file | `RunnerImpl::open_timeline()`, `write_can_log()`, and `write_timeline()` in `run.cpp`. `run_file()` (`run_file.cpp`) makes the text (it calls `format_timeline_json()`) and gives it to `write_timeline()` |
 | The findings `timeline-write` and `timeline-limit` | `run_assess.cpp` |
 | The argument | `tools/launch/cli_spec.cpp` and `tools/launch/cli_request.cpp` |
 | The element `<vehicle-sil-timeline>` that draws the file | `gui/timeline/src/` (non-DOM modules `types.ts`, `reader.ts`, `model.ts`, `layout.ts`, `bands.ts`, `events-can.ts`, `format.ts` and `i18n.ts` that the unit tests call; DOM and SVG drawing modules `context.ts`, `dom.ts`, `controls.ts`, `drawers.ts`, `summary-tables.ts`, `waveform-svg.ts` and `loader.ts`; and `element.ts` with `VehicleSilTimelineElement`, re-exported from `index.ts`). Its CSS is `gui/timeline/timeline.css` (embedded into `gui/timeline/src/styles.ts` by `build.mjs` and loaded in its shadow root; `hide`, `compact` and `theme` are read there) |

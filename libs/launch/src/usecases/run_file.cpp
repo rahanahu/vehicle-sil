@@ -90,6 +90,7 @@ runner::RunChoices run_choices(const RunRequest& request)
     }
     choices.record_events = request.intent.record_events;
     choices.record_can = request.intent.record_can;
+    choices.can_max_bytes = request.intent.can_max_bytes.value_or(kDefaultCanMaxBytes);
     choices.allow_scenarios = request.intent.allow_scenarios;
     choices.faults = request.intent.faults;
     if (request.origin.has("faults") && !request.origin.file.empty())
@@ -544,6 +545,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     {
         try
         {
+            server_of_run->set_can_log(runner.can_log());
             server.listening = server_of_run->start(hub);
         }
         catch (const std::exception& e)
@@ -572,6 +574,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.run = report.run->scenario.result ? &*report.run->scenario.result : nullptr;
         input.catalog = &catalog;
         input.record = report.run->scenario.timeline_record.get();
+        input.can_log = report.run->scenario.can_log.get();
         input.recorded_variables = runner.plan().recorded_variables;
         input.record_events = runner.plan().record_events;
         input.record_can = runner.plan().record_can;
@@ -580,9 +583,15 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         input.run_aborted = report.run->end.simulation == runner::SimulationEnd::Aborted;
         input.findings = report.check.findings;
         input.findings.insert(input.findings.end(), report.findings.begin(), report.findings.end());
-        if (const std::string error = runner.write_timeline(format_timeline_json(input)); !error.empty())
+        std::string write_error = runner.write_can_log();
+        if (const std::string tl_error = runner.write_timeline(format_timeline_json(input));
+            !tl_error.empty() && write_error.empty())
         {
-            report.run->scenario.timeline_error = error;
+            write_error = tl_error;
+        }
+        if (!write_error.empty())
+        {
+            report.run->scenario.timeline_error = write_error;
             report.findings = runner::assess_run(*report.run);
         }
     }

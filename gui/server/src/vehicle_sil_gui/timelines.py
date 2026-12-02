@@ -17,6 +17,19 @@ import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from vehicle_sil_control.can_log import CanLogReader
+
+
+def can_log_path_for(timeline_path: str | os.PathLike[str]) -> Path:
+    """Derive the sibling ``.canlog`` path from a timeline path (stdlib-only, mirrors ``can_log.py``)."""
+    path = Path(timeline_path)
+    name = path.name
+    if name.lower().endswith(".json"):
+        return path.with_name(name[:-5] + ".canlog")
+    return path.with_name(name + ".canlog")
 
 KEPT = 4  # the timeline files kept: of the last runs that wrote one
 PAGE_PATH = "timeline/"  # where the page is served (relative to the server's URL)
@@ -102,7 +115,19 @@ class Timelines:
         self.kept = kept
         self.directory: Path | None = None
         self.ready: OrderedDict[str, tuple[Path, str]] = OrderedDict()  # run_id -> (file, name), oldest first
+        self._can_logs: dict[str, Path] = {}  # run_id -> sibling .canlog path
+        self._can_readers: OrderedDict[str, tuple[Path, CanLogReader]] = OrderedDict()
         self._failed: set[str] = set()
+
+    def _close_reader_locked(self, key: str) -> None:
+        entry = self._can_readers.pop(key, None)
+        if entry is not None:
+            entry[1].close()
+
+    def _close_all_readers_locked(self) -> None:
+        for _, reader in self._can_readers.values():
+            reader.close()
+        self._can_readers.clear()
 
     def new_file(self) -> Path:
         """A name for the next run's file (the launcher creates the file). Makes the directory on first use."""
@@ -114,25 +139,44 @@ class Timelines:
             return self.directory / f"{secrets.token_hex(8)}.timeline.json"
 
     def finish(self, run_id: str, path: Path, usable: bool, scenario: str, *, failed: bool = False) -> bool:
-        """The run has ended: keeps its file when the launcher wrote a whole one (usable, and the file is not
-        empty), and removes older files beyond `kept` (evicting passing runs before failed ones); otherwise removes
-        it. Whether it is kept. scenario: the scenario file, whose name the file is given when it is served
-        (<name>.timeline.json)."""
+        """The run has ended: keeps its file (and sibling ``.canlog`` if written) when the launcher wrote a
+        whole one (usable, and the file is not empty), and removes older files beyond ``kept`` (evicting
+        passing runs before failed ones); otherwise removes them. Returns whether kept."""
         with self._lock:
+            sidecar = can_log_path_for(path)
             try:
                 kept = usable and path.stat().st_size > 0
             except OSError:
                 kept = False
             if not kept:
+                self._close_reader_locked(str(run_id))
+                self._can_logs.pop(str(run_id), None)
                 _remove(path)
+                _remove(sidecar)
                 return False
             stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(scenario.replace("\\", "/")).stem) or "scenario"
             key = str(run_id)
             prev = self.ready.get(key)
             if prev is not None and prev[0] != path:
+                self._close_reader_locked(key)
+                prev_sidecar = self._can_logs.pop(key, None)
                 _remove(prev[0])
+                if prev_sidecar is not None:
+                    _remove(prev_sidecar)
+                else:
+                    _remove(can_log_path_for(prev[0]))
             self.ready[key] = (path, f"{stem}.timeline.json")
             self.ready.move_to_end(key)
+            self._close_reader_locked(key)
+            try:
+                has_sidecar = sidecar.is_file() and sidecar.stat().st_size > 0
+            except OSError:
+                has_sidecar = False
+            if has_sidecar:
+                self._can_logs[key] = sidecar
+            else:
+                self._can_logs.pop(key, None)
+                _remove(sidecar)
             if failed:
                 self._failed.add(key)
             else:
@@ -143,8 +187,11 @@ class Timelines:
                 if victim is None:
                     victim = next(iter(self.ready))
                 old, _ = self.ready.pop(victim)
+                self._close_reader_locked(victim)
+                old_sidecar = self._can_logs.pop(victim, None)
                 self._failed.discard(victim)
                 _remove(old)
+                _remove(old_sidecar if old_sidecar is not None else can_log_path_for(old))
             return True
 
     def file_of(self, run_id: str) -> tuple[Path, str] | None:
@@ -153,10 +200,56 @@ class Timelines:
             found = self.ready.get(str(run_id))
             return found if found is not None and found[0].is_file() else None
 
+    def can_log_path(self, run_id: str) -> Path | None:
+        """Path to the kept sibling ``.canlog`` file for ``run_id``, or None."""
+        with self._lock:
+            found = self._can_logs.get(str(run_id))
+            return found if found is not None and found.is_file() else None
+
+    def query_can_log(
+        self,
+        run_id: str,
+        op: Literal["summary", "query", "buckets"],
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Run ``summary``, ``query``, or ``buckets`` on a kept run's cached ``CanLogReader`` (thread-safe).
+
+        Returns ``None`` if ``run_id`` has no kept ``.canlog`` file.
+        """
+        key = str(run_id)
+        with self._lock:
+            if self._closed:
+                return None
+            path = self._can_logs.get(key)
+            if path is None or not path.is_file():
+                self._close_reader_locked(key)
+                self._can_logs.pop(key, None)
+                return None
+            cached = self._can_readers.get(key)
+            if cached is None or cached[0] != path:
+                self._close_reader_locked(key)
+                from vehicle_sil_control.can_log import CanLogReader
+
+                reader = CanLogReader(path)
+                self._can_readers[key] = (path, reader)
+                while len(self._can_readers) > self.kept:
+                    _, (_, evicted_reader) = self._can_readers.popitem(last=False)
+                    evicted_reader.close()
+            else:
+                reader = cached[1]
+                self._can_readers.move_to_end(key)
+            if op == "summary":
+                return reader.summary()
+            if op == "query":
+                return reader.query(**kwargs)
+            return reader.buckets(**kwargs)
+
     def remove_all(self) -> None:
         with self._lock:
             self._closed = True
+            self._close_all_readers_locked()
             self.ready.clear()
+            self._can_logs.clear()
             self._failed.clear()
             if self.directory is not None:
                 shutil.rmtree(self.directory, ignore_errors=True)
@@ -164,6 +257,14 @@ class Timelines:
                     log.warning("the timeline files in %s could not all be removed: remove the directory by hand",
                                 self.directory)
                 self.directory = None
+
+
+def remove_timeline_with_sidecar(path: Path | None) -> None:
+    """Removes a timeline file and any sibling ``.canlog`` file (best effort)."""
+    if path is None:
+        return
+    _remove(path)
+    _remove(can_log_path_for(path))
 
 
 def _remove(path: Path) -> None:

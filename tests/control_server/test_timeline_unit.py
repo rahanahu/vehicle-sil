@@ -1129,6 +1129,134 @@ class TimelineCliSubprocessTest(unittest.TestCase):
                     self.assertIn("error:", bad.stderr)
                     self.assertNotIn("Traceback", bad.stderr)
 
+    def test_timeline_canlog_sidecar_and_can_fd_and_cli(self) -> None:
+        this_dir = str(pathlib.Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from test_can_log_unit import _RawFrame, write_test_canlog
+
+        # 1. CAN FD 64-byte payload accepted when fd=True, rejected when fd=False.
+        fd_hex = "AB" * 64
+        tl_fd = Timeline.from_dict(
+            _minimal_timeline(
+                can_frames=[
+                    {"at_ms": 5.0, "network": "FD_BUS", "id": 0x123, "extended": False, "dlc": 15, "data": fd_hex, "fd": True}
+                ]
+            )
+        )
+        self.assertEqual(tl_fd.can_frames(fd=True)["items"][0]["data"], fd_hex)
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(
+                _minimal_timeline(
+                    can_frames=[
+                        {"at_ms": 5.0, "network": "FD_BUS", "id": 0x123, "extended": False, "dlc": 8, "data": "AA" * 9, "fd": False}
+                    ]
+                )
+            )
+
+        # 2. Inline fallback for can_summary, can_buckets, and cursor paging.
+        inline_tl = Timeline.from_dict(
+            _minimal_timeline(
+                can_frames=[
+                    {"at_ms": 10.0, "network": "CAN0", "id": 0x100, "extended": False, "dlc": 2, "data": "0102"},
+                    {"at_ms": 20.0, "network": "CAN0", "id": 0x101, "extended": False, "dlc": 2, "data": "0304"},
+                    {"at_ms": 30.0, "network": "CAN0", "id": 0x102, "extended": False, "dlc": 2, "data": "0506"},
+                ]
+            )
+        )
+        self.assertIsNone(inline_tl.can_log_path)
+        self.assertEqual(inline_tl.can_summary()["retention"]["retained_frames"], 3)
+        self.assertEqual(
+            [f["id"] for f in inline_tl.can_frames(direction="backward", limit=2)["items"]],
+            [0x101, 0x102],
+        )
+        b_inline = inline_tl.can_buckets(from_ms=0.0, to_ms=40.0, bucket_count=4)
+        self.assertEqual(sum(x["count"] for x in b_inline["buckets"]), 3)
+
+        # 3. Sibling .canlog auto-attached by Timeline.load() + CLI direct .canlog & .timeline.json.
+        chunks = [
+            [
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x100, data=b"\x01\x02"),
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x101, data=b"\x03\x04"),
+            ],
+            [
+                _RawFrame(at_ns=50_000_000, net_idx=0, can_id=0x0CF00400, extended=True, data=b"\x11" * 8),
+                _RawFrame(at_ns=90_000_000, net_idx=0, can_id=0x102, data=b"\x05\x06"),
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "run.timeline.json"
+            canlog_path = pathlib.Path(tmp) / "run.timeline.canlog"
+            write_test_canlog(canlog_path, ["CAN0"], chunks)
+            tl_doc = _minimal_timeline(
+                recorded_to_ms=100,
+                # Inline preview intentionally has only 1 frame while .canlog has all 4 frames.
+                can_frames=[
+                    {"at_ms": 90.0, "network": "CAN0", "id": 0x102, "extended": False, "dlc": 2, "data": "0506"}
+                ],
+                can_log={
+                    "format": 1,
+                    "max_bytes": 67108864,
+                    "total_frames": 4,
+                    "retained_frames": 4,
+                    "dropped_frames": 0,
+                    "untimed_dropped": 0,
+                    "oldest_seq": 1,
+                    "latest_seq": 4,
+                    "oldest_ms": 10.0,
+                    "latest_ms": 90.0,
+                },
+            )
+            tl_path.write_text(json.dumps(tl_doc), encoding="utf-8")
+
+            with Timeline.load(tl_path) as tl:
+                self.assertEqual(tl.source_path, tl_path)
+                self.assertEqual(tl.can_log_path, canlog_path)
+                self.assertEqual(tl.can_log["total_frames"], 4)  # type: ignore[index]
+                self.assertEqual(tl.summary()["can"]["can_log"]["total_frames"], 4)
+                # Queries transparently read all 4 frames from .canlog (not just the 1 inline preview).
+                all_res = tl.can_frames(limit=10)
+                self.assertEqual([fr["seq"] for fr in all_res["items"]], [1, 2, 3, 4])
+                self.assertEqual(tl.can_summary()["retention"]["retained_frames"], 4)
+                bk = tl.can_buckets(from_ms=0.0, to_ms=100.0, bucket_count=5)
+                self.assertEqual(sum(x["count"] for x in bk["buckets"]), 4)
+
+            # CLI on both .timeline.json and .canlog directly under python -S.
+            for target in (str(tl_path), str(canlog_path)):
+                r_sum = self._run_cli_s("timeline", "can", target, "--summary", "--json")
+                self.assertEqual(r_sum.returncode, 0, r_sum.stderr)
+                self.assertEqual(json.loads(r_sum.stdout)["retention"]["retained_frames"], 4)
+
+                r_sum_txt = self._run_cli_s("timeline", "can", target, "--summary")
+                self.assertEqual(r_sum_txt.returncode, 0, r_sum_txt.stderr)
+                self.assertIn("retained=4/4", r_sum_txt.stdout)
+
+                r_bk = self._run_cli_s("timeline", "can", target, "--buckets", "5", "--json")
+                self.assertEqual(r_bk.returncode, 0, r_bk.stderr)
+                self.assertEqual(sum(x["count"] for x in json.loads(r_bk.stdout)["buckets"]), 4)
+
+                r_bk_txt = self._run_cli_s("timeline", "can", target, "--buckets", "5")
+                self.assertEqual(r_bk_txt.returncode, 0, r_bk_txt.stderr)
+                self.assertIn("can_buckets (5,", r_bk_txt.stdout)
+
+                r_bwd = self._run_cli_s(
+                    "timeline", "can", target, "--direction", "backward", "--before-seq", "4", "--limit", "2", "--json"
+                )
+                self.assertEqual(r_bwd.returncode, 0, r_bwd.stderr)
+                bwd_data = json.loads(r_bwd.stdout)
+                self.assertEqual([fr["seq"] for fr in bwd_data["items"]], [2, 3])
+                self.assertEqual(bwd_data["cursor_seq"], 2)
+                self.assertTrue(bwd_data["has_more"])
+
+                r_scan = self._run_cli_s(
+                    "timeline", "can", target, "--after-seq", "0", "--scan-limit-chunks", "1", "--limit", "10", "--json"
+                )
+                self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
+                scan_data = json.loads(r_scan.stdout)
+                self.assertTrue(scan_data["scan_limited"])
+                self.assertEqual([fr["seq"] for fr in scan_data["items"]], [1, 2])
+                self.assertEqual(scan_data["cursor_seq"], 2)
+
 
 @dataclasses.dataclass
 class _MockVar:
@@ -1469,6 +1597,52 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         lines = [json.loads(ln) for ln in out.strip().splitlines()]
         self.assertEqual([x["kind"] for x in lines], ["peer", "values", "event", "operation", "peer_removed"])
+
+    def test_inline_timeline_can_regressions_b4_b5_od1_od2(self) -> None:
+        doc = {
+            "vehicle_sil_timeline": 2,
+            "vehicle_sil": "0.1.0",
+            "file": "sim.yaml",
+            "variant": None,
+            "params": [],
+            "time_step_ms": 5,
+            "scenario": None,
+            "recorded_to_ms": 100,
+            "variables": [],
+            "steps": [],
+            "series": [],
+            "lines": [],
+            "findings": [],
+            "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+            "can_frames": [
+                {"at_ms": 0.0, "network": "CAN_A", "id": 0x100, "extended": False, "rtr": False, "dlc": 1, "data": "AA"},
+                {"at_ms": 40.0, "network": "CAN_A", "id": 0x200, "extended": False, "rtr": False, "dlc": 1, "data": "BB"},
+                {"at_ms": 80.0, "network": "CAN_A", "id": 0x300, "extended": False, "rtr": False, "dlc": 1, "data": "CC"},
+                {"at_ms": 100.0, "network": "CAN_A", "id": 0x0CF00400, "extended": True, "rtr": False, "dlc": 8, "data": "00" * 8},
+            ],
+        }
+        tl = Timeline.from_dict(doc)
+        # B4: multi-value can_ids filter in Timeline.can_buckets
+        bk_multi = tl.can_buckets(can_ids=[0x100, 0x200], bucket_count=5)
+        self.assertEqual(sum(b["count"] for b in bk_multi["buckets"]), 2)
+        # B5: half-open bucket bounds and single-sided out-of-range empty buckets
+        self.assertEqual(
+            [(b["from_ns"], b["to_ns"]) for b in bk_multi["buckets"][:2]],
+            [(0, 20_000_000), (20_000_000, 40_000_000)],
+        )
+        bk_empty = tl.can_buckets(from_ms=500.0, bucket_count=5)
+        self.assertEqual(bk_empty["buckets"], [])
+        self.assertTrue(bk_empty["complete"])
+        # OD1 & OD2: inline can_frames includes retention, networks, per-item at_ns, and cursor_seq=None when not has_more or limit==0
+        q_all = tl.can_frames(limit=10)
+        self.assertEqual(q_all["networks"], ["CAN_A"])
+        self.assertEqual(q_all["retention"]["total_frames"], 4)
+        self.assertEqual([it["at_ns"] for it in q_all["items"]], [0, 40_000_000, 80_000_000, 100_000_000])
+        self.assertFalse(q_all["has_more"])
+        self.assertIsNone(q_all["cursor_seq"])
+        q_zero = tl.can_frames(limit=0)
+        self.assertTrue(q_zero["has_more"])
+        self.assertIsNone(q_zero["cursor_seq"])
 
 
 class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):

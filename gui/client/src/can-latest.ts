@@ -6,6 +6,7 @@
  */
 
 import type { CanFrame } from './can';
+import { formatCanDataHex } from './can-j1939';
 
 /** Minimum virtual-time silence before an ID is considered stale (ms). */
 const MIN_STALE_THRESHOLD_MS = 500;
@@ -52,9 +53,8 @@ interface MutableLatestState {
   key: string;
   latestFrame: CanFrame;
   prevDataHex: string | null;
-  prevDataSpaced: string | null;
-  prevBytes: string[];
-  changedBytes: boolean[];
+  prevCleanHex: string;
+  changedBytes: readonly boolean[];
   lengthChanged: boolean;
   hasChanges: boolean;
   count: number;
@@ -62,19 +62,37 @@ interface MutableLatestState {
   lastAtMs: number | null;
 }
 
+const EMPTY_CHANGED_BYTES: readonly boolean[] = Object.freeze([]);
+const ALL_FALSE_BY_LEN: (readonly boolean[])[] = [EMPTY_CHANGED_BYTES];
+
+function allFalseBytes(byteCount: number): readonly boolean[] {
+  if (byteCount <= 0) return EMPTY_CHANGED_BYTES;
+  let cached = ALL_FALSE_BY_LEN[byteCount];
+  if (!cached) {
+    cached = Object.freeze(new Array<boolean>(byteCount).fill(false));
+    ALL_FALSE_BY_LEN[byteCount] = cached;
+  }
+  return cached;
+}
+
 function latestKey(frame: CanFrame): string {
   return `${frame.network}\0${frame.extended ? 'ext' : 'std'}\0${frame.id}`;
 }
 
-function splitHexBytes(dataHex: string): string[] {
-  if (!dataHex) return [];
-  const clean = dataHex.replace(/\s+/g, '').toUpperCase();
-  if (!clean) return [];
-  const bytes: string[] = [];
-  for (let i = 0; i < clean.length; i += 2) {
-    bytes.push(clean.slice(i, i + 2));
+function normalizeCompactHex(dataHex: string): string {
+  if (!dataHex) return '';
+  let clean = dataHex;
+  for (let i = 0; i < dataHex.length; i++) {
+    if (dataHex.charCodeAt(i) <= 32) {
+      clean = dataHex.replace(/\s+/g, '');
+      break;
+    }
   }
-  return bytes;
+  return clean.length === 0 ? '' : clean.toUpperCase();
+}
+
+function byteCountOfHex(cleanHex: string): number {
+  return cleanHex.length === 0 ? 0 : Math.ceil(cleanHex.length / 2);
 }
 
 /**
@@ -93,7 +111,6 @@ export class CanLatestAccumulator {
 
   push(frame: CanFrame): void {
     const key = latestKey(frame);
-    const currBytes = splitHexBytes(frame.dataHex);
     const finiteAtMs = frame.atMs !== null && Number.isFinite(frame.atMs) ? frame.atMs : null;
     const existing = this.byKey.get(key);
 
@@ -102,13 +119,13 @@ export class CanLatestAccumulator {
         this.overflow += 1;
         return;
       }
+      const cleanHex = normalizeCompactHex(frame.dataHex);
       this.byKey.set(key, {
         key,
         latestFrame: frame,
         prevDataHex: null,
-        prevDataSpaced: null,
-        prevBytes: currBytes,
-        changedBytes: currBytes.map(() => false),
+        prevCleanHex: cleanHex,
+        changedBytes: allFalseBytes(byteCountOfHex(cleanHex)),
         lengthChanged: false,
         hasChanges: false,
         count: 1,
@@ -119,20 +136,36 @@ export class CanLatestAccumulator {
       return;
     }
 
-    const prevBytes = existing.prevBytes;
-    const changedBytes = new Array<boolean>(currBytes.length);
-    let anyByteChanged = false;
-    for (let i = 0; i < currBytes.length; i++) {
-      const changed = i >= prevBytes.length || currBytes[i] !== prevBytes[i];
-      changedBytes[i] = changed;
-      if (changed) anyByteChanged = true;
-    }
-    const lengthChanged =
-      currBytes.length !== prevBytes.length || frame.dlc !== existing.latestFrame.dlc;
+    const prevFrame = existing.latestFrame;
+    const prevClean = existing.prevCleanHex;
+    const currClean =
+      frame.dataHex === prevFrame.dataHex ? prevClean : normalizeCompactHex(frame.dataHex);
 
-    existing.prevDataHex = existing.latestFrame.dataHex;
-    existing.prevDataSpaced = existing.latestFrame.dataSpaced;
-    existing.prevBytes = currBytes;
+    let changedBytes: readonly boolean[];
+    let anyByteChanged = false;
+    let lengthChanged: boolean;
+    if (currClean === prevClean) {
+      changedBytes = allFalseBytes(byteCountOfHex(currClean));
+      lengthChanged = frame.dlc !== prevFrame.dlc;
+    } else {
+      const currByteCount = byteCountOfHex(currClean);
+      const prevByteCount = byteCountOfHex(prevClean);
+      const flags = new Array<boolean>(currByteCount);
+      for (let i = 0; i < currByteCount; i++) {
+        const off = i * 2;
+        const changed =
+          i >= prevByteCount ||
+          currClean.charCodeAt(off) !== prevClean.charCodeAt(off) ||
+          currClean.charCodeAt(off + 1) !== prevClean.charCodeAt(off + 1);
+        flags[i] = changed;
+        if (changed) anyByteChanged = true;
+      }
+      changedBytes = flags;
+      lengthChanged = currByteCount !== prevByteCount || frame.dlc !== prevFrame.dlc;
+    }
+
+    existing.prevDataHex = prevFrame.dataHex;
+    existing.prevCleanHex = currClean;
     existing.latestFrame = frame;
     existing.changedBytes = changedBytes;
     existing.lengthChanged = lengthChanged;
@@ -154,11 +187,12 @@ export class CanLatestAccumulator {
     }
     const result: CanLatestEntry[] = [];
     for (const state of this.byKey.values()) {
+      const prevDataHex = state.prevDataHex;
       result.push({
         key: state.key,
         latestFrame: state.latestFrame,
-        prevDataHex: state.prevDataHex,
-        prevDataSpaced: state.prevDataSpaced,
+        prevDataHex,
+        prevDataSpaced: prevDataHex === null ? null : formatCanDataHex(prevDataHex),
         changedBytes: state.changedBytes,
         lengthChanged: state.lengthChanged,
         hasChanges: state.hasChanges,

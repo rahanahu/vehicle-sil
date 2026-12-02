@@ -79,6 +79,7 @@ constexpr const char* kTopLevelHelp =
     "  --record-after-fail-ms <ms>         Keep recording passively for <ms> virtual ms after scenario failure (requires --timeline)\n" \
     "  --record-events[=true|false]        Record virtual-timestamped ECU events in --timeline (requires --timeline)\n" \
     "  --record-can[=true|false]           Record virtual-timestamped CAN frames in --timeline (requires --timeline)\n" \
+    "  --can-max-bytes <bytes>             Byte budget for CAN recording ring buffer (65536..4294967296; default 67108864)\n" \
     "  --time-policy realtime|free         Real-bus time lock: realtime (default, speed 1) or free\n"                 \
     "  --log-dir <dir>                     Write per-participant logs to <dir>/<name>.log\n"                          \
     "  --timeout-ms <ms>                   Abort if wall-clock runtime exceeds <ms>\n"                                \
@@ -129,6 +130,7 @@ constexpr const char* kCheckHelp =
     "  --record-after-fail-ms <ms>         Validate post-failure tail recording duration (1..600000; requires --scenario)\n"
     "  --record-events[=true|false]        Include opt-in ECU event recording in request validation\n"
     "  --record-can[=true|false]           Include opt-in CAN frame recording in request validation\n"
+    "  --can-max-bytes <bytes>             Validate CAN ring buffer byte budget (65536..4294967296)\n"
     "  --allow-scenarios[=true|false]      Include opt-in dynamic scenario execution in request validation\n"
     "  --connect <network>=<target>        Check real-bus connection via its bridge (or <network>=none; repeatable)\n"
     "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
@@ -358,7 +360,7 @@ CommandSpec command_spec(Subcommand subcommand)
 {
     static constexpr std::string_view kCheckValues[] = {
         "describe-timeout-ms", "stop-at-ms", "participant-start-timeout-ms", "participant-stop-timeout-ms",
-        "speed", "scenario", "case", "after-scenario", "record-after-fail-ms", "variant", "time-policy",
+        "speed", "scenario", "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "variant", "time-policy",
         "request", "descriptions", "write-descriptions", "compare-commands"};
     static constexpr std::string_view kCheckFlags[] = {
         "json", "strict", "text-from-stdin", "file-only", "record-events", "record-can", "allow-scenarios"};
@@ -368,7 +370,7 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kRunValues[] = {
         "describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms",
         "participant-start-timeout-ms", "participant-stop-timeout-ms", "speed", "scenario",
-        "case", "after-scenario", "record-after-fail-ms", "control", "control-credentials",
+        "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "control", "control-credentials",
         "control-tls-cert", "control-tls-key", "control-audit-log", "variant", "timeline",
         "control-metrics", "external-registry", "time-policy", "request"};
     static constexpr std::string_view kRunFlags[] = {
@@ -636,6 +638,11 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
     {
         return "test does not accept --record-can: test does not write --timeline files; "
                "run one simulation with vehicle_sil_launch run --timeline <file> --record-can";
+    }
+    if (option_name == "can-max-bytes")
+    {
+        return "test does not accept --can-max-bytes: test does not record CAN traffic; "
+               "run one simulation with vehicle_sil_launch run --record-can --can-max-bytes <bytes>";
     }
     if (option_name == "record-after-fail-ms")
     {

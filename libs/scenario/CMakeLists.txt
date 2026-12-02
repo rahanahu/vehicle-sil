@@ -8,6 +8,7 @@ if(NOT TARGET rapidyaml)
 endif()
 
 add_library(vehicle_sil_scenario STATIC
+  src/can_log.cpp
   src/scenario.cpp
   src/scenario_check.cpp
   src/scenario_compare.cpp

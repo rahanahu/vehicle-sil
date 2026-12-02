@@ -4,6 +4,8 @@
 
 import {
   Open,
+  ProtocolError,
+  Reader,
   array,
   boolean,
   field,
@@ -23,6 +25,7 @@ import {
   nonEmptyString,
   nonNegativeInteger,
   readServerProblem,
+  safeInteger,
 } from './server-common';
 
 /** Bounded server CAN trace buffer and WebSocket streaming limits (`limits.can` of `GET api/app`). */
@@ -37,9 +40,9 @@ export interface CanServerLimits {
 }
 
 const DEFAULT_CAN_SERVER_LIMITS: CanServerLimits = {
-  max_frames: 20_000,
-  max_frames_per_network: 10_000,
-  max_bytes: 8 * 1024 * 1024,
+  max_frames: 4_000,
+  max_frames_per_network: 4_000,
+  max_bytes: 2 * 1024 * 1024,
   ws_batch_frames: 512,
   ws_period_ms_min: 50,
   ws_period_ms_default: 100,
@@ -219,6 +222,8 @@ export interface CheckRequest {
   record_events?: boolean;
   /** true: record virtual-timestamped CAN frames passively observed on configured CAN networks on the timeline. */
   record_can?: boolean;
+  /** Maximum byte budget for the C++ CAN ring buffer / `.canlog` file (`65_536 .. 4_294_967_296`). */
+  can_max_bytes?: number;
   /** The variant of the configuration file. */
   variant?: string;
   /** Values of the scenario's parameters (name to value); used only when a scenario runs. */
@@ -538,3 +543,377 @@ export const readWriteResponse = (value: unknown): WriteAnswer => {
     operation: field(f, 'response', 'operation', integer),
   };
 };
+
+// --- Long-duration CAN query REST API (`GET api/runs/{run_id}/can/{summary,frames,buckets}`) ----
+
+/** Scan direction for cursor-paged CAN frame queries. */
+export type CanScanDirection = 'forward' | 'backward';
+
+/** Common filter parameters accepted by `GET api/runs/{run_id}/can/{frames,buckets}`. */
+export interface CanFilterParams {
+  networks?: readonly string[];
+  can_ids?: readonly number[];
+  extended?: boolean;
+  rtr?: boolean;
+  fd?: boolean;
+  pgns?: readonly number[];
+  sas?: readonly number[];
+  das?: readonly number[];
+  da_kind?: 'specific' | 'global' | 'none';
+  from_ns?: number;
+  to_ns?: number;
+  from_ms?: number;
+  to_ms?: number;
+}
+
+/** Query parameters for `GET api/runs/{run_id}/can/frames`. */
+export interface CanFramesQueryParams extends CanFilterParams {
+  direction?: CanScanDirection;
+  after_seq?: number;
+  before_seq?: number;
+  limit?: number;
+  scan_limit_chunks?: number;
+}
+
+/** Query parameters for `GET api/runs/{run_id}/can/buckets`. */
+export interface CanBucketsQueryParams extends CanFilterParams {
+  bucket_count?: number;
+  scan_limit_chunks?: number;
+  after_seq?: number;
+}
+
+/** Per-request HTTP options for CAN query endpoints (`AbortSignal` cancellation + timeout). */
+export interface CanRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/** Retention & eviction metadata returned by CAN summary, frame query, and bucket endpoints. */
+export interface CanRetention {
+  available: boolean;
+  recording: boolean;
+  closed: boolean;
+  clean_close: boolean;
+  max_bytes: number;
+  retained_bytes: number;
+  chunk_count: number;
+  total_frames: number;
+  retained_frames: number;
+  dropped_frames: number;
+  untimed_dropped: number;
+  oldest_seq: number;
+  latest_seq: number;
+  oldest_at_ns: number | null;
+  latest_at_ns: number | null;
+  oldest_ms: number | null;
+  latest_ms: number | null;
+}
+
+/** Per-network frame & eviction summary item in `CanRunSummaryResponse`. */
+export interface CanNetworkSummary {
+  name: string;
+  total_frames: number;
+  dropped_frames: number;
+  untimed_dropped: number;
+  dropped_from_ns: number | null;
+  dropped_before_ns: number | null;
+  dropped_from_ms: number | null;
+  dropped_before_ms: number | null;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/summary`. */
+export interface CanRunSummaryResponse {
+  format: number | null;
+  retention: CanRetention;
+  networks: CanNetworkSummary[];
+}
+
+/** Server-decoded 29-bit SAE J1939 fields carried on `CanQueryFrameItem`. */
+export interface CanQueryJ1939 {
+  priority: number;
+  pgn: number;
+  pgn_hex: string;
+  sa: number;
+  sa_hex: string;
+  da: number | null;
+  da_hex: string | null;
+  da_kind: 'specific' | 'global' | 'none';
+  pdu1: boolean;
+}
+
+/** One CAN frame record returned by `GET api/runs/{run_id}/can/frames`. */
+export interface CanQueryFrameItem {
+  seq: number;
+  at_ns: number | null;
+  at_ms: number | null;
+  network: string;
+  id: number;
+  id_hex: string;
+  extended: boolean;
+  dlc: number;
+  data: string;
+  rtr: boolean;
+  fd: boolean;
+  j1939: CanQueryJ1939 | null;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/frames`. */
+export interface CanFramesQueryResponse {
+  retention: CanRetention;
+  networks: string[];
+  items: CanQueryFrameItem[];
+  has_more: boolean;
+  scan_limited: boolean;
+  cursor_seq: number | null;
+  scanned_chunks: number;
+  skipped_chunks: number;
+  total_chunks_in_range: number;
+  requested_evicted: boolean;
+}
+
+/** One time-bucket density item returned by `GET api/runs/{run_id}/can/buckets`. */
+export interface CanBucketItem {
+  from_ns: number;
+  to_ns: number;
+  from_ms: number;
+  to_ms: number;
+  count: number;
+  first_seq: number;
+  last_seq: number;
+}
+
+/** Answer of `GET api/runs/{run_id}/can/buckets`. */
+export interface CanBucketsResponse {
+  retention: CanRetention;
+  from_ns: number;
+  to_ns: number;
+  from_ms: number;
+  to_ms: number;
+  buckets: CanBucketItem[];
+  approximate: boolean;
+  complete: boolean;
+  cursor_seq: number | null;
+}
+
+const positiveInteger: Reader<number> = (value, path) => {
+  const n = nonNegativeInteger(value, path);
+  if (n < 1) throw new ProtocolError(path, 'a positive integer');
+  return n;
+};
+
+const readDaKind: Reader<'specific' | 'global' | 'none'> = (value, path) => {
+  if (value === 'specific' || value === 'global' || value === 'none') return value;
+  throw new ProtocolError(path, '"specific", "global", or "none"');
+};
+
+export const readCanRetention: Reader<CanRetention> = (value, path) => {
+  const f = object(value, path);
+  return {
+    available: field(f, path, 'available', boolean),
+    recording: field(f, path, 'recording', boolean),
+    closed: field(f, path, 'closed', boolean),
+    clean_close: field(f, path, 'clean_close', optional(boolean, true)),
+    max_bytes: field(f, path, 'max_bytes', nonNegativeInteger),
+    retained_bytes: field(f, path, 'retained_bytes', nonNegativeInteger),
+    chunk_count: field(f, path, 'chunk_count', nonNegativeInteger),
+    total_frames: field(f, path, 'total_frames', nonNegativeInteger),
+    retained_frames: field(f, path, 'retained_frames', nonNegativeInteger),
+    dropped_frames: field(f, path, 'dropped_frames', nonNegativeInteger),
+    untimed_dropped: field(f, path, 'untimed_dropped', nonNegativeInteger),
+    oldest_seq: field(f, path, 'oldest_seq', nonNegativeInteger),
+    latest_seq: field(f, path, 'latest_seq', nonNegativeInteger),
+    oldest_at_ns: field(f, path, 'oldest_at_ns', nullable(safeInteger)),
+    latest_at_ns: field(f, path, 'latest_at_ns', nullable(safeInteger)),
+    oldest_ms: field(f, path, 'oldest_ms', nullable(number)),
+    latest_ms: field(f, path, 'latest_ms', nullable(number)),
+  };
+};
+
+const readCanNetworkSummary: Reader<CanNetworkSummary> = (value, path) => {
+  const f = object(value, path);
+  return {
+    name: field(f, path, 'name', string),
+    total_frames: field(f, path, 'total_frames', nonNegativeInteger),
+    dropped_frames: field(f, path, 'dropped_frames', nonNegativeInteger),
+    untimed_dropped: field(f, path, 'untimed_dropped', nonNegativeInteger),
+    dropped_from_ns: field(f, path, 'dropped_from_ns', nullable(safeInteger)),
+    dropped_before_ns: field(f, path, 'dropped_before_ns', nullable(safeInteger)),
+    dropped_from_ms: field(f, path, 'dropped_from_ms', nullable(number)),
+    dropped_before_ms: field(f, path, 'dropped_before_ms', nullable(number)),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/summary`. */
+export const readCanRunSummary = (value: unknown): CanRunSummaryResponse => {
+  const path = 'can_summary';
+  const f = object(value, path);
+  return {
+    format: field(f, path, 'format', nullable(positiveInteger)),
+    retention: field(f, path, 'retention', readCanRetention),
+    networks: field(f, path, 'networks', array(readCanNetworkSummary)),
+  };
+};
+
+const readCanQueryJ1939: Reader<CanQueryJ1939> = (value, path) => {
+  const f = object(value, path);
+  return {
+    priority: field(f, path, 'priority', nonNegativeInteger),
+    pgn: field(f, path, 'pgn', nonNegativeInteger),
+    pgn_hex: field(f, path, 'pgn_hex', nonEmptyString),
+    sa: field(f, path, 'sa', nonNegativeInteger),
+    sa_hex: field(f, path, 'sa_hex', nonEmptyString),
+    da: field(f, path, 'da', nullable(nonNegativeInteger)),
+    da_hex: field(f, path, 'da_hex', nullable(nonEmptyString)),
+    da_kind: field(f, path, 'da_kind', readDaKind),
+    pdu1: field(f, path, 'pdu1', boolean),
+  };
+};
+
+const readCanQueryFrameItem: Reader<CanQueryFrameItem> = (value, path) => {
+  const f = object(value, path);
+  return {
+    seq: field(f, path, 'seq', positiveInteger),
+    at_ns: field(f, path, 'at_ns', nullable(safeInteger)),
+    at_ms: field(f, path, 'at_ms', nullable(number)),
+    network: field(f, path, 'network', string),
+    id: field(f, path, 'id', nonNegativeInteger),
+    id_hex: field(f, path, 'id_hex', nonEmptyString),
+    extended: field(f, path, 'extended', boolean),
+    dlc: field(f, path, 'dlc', nonNegativeInteger),
+    data: field(f, path, 'data', string),
+    rtr: field(f, path, 'rtr', boolean),
+    fd: field(f, path, 'fd', boolean),
+    j1939: field(f, path, 'j1939', nullable(readCanQueryJ1939)),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/frames`. */
+export const readCanFramesQuery = (value: unknown): CanFramesQueryResponse => {
+  const path = 'can_frames_query';
+  const f = object(value, path);
+  return {
+    retention: field(f, path, 'retention', readCanRetention),
+    networks: field(f, path, 'networks', array(string)),
+    items: field(f, path, 'items', array(readCanQueryFrameItem)),
+    has_more: field(f, path, 'has_more', boolean),
+    scan_limited: field(f, path, 'scan_limited', boolean),
+    cursor_seq: field(f, path, 'cursor_seq', nullable(nonNegativeInteger)),
+    scanned_chunks: field(f, path, 'scanned_chunks', nonNegativeInteger),
+    skipped_chunks: field(f, path, 'skipped_chunks', nonNegativeInteger),
+    total_chunks_in_range: field(f, path, 'total_chunks_in_range', nonNegativeInteger),
+    requested_evicted: field(f, path, 'requested_evicted', boolean),
+  };
+};
+
+const readCanBucketItem: Reader<CanBucketItem> = (value, path) => {
+  const f = object(value, path);
+  return {
+    from_ns: field(f, path, 'from_ns', safeInteger),
+    to_ns: field(f, path, 'to_ns', safeInteger),
+    from_ms: field(f, path, 'from_ms', number),
+    to_ms: field(f, path, 'to_ms', number),
+    count: field(f, path, 'count', nonNegativeInteger),
+    first_seq: field(f, path, 'first_seq', nonNegativeInteger),
+    last_seq: field(f, path, 'last_seq', nonNegativeInteger),
+  };
+};
+
+/** Reads the answer of `GET api/runs/{run_id}/can/buckets`. */
+export const readCanBuckets = (value: unknown): CanBucketsResponse => {
+  const path = 'can_buckets';
+  const f = object(value, path);
+  return {
+    retention: field(f, path, 'retention', readCanRetention),
+    from_ns: field(f, path, 'from_ns', safeInteger),
+    to_ns: field(f, path, 'to_ns', safeInteger),
+    from_ms: field(f, path, 'from_ms', number),
+    to_ms: field(f, path, 'to_ms', number),
+    buckets: field(f, path, 'buckets', array(readCanBucketItem)),
+    approximate: field(f, path, 'approximate', boolean),
+    complete: field(f, path, 'complete', boolean),
+    cursor_seq: field(f, path, 'cursor_seq', nullable(nonNegativeInteger)),
+  };
+};
+
+function appendCanFilterParams(query: URLSearchParams, params: CanFilterParams): void {
+  if (params.networks) {
+    for (const net of params.networks) {
+      if (net) query.append('network', net);
+    }
+  }
+  if (params.can_ids) {
+    for (const id of params.can_ids) {
+      query.append('can_id', String(id));
+    }
+  }
+  if (params.extended !== undefined) query.set('extended', params.extended ? 'true' : 'false');
+  if (params.rtr !== undefined) query.set('rtr', params.rtr ? 'true' : 'false');
+  if (params.fd !== undefined) query.set('fd', params.fd ? 'true' : 'false');
+  if (params.pgns) {
+    for (const pgn of params.pgns) {
+      query.append('pgn', String(pgn));
+    }
+  }
+  if (params.sas) {
+    for (const sa of params.sas) {
+      query.append('sa', String(sa));
+    }
+  }
+  if (params.das) {
+    for (const da of params.das) {
+      query.append('da', String(da));
+    }
+  }
+  if (params.da_kind !== undefined) query.set('da_kind', params.da_kind);
+  if (params.from_ns !== undefined) {
+    query.set('from_ns', String(Math.trunc(params.from_ns)));
+  } else if (params.from_ms !== undefined) {
+    query.set('from_ms', String(params.from_ms));
+  }
+  if (params.to_ns !== undefined) {
+    query.set('to_ns', String(Math.trunc(params.to_ns)));
+  } else if (params.to_ms !== undefined) {
+    query.set('to_ms', String(params.to_ms));
+  }
+}
+
+/** Builds the relative path for `GET api/runs/{run_id}/can/summary`. */
+export function buildCanSummaryPath(runId: string): string {
+  return `api/runs/${encodeURIComponent(runId)}/can/summary`;
+}
+
+/** Builds the relative path + query string for `GET api/runs/{run_id}/can/frames`. */
+export function buildCanFramesQueryPath(runId: string, params: CanFramesQueryParams = {}): string {
+  const query = new URLSearchParams();
+  appendCanFilterParams(query, params);
+  if (params.direction !== undefined) query.set('direction', params.direction);
+  if (params.after_seq !== undefined) query.set('after_seq', String(Math.trunc(params.after_seq)));
+  if (params.before_seq !== undefined)
+    query.set('before_seq', String(Math.trunc(params.before_seq)));
+  if (params.limit !== undefined) query.set('limit', String(Math.trunc(params.limit)));
+  if (params.scan_limit_chunks !== undefined) {
+    query.set('scan_limit_chunks', String(Math.trunc(params.scan_limit_chunks)));
+  }
+  const qs = query.toString();
+  const base = `api/runs/${encodeURIComponent(runId)}/can/frames`;
+  return qs ? `${base}?${qs}` : base;
+}
+
+/** Builds the relative path + query string for `GET api/runs/{run_id}/can/buckets`. */
+export function buildCanBucketsQueryPath(
+  runId: string,
+  params: CanBucketsQueryParams = {},
+): string {
+  const query = new URLSearchParams();
+  appendCanFilterParams(query, params);
+  if (params.bucket_count !== undefined) {
+    query.set('bucket_count', String(Math.trunc(params.bucket_count)));
+  }
+  if (params.scan_limit_chunks !== undefined) {
+    query.set('scan_limit_chunks', String(Math.trunc(params.scan_limit_chunks)));
+  }
+  if (params.after_seq !== undefined) query.set('after_seq', String(Math.trunc(params.after_seq)));
+  const qs = query.toString();
+  const base = `api/runs/${encodeURIComponent(runId)}/can/buckets`;
+  return qs ? `${base}?${qs}` : base;
+}

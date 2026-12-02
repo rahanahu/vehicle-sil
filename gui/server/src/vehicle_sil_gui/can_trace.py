@@ -7,13 +7,15 @@ Contains only deterministic data structures and functions with no asyncio or I/O
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
+from vehicle_sil_control.timeline import decode_j1939_id
 
 from .contracts import WatchCanPayload, format_validation_error
 from .variables_state import Rejected
@@ -21,13 +23,14 @@ from .variables_state import Rejected
 CAN_LIVE_FEATURE = "can-live"
 
 _FRAME_OVERHEAD_BYTES = 96
+_NS_PER_MS = 1_000_000
 
 
 @dataclass(frozen=True)
 class CanLimits:
-    max_frames: int = 20_000
-    max_frames_per_network: int = 10_000
-    max_bytes: int = 8 * 1024 * 1024
+    max_frames: int = 4_000
+    max_frames_per_network: int = 4_000
+    max_bytes: int = 2 * 1024 * 1024
     ws_batch_frames: int = 512
     ws_period_ms_min: int = 50
     ws_period_ms_default: int = 100
@@ -154,12 +157,14 @@ class CanTraceStore:
         self._frames: dict[int, tuple[list[Any], int]] = {}
         self._by_net: dict[int, deque[int]] = {}
         self._bytes = 0
+        self._ring_max_bytes: int | None = None
         self._total_frames = 0
         self._latest_seq = 0
         self._drop_queue = 0
         self._drop_stream = 0
         self._drop_untimed = 0
         self._drop_buffer = 0
+        self._net_total: dict[str, int] = {}
         self._net_drops: dict[str, _NetDrops] = {}
 
     @property
@@ -207,9 +212,17 @@ class CanTraceStore:
             entry = self._net_drops[name] = _NetDrops()
         return entry
 
-    def on_status(self, state: str, networks: Sequence[str]) -> bool:
+    def on_status(
+        self,
+        state: str,
+        networks: Sequence[str],
+        *,
+        max_bytes: int | None = None,
+    ) -> bool:
         """Applies a launcher `can_status` event and returns whether summary metadata changed."""
         before = (self.state, self.reason, tuple(self._networks))
+        if max_bytes is not None:
+            self._ring_max_bytes = max_bytes
         for net in networks:
             self._register_network(net)
         if state == "recording":
@@ -224,8 +237,14 @@ class CanTraceStore:
                 self.reason = None
         return (self.state, self.reason, tuple(self._networks)) != before
 
-    def add_batch(self, batch_networks: Sequence[str], frames: Sequence[Sequence[Any]]) -> bool:
-        """Ingests one Events v4 `can_batch` payload; returns True if `state` transitioned."""
+    def add_batch(
+        self,
+        batch_networks: Sequence[str],
+        frames: Sequence[Sequence[Any]],
+        *,
+        seqs: Sequence[int] | None = None,
+    ) -> bool:
+        """Ingests one Events v4 `can_batch` payload; honors canonical C++ `seqs` when provided."""
         state_changed = False
         if self.state == "waiting":
             self.state = "recording"
@@ -235,14 +254,24 @@ class CanTraceStore:
         max_frames = self.limits.max_frames
         max_per_net = self.limits.max_frames_per_network
         max_bytes = self.limits.max_bytes
+        use_canonical = seqs is not None and len(seqs) == len(frames)
 
-        for raw in frames:
+        for idx, raw in enumerate(frames):
             at_ms, batch_net_idx, can_id, flags, dlc, data_hex = raw
             net_idx = idx_map[batch_net_idx]
             net_name = self._networks[net_idx]
-            self._latest_seq += 1
-            self._total_frames += 1
-            seq = self._latest_seq
+            if use_canonical:
+                assert seqs is not None
+                seq = int(seqs[idx])
+                if seq <= self._latest_seq:
+                    continue
+                self._latest_seq = seq
+                self._total_frames = max(self._total_frames + 1, seq)
+            else:
+                self._latest_seq += 1
+                self._total_frames += 1
+                seq = self._latest_seq
+            self._net_total[net_name] = self._net_total.get(net_name, 0) + 1
             est_bytes = _FRAME_OVERHEAD_BYTES + len(data_hex)
 
             if max_frames <= 0 or max_per_net <= 0 or est_bytes > max_bytes:
@@ -404,3 +433,508 @@ class CanTraceStore:
             latest_seq=self._latest_seq,
             has_more=has_more,
         )
+
+    def _retention_dict(self) -> dict[str, Any]:
+        oldest_ms: float | None = None
+        latest_ms: float | None = None
+        for entry, _ in self._frames.values():
+            at_ms = entry[1]
+            if at_ms is not None:
+                val = float(at_ms)
+                oldest_ms = val if oldest_ms is None else min(oldest_ms, val)
+                latest_ms = val if latest_ms is None else max(latest_ms, val)
+        oldest_ns = int(round(oldest_ms * _NS_PER_MS)) if oldest_ms is not None else None
+        latest_ns = int(round(latest_ms * _NS_PER_MS)) if latest_ms is not None else None
+        retained = len(self._frames)
+        dropped = max(0, self._total_frames - retained, self._drop_buffer + self._drop_queue + self._drop_stream)
+        return {
+            "available": self.state != "off" or self._total_frames > 0,
+            "recording": self.state == "recording",
+            "closed": self.state == "ended",
+            "clean_close": True,
+            "max_bytes": self._ring_max_bytes if self._ring_max_bytes is not None else self.limits.max_bytes,
+            "retained_bytes": self._bytes,
+            "chunk_count": 1 if retained > 0 else 0,
+            "total_frames": self._total_frames,
+            "retained_frames": retained,
+            "dropped_frames": dropped,
+            "untimed_dropped": self._drop_untimed,
+            "oldest_seq": self.oldest_seq or 0,
+            "latest_seq": self._latest_seq,
+            "oldest_at_ns": oldest_ns,
+            "latest_at_ns": latest_ns,
+            "oldest_ms": oldest_ms,
+            "latest_ms": latest_ms,
+        }
+
+    def can_summary(self) -> dict[str, Any]:
+        """Normalized CAN summary matching `CanLogReader.summary()` / `CanRunSummaryResponse`."""
+        networks_out: list[dict[str, Any]] = []
+        for net in self._networks:
+            drops = self._net_drops.get(net)
+            dropped_frames = (drops.queue + drops.stream + drops.buffer) if drops else 0
+            untimed = drops.untimed if drops else 0
+            networks_out.append({
+                "name": net,
+                "total_frames": self._net_total.get(net, 0),
+                "dropped_frames": dropped_frames,
+                "untimed_dropped": untimed,
+                "dropped_from_ns": None,
+                "dropped_before_ns": None,
+                "dropped_from_ms": None,
+                "dropped_before_ms": None,
+            })
+        return {
+            "format": None,
+            "retention": self._retention_dict(),
+            "networks": networks_out,
+        }
+
+    def _entry_to_query_item(self, entry: list[Any]) -> dict[str, Any]:
+        seq, at_ms, net_idx, can_id, flags, dlc, data_hex = entry
+        extended = bool(flags & 1)
+        rtr = bool(flags & 2)
+        fd = bool(flags & 4)
+        at_ns = int(round(float(at_ms) * _NS_PER_MS)) if at_ms is not None else None
+        net_name = self._networks[net_idx] if net_idx < len(self._networks) else ""
+        return {
+            "seq": seq,
+            "at_ns": at_ns,
+            "at_ms": float(at_ms) if at_ms is not None else None,
+            "network": net_name,
+            "id": can_id,
+            "id_hex": f"0x{can_id:08X}" if extended else f"0x{can_id:03X}",
+            "extended": extended,
+            "dlc": dlc,
+            "data": data_hex.upper(),
+            "rtr": rtr,
+            "fd": fd,
+            "j1939": decode_j1939_id(can_id) if extended else None,
+        }
+
+    def _matches_entry(
+        self,
+        entry: list[Any],
+        *,
+        net_set: set[str] | None,
+        id_set: set[int] | None,
+        extended: bool | None,
+        rtr: bool | None,
+        fd: bool | None,
+        pgn_set: set[int] | None,
+        sa_set: set[int] | None,
+        da_set: set[int] | None,
+        da_kind: Literal["specific", "global", "none"] | None,
+        from_ns: int | None,
+        to_ns: int | None,
+    ) -> bool:
+        _seq, at_ms, net_idx, can_id, flags, _dlc, _data = entry
+        if from_ns is not None or to_ns is not None:
+            if at_ms is None:
+                return False
+            at_ns = int(round(float(at_ms) * _NS_PER_MS))
+            if from_ns is not None and at_ns < from_ns:
+                return False
+            if to_ns is not None and at_ns > to_ns:
+                return False
+        if net_set is not None:
+            net_name = self._networks[net_idx] if net_idx < len(self._networks) else ""
+            if net_name not in net_set:
+                return False
+        is_ext = bool(flags & 1)
+        is_rtr = bool(flags & 2)
+        is_fd = bool(flags & 4)
+        if extended is not None and is_ext is not extended:
+            return False
+        if rtr is not None and is_rtr is not rtr:
+            return False
+        if fd is not None and is_fd is not fd:
+            return False
+        if id_set is not None and can_id not in id_set:
+            return False
+        if pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None:
+            if not is_ext:
+                return False
+            j = decode_j1939_id(can_id)
+            if pgn_set is not None and j["pgn"] not in pgn_set:
+                return False
+            if sa_set is not None and j["sa"] not in sa_set:
+                return False
+            if da_set is not None and (j["da"] is None or j["da"] not in da_set):
+                return False
+            if da_kind is not None and j["da_kind"] != da_kind:
+                return False
+        return True
+
+    def query(
+        self,
+        *,
+        networks: Sequence[str] | None = None,
+        can_ids: Sequence[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgns: Sequence[int] | None = None,
+        sas: Sequence[int] | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        direction: Literal["forward", "backward"] = "forward",
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = None,
+    ) -> dict[str, Any]:
+        """Normalized CAN frame query over the in-memory tail store (matches `CanFramesQueryResponse`)."""
+        _ = scan_limit_chunks
+        retention = self._retention_dict()
+        oldest_seq = retention["oldest_seq"]
+        oldest_at_ns = retention["oldest_at_ns"]
+        requested_evicted = False
+        if retention["dropped_frames"] > 0 and oldest_seq > 1:
+            if after_seq is not None and after_seq < oldest_seq - 1:
+                requested_evicted = True
+            if before_seq is not None and before_seq <= oldest_seq:
+                requested_evicted = True
+            if from_ns is not None and oldest_at_ns is not None and from_ns < oldest_at_ns:
+                requested_evicted = True
+
+        net_set = set(networks) if networks is not None else None
+        id_set = set(can_ids) if can_ids is not None else None
+        pgn_set = set(pgns) if pgns is not None else None
+        sa_set = set(sas) if sas is not None else None
+        da_set = set(das) if das is not None else None
+
+        matched: list[dict[str, Any]] = []
+        for seq, (entry, _) in self._frames.items():
+            if after_seq is not None and seq <= after_seq:
+                continue
+            if before_seq is not None and seq >= before_seq:
+                continue
+            if self._matches_entry(
+                entry,
+                net_set=net_set,
+                id_set=id_set,
+                extended=extended,
+                rtr=rtr,
+                fd=fd,
+                pgn_set=pgn_set,
+                sa_set=sa_set,
+                da_set=da_set,
+                da_kind=da_kind,
+                from_ns=from_ns,
+                to_ns=to_ns,
+            ):
+                matched.append(self._entry_to_query_item(entry))
+
+        has_more = len(matched) > limit
+        if direction == "backward":
+            items = matched[-limit:] if limit > 0 else []
+            cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
+        else:
+            items = matched[:limit]
+            cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
+
+        return {
+            "retention": retention,
+            "networks": list(self._networks),
+            "items": items,
+            "has_more": has_more,
+            "scan_limited": False,
+            "cursor_seq": cursor_seq,
+            "scanned_chunks": 1 if self._frames else 0,
+            "skipped_chunks": 0,
+            "total_chunks_in_range": 1 if self._frames else 0,
+            "requested_evicted": requested_evicted,
+        }
+
+    def buckets(
+        self,
+        *,
+        networks: Sequence[str] | None = None,
+        can_ids: Sequence[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgns: Sequence[int] | None = None,
+        sas: Sequence[int] | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        bucket_count: int = 120,
+        scan_limit_chunks: int | None = None,
+        after_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Normalized time-bucket density aggregation over the in-memory tail store."""
+        _ = scan_limit_chunks
+        if from_ns is not None and to_ns is not None and from_ns > to_ns:
+            raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
+        retention = self._retention_dict()
+        oldest_ns = retention["oldest_at_ns"]
+        latest_ns = retention["latest_at_ns"]
+        range_from_ns = from_ns if from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
+        range_to_ns = to_ns if to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
+        if range_from_ns > range_to_ns:
+            return {
+                "retention": retention,
+                "from_ns": range_from_ns,
+                "to_ns": range_to_ns,
+                "from_ms": range_from_ns / _NS_PER_MS,
+                "to_ms": range_to_ns / _NS_PER_MS,
+                "buckets": [],
+                "approximate": False,
+                "complete": True,
+                "cursor_seq": None,
+            }
+
+        span = range_to_ns - range_from_ns
+        counts = [0] * bucket_count
+        first_seqs = [0] * bucket_count
+        last_seqs = [0] * bucket_count
+
+        net_set = set(networks) if networks is not None else None
+        id_set = set(can_ids) if can_ids is not None else None
+        pgn_set = set(pgns) if pgns is not None else None
+        sa_set = set(sas) if sas is not None else None
+        da_set = set(das) if das is not None else None
+
+        for seq, (entry, _) in self._frames.items():
+            if after_seq is not None and seq <= after_seq:
+                continue
+            at_ms = entry[1]
+            if at_ms is None:
+                continue
+            at_ns = int(round(float(at_ms) * _NS_PER_MS))
+            if at_ns < range_from_ns or at_ns > range_to_ns:
+                continue
+            if not self._matches_entry(
+                entry,
+                net_set=net_set,
+                id_set=id_set,
+                extended=extended,
+                rtr=rtr,
+                fd=fd,
+                pgn_set=pgn_set,
+                sa_set=sa_set,
+                da_set=da_set,
+                da_kind=da_kind,
+                from_ns=range_from_ns,
+                to_ns=range_to_ns,
+            ):
+                continue
+            if span == 0 or at_ns <= range_from_ns:
+                b = 0
+            elif at_ns >= range_to_ns:
+                b = bucket_count - 1
+            else:
+                b = min(bucket_count - 1, ((at_ns - range_from_ns) * bucket_count) // span)
+            counts[b] += 1
+            if first_seqs[b] == 0:
+                first_seqs[b] = seq
+            last_seqs[b] = seq
+
+        bucket_list: list[dict[str, Any]] = []
+        for b in range(bucket_count):
+            b_from = range_from_ns + (span * b) // bucket_count
+            b_to = range_to_ns if b + 1 == bucket_count else range_from_ns + (span * (b + 1)) // bucket_count
+            bucket_list.append({
+                "from_ns": b_from,
+                "to_ns": b_to,
+                "from_ms": b_from / _NS_PER_MS,
+                "to_ms": b_to / _NS_PER_MS,
+                "count": counts[b],
+                "first_seq": first_seqs[b],
+                "last_seq": last_seqs[b],
+            })
+
+        return {
+            "retention": retention,
+            "from_ns": range_from_ns,
+            "to_ns": range_to_ns,
+            "from_ms": range_from_ns / _NS_PER_MS,
+            "to_ms": range_to_ns / _NS_PER_MS,
+            "buckets": bucket_list,
+            "approximate": False,
+            "complete": True,
+            "cursor_seq": None,
+        }
+
+
+def _parse_int_param(raw: str, name: str, *, min_val: int, max_val: int, allow_hex: bool = False) -> int:
+    try:
+        val = int(raw, 0) if allow_hex else int(raw, 10)
+    except ValueError:
+        kind = "integer (decimal or 0x hex)" if allow_hex else "integer"
+        raise ValueError(f"{name} must be an {kind}, got {raw!r}") from None
+    if val < min_val or val > max_val:
+        raise ValueError(f"{name} must be between {min_val} and {max_val}, got {val}")
+    return val
+
+
+def _parse_bool_param(raw: str, name: str) -> bool:
+    low = raw.lower()
+    if low in ("true", "1"):
+        return True
+    if low in ("false", "0"):
+        return False
+    raise ValueError(f"{name} must be a boolean ('true' or 'false'), got {raw!r}")
+
+
+def _parse_ms_to_ns(raw: str, name: str) -> int:
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a finite number, got {raw!r}") from None
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {raw!r}")
+    scaled = val * _NS_PER_MS
+    if not math.isfinite(scaled):
+        raise ValueError(f"{name} is out of range, got {raw!r}")
+    return int(round(scaled))
+
+
+def parse_can_query_params(
+    query: Any,
+    *,
+    for_buckets: bool = False,
+) -> dict[str, Any]:
+    """Parses and validates query parameters for `GET /api/runs/{run_id}/can/{frames,buckets}`."""
+    def getall(key: str) -> list[str]:
+        if hasattr(query, "getall"):
+            return list(query.getall(key, []))
+        val = query.get(key)
+        if val is None:
+            return []
+        return [val] if isinstance(val, str) else list(val)
+
+    def getone(key: str) -> str | None:
+        vals = getall(key)
+        if not vals:
+            return None
+        if len(vals) > 1:
+            raise ValueError(f"{key} may be given at most once")
+        return vals[0]
+
+    networks_raw = getall("network")
+    networks: list[str] | None = None
+    if networks_raw:
+        if any(not n for n in networks_raw):
+            raise ValueError("network must be a non-empty string")
+        networks = networks_raw
+
+    can_ids_raw = getall("can_id")
+    can_ids = (
+        [_parse_int_param(v, "can_id", min_val=0, max_val=0x1FFFFFFF, allow_hex=True) for v in can_ids_raw]
+        if can_ids_raw
+        else None
+    )
+    pgns_raw = getall("pgn")
+    pgns = (
+        [_parse_int_param(v, "pgn", min_val=0, max_val=0x3FFFF, allow_hex=True) for v in pgns_raw]
+        if pgns_raw
+        else None
+    )
+    sas_raw = getall("sa")
+    sas = (
+        [_parse_int_param(v, "sa", min_val=0, max_val=0xFF, allow_hex=True) for v in sas_raw]
+        if sas_raw
+        else None
+    )
+    das_raw = getall("da")
+    das = (
+        [_parse_int_param(v, "da", min_val=0, max_val=0xFF, allow_hex=True) for v in das_raw]
+        if das_raw
+        else None
+    )
+
+    ext_s = getone("extended")
+    extended = _parse_bool_param(ext_s, "extended") if ext_s is not None else None
+    rtr_s = getone("rtr")
+    rtr = _parse_bool_param(rtr_s, "rtr") if rtr_s is not None else None
+    fd_s = getone("fd")
+    fd = _parse_bool_param(fd_s, "fd") if fd_s is not None else None
+
+    da_kind = getone("da_kind")
+    if da_kind is not None and da_kind not in ("specific", "global", "none"):
+        raise ValueError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+
+    from_ns_s = getone("from_ns")
+    from_ms_s = getone("from_ms")
+    if from_ns_s is not None and from_ms_s is not None:
+        raise ValueError("cannot specify both from_ns and from_ms")
+    from_ns = (
+        _parse_int_param(from_ns_s, "from_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if from_ns_s is not None
+        else (_parse_ms_to_ns(from_ms_s, "from_ms") if from_ms_s is not None else None)
+    )
+
+    to_ns_s = getone("to_ns")
+    to_ms_s = getone("to_ms")
+    if to_ns_s is not None and to_ms_s is not None:
+        raise ValueError("cannot specify both to_ns and to_ms")
+    to_ns = (
+        _parse_int_param(to_ns_s, "to_ns", min_val=-(1 << 62), max_val=(1 << 62))
+        if to_ns_s is not None
+        else (_parse_ms_to_ns(to_ms_s, "to_ms") if to_ms_s is not None else None)
+    )
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise ValueError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
+
+    after_seq_s = getone("after_seq")
+    after_seq = (
+        _parse_int_param(after_seq_s, "after_seq", min_val=0, max_val=(1 << 63) - 1)
+        if after_seq_s is not None
+        else None
+    )
+    scan_s = getone("scan_limit_chunks")
+    scan_limit_chunks = (
+        _parse_int_param(scan_s, "scan_limit_chunks", min_val=1, max_val=256)
+        if scan_s is not None
+        else 64
+    )
+
+    params: dict[str, Any] = {
+        "networks": networks,
+        "can_ids": can_ids,
+        "extended": extended,
+        "rtr": rtr,
+        "fd": fd,
+        "pgns": pgns,
+        "sas": sas,
+        "das": das,
+        "da_kind": da_kind,
+        "from_ns": from_ns,
+        "to_ns": to_ns,
+        "after_seq": after_seq,
+        "scan_limit_chunks": scan_limit_chunks,
+    }
+    if for_buckets:
+        bc_s = getone("bucket_count")
+        params["bucket_count"] = (
+            _parse_int_param(bc_s, "bucket_count", min_val=1, max_val=500)
+            if bc_s is not None
+            else 120
+        )
+    else:
+        direction_raw = getone("direction")
+        direction = "forward" if direction_raw is None else direction_raw
+        if direction not in ("forward", "backward"):
+            raise ValueError(f"direction must be 'forward' or 'backward', got {direction!r}")
+        before_seq_s = getone("before_seq")
+        before_seq = (
+            _parse_int_param(before_seq_s, "before_seq", min_val=1, max_val=(1 << 63) - 1)
+            if before_seq_s is not None
+            else None
+        )
+        limit_s = getone("limit")
+        limit = (
+            _parse_int_param(limit_s, "limit", min_val=0, max_val=2000)
+            if limit_s is not None
+            else 500
+        )
+        params["direction"] = direction
+        params["before_seq"] = before_seq
+        params["limit"] = limit
+    return params

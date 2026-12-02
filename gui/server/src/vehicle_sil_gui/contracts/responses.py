@@ -8,10 +8,14 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from .base import (
     AtMs,
+    CanDlc,
+    CanId,
     ContractModel,
     ExactLiteral5,
     FiniteFloat,
+    FiniteNumber,
     NonEmptyStr,
+    NonNegFiniteNumber,
     NonNegInt,
     OmitNonEmptyStr,
     OmitOnly,
@@ -365,3 +369,102 @@ class RecordingSummary(ContractModel):
 
 class RecordingResponse(ContractModel):
     recording: RecordingSummary | None
+
+
+class CanRetentionResponse(ContractModel):
+    available: StrictBool
+    recording: StrictBool
+    closed: StrictBool
+    clean_close: StrictBool = True
+    max_bytes: NonNegInt
+    retained_bytes: NonNegInt
+    chunk_count: NonNegInt
+    total_frames: NonNegInt
+    retained_frames: NonNegInt
+    dropped_frames: NonNegInt
+    untimed_dropped: NonNegInt
+    oldest_seq: NonNegInt
+    latest_seq: NonNegInt
+    oldest_at_ns: StrictInt | None
+    latest_at_ns: StrictInt | None
+    oldest_ms: FiniteNumber | None
+    latest_ms: FiniteNumber | None
+
+
+class CanNetworkSummaryItem(ContractModel):
+    name: StrictStr
+    total_frames: NonNegInt
+    dropped_frames: NonNegInt
+    untimed_dropped: NonNegInt
+    dropped_from_ns: StrictInt | None
+    dropped_before_ns: StrictInt | None
+    dropped_from_ms: FiniteNumber | None
+    dropped_before_ms: FiniteNumber | None
+
+
+class CanRunSummaryResponse(ContractModel):
+    format: PosInt | None
+    retention: CanRetentionResponse
+    networks: list[CanNetworkSummaryItem]
+
+
+class CanJ1939Decoded(ContractModel):
+    priority: Annotated[StrictInt, Field(ge=0, le=7)]
+    pgn: Annotated[StrictInt, Field(ge=0, le=0x3FFFF)]
+    pgn_hex: NonEmptyStr
+    sa: Annotated[StrictInt, Field(ge=0, le=0xFF)]
+    sa_hex: NonEmptyStr
+    da: Annotated[StrictInt, Field(ge=0, le=0xFF)] | None
+    da_hex: NonEmptyStr | None
+    da_kind: Literal["specific", "global", "none"]
+    pdu1: StrictBool
+
+
+class CanQueryFrameItem(ContractModel):
+    seq: PosInt
+    at_ns: StrictInt | None
+    at_ms: NonNegFiniteNumber | None
+    network: StrictStr
+    id: CanId
+    id_hex: NonEmptyStr
+    extended: StrictBool
+    dlc: CanDlc
+    data: StrictStr
+    rtr: StrictBool
+    fd: StrictBool
+    j1939: CanJ1939Decoded | None
+
+
+class CanFramesQueryResponse(ContractModel):
+    retention: CanRetentionResponse
+    networks: list[StrictStr]
+    items: list[CanQueryFrameItem]
+    has_more: StrictBool
+    scan_limited: StrictBool
+    cursor_seq: NonNegInt | None
+    scanned_chunks: NonNegInt
+    skipped_chunks: NonNegInt
+    total_chunks_in_range: NonNegInt
+    requested_evicted: StrictBool
+
+
+class CanBucketItem(ContractModel):
+    from_ns: StrictInt
+    to_ns: StrictInt
+    from_ms: FiniteNumber
+    to_ms: FiniteNumber
+    count: NonNegInt
+    first_seq: NonNegInt
+    last_seq: NonNegInt
+
+
+class CanBucketsResponse(ContractModel):
+    retention: CanRetentionResponse
+    from_ns: StrictInt
+    to_ns: StrictInt
+    from_ms: FiniteNumber
+    to_ms: FiniteNumber
+    buckets: list[CanBucketItem]
+    approximate: StrictBool
+    complete: StrictBool
+    cursor_seq: NonNegInt | None

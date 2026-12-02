@@ -3126,6 +3126,46 @@ class ServeUnitTest(unittest.TestCase):
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(run_cmds[0]["intent"], {"allow_scenarios": True})
 
+    def test_can_max_bytes_forwarded_and_validated(self) -> None:
+        from vehicle_sil_control.serve import _build_run_intent
+
+        intent = _build_run_intent(record_can=True, can_max_bytes=131_072)
+        self.assertEqual(intent, {"record_can": True, "can_max_bytes": 131_072})
+        self.assertEqual(_build_run_intent(can_max_bytes=65_536), {"can_max_bytes": 65_536})
+        self.assertEqual(_build_run_intent(can_max_bytes=4_294_967_296), {"can_max_bytes": 4_294_967_296})
+
+        for bad_type in (True, False, "65536", 65536.5):
+            with self.assertRaises(TypeError):
+                _build_run_intent(can_max_bytes=bad_type)  # type: ignore[arg-type]
+        for bad_val in (0, -1, 65_535, 4_294_967_297):
+            with self.assertRaises(ValueError):
+                _build_run_intent(can_max_bytes=bad_val)
+
+        # Launch rejects --can-max-bytes in host arguments
+        with self.assertRaises(ValueError) as ctx:
+            Launch("/fake/launch", "sim.yaml", arguments=["--can-max-bytes=131072"])
+        self.assertIn("can_max_bytes=", str(ctx.exception))
+
+        # Launch forwards can_max_bytes into serve run intent
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": 1, "t_ms": 1, "run": "r-can", "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "result", "seq": 2, "t_ms": 5, "run": "r-can",
+                    "launcher_ends": True, "status": {"launcher_state": "ended"},
+                    "result": {"result": "passed", "ok": True},
+                })
+                proc.finish(0)
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Launch("/fake/launch", "sim.yaml", record_can=True, can_max_bytes=131_072) as launch:
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "passed")
+        run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
+        self.assertEqual(run_cmds[0]["intent"], {"record_can": True, "can_max_bytes": 131_072})
+
 
 if __name__ == "__main__":
     unittest.main()

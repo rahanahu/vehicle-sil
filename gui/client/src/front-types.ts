@@ -180,6 +180,8 @@ export interface Intent {
   record_events?: boolean;
   /** true: record virtual-timestamped CAN frames passively observed on configured CAN networks on the timeline. */
   record_can?: boolean;
+  /** Maximum byte budget for the C++ CAN ring buffer / `.canlog` file (`65_536 .. 4_294_967_296`). */
+  can_max_bytes?: number;
   variant?: string;
   params?: Record<string, string | number | boolean>;
   speed?: number | 'max';

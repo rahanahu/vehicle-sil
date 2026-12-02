@@ -77,11 +77,18 @@ public:
     /// run --timeline: the timeline file was opened (prepare()) and has not been written yet.
     [[nodiscard]] bool timeline_open() const;
 
+    /// Binary chunked CAN ring buffer of this run (valid after prepare() when plan().record_can is true; else null).
+    [[nodiscard]] std::shared_ptr<scenario::CanRingLog> can_log() const;
+
     /// run --timeline: writes `text` (the timeline of the run that is over, as the caller made
     /// it) to the timeline file, and says where it is. Nothing if the file was not opened (no
     /// --timeline, or the run ended before it got there). If it cannot be written: why (also in
     /// the outcome: OutcomeScenario::timeline_error), else "".
     std::string write_timeline(const std::string& text);
+
+    /// run --timeline --record-can: flushes the binary `.canlog` sidecar file opened in prepare().
+    /// Returns empty string on success or when no `.canlog` file was opened; else error message.
+    std::string write_can_log();
 
 private:
     std::unique_ptr<RunnerImpl> impl_; ///< never null

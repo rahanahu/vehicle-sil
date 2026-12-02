@@ -37,7 +37,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from vehicle_sil_control.can_log import _decode_j1939_id, _format_can_id_hex
 from vehicle_sil_control.grpc_helpers import (
     REASON_METADATA,
     REASON_RUN_CHANGED,
@@ -259,10 +261,134 @@ class GrpcSource:
             add_proto_peer_write(request, peer, name, value, pb)  # type: ignore[arg-type]
         return (await self._unary(self._stub.Write, request, timeout_s)).seq
 
+    async def can_summary(self, *, timeout_s: float = 5.0) -> dict[str, Any] | None:
+        """Read live CAN ring-buffer retention and network summary, or None if unsupported by the server/stubs."""
+        method = getattr(self._stub, "GetCanSummary", None)
+        req_cls = getattr(self._pb, "GetCanSummaryRequest", None)
+        if method is None or req_cls is None:
+            return None
+        reply = await self._unary(method, req_cls(), timeout_s, unimplemented=None)
+        return None if reply is None else _can_summary_from_proto(reply)
+
+    async def query_can_frames(
+        self,
+        *,
+        networks: list[str] | None = None,
+        can_ids: list[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgns: list[int] | None = None,
+        sas: list[int] | None = None,
+        das: list[int] | None = None,
+        da_kind: str | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        direction: str = "forward",
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 500,
+        scan_limit_chunks: int | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Query filtered, cursor-paged live CAN frames, or None if unsupported by the server/stubs."""
+        method = getattr(self._stub, "QueryCanFrames", None)
+        req_cls = getattr(self._pb, "QueryCanFramesRequest", None)
+        if method is None or req_cls is None:
+            return None
+        pb = self._pb
+        flt = _build_can_filter_proto(
+            pb,
+            networks=networks,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgns=pgns,
+            sas=sas,
+            das=das,
+            da_kind=da_kind,
+            from_ns=from_ns,
+            to_ns=to_ns,
+        )
+        pb_dir = (
+            pb.CAN_SCAN_DIRECTION_BACKWARD
+            if direction == "backward"
+            else pb.CAN_SCAN_DIRECTION_FORWARD
+        )
+        wire_limit = 1 if limit == 0 else limit
+        req = req_cls(
+            filter=flt,
+            direction=pb_dir,
+            limit=wire_limit,
+            scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+        )
+        if after_seq is not None:
+            req.after_seq = after_seq
+        if before_seq is not None:
+            req.before_seq = before_seq
+        reply = await self._unary(method, req, timeout_s, unimplemented=None)
+        return None if reply is None else _can_frames_from_proto(reply, requested_limit=limit)
+
+    async def can_buckets(
+        self,
+        *,
+        networks: list[str] | None = None,
+        can_ids: list[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgns: list[int] | None = None,
+        sas: list[int] | None = None,
+        das: list[int] | None = None,
+        da_kind: str | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        bucket_count: int = 120,
+        scan_limit_chunks: int | None = None,
+        after_seq: int | None = None,
+        exact: bool = False,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Compute live CAN time-bucket density counts, or None if unsupported by the server/stubs."""
+        method = getattr(self._stub, "GetCanBuckets", None)
+        req_cls = getattr(self._pb, "GetCanBucketsRequest", None)
+        if method is None or req_cls is None:
+            return None
+        pb = self._pb
+        flt = _build_can_filter_proto(
+            pb,
+            networks=networks,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgns=pgns,
+            sas=sas,
+            das=das,
+            da_kind=da_kind,
+            from_ns=from_ns,
+            to_ns=to_ns,
+        )
+        req = req_cls(
+            filter=flt,
+            bucket_count=bucket_count,
+            scan_limit_chunks=0 if scan_limit_chunks is None else scan_limit_chunks,
+            exact=exact,
+        )
+        if from_ns is not None:
+            req.from_ns = from_ns
+        if to_ns is not None:
+            req.to_ns = to_ns
+        if after_seq is not None:
+            req.after_seq = after_seq
+        reply = await self._unary(method, req, timeout_s, unimplemented=None)
+        return None if reply is None else _can_buckets_from_proto(reply, req_from_ns=from_ns, req_to_ns=to_ns)
+
     _NO_DEFAULT = object()
 
     async def _unary(self, method, request, timeout_s: float, missing: object = _NO_DEFAULT,
-                     exhausted: str = "refused"):
+                     exhausted: str = "refused", unimplemented: object = _NO_DEFAULT):
         """One call, without blocking the loop. missing: what NOT_FOUND gives (else it is refused). exhausted: the
         kind of the SourceError for RESOURCE_EXHAUSTED (GetSnapshot: the answer would be too large)."""
         grpc = self._grpc
@@ -301,6 +427,8 @@ class GrpcSource:
             code = e.code()
             if code == grpc.StatusCode.NOT_FOUND and missing is not self._NO_DEFAULT:
                 return missing
+            if code == grpc.StatusCode.UNIMPLEMENTED and unimplemented is not self._NO_DEFAULT:
+                return unimplemented
             if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
                 raise SourceError(exhausted, self._clean(f"{code.name}: {e.details() or 'no details'}")) from None
             raise self._error(code, e.details()) from None
@@ -544,3 +672,178 @@ class GrpcSource:
 
 def _time(t) -> TimeInfo:
     return TimeInfo(t.now_ns, t.paused, t.running, t.ended)
+
+
+_NS_PER_MS = 1_000_000
+
+
+def _build_can_filter_proto(
+    pb: Any,
+    *,
+    networks: list[str] | None = None,
+    can_ids: list[int] | None = None,
+    extended: bool | None = None,
+    rtr: bool | None = None,
+    fd: bool | None = None,
+    pgns: list[int] | None = None,
+    sas: list[int] | None = None,
+    das: list[int] | None = None,
+    da_kind: str | None = None,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+) -> Any:
+    flt = pb.CanFilter(
+        networks=list(networks) if networks else [],
+        can_ids=list(can_ids) if can_ids else [],
+        pgns=list(pgns) if pgns else [],
+        sas=list(sas) if sas else [],
+        das=list(das) if das else [],
+        da_kind=da_kind or "",
+    )
+    if extended is not None:
+        flt.extended = extended
+    if rtr is not None:
+        flt.rtr = rtr
+    if fd is not None:
+        flt.fd = fd
+    if from_ns is not None:
+        flt.from_ns = from_ns
+    if to_ns is not None:
+        flt.to_ns = to_ns
+    return flt
+
+
+def _can_retention_from_proto(r: Any) -> dict[str, Any]:
+    oldest_at_ns = int(r.oldest_at_ns) if r.HasField("oldest_at_ns") else None
+    latest_at_ns = int(r.latest_at_ns) if r.HasField("latest_at_ns") else None
+    return {
+        "available": bool(r.available),
+        "recording": bool(r.recording),
+        "closed": bool(r.closed),
+        "clean_close": bool(r.clean_close),
+        "max_bytes": int(r.max_bytes),
+        "retained_bytes": int(r.retained_bytes),
+        "chunk_count": int(r.chunk_count),
+        "total_frames": int(r.total_frames),
+        "retained_frames": int(r.retained_frames),
+        "dropped_frames": int(r.dropped_frames),
+        "untimed_dropped": int(r.untimed_dropped),
+        "oldest_seq": int(r.oldest_seq),
+        "latest_seq": int(r.latest_seq),
+        "oldest_at_ns": oldest_at_ns,
+        "latest_at_ns": latest_at_ns,
+        "oldest_ms": (oldest_at_ns / _NS_PER_MS) if oldest_at_ns is not None else None,
+        "latest_ms": (latest_at_ns / _NS_PER_MS) if latest_at_ns is not None else None,
+    }
+
+
+def _can_summary_from_proto(reply: Any) -> dict[str, Any]:
+    retention = _can_retention_from_proto(reply.retention)
+    networks: list[dict[str, Any]] = []
+    for n in reply.networks:
+        d_from = int(n.dropped_from_ns) if n.HasField("dropped_from_ns") else None
+        d_before = int(n.dropped_before_ns) if n.HasField("dropped_before_ns") else None
+        networks.append({
+            "name": str(n.name),
+            "total_frames": int(n.total_frames),
+            "dropped_frames": int(n.dropped_frames),
+            "untimed_dropped": int(n.untimed_dropped),
+            "dropped_from_ns": d_from,
+            "dropped_before_ns": d_before,
+            "dropped_from_ms": (d_from / _NS_PER_MS) if d_from is not None else None,
+            "dropped_before_ms": (d_before / _NS_PER_MS) if d_before is not None else None,
+        })
+    return {
+        "format": 1 if retention["available"] else None,
+        "retention": retention,
+        "networks": networks,
+    }
+
+
+def _can_frames_from_proto(reply: Any, *, requested_limit: int | None = None) -> dict[str, Any]:
+    retention = _can_retention_from_proto(reply.retention)
+    networks = [str(name) for name in reply.networks]
+    if requested_limit == 0:
+        has_more = bool(reply.items) or bool(reply.has_more)
+        items: list[dict[str, Any]] = []
+        cursor_seq: int | None = None
+    else:
+        has_more = bool(reply.has_more)
+        cursor_seq = int(reply.cursor_seq) if reply.HasField("cursor_seq") else None
+        items = []
+        for rec in reply.items:
+            flags = int(rec.flags)
+            extended = bool(flags & 1)
+            rtr = bool(flags & 2)
+            fd = bool(flags & 4)
+            at_ns = int(rec.at_ns)
+            cid = int(rec.id)
+            net_idx = int(rec.net_idx)
+            net_name = networks[net_idx] if net_idx < len(networks) else ""
+            items.append({
+                "seq": int(rec.seq),
+                "at_ns": at_ns,
+                "at_ms": at_ns / _NS_PER_MS,
+                "network": net_name,
+                "id": cid,
+                "id_hex": _format_can_id_hex(cid, extended),
+                "extended": extended,
+                "dlc": int(rec.dlc),
+                "data": bytes(rec.data).hex().upper(),
+                "rtr": rtr,
+                "fd": fd,
+                "j1939": _decode_j1939_id(cid) if extended else None,
+            })
+    return {
+        "retention": retention,
+        "networks": networks,
+        "items": items,
+        "has_more": has_more,
+        "scan_limited": bool(reply.scan_limited),
+        "cursor_seq": cursor_seq,
+        "scanned_chunks": int(reply.scanned_chunks),
+        "skipped_chunks": int(reply.skipped_chunks),
+        "total_chunks_in_range": int(reply.total_chunks_in_range),
+        "requested_evicted": bool(reply.requested_evicted),
+    }
+
+
+def _can_buckets_from_proto(
+    reply: Any,
+    *,
+    req_from_ns: int | None = None,
+    req_to_ns: int | None = None,
+) -> dict[str, Any]:
+    retention = _can_retention_from_proto(reply.retention)
+    buckets: list[dict[str, Any]] = []
+    for b in reply.buckets:
+        b_from = int(b.from_ns)
+        b_to = int(b.to_ns)
+        buckets.append({
+            "from_ns": b_from,
+            "to_ns": b_to,
+            "from_ms": b_from / _NS_PER_MS,
+            "to_ms": b_to / _NS_PER_MS,
+            "count": int(b.count),
+            "first_seq": int(b.first_seq),
+            "last_seq": int(b.last_seq),
+        })
+    if buckets:
+        range_from_ns = buckets[0]["from_ns"]
+        range_to_ns = buckets[-1]["to_ns"]
+    else:
+        range_from_ns = req_from_ns if req_from_ns is not None else (retention["oldest_at_ns"] or 0)
+        range_to_ns = req_to_ns if req_to_ns is not None else (
+            retention["latest_at_ns"] if retention["latest_at_ns"] is not None else range_from_ns
+        )
+    return {
+        "retention": retention,
+        "from_ns": range_from_ns,
+        "to_ns": range_to_ns,
+        "from_ms": range_from_ns / _NS_PER_MS,
+        "to_ms": range_to_ns / _NS_PER_MS,
+        "buckets": buckets,
+        "approximate": bool(reply.approximate),
+        "complete": bool(reply.complete),
+        "cursor_seq": int(reply.cursor_seq) if reply.HasField("cursor_seq") else None,
+    }

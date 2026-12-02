@@ -18,6 +18,8 @@ import os
 import pathlib
 from typing import Any, Literal, Mapping, Sequence, Union
 
+from .can_log import CanLogError, CanLogReader, can_log_path_for
+
 TIMELINE_FORMAT = 2
 
 _PathLike = Union[str, os.PathLike[str]]
@@ -482,6 +484,8 @@ class Timeline:
         can_frames: list[dict[str, Any]],
         findings: list[dict[str, Any]],
         limits: dict[str, Any],
+        source_path: pathlib.Path | None = None,
+        can_log: Mapping[str, Any] | None = None,
     ) -> None:
         """Create a Timeline from pre-validated data; prefer ``Timeline.load`` or ``Timeline.from_dict``."""
         self._raw: dict[str, Any] = copy.deepcopy(dict(raw))
@@ -493,6 +497,13 @@ class Timeline:
         self._can_frames = can_frames
         self._findings = findings
         self._limits = limits
+        self._source_path: pathlib.Path | None = source_path
+        self._can_log: dict[str, Any] | None = copy.deepcopy(dict(can_log)) if isinstance(can_log, Mapping) else None
+        candidate_can_log = can_log_path_for(source_path) if source_path is not None else None
+        self._can_log_path: pathlib.Path | None = (
+            candidate_can_log if candidate_can_log is not None and candidate_can_log.is_file() else None
+        )
+        self._can_log_reader: CanLogReader | None = None
 
         self._file: str | None = raw.get("file") if isinstance(raw.get("file"), str) else None
         self._variant: str | None = raw.get("variant") if isinstance(raw.get("variant"), str) else None
@@ -510,6 +521,32 @@ class Timeline:
             else []
         )
 
+    def close(self) -> None:
+        """Close any lazily opened sidecar ``.canlog`` reader."""
+        if self._can_log_reader is not None:
+            try:
+                self._can_log_reader.close()
+            finally:
+                self._can_log_reader = None
+
+    def __enter__(self) -> Timeline:
+        """Enter context manager returning ``self``."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Exit context manager and close any attached ``.canlog`` reader."""
+        self.close()
+
+    def _get_can_log_reader(self) -> CanLogReader | None:
+        if self._can_log_path is None:
+            return None
+        if self._can_log_reader is None:
+            try:
+                self._can_log_reader = CanLogReader(self._can_log_path)
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+        return self._can_log_reader
+
     @classmethod
     def load(cls, path: _PathLike) -> Timeline:
         """Load and validate a strict RFC 8259 timeline JSON file from ``path``."""
@@ -526,7 +563,7 @@ class Timeline:
             raise
         except json.JSONDecodeError as exc:
             raise TimelineError(f"timeline file {file_path} is not valid JSON: {exc}") from exc
-        return cls.from_dict(data)
+        return cls._from_dict_internal(data, source_path=file_path)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
@@ -535,6 +572,10 @@ class Timeline:
         Unknown keys are ignored for forward compatibility. Raises ``TimelineError`` if
         ``vehicle_sil_timeline != 2`` or required structural fields are missing or malformed.
         """
+        return cls._from_dict_internal(data, source_path=None)
+
+    @classmethod
+    def _from_dict_internal(cls, data: Mapping[str, Any], *, source_path: pathlib.Path | None) -> Timeline:
         if not isinstance(data, Mapping):
             raise TimelineError(f"timeline payload must be a JSON object, got {type(data).__name__}")
         if "vehicle_sil_timeline" not in data:
@@ -583,6 +624,11 @@ class Timeline:
         if raw_limits is not None and not isinstance(raw_limits, Mapping):
             raise TimelineError("timeline 'limits' must be an object")
         limits = copy.deepcopy(dict(raw_limits)) if isinstance(raw_limits, Mapping) else {}
+
+        raw_can_log = data.get("can_log")
+        if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
+            raise TimelineError("timeline 'can_log' must be an object or null")
+        can_log_meta = copy.deepcopy(dict(raw_can_log)) if isinstance(raw_can_log, Mapping) else None
 
         for lim_key in ("dropped", "events_dropped", "can_dropped"):
             if lim_key in limits and limits[lim_key] is not None:
@@ -857,6 +903,17 @@ class Timeline:
                 raise TimelineError(f"timeline 'can_frames[{idx}].fd' must be a boolean")
 
             payload = (data_raw or "").upper()
+            max_data_bytes = 64 if fd_raw else 8
+            if payload:
+                if len(payload) % 2 != 0 or len(payload) // 2 > max_data_bytes:
+                    raise TimelineError(
+                        f"timeline 'can_frames[{idx}].data' must be an even-length hex string of at most "
+                        f"{max_data_bytes} bytes, got {len(payload)} hex chars"
+                    )
+                try:
+                    bytes.fromhex(payload)
+                except ValueError as exc:
+                    raise TimelineError(f"timeline 'can_frames[{idx}].data' is not valid hex: {exc}") from exc
             j1939 = decode_j1939_id(id_raw) if extended else None
             can_frames.append({
                 "at_ms": at_float,
@@ -881,7 +938,24 @@ class Timeline:
             can_frames=can_frames,
             findings=findings,
             limits=limits,
+            source_path=source_path,
+            can_log=can_log_meta,
         )
+
+    @property
+    def source_path(self) -> pathlib.Path | None:
+        """Filesystem path this timeline was loaded from via ``Timeline.load``, or None."""
+        return self._source_path
+
+    @property
+    def can_log(self) -> dict[str, Any] | None:
+        """Copy of the optional top-level ``can_log`` metadata dict from ``timeline.json``, or None."""
+        return copy.deepcopy(self._can_log)
+
+    @property
+    def can_log_path(self) -> pathlib.Path | None:
+        """Resolved path to the sibling ``.canlog`` binary file if present, or None."""
+        return self._can_log_path
 
     @property
     def file(self) -> str | None:
@@ -1366,6 +1440,7 @@ class Timeline:
                     "limit": max_can_ids,
                     "truncated": len(sorted_pgn_groups) > max_can_ids,
                 },
+                "can_log": copy.deepcopy(self._can_log),
             },
             "limits": limits_summary,
             "warnings": warnings_list,
@@ -1633,21 +1708,322 @@ class Timeline:
             "truncated": total > limit,
         }
 
+    def _inline_can_summary(self) -> dict[str, Any]:
+        net_order: list[str] = []
+        net_counts: dict[str, int] = {}
+        min_ms: float | None = None
+        max_ms: float | None = None
+        for fr in self._can_frames:
+            net = fr["network"]
+            if net not in net_counts:
+                net_order.append(net)
+                net_counts[net] = 0
+            net_counts[net] += 1
+            t_ms = fr["at_ms"]
+            min_ms = t_ms if min_ms is None else min(min_ms, t_ms)
+            max_ms = t_ms if max_ms is None else max(max_ms, t_ms)
+
+        drop_by_net: dict[str, Mapping[str, Any]] = {}
+        for d in self._limits.get("can_dropped") or []:
+            if isinstance(d, Mapping) and isinstance(d.get("network"), str):
+                net = d["network"]
+                if net not in net_counts:
+                    net_order.append(net)
+                    net_counts[net] = 0
+                drop_by_net[net] = d
+
+        networks_out: list[dict[str, Any]] = []
+        total_dropped = 0
+        total_untimed = 0
+        for net in net_order:
+            d = drop_by_net.get(net, {})
+            drp = d.get("dropped", 0) if _is_strict_int(d.get("dropped")) else 0
+            unt = d.get("untimed_dropped", 0) if _is_strict_int(d.get("untimed_dropped")) else 0
+            df_ms = float(d["dropped_from_ms"]) if _is_finite_number(d.get("dropped_from_ms")) else None
+            db_ms = float(d["dropped_before_ms"]) if _is_finite_number(d.get("dropped_before_ms")) else None
+            total_dropped += drp
+            total_untimed += unt
+            networks_out.append({
+                "name": net,
+                "total_frames": net_counts[net] + drp,
+                "dropped_frames": drp,
+                "untimed_dropped": unt,
+                "dropped_from_ns": int(round(df_ms * 1_000_000)) if df_ms is not None else None,
+                "dropped_before_ns": int(round(db_ms * 1_000_000)) if db_ms is not None else None,
+                "dropped_from_ms": df_ms,
+                "dropped_before_ms": db_ms,
+            })
+
+        retained = len(self._can_frames)
+        has_can_key = ("can_frames" in self._raw and self._raw["can_frames"] is not None) or (
+            self._can_log is not None
+        )
+        oldest_ns = int(round(min_ms * 1_000_000)) if min_ms is not None else None
+        latest_ns = int(round(max_ms * 1_000_000)) if max_ms is not None else None
+        return {
+            "format": self._can_log.get("format") if isinstance(self._can_log, Mapping) else None,
+            "retention": {
+                "available": has_can_key,
+                "recording": False,
+                "closed": True,
+                "clean_close": True,
+                "max_bytes": (
+                    self._can_log.get("max_bytes", 0)
+                    if isinstance(self._can_log, Mapping) and _is_strict_int(self._can_log.get("max_bytes"))
+                    else 0
+                ),
+                "retained_bytes": 0,
+                "chunk_count": 0,
+                "total_frames": retained + total_dropped,
+                "retained_frames": retained,
+                "dropped_frames": total_dropped,
+                "untimed_dropped": total_untimed,
+                "oldest_seq": 1 if retained > 0 else 0,
+                "latest_seq": retained,
+                "oldest_at_ns": oldest_ns,
+                "latest_at_ns": latest_ns,
+                "oldest_ms": min_ms,
+                "latest_ms": max_ms,
+            },
+            "networks": networks_out,
+        }
+
+    def can_summary(self) -> dict[str, Any]:
+        """Return CAN retention metadata and per-network frame/drop counters.
+
+        Uses the sibling ``.canlog`` binary file when present; otherwise summarizes
+        the inline ``can_frames`` and ``limits.can_dropped`` from ``timeline.json``.
+        """
+        reader = self._get_can_log_reader()
+        if reader is not None:
+            try:
+                return reader.summary()
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+        return self._inline_can_summary()
+
+    def can_buckets(
+        self,
+        *,
+        network: Union[str, Sequence[str], None] = None,
+        can_id: int | None = None,
+        can_ids: Sequence[int] | None = None,
+        extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
+        pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
+        sa: int | None = None,
+        sas: Sequence[int] | None = None,
+        da: int | None = None,
+        das: Sequence[int] | None = None,
+        da_kind: Literal["specific", "global", "none"] | None = None,
+        from_ms: float | None = None,
+        to_ms: float | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
+        bucket_count: int = 120,
+        scan_limit_chunks: int | None = None,
+        after_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Compute time-bucket CAN frame density across ``[from_ms, to_ms]`` / ``[from_ns, to_ns]``.
+
+        Uses the sibling ``.canlog`` binary file when present; otherwise aggregates
+        inline ``can_frames`` from ``timeline.json``.
+        """
+        if not _is_strict_int(bucket_count) or bucket_count < 1 or bucket_count > 500:
+            raise TimelineError(f"bucket_count must be an integer in 1..500, got {bucket_count!r}")
+        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
+            raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
+        if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
+            raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+        if from_ns is not None and from_ms is not None:
+            raise TimelineError("cannot specify both from_ns and from_ms")
+        if to_ns is not None and to_ms is not None:
+            raise TimelineError("cannot specify both to_ns and to_ms")
+        if from_ns is not None and not _is_strict_int(from_ns):
+            raise TimelineError(f"from_ns must be an integer, got {from_ns!r}")
+        if to_ns is not None and not _is_strict_int(to_ns):
+            raise TimelineError(f"to_ns must be an integer, got {to_ns!r}")
+        start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
+        end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
+        explicit_from_ns = from_ns if from_ns is not None else (int(round(start * 1_000_000)) if start is not None else None)
+        explicit_to_ns = to_ns if to_ns is not None else (int(round(end * 1_000_000)) if end is not None else None)
+        if explicit_from_ns is not None and explicit_to_ns is not None and explicit_from_ns > explicit_to_ns:
+            raise TimelineError(f"from_ns ({explicit_from_ns}) must be <= to_ns ({explicit_to_ns})")
+        net_filter = _normalize_filter(network, "network")
+
+        def _collect_ints(single: int | None, many: Sequence[int] | None, name: str, max_val: int) -> set[int] | None:
+            if single is None and many is None:
+                return None
+            out: set[int] = set()
+            if single is not None:
+                if not _is_strict_int(single) or single < 0 or single > max_val:
+                    raise TimelineError(f"{name} must be an integer in 0..{max_val:#x}, got {single!r}")
+                out.add(single)
+            if many is not None:
+                if isinstance(many, (str, bytes)):
+                    raise TimelineError(f"{name}s must be a sequence of integers")
+                for val in many:
+                    if not _is_strict_int(val) or val < 0 or val > max_val:
+                        raise TimelineError(f"{name}s element must be an integer in 0..{max_val:#x}, got {val!r}")
+                    out.add(val)
+            return out
+
+        id_set = _collect_ints(can_id, can_ids, "can_id", 0x1FFFFFFF)
+        pgn_set = _collect_ints(pgn, pgns, "pgn", 0x3FFFF)
+        sa_set = _collect_ints(sa, sas, "sa", 0xFF)
+        da_set = _collect_ints(da, das, "da", 0xFF)
+        for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
+            if flag_val is not None and not isinstance(flag_val, bool):
+                raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
+        if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
+            raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+
+        reader = self._get_can_log_reader()
+        if reader is not None:
+            try:
+                return reader.buckets(
+                    network=network,
+                    can_id=can_id,
+                    can_ids=can_ids,
+                    extended=extended,
+                    rtr=rtr,
+                    fd=fd,
+                    pgn=pgn,
+                    pgns=pgns,
+                    sa=sa,
+                    sas=sas,
+                    da=da,
+                    das=das,
+                    da_kind=da_kind,
+                    from_ns=from_ns,
+                    to_ns=to_ns,
+                    from_ms=start,
+                    to_ms=end,
+                    bucket_count=bucket_count,
+                    scan_limit_chunks=scan_limit_chunks,
+                    after_seq=after_seq,
+                )
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+
+        summary = self._inline_can_summary()
+        retention = summary["retention"]
+        oldest_ns = retention["oldest_at_ns"]
+        latest_ns = retention["latest_at_ns"]
+        range_from_ns = explicit_from_ns if explicit_from_ns is not None else (oldest_ns if oldest_ns is not None else 0)
+        range_to_ns = explicit_to_ns if explicit_to_ns is not None else (latest_ns if latest_ns is not None else range_from_ns)
+        if range_from_ns > range_to_ns:
+            return {
+                "retention": retention,
+                "from_ns": range_from_ns,
+                "to_ns": range_to_ns,
+                "from_ms": range_from_ns / 1_000_000,
+                "to_ms": range_to_ns / 1_000_000,
+                "buckets": [],
+                "approximate": False,
+                "complete": True,
+                "cursor_seq": None,
+            }
+
+        span = range_to_ns - range_from_ns
+        counts = [0] * bucket_count
+        first_seqs = [0] * bucket_count
+        last_seqs = [0] * bucket_count
+        need_j1939 = pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None
+
+        for idx, fr in enumerate(self._can_frames):
+            seq = idx + 1
+            if after_seq is not None and seq <= after_seq:
+                continue
+            at_ns = int(round(fr["at_ms"] * 1_000_000))
+            if at_ns < range_from_ns or at_ns > range_to_ns:
+                continue
+            if net_filter is not None and fr["network"] not in net_filter:
+                continue
+            if id_set is not None and fr["id"] not in id_set:
+                continue
+            if extended is not None and fr["extended"] is not extended:
+                continue
+            if rtr is not None and fr["rtr"] is not rtr:
+                continue
+            if fd is not None and fr["fd"] is not fd:
+                continue
+            if need_j1939:
+                j = fr["j1939"]
+                if j is None:
+                    continue
+                if pgn_set is not None and j["pgn"] not in pgn_set:
+                    continue
+                if sa_set is not None and j["sa"] not in sa_set:
+                    continue
+                if da_set is not None and (j["da"] is None or j["da"] not in da_set):
+                    continue
+                if da_kind is not None and j["da_kind"] != da_kind:
+                    continue
+            if span == 0 or at_ns <= range_from_ns:
+                b = 0
+            elif at_ns >= range_to_ns:
+                b = bucket_count - 1
+            else:
+                b = min(bucket_count - 1, ((at_ns - range_from_ns) * bucket_count) // span)
+            counts[b] += 1
+            if first_seqs[b] == 0:
+                first_seqs[b] = seq
+            last_seqs[b] = seq
+
+        bucket_list: list[dict[str, Any]] = []
+        for b in range(bucket_count):
+            b_from = range_from_ns + (span * b) // bucket_count
+            b_to = range_to_ns if b + 1 == bucket_count else range_from_ns + (span * (b + 1)) // bucket_count
+            bucket_list.append({
+                "from_ns": b_from,
+                "to_ns": b_to,
+                "from_ms": b_from / 1_000_000,
+                "to_ms": b_to / 1_000_000,
+                "count": counts[b],
+                "first_seq": first_seqs[b],
+                "last_seq": last_seqs[b],
+            })
+
+        return {
+            "retention": retention,
+            "from_ns": range_from_ns,
+            "to_ns": range_to_ns,
+            "from_ms": range_from_ns / 1_000_000,
+            "to_ms": range_to_ns / 1_000_000,
+            "buckets": bucket_list,
+            "approximate": False,
+            "complete": True,
+            "cursor_seq": None,
+        }
+
     def can_frames(
         self,
         *,
         network: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         extended: bool | None = None,
+        rtr: bool | None = None,
+        fd: bool | None = None,
         pgn: int | None = None,
         sa: int | None = None,
         da: int | None = None,
         da_kind: Literal["specific", "global", "none"] | None = None,
         from_ms: float | None = None,
         to_ms: float | None = None,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        direction: Literal["forward", "backward"] = "forward",
+        scan_limit_chunks: int | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Filter recorded CAN frames by network, CAN ID, extended flag, J1939 PGN/SA/DA/DA kind, and time range."""
+        """Filter recorded CAN frames by network, CAN ID, flags, J1939 fields, time range, and cursor.
+
+        Automatically delegates to the sibling ``.canlog`` binary reader when present,
+        falling back to inline ``can_frames`` from ``timeline.json`` otherwise.
+        """
         limit = _validate_non_negative_int(limit, "limit")
         start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
         end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
@@ -1656,17 +2032,63 @@ class Timeline:
         net_filter = _normalize_filter(network, "network")
         if can_id is not None and (not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF):
             raise TimelineError(f"can_id must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
-        if extended is not None and not isinstance(extended, bool):
-            raise TimelineError(f"extended must be a bool or None, got {extended!r}")
+        for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
+            if flag_val is not None and not isinstance(flag_val, bool):
+                raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
         for field_name, field_val, max_val in (("pgn", pgn, 0x3FFFF), ("sa", sa, 0xFF), ("da", da, 0xFF)):
             if field_val is not None and (not _is_strict_int(field_val) or field_val < 0 or field_val > max_val):
                 raise TimelineError(f"{field_name} must be an integer in 0..{max_val:#x}, got {field_val!r}")
         if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
             raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+        if direction not in ("forward", "backward"):
+            raise TimelineError(f"direction must be 'forward' or 'backward', got {direction!r}")
+        if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
+            raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
+        if before_seq is not None and (not _is_strict_int(before_seq) or before_seq < 1):
+            raise TimelineError(f"before_seq must be a positive integer, got {before_seq!r}")
+        if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
+            raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+
+        reader = self._get_can_log_reader()
+        if reader is not None:
+            try:
+                res = reader.query(
+                    network=network,
+                    can_id=can_id,
+                    extended=extended,
+                    rtr=rtr,
+                    fd=fd,
+                    pgn=pgn,
+                    sa=sa,
+                    da=da,
+                    da_kind=da_kind,
+                    from_ms=start,
+                    to_ms=end,
+                    direction=direction,
+                    after_seq=after_seq,
+                    before_seq=before_seq,
+                    limit=limit,
+                    scan_limit_chunks=scan_limit_chunks,
+                )
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+            res["limit"] = limit
+            res["truncated"] = bool(res["has_more"])
+            res["total"] = (
+                len(res["items"])
+                if not res["has_more"] and after_seq is None and before_seq is None
+                else None
+            )
+            return res
 
         need_j1939 = pgn is not None or sa is not None or da is not None or da_kind is not None
         matched: list[dict[str, Any]] = []
-        for fr in self._can_frames:
+        for idx, fr in enumerate(self._can_frames):
+            seq = idx + 1
+            if after_seq is not None and seq <= after_seq:
+                continue
+            if before_seq is not None and seq >= before_seq:
+                continue
             t_val = fr["at_ms"]
             if start is not None and t_val < start:
                 continue
@@ -1677,6 +2099,10 @@ class Timeline:
             if can_id is not None and fr["id"] != can_id:
                 continue
             if extended is not None and fr["extended"] is not extended:
+                continue
+            if rtr is not None and fr["rtr"] is not rtr:
+                continue
+            if fd is not None and fr["fd"] is not fd:
                 continue
             if need_j1939:
                 j = fr["j1939"]
@@ -1690,14 +2116,34 @@ class Timeline:
                     continue
                 if da_kind is not None and j["da_kind"] != da_kind:
                     continue
-            matched.append(copy.deepcopy(fr))
+            item = copy.deepcopy(fr)
+            item["seq"] = seq
+            item["at_ns"] = int(round(item["at_ms"] * 1_000_000))
+            matched.append(item)
 
+        summary = self._inline_can_summary()
         total = len(matched)
+        has_more = total > limit
+        if direction == "backward":
+            items = matched[-limit:] if limit > 0 else []
+            cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
+        else:
+            items = matched[:limit]
+            cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
         return {
-            "items": matched[:limit],
+            "retention": summary["retention"],
+            "networks": [n["name"] for n in summary["networks"]],
+            "items": items,
             "total": total,
             "limit": limit,
-            "truncated": total > limit,
+            "truncated": has_more,
+            "has_more": has_more,
+            "scan_limited": False,
+            "cursor_seq": cursor_seq,
+            "scanned_chunks": 0,
+            "skipped_chunks": 0,
+            "total_chunks_in_range": 0,
+            "requested_evicted": False,
         }
 
     def diff(

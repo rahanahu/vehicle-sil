@@ -1054,6 +1054,12 @@ void EventStream::log(const std::string& source, const std::string& line)
 
 void EventStream::can_status(std::string_view state, const std::vector<std::string>& networks)
 {
+    can_status_with_budget(state, networks, std::nullopt);
+}
+
+void EventStream::can_status_with_budget(std::string_view state, const std::vector<std::string>& networks,
+                                         std::optional<std::uint64_t> max_bytes)
+{
     emit("can_status", object([&](Writer& w) {
              w.string("state", state);
              w.begin_array("networks");
@@ -1062,6 +1068,10 @@ void EventStream::can_status(std::string_view state, const std::vector<std::stri
                  w.string({}, net);
              }
              w.end_array();
+             if (max_bytes.has_value())
+             {
+                 w.unsigned_integer("max_bytes", *max_bytes);
+             }
          }));
 }
 
@@ -1072,6 +1082,8 @@ void EventStream::can_batch(const std::vector<std::string>& networks,
     {
         return;
     }
+    const bool has_seqs =
+        std::any_of(frames.begin(), frames.end(), [](const runner::CapturedCanFrame& f) { return f.seq > 0; });
     std::string members = object([&](Writer& w) {
         w.begin_array("networks");
         for (const std::string& net : networks)
@@ -1104,6 +1116,15 @@ void EventStream::can_batch(const std::vector<std::string>& networks,
             w.end_array();
         }
         w.end_array();
+        if (has_seqs)
+        {
+            w.begin_array("seqs");
+            for (const runner::CapturedCanFrame& f : frames)
+            {
+                w.unsigned_integer({}, f.seq);
+            }
+            w.end_array();
+        }
     });
     State& s = *state_;
     if (window_)

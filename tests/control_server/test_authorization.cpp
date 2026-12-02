@@ -105,6 +105,9 @@ const std::map<std::string, Expected>& expected()
         {"/vehicle_sil.control.v1.ControlService/SetSpeed", {Role::Operator, true}},
         {"/vehicle_sil.control.v1.ControlService/WaitPaused", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/Stop", {Role::Admin, true}},
+        {"/vehicle_sil.control.v1.ControlService/GetCanSummary", {Role::Viewer, false}},
+        {"/vehicle_sil.control.v1.ControlService/QueryCanFrames", {Role::Viewer, false}},
+        {"/vehicle_sil.control.v1.ControlService/GetCanBuckets", {Role::Viewer, false}},
     };
     return table;
 }
@@ -207,6 +210,9 @@ std::map<std::string, Call> calls()
     m[p + "SetSpeed"] = unary<v1::SetSpeedRequest, v1::TimeState>(&S::SetSpeed);
     m[p + "WaitPaused"] = unary<v1::WaitPausedRequest, v1::TimeState>(&S::WaitPaused);
     m[p + "Stop"] = unary<v1::StopRequest, v1::TimeState>(&S::Stop);
+    m[p + "GetCanSummary"] = unary<v1::GetCanSummaryRequest, v1::GetCanSummaryReply>(&S::GetCanSummary);
+    m[p + "QueryCanFrames"] = unary<v1::QueryCanFramesRequest, v1::QueryCanFramesReply>(&S::QueryCanFrames);
+    m[p + "GetCanBuckets"] = unary<v1::GetCanBucketsRequest, v1::GetCanBucketsReply>(&S::GetCanBuckets);
     m[p + "Watch"] = [](grpc::Channel& channel, Caller c) {
         auto stub = v1::ControlService::NewStub(std::shared_ptr<grpc::Channel>(&channel, [](grpc::Channel*) {}));
         grpc::ClientContext context;

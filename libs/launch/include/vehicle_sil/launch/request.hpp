@@ -28,6 +28,10 @@ namespace vehicle_sil::launch {
 inline constexpr std::chrono::milliseconds kDescribeTimeout{10000};
 /// Maximum virtual-time post-failure tail recording duration in milliseconds (10 minutes).
 using config::kMaxRecordAfterFailMs;
+/// Bounds and default for `RunIntent::can_max_bytes` (64 KiB .. 4 GiB, default 64 MiB).
+inline constexpr std::uint64_t kDefaultCanMaxBytes = std::uint64_t{64} * 1024 * 1024;
+inline constexpr std::uint64_t kMinCanMaxBytes = std::uint64_t{64} * 1024;
+inline constexpr std::uint64_t kMaxCanMaxBytes = std::uint64_t{4} * 1024 * 1024 * 1024;
 
 /// What the user wants of the run: the same for every way to ask (the command line, and others).
 struct RunIntent
@@ -71,6 +75,9 @@ struct RunIntent
     /// Record virtual-timestamped CAN frames via passive SIL Kit CAN observers into the timeline
     /// (opt-in; false by default).
     bool record_can = false;
+    /// Byte budget for the in-memory & offline binary CAN ring buffer (`65536..4294967296`,
+    /// default 64 MiB). Requires `record_can`.
+    std::optional<std::uint64_t> can_max_bytes{};
     /// Prepare the run to execute dynamic scenarios submitted via `run_scenario` commands
     /// (opt-in; false by default; enables --sample-every-step on supporting participants).
     bool allow_scenarios = false;

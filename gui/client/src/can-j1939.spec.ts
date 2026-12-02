@@ -1,4 +1,14 @@
-import { decodeJ1939Id, formatCanDataHex, formatCanIdHex, parseCanHexId } from './can-j1939';
+import {
+  J1939_DECODE_CACHE_CAPACITY,
+  clearJ1939DecodeCache,
+  decodeJ1939Cached,
+  decodeJ1939Id,
+  formatCanDataHex,
+  formatCanIdHex,
+  formatCanIdHexCached,
+  getJ1939DecodeCacheSize,
+  parseCanHexId,
+} from './can-j1939';
 
 describe('can-j1939', () => {
   it('decodes PDU2 identifiers with no destination address (da=null, daKind=none)', () => {
@@ -125,5 +135,43 @@ describe('can-j1939', () => {
     expect(parseCanHexId('100000000')).toBeNull();
     expect(parseCanHexId('0xGHI')).toBeNull();
     expect(parseCanHexId('0x12 34')).toBeNull();
+  });
+
+  it('memoizes decodeJ1939Cached with bounded LRU capacity (2,048) and frozen results', () => {
+    clearJ1939DecodeCache();
+    expect(getJ1939DecodeCacheSize()).toBe(0);
+    expect(J1939_DECODE_CACHE_CAPACITY).toBe(2_048);
+
+    const first = decodeJ1939Cached(0x0cf00400);
+    const second = decodeJ1939Cached(0x0cf00400 | 0xe0000000);
+    expect(second).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(first).toEqual(decodeJ1939Id(0x0cf00400));
+    expect(getJ1939DecodeCacheSize()).toBe(1);
+
+    // Fill cache to capacity, refresh 0x0CF00400, then insert one more ID to force LRU eviction
+    const oldestUntouched = 0x18000000;
+    const oldestRef = decodeJ1939Cached(oldestUntouched);
+    for (let i = 1; i < J1939_DECODE_CACHE_CAPACITY - 1; i++) {
+      decodeJ1939Cached(0x18000000 + i);
+    }
+    expect(getJ1939DecodeCacheSize()).toBe(J1939_DECODE_CACHE_CAPACITY);
+
+    // Touch 0x0CF00400 so it becomes most recently used and oldestUntouched is evicted next
+    expect(decodeJ1939Cached(0x0cf00400)).toBe(first);
+    decodeJ1939Cached(0x18fffffe);
+    expect(getJ1939DecodeCacheSize()).toBe(J1939_DECODE_CACHE_CAPACITY);
+
+    // Refreshed entry stays cached; oldest untouched entry was evicted and re-decoded
+    expect(decodeJ1939Cached(0x0cf00400)).toBe(first);
+    const redecoded = decodeJ1939Cached(oldestUntouched);
+    expect(redecoded).not.toBe(oldestRef);
+    expect(redecoded).toEqual(oldestRef);
+  });
+
+  it('caches standard and extended CAN ID hex formatting distinctly', () => {
+    expect(formatCanIdHexCached(0x123, false)).toBe('0x123');
+    expect(formatCanIdHexCached(0x123, true)).toBe('0x00000123');
+    expect(formatCanIdHexCached(0x0cf00400, true)).toBe('0x0CF00400');
   });
 });

@@ -18,10 +18,14 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
+
+from vehicle_sil_control.can_log import CanLogError
+from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
-from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits
+from .can_trace import CAN_LIMITS, CAN_LIVE_FEATURE, CanLimits, parse_can_query_params
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
 from .contracts import PrepareRequest, RunRequest, StopSessionRequest
 from .hub import Hub, encode
@@ -56,7 +60,7 @@ from .run_state import (
 from .runtime import LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
 from .source import Source
-from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, written_whole
+from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, Rejected, Variables
 
 __all__ = [
@@ -300,6 +304,243 @@ class RunManager:
             raise no_timeline_refusal(run_id, self.timelines.kept)
         return path
 
+    def _find_run_by_id(self, run_id: str) -> Run | None:
+        if self.current is not None and self.current.session.id == run_id:
+            return self.current
+        for run in self._runs:
+            if run.session.id == run_id:
+                return run
+        return None
+
+    async def _try_live_can_rpc(self, run_id: str, method_name: str, kwargs: dict[str, Any]) -> dict[str, Any] | None:
+        run = self._find_run_by_id(run_id)
+        if run is None or run.session.state != "running":
+            return None
+        source = run.variables.source
+        if source is None:
+            return None
+        fn = getattr(source, method_name, None)
+        if not callable(fn):
+            return None
+        try:
+            result = await fn(**kwargs, timeout_s=5.0)
+        except Exception:
+            return None
+        return result if isinstance(result, dict) else None
+
+    @staticmethod
+    def _query_inline_timeline(path: Path, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        with Timeline.load(path) as tl:
+            if op == "summary":
+                return tl.can_summary()
+            if op == "buckets":
+                return tl.can_buckets(
+                    network=params.get("networks"),
+                    can_ids=params.get("can_ids"),
+                    extended=params.get("extended"),
+                    rtr=params.get("rtr"),
+                    fd=params.get("fd"),
+                    pgns=params.get("pgns"),
+                    sas=params.get("sas"),
+                    das=params.get("das"),
+                    da_kind=params.get("da_kind"),
+                    from_ns=params.get("from_ns"),
+                    to_ns=params.get("to_ns"),
+                    bucket_count=params.get("bucket_count", 120),
+                    scan_limit_chunks=params.get("scan_limit_chunks"),
+                    after_seq=params.get("after_seq"),
+                )
+            # op == "query"
+            summary = tl.can_summary()
+            retention = summary["retention"]
+            networks_list = [n["name"] for n in summary["networks"]]
+            from_ms = params["from_ns"] / 1_000_000 if params.get("from_ns") is not None else None
+            to_ms = params["to_ns"] / 1_000_000 if params.get("to_ns") is not None else None
+            # Reuse CanTraceStore filtering semantics when multi-value filters are present.
+            net_set = set(params["networks"]) if params.get("networks") is not None else None
+            id_set = set(params["can_ids"]) if params.get("can_ids") is not None else None
+            pgn_set = set(params["pgns"]) if params.get("pgns") is not None else None
+            sa_set = set(params["sas"]) if params.get("sas") is not None else None
+            da_set = set(params["das"]) if params.get("das") is not None else None
+            ext_f = params.get("extended")
+            rtr_f = params.get("rtr")
+            fd_f = params.get("fd")
+            da_kind_f = params.get("da_kind")
+            after_seq = params.get("after_seq")
+            before_seq = params.get("before_seq")
+            direction = params.get("direction", "forward")
+            limit = params.get("limit", 500)
+
+            all_inline = tl.can_frames(limit=max(1, retention["retained_frames"] + 1))["items"]
+            matched: list[dict[str, Any]] = []
+            for idx, fr in enumerate(all_inline):
+                seq = fr.get("seq", idx + 1)
+                if after_seq is not None and seq <= after_seq:
+                    continue
+                if before_seq is not None and seq >= before_seq:
+                    continue
+                if from_ms is not None and fr["at_ms"] < from_ms:
+                    continue
+                if to_ms is not None and fr["at_ms"] > to_ms:
+                    continue
+                if net_set is not None and fr["network"] not in net_set:
+                    continue
+                if id_set is not None and fr["id"] not in id_set:
+                    continue
+                if ext_f is not None and fr["extended"] is not ext_f:
+                    continue
+                if rtr_f is not None and fr["rtr"] is not rtr_f:
+                    continue
+                if fd_f is not None and fr["fd"] is not fd_f:
+                    continue
+                if pgn_set is not None or sa_set is not None or da_set is not None or da_kind_f is not None:
+                    j = fr.get("j1939")
+                    if j is None:
+                        continue
+                    if pgn_set is not None and j["pgn"] not in pgn_set:
+                        continue
+                    if sa_set is not None and j["sa"] not in sa_set:
+                        continue
+                    if da_set is not None and (j["da"] is None or j["da"] not in da_set):
+                        continue
+                    if da_kind_f is not None and j["da_kind"] != da_kind_f:
+                        continue
+                item = dict(fr)
+                item["seq"] = seq
+                item.setdefault("at_ns", int(round(fr["at_ms"] * 1_000_000)))
+                matched.append(item)
+
+            has_more = len(matched) > limit
+            if direction == "backward":
+                items = matched[-limit:] if limit > 0 else []
+                cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
+            else:
+                items = matched[:limit]
+                cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
+            return {
+                "retention": retention,
+                "networks": networks_list,
+                "items": items,
+                "has_more": has_more,
+                "scan_limited": False,
+                "cursor_seq": cursor_seq,
+                "scanned_chunks": 0,
+                "skipped_chunks": 0,
+                "total_chunks_in_range": 0,
+                "requested_evicted": False,
+            }
+
+    def _has_current_can_session(self, run_id: str) -> bool:
+        return self.session is not None and self.session.id == run_id
+
+    @staticmethod
+    def _is_missing_timeline_error(exc: BaseException) -> bool:
+        return isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
+
+    async def get_can_summary(self, run_id: str) -> dict[str, Any]:
+        """Returns normalized CAN retention & network summary for ``run_id`` (live RPC -> .canlog -> fallback)."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        live = await self._try_live_can_rpc(run_id, "can_summary", {})
+        if live is not None:
+            return live
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "summary")
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        is_current = self._has_current_can_session(run_id)
+        if is_current and self.session is not None and self.session.state == "running":
+            return self.session.can_trace.can_summary()
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            try:
+                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "summary", {})
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
+        if is_current and self.session is not None:
+            return self.session.can_trace.can_summary()
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+
+    async def query_can_frames(self, run_id: str, raw_query: Any) -> dict[str, Any]:
+        """Queries filtered, cursor-paged CAN frames for ``run_id`` (live RPC -> .canlog -> fallback)."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            params = parse_can_query_params(raw_query, for_buckets=False)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        live = await self._try_live_can_rpc(run_id, "query_can_frames", params)
+        if live is not None:
+            return live
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "query", **params)
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        is_current = self._has_current_can_session(run_id)
+        if is_current and self.session is not None and self.session.state == "running":
+            return self.session.can_trace.query(**params)
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            try:
+                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "query", params)
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
+        if is_current and self.session is not None:
+            return self.session.can_trace.query(**params)
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+
+    async def get_can_buckets(self, run_id: str, raw_query: Any) -> dict[str, Any]:
+        """Computes CAN frame time-bucket density for ``run_id`` (live RPC -> .canlog -> fallback)."""
+        if not run_id:
+            raise Refused(400, "invalid-field", "run_id must be a non-empty string")
+        try:
+            params = parse_can_query_params(raw_query, for_buckets=True)
+        except ValueError as exc:
+            raise Refused(400, "invalid-field", str(exc)) from None
+        live = await self._try_live_can_rpc(run_id, "can_buckets", params)
+        if live is not None:
+            return live
+        try:
+            disk = await asyncio.to_thread(self.timelines.query_can_log, run_id, "buckets", **params)
+        except CanLogError as exc:
+            raise Refused(500, "internal", f"CAN log for run {run_id!r} could not be read: {exc}") from None
+        if disk is not None:
+            return disk
+        is_current = self._has_current_can_session(run_id)
+        if is_current and self.session is not None and self.session.state == "running":
+            try:
+                return self.session.can_trace.buckets(**params)
+            except ValueError as exc:
+                raise Refused(400, "invalid-field", str(exc)) from None
+        tl_entry = await asyncio.to_thread(self.timelines.file_of, run_id)
+        if tl_entry is not None:
+            try:
+                inline = await asyncio.to_thread(self._query_inline_timeline, tl_entry[0], "buckets", params)
+            except (FileNotFoundError, TimelineError) as exc:
+                if not self._is_missing_timeline_error(exc):
+                    raise Refused(500, "internal", f"timeline for run {run_id!r} could not be read: {exc}") from None
+            else:
+                if inline["retention"]["total_frames"] > 0 or not is_current:
+                    return inline
+        if is_current and self.session is not None:
+            try:
+                return self.session.can_trace.buckets(**params)
+            except ValueError as exc:
+                raise Refused(400, "invalid-field", str(exc)) from None
+        raise Refused(404, "not-found", f"no CAN trace is available for run {run_id!r}", {"run_id": run_id})
+
     # ------------------------------------------------------------ prepare, start, stop, time, write
 
     async def release_config(self, relative: str) -> None:
@@ -451,8 +692,10 @@ class RunManager:
                 except OSError as e:
                     why_not = f"the file with the control server's credentials could not be made ({e})"
             if should_record_timeline(r.scenario, r.intent):
-                timeline = await process.run_thread_reclaimable(self.timelines.new_file, control.remove)
-                stack.callback(control.remove, timeline)
+                timeline = await process.run_thread_reclaimable(
+                    self.timelines.new_file, remove_timeline_with_sidecar,
+                )
+                stack.callback(remove_timeline_with_sidecar, timeline)
             self.not_closing()
             # Last await is above: from here to launcher start no other request runs (TOCTOU guard).
             self._configs.validate_connect_targets(

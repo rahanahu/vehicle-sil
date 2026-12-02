@@ -579,6 +579,9 @@ class ConfigService:
     ) -> tuple[dict, list[str], list[str]]:
         """Builds the request file's keys: (intent, disable, manual), validating request combinations & participants."""
         record = list(dict.fromkeys(req.record)) if req.record else []
+        if req.can_max_bytes is not None and not req.record_can:
+            raise Refused(400, "invalid-field",
+                          "can_max_bytes requires record_can: true: set record_can to true, or omit can_max_bytes")
         if req.after_scenario == "pause":
             if scenario is None:
                 raise Refused(400, "invalid-field",
@@ -616,7 +619,9 @@ class ConfigService:
                   "manual": manual or None, "record": record or None,
                   "record_after_fail_ms": req.record_after_fail_ms,
                   "record_events": True if req.record_events else None,
-                  "record_can": True if req.record_can else None, "strict": req.strict or None, "speed": speed,
+                  "record_can": True if req.record_can else None,
+                  "can_max_bytes": req.can_max_bytes,
+                  "strict": req.strict or None, "speed": speed,
                   "start_paused": req.start_paused or None, "connect": req.connect or None,
                   "time_policy": req.time_policy, "stop_at_ms": req.stop_at_ms,
                   "late_tolerance_ms": req.late_tolerance_ms}

@@ -304,3 +304,116 @@ def test_real_failing_scenario_timeline_can_and_cli_extraction(tmp_path: Path) -
         assert fr["network"] == "J1939_CAN"
         assert 0.0 <= fr["at_ms"] <= 100.0
         assert fr["j1939"]["pgn"] == 0xFF10
+
+
+def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Path) -> None:
+    """End-to-end GUI server CAN REST API: live GrpcSource -> C++ CanRingLog, then seamless .canlog after run end."""
+    from vehicle_sil_gui import contracts as C
+
+    assert LAUNCHER is not None and EXAMPLES is not None
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        st, body = await c.post(
+            "api/run",
+            {
+                "file": "simulation.yaml",
+                "start_paused": True,
+                "stop_at_ms": 200,
+                "speed": "max",
+                "record_can": True,
+                "can_max_bytes": 65_536,
+            },
+        )
+        assert st == 200, body
+        run_id = body["run_id"]
+        instance = body["instance"]
+
+        # Wait until control server is ready and simulation is paused at t=0
+        await ws.until(
+            lambda m: m.get("type") == "variables" and m.get("variables", {}).get("state") == "ready",
+            timeout=RUN_TIMEOUT_S,
+        )
+
+        # Step 100 ms while paused so CAN frames accumulate in live C++ CanRingLog
+        st_step, step_ack = await c.post(
+            "api/time",
+            {"command": "step", "ms": 100, "id": 1, "run_id": run_id, "instance": instance},
+        )
+        assert st_step == 200, step_ack
+        await ws.until(
+            lambda m: (
+                m.get("type") == "event"
+                and m.get("event", {}).get("event") == "time"
+                and m["event"].get("sim_ms", 0) >= 100
+            ),
+            timeout=RUN_TIMEOUT_S,
+        )
+
+        # Live queries while running -> routed through live GrpcSource to C++ CanRingLog
+        st_s, live_sum = await c.get(f"api/runs/{run_id}/can/summary")
+        assert st_s == 200, live_sum
+        C.CanRunSummaryResponse.model_validate(live_sum)
+        assert live_sum["format"] == 1
+        assert live_sum["retention"]["available"] is True
+        assert live_sum["retention"]["recording"] is True
+        assert live_sum["retention"]["max_bytes"] == 65_536
+        live_total = live_sum["retention"]["total_frames"]
+        assert live_total >= 2
+
+        st_f, live_frames = await c.get(f"api/runs/{run_id}/can/frames?network=J1939_CAN&limit=2")
+        assert st_f == 200, live_frames
+        C.CanFramesQueryResponse.model_validate(live_frames)
+        assert len(live_frames["items"]) == 2
+        assert [it["seq"] for it in live_frames["items"]] == [1, 2]
+
+        st_b, live_buckets = await c.get(f"api/runs/{run_id}/can/buckets?bucket_count=4")
+        assert st_b == 200, live_buckets
+        C.CanBucketsResponse.model_validate(live_buckets)
+        assert sum(b["count"] for b in live_buckets["buckets"]) == live_sum["retention"]["retained_frames"]
+
+        # Resume to completion (stop_at_ms=200) and wait for timeline + .canlog flush
+        st_res, res_ack = await c.post(
+            "api/time",
+            {"command": "resume", "id": 2, "run_id": run_id, "instance": instance},
+        )
+        assert st_res == 200, res_ack
+        await ws.until(
+            lambda m: is_ended(m) and m["session"].get("id") == run_id and bool(m["session"].get("timeline_url")),
+            timeout=RUN_TIMEOUT_S,
+        )
+        await ws.close()
+
+        # Post-run queries -> seamlessly routed to persisted .canlog sidecar!
+        st_ps, post_sum = await c.get(f"api/runs/{run_id}/can/summary")
+        assert st_ps == 200, post_sum
+        C.CanRunSummaryResponse.model_validate(post_sum)
+        assert post_sum["format"] == 1
+        assert post_sum["retention"]["closed"] is True
+        assert post_sum["retention"]["clean_close"] is True
+        assert post_sum["retention"]["max_bytes"] == 65_536
+        assert post_sum["retention"]["total_frames"] >= live_total
+
+        st_pf, post_frames = await c.get(f"api/runs/{run_id}/can/frames?network=J1939_CAN&limit=2")
+        assert st_pf == 200, post_frames
+        C.CanFramesQueryResponse.model_validate(post_frames)
+        # First 2 frames from post-run .canlog match live gRPC frames bit-for-bit!
+        assert post_frames["items"] == live_frames["items"]
+
+        st_pb, post_back = await c.get(
+            f"api/runs/{run_id}/can/frames?direction=backward&before_seq={post_sum['retention']['latest_seq'] + 1}&limit=2"
+        )
+        assert st_pb == 200, post_back
+        C.CanFramesQueryResponse.model_validate(post_back)
+        assert post_back["items"][-1]["seq"] == post_sum["retention"]["latest_seq"]
+
+        st_pbk, post_buckets = await c.get(f"api/runs/{run_id}/can/buckets?bucket_count=4")
+        assert st_pbk == 200, post_buckets
+        C.CanBucketsResponse.model_validate(post_buckets)
+        assert sum(b["count"] for b in post_buckets["buckets"]) == post_sum["retention"]["retained_frames"]
+
+    with gui_server(tmp_path, root=configs, launcher=Path(LAUNCHER)) as gui:
+        run_async(talk, gui)
+

@@ -1,12 +1,13 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import {
+  CAN_FLAG_EXTENDED,
+  CAN_FLAG_FD,
+  CAN_FLAG_RTR,
   CanFrame,
   CanLatestEntry,
   aggregateCanLatest,
-  decodeJ1939Id,
-  formatCanDataHex,
-  formatCanIdHex,
+  createLazyCanFrame,
 } from '@vehicle-sil/gui-client';
 import { Observable, catchError, map, of } from 'rxjs';
 
@@ -262,6 +263,8 @@ export function parseCanReplayTimeline(
   }
 
   const frames: CanFrame[] = [];
+  const networkTable: string[] = [];
+  const networkIndex = new Map<string, number>();
   const networkSet = new Set<string>();
   let prevAtMs: number | null = null;
   let maxAtMs: number | null = null;
@@ -340,23 +343,36 @@ export function parseCanReplayTimeline(
       if (maxAtMs === null || atMs > maxAtMs) {
         maxAtMs = atMs;
       }
-      if (network) networkSet.add(network);
+      let netIdx = -1;
+      if (network) {
+        networkSet.add(network);
+        const existingIdx = networkIndex.get(network);
+        if (existingIdx !== undefined) {
+          netIdx = existingIdx;
+        } else {
+          netIdx = networkTable.length;
+          networkTable.push(network);
+          networkIndex.set(network, netIdx);
+        }
+      }
+      const flags =
+        (extended ? CAN_FLAG_EXTENDED : 0) | (rtr ? CAN_FLAG_RTR : 0) | (fd ? CAN_FLAG_FD : 0);
 
-      frames.push({
-        seq: i + 1,
-        atMs,
-        deltaMs,
-        network,
-        id,
-        idHex: formatCanIdHex(id, extended),
-        extended,
-        rtr,
-        fd,
-        dlc,
-        dataHex,
-        dataSpaced: formatCanDataHex(dataHex),
-        j1939: extended ? decodeJ1939Id(id) : null,
-      });
+      frames.push(
+        createLazyCanFrame(
+          {
+            seq: i + 1,
+            atMs,
+            deltaMs,
+            netIdx,
+            id,
+            flags,
+            dlc,
+            dataHex,
+          },
+          networkTable,
+        ),
+      );
     }
   }
 

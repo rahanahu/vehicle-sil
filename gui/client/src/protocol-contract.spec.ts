@@ -2,6 +2,9 @@ import { createClient } from './client';
 import { HttpError, HttpRequest, HttpTransport, errorMessage } from './http';
 import {
   readAppInfo,
+  readCanBuckets,
+  readCanFramesQuery,
+  readCanRunSummary,
   readCheckResponse,
   readConfigList,
   readConfigText,
@@ -311,7 +314,7 @@ function validateAgainstSchema(
 }
 
 describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client builders and readers', () => {
-  it('covers all 17 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
+  it('covers all 20 HTTP endpoints and validates client request payloads against OpenAPI 3.1', async () => {
     const { openapi } = await protocolSchemas(protocolDir());
     expect(openapi['openapi']).toBe('3.1.0');
     const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
@@ -334,6 +337,9 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/scenarios'],
       ['get', '/api/recording'],
       ['get', '/api/timeline/{run_id}'],
+      ['get', '/api/runs/{run_id}/can/summary'],
+      ['get', '/api/runs/{run_id}/can/frames'],
+      ['get', '/api/runs/{run_id}/can/buckets'],
     ];
     for (const [method, route] of expectedRoutes) {
       expect(paths[route]?.[method], `${method.toUpperCase()} ${route}`).toBeDefined();
@@ -484,6 +490,8 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       await idleClient.run.start({
         file: 'simulation.yaml',
         disable: [],
+        record_can: true,
+        can_max_bytes: 67_108_864,
         speed: 'max',
         start_paused: true,
       });
@@ -847,6 +855,138 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           ).toEqual([]);
         }
       }
+    }
+  });
+
+  it('validates CAN history REST responses against OpenAPI 3.1 schemas and client readers', async () => {
+    const { openapi } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+
+    const retention = {
+      available: true,
+      recording: true,
+      closed: false,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 131_072,
+      chunk_count: 2,
+      total_frames: 5_000,
+      retained_frames: 4_800,
+      dropped_frames: 200,
+      untimed_dropped: 0,
+      oldest_seq: 201,
+      latest_seq: 5_000,
+      oldest_at_ns: 200_000_000,
+      latest_at_ns: 5_000_000_000,
+      oldest_ms: 200,
+      latest_ms: 5_000,
+    };
+
+    const cases: {
+      route: string;
+      payload: unknown;
+      read: (value: unknown) => unknown;
+    }[] = [
+      {
+        route: '/api/runs/{run_id}/can/summary',
+        payload: {
+          format: 1,
+          retention,
+          networks: [
+            {
+              name: 'J1939_CAN',
+              total_frames: 5_000,
+              dropped_frames: 200,
+              untimed_dropped: 0,
+              dropped_from_ns: 0,
+              dropped_before_ns: 200_000_000,
+              dropped_from_ms: 0,
+              dropped_before_ms: 200,
+            },
+          ],
+        },
+        read: readCanRunSummary,
+      },
+      {
+        route: '/api/runs/{run_id}/can/frames',
+        payload: {
+          retention,
+          networks: ['J1939_CAN'],
+          items: [
+            {
+              seq: 201,
+              at_ns: 200_000_000,
+              at_ms: 200,
+              network: 'J1939_CAN',
+              id: 0x0cf00400,
+              id_hex: '0x0CF00400',
+              extended: true,
+              dlc: 8,
+              data: '0102030405060708',
+              rtr: false,
+              fd: false,
+              j1939: {
+                priority: 3,
+                pgn: 0xf004,
+                pgn_hex: '0xF004',
+                sa: 0,
+                sa_hex: '0x00',
+                da: null,
+                da_hex: null,
+                da_kind: 'none',
+                pdu1: false,
+              },
+            },
+          ],
+          has_more: true,
+          scan_limited: false,
+          cursor_seq: 201,
+          scanned_chunks: 1,
+          skipped_chunks: 0,
+          total_chunks_in_range: 2,
+          requested_evicted: false,
+        },
+        read: readCanFramesQuery,
+      },
+      {
+        route: '/api/runs/{run_id}/can/buckets',
+        payload: {
+          retention,
+          from_ns: 200_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 200,
+          to_ms: 5_000,
+          buckets: [
+            {
+              from_ns: 200_000_000,
+              to_ns: 2_600_000_000,
+              from_ms: 200,
+              to_ms: 2_600,
+              count: 2_400,
+              first_seq: 201,
+              last_seq: 2_600,
+            },
+          ],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        },
+        read: readCanBuckets,
+      },
+    ];
+
+    for (const c of cases) {
+      const op = paths[c.route]?.['get'];
+      expect(op, `missing OpenAPI op GET ${c.route}`).toBeDefined();
+      const responses = op['responses'] as Record<string, JsonSchema>;
+      const respSchema = (
+        responses['200']['content'] as { 'application/json': { schema: JsonSchema } }
+      )['application/json'].schema;
+      expect(
+        validateAgainstSchema(openapi, respSchema, c.payload, `${c.route}.response`),
+        `${c.route} OpenAPI response`,
+      ).toEqual([]);
+      expect(c.read(c.payload)).toEqual(c.payload);
     }
   });
 });

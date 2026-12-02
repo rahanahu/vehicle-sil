@@ -266,6 +266,7 @@ export interface SessionIntent {
   record_after_fail_ms?: number;
   record_events?: boolean;
   record_can?: boolean;
+  can_max_bytes?: number;
   variant?: string;
   params?: Record<string, ScenarioParamValue>;
   speed?: number | 'max';
@@ -353,6 +354,10 @@ const readSessionIntent = (value: unknown, path: string, u: Unreadable): Session
   if (f['record_can'] !== undefined) {
     const read = field(f, path, 'record_can', soft(boolean, undefined, u));
     if (read !== undefined) out.record_can = read;
+  }
+  if (f['can_max_bytes'] !== undefined) {
+    const read = field(f, path, 'can_max_bytes', soft(integer, undefined, u));
+    if (read !== undefined) out.can_max_bytes = read;
   }
   return out;
 };

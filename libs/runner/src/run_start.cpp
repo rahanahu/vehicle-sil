@@ -84,6 +84,15 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         const std::lock_guard lock(shared_.found_mutex);
         shared_.before_start_error = std::move(error);
     }
+    bool has_before_start_error = false;
+    {
+        const std::lock_guard lock(shared_.found_mutex);
+        has_before_start_error = !shared_.before_start_error.empty();
+    }
+    if (ctx_.plan.record_can && !cancelled() && !has_before_start_error && !ctx_.plan.can_networks.empty())
+    {
+        can_recorder_.ring_begins(/*gated=*/ctx_.scenario != nullptr);
+    }
     if (ctx_.scenario != nullptr && !cancelled())
     {
         scenario_.begin(transport, cancelled);
@@ -91,11 +100,6 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     else if (recorder_.active() && !cancelled())
     {
         recorder_.begin(transport);
-    }
-    bool has_before_start_error = false;
-    {
-        const std::lock_guard lock(shared_.found_mutex);
-        has_before_start_error = !shared_.before_start_error.empty();
     }
     if (ctx_.plan.live_can && !cancelled() && !has_before_start_error)
     {
@@ -106,7 +110,9 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         else
         {
             can_recorder_.live_begins();
-            out_.event([this](RunEvents& e) { e.can_status("recording", can_recorder_.can_networks()); });
+            out_.event([this](RunEvents& e) {
+                e.can_status_with_budget("recording", can_recorder_.can_networks(), ctx_.plan.can_max_bytes);
+            });
         }
     }
     // Not for a scenario that was refused: nothing would run after the hold, and its finding is

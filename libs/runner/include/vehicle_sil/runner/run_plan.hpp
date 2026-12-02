@@ -86,6 +86,8 @@ struct RunChoices
     bool record_events = false;
     /// Opt-in virtual-timestamped CAN frame recording (RunIntent::record_can).
     bool record_can = false;
+    /// Byte budget for the C++ binary CAN ring buffer (RunIntent::can_max_bytes; 0 = default 64 MiB).
+    std::uint64_t can_max_bytes = 0;
     /// Opt-in dynamic scenario execution (RunIntent::allow_scenarios).
     bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunIntent::record_can when RunLent::events is present).
@@ -165,10 +167,14 @@ struct RunPlan
     bool record_events = false;
     /// Opt-in virtual-timestamped CAN frame recording (RunChoices::record_can).
     bool record_can = false;
+    /// Effective byte budget for the C++ binary CAN ring buffer (default 64 MiB).
+    std::uint64_t can_max_bytes = 0;
     /// Opt-in dynamic scenario execution (RunChoices::allow_scenarios).
     bool allow_scenarios = false;
     /// Opt-in live CAN event streaming (RunChoices::live_can).
     bool live_can = false;
+    /// True when a control server is attached (RunHost::control or lent RunLent::control_endpoint).
+    bool control_server = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
     /// Merged selective CAN fault rules for this run in deterministic order

@@ -41,8 +41,8 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `control_link` | シミュレーションが始まった直後（`phase` の `running` の前）に、participant ごとに 1 回 | `name`、`state`、`variables`、`version` |
 | `log` | participant か `vehicle_sil_launch` が 1 行書いたとき | `source`、`line` |
 | `log_dropped` | 読む側が遅くて `log` を書けなかったとき、その場所に | `count`、`sources` |
-| `can_status` | ライブ CAN キャプチャ（`record_can`）が始まったとき、終わったとき | `state`、`networks` |
-| `can_batch` | ライブ CAN フレーム（`record_can`）を記録したとき | `networks`、`frames` |
+| `can_status` | ライブ CAN キャプチャ（`record_can`）が始まったとき、終わったとき | `state`、`networks`、省略可能な `max_bytes` |
+| `can_batch` | ライブ CAN フレーム（`record_can`）を記録したとき | `networks`、`frames`、省略可能な `seqs` |
 | `can_dropped` | CAN フレームがキャプチャリング上限、時刻なし、または読む側の遅れで落ちたとき | `count`、`queue`、`stream`、`untimed` |
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `fault` | CAN 選択通信障害ルールのある実行でルール別実績を通知するとき（実行ウィンドウ内、`result` より前） | `index`、`placement`、`network`、`participant`、`controller`（指定時）、`direction`、`requested_start_ms`、`requested_end_ms`、`effective_start_ms`、`effective_end_ms`、`end_reason`、`drop_counts`、`matched_controllers` |
@@ -120,8 +120,10 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 |---|---|---|
 | `can_status` | `state` | `"recording"`、`"no_can_networks"`、`"ended"` のいずれか |
 | `can_status` | `networks` | 構成順の CAN ネットワーク名の配列（`state` が `"no_can_networks"` のときは `[]`） |
+| `can_status` | `max_bytes` | 省略可能（`state` が `"recording"` のときに出力）: C++ CAN リングバッファのバイト予算（`can_max_bytes`、既定 `67108864`） |
 | `can_batch` | `networks` | 各フレームの `net_idx` が指す CAN ネットワーク名の配列 |
 | `can_batch` | `frames` | `[at_ms, net_idx, id, flags, dlc, data_hex]` タプルの配列（`at_ms`: 有限の仮想時刻 ms、`flags`: ビットマスク `1` 拡張 ID・`2` RTR・`4` CAN FD、`data_hex`: 大文字 16 進データ、RTR または 0 バイトでは `""`） |
+| `can_batch` | `seqs` | 省略可能（リングバッファの正規通し番号が振られるときに出力）: `frames` と同じ並びの 1 始まり単調増加 `frame_seq` 整数の配列 |
 | `can_dropped` | `count` | `queue`、`stream`、`untimed` を合わせたドロップ総数 |
 | `can_dropped` | `queue` | ランチャーの固定長キャプチャリング満杯で上書きされたネットワーク別フレーム数 |
 | `can_dropped` | `stream` | 読む側が遅いために `can_batch` から省かれたネットワーク別フレーム数 |
@@ -780,7 +782,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "record-can",
     "dynamic-scenarios",
     "can-live",
-    "faults"
+    "faults",
+    "can-ring-log"
   ]
 }
 ```
@@ -863,6 +866,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario` コマンド、`scenario_start` / `scenario_result` イベント、`scenario_step.scenario_id`、および `result.scenarios[]` |
 | `can-live` | `serve` と `serve --once` で `record_can` が `true` のときに `--timeline` と独立して出力するライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`） |
 | `faults` | CAN の選択的な通信障害ルール（`simulation.yaml`・シナリオ・要求ファイルの `faults`）、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`--timeline` の `faults[]`、および Events v4 の `"fault"` イベント |
+| `can-ring-log` | `check` と `run` の `--can-max-bytes`、要求ファイル・`serve` インライン `intent` の `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、バイト予算付き C++ CAN リングバッファ、`--timeline` に併記する `.canlog` v1 サイドカーファイル、および Control Server の CAN 照会 RPC |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -904,6 +908,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `dynamic-scenarios` | `allow_scenarios` / `--allow-scenarios`、標準入力 `run_scenario`（`scenario`、`yaml`、`case`、`params`、`cli_params`、`files_beside`）、イベント `scenario_start`・`scenario_result`、`scenario_step.scenario_id`、`result.scenarios[]`、理由コード `scenarios-not-allowed`・`scenario-busy`・`scenario-check-failed` |
 | `can-live` | `serve [--once]` で `record_can` が `true` のときのイベント `can_status`・`can_batch`・`can_dropped`（`timeline` の有無によらず出力）、上限付き `can_batch` ストリームドロップ集約、および `after_scenario: "pause"` 引き継ぎ後も継続するライブ CAN ストリーミング |
 | `faults` | `simulation.yaml`・シナリオ・要求ファイル／`serve` `intent` の最上位 `faults`、照合の指摘 `fault-*`、`--timeline` の省略可能な `faults[]`、および実行ウィンドウ内で `result` より前に出力する `"fault"` イベント |
+| `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、`--timeline` なしでの `run --control --record-can`、`--timeline` と並ぶ `.canlog` v1 ファイルおよび最上位 `can_log` メタデータ、追加の `can_status.max_bytes` と `can_batch.seqs`、および Control Server の `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` RPC |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 
@@ -944,7 +949,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 - `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"` 文字列と `"disable"`、`"enable"`、`"manual"` 配列を指定可能）、`status`、`metadata`（`file_sha256` を含む）、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
-- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"record_can": true` は `"timeline"` なしでもライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`）を出力し、タイムライン専用の記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`）を `"timeline"` なしで指定した場合は即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
+- `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"record_can": true` は `"timeline"` なしでもライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`）を出力し（C++ CAN リングバッファの容量を指定する省略可能な `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）も指定可能）、タイムライン専用の記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`）を `"timeline"` なしで指定した場合は即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
 - `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
 

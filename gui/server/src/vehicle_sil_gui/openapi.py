@@ -56,7 +56,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all 17 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all 20 HTTP endpoints of GUI protocol 5 (`vehicle_sil_gui: 5`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -127,10 +127,29 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
 
 QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "file": "Root-relative configuration path using `/` separators (must stay inside `--root`).",
+    "network": "CAN network name filter (repeatable).",
+    "can_id": "CAN arbitration ID filter in decimal or `0x` hex (repeatable).",
+    "extended": "Filter to 29-bit extended (`true`) or 11-bit standard (`false`) frames.",
+    "rtr": "Filter by RTR flag (`true` or `false`).",
+    "fd": "Filter by CAN FD flag (`true` or `false`).",
+    "pgn": "J1939 PGN filter in decimal or `0x` hex (repeatable).",
+    "sa": "J1939 source address filter in decimal or `0x` hex (repeatable).",
+    "da": "J1939 destination address filter in decimal or `0x` hex (repeatable).",
+    "da_kind": "J1939 destination kind: `specific`, `global`, or `none`.",
+    "from_ns": "Inclusive start virtual timestamp in nanoseconds.",
+    "from_ms": "Inclusive start virtual timestamp in milliseconds.",
+    "to_ns": "Inclusive end virtual timestamp in nanoseconds.",
+    "to_ms": "Inclusive end virtual timestamp in milliseconds.",
+    "direction": "Scan direction (`forward` or `backward`; items are always returned in ascending `seq` order).",
+    "after_seq": "Return frames strictly after this 1-based monotonic `frame_seq`.",
+    "before_seq": "Return frames strictly before this 1-based monotonic `frame_seq`.",
+    "limit": "Maximum number of frames to return (`0..2000`, default `500`).",
+    "scan_limit_chunks": "Maximum decoded chunks per call before returning a continuation cursor (`1..256`, default `64`).",
+    "bucket_count": "Number of equal-width time buckets (`1..500`, default `120`).",
 }
 
 PATH_PARAM_DESCRIPTIONS: dict[str, str] = {
-    "run_id": "Opaque run identifier (`\"<instance>-<n>\"`) of a completed scenario run.",
+    "run_id": "Opaque run identifier (`\"<instance>-<n>\"`) of a live or completed run.",
 }
 
 
@@ -273,6 +292,14 @@ def build_openapi_document() -> dict[str, Any]:
                 "required": True,
                 "description": QUERY_PARAM_DESCRIPTIONS.get(qname, f"Query parameter `{qname}`."),
                 "schema": {"type": "string", "minLength": 1},
+            })
+        for qname in spec.optional_query_params:
+            params.append({
+                "name": qname,
+                "in": "query",
+                "required": False,
+                "description": QUERY_PARAM_DESCRIPTIONS.get(qname, f"Optional query parameter `{qname}`."),
+                "schema": {"type": "string"},
             })
         if params:
             op["parameters"] = params

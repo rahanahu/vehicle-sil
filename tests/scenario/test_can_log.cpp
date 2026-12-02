@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: MIT
+//
+// Unit and concurrency tests for CanRingLog, .canlog v1 binary codec, CanLogFileReader,
+// Bloom/SA sparse filtering, cursor paging, eviction accounting, and TimelineRecord preview.
+#include "scenario_test_support.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace vehicle_sil;
+using namespace vehicle_sil::scenario;
+
+namespace {
+
+constexpr SimTime from_ns(std::int64_t ns) noexcept
+{
+    return SimTime{SimDuration{ns}};
+}
+
+fs::path unique_temp_dir(const char* tag)
+{
+    static std::atomic<std::uint64_t> counter{0};
+    std::random_device rd;
+    const std::uint64_t r = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    const fs::path dir = fs::temp_directory_path() /
+                         ("vsil_can_log_test_" + std::string(tag) + "_" + std::to_string(counter.fetch_add(1)) + "_" +
+                          std::to_string(r));
+    fs::create_directories(dir);
+    return dir;
+}
+
+struct TempDirGuard
+{
+    fs::path dir;
+    ~TempDirGuard()
+    {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE(can_log_helpers_crc32_path_and_j1939)
+{
+    // Standard IEEE CRC-32 check value for ASCII "123456789".
+    const std::array<std::uint8_t, 9> check_bytes{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    CHECK(can_log_crc32(check_bytes) == 0xCBF43926u);
+    CHECK(can_log_crc32({}) == 0x00000000u);
+
+    // Sidecar path derivation.
+    CHECK(can_log_path_for("brake.timeline.json") == fs::path("brake.timeline.canlog"));
+    CHECK(can_log_path_for("dir/sub/manual_can.JSON") == fs::path("dir/sub/manual_can.canlog"));
+    CHECK(can_log_path_for("dir/out") == fs::path("dir/out.canlog"));
+
+    // J1939 PGN extraction (PDU2 vs PDU1).
+    CHECK(can_j1939_pgn(0x0CF00400u) == 0x0F004u); // EEC1 (PDU2, PF=0xF0)
+    CHECK(can_j1939_pgn(0x18EF2110u) == 0x0EF00u); // PropA (PDU1, PF=0xEF, DA=0x21 masked out)
+    CHECK(can_j1939_pgn(0x18EAFFFEu) == 0x0EA00u); // Request PGN (PDU1 global, DA=0xFF masked out)
+}
+
+TEST_CASE(can_log_15min_250kbps_scale_and_sparse_bloom_skip)
+{
+    // 250 kbps / 80% busload / 15 minutes ≈ 1.20M–1.35M classical 8-byte frames.
+    // Must fit cleanly inside default 64 MiB max_bytes with 0 evictions.
+    CanRingLog ring({"J1939_CAN"});
+    const std::array<std::uint8_t, 8> payload{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    constexpr std::uint64_t kTotalFrames = 1'350'000;
+    constexpr std::uint64_t kRareIndex = 675'000;
+    constexpr std::uint32_t kRareId = 0x18EF2199u; // PGN 0xEF00, DA 0x21, SA 0x99
+
+    for (std::uint64_t i = 0; i < kTotalFrames; ++i)
+    {
+        const SimTime at = from_ns(static_cast<std::int64_t>(i * 666'667ULL)); // ~1500 fps -> 900 s
+        const std::uint32_t id = (i == kRareIndex) ? kRareId : (0x0CF00400u + static_cast<std::uint32_t>(i % 16u));
+        const std::uint64_t seq = ring.append(at, 0, id, true, false, false, 8, payload);
+        if (i == 0)
+        {
+            CHECK(seq == 1);
+        }
+    }
+    ring.close();
+
+    const CanSummaryResult sum = ring.summary();
+    CHECK(sum.retention.closed);
+    CHECK(!sum.retention.recording);
+    CHECK(sum.retention.total_frames == kTotalFrames);
+    CHECK(sum.retention.retained_frames == kTotalFrames);
+    CHECK(sum.retention.dropped_frames == 0);
+    CHECK(sum.retention.oldest_seq == 1);
+    CHECK(sum.retention.latest_seq == kTotalFrames);
+    CHECK(sum.retention.retained_bytes < kDefaultCanMaxBytes);
+    CHECK(sum.retention.chunk_count >= 400);
+
+    // Sparse filter for the single rare ID across all 1.35M frames: Bloom filter should skip almost every chunk.
+    CanQueryRequest q;
+    q.filter.can_ids = {kRareId};
+    q.scan_limit_chunks = 64;
+    const CanQueryResult res = ring.query(q);
+    CHECK(res.items.size() == 1);
+    CHECK(res.items[0].seq == kRareIndex + 1);
+    CHECK(res.items[0].id == kRareId);
+    CHECK(!res.scan_limited);
+    CHECK(!res.has_more);
+    CHECK(res.skipped_chunks > sum.retention.chunk_count * 90 / 100);
+    CHECK(res.scanned_chunks < 20);
+
+    // Fast approximate buckets across 900 s.
+    CanBucketsRequest bq;
+    bq.bucket_count = 100;
+    const CanBucketsResult bres = ring.buckets(bq);
+    CHECK(bres.approximate);
+    CHECK(bres.complete);
+    CHECK(bres.buckets.size() == 100);
+    std::uint64_t bsum = 0;
+    for (const CanBucket& b : bres.buckets)
+    {
+        bsum += b.count;
+    }
+    CHECK(bsum == kTotalFrames);
+}
+
+TEST_CASE(can_log_eviction_accounting_and_requested_evicted)
+{
+    CanRingOptions opts;
+    opts.max_bytes = 2500;
+    opts.chunk_target_bytes = 300;
+    CanRingLog ring({"CAN_A", "CAN_B"}, opts);
+    ring.note_untimed_dropped(1, 7);
+
+    const std::array<std::uint8_t, 8> data{1, 2, 3, 4, 5, 6, 7, 8};
+    constexpr std::uint64_t kFrames = 200;
+    for (std::uint64_t i = 0; i < kFrames; ++i)
+    {
+        const std::uint16_t net = static_cast<std::uint16_t>(i % 2);
+        const SimTime at = from_ns(static_cast<std::int64_t>((i + 1) * 1'000'000LL));
+        CHECK(ring.append(at, net, 0x100u + net, false, false, false, 8, data) == i + 1);
+    }
+
+    // Check while still open (includes uncommitted active chunk).
+    const CanSummaryResult open_sum = ring.summary();
+    CHECK(open_sum.retention.recording);
+    CHECK(open_sum.retention.total_frames == kFrames);
+    CHECK(open_sum.retention.dropped_frames > 0);
+    CHECK(open_sum.retention.retained_frames + open_sum.retention.dropped_frames == kFrames);
+    CHECK(open_sum.retention.retained_bytes <= opts.max_bytes);
+    CHECK(open_sum.retention.oldest_seq == open_sum.retention.dropped_frames + 1);
+    CHECK(open_sum.retention.latest_seq == kFrames);
+    CHECK(open_sum.retention.untimed_dropped == 7);
+    CHECK(open_sum.can_networks.size() == 2);
+    CHECK(open_sum.can_networks[0].dropped_frames > 0);
+    CHECK(open_sum.can_networks[0].dropped_from_ns == 1'000'000LL);
+    CHECK(open_sum.can_networks[0].dropped_before_ns.has_value());
+    CHECK(*open_sum.can_networks[0].dropped_before_ns > *open_sum.can_networks[0].dropped_from_ns);
+    CHECK(open_sum.can_networks[1].untimed_dropped == 7);
+
+    // Querying after_seq inside evicted region sets requested_evicted = true.
+    CanQueryRequest q_after;
+    q_after.after_seq = 1;
+    const CanQueryResult r_after = ring.query(q_after);
+    CHECK(r_after.requested_evicted);
+    CHECK(!r_after.items.empty());
+    CHECK(r_after.items.front().seq == open_sum.retention.oldest_seq);
+
+    // Querying before_seq <= oldest_seq sets requested_evicted = true and returns 0 items.
+    CanQueryRequest q_before;
+    q_before.direction = CanScanDirection::Backward;
+    q_before.before_seq = open_sum.retention.oldest_seq;
+    const CanQueryResult r_before = ring.query(q_before);
+    CHECK(r_before.requested_evicted);
+    CHECK(r_before.items.empty());
+
+    // close() flushes trailing uncommitted active chunk without losing latest frame.
+    ring.close();
+    const CanSummaryResult closed_sum = ring.summary();
+    CHECK(closed_sum.retention.closed);
+    CHECK(closed_sum.retention.latest_seq == kFrames);
+    CHECK(closed_sum.retention.retained_frames == open_sum.retention.retained_frames);
+    // Append after close is a no-op.
+    CHECK(ring.append(from_ns(999'000'000LL), 0, 0x100u, false, false, false, 8, data) == 0);
+}
+
+TEST_CASE(can_log_identical_timestamp_cursor_paging_forward_and_backward)
+{
+    CanRingOptions opts;
+    opts.max_bytes = 1024 * 1024;
+    opts.chunk_target_bytes = 512; // ~21 frames per chunk -> ~24 chunks
+    CanRingLog ring({"CAN0"}, opts);
+
+    constexpr std::uint64_t kCount = 500;
+    const SimTime same_time = from_ns(42'000'000LL);
+    for (std::uint64_t i = 0; i < kCount; ++i)
+    {
+        std::array<std::uint8_t, 8> payload{};
+        payload[0] = static_cast<std::uint8_t>(i & 0xFFu);
+        payload[1] = static_cast<std::uint8_t>((i >> 8) & 0xFFu);
+        ring.append(same_time, 0, 0x200u, false, false, false, 8, payload);
+    }
+    ring.close();
+
+    // Forward paging with prime page size 37 across identical timestamps.
+    std::vector<std::uint64_t> forward_seqs;
+    std::optional<std::uint64_t> cursor;
+    for (int guard = 0; guard < 100; ++guard)
+    {
+        CanQueryRequest q;
+        q.direction = CanScanDirection::Forward;
+        q.after_seq = cursor;
+        q.limit = 37;
+        const CanQueryResult r = ring.query(q);
+        for (const CanFrameRecord& f : r.items)
+        {
+            CHECK(f.at_ns == 42'000'000LL);
+            forward_seqs.push_back(f.seq);
+        }
+        if (!r.has_more)
+        {
+            break;
+        }
+        CHECK(r.cursor_seq.has_value());
+        cursor = r.cursor_seq;
+    }
+    CHECK(forward_seqs.size() == kCount);
+    for (std::uint64_t i = 0; i < kCount; ++i)
+    {
+        CHECK(forward_seqs[i] == i + 1);
+    }
+
+    // Backward paging with page size 37 -> each page ascending, stitched reverse gives exact 1..500.
+    std::vector<std::vector<std::uint64_t>> pages;
+    cursor.reset();
+    for (int guard = 0; guard < 100; ++guard)
+    {
+        CanQueryRequest q;
+        q.direction = CanScanDirection::Backward;
+        q.before_seq = cursor;
+        q.limit = 37;
+        const CanQueryResult r = ring.query(q);
+        std::vector<std::uint64_t> page;
+        for (std::size_t i = 0; i < r.items.size(); ++i)
+        {
+            if (i > 0)
+            {
+                CHECK(r.items[i].seq > r.items[i - 1].seq); // Always ascending within each page!
+            }
+            page.push_back(r.items[i].seq);
+        }
+        pages.push_back(std::move(page));
+        if (!r.has_more)
+        {
+            break;
+        }
+        CHECK(r.cursor_seq.has_value());
+        cursor = r.cursor_seq;
+    }
+    std::vector<std::uint64_t> backward_all;
+    for (auto it = pages.rbegin(); it != pages.rend(); ++it)
+    {
+        backward_all.insert(backward_all.end(), it->begin(), it->end());
+    }
+    CHECK(backward_all == forward_seqs);
+}
+
+TEST_CASE(can_log_j1939_filters_fd_rtr_and_sparse_scan_limit_continuation)
+{
+    CanRingOptions opts;
+    opts.max_bytes = 1024 * 1024;
+    opts.chunk_target_bytes = 256; // Many small chunks to test scan_limit_chunks
+    CanRingLog ring({"J1939_CAN", "AUX_CAN"}, opts);
+
+    const std::array<std::uint8_t, 8> d8{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02};
+    std::array<std::uint8_t, 64> d64{};
+    for (std::size_t i = 0; i < 64; ++i)
+    {
+        d64[i] = static_cast<std::uint8_t>(i);
+    }
+
+    // 100 filler frames of PDU2 (PF=0xF0, PS=0xFF -> NOT PDU1 global!) with SA=0x00.
+    for (std::uint64_t i = 0; i < 100; ++i)
+    {
+        ring.append(from_ns(static_cast<std::int64_t>(i * 1'000'000LL)), 0, 0x18F0FF00u, true, false, false, 8, d8);
+    }
+    // Special frames:
+    // - Standard ID 0x123 (RTR) on AUX_CAN
+    const std::uint64_t seq_rtr = ring.append(from_ns(101'000'000LL), 1, 0x123u, false, true, false, 8, d8);
+    // - Extended ID 0x00000123 (same numeric ID, extended!) on J1939_CAN
+    const std::uint64_t seq_ext123 = ring.append(from_ns(102'000'000LL), 0, 0x123u, true, false, false, 4, std::span(d8).first(4));
+    // - PDU1 specific (PGN 0xEF00, DA=0x21, SA=0x10)
+    const std::uint64_t seq_pdu1_spec = ring.append(from_ns(103'000'000LL), 0, 0x18EF2110u, true, false, false, 8, d8);
+    // - PDU1 global (PGN 0xEF00, DA=0xFF, SA=0x10)
+    const std::uint64_t seq_pdu1_glob = ring.append(from_ns(104'000'000LL), 0, 0x18EFFF10u, true, false, false, 8, d8);
+    // - CAN FD 64-byte frame on AUX_CAN
+    const std::uint64_t seq_fd = ring.append(from_ns(105'000'000LL), 1, 0x321u, false, false, true, 15, d64);
+    // Another 100 filler frames of PDU2 (PF=0xF0, PS=0xFF, SA=0x00).
+    for (std::uint64_t i = 0; i < 100; ++i)
+    {
+        ring.append(from_ns(static_cast<std::int64_t>((200 + i) * 1'000'000LL)), 0, 0x18F0FF00u, true, false, false, 8, d8);
+    }
+    ring.close();
+
+    // DA = 0xFF must match ONLY PDU1 global, NEVER PDU2 with PS == 0xFF!
+    {
+        CanQueryRequest q;
+        q.filter.das = {0xFFu};
+        q.scan_limit_chunks = 256;
+        const CanQueryResult r = ring.query(q);
+        CHECK(r.items.size() == 1);
+        CHECK(r.items[0].seq == seq_pdu1_glob);
+    }
+    // da_kind = Specific matches PDU1 with DA != 0xFF (and ext123 which has PF=0, PS=1, SA=0x23!).
+    {
+        CanQueryRequest q;
+        q.filter.pgns = {0xEF00u};
+        q.filter.da_kind = CanDaKind::Specific;
+        const CanQueryResult r = ring.query(q);
+        CHECK(r.items.size() == 1);
+        CHECK(r.items[0].seq == seq_pdu1_spec);
+    }
+    // Standard vs extended ID separation for numeric ID 0x123.
+    {
+        CanQueryRequest q;
+        q.filter.can_ids = {0x123u};
+        const CanQueryResult both = ring.query(q);
+        CHECK(both.items.size() == 2);
+        CHECK(both.items[0].seq == seq_rtr);
+        CHECK(both.items[0].rtr());
+        CHECK(both.items[0].data_len == 0);
+        CHECK(both.items[1].seq == seq_ext123);
+        CHECK(both.items[1].extended());
+
+        q.filter.extended = false;
+        const CanQueryResult std_only = ring.query(q);
+        CHECK(std_only.items.size() == 1);
+        CHECK(std_only.items[0].seq == seq_rtr);
+    }
+    // CAN FD 64-byte payload integrity.
+    {
+        CanQueryRequest q;
+        q.filter.fd = true;
+        const CanQueryResult r = ring.query(q);
+        CHECK(r.items.size() == 1);
+        CHECK(r.items[0].seq == seq_fd);
+        CHECK(r.items[0].fd());
+        CHECK(r.items[0].dlc == 15);
+        CHECK(r.items[0].data_len == 64);
+        for (std::size_t i = 0; i < 64; ++i)
+        {
+            CHECK(r.items[0].data[i] == static_cast<std::uint8_t>(i));
+        }
+    }
+    // Bounded scan_limit_chunks continuation on a filter that forces chunk scanning (DA=0xFF over all chunks with ext):
+    // Forward continuation finds seq_pdu1_glob without hanging.
+    {
+        std::vector<std::uint64_t> found;
+        std::optional<std::uint64_t> cursor;
+        bool saw_scan_limited = false;
+        for (int iter = 0; iter < 50; ++iter)
+        {
+            CanQueryRequest q;
+            q.filter.das = {0xFFu};
+            q.scan_limit_chunks = 2;
+            q.after_seq = cursor;
+            const CanQueryResult r = ring.query(q);
+            if (r.scan_limited)
+            {
+                saw_scan_limited = true;
+            }
+            for (const auto& f : r.items)
+            {
+                found.push_back(f.seq);
+            }
+            if (!r.has_more)
+            {
+                break;
+            }
+            CHECK(r.cursor_seq.has_value());
+            cursor = r.cursor_seq;
+        }
+        CHECK(saw_scan_limited);
+        CHECK(found == std::vector<std::uint64_t>({seq_pdu1_glob}));
+    }
+    // Backward continuation with scan_limit_chunks = 2 finds seq_pdu1_glob cleanly.
+    {
+        std::vector<std::uint64_t> found;
+        std::optional<std::uint64_t> cursor;
+        bool saw_scan_limited = false;
+        for (int iter = 0; iter < 50; ++iter)
+        {
+            CanQueryRequest q;
+            q.direction = CanScanDirection::Backward;
+            q.filter.das = {0xFFu};
+            q.scan_limit_chunks = 2;
+            q.before_seq = cursor;
+            const CanQueryResult r = ring.query(q);
+            if (r.scan_limited)
+            {
+                saw_scan_limited = true;
+            }
+            for (const auto& f : r.items)
+            {
+                found.push_back(f.seq);
+            }
+            if (!r.has_more)
+            {
+                break;
+            }
+            CHECK(r.cursor_seq.has_value());
+            cursor = r.cursor_seq;
+        }
+        CHECK(saw_scan_limited);
+        CHECK(found == std::vector<std::uint64_t>({seq_pdu1_glob}));
+    }
+}
+
+TEST_CASE(can_log_file_roundtrip_cutoff_recovery_and_timeline_preview)
+{
+    const TempDirGuard tmp{unique_temp_dir("roundtrip")};
+    const fs::path log_path = tmp.dir / "run.timeline.canlog";
+
+    CanRingOptions opts;
+    opts.max_bytes = 1024 * 1024;
+    opts.chunk_target_bytes = 512;
+    CanRingLog ring({"J1939_CAN", "AUX_CAN"}, opts);
+    ring.note_untimed_dropped(0, 3);
+
+    const std::array<std::uint8_t, 8> d8{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    for (int i = 0; i < 60; ++i)
+    {
+        // Timestamps 0 ms .. 295 ms (every 5 ms); 50 frames strictly < 250 ms, 10 frames >= 250 ms.
+        const SimTime at = from_ns(static_cast<std::int64_t>(i) * 5'000'000LL);
+        const std::uint16_t net = static_cast<std::uint16_t>(i % 2);
+        ring.append(at, net, net == 0 ? 0x0CF00400u : 0x100u, net == 0, false, false, 8, d8);
+    }
+
+    // Apply deterministic end_ms: 250 cutoff (< 250 ms, <= 250 ms).
+    const CanCutoff cutoff{.max_at_ns = 250'000'000LL, .strict_before_ns = 250'000'000LL};
+    CHECK(ring.write_file(log_path, cutoff).empty());
+
+    CanLogFileReader reader;
+    CHECK(reader.open(log_path).empty());
+    CHECK(reader.is_open());
+    const CanSummaryResult sum = reader.summary();
+    CHECK(sum.retention.clean_close);
+    CHECK(sum.retention.total_frames == 50);
+    CHECK(sum.retention.retained_frames == 50);
+    CHECK(sum.retention.dropped_frames == 0);
+    CHECK(sum.retention.untimed_dropped == 3);
+    CHECK(sum.retention.oldest_seq == 1);
+    CHECK(sum.retention.latest_seq == 50);
+    CHECK(sum.retention.oldest_at_ns == 0);
+    CHECK(sum.retention.latest_at_ns == 245'000'000LL);
+    CHECK(sum.can_networks.size() == 2);
+    CHECK(sum.can_networks[0].name == "J1939_CAN");
+    CHECK(sum.can_networks[0].total_frames == 25);
+    CHECK(sum.can_networks[0].untimed_dropped == 3);
+
+    // Exact query parity between CanRingLog(closed with cutoff) and CanLogFileReader.
+    ring.close(cutoff);
+    CanQueryRequest q;
+    q.filter.can_networks = {"J1939_CAN"};
+    q.filter.pgns = {0x0F004u};
+    q.filter.sas = {0x00u};
+    const CanQueryResult mem_res = ring.query(q);
+    const CanQueryResult file_res = reader.query(q);
+    CHECK(mem_res.items.size() == 25);
+    CHECK(file_res.items.size() == 25);
+    for (std::size_t i = 0; i < 25; ++i)
+    {
+        CHECK(mem_res.items[i].seq == file_res.items[i].seq);
+        CHECK(mem_res.items[i].at_ns == file_res.items[i].at_ns);
+        CHECK(mem_res.items[i].id == file_res.items[i].id);
+        CHECK(mem_res.items[i].data_len == file_res.items[i].data_len);
+    }
+
+    // Exact buckets parity.
+    CanBucketsRequest bq;
+    bq.filter.can_networks = {"AUX_CAN"};
+    bq.bucket_count = 5;
+    bq.exact = true;
+    const CanBucketsResult mem_b = ring.buckets(bq);
+    const CanBucketsResult file_b = reader.buckets(bq);
+    CHECK(!file_b.approximate);
+    CHECK(file_b.complete);
+    CHECK(mem_b.buckets.size() == 5);
+    CHECK(file_b.buckets.size() == 5);
+    std::uint64_t total_b = 0;
+    for (std::size_t i = 0; i < 5; ++i)
+    {
+        CHECK(mem_b.buckets[i].count == file_b.buckets[i].count);
+        total_b += file_b.buckets[i].count;
+    }
+    CHECK(total_b == 25);
+
+    // Truncated / unclean-close recovery: strip the footer and trailing chunk index bytes.
+    {
+        const fs::path trunc_path = tmp.dir / "truncated.canlog";
+        fs::copy_file(log_path, trunc_path);
+        const std::uintmax_t orig_size = fs::file_size(trunc_path);
+        // Truncate off the last 100 bytes (destroys footer & drop table, leaving valid chunks intact).
+        fs::resize_file(trunc_path, orig_size - 100);
+        CanLogFileReader rec;
+        CHECK(rec.open(trunc_path).empty());
+        CHECK(!rec.summary().retention.clean_close);
+        CHECK(rec.summary().retention.retained_frames == 50);
+    }
+
+    // TimelineRecord preview bridge preserves per-network/total caps and untimed drops.
+    {
+        TimelineLimits lim;
+        lim.can_frames_per_network = 10;
+        lim.can_frames_total = 15;
+        TimelineRecord tl(std::span<const RecordedVariable>{}, lim);
+        tl.enable_can();
+        ring.populate_timeline_preview(tl);
+        tl.close(from_ns(250'000'000LL));
+        CHECK(tl.can_frames().size() == 15);
+        CHECK(tl.untimed_can_dropped() == 3);
+        CHECK(tl.dropped_can() == 35);
+    }
+}
+
+TEST_CASE(can_log_concurrent_writer_and_readers_tsan)
+{
+    // Stress concurrent appends + evictions alongside multiple concurrent query/summary/buckets
+    // readers to verify lock-minimal immutable chunk refcounting is race-free under TSan.
+    CanRingOptions opts;
+    opts.max_bytes = 8192;
+    opts.chunk_target_bytes = 512;
+    CanRingLog ring({"CAN0", "CAN1"}, opts);
+
+    std::atomic<bool> done{false};
+    std::atomic<std::uint64_t> queries_run{0};
+
+    std::thread writer([&] {
+        const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+        for (std::uint64_t i = 0; i < 4000; ++i)
+        {
+            ring.append(from_ns(static_cast<std::int64_t>(i * 100'000LL)), static_cast<std::uint16_t>(i % 2),
+                        0x18F00400u + static_cast<std::uint32_t>(i % 8u), true, false, false, 8, payload);
+        }
+        ring.close();
+        done.store(true, std::memory_order_release);
+    });
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r)
+    {
+        readers.emplace_back([&, r] {
+            while (!done.load(std::memory_order_acquire))
+            {
+                const CanSummaryResult s = ring.summary();
+                CHECK(s.retention.retained_frames <= s.retention.total_frames);
+                CanQueryRequest q;
+                q.direction = (r % 2 == 0) ? CanScanDirection::Forward : CanScanDirection::Backward;
+                q.limit = 50;
+                q.filter.sas = {static_cast<std::uint8_t>(r)};
+                const CanQueryResult qr = ring.query(q);
+                for (std::size_t i = 1; i < qr.items.size(); ++i)
+                {
+                    CHECK(qr.items[i].seq > qr.items[i - 1].seq);
+                }
+                CanBucketsRequest bq;
+                bq.bucket_count = 16;
+                static_cast<void>(ring.buckets(bq));
+                queries_run.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    writer.join();
+    for (std::thread& t : readers)
+    {
+        t.join();
+    }
+    CHECK(ring.summary().retention.closed);
+    CHECK(ring.summary().retention.total_frames == 4000);
+    CHECK(ring.summary().retention.dropped_frames > 0);
+}
+
+TEST_CASE(can_log_buckets_extreme_and_valid_vtime_ranges)
+{
+    CanRingLog ring({"CAN0"});
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(ring.append(from_ns(0), 0, 0x100u, false, false, false, 8, payload) == 1);
+    CHECK(ring.append(from_ns(200'000'000'000'000'000LL), 0, 0x100u, false, false, false, 8, payload) == 2); // 2e17 ns
+
+    // C1: Full INT64_MIN..INT64_MAX range must not divide by zero, overflow signed int64, or invert buckets.
+    {
+        CanBucketsRequest req;
+        req.from_ns = std::numeric_limits<std::int64_t>::min();
+        req.to_ns = std::numeric_limits<std::int64_t>::max();
+        req.bucket_count = 10;
+        req.exact = true;
+        const CanBucketsResult res = ring.buckets(req);
+        CHECK_EQ(res.buckets.size(), std::size_t{10});
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < res.buckets.size(); ++i)
+        {
+            CHECK(res.buckets[i].from_ns <= res.buckets[i].to_ns);
+            if (i > 0)
+            {
+                CHECK(res.buckets[i].from_ns == res.buckets[i - 1].to_ns);
+            }
+            total += res.buckets[i].count;
+        }
+        CHECK_EQ(res.buckets.front().from_ns, std::numeric_limits<std::int64_t>::min());
+        CHECK_EQ(res.buckets.back().to_ns, std::numeric_limits<std::int64_t>::max());
+        CHECK_EQ(total, std::uint64_t{2});
+        CHECK_EQ(res.buckets[5].count, std::uint64_t{2}); // 0 and 2e17 both lie in bucket 5 ([-1, ~1.84e18])
+    }
+
+    // C1: Valid documented virtual-time span 0..10^18 ns with 120 buckets must not overflow or misplace 2e17 ns.
+    {
+        CanBucketsRequest req;
+        req.from_ns = 0;
+        req.to_ns = 1'000'000'000'000'000'000LL;
+        req.bucket_count = 120;
+        req.exact = true;
+        const CanBucketsResult res = ring.buckets(req);
+        CHECK_EQ(res.buckets.size(), std::size_t{120});
+        for (std::size_t i = 0; i < res.buckets.size(); ++i)
+        {
+            CHECK(res.buckets[i].from_ns < res.buckets[i].to_ns);
+            if (i > 0)
+            {
+                CHECK(res.buckets[i].from_ns == res.buckets[i - 1].to_ns);
+            }
+        }
+        CHECK_EQ(res.buckets[0].count, std::uint64_t{1});  // at_ns = 0
+        CHECK_EQ(res.buckets[24].count, std::uint64_t{1}); // at_ns = 2e17 (exact 20% of 1e18 -> bucket 24)
+    }
+
+    // C1: Zero-span and negative-to-max spans must be UBSan-clean.
+    {
+        CanBucketsRequest req;
+        req.from_ns = std::numeric_limits<std::int64_t>::min();
+        req.to_ns = std::numeric_limits<std::int64_t>::min();
+        req.bucket_count = 4;
+        req.exact = true;
+        const CanBucketsResult res = ring.buckets(req);
+        CHECK_EQ(res.buckets.size(), std::size_t{4});
+    }
+    {
+        CanBucketsRequest req;
+        req.from_ns = -1000;
+        req.to_ns = std::numeric_limits<std::int64_t>::max();
+        req.bucket_count = 8;
+        req.exact = true;
+        const CanBucketsResult res = ring.buckets(req);
+        CHECK_EQ(res.buckets.size(), std::size_t{8});
+        CHECK_EQ(res.buckets[0].count, std::uint64_t{2});
+    }
+}
+
+TEST_CASE(can_log_uint64_max_cursors_and_total_chunks_accounting)
+{
+    CanRingOptions opts;
+    opts.max_bytes = 2048;
+    opts.chunk_target_bytes = 512;
+    CanRingLog ring({"CAN0"}, opts);
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    for (int i = 0; i < 200; ++i)
+    {
+        ring.append(from_ns(i * 1'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+    }
+    const CanSummaryResult sum = ring.summary();
+    CHECK(sum.retention.dropped_frames > 0);
+
+    // C4: UINT64_MAX cursor must not wrap around to 0 in query() or buckets().
+    {
+        CanQueryRequest q;
+        q.after_seq = std::numeric_limits<std::uint64_t>::max();
+        const CanQueryResult qr = ring.query(q);
+        CHECK(qr.items.empty());
+        CHECK(!qr.requested_evicted);
+        CHECK(!qr.has_more);
+    }
+    {
+        CanBucketsRequest bq;
+        bq.after_seq = std::numeric_limits<std::uint64_t>::max();
+        bq.bucket_count = 4;
+        bq.exact = true;
+        const CanBucketsResult br = ring.buckets(bq);
+        CHECK(br.complete);
+        CHECK_EQ(br.scanned_chunks, std::uint32_t{0});
+        for (const auto& b : br.buckets)
+        {
+            CHECK_EQ(b.count, std::uint64_t{0});
+        }
+    }
+
+    // Non-blocking alignment: scanned_chunks + skipped_chunks <= total_chunks_in_range when [from_ns, to_ns] filters.
+    {
+        CanQueryRequest q;
+        q.filter.from_ns = sum.retention.latest_at_ns;
+        q.filter.to_ns = sum.retention.latest_at_ns;
+        const CanQueryResult qr = ring.query(q);
+        CHECK(qr.scanned_chunks + qr.skipped_chunks <= qr.total_chunks_in_range);
+    }
+}
+
+TEST_CASE(can_log_cutoff_out_of_order_preserves_seq_and_file_hardening)
+{
+    const fs::path dir = unique_temp_dir("hardening");
+    const auto cleanup = [&] {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+    struct Guard
+    {
+        std::function<void()> fn;
+        ~Guard() { fn(); }
+    } guard{cleanup};
+
+    // C6: Out-of-order timestamp rejected by CanCutoff splits boundary chunk without shifting surviving seqs.
+    {
+        CanRingLog ring({"CAN0"});
+        const std::array<std::uint8_t, 8> payload{9, 8, 7, 6, 5, 4, 3, 2};
+        CHECK(ring.append(from_ns(10'000'000LL), 0, 0x101u, false, false, false, 8, payload) == 1);
+        CHECK(ring.append(from_ns(105'000'000LL), 0, 0x102u, false, false, false, 8, payload) == 2); // rejected
+        for (int i = 0; i < 12; ++i)
+        {
+            CHECK(ring.append(from_ns((20 + i * 5) * 1'000'000LL), 0, 0x103u, false, false, false, 8, payload) ==
+                  static_cast<std::uint64_t>(3 + i));
+        }
+        ring.close(CanCutoff{.max_at_ns = 100'000'000LL});
+        const CanSummaryResult sum = ring.summary();
+        CHECK_EQ(sum.retention.retained_frames, std::uint64_t{13});
+        CHECK_EQ(sum.retention.total_frames, std::uint64_t{13});
+        CHECK_EQ(sum.retention.oldest_seq, std::uint64_t{1});
+        CHECK_EQ(sum.retention.latest_seq, std::uint64_t{14});
+
+        const CanQueryResult qr = ring.query(CanQueryRequest{});
+        CHECK_EQ(qr.items.size(), std::size_t{13});
+        CHECK_EQ(qr.items[0].seq, std::uint64_t{1});
+        CHECK_EQ(qr.items[0].at_ns, 10'000'000LL);
+        for (std::size_t i = 1; i < qr.items.size(); ++i)
+        {
+            CHECK_EQ(qr.items[i].seq, static_cast<std::uint64_t>(2 + i));
+            CHECK_EQ(qr.items[i].at_ns, static_cast<std::int64_t>((20 + (i - 1) * 5) * 1'000'000LL));
+        }
+
+        const fs::path split_path = dir / "split_cutoff.canlog";
+        CHECK(ring.write_file(split_path).empty());
+        CanLogFileReader reader;
+        CHECK(reader.open(split_path).empty());
+        const CanQueryResult fqr = reader.query(CanQueryRequest{});
+        CHECK_EQ(fqr.items.size(), std::size_t{13});
+        CHECK_EQ(fqr.items[1].seq, std::uint64_t{3});
+        CHECK_EQ(fqr.items.back().seq, std::uint64_t{14});
+    }
+
+    // C3: Malformed huge network_count & malformed huge chunk payload_size must return error, never std::bad_alloc.
+    {
+        const fs::path bad_net = dir / "bad_net.canlog";
+        std::array<std::uint8_t, kCanLogFileHeaderBytes> hdr{};
+        std::memcpy(hdr.data(), kCanLogFileMagic.data(), 8);
+        hdr[8] = 1; // format_version = 1
+        hdr[10] = static_cast<std::uint8_t>(kCanLogFileHeaderBytes);
+        hdr[12] = 1; // little-endian
+        hdr[28] = 0xFF; hdr[29] = 0xFF; hdr[30] = 0xFF; hdr[31] = 0xFF; // network_count = UINT32_MAX
+        hdr[32] = static_cast<std::uint8_t>(kCanLogFileHeaderBytes);    // net_table_offset = 64
+        hdr[40] = static_cast<std::uint8_t>(kCanLogFileHeaderBytes);    // chunks_offset = 64
+        std::ofstream out(bad_net, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        out.close();
+
+        CanLogFileReader reader;
+        CHECK(!reader.open(bad_net).empty());
+    }
+
+    // C3 & C5: Corrupt payload CRC, zero-CRC bypass rejection, and unclean-close eviction accounting.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 2048;
+        opts.chunk_target_bytes = 512;
+        CanRingLog ring({"CAN0"}, opts);
+        const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+        for (int i = 0; i < 200; ++i)
+        {
+            ring.append(from_ns(i * 1'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+        }
+        ring.close();
+        const CanSummaryResult orig = ring.summary();
+        CHECK(orig.retention.dropped_frames > 0);
+        CHECK(orig.retention.oldest_seq > 1);
+
+        const fs::path evicted_path = dir / "evicted.canlog";
+        CHECK(ring.write_file(evicted_path).empty());
+        std::ifstream in(evicted_path, std::ios::binary);
+        const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+
+        // C5: Truncating the 64-byte footer must still recover dropped_frames = oldest_seq - 1 & requested_evicted = true.
+        {
+            const fs::path trunc_path = dir / "evicted_trunc.canlog";
+            std::ofstream out(trunc_path, std::ios::binary);
+            out.write(raw.data(), static_cast<std::streamsize>(raw.size() - kCanLogFileFooterBytes));
+            out.close();
+
+            CanLogFileReader reader;
+            CHECK(reader.open(trunc_path).empty());
+            const CanSummaryResult rsum = reader.summary();
+            CHECK(!rsum.retention.clean_close);
+            CHECK_EQ(rsum.retention.oldest_seq, orig.retention.oldest_seq);
+            CHECK_EQ(rsum.retention.dropped_frames, orig.retention.oldest_seq - 1);
+            CHECK_EQ(rsum.retention.total_frames, rsum.retention.retained_frames + rsum.retention.dropped_frames);
+            CanQueryRequest q;
+            q.after_seq = 1;
+            CHECK(reader.query(q).requested_evicted);
+        }
+
+        // C3: Corrupting a byte inside Chunk 0 payload must throw std::runtime_error in query() and buckets().
+        {
+            std::string corrupt = raw;
+            // Chunks start right after aligned network table; first chunk payload starts at chunks_offset + 192.
+            const std::size_t chunks_off = static_cast<unsigned char>(corrupt[40]) |
+                                           (static_cast<std::size_t>(static_cast<unsigned char>(corrupt[41])) << 8u);
+            corrupt[chunks_off + kCanLogChunkHeaderBytes + 16] ^= static_cast<char>(0xFF);
+            const fs::path corrupt_path = dir / "corrupt_crc.canlog";
+            std::ofstream out(corrupt_path, std::ios::binary);
+            out.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+            out.close();
+
+            CanLogFileReader reader;
+            CHECK(reader.open(corrupt_path).empty());
+            bool query_threw = false;
+            try
+            {
+                static_cast<void>(reader.query(CanQueryRequest{}));
+            }
+            catch (const std::runtime_error&)
+            {
+                query_threw = true;
+            }
+            CHECK(query_threw);
+
+            bool buckets_threw = false;
+            try
+            {
+                CanBucketsRequest bq;
+                bq.exact = true;
+                static_cast<void>(reader.buckets(bq));
+            }
+            catch (const std::runtime_error&)
+            {
+                buckets_threw = true;
+            }
+            CHECK(buckets_threw);
+
+            // C3: Zeroing payload_crc32 in chunk index must NOT bypass CRC verification!
+            const std::size_t foff = corrupt.size() - kCanLogFileFooterBytes;
+            const std::size_t index_off = static_cast<unsigned char>(corrupt[foff + 0]) |
+                                          (static_cast<std::size_t>(static_cast<unsigned char>(corrupt[foff + 1])) << 8u) |
+                                          (static_cast<std::size_t>(static_cast<unsigned char>(corrupt[foff + 2])) << 16u) |
+                                          (static_cast<std::size_t>(static_cast<unsigned char>(corrupt[foff + 3])) << 24u);
+            // payload_crc32 is at byte offset 28 inside the 192-byte chunk header.
+            corrupt[index_off + 28] = 0;
+            corrupt[index_off + 29] = 0;
+            corrupt[index_off + 30] = 0;
+            corrupt[index_off + 31] = 0;
+            const fs::path zero_crc_path = dir / "zero_crc.canlog";
+            std::ofstream out2(zero_crc_path, std::ios::binary);
+            out2.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+            out2.close();
+
+            CanLogFileReader reader2;
+            CHECK(reader2.open(zero_crc_path).empty());
+            bool zero_crc_threw = false;
+            try
+            {
+                static_cast<void>(reader2.query(CanQueryRequest{}));
+            }
+            catch (const std::runtime_error&)
+            {
+                zero_crc_threw = true;
+            }
+            CHECK(zero_crc_threw);
+        }
+
+        // C2: TimelineRecord::populate_can_after_close preserves exact conservation (kept + dropped == total_frames).
+        {
+            TimelineLimits lim;
+            lim.can_frames_per_network = 10000;
+            lim.can_frames_total = 20000;
+            TimelineRecord tl(std::span<const RecordedVariable>{}, lim);
+            tl.enable_can();
+            tl.close(from_ns(250'000'000LL));
+            tl.populate_can_after_close([&](TimelineRecord& r) { ring.populate_timeline_preview(r); });
+            CHECK_EQ(tl.can_frames().size(), static_cast<std::size_t>(orig.retention.retained_frames));
+            CHECK_EQ(tl.dropped_can(), orig.retention.dropped_frames);
+            CHECK_EQ(tl.can_frames().size() + tl.dropped_can(), orig.retention.total_frames);
+        }
+    }
+}

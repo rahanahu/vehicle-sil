@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -288,6 +289,9 @@ public:
     /// The run is over: nothing after `to` is kept, and the limits are applied for good.
     /// `std::nullopt` closes the record with no recorded horizon (e.g. a manual run with zero samples).
     void close(std::optional<SimTime> to);
+    /// Populates (or replaces) the CAN preview section on an already-closed record from a single
+    /// authoritative snapshot (used by RunScenario so CanRingLog is read once at close).
+    void populate_can_after_close(const std::function<void(TimelineRecord&)>& fill);
 
     // --- the reader's side ---
     [[nodiscard]] const TimelineLimits& limits() const noexcept { return limits_; }
@@ -377,6 +381,7 @@ private:
     NetworkCanFrames& network_can_for(std::string_view network);
     static void drop_oldest_can(NetworkCanFrames& nc, std::size_t keep);
     void enforce_can(bool final);
+    void finalize_can_section(std::optional<SimTime> to);
 
     TimelineLimits limits_;
     std::vector<RecordedVariable> extra_variables_{};

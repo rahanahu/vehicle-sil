@@ -1217,6 +1217,25 @@ std::string format_timeline_json(const TimelineInput& input)
     }
     w.end_array();
     write_limits(w, input, include_events, include_can);
+    if (include_can && input.can_log != nullptr)
+    {
+        const scenario::CanSummaryResult summary = input.can_log->summary();
+        const scenario::CanRetention& r = summary.retention;
+        w.begin_object("can_log");
+        w.integer("format", static_cast<std::int64_t>(scenario::kCanLogFormatVersion));
+        w.unsigned_integer("max_bytes", r.max_bytes);
+        w.unsigned_integer("total_frames", r.total_frames);
+        w.unsigned_integer("retained_frames", r.retained_frames);
+        w.unsigned_integer("dropped_frames", r.dropped_frames);
+        w.unsigned_integer("untimed_dropped", r.untimed_dropped);
+        w.unsigned_integer("oldest_seq", r.oldest_seq);
+        w.unsigned_integer("latest_seq", r.latest_seq);
+        w.real("oldest_ms", r.oldest_at_ns ? std::optional<double>(static_cast<double>(*r.oldest_at_ns) / kNanosPerMilli)
+                                           : std::nullopt);
+        w.real("latest_ms", r.latest_at_ns ? std::optional<double>(static_cast<double>(*r.latest_at_ns) / kNanosPerMilli)
+                                           : std::nullopt);
+        w.end_object();
+    }
     w.end_object();
     return w.take() + "\n";
 }

@@ -9,6 +9,7 @@
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/run_outcome.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 
@@ -40,6 +41,8 @@ struct TimelineInput
     const scenario::ScenarioCatalog* catalog = nullptr;
     /// Null if the scenario never began: no series.
     const scenario::TimelineRecord* record = nullptr;
+    /// Optional binary CAN ring buffer summary written as additive top-level "can_log" metadata.
+    const scenario::CanRingLog* can_log = nullptr;
     /// Extra variables requested via RunIntent::record (used when `record` is null, e.g. not_run).
     std::vector<scenario::RecordedVariable> recorded_variables{};
     /// Opt-in virtual-timestamped ECU events requested via RunIntent::record_events.

@@ -97,7 +97,7 @@ void RunRecorder::begin(control_silkit::HubTransport& transport)
     {
         samples_.events_begins();
     }
-    if (ctx_.plan.record_can)
+    if (ctx_.plan.record_can && !can_recorder_.ring_log())
     {
         can_recorder_.timeline_begins();
     }
@@ -200,7 +200,7 @@ void RunRecorder::drain()
     {
         consume_events(samples_.take_events());
     }
-    if (record_->can_enabled())
+    if (record_->can_enabled() && !can_recorder_.ring_log())
     {
         consume_can(can_recorder_.take_timeline());
     }
@@ -215,19 +215,42 @@ void RunRecorder::finish(SimulationController& controller, const WatchResult& wa
     auto remaining = samples_.take_recorded_and_end();
     auto remaining_events =
         ctx_.plan.record_events ? samples_.take_events_and_end() : std::vector<RunSamples::EventBatch>{};
-    auto remaining_can = ctx_.plan.record_can ? can_recorder_.take_timeline_and_end() : RunCanRecorder::Taken{};
+    const std::shared_ptr<scenario::CanRingLog> ring = can_recorder_.ring_log();
+    auto remaining_can =
+        (ctx_.plan.record_can && !ring) ? can_recorder_.take_timeline_and_end() : RunCanRecorder::Taken{};
     if (!record_)
     {
         return;
     }
     consume(std::move(remaining));
     consume_events(std::move(remaining_events));
-    consume_can(std::move(remaining_can));
+    if (ring && record_->can_enabled())
+    {
+        const scenario::CanSummaryResult sum = ring->summary();
+        if (sum.retention.latest_at_ns)
+        {
+            const SimTime latest = SimTime{SimDuration{*sum.retention.latest_at_ns}};
+            last_seen_ = last_seen_ ? std::max(*last_seen_, latest) : latest;
+        }
+    }
+    else
+    {
+        consume_can(std::move(remaining_can));
+    }
     std::optional<SimTime> to = last_seen_;
     if (watched.end == WatchEnd::Ended && watched.state == orch::ParticipantState::Shutdown &&
         ctx_.plan.stop_at_ms && controller.wall_time_to_stop_at().has_value())
     {
         to = SimTime{} + std::chrono::milliseconds(*ctx_.plan.stop_at_ms);
+    }
+    if (ring && record_->can_enabled())
+    {
+        std::optional<scenario::CanCutoff> cutoff;
+        if (to)
+        {
+            cutoff = scenario::CanCutoff{.max_at_ns = to_ns(*to)};
+        }
+        ring->populate_timeline_preview(*record_, cutoff);
     }
     record_->close(to);
     outcome.scenario.timeline_record = record_;

@@ -33,9 +33,9 @@ describe('shared repository constants', () => {
         writes_per_request: 64,
         write_at_ms_max: maxMillis,
         can: {
-          max_frames: 20_000,
-          max_frames_per_network: 10_000,
-          max_bytes: 8 * 1024 * 1024,
+          max_frames: 4_000,
+          max_frames_per_network: 4_000,
+          max_bytes: 2 * 1024 * 1024,
           ws_batch_frames: 512,
           ws_period_ms_min: 50,
           ws_period_ms_default: 100,

@@ -56,6 +56,7 @@ _PER_RUN_FLAG_TO_KWARG: Dict[str, str] = {
     "--record-after-fail-ms": "record_after_fail_ms=...",
     "--record-events": "record_events=True",
     "--record-can": "record_can=True",
+    "--can-max-bytes": "can_max_bytes=...",
     "--request": "request=...",
     "--timeline": "timeline=...",
 }
@@ -138,6 +139,7 @@ class Launch:
         record_after_fail_ms: Optional[int] = None,
         record_events: Optional[bool] = None,
         record_can: Optional[bool] = None,
+        can_max_bytes: Optional[int] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
         arguments: Sequence[str] = (),
         cwd: Optional[Union[str, os.PathLike]] = None,
@@ -163,6 +165,7 @@ class Launch:
             record_after_fail_ms=record_after_fail_ms,
             record_events=record_events,
             record_can=record_can,
+            can_max_bytes=can_max_bytes,
             connect=connect,
             time_policy=time_policy,
             speed=speed,

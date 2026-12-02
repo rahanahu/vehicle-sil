@@ -51,6 +51,8 @@ _MAX_BAD_LINES = 64
 _MAX_FINDING_DETAIL_CHARS = 500
 _MAX_STDERR_CHARS = 64 * 1024
 _STATUS_ENVELOPE_KEYS = frozenset(("event", "seq", "t_ms", "id"))
+_CAN_MAX_BYTES_MIN = 65_536
+_CAN_MAX_BYTES_MAX = 4_294_967_296
 
 
 class LaunchError(Exception):
@@ -105,6 +107,7 @@ def _build_run_intent(
     record_after_fail_ms: Optional[int] = None,
     record_events: Optional[bool] = None,
     record_can: Optional[bool] = None,
+    can_max_bytes: Optional[int] = None,
     connect: Optional[Mapping[str, str]] = None,
     time_policy: Optional[str] = None,
     speed: Optional[Union[float, int, str]] = None,
@@ -143,6 +146,7 @@ def _build_run_intent(
                 record_after_fail_ms,
                 record_events,
                 record_can,
+                can_max_bytes,
             )
         )
         or bool(disable_list or enable_list or manual_list or record_list)
@@ -188,6 +192,14 @@ def _build_run_intent(
         if not isinstance(record_can, bool):
             raise TypeError("record_can must be a bool")
         intent_dict["record_can"] = record_can
+    if can_max_bytes is not None:
+        if isinstance(can_max_bytes, bool) or not isinstance(can_max_bytes, int):
+            raise TypeError("can_max_bytes must be an int")
+        if can_max_bytes < _CAN_MAX_BYTES_MIN or can_max_bytes > _CAN_MAX_BYTES_MAX:
+            raise ValueError(
+                f"can_max_bytes must be between {_CAN_MAX_BYTES_MIN} and {_CAN_MAX_BYTES_MAX}, got {can_max_bytes}"
+            )
+        intent_dict["can_max_bytes"] = can_max_bytes
     if connect is not None:
         if not isinstance(connect, Mapping):
             raise TypeError("connect must be a mapping")
@@ -1187,6 +1199,7 @@ class Serve:
         record_after_fail_ms: Optional[int] = None,
         record_events: Optional[bool] = None,
         record_can: Optional[bool] = None,
+        can_max_bytes: Optional[int] = None,
         connect: Optional[Mapping[str, str]] = None,
         time_policy: Optional[str] = None,
         speed: Optional[Union[float, int, str]] = None,
@@ -1217,6 +1230,7 @@ class Serve:
             record_after_fail_ms=record_after_fail_ms,
             record_events=record_events,
             record_can=record_can,
+            can_max_bytes=can_max_bytes,
             connect=connect,
             time_policy=time_policy,
             speed=speed,

@@ -21,7 +21,8 @@ from pydantic import ValidationError
 from . import client_files, timelines
 from .can_trace import CAN_LIMITS, CanLimits
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
-from .contracts import (AppResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
+from .contracts import (AppResponse, CanBucketsResponse, CanFramesQueryResponse, CanRunSummaryResponse,
+                        CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
                         DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
                         PrepareResponse, REQUEST_FIELDS, RecordingResponse, RunRequest, RunResponse,
@@ -90,6 +91,7 @@ class RouteSpec:
     request_model: Any = None
     response_model: Any = None
     query_params: tuple[str, ...] = ()
+    optional_query_params: tuple[str, ...] = ()
     path_params: tuple[str, ...] = ()
     max_body: int = MAX_BODY
     request_body_required: bool = True
@@ -202,6 +204,29 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               description=(
                   "Streams the recorded scenario timeline JSON file for a completed scenario run (`schema/timeline.schema.json`)."
               )),
+    RouteSpec("GET", "/api/runs/{run_id}/can/summary", "get_run_can_summary", "getRunCanSummary",
+              "Get CAN recording retention summary and per-network drop counts for a run",
+              tags=("artifacts",), path_params=("run_id",), response_model=CanRunSummaryResponse,
+              error_statuses=(400, 401, 403, 404, 500)),
+    RouteSpec("GET", "/api/runs/{run_id}/can/frames", "get_run_can_frames", "queryRunCanFrames",
+              "Query filtered, cursor-paged CAN frames for a live or completed run",
+              tags=("artifacts",), path_params=("run_id",),
+              optional_query_params=(
+                  "network", "can_id", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
+                  "from_ns", "from_ms", "to_ns", "to_ms", "direction", "after_seq", "before_seq",
+                  "limit", "scan_limit_chunks",
+              ),
+              response_model=CanFramesQueryResponse,
+              error_statuses=(400, 401, 403, 404, 500)),
+    RouteSpec("GET", "/api/runs/{run_id}/can/buckets", "get_run_can_buckets", "getRunCanBuckets",
+              "Aggregate CAN frame counts into time buckets for a live or completed run",
+              tags=("artifacts",), path_params=("run_id",),
+              optional_query_params=(
+                  "network", "can_id", "extended", "rtr", "fd", "pgn", "sa", "da", "da_kind",
+                  "from_ns", "from_ms", "to_ns", "to_ms", "bucket_count", "scan_limit_chunks", "after_seq",
+              ),
+              response_model=CanBucketsResponse,
+              error_statuses=(400, 401, 403, 404, 500)),
 )
 _ROUTE_MAX_BODY: dict[str, int] = {spec.handler: spec.max_body for spec in API_ROUTES}
 
@@ -509,6 +534,15 @@ class GuiServer:
         path, name = await self.runs.get_timeline_file(request.match_info["run_id"])
         return web.FileResponse(path, headers={"Content-Type": "application/json",
                                                "Content-Disposition": f'inline; filename="{name}"'})
+
+    async def get_run_can_summary(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.runs.get_can_summary(request.match_info["run_id"]))
+
+    async def get_run_can_frames(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.runs.query_can_frames(request.match_info["run_id"], request.query))
+
+    async def get_run_can_buckets(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.runs.get_can_buckets(request.match_info["run_id"], request.query))
 
     async def api_not_found(self, request: web.Request) -> web.Response:
         return error(404, "not-found", f"{request.method} {request.path}: no such API")

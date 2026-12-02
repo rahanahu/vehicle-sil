@@ -21,7 +21,14 @@ export type {
 } from './server-common';
 
 export {
+  buildCanBucketsQueryPath,
+  buildCanFramesQueryPath,
+  buildCanSummaryPath,
   readAppInfo,
+  readCanBuckets,
+  readCanFramesQuery,
+  readCanRetention,
+  readCanRunSummary,
   readCheckResponse,
   readConfigList,
   readConfigText,
@@ -35,6 +42,19 @@ export {
 } from './server-http';
 export type {
   AppInfo,
+  CanBucketItem,
+  CanBucketsQueryParams,
+  CanBucketsResponse,
+  CanFilterParams,
+  CanFramesQueryParams,
+  CanFramesQueryResponse,
+  CanNetworkSummary,
+  CanQueryFrameItem,
+  CanQueryJ1939,
+  CanRequestOptions,
+  CanRetention,
+  CanRunSummaryResponse,
+  CanScanDirection,
   CanServerLimits,
   CheckRequest,
   CheckTextRequest,

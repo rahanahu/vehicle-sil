@@ -525,19 +525,7 @@ void TimelineRecord::close(std::optional<SimTime> to)
                   [](const EventDrop& a, const EventDrop& b) { return a.participant < b.participant; });
         participant_events_.clear();
         events_total_ = 0;
-        can_frames_.clear();
-        can_dropped_.clear();
-        for (const NetworkCanFrames& nc : network_can_)
-        {
-            if (nc.untimed_dropped > 0)
-            {
-                can_dropped_.push_back(CanDrop{nc.network, 0, std::nullopt, std::nullopt, nc.untimed_dropped});
-            }
-        }
-        std::sort(can_dropped_.begin(), can_dropped_.end(),
-                  [](const CanDrop& a, const CanDrop& b) { return a.network < b.network; });
-        network_can_.clear();
-        can_total_ = 0;
+        finalize_can_section(std::nullopt);
         return;
     }
     const SimTime limit = *to;
@@ -644,73 +632,117 @@ void TimelineRecord::close(std::optional<SimTime> to)
                   [](const EventDrop& a, const EventDrop& b) { return a.participant < b.participant; });
         participant_events_.clear();
     }
-    if (can_enabled_)
+    finalize_can_section(to);
+}
+
+void TimelineRecord::populate_can_after_close(const std::function<void(TimelineRecord&)>& fill)
+{
+    if (!can_enabled_ || !closed_)
     {
-        can_total_ = 0;
-        for (NetworkCanFrames& nc : network_can_)
-        {
-            std::stable_sort(nc.frames.begin(), nc.frames.end(), [](const StoredCanFrame& a, const StoredCanFrame& b) {
-                return a.at != b.at ? a.at < b.at : a.seq < b.seq;
-            });
-            while (!nc.frames.empty() && nc.frames.back().at > limit)
-            {
-                nc.frames.pop_back();
-            }
-            if (nc.dropped > 0)
-            {
-                if (nc.frames.empty())
-                {
-                    nc.dropped_before.reset();
-                }
-                else
-                {
-                    nc.dropped_before = nc.frames.front().at;
-                }
-            }
-            can_total_ += nc.frames.size();
-        }
-        enforce_can(true);
+        return;
+    }
+    closed_ = false;
+    can_frames_.clear();
+    can_dropped_.clear();
+    network_can_.clear();
+    can_total_ = 0;
+    next_can_seq_ = 0;
+    if (fill)
+    {
+        fill(*this);
+    }
+    finalize_can_section(recorded_to_);
+    closed_ = true;
+}
+
+void TimelineRecord::finalize_can_section(std::optional<SimTime> to)
+{
+    if (!to)
+    {
         can_frames_.clear();
-        can_frames_.reserve(can_total_);
         can_dropped_.clear();
         for (const NetworkCanFrames& nc : network_can_)
         {
-            for (const StoredCanFrame& f : nc.frames)
+            if (nc.untimed_dropped > 0)
             {
-                CanFrame out{};
-                out.at = f.at;
-                out.network = nc.network;
-                out.id = f.id;
-                out.extended = f.extended;
-                out.rtr = f.rtr;
-                out.fd = f.fd;
-                out.dlc = f.dlc;
-                out.data_len = f.data_len;
-                out.data = f.data;
-                out.seq = f.seq;
-                can_frames_.push_back(std::move(out));
-            }
-            if (nc.dropped > 0 || nc.untimed_dropped > 0)
-            {
-                can_dropped_.push_back(
-                    CanDrop{nc.network, nc.dropped, nc.dropped_from, nc.dropped_before, nc.untimed_dropped});
+                can_dropped_.push_back(CanDrop{nc.network, 0, std::nullopt, std::nullopt, nc.untimed_dropped});
             }
         }
-        std::stable_sort(can_frames_.begin(), can_frames_.end(), [](const CanFrame& a, const CanFrame& b) {
-            if (a.at != b.at)
-            {
-                return a.at < b.at;
-            }
-            if (a.network != b.network)
-            {
-                return a.network < b.network;
-            }
-            return a.seq < b.seq;
-        });
         std::sort(can_dropped_.begin(), can_dropped_.end(),
                   [](const CanDrop& a, const CanDrop& b) { return a.network < b.network; });
         network_can_.clear();
+        can_total_ = 0;
+        return;
     }
+    if (!can_enabled_)
+    {
+        return;
+    }
+    const SimTime limit = *to;
+    can_total_ = 0;
+    for (NetworkCanFrames& nc : network_can_)
+    {
+        std::stable_sort(nc.frames.begin(), nc.frames.end(), [](const StoredCanFrame& a, const StoredCanFrame& b) {
+            return a.at != b.at ? a.at < b.at : a.seq < b.seq;
+        });
+        while (!nc.frames.empty() && nc.frames.back().at > limit)
+        {
+            nc.frames.pop_back();
+        }
+        if (nc.dropped > 0)
+        {
+            if (nc.frames.empty())
+            {
+                nc.dropped_before.reset();
+            }
+            else
+            {
+                nc.dropped_before = nc.frames.front().at;
+            }
+        }
+        can_total_ += nc.frames.size();
+    }
+    enforce_can(true);
+    can_frames_.clear();
+    can_frames_.reserve(can_total_);
+    can_dropped_.clear();
+    for (const NetworkCanFrames& nc : network_can_)
+    {
+        for (const StoredCanFrame& f : nc.frames)
+        {
+            CanFrame out{};
+            out.at = f.at;
+            out.network = nc.network;
+            out.id = f.id;
+            out.extended = f.extended;
+            out.rtr = f.rtr;
+            out.fd = f.fd;
+            out.dlc = f.dlc;
+            out.data_len = f.data_len;
+            out.data = f.data;
+            out.seq = f.seq;
+            can_frames_.push_back(std::move(out));
+        }
+        if (nc.dropped > 0 || nc.untimed_dropped > 0)
+        {
+            can_dropped_.push_back(
+                CanDrop{nc.network, nc.dropped, nc.dropped_from, nc.dropped_before, nc.untimed_dropped});
+        }
+    }
+    std::stable_sort(can_frames_.begin(), can_frames_.end(), [](const CanFrame& a, const CanFrame& b) {
+        if (a.at != b.at)
+        {
+            return a.at < b.at;
+        }
+        if (a.network != b.network)
+        {
+            return a.network < b.network;
+        }
+        return a.seq < b.seq;
+    });
+    std::sort(can_dropped_.begin(), can_dropped_.end(),
+              [](const CanDrop& a, const CanDrop& b) { return a.network < b.network; });
+    network_can_.clear();
 }
 
 void TimelineRecord::drop_oldest(Series& series, std::size_t keep)

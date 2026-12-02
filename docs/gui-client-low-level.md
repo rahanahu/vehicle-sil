@@ -42,7 +42,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `createClient(options)` |
 | Type | `ClientOptions` (`baseUrl`, `token`, `origin`, `http`, `socket`, `answerTimeoutMs`, `batchMs`, `watchPeriodMs`, `onError`) |
-| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`) |
+| Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`, `getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`) |
 | Constant | `DEFAULT_LIMITS` |
 
 ### Front door
@@ -115,15 +115,16 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 | Class | `WriteError` |
 | Constant | `WATCH_PERIOD_MS` (`100`), `WATCH_PERIODS_MS`, `WRITE_TIMEOUT_MS` (`10_000`), `HISTORY_MAX`, `HISTORY_TOTAL_MAX`, `OPERATIONS_KEPT` |
 
-### Live CAN trace (`client.can`)
+### Live CAN trace (`client.can`) and server-backed CAN queries (`createCanQueryController`)
 
 | Kind | Name |
 | --- | --- |
-| Type | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
-| Function | `decodeJ1939Id`, `formatCanDataHex`, `formatCanIdHex`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
-| Constant | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_CLIENT_CAN_FRAMES` (`10_000`) |
+| Type | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanRawFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
+| Type (query controller) | `CanQueryController`, `CanQueryClient`, `CanQueryControllerOptions`, `CanQueryState`, `CanQueryProgress`, `CanQueryMode`, `CanQueryFetchOptions`, `CanBucketsLoadOptions` |
+| Function | `createCanQueryController`, `createLazyCanFrame`, `decodeCanRawFrameJ1939`, `formatCanRawFrameData`, `formatCanRawFrameId`, `isCanFrameExtended`, `isCanFrameFd`, `isCanFrameRtr`, `decodeJ1939Id`, `decodeJ1939Cached`, `formatCanDataHex`, `formatCanIdHex`, `formatCanIdHexCached`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
+| Constant | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_WINDOW_ROWS` (`4_000`), `MAX_CLIENT_CAN_FRAMES` (`4_000`), `J1939_DECODE_CACHE_CAPACITY` (`2_048`), `CAN_FLAG_EXTENDED`, `CAN_FLAG_RTR`, `CAN_FLAG_FD`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT` |
 
-`client.can` (also backing the sample `/can` live CAN monitor screen) subscribes lazily via `watch_can` / `unwatch_can` only while `watch()` is active, maintains a bounded client-side ring buffer per run, and automatically re-watches across reconnects and run switches.
+`client.can` (backing the `/can` live CAN monitor screen together with `createCanQueryController`) subscribes lazily via `watch_can` / `unwatch_can` only while `watch()` is active, maintains a 4,000-row sliding window of compact lazy-formatted records per run, and automatically re-watches across reconnects and run switches. `createCanQueryController` pairs that live tail with cancellable REST paging (`getCanSummary`, `queryCanFrames`, `getCanBuckets` against `GET /api/runs/{run_id}/can/{summary,frames,buckets}`), sparse-scan continuation (`scan_limited`), and density buckets across live and completed runs.
 
 ### Binding variables to widgets (`bind`)
 
@@ -171,8 +172,8 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 | --- | --- |
 | Types of the `gui/protocol` shapes | `SessionSummary`, `ServerMessage`, `LauncherEvent`, `CheckResult`, `RunResult`, `RunCheck` (`check` of a run result: a check result without `participants` and `networks`), `AppInfo` and others |
 | Constants and functions | `PROTOCOL_VERSION`, `PHASES`, `severityRank` |
-| Parsers | `readServerMessage`, `readAppInfo`, `readCanDropCounts`, `readCanSummary`, `readConfigList`, `readConfigText`, `readSavedConfig`, `readCheckResponse`, `readConnections`, `readDashboardResponse`, `readPrepareResponse`, `readRecording`, `readRunResponse`, `readRuntimeStatus`, `readScenarioList`, `readSessionAllowed`, `readSessionResponse`, `readSessionRuntime`, `readTimeResponse`, `readVariablesSummary`, `readWriteResponse` |
-| Shapes of the variable and CAN APIs | `VariablesSummary`, `VariableSummary`, `ValuesMessage`, `OperationReport`, `VariableAvailability`, `WatchMessage`, `WriteAnswer`, `CanServerLimits`, `CanStatusMessage`, `CanFramesMessage`, `CanFrameTuple`, `WatchCanMessage` |
+| Parsers & path builders | `buildCanSummaryPath`, `buildCanFramesQueryPath`, `buildCanBucketsQueryPath`, `readServerMessage`, `readAppInfo`, `readCanBuckets`, `readCanDropCounts`, `readCanFramesQuery`, `readCanRetention`, `readCanRunSummary`, `readCanSummary`, `readConfigList`, `readConfigText`, `readSavedConfig`, `readCheckResponse`, `readConnections`, `readDashboardResponse`, `readPrepareResponse`, `readRecording`, `readRunResponse`, `readRuntimeStatus`, `readScenarioList`, `readSessionAllowed`, `readSessionResponse`, `readSessionRuntime`, `readTimeResponse`, `readVariablesSummary`, `readWriteResponse` |
+| Shapes of the variable and CAN APIs | `VariablesSummary`, `VariableSummary`, `ValuesMessage`, `OperationReport`, `VariableAvailability`, `WatchMessage`, `WriteAnswer`, `CanServerLimits`, `CanStatusMessage`, `CanFramesMessage`, `CanFrameTuple`, `WatchCanMessage`, `CanRetention`, `CanNetworkSummary`, `CanRunSummaryResponse`, `CanQueryFrameItem`, `CanQueryJ1939`, `CanFramesQueryResponse`, `CanBucketItem`, `CanBucketsResponse`, `CanFilterParams`, `CanFramesQueryParams`, `CanBucketsQueryParams`, `CanRequestOptions`, `CanScanDirection` |
 | Dashboard files (`dashboard(file)`) | `DashboardResponse`, `DashboardFile`, `DashboardFileSection`, `DashboardFileItem`, `DashboardFileError`, `DashboardPanelModule`, `DashboardVariable` |
 | Scenarios (`--scenario`, `scenarios(file)`, `recording()`) | `ScenarioStep`, `ScenarioStepStatus`, `ScenarioStatus`, `ScenarioCallFrame`, `ScenarioParamType`, `CheckScenario`, `CheckScenarioCaseDetail`, `CheckScenarioParam`, `CheckScenarioParamMeta`, `ScenarioResult`, `SummaryScenario` (includes optional `handed_over`, `case`, `params`), `ScenarioList`, `ScenarioFile`, `Recording` (includes `end_ms: number \| null`) |
 | Request shapes | `AfterScenario`, `CheckRequest`, `CheckTextRequest`, `DescribeRequest`, `PrepareRequest`, `SaveConfigRequest`, `RunRequest`, `SessionIntent`, `ConnectionsRequest`, `Speed`, `StopRequest`, `StopSessionRequestBody`, `TimeCommand` |

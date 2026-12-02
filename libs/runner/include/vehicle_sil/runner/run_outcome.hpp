@@ -11,6 +11,7 @@
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
 #include "vehicle_sil/config/time_plan.hpp"
+#include "vehicle_sil/scenario/can_log.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 #include "vehicle_sil/runner/traffic.hpp"
 #include "vehicle_sil/process/process.hpp"
@@ -398,6 +399,8 @@ struct OutcomeScenario
     std::string timeline{};
     /// What the scenario's engine noted for the timeline; null if the scenario did not begin.
     std::shared_ptr<const scenario::TimelineRecord> timeline_record{};
+    /// Binary chunked CAN ring buffer of this run (--record-can); null when record_can is false.
+    std::shared_ptr<const scenario::CanRingLog> can_log{};
     /// The timeline file could be opened, but not written when the run was over: why (finding
     /// "timeline-write"; the scenario's result stands). (A record that dropped points at its
     /// limits is the note "timeline-limit".)

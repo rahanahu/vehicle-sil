@@ -395,7 +395,8 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `record` | シナリオの判定に影響せず `--timeline` にサンプリング記録する `"<participant>.<variable>"` の一覧 | `--record` |
 | `record_after_fail_ms` | 通常の判定失敗または待ち時間切れの後に、受動的なサンプル記録を `--timeline` へ続ける仮想時間（1 から 600000 ms の整数）。`scenario` が必須です。 | `--record-after-fail-ms` |
 | `record_events` | `true` か `false`。仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`）を上限付きで `--timeline`（`events[]`）へ記録します。生の `stdout`/`stderr` パイプは実時間のみで含みません。 | `--record-events[=true\|false]` |
-| `record_can` | `true` か `false`。受動的な受信専用の SIL Kit CAN オブザーバーで、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]`）へ記録します。根拠のある仮想時刻は時刻同期 participant に適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、SIL Kit がコントローラーの現在ステップ時刻を付与します。 | `--record-can[=true\|false]` |
+| `record_can` | `true` か `false`。受動的な受信専用の SIL Kit CAN オブザーバーで、仮想時刻付き CAN フレームを上限付きで `--timeline`（`can_frames[]` と併設の `.canlog` バイナリリングログ）およびライブ Control Server / イベントストリームへ記録します。根拠のある仮想時刻は時刻同期 participant に適用され、`timestamp < 0` で届くフレーム（例: コントローラーの初回ステップ前）は仮想時刻を捏造せず破棄して件数を記録します。仮想時刻が動き始めた後（`t >= 0`）に非同期送信元や外部ブリッジが送るフレームには、SIL Kit がコントローラーの現在ステップ時刻を付与します。 | `--record-can[=true\|false]` |
+| `can_max_bytes` | C++ バイナリ CAN リングバッファおよび併設 `.canlog` ファイルのバイト予算（`65536..4294967296`、既定 `67108864` = 64 MiB）。`record_can: true` が必須です（`test` では拒否されます）。 | `--can-max-bytes` |
 | `faults` | CAN の選択的な通信障害ルールの配列（`network`、`participant`、任意の `controller`、`direction`: `"tx"`/`"rx"`/`"both"`、`from_ms`、`until_ms`）。Run 実行時に `simulation.yaml` およびシナリオファイルの `faults` と統合されます。 | 要求 JSON / `serve` `intent` 専用（CLI 引数なし） |
 
 ### 引数と要求ファイルを一緒に使う
@@ -404,7 +405,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 | キー | 同じものを引数でも指定したとき |
 |---|---|
-| `variant`、`scenario`、`case`、`speed`、`time_policy`、`stop_at_ms`、`after_scenario`、`record_after_fail_ms` | 引数が、ファイルの値を置き換えます（例: `--after-scenario stop` は `"after_scenario": "pause"` を上書きし、`--time-policy realtime` は `"time_policy": "free"` を上書きします）。 |
+| `variant`、`scenario`、`case`、`speed`、`time_policy`、`stop_at_ms`、`after_scenario`、`record_after_fail_ms`、`can_max_bytes` | 引数が、ファイルの値を置き換えます（例: `--after-scenario stop` は `"after_scenario": "pause"` を上書きし、`--time-policy realtime` は `"time_policy": "free"` を上書きします）。 |
 | `start_paused`、`strict`、`record_events`、`record_can`、`allow_scenarios` | 双方向に上書きします。`--<flag>` または `--<flag>=true` で有効に、`--<flag>=false` で要求ファイルが `true` でも無効にできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`、`--allow-scenarios=false`）。 |
 | `connect` | ネットワークごとです。`--connect <network>=<target>` はそのネットワークのファイルの先を置き換え、`--connect <network>=none` はこの実行だけ外します。ファイルのほかのネットワークは残ります。 |
 | `params` | 名前ごとです。`--param <name>=<value>` は、そのパラメーターのファイルの値を置き換えます。ほかは残り、照合の JSON の `from` は `request_file` です。 |
@@ -421,7 +422,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | つなぐネットワークが設定ファイルにない | 誤り `connect-network` | 注記 `connect-network-unused` を出して、そのネットワークを外します（1 つのファイルを複数の設定ファイルで使うため） |
 | シナリオにないパラメーター | 使い方の誤り | ファイルが自分でシナリオを書いているときは使い方の誤り（`params idle_rmp in bench.json: …`）。そうでないとき（シナリオは `--scenario` からで、ファイルのシナリオを置き換えます）は無視して、注意 `request-params-unused` を出します（1 つのファイルを複数のシナリオで使うため） |
 | シナリオなしのパラメーター | 使い方の誤り | 無視して、注意 `request-params-unused` を出します（1 つのファイルを、シナリオのある実行とない実行で使うため） |
-| `--timeline` なしの `run` での記録オプション（`record`、`record_after_fail_ms`、`record_events`、`record_can`） | 使い方の誤り（終了コード 4。`--record-events=false` / `--record-can=false` は該当しません） | 許可され、注記 `request-record-unused` を出します（`--strict` で失敗にせず、`check` では出力されません） |
+| `--timeline` なしの `run` での記録オプション（`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`） | 使い方の誤り（終了コード 4。`--record-can` / `--can-max-bytes` は `--control` 指定時は `--timeline` なしでも許可され、`--record-events=false` / `--record-can=false` は該当しません） | 許可され、注記 `request-record-unused` を出します（`--control` 指定時の `record_can` / `can_max_bytes` では省略。`--strict` で失敗にせず、`check` では出力されません） |
 
 `disable`、`enable`、`manual` の participant が設定ファイルにないときは、引数のときと同じく、ファイルから来ても使い方の誤りです。文はキーとファイル名を書きます（`manual Engine in bench.json: …`）。
 
@@ -1363,7 +1364,7 @@ vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # 1 つ�
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。ケースなしシナリオをスキップし、どのシナリオにも `<名前>` がなければ引数のエラー）。 |
 | `--param <名前>=<値>` | そのパラメーターを宣言しているか使っているシナリオにだけ適用します（`--request` の `params` を名前単位で上書きします）。 |
 | `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`allow_scenarios: false`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、`allow_scenarios: true`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
-| `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--after-scenario`、`--allow-scenarios` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
+| `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--can-max-bytes`、`--after-scenario`、`--allow-scenarios` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
 | `--scenario`、`--scenarios` | 引数のエラーです（シナリオは `<config>` の後ろに位置引数で渡します）。 |
 
 CLI の `--param` の名前がどのシナリオにもなければ、引数のエラーです（何も実行しません）。打ち間違いを黙って無視しないためです。`--request` 由来の未使用パラメーターは失敗させず注記 `request-params-unused` を出力します。
@@ -1512,7 +1513,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 ```
 
 - `serve` は常に標準出力に NDJSON イベントを書き、標準入力からコマンドを読みます（[simulation-events.md](simulation-events.md#常駐ランチャーserve) の「常駐ランチャー（`serve`）」）。`--events`、`--stdin-commands`、`--file-only` の指定は使い方の誤りです。
-- 実行ごとのオプション（`--scenario`、`--case`、`--variant`、`--param`、`--after-scenario`、`--allow-scenarios`、`--speed`、`--strict`、`--start-paused`、`--stop-at-ms`、`--disable`、`--enable`、`--manual`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--connect`、`--time-policy`、`--request`、`--timeline`）はコマンドラインで受け付けません。各 `{"command":"run"}` コマンドの `"request"` ファイルまたはインライン `"intent"` オブジェクト（および `"timeline"` パス）で指定します。`"allow_scenarios": true` で始めた実行は、実行中に `{"command":"run_scenario",...}` も受け付けます。
+- 実行ごとのオプション（`--scenario`、`--case`、`--variant`、`--param`、`--after-scenario`、`--allow-scenarios`、`--speed`、`--strict`、`--start-paused`、`--stop-at-ms`、`--disable`、`--enable`、`--manual`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--can-max-bytes`、`--connect`、`--time-policy`、`--request`、`--timeline`）はコマンドラインで受け付けません。各 `{"command":"run"}` コマンドの `"request"` ファイルまたはインライン `"intent"` オブジェクト（および `"timeline"` パス）で指定します。`"allow_scenarios": true` で始めた実行は、実行中に `{"command":"run_scenario",...}` も受け付けます。
 - `{"command":"prepare"}` は束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"`、`"disable"`、`"enable"`、`"manual"` 配列を指定可能）`prepare` を返し、`{"command":"status"}` は `status` を返します。
 - `--log-dir <dir>` を指定すると、実行ごとの participant ログを `<dir>/<Run ID>/` に書きます。
 - `--control-credentials <file>` は実行ごとに読み直すため、呼び出し側は実行ごとにトークンを差し替えられます。

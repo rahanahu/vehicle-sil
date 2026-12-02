@@ -257,6 +257,35 @@ TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)
             parse_args(Subcommand::Run, {"--record", "Engine.rpm", "--record-events", "--record-can", "sim.yaml"});
         const std::string err3 = expect_usage_error([&] { static_cast<void>(build_run_request(args3, env_with_control)); });
         CHECK(contains(err3, "--record, --record-events and --record-can write to a timeline file and require --timeline <file>"));
+
+        // --record-can with --control (no --timeline) is allowed for live gRPC CAN query.
+        const cli::Args canControl =
+            parse_args(Subcommand::Run, {"--record-can", "--can-max-bytes", "1048576", "--control", "127.0.0.1:0", "sim.yaml"});
+        const ParsedRun parsedCanControl = build_run_request(canControl, env_with_control);
+        CHECK(parsedCanControl.request.intent.record_can);
+        CHECK(parsedCanControl.request.intent.can_max_bytes == std::optional<std::uint64_t>{1048576});
+
+        // --can-max-bytes without --timeline and without --control is refused even when --request sets record_can.
+        const RequestEnv env_req_can =
+            fake_env(true, {{"rc.json", R"({"vehicle_sil_run_request": 1, "record_can": true})"}});
+        const cli::Args reqCanMaxOnly =
+            parse_args(Subcommand::Run, {"--request", "rc.json", "--can-max-bytes", "131072", "sim.yaml"});
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(build_run_request(reqCanMaxOnly, env_req_can)); }),
+                       "--can-max-bytes writes to a timeline file and requires --timeline <file>"));
+
+        // --can-max-bytes requires --record-can and enforces [65536, 4294967296] range.
+        const cli::Args noRecordCan =
+            parse_args(Subcommand::Run, {"--can-max-bytes", "1048576", "--timeline", "tl.json", "sim.yaml"});
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(build_run_request(noRecordCan, env_with_control)); }),
+                       "--can-max-bytes requires --record-can"));
+        const cli::Args tooSmall =
+            parse_args(Subcommand::Run, {"--record-can", "--can-max-bytes", "1024", "--timeline", "tl.json", "sim.yaml"});
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(build_run_request(tooSmall, env_with_control)); }),
+                       "--can-max-bytes must be an integer between"));
+        const cli::Args nonNumeric =
+            parse_args(Subcommand::Run, {"--record-can", "--can-max-bytes", "64MB", "--timeline", "tl.json", "sim.yaml"});
+        CHECK(contains(expect_usage_error([&] { static_cast<void>(build_run_request(nonNumeric, env_with_control)); }),
+                       "--can-max-bytes must be an integer between"));
     }
 
     // --control-metrics cannot overwrite --request.
