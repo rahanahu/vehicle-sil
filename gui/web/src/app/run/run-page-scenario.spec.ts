@@ -1107,6 +1107,9 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     }>(fixture);
     const host = fixture.nativeElement as HTMLElement;
     const freeRunBtn = button(fixture, 'header-freerun');
+    // Without a scenario selected, header-freerun glows as active FreeRun and is disabled
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(true);
 
     // Select a scenario and enter an invalid parameter value (Start is blocked on /)
     const baseCheck = response('check-passed') as { check: Record<string, unknown> };
@@ -1129,6 +1132,8 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       },
     });
     await settle();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(false);
     const thrInput = host.querySelector<HTMLInputElement>('[data-testid="param-input-throttle"]')!;
     thrInput.value = 'abc';
     thrInput.dispatchEvent(new Event('input'));

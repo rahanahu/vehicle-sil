@@ -618,13 +618,17 @@
       "source": "開始",
       "target": "Start"
     },
-    "headerFreeRunActiveTitle": {
-      "source": "フリーラン上書き中（シナリオを使わず開始します）",
-      "target": "FreeRun override active (starts without scenario)"
+    "headerFreeRunNoScenarioTitle": {
+      "source": "フリーラン（シナリオ未選択）",
+      "target": "FreeRun (no scenario selected)"
     },
-    "headerFreeRunIdleTitle": {
-      "source": "シナリオを一時的に外してフリーランで開始",
-      "target": "Override scenario selection and start in FreeRun"
+    "headerFreeRunOverrideTitle": {
+      "source": "フリーラン上書き中 — クリックでシナリオに戻す",
+      "target": "FreeRun override active — click to use scenario"
+    },
+    "headerFreeRunScenarioTitle": {
+      "source": "シナリオ選択中 — クリックでフリーランに切り替え",
+      "target": "Scenario selected — click to override with FreeRun"
     },
     "headerTransportGroup": {
       "source": "シミュレーション操作",

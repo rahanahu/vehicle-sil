@@ -82,8 +82,8 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
             type="button"
             class="transport-btn freerun-toggle"
             data-testid="header-freerun"
-            [attr.aria-pressed]="runCommands.freeRunOverride?.() ?? false"
-            [disabled]="isRunActiveOrStarting()"
+            [attr.aria-pressed]="effectiveFreeRun()"
+            [disabled]="isRunActiveOrStarting() || !hasSelectedScenario()"
             [attr.title]="freeRunTitle()"
             (click)="runCommands.toggleFreeRunOverride?.()"
           >
@@ -337,13 +337,15 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
       background-color: var(--pw-surface-muted);
     }
 
-    .exec-primary {
+    .exec-primary,
+    .freerun-toggle[aria-pressed='true'] {
       background: var(--pw-accent);
       border-color: var(--pw-accent);
       color: var(--pw-on-accent);
     }
 
-    .exec-primary:hover:not([aria-disabled='true']) {
+    .exec-primary:hover:not([aria-disabled='true']),
+    .transport-btn.freerun-toggle[aria-pressed='true']:hover:not(:disabled) {
       background: var(--pw-accent);
       filter: brightness(1.07);
     }
@@ -381,9 +383,14 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
     }
 
     .freerun-toggle[aria-pressed='true'] {
-      background: var(--pw-accent-soft);
-      border-color: var(--pw-accent);
-      color: var(--pw-accent-ink);
+      box-shadow:
+        0 0 10px var(--pw-accent-soft),
+        0 0 0 1px var(--pw-accent);
+    }
+
+    .transport-btn.freerun-toggle[aria-pressed='true']:disabled {
+      opacity: 0.95;
+      cursor: not-allowed;
     }
 
     .btn-mark,
@@ -699,8 +706,9 @@ export class ControlBar {
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
   protected readonly startLabel = $localize`開始`;
-  private readonly freeRunActiveTitle = $localize`:@@headerFreeRunActiveTitle:フリーラン上書き中（シナリオを使わず開始します）`;
-  private readonly freeRunIdleTitle = $localize`:@@headerFreeRunIdleTitle:シナリオを一時的に外してフリーランで開始`;
+  private readonly freeRunNoScenarioTitle = $localize`:@@headerFreeRunNoScenarioTitle:フリーラン（シナリオ未選択）`;
+  private readonly freeRunOverrideTitle = $localize`:@@headerFreeRunOverrideTitle:フリーラン上書き中 — クリックでシナリオに戻す`;
+  private readonly freeRunScenarioTitle = $localize`:@@headerFreeRunScenarioTitle:シナリオ選択中 — クリックでフリーランに切り替え`;
   protected readonly targetSpeedLabel = $localize`目標速度`;
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
@@ -747,6 +755,7 @@ export class ControlBar {
     return {
       file,
       intent,
+      hasSelectedScenario: Boolean(rawIntent.scenario),
       hasDraftOrServerFile: draft !== null || file !== null || !this.info,
       pageBlocked: draft?.pageBlocked ?? false,
       blockedReason: draft?.blockedReason ?? null,
@@ -755,11 +764,22 @@ export class ControlBar {
     };
   });
 
-  protected readonly freeRunTitle = computed(() =>
-    (this.runCommands.freeRunOverride?.() ?? false)
-      ? this.freeRunActiveTitle
-      : this.freeRunIdleTitle,
-  );
+  protected readonly hasSelectedScenario = computed(() => this.launchTarget().hasSelectedScenario);
+
+  protected readonly effectiveFreeRun = computed(() => {
+    const session = this.server.session();
+    if (isRunActive(session) && !session!.result) {
+      return !session!.intent?.scenario && !session!.scenario;
+    }
+    return (this.runCommands.freeRunOverride?.() ?? false) || !this.hasSelectedScenario();
+  });
+
+  protected readonly freeRunTitle = computed(() => {
+    if (!this.effectiveFreeRun()) return this.freeRunScenarioTitle;
+    return this.hasSelectedScenario() && (this.runCommands.freeRunOverride?.() ?? false)
+      ? this.freeRunOverrideTitle
+      : this.freeRunNoScenarioTitle;
+  });
 
   protected readonly timeButtonsShown = computed(() => {
     if (this.runCommands.starting()) return true;

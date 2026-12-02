@@ -665,6 +665,25 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     });
     const session = signal<SessionView | null>(null);
     const startCalls: { intent: Record<string, unknown>; file: string }[] = [];
+    const launchDraft = signal<{
+      file: string | null;
+      intent: Record<string, unknown>;
+      pageBlocked: boolean;
+      onRunPage: boolean;
+    }>({
+      file: 'sim.yaml',
+      intent: {
+        variant: 'fast',
+        disable: ['Logger'],
+        scenario: 'scenarios/a.yaml',
+        case: 'fast',
+        params: { limit: 10 },
+        after_scenario: 'pause',
+        record_after_fail_ms: 500,
+      },
+      pageBlocked: false,
+      onRunPage: false,
+    });
     const ok = { ok: true, reason: null, caution: null };
     const no = { ok: false, reason: null, caution: null };
 
@@ -709,20 +728,7 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
               speed: { ...no, min: 0.1, max: 10, fastest: true },
               stop: { ok: false, reason: stopInProgressReason(), caution: null },
             }),
-            launchDraft: signal({
-              file: 'sim.yaml',
-              intent: {
-                variant: 'fast',
-                disable: ['Logger'],
-                scenario: 'scenarios/a.yaml',
-                case: 'fast',
-                params: { limit: 10 },
-                after_scenario: 'pause',
-                record_after_fail_ms: 500,
-              },
-              pageBlocked: false,
-              onRunPage: false,
-            }),
+            launchDraft,
             draftSpeed,
             setDraftSpeed: (s: number | 'max' | undefined) => draftSpeed.set(s),
             freeRunOverride,
@@ -748,26 +754,47 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     expect(freeRunBtn).not.toBeNull();
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
     expect(freeRunBtn.disabled).toBe(false);
+    expect(freeRunBtn.getAttribute('title')).toBe(
+      'シナリオ選択中 — クリックでフリーランに切り替え',
+    );
 
     // Toggle FreeRun ON -> Start sends variant/disable without scenario-only fields
     freeRunBtn.click();
     await fixture.whenStable();
     expect(freeRunOverride()).toBe(true);
     expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(false);
+    expect(freeRunBtn.getAttribute('title')).toBe('フリーラン上書き中 — クリックでシナリオに戻す');
     startBtn.click();
     expect(startCalls[0]).toEqual({
       file: 'sim.yaml',
       intent: { variant: 'fast', disable: ['Logger'] },
     });
 
-    // While running / stopping: header-freerun is disabled, Stop button label stays fixed 停止
+    // While running / stopping in FreeRun: stays lit (aria-pressed=true, opacity=0.95) and Stop label stays fixed 停止
     status.set({ link: 'online', run: 'stopping', file: 'sim.yaml', result: null, problem: null });
     stopInProgressReason.set({ code: 'already-stopping', message: 'already stopping' });
     await fixture.whenStable();
     expect(freeRunBtn.disabled).toBe(true);
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
     expect(stopBtn.textContent).toContain('停止');
     expect(stopBtn.textContent).not.toContain('止めています');
     expect(stopBtn.getAttribute('title')).toBe('止めるよう頼みました。');
+
+    // Active run with scenario reflects scenario mode (aria-pressed=false)
+    session.set({
+      id: 'run-scn',
+      state: 'running',
+      launcher: { running: true },
+      result: null,
+      scenario: { file: 'scenarios/a.yaml' },
+      intent: { scenario: 'scenarios/a.yaml' },
+    } as unknown as SessionView);
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(freeRunBtn.disabled).toBe(true);
+    session.set(null);
 
     // Toggle FreeRun OFF once idle again -> scenario intent is sent intact
     stopInProgressReason.set(null);
@@ -790,5 +817,18 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
         record_after_fail_ms: 500,
       },
     });
+
+    // When no scenario is selected at all -> effectiveFreeRun=true, disabled=true, and stays glowing (opacity=0.95)
+    launchDraft.set({
+      file: 'sim.yaml',
+      intent: { variant: 'fast', disable: ['Logger'] },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    await fixture.whenStable();
+    expect(freeRunBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(freeRunBtn.disabled).toBe(true);
+    expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
+    expect(freeRunBtn.getAttribute('title')).toBe('フリーラン（シナリオ未選択）');
   });
 });
