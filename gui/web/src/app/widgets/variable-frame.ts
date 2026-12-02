@@ -81,11 +81,12 @@ import { VariableBinding } from './variable-binding';
 
     .frame {
       display: grid;
-      gap: var(--app-space-1);
+      gap: var(--app-space-2);
       padding: 10px 12px;
       border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
       border-radius: var(--mat-sys-corner-medium);
       background: var(--pw-surface, var(--mat-sys-surface));
+      color: var(--pw-text, var(--mat-sys-on-surface));
       box-shadow: var(--pw-shadow-sm);
       min-inline-size: 0;
     }
@@ -95,28 +96,32 @@ import { VariableBinding } from './variable-binding';
       flex-wrap: wrap;
       gap: var(--app-space-2);
       align-items: baseline;
+      padding-block-end: 6px;
+      border-block-end: 1px solid var(--pw-border-subtle, var(--mat-sys-outline-variant));
       min-inline-size: 0;
     }
 
     .name {
       font: var(--mat-sys-title-small);
+      color: var(--pw-text, var(--mat-sys-on-surface));
       overflow-wrap: anywhere;
       min-inline-size: 0;
     }
 
     .role {
       font: var(--mat-sys-label-small);
-      color: var(--mat-sys-on-surface-variant);
+      color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
     }
 
     .body {
       min-inline-size: 0;
+      color: var(--pw-text, var(--mat-sys-on-surface));
     }
 
     p {
       margin: 0;
       font: var(--mat-sys-body-small);
-      color: var(--mat-sys-on-surface-variant);
+      color: var(--pw-text-muted, var(--mat-sys-on-surface-variant));
       overflow-wrap: anywhere;
     }
 

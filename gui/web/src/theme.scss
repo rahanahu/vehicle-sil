@@ -469,6 +469,12 @@ html:has(> head > meta[name='color-scheme'][content='light']) {
   --mat-dialog-subhead-weight: 700;
   --mat-dialog-supporting-text-size: 0.8125rem;
 
+  // Sliders: ensure disabled unattached sliders stay clearly legible on Light and Dark cards
+  --mat-slider-disabled-active-track-color: var(--pw-text);
+  --mat-slider-disabled-inactive-track-color: var(--pw-text);
+  --mat-slider-disabled-handle-color: var(--pw-text);
+  --mat-slider-disabled-with-tick-marks-inactive-container-color: var(--pw-text);
+
   accent-color: var(--pw-accent);
   scrollbar-color: var(--pw-scrollbar-thumb) var(--pw-scrollbar-track);
 }

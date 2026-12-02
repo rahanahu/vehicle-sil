@@ -1,4 +1,4 @@
-<h1 i18n>ネットワークの設計</h1>
+<h1 class="page-title-sr-only" i18n>ネットワークの設計</h1>
 
 @if (auth.rejected() && !auth.token()) {
   <mat-card appearance="outlined" data-testid="no-token">
@@ -325,7 +325,7 @@
                             <code>{{ channel.network }}</code>
                           </span>
                         } @else {
-                          <mat-form-field subscriptSizing="dynamic">
+                          <mat-form-field class="network-field" subscriptSizing="dynamic">
                             <mat-label i18n>入るネットワーク</mat-label>
                             <mat-select
                               [value]="channel.network"

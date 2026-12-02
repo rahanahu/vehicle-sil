@@ -81,7 +81,7 @@ interface Notice {
     RouterLink,
   ],
   template: `
-    <h1 i18n>変数</h1>
+    <h1 class="page-title-sr-only" i18n>変数</h1>
 
     @if (auth.rejected() && !auth.token()) {
       <mat-card appearance="outlined" data-testid="no-token">

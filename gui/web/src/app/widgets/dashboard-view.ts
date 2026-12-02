@@ -2,11 +2,15 @@ import { NgComponentOutlet } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
+  ElementRef,
   Type,
+  afterRenderEffect,
   computed,
   inject,
   input,
   signal,
+  untracked,
 } from '@angular/core';
 import { EcuVariables } from '../core/session/ecu-variables';
 import {
@@ -78,7 +82,11 @@ type Cell =
                 <app-panel-host [panel]="cell.panel" [modules]="modules()" />
               } @else if (cell.kind === 'widget') {
                 <!-- 部品は、画面に近づいてから作る（変数が数千あっても、画面に入るのが重くならない） -->
-                @defer (on viewport({ rootMargin: '100% 0px' })) {
+                @defer (
+                  when hydratedKeys().has(cell.key);
+                  on viewport({ rootMargin: '100% 0px' });
+                  prefetch on immediate
+                ) {
                   <ng-container
                     [ngComponentOutlet]="cell.component"
                     [ngComponentOutletInputs]="cell.inputs"
@@ -88,8 +96,11 @@ type Cell =
                     class="placeholder"
                     data-testid="widget-placeholder"
                     [attr.data-widget]="cell.widget"
+                    [attr.data-cell-key]="cell.key"
                   >
                     <span class="name">{{ cell.name }}</span>
+                    <span class="ph-line" aria-hidden="true"></span>
+                    <span class="ph-line short" aria-hidden="true"></span>
                   </div>
                 }
               } @else {
@@ -155,12 +166,17 @@ type Cell =
 
     /* 作る前の部品の代わり: 部品の枠と同じ形と、おおよその高さ（作ったときに並びが大きく動かないように） */
     .placeholder {
+      display: grid;
+      align-content: start;
+      gap: 8px;
       box-sizing: border-box;
       min-block-size: 7rem;
-      padding: var(--app-space-3);
-      border: 1px solid var(--mat-sys-outline-variant);
+      padding: 10px 12px;
+      border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
       border-radius: var(--mat-sys-corner-medium);
-      background: var(--mat-sys-surface);
+      background: var(--pw-surface, var(--mat-sys-surface));
+      color: var(--pw-text, var(--mat-sys-on-surface));
+      box-shadow: var(--pw-shadow-sm);
       min-inline-size: 0;
       overflow-wrap: anywhere;
     }
@@ -180,6 +196,21 @@ type Cell =
 
     .placeholder .name {
       font: var(--mat-sys-title-small);
+      padding-block-end: 6px;
+      border-block-end: 1px solid var(--pw-border-subtle, var(--mat-sys-outline-variant));
+    }
+
+    .placeholder .ph-line {
+      display: block;
+      block-size: 12px;
+      inline-size: 70%;
+      border-radius: 4px;
+      background: var(--pw-surface-muted, var(--mat-sys-surface-container));
+    }
+
+    .placeholder .ph-line.short {
+      block-size: 10px;
+      inline-size: 42%;
     }
 
     .problem {
@@ -201,6 +232,8 @@ type Cell =
 })
 export class DashboardView {
   private readonly variables = inject(EcuVariables);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly destroyRef = inject(DestroyRef);
   readonly spec = input.required<DashboardSpec>();
   /** 畳んだまとまりも開いて出す（絞り込みの最中: 当たった部品を隠さない）。 */
   readonly expandAll = input(false);
@@ -210,6 +243,77 @@ export class DashboardView {
 
   /** 利用者が開いた、畳んであったまとまり（見出し）。 */
   private readonly flipped = signal<ReadonlySet<string>>(new Set());
+
+  /** mat-sidenav-content のスクロール領域に対して近づいた部品キー（root: null のクリップで未描画になるのを防ぐ）。 */
+  protected readonly hydratedKeys = signal<ReadonlySet<string>>(new Set());
+  private scrollObserver: IntersectionObserver | null = null;
+  private readonly observedPlaceholders = new Set<Element>();
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.scrollObserver?.disconnect();
+      this.scrollObserver = null;
+      this.observedPlaceholders.clear();
+    });
+
+    afterRenderEffect(() => {
+      this.sections();
+      const scrollRoot = this.host.nativeElement.closest('mat-sidenav-content');
+      if (!scrollRoot || typeof IntersectionObserver === 'undefined') return;
+
+      this.scrollObserver ??= new IntersectionObserver(
+        (entries) => {
+          const revealed: string[] = [];
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const key = (entry.target as HTMLElement).dataset['cellKey'];
+            if (key) revealed.push(key);
+            this.scrollObserver?.unobserve(entry.target);
+            this.observedPlaceholders.delete(entry.target);
+          }
+          if (revealed.length > 0) this.revealCells(revealed);
+        },
+        { root: scrollRoot, rootMargin: '100% 0px' },
+      );
+
+      const rootRect = scrollRoot.getBoundingClientRect();
+      const margin = rootRect.height;
+      const immediate: string[] = [];
+      for (const el of this.host.nativeElement.querySelectorAll<HTMLElement>(
+        '[data-testid="widget-placeholder"][data-cell-key]',
+      )) {
+        const key = el.dataset['cellKey'];
+        if (!key || untracked(() => this.hydratedKeys()).has(key)) continue;
+        const rect = el.getBoundingClientRect();
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom >= rootRect.top - margin &&
+          rect.top <= rootRect.bottom + margin
+        ) {
+          immediate.push(key);
+        } else if (!this.observedPlaceholders.has(el)) {
+          this.observedPlaceholders.add(el);
+          this.scrollObserver.observe(el);
+        }
+      }
+      if (immediate.length > 0) this.revealCells(immediate);
+    });
+  }
+
+  private revealCells(keys: readonly string[]): void {
+    this.hydratedKeys.update((current) => {
+      let changed = false;
+      const next = new Set(current);
+      for (const key of keys) {
+        if (!next.has(key)) {
+          next.add(key);
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }
 
   /** 描くもの。部品の input は spec か一覧が変わったときだけ作り直す（同じ変数の部品は、そのまま残る）。 */
   private readonly cells = computed(() => {

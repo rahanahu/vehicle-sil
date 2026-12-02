@@ -127,7 +127,21 @@ export function connectChoice(): Signal<Readonly<Record<string, string>>> {
      * Angular が作らないので、閉じ込めたスタイルが届かない（::ng-deep を :host の下だけに使う）
      */
     :host ::ng-deep select {
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      appearance: none;
       max-inline-size: 100%;
+      background-image: var(--pw-select-chevron);
+      background-repeat: no-repeat;
+      background-position: right 9px center;
+      background-size: 12px 8px;
+      padding-inline: 10px 26px;
+    }
+    :host ::ng-deep select::-ms-expand {
+      display: none;
+    }
+    :host-context([dir='rtl']) ::ng-deep select {
+      background-position: left 9px center;
     }
     :host ::ng-deep ul {
       margin: 0;

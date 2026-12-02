@@ -419,12 +419,20 @@ export function splitSignalName(name: string): readonly string[] {
       text-align: end;
     }
     .enum-select {
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      appearance: none;
       min-block-size: 0;
       max-inline-size: 8.5rem;
       padding: 2px 22px 2px 6px;
+      background-image: var(--pw-select-chevron);
+      background-repeat: no-repeat;
       background-position: right 6px center;
       background-size: 10px 7px;
       line-height: 1.3;
+    }
+    .enum-select::-ms-expand {
+      display: none;
     }
     :host-context([dir='rtl']) .enum-select {
       padding: 2px 6px 2px 22px;

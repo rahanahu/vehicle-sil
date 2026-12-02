@@ -201,19 +201,26 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
     .facts {
       display: flex;
       flex-wrap: wrap;
-      gap: 0 var(--app-space-4);
+      gap: 4px var(--app-space-3);
       margin: 0;
+      padding: 5px 10px;
+      border: 1px solid var(--pw-border-subtle, var(--mat-sys-outline-variant));
+      border-radius: 6px;
+      background: var(--pw-surface-2, var(--mat-sys-surface-container-low));
+      font-size: 0.78rem;
     }
     .facts div {
       display: flex;
-      gap: var(--app-space-2);
+      gap: var(--app-space-1);
     }
     .facts dt {
       color: var(--mat-sys-on-surface-variant);
     }
     .facts dd {
       margin: 0;
+      font-family: var(--app-font-mono);
       font-variant-numeric: tabular-nums;
+      font-weight: 600;
     }
     .row {
       display: flex;

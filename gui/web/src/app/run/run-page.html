@@ -1,4 +1,4 @@
-<h1 i18n>実行</h1>
+<h1 class="page-title-sr-only" i18n>実行</h1>
 
 @if (auth.rejected() && !auth.token()) {
   <mat-card appearance="outlined" data-testid="no-token">
@@ -409,7 +409,7 @@
             [(speed)]="speed"
             [(invalid)]="speedInvalid"
           />
-          <mat-form-field subscriptSizing="dynamic">
+          <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
             <mat-label i18n>停止時刻（仮想時間 ms、任意）</mat-label>
             <input
               matInput

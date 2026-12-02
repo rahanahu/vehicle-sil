@@ -276,13 +276,23 @@ th,
 }
 
 .f-sel {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
   min-block-size: 28px;
   height: 28px;
   padding: 2px 26px 2px 8px;
   background-color: transparent;
+  background-image: var(--pw-select-chevron);
+  background-repeat: no-repeat;
   background-position: right 8px center;
+  background-size: 12px 8px;
   font-size: 0.78rem;
   cursor: pointer;
+}
+
+.f-sel::-ms-expand {
+  display: none;
 }
 
 [dir='rtl'] .f-sel {

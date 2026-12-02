@@ -159,6 +159,12 @@ mat-card {
   overflow-wrap: anywhere;
 }
 
+.network-field {
+  inline-size: min(100%, 20rem);
+  min-inline-size: min(100%, 16rem);
+  max-inline-size: 100%;
+}
+
 .editor-card .bar {
   margin-block-start: var(--app-space-2);
 }

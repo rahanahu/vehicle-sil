@@ -10,19 +10,28 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--app-space-2) var(--app-space-3);
-  padding: var(--app-space-2) var(--app-space-3);
-  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
-  border-radius: var(--mat-sys-corner-medium);
+  gap: var(--app-space-1) var(--app-space-3);
+  padding: 6px 12px;
+  border: 1px solid var(--pw-border-subtle, var(--mat-sys-outline-variant));
+  border-radius: 6px;
   background: var(--pw-surface, var(--mat-sys-surface-container));
   color: var(--mat-sys-on-surface);
-  box-shadow: var(--mat-sys-level1);
+  box-shadow: none;
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--app-space-2);
+  gap: 6px;
+  --mat-button-filled-container-height: 28px;
+  --mat-button-outlined-container-height: 28px;
+  --mat-button-tonal-container-height: 28px;
+}
+
+.start:not(:disabled):not(.mat-mdc-button-disabled) {
+  --mat-button-filled-container-color: var(--pw-surface-2, var(--mat-sys-surface-container));
+  --mat-button-filled-label-text-color: var(--pw-accent-ink, var(--mat-sys-primary));
+  border: 1px solid var(--pw-border, var(--mat-sys-outline-variant));
 }
 
 .stop:not(:disabled):not(.mat-mdc-button-disabled) {
@@ -64,7 +73,8 @@
 }
 
 .outcome {
-  font: var(--mat-sys-title-medium);
+  font: var(--mat-sys-body-medium);
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 
@@ -147,10 +157,11 @@
 .phases {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--app-space-1) var(--app-space-3);
+  gap: var(--app-space-1) var(--app-space-2);
   margin: 0;
   padding: 0;
   list-style: none;
+  font-size: 0.78rem;
   color: var(--mat-sys-on-surface-variant);
 }
 
@@ -173,11 +184,12 @@
   flex-wrap: wrap;
   gap: 0 var(--app-space-3);
   margin: 0;
+  font-size: 0.78rem;
 }
 
 .times div {
   display: flex;
-  gap: var(--app-space-2);
+  gap: var(--app-space-1);
 }
 
 .times dt {
@@ -186,6 +198,7 @@
 
 .times dd {
   margin: 0;
+  font-family: var(--app-font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -207,9 +220,9 @@
    * 高さの 3 分の 1 を超えないように
    */
   .actions {
-    --mat-button-filled-container-height: 32px;
-    --mat-button-outlined-container-height: 32px;
-    --mat-button-tonal-container-height: 32px;
+    --mat-button-filled-container-height: 28px;
+    --mat-button-outlined-container-height: 28px;
+    --mat-button-tonal-container-height: 28px;
   }
 }
 

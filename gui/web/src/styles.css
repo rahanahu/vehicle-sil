@@ -29,6 +29,26 @@ html {
   scroll-padding-top: var(--app-sticky-top, 0px);
 }
 
+/* Visually hide redundant routed page <h1> while preserving screen-reader and Playwright visibility */
+.page-title-sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Prevent disabled buttons/inputs from flashing intermediate light/dark colors during theme toggle */
+html.pw-theme-switching *,
+html.pw-theme-switching *::before,
+html.pw-theme-switching *::after {
+  transition: none !important;
+}
+
 body {
   margin: 0;
   background: var(--mat-sys-background);
@@ -331,7 +351,9 @@ div.mat-mdc-select-panel,
 }
 
 /* Cohesive native <select> styling matching mat-select and Precision Workbench inputs */
-:where(select) {
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none;
+  -moz-appearance: none;
   appearance: none;
   box-sizing: border-box;
   min-block-size: 30px;
@@ -355,29 +377,33 @@ div.mat-mdc-select-panel,
     background-color 120ms ease;
 }
 
-[dir='rtl'] :where(select) {
+select:not([multiple]):not([size])::-ms-expand {
+  display: none;
+}
+
+[dir='rtl'] select:not([multiple]):not([size]) {
   padding: 4px 10px 4px 26px;
   background-position: left 9px center;
 }
 
-:where(select):hover:not(:disabled) {
+select:not([multiple]):not([size]):hover:not(:disabled) {
   border-color: var(--pw-text-muted);
 }
 
-:where(select):focus-visible {
+select:not([multiple]):not([size]):focus-visible {
   outline: none;
   border-color: var(--pw-accent);
   box-shadow: 0 0 0 1px var(--pw-accent);
   background-color: var(--pw-control-bg);
 }
 
-:where(select):disabled {
+select:not([multiple]):not([size]):disabled {
   opacity: 0.65;
   cursor: not-allowed;
   border-color: var(--pw-border-subtle);
 }
 
-:where(select option) {
+select option {
   background-color: var(--pw-surface);
   color: var(--pw-text);
 }
