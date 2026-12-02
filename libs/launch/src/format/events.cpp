@@ -221,8 +221,9 @@ struct EventStream::State
     bool told = false;           ///< on_closed has been called, or need not be
     bool on_closed_done = false; ///< on_closed has returned, or need not be called
     std::string reason;
-    bool ending = false;         ///< the destructor runs
-    int threads = 0;
+    bool ending = false; ///< shutdown() / the destructor runs
+    bool writer_done = false;
+    bool watch_done = false;
 
     /// The stream closes (the caller holds `mutex`). Nothing after the result has been written.
     void close(std::string why)
@@ -289,35 +290,38 @@ EventStream::EventStream(Write write, OnClosed on_closed, EventStreamOptions opt
             return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
         };
     }
-    state_->threads = 2;
     try
     {
-        std::thread([state = state_] { write_lines(state); }).detach();
+        writer_ = std::thread([state = state_] { write_lines(state); });
     }
     catch (...)
     {
-        state_->threads = 0;
+        state_->writer_done = true;
+        state_->watch_done = true;
         throw;
     }
     try
     {
-        std::thread([state = state_] { watch(state); }).detach();
+        watcher_ = std::thread([state = state_] { watch(state); });
     }
     catch (...)
     {
-        const std::lock_guard lock(state_->mutex);
-        state_->threads = 1;
-        state_->ending = true;
-        state_->work.notify_all();
+        {
+            const std::lock_guard lock(state_->mutex);
+            state_->watch_done = true;
+            state_->ending = true;
+            state_->work.notify_all();
+        }
+        writer_.join();
         throw;
     }
 }
 
 EventStream::~EventStream()
 {
-    std::unique_lock lock(state_->mutex);
     if (window_)
     {
+        const std::lock_guard lock(state_->mutex);
         // A window only closes: the stream and its threads are not its.
         if (!window_->closed)
         {
@@ -330,11 +334,41 @@ EventStream::~EventStream()
         }
         return;
     }
-    state_->ending = true;
-    state_->work.notify_all();
-    state_->alarm.notify_all();
-    // A writer that is still in `write` is left behind (it holds the state).
-    state_->changed.wait_for(lock, kThreadsEnd, [this] { return state_->threads == 0; });
+    static_cast<void>(shutdown());
+}
+
+bool EventStream::shutdown()
+{
+    if (window_)
+    {
+        return true;
+    }
+    if (!writer_.joinable() && !watcher_.joinable())
+    {
+        const std::lock_guard lock(state_->mutex);
+        return state_->writer_done && state_->watch_done;
+    }
+    bool join_writer = false;
+    bool join_watcher = false;
+    {
+        std::unique_lock lock(state_->mutex);
+        state_->ending = true;
+        state_->work.notify_all();
+        state_->alarm.notify_all();
+        // A writer or watch still blocked past kThreadsEnd is detached (it keeps `state`).
+        state_->changed.wait_for(lock, kThreadsEnd, [this] { return state_->writer_done && state_->watch_done; });
+        join_writer = state_->writer_done;
+        join_watcher = state_->watch_done;
+    }
+    if (writer_.joinable())
+    {
+        join_writer ? writer_.join() : writer_.detach();
+    }
+    if (watcher_.joinable())
+    {
+        join_watcher ? watcher_.join() : watcher_.detach();
+    }
+    return join_writer && join_watcher;
 }
 
 /// The writer: takes the lines in their order, gives each its "seq" and writes it; writes a
@@ -344,10 +378,20 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
 {
     State& s = *state;
     std::unique_lock lock(s.mutex);
-    const auto leave = [&s] {
-        --s.threads;
-        s.changed.notify_all();
-    };
+    struct Guard
+    {
+        State& s;
+        std::unique_lock<std::mutex>& lock;
+        ~Guard()
+        {
+            if (!lock.owns_lock())
+            {
+                lock.lock();
+            }
+            s.writer_done = true;
+            s.changed.notify_all();
+        }
+    } guard{s, lock};
     while (true)
     {
         const auto ready = [&s] { return !s.queue.empty() || s.closed || s.ending; };
@@ -362,7 +406,7 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
         }
         if (s.closed || s.ending)
         {
-            return leave();
+            return;
         }
         Line line;
         if (s.queue.empty())
@@ -478,12 +522,12 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
             lock.lock();
             if (s.closed || s.ending)
             {
-                return leave();
+                return;
             }
             if (wrote.failed)
             {
                 s.close(wrote.error.empty() ? std::string("the write failed") : wrote.error);
-                return leave();
+                return;
             }
             if (wrote.bytes > 0)
             {
@@ -503,7 +547,7 @@ void EventStream::write_lines(const std::shared_ptr<State>& state)
             s.finished = true;
             s.changed.notify_all();
             s.alarm.notify_all();
-            return leave();
+            return;
         }
     }
 }
@@ -514,6 +558,20 @@ void EventStream::watch(const std::shared_ptr<State>& state)
 {
     State& s = *state;
     std::unique_lock lock(s.mutex);
+    struct Guard
+    {
+        State& s;
+        std::unique_lock<std::mutex>& lock;
+        ~Guard()
+        {
+            if (!lock.owns_lock())
+            {
+                lock.lock();
+            }
+            s.watch_done = true;
+            s.changed.notify_all();
+        }
+    } guard{s, lock};
     const auto limit = s.options.stall_timeout;
     const auto look = std::clamp(limit / 8, std::chrono::milliseconds(1), std::chrono::milliseconds(200));
     while (!s.ending && !s.finished)
@@ -539,8 +597,6 @@ void EventStream::watch(const std::shared_ptr<State>& state)
         }
         s.alarm.wait_for(lock, look);
     }
-    --s.threads;
-    s.changed.notify_all();
 }
 
 bool EventStream::emit(std::string_view event, std::string members, Kind kind, const std::string& source,

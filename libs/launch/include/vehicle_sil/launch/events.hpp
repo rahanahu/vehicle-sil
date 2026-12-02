@@ -24,6 +24,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -148,7 +149,8 @@ struct EventStreamOptions
 /// of standard input): it puts a line into a queue and returns. One thread, the writer, takes the
 /// lines from the queue and writes them with `write`; it is the only thread that ever waits for
 /// the reader of the events. A third, the watch, sees a reader that does not read, and tells the
-/// caller (`on_closed`) when the stream closes. Both belong to the stream and are detached.
+/// caller (`on_closed`) when the stream closes. Both belong to the stream and are joined on
+/// shutdown() / destruction unless a blocked call still holds one past the shutdown timeout.
 ///
 /// Invariants.
 /// - A thread that makes an event waits for nothing but the queue's mutex, which no thread holds
@@ -178,14 +180,15 @@ struct EventStreamOptions
 /// the reader lets it (nothing waits for the writer without a limit; when the stream closes it is
 /// left behind). The watch: in `on_closed`. result(): until the result is written or the stream
 /// closes, at most stall_timeout (a reader that reads so slowly that what waits takes longer does
-/// not get the result), less if `give_up` says so. The destructor: at most a few seconds
-/// for the two threads to end (they share the stream's state, so an output that still blocks is
-/// left to them; `write` and `on_closed` must stay callable until they return).
+/// not get the result), less if `give_up` says so. shutdown() and the destructor: at most a few
+/// seconds for the two threads to end (they share the stream's state, so an output that still
+/// blocks is left to a detached thread; `write` and `on_closed` must stay callable until they
+/// return).
 ///
-/// The end. Nothing joins the two threads. The writer ends when it has written the result or the
-/// stream has closed, the watch with it; the destructor only tells them to end. vehicle_sil_launch
-/// never destroys its stream: its process ends when main returns, whatever the two threads wait
-/// for.
+/// The end. The writer ends when it has written the result, when the stream has closed, or on
+/// shutdown(), the watch with it. shutdown() (and the destructor) tells them to end, joins any
+/// thread that finishes within the shutdown limit, and detaches one that is still blocked in
+/// `write` or `on_closed`.
 ///
 /// The reader, case by case. It reads: every event, in order. It is slow: lines wait in the queue;
 /// "log" events over the limits are dropped and counted. It has stopped: the same, and after
@@ -335,6 +338,11 @@ public:
     /// need not run (sealed or empty), or once `on_closed` has returned; false if `timeout` ran out
     /// first. Must not be called from `on_closed` itself.
     bool wait_on_closed(std::chrono::milliseconds timeout);
+    /// Tells the writer and watch threads to end, waits up to kThreadsEnd for them, joins each
+    /// thread that has finished, and detaches any thread still blocked in `write` or `on_closed`.
+    /// Returns true when both threads finished and were joined (always true on a window).
+    /// Idempotent; also called by ~EventStream().
+    bool shutdown();
     /// How many events but "log" wait to be written now (takes only the queue's mutex). The run
     /// makes no "time" event that says only that the time has moved while some wait: a reader that
     /// falls behind is not given up because of them (max_other_events).
@@ -370,6 +378,8 @@ private:
     std::shared_ptr<State> state_;
     /// Set: this object is a run's window (open_run()), not the stream.
     std::shared_ptr<Window> window_;
+    std::thread writer_;
+    std::thread watcher_;
     std::uint64_t result_order_ = 0;
     bool result_enqueued_ = false;
 };
