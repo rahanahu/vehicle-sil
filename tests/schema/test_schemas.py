@@ -1654,6 +1654,7 @@ class TimelineSchema(unittest.TestCase):
         may_be_left_out = {
             ("", "events"),
             ("", "can_frames"),
+            ("", "can_log"),
             ("scenario.", "case"),
             ("variables.", "recorded"),
             ("steps.", "file"),

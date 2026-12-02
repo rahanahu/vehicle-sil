@@ -2954,6 +2954,93 @@ TEST_CASE(run_can_recorder_bounded_rings_drop_oldest_and_separate_consumers)
     CHECK(!record.can_dropped()[1].dropped_before.has_value());
 }
 
+TEST_CASE(run_can_recorder_ring_gating_prevents_boundary_eviction_and_handover_flushes)
+{
+    using namespace vehicle_sil::runner::detail;
+    namespace sk = SilKit::Services::Can;
+
+    const auto make_ev = [](std::int64_t ms, std::uint32_t id) {
+        sk::CanFrameEvent ev{};
+        ev.timestamp = std::chrono::milliseconds(ms);
+        ev.frame.canId = id;
+        ev.frame.dlc = 8;
+        static constexpr std::array<std::uint8_t, 8> kData{1, 2, 3, 4, 5, 6, 7, 8};
+        ev.frame.dataField = SilKit::Util::Span<const std::uint8_t>(kData.data(), kData.size());
+        return ev;
+    };
+
+    // 1. Non-handover scenario end: staged frames at t >= 80 ms must NEVER enter CanRingLog or evict < 80 ms chunks.
+    {
+        scenario::CanRingOptions opts;
+        opts.max_bytes = 2048;
+        opts.chunk_target_bytes = 512;
+        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"}, opts);
+
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/true);
+        rec.live_begins();
+
+        for (int i = 0; i < 40; ++i)
+        {
+            rec.feed_for_test(0, make_ev(i, 0x100u));
+        }
+        // Still gated before flush_ring_before: nothing in ring_log or live yet.
+        CHECK_EQ(ring->summary().retention.total_frames, std::uint64_t{0});
+        CHECK(rec.take_live().empty());
+
+        rec.flush_ring_before(SimTime{80ms});
+        const auto before_burst = ring->summary().retention;
+        CHECK_EQ(before_burst.total_frames, std::uint64_t{40});
+        CHECK_EQ(before_burst.retained_frames, std::uint64_t{40});
+        CHECK_EQ(before_burst.dropped_frames, std::uint64_t{0});
+        const RunCanRecorder::Taken live1 = rec.take_live();
+        CHECK_EQ(live1.frames.size(), std::size_t{40});
+        CHECK_EQ(live1.frames.front().seq, std::uint64_t{1});
+        CHECK_EQ(live1.frames.back().seq, std::uint64_t{40});
+
+        // Concurrent ECU burst at t == 80 ms (>= over_at_ms) large enough to evict the entire 2 KiB ring if appended!
+        for (int i = 0; i < 200; ++i)
+        {
+            rec.feed_for_test(0, make_ev(80, 0x200u));
+        }
+        // Flush before 80 ms leaves all 80 ms frames staged; ring_ends() discards them cleanly.
+        rec.flush_ring_before(SimTime{80ms});
+        rec.ring_ends();
+
+        const auto after_end = ring->summary().retention;
+        CHECK_EQ(after_end.total_frames, std::uint64_t{40});
+        CHECK_EQ(after_end.retained_frames, std::uint64_t{40});
+        CHECK_EQ(after_end.dropped_frames, std::uint64_t{0});
+        CHECK(rec.take_live().empty());
+    }
+
+    // 2. Handover path: release_ring_gating(true) flushes staged t >= 80 ms frames and resumes direct appends.
+    {
+        auto ring = std::make_shared<scenario::CanRingLog>(std::vector<std::string>{"CAN0"});
+        RunCanRecorder rec;
+        rec.initialize_for_test({"CAN0"}, CanTapOptions{.timeline = false, .live = true, .ring_log = ring});
+        rec.ring_begins(/*gated=*/true);
+        rec.live_begins();
+
+        rec.feed_for_test(0, make_ev(70, 0x100u));
+        rec.feed_for_test(0, make_ev(80, 0x200u));
+        rec.flush_ring_before(SimTime{80ms});
+        CHECK_EQ(ring->summary().retention.total_frames, std::uint64_t{1});
+
+        rec.release_ring_gating(/*flush_staged=*/true);
+        CHECK_EQ(ring->summary().retention.total_frames, std::uint64_t{2});
+        rec.feed_for_test(0, make_ev(90, 0x300u)); // direct append now that gating is released
+        CHECK_EQ(ring->summary().retention.total_frames, std::uint64_t{3});
+
+        const RunCanRecorder::Taken live = rec.take_live();
+        CHECK_EQ(live.frames.size(), std::size_t{3});
+        CHECK_EQ(live.frames[0].seq, std::uint64_t{1});
+        CHECK_EQ(live.frames[1].seq, std::uint64_t{2});
+        CHECK_EQ(live.frames[2].seq, std::uint64_t{3});
+    }
+}
+
 TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_can_networks)
 {
     using namespace vehicle_sil::runner::detail;

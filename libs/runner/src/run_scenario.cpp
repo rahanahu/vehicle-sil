@@ -217,7 +217,12 @@ void RunScenario::drain_events(std::optional<SimTime> before)
 
 void RunScenario::drain_can(std::optional<SimTime> before)
 {
-    if (!record_ || !record_->can_enabled() || can_recorder_.ring_log() != nullptr)
+    if (can_recorder_.ring_log() != nullptr)
+    {
+        can_recorder_.flush_ring_before(before);
+        return;
+    }
+    if (!record_ || !record_->can_enabled())
     {
         return;
     }
@@ -911,6 +916,7 @@ void RunScenario::loop(SimulationController& controller)
                     if (TimeCommandsAccess::handover_from_scenario(ctx_.commands, controller, ctx_.controls.stops(), p,
                                                                    quit_, samples_))
                     {
+                        can_recorder_.release_ring_gating(/*flush_staged=*/true);
                         can_handover_ = true;
                         return;
                     }
@@ -937,6 +943,7 @@ void RunScenario::loop(SimulationController& controller)
     }
     catch (const std::exception& e)
     {
+        can_recorder_.ring_ends();
         const std::lock_guard lock(error_mutex_);
         thread_error_ = *e.what() != '\0' ? e.what() : "exception without message";
         mark_over();

@@ -1476,6 +1476,20 @@ void timeline_can(const Options& o)
                                              "    \"retained_frames\": " + std::to_string(retained) + ",\n"
                                              "    \"dropped_frames\": " + std::to_string(dropped) + ",\n"),
                             "C7 parity: timeline.json can_log must match .canlog footer:\n" + evText);
+
+                    // C8 repeatability: a second identical run must produce byte-for-byte identical
+                    // timeline.json and .canlog even right under 64 KiB ring eviction.
+                    const Captured evRun2 = launch(
+                        o,
+                        {"run", "sim_evict.yaml", "--scenario", "evict.yaml", "--speed", "max",
+                         "--record-can", "--can-max-bytes", "65536", "--timeline", "evict2.json"},
+                        evictDir);
+                    expect_code(evRun2, 0, "second scenario run with --can-max-bytes 65536 eviction");
+                    expect_text(read_text(evictDir / "evict2.json"), evText,
+                                "C8 determinism: repeated evicted scenario timeline.json matches byte-for-byte");
+                    std::ifstream in2(evictDir / "evict2.canlog", std::ios::binary);
+                    const std::string raw2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+                    require(raw2 == raw, "C8 determinism: repeated evicted scenario .canlog matches byte-for-byte");
                 }
             }
 

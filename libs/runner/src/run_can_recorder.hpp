@@ -127,7 +127,18 @@ public:
     [[nodiscard]] std::string_view network_name(std::uint16_t net_idx) const noexcept;
 
     // --- Ring buffer consumer (single source of truth) ---
-    void ring_begins() noexcept;
+    /// Activates recording into `ring_log`. When `gated` is true (static scenario before handover),
+    /// timed frames are buffered until `flush_ring_before(p)` confirms virtual time `< p`, so
+    /// concurrent `at >= over_at_ms` frames cannot enter `CanRingLog` or trigger eviction before
+    /// the scenario completes.
+    void ring_begins(bool gated = false) noexcept;
+    /// Commits staged frames with `at < *before` (or all staged frames when `before` is empty)
+    /// into `ring_log` (assigning canonical `seq` and forwarding to `live` if active).
+    void flush_ring_before(std::optional<SimTime> before) noexcept;
+    /// Disables scenario boundary gating (used on `after_scenario: pause` handover): optionally
+    /// flushes remaining staged frames into `ring_log` (and `live`), then resumes direct appends.
+    void release_ring_gating(bool flush_staged) noexcept;
+    /// Stops recording into `ring_log` and discards any uncommitted gated frames.
     void ring_ends() noexcept;
 
     // --- Timeline consumer ---
@@ -168,6 +179,8 @@ private:
         ConsumerRing live{};
         std::shared_ptr<scenario::CanRingLog> ring_log{};
         bool ring_active = false;
+        bool ring_gated = false;
+        std::vector<CapturedCanFrame> ring_staged{};
     };
 
     static void init_ring(ConsumerRing& ring, bool enabled, std::size_t capacity, std::size_t net_count);

@@ -187,6 +187,8 @@ void RunCanRecorder::untap() noexcept
         const std::lock_guard lock(state_->mutex);
         state_->closed = true;
         state_->ring_active = false;
+        state_->ring_gated = false;
+        state_->ring_staged.clear();
         reset_ring(state_->timeline, false);
         reset_ring(state_->live, false);
     }
@@ -240,7 +242,7 @@ std::string_view RunCanRecorder::network_name(std::uint16_t net_idx) const noexc
     return net_idx < networks_.size() ? std::string_view(networks_[net_idx]) : std::string_view{};
 }
 
-void RunCanRecorder::ring_begins() noexcept
+void RunCanRecorder::ring_begins(bool gated) noexcept
 {
     if (!state_)
     {
@@ -252,6 +254,67 @@ void RunCanRecorder::ring_begins() noexcept
         return;
     }
     state_->ring_active = true;
+    state_->ring_gated = gated;
+    state_->ring_staged.clear();
+}
+
+void RunCanRecorder::flush_ring_before(std::optional<SimTime> before) noexcept
+{
+    if (!state_)
+    {
+        return;
+    }
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed || !state_->ring_active || !state_->ring_log || state_->ring_staged.empty())
+    {
+        return;
+    }
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < state_->ring_staged.size(); ++i)
+    {
+        CapturedCanFrame& f = state_->ring_staged[i];
+        if (!before || f.at < *before)
+        {
+            f.seq = state_->ring_log->append(f.at, f.net_idx, f.id, f.extended(), f.rtr(), f.fd(), f.dlc,
+                                             std::span<const std::uint8_t>(f.data.data(), f.data_len));
+            if (state_->live.active)
+            {
+                push_ring(state_->live, f);
+            }
+        }
+        else
+        {
+            if (keep != i)
+            {
+                state_->ring_staged[keep] = f;
+            }
+            ++keep;
+        }
+    }
+    state_->ring_staged.resize(keep);
+}
+
+void RunCanRecorder::release_ring_gating(bool flush_staged) noexcept
+{
+    if (!state_)
+    {
+        return;
+    }
+    const std::lock_guard lock(state_->mutex);
+    state_->ring_gated = false;
+    if (flush_staged && !state_->closed && state_->ring_active && state_->ring_log)
+    {
+        for (CapturedCanFrame& f : state_->ring_staged)
+        {
+            f.seq = state_->ring_log->append(f.at, f.net_idx, f.id, f.extended(), f.rtr(), f.fd(), f.dlc,
+                                             std::span<const std::uint8_t>(f.data.data(), f.data_len));
+            if (state_->live.active)
+            {
+                push_ring(state_->live, f);
+            }
+        }
+    }
+    state_->ring_staged.clear();
 }
 
 void RunCanRecorder::ring_ends() noexcept
@@ -262,6 +325,8 @@ void RunCanRecorder::ring_ends() noexcept
     }
     const std::lock_guard lock(state_->mutex);
     state_->ring_active = false;
+    state_->ring_gated = false;
+    state_->ring_staged.clear();
 }
 
 void RunCanRecorder::timeline_begins() noexcept
@@ -430,6 +495,21 @@ void RunCanRecorder::on_frame(State& state, std::uint16_t net_idx, const sk::Can
     }
     if (state.ring_active && state.ring_log)
     {
+        if (state.ring_gated)
+        {
+            try
+            {
+                state.ring_staged.push_back(f);
+            }
+            catch (...)
+            {
+            }
+            if (state.timeline.active)
+            {
+                push_ring(state.timeline, f);
+            }
+            return;
+        }
         f.seq = state.ring_log->append(f.at, f.net_idx, f.id, extended, rtr, fd, f.dlc,
                                        std::span<const std::uint8_t>(f.data.data(), f.data_len));
     }
