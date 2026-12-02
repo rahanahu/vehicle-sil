@@ -30,7 +30,7 @@ namespace {
 // Schema (schema/) and its test (tests/schema), which compare with the lists in the messages, pass without the key.
 const std::vector<std::string> kTopKeys = {"vehicle_sil_simulation",
                                            "registry_uri", "time_step_ms", "networks",
-                                           "participants", "variants", "params"};
+                                           "participants", "variants", "params", "faults"};
 
 } // namespace
 
@@ -130,6 +130,10 @@ std::optional<SimulationConfig> Reader::read()
         else if (key == "params")
         {
             config.params = read_params(child, "", ParamSource::Configuration);
+        }
+        else if (key == "faults")
+        {
+            config.faults = read_faults(child, "");
         }
         else if (key == "vehicle_sil_simulation")
         {
@@ -498,6 +502,32 @@ std::optional<ParticipantRole> participant_role_named(std::string_view name) noe
         if (name == to_string(role))
         {
             return role;
+        }
+    }
+    return std::nullopt;
+}
+
+const char* to_string(CanFaultDirection direction)
+{
+    switch (direction)
+    {
+    case CanFaultDirection::Tx:
+        return "tx";
+    case CanFaultDirection::Rx:
+        return "rx";
+    case CanFaultDirection::Both:
+        return "both";
+    }
+    return "";
+}
+
+std::optional<CanFaultDirection> can_fault_direction_named(std::string_view name) noexcept
+{
+    for (const CanFaultDirection dir : kCanFaultDirections)
+    {
+        if (name == to_string(dir))
+        {
+            return dir;
         }
     }
     return std::nullopt;

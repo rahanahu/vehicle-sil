@@ -396,6 +396,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `record_after_fail_ms` | Virtual-time post-failure tail duration (an integer from 1 to 600000 ms) to continue passive sample recording into `--timeline` after a normal assertion or wait-timeout failure. Requires `scenario`. | `--record-after-fail-ms` |
 | `record_events` | `true` or `false`. Opts in to bounded recording of virtual-timestamped structured ECU events (`Ecu::log()` / `control::Agent::log()`) into `--timeline` (`events[]`). Raw `stdout`/`stderr` pipes remain wall-clock only and are not included. | `--record-events[=true\|false]` |
 | `record_can` | `true` or `false`. Opts in to bounded recording of virtual-timestamped CAN frames via passive RX-only SIL Kit CAN observers into `--timeline` (`can_frames[]`). Grounded virtual timestamps apply to time-synchronized participants; frames arriving with `timestamp < 0` (e.g. before the controller's first step) are dropped and counted instead of fabricating a timestamp, while once virtual time is running (`t >= 0`), SIL Kit stamps unsynchronized/bridge senders with the controller's current virtual step time. | `--record-can[=true\|false]` |
+| `faults` | Array of selective CAN communication fault rules (`network`, `participant`, optional `controller`, `direction`: `"tx"`/`"rx"`/`"both"`, `from_ms`, `until_ms`). Combined with rules from `simulation.yaml` and the scenario file for the run. | Request JSON / `serve` `intent` only (no CLI flag) |
 
 ### Arguments together with a request file
 
@@ -410,7 +411,7 @@ An argument wins over the file, field by field (including bidirectional override
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
 | `record` | The variable names of the file come first, followed by `--record` arguments, deduplicated while preserving first-seen order. |
 
-No argument takes away the file's `scenario` or one of its `params` (`--scenario` and `--param` only replace them): for a run without them, use a request file that does not have them. `late_tolerance_ms` has no CLI option and is set only in the request file (or `serve` `intent`).
+No argument takes away the file's `scenario` or one of its `params` (`--scenario` and `--param` only replace them): for a run without them, use a request file that does not have them. `late_tolerance_ms` and `faults` have no CLI options and are set only in the request file or `serve` `intent` (`faults` can also be declared in `simulation.yaml` and scenario files).
 
 Where a request file differs from the arguments:
 
@@ -425,6 +426,24 @@ Where a request file differs from the arguments:
 A participant in `disable`, `enable` or `manual` that the configuration file does not have is a usage error from the file too, as it is from an argument; the message names the key and the file (`manual Engine in bench.json: …`).
 
 A message about a value from the file names the key and the file, not an option: `speed 5 in bench.json is refused`. To run without a network that the file connects, the message says to take it out of `connect` in the file or to pass `--connect <network>=none`. With `"time_policy": "free"` in the file, the notes `outside-not-real-time` name the file too, because the file lifts the time lock for everyone who uses it (see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
+
+## Selective CAN fault injection
+
+When a run declares one or more CAN fault rules (combining `faults` from `simulation.yaml`, the scenario file, and the request file / `serve` `intent`), the launcher automatically starts `vehicle_sil_can_bus_simulator` as a per-run coordinated participant and records per-rule results in `--timeline` (`faults[]`, see [timeline.md](timeline.md)) and Events v4 (`"fault"` events, see [simulation-events.md](simulation-events.md)). Runs with no fault rules do not start `vehicle_sil_can_bus_simulator`.
+
+### TX confirmation and transmit buffer behavior
+
+When an ECU is disconnected with `ecu.connected = false` or its outgoing CAN traffic is suppressed (`direction: tx` or `both`), `RawChannel`, `eth::Channel`, and similar channel layers report only `TransmitEvent::Failed` at the end of the step and do **not** emit `TransmitCompleted` (`TxConfirmation`).
+
+- Embedded ECUs, integrated DLLs, or unlimited-retry senders that hold a transmit mailbox until `TxConfirmation` arrives can therefore fill or stall their sender-side transmit buffer while TX is suppressed.
+- To test receiver-side communication timeout or loss detection **without** stalling the sender's transmit buffer, inject an `rx`-only fault (`direction: rx`) on the receiving participant instead of suppressing `tx` on the sender.
+
+### Constraints of selective CAN faults
+
+- **Tap placement asymmetry**: Passive bus recording (`--record-can` / `can_frames[]`) observes frames at the simulated bus without mutating `can_frames[]`: frames canceled on `tx` do not appear on the bus, whereas frames suppressed only on `rx` at one receiver still appear on the bus and reach unaffected receivers. Conversely, ECU-local `TapPort` sits between the ECU and its SIL Kit port rather than inside `vehicle_sil_can_bus_simulator`.
+- **`1 × step_sim` causal delay**: Because `vehicle_sil_can_bus_simulator` resolves frames on coordinated `time_step_ms` (`step_sim`) boundaries, simulated CAN delivery incurs a `1 × step_sim` causal latency and fault windows are evaluated on `step_sim` boundaries.
+- **J1939 `announce_again()` difference (ECU disconnect vs bus fault)**: Reconnecting via `ecu.connected` (`false` → `true`) inside the ECU layer triggers an automatic J1939 `announce_again()` address-claim broadcast. Ending a selective CAN bus fault window (`faults`) inside `vehicle_sil_can_bus_simulator` keeps `ecu.connected == true` and does **not** automatically trigger `announce_again()`.
+- **J1939 TP RTS/CTS (`T2`/`T3`) continuation**: Selective CAN suppression does not reset active J1939 Transport Protocol RTS/CTS sessions; their `T2`/`T3` timers continue advancing in virtual time and time out normally.
 
 ## Stopping a run
 
@@ -1484,6 +1503,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 - With `--log-dir <dir>`, each run writes its participant logs under `<dir>/<run ID>/`.
 - With `--control-credentials <file>`, the credentials file is read again before each run so callers can rotate tokens per run.
 - Only one run is executed at a time. A `run` or `prepare` command received before the launcher finishes and emits `result` (returning `status.launcher_state` to `ready` or `unprepared`) is refused (`busy`); nothing is queued.
+- **Per-run fault isolation**: Selective CAN `faults` rules and `vehicle_sil_can_bus_simulator` child processes are strictly scoped to the run that declared them and are never retained in resident launcher state. Whether a fault-injected run completes normally or is stopped mid-fault before `until_ms`, a subsequent clean run starts without `vehicle_sil_can_bus_simulator` and carries over no fault state.
 - A run that fails, times out or is stopped is never retried automatically.
 
 ### Restrictions of `serve`

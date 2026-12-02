@@ -1842,13 +1842,14 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "record-events",
     "record-can",
     "dynamic-scenarios",
-    "can-live"
+    "can-live",
+    "faults"
   ]
 }
 )");
     // A build with the control server adds its features last.
     const std::string with = format_version_json({kControlServerFeature, kScenarioControlFeature, kScenarioTimeFeature});
-    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
+    CHECK(with.find("    \"connect-counts\",\n    \"state\",\n    \"time-policy\",\n    \"stdin-run-until\",\n    \"request\",\n    \"scenario-samples\",\n    \"run-stop-at\",\n    \"serve\",\n    \"check-file-only\",\n    \"serve-prepare\",\n    \"control-metrics\",\n    \"scenario-end-ms\",\n    \"scenario-handover\",\n    \"scenario-cases\",\n    \"scenario-templates\",\n    \"scenario-variable-compare\",\n    \"external-registry\",\n    \"record-signals\",\n    \"record-after-fail\",\n    \"manual-timeline\",\n    \"record-events\",\n    \"record-can\",\n    \"dynamic-scenarios\",\n    \"can-live\",\n    \"faults\",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n  ]") != std::string::npos);
 }
 
 TEST_CASE(event_stream_formats_prepare_and_status_replies)
@@ -2385,4 +2386,64 @@ can_status "run":"run-42","state":"ended","networks":["CAN_A","CAN_B"]}
         CHECK(sawRev2);
         CHECK(sawStopCmd);
     }
+}
+
+TEST_CASE(event_stream_formats_fault_events_within_run_window)
+{
+    Sink sink;
+    EventStreamOptions opts = Sink::quiet();
+    EventStream& stream = sink.start(opts);
+    auto win = stream.open_run("fault-run-1", 7);
+
+    FaultRun scheduled;
+    scheduled.index = 0;
+    scheduled.placement = "can_bus_simulator";
+    scheduled.network = "J1939_CAN";
+    scheduled.participant = "Engine";
+    scheduled.controller = "J1939_CAN";
+    scheduled.direction = config::CanFaultDirection::Tx;
+    scheduled.requested_start_ms = 300;
+    scheduled.requested_end_ms = 700;
+    scheduled.effective_start_ms = 300.0;
+    scheduled.effective_end_ms = 700.0;
+    scheduled.end_reason = FaultEndReason::ScheduledEnd;
+    scheduled.drop_counts = FaultDropCounts{4, 0};
+    scheduled.matched_controllers = 1;
+    win->fault(scheduled);
+
+    FaultRun openEnded;
+    openEnded.index = 1;
+    openEnded.placement = "can_bus_simulator";
+    openEnded.network = "J1939_CAN";
+    openEnded.participant = "Dashboard";
+    openEnded.direction = config::CanFaultDirection::Both;
+    openEnded.requested_start_ms = 500;
+    openEnded.requested_end_ms = std::nullopt;
+    openEnded.effective_start_ms = std::nullopt;
+    openEnded.effective_end_ms = std::nullopt;
+    openEnded.end_reason = FaultEndReason::RunEnded;
+    openEnded.drop_counts = FaultDropCounts{0, 0};
+    openEnded.matched_controllers = 0;
+    win->fault(openEnded);
+
+    CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
+    // Emitting after result() closes the window must be silently dropped.
+    win->fault(scheduled);
+
+    const auto lines = sink.lines();
+    std::vector<std::string> faultLines;
+    for (const std::string& line : lines)
+    {
+        if (line.find(R"("event":"fault")") != std::string::npos)
+        {
+            faultLines.push_back(line);
+        }
+    }
+    CHECK_EQ(faultLines.size(), std::size_t{2});
+    CHECK(faultLines[0].find(
+              R"("run":"fault-run-1","index":0,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Engine","controller":"J1939_CAN","direction":"tx","requested_start_ms":300,"requested_end_ms":700,"effective_start_ms":300,"effective_end_ms":700,"end_reason":"scheduled_end","drop_counts":{"tx_canceled":4,"rx_suppressed":0},"matched_controllers":1})") !=
+          std::string::npos);
+    CHECK(faultLines[1].find(
+              R"("run":"fault-run-1","index":1,"placement":"can_bus_simulator","network":"J1939_CAN","participant":"Dashboard","direction":"both","requested_start_ms":500,"requested_end_ms":null,"effective_start_ms":null,"effective_end_ms":null,"end_reason":"run_ended","drop_counts":{"tx_canceled":0,"rx_suppressed":0},"matched_controllers":0})") !=
+          std::string::npos);
 }

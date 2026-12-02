@@ -352,6 +352,10 @@ ParsedDeclaration DeclarationReader::read_header()
             out.end_ms_node = child;
             out.end_ms = read_header_millis(child, "end_ms", 0, "the virtual time when the scenario ends in milliseconds");
         }
+        else if (key == "faults")
+        {
+            out.faults_node = child;
+        }
         else
         {
             unknown_key(child, key, "", kTopKeys);

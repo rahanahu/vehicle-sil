@@ -10,6 +10,7 @@
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #include "vehicle_sil/can_netsim/network_simulator_config.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
+#include "vehicle_sil/json/json_writer.hpp"
 
 #include <silkit/SilKitVersion.hpp>
 #include <silkit/services/orchestration/string_utils.hpp>
@@ -82,7 +83,8 @@ void print_usage(std::FILE* to)
         "usage: vehicle_sil_can_bus_simulator [--version] [--help] [--name <participantName>]\n"
         "           [--connect-uri <silkitUri>] [--log <level>] [--participant-configuration <configuration>]\n"
         "           [--default-bitrate <bit/s>] [--transmit-queue <frames>] [--start-timeout-ms <ms>]\n"
-        "           [--fault <net>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>]... <configuration>\n"
+        "           [--fault <net>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>]...\n"
+        "           [--fault-report <path>] <configuration>\n"
         "  -v, --version                   print the version and exit\n"
         "  -h, --help                      print this help and exit\n"
         "  -n, --name <name>               participant name (default: NetworkSimulator)\n"
@@ -99,6 +101,7 @@ void print_usage(std::FILE* to)
         "  --start-timeout-ms <ms>         how long to wait for the simulation to start (default: 86400000)\n"
         "  --fault <spec>                  suppress CAN delivery in [from_ms, until_ms) (repeatable):\n"
         "                                  <network>:<participant>[/<controller>]:<tx|rx|both>:<from_ms>:<until_ms>\n"
+        "  --fault-report <path>           write per-rule fault telemetry as JSON at shutdown\n"
         "exit codes: 0 simulation shut down normally, 1 error during the simulation, 3 setup failure, 4 usage\n",
         to);
 }
@@ -114,6 +117,7 @@ struct Options
     std::size_t transmit_queue = 64;
     std::chrono::milliseconds start_timeout{std::chrono::hours(24)};
     std::vector<can::CanFaultRule> faults;
+    std::optional<std::string> fault_report;
     bool help = false;
     bool version = false;
 };
@@ -260,11 +264,20 @@ Options parse(const std::vector<std::string>& arguments)
         }
         else if (arg == "--start-timeout-ms")
         {
-            options.start_timeout = std::chrono::milliseconds(parse_number(arg, value(), 1, 365ull * 24 * 3600 * 1000));
+            // Match ecu_executable::kMaxMillis (1e12 ms) used by vehicle_sil_launch (--manual / --start-paused).
+            options.start_timeout = std::chrono::milliseconds(parse_number(arg, value(), 1, 1'000'000'000'000ull));
         }
         else if (arg == "--fault")
         {
             options.faults.push_back(parse_fault_rule(value()));
+        }
+        else if (arg == "--fault-report")
+        {
+            options.fault_report = std::string(value());
+            if (options.fault_report->empty())
+            {
+                throw cli::UsageError("--fault-report path must not be empty");
+            }
         }
         else if (arg.size() > 1 && arg[0] == '-')
         {
@@ -321,6 +334,105 @@ std::string participant_configuration(const Options& options)
         {"trace", "Trace"}, {"debug", "Debug"}, {"info", "Info"}, {"warn", "Warn"}, {"error", "Error"}, {"critical", "Critical"}};
     return default_participant_configuration_with(options.uri, "\"Logging\": {\"Sinks\": [{\"Type\": \"Stdout\", \"Level\": \"" +
                                                   kSilKitLevels.at(options.level) + "\"}]}");
+}
+
+const char* fault_direction_name(can::CanFaultDirection dir) noexcept
+{
+    switch (dir)
+    {
+    case can::CanFaultDirection::Tx:
+        return "tx";
+    case can::CanFaultDirection::Rx:
+        return "rx";
+    case can::CanFaultDirection::Both:
+        return "both";
+    }
+    return "unknown";
+}
+
+const char* fault_end_reason_name(can::CanFaultEndReason reason) noexcept
+{
+    switch (reason)
+    {
+    case can::CanFaultEndReason::ScheduledEnd:
+        return "scheduled_end";
+    case can::CanFaultEndReason::Cleared:
+        return "cleared";
+    case can::CanFaultEndReason::RunEnded:
+        return "run_ended";
+    case can::CanFaultEndReason::Aborted:
+        return "aborted";
+    }
+    return "unknown";
+}
+
+void write_ms(json::JsonWriter& w, std::string_view key, const std::optional<SimTime>& t)
+{
+    if (!t)
+    {
+        w.null(key);
+        return;
+    }
+    const std::int64_t ns = to_ns(*t);
+    if (ns % 1'000'000 == 0)
+    {
+        w.integer(key, ns / 1'000'000);
+    }
+    else
+    {
+        w.real(key, static_cast<double>(ns) / 1'000'000.0);
+    }
+}
+
+std::string format_fault_reports_json(const std::vector<can::CanFaultRuleReport>& reports)
+{
+    json::JsonWriter w;
+    w.begin_object();
+    w.begin_array("faults");
+    for (const auto& report : reports)
+    {
+        w.begin_object();
+        w.unsigned_integer("index", report.index);
+        w.string("placement", "can_bus_simulator");
+        w.string("network", report.rule.network);
+        w.string("participant", report.rule.participant);
+        if (!report.rule.controller.empty())
+        {
+            w.string("controller", report.rule.controller);
+        }
+        w.string("direction", fault_direction_name(report.rule.direction));
+        write_ms(w, "requested_start_ms", report.rule.from);
+        write_ms(w, "requested_end_ms", report.rule.until);
+        write_ms(w, "effective_start_ms", report.effective_start);
+        write_ms(w, "effective_end_ms", report.effective_end);
+        w.string("end_reason", fault_end_reason_name(report.end_reason));
+        w.begin_object("drop_counts");
+        w.unsigned_integer("tx_canceled", report.tx_canceled);
+        w.unsigned_integer("rx_suppressed", report.rx_suppressed);
+        w.end_object();
+        w.unsigned_integer("matched_controllers", report.matched_controllers);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+    return w.take() + "\n";
+}
+
+void write_fault_report(const std::string& path, const std::vector<can::CanFaultRuleReport>& reports)
+{
+    const std::string text = format_fault_reports_json(reports);
+    std::ofstream out(cli::utf8_path(path), std::ios::binary | std::ios::trunc);
+    if (!out)
+    {
+        throw std::runtime_error(path + ": cannot open fault report file for writing");
+    }
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.flush();
+    out.close();
+    if (!out)
+    {
+        throw std::runtime_error(path + ": failed to write fault report file");
+    }
 }
 
 } // namespace
@@ -438,6 +550,26 @@ int main(int argc, char** argv)
     runtime->stop("vehicle_sil_can_bus_simulator finished");
     static_cast<void>(simulator->report_unmatched_faults());
 
+    const bool aborted = !error.empty() || !state || *state != orch::ParticipantState::Shutdown;
+    if (aborted)
+    {
+        simulator->mark_aborted();
+    }
+
+    bool reportWriteFailed = false;
+    if (options.fault_report)
+    {
+        try
+        {
+            write_fault_report(*options.fault_report, simulator->fault_reports());
+        }
+        catch (const std::exception& e)
+        {
+            log(Level::Error, std::string("fault report: ") + e.what());
+            reportWriteFailed = true;
+        }
+    }
+
     for (const auto& network : networks)
     {
         const auto s = simulator->statistics(network);
@@ -457,6 +589,10 @@ int main(int argc, char** argv)
     if (!state || *state != orch::ParticipantState::Shutdown)
     {
         log(Level::Error, "final state " + (state ? orch::to_string(*state) : std::string("unknown")));
+        return cli::kExitFailed;
+    }
+    if (reportWriteFailed)
+    {
         return cli::kExitFailed;
     }
     log(Level::Info, "simulation shut down");

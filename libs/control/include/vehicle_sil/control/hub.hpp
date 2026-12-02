@@ -208,8 +208,9 @@ struct LatestValues
 {
     std::string participant;
     std::string incarnation;                  ///< of the sample's schema; "" if the hub has no such peer
-    std::shared_ptr<const Snapshot> snapshot; ///< nullptr: no sample since the incarnation connected (or no such peer)
+    std::shared_ptr<const Snapshot> snapshot; ///< nullptr: no live sample (none yet since connect, disconnected, or unknown)
     bool virtual_time = true;                 ///< PeerInfo::virtual_time (true if the hub has no such peer)
+    bool connected = false;                   ///< PeerInfo::connected (false if the hub has no such peer)
 };
 
 /// Whether no sample in `values` of a peer on the simulation's time (LatestValues::virtual_time)
@@ -425,6 +426,19 @@ public:
     /// it. Once this returns, the tap set before is not running and is not called again.
     void set_events_tap(EventsTap tap);
 
+    /// Called when a peer's connected incarnation disconnects (PeerInfo::connected transitions from
+    /// true to false in agent_disconnected() / agent_ended(), or a connected incarnation is
+    /// replaced by a different incarnation in agent_connected()): `participant` and the disconnected
+    /// `incarnation`.
+    using DisconnectTap = std::function<void(const std::string& participant, const std::string& incarnation)>;
+    /// Sets the one disconnect tap of the hub (empty: none): it is called under the hub's lock on
+    /// every true -> false transition of PeerInfo::connected in agent_disconnected() (including via
+    /// agent_ended()) and whenever agent_connected() replaces a connected incarnation with a
+    /// different incarnation. It must be short, must not wait and must not call the hub: with
+    /// control_silkit::HubTransport the whole simulation waits for it. Once this returns, the tap
+    /// set before is not running and is not called again.
+    void set_disconnect_tap(DisconnectTap tap);
+
 private:
     struct PeerEntry
     {
@@ -433,6 +447,10 @@ private:
         ConnectionId connection = 0;
         std::size_t max_pending = 0;
         std::shared_ptr<const Snapshot> latest;
+        /// True once a sample arrived on the current ConnectionId (cleared on disconnect and
+        /// whenever agent_connected() establishes a new connection so latest_of() / GetSnapshot /
+        /// GetValues never serve stale values from an earlier connection).
+        bool has_live_sample = false;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
         /// Of its incarnation, one per variable: what the schema declares until the agent says
         /// otherwise (agent_availability()).
@@ -503,6 +521,7 @@ private:
     std::vector<std::weak_ptr<Subscription>> subscriptions_;
     ValuesTap values_tap_;
     EventsTap events_tap_;
+    DisconnectTap disconnect_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
 };
 

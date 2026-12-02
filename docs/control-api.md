@@ -846,7 +846,7 @@ Assumptions and limits:
 | If the assumption does not hold | The launcher prints the warning `control-link-late-values`, and values may be missing even when `consistent` is true. |
 | "The values of a step" | The last sample read before that time. An Agent reads every `sample_period`, which can be longer than a step. |
 | Values of real-time peers (`virtual_time` false in `peers()`) | No guarantee. `consistent` is decided without looking at them. |
-| Disconnected peers | Their last values are included as they are. Check with `c.peers()` whether a peer is connected. |
+| Disconnected peers | Their stale last values are not returned as live values by `GetSnapshot` or `GetValues` (nor after a reconnect until a new sample arrives): `GetSnapshotReply.values` omits `snapshot`, `GetValues` returns `has_values = false`, and Python `snapshot().values` leaves the peer out. Check with `c.peers()` whether a peer is connected. |
 
 Which peers `values` contains:
 
@@ -855,7 +855,7 @@ Which peers `values` contains:
 | `values` in Python | Only peers that have values. Peers without values yet, participants without an Agent and unknown names are left out. |
 | The gRPC response (`GetSnapshotReply.values`) when names are given | One entry per name, in the order given (a repeated name once). |
 | The gRPC response when no names are given | The peers that have an Agent, in name order. |
-| A peer without values | Has no `snapshot`. |
+| A peer without live values | Has no `snapshot` (no sample yet, disconnected, or reconnected before a new sample arrives). |
 | A name without an Agent | Has no `incarnation` either. |
 | Order of the values | The order of the schema of that `incarnation` (`ListPeers`). |
 

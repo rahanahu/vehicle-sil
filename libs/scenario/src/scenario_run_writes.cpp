@@ -134,14 +134,22 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                 return false;
             }
             const std::string kind = step_kind_name(scenario_.steps[write.step].kind);
+            const Variable& var = variables_[motion.motion.variable];
+            const std::string& peer = scenario_.participants[v.participant].name;
             TimelineFailure failure;
             // Nothing was sent: the one write the step could not make.
             failure.writes.push_back(TimelineFailedWrite{
-                motion.motion.variable, write.at, std::nullopt, std::nullopt, false, "no value to start from"});
+                motion.motion.variable, write.at, std::nullopt, std::nullopt, false,
+                var.disconnected_at
+                    ? "participant '" + peer + "' disconnected at " + ms_text(*var.disconnected_at) + " ms"
+                    : std::string("no value to start from")});
             failure.write = 0;
             fail(write.step, write.at, "scenario-write",
-                 "the " + kind + " of " + v.text + " has no value to start from: no sample of its ECU has arrived before " +
-                     ms_text(write.at) + " ms and the scenario has not written it; " + motion.motion.hint,
+                 var.disconnected_at
+                     ? "the " + kind + " of " + v.text + " has no value to start from: participant '" + peer +
+                           "' disconnected at " + ms_text(*var.disconnected_at) + " ms; " + motion.motion.hint
+                     : "the " + kind + " of " + v.text + " has no value to start from: no sample of its ECU has arrived before " +
+                           ms_text(write.at) + " ms and the scenario has not written it; " + motion.motion.hint,
                  std::move(failure));
             return false;
         }

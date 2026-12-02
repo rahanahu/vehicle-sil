@@ -883,9 +883,114 @@
         }
       }
     },
+    "faults": {
+      "type": "array",
+      "description": "Per-rule selective CAN communication fault command and effective application telemetry on the same virtual time axis (ms), present only when the run declared at least one fault rule; omitted otherwise so clean runs stay unchanged. Observed CAN traffic in can_frames[] is never altered or synthesized from this array.",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "placement",
+          "network",
+          "participant",
+          "direction",
+          "requested_start_ms",
+          "effective_start_ms",
+          "effective_end_ms",
+          "end_reason",
+          "drop_counts",
+          "matched_controllers"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based rule index in the run's merged deterministic fault list (simulation config, then scenario, then run request)."
+          },
+          "placement": {
+            "type": "string",
+            "description": "Where the fault was applied in the simulation topology (currently \"can_bus_simulator\")."
+          },
+          "network": {
+            "type": "string",
+            "description": "The CAN network name targeted by the fault rule."
+          },
+          "participant": {
+            "type": "string",
+            "description": "The target SIL Kit participant name."
+          },
+          "controller": {
+            "type": "string",
+            "description": "Optional target SIL Kit CAN controller name within participant; omitted when the rule applies to all CAN controllers of participant on network."
+          },
+          "direction": {
+            "type": "string",
+            "description": "Suppressed frame direction: \"tx\", \"rx\", or \"both\"."
+          },
+          "requested_start_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Requested start of the half-open fault interval in virtual milliseconds."
+          },
+          "requested_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Optional/nullable requested end of the half-open fault interval in virtual milliseconds; null or omitted for open-ended faults."
+          },
+          "effective_start_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "First virtual-time step boundary (ms) at which the fault rule took effect; null if the rule never became active or matched no controllers."
+          },
+          "effective_end_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Virtual-time boundary (ms) at which the fault rule ceased to apply (scheduled end, clear time, or run termination); null if never applied."
+          },
+          "end_reason": {
+            "type": "string",
+            "description": "Why the fault rule ended: \"scheduled_end\", \"cleared\", \"run_ended\", or \"aborted\"."
+          },
+          "drop_counts": {
+            "type": "object",
+            "description": "Counts of CAN frame deliveries canceled or suppressed by this rule.",
+            "required": [
+              "tx_canceled",
+              "rx_suppressed"
+            ],
+            "properties": {
+              "tx_canceled": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of transmit requests canceled for controllers matched by this rule."
+              },
+              "rx_suppressed": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of incoming frame deliveries suppressed for controllers matched by this rule."
+              }
+            }
+          },
+          "matched_controllers": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of SIL Kit CAN controllers matched by this rule during the run (0 indicates an unmatched rule)."
+          }
+        }
+      }
+    },
     "findings": {
       "type": "array",
-      "description": "The findings of the check and of the run that are about the scenario (code scenario-...), as in `run --json`; and control-link-late-values (an ECU's values came later than promised: what such a run recorded may differ from run to run) with its severity and code only, the rest null. No other finding: nothing of the run's pace in real time.",
+      "description": "The findings of the check and of the run that are about the scenario (code scenario-...) or CAN fault injection (code fault-...), as in `run --json`; and control-link-late-values (an ECU's values came later than promised: what such a run recorded may differ from run to run) with its severity and code only, the rest null. No other finding: nothing of the run's pace in real time.",
       "items": {
         "type": "object",
         "required": [

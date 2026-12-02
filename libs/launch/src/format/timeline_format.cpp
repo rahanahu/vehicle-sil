@@ -591,6 +591,43 @@ void write_can_frames(JsonWriter& w, const TimelineInput& input)
     w.end_array();
 }
 
+void write_faults(JsonWriter& w, const std::vector<runner::FaultRun>& faults)
+{
+    w.begin_array("faults");
+    for (const runner::FaultRun& f : faults)
+    {
+        w.begin_object();
+        w.unsigned_integer("index", f.index);
+        w.string("placement", f.placement);
+        w.string("network", f.network);
+        w.string("participant", f.participant);
+        if (f.controller && !f.controller->empty())
+        {
+            w.string("controller", *f.controller);
+        }
+        w.string("direction", config::to_string(f.direction));
+        w.integer("requested_start_ms", f.requested_start_ms);
+        if (f.requested_end_ms)
+        {
+            w.integer("requested_end_ms", *f.requested_end_ms);
+        }
+        else
+        {
+            w.null("requested_end_ms");
+        }
+        w.real("effective_start_ms", f.effective_start_ms);
+        w.real("effective_end_ms", f.effective_end_ms);
+        w.string("end_reason", runner::fault_end_reason_name(f.end_reason));
+        w.begin_object("drop_counts");
+        w.unsigned_integer("tx_canceled", f.drop_counts.tx_canceled);
+        w.unsigned_integer("rx_suppressed", f.drop_counts.rx_suppressed);
+        w.end_object();
+        w.unsigned_integer("matched_controllers", f.matched_controllers);
+        w.end_object();
+    }
+    w.end_array();
+}
+
 void write_limits(JsonWriter& w, const TimelineInput& input, bool include_events, bool include_can)
 {
     const scenario::TimelineLimits limits = input.record != nullptr ? input.record->limits() : scenario::TimelineLimits{};
@@ -665,7 +702,7 @@ bool timeline_takes_finding(const std::string& code, bool& code_only)
     // Not "behind-real-time": how well the run kept its pace changes nothing of what the
     // scenario wrote and saw in virtual time, and the file must not differ for it.
     code_only = code == "control-link-late-values";
-    return code_only || code.rfind("scenario-", 0) == 0;
+    return code_only || code.rfind("scenario-", 0) == 0 || code.rfind("fault-", 0) == 0;
 }
 
 std::string format_timeline_json(const TimelineInput& input)
@@ -734,6 +771,10 @@ std::string format_timeline_json(const TimelineInput& input)
     if (include_can)
     {
         write_can_frames(w, input);
+    }
+    if (!input.faults.empty())
+    {
+        write_faults(w, input.faults);
     }
     w.begin_array("findings");
     for (const config::Finding& finding : input.findings)

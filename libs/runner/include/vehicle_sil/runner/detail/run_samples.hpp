@@ -59,6 +59,14 @@ public:
         std::uint64_t agent_dropped = 0;
     };
 
+    /// One peer disconnect observed via Hub::set_disconnect_tap(), stamped with controller virtual
+    /// time (`now_()`) rather than wall-clock time.
+    struct DisconnectEvent
+    {
+        std::size_t participant = 0; ///< index in `names_`
+        SimTime at{};                ///< controller virtual time when the disconnect was observed
+    };
+
     /// `names`: the participants in the order of the configuration (the places the samples are
     /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
@@ -103,6 +111,8 @@ public:
     /// The scenario's samples since the last call, in the order taken: the participant's place in
     /// the configuration, the sample.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take();
+    /// Peer disconnect events observed for the active scenario since the last call, in arrival order.
+    [[nodiscard]] std::vector<DisconnectEvent> take_disconnects();
     /// The manual timeline recorder's samples since the last call.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
     /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
@@ -138,6 +148,7 @@ private:
     std::vector<Kept> kept_;
     std::vector<std::string> scenario_; ///< per participant: the agent whose samples the scenario gets; empty: no scenario runs
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> scenario_queue_;
+    std::vector<DisconnectEvent> disconnect_queue_;
     std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;
     bool events_recording_ = false;

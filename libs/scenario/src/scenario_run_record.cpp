@@ -49,6 +49,8 @@ void ScenarioEngine::finish_failing_tail(SimTime to)
     phase_ = Phase::Over;
     samples_.clear();
     samples_.resize(scenario_.participants.size());
+    disconnects_.clear();
+    disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();
     extra_samples_.resize(extra_participants_.size());
     left_.clear();

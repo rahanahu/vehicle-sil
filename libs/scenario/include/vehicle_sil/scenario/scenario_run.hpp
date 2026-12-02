@@ -390,6 +390,10 @@ public:
     /// mismatched peers are skipped cleanly without affecting scenario steps or verdicts.
     void begin_extra(const std::vector<EnginePeer>& peers);
     void sample(std::size_t participant, std::shared_ptr<const control::Snapshot> sample);
+    /// Records that a scenario participant disconnected at virtual time `at`. From `at` onward
+    /// (until a newer sample with `sample->time > at` arrives from that participant), its
+    /// variables are unavailable and cannot satisfy conditions or seed motions.
+    void peer_disconnected(std::size_t participant, SimTime at);
     /// Queues a sample for an extra-only participant (index in extra_participants()). Recorded
     /// only into TimelineRecord; never participates in scenario condition evaluation or verdicts.
     void extra_sample(std::size_t extra_participant, std::shared_ptr<const control::Snapshot> sample);
@@ -422,6 +426,7 @@ private:
         std::string problem;              ///< why it cannot be used in this run, or ""
         std::optional<control::Value> value; ///< of the latest sample looked at
         std::optional<SimTime> value_time;
+        std::optional<SimTime> disconnected_at; ///< set on peer disconnect at t_disc; cleared by sample with t > t_disc
     };
     struct Watch
     {
@@ -578,6 +583,7 @@ private:
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
+    std::vector<std::deque<SimTime>> disconnects_; ///< per participant, disconnect timestamps not looked at yet
     std::vector<std::string> extra_participants_;
     std::vector<ExtraVariable> extra_variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> extra_samples_;

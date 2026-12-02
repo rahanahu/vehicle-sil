@@ -90,6 +90,7 @@ Top-level keys:
 | `participants` | Yes | Array of participants (at least one) | |
 | `variants` | | Variants (variant name → its differences from the common part; see [Variants](#variants-variants---variant)) | The configuration file has no variants |
 | `params` | | Values of scenario parameters (name → value; see [Scenario parameters](#scenario-parameters-params---param)) | |
+| `faults` | | Selective CAN communication fault rules (see [Selective CAN fault injection](#selective-can-fault-injection-faults)) | No fault rules |
 
 Keys of each element of `networks` (list every network that the ECUs use):
 
@@ -114,6 +115,17 @@ Keys of each element of `participants`:
 | `participants[].variables` | | Variable map (see [Matching variable names and values](#matching-variable-names-and-values-variables)) | Variables appear under the executable's names |
 | `participants[].network_names` | | Network name map, from the simulation's names (the names in `networks`) to the names this executable uses in its code (see [Matching network names](#matching-network-names-network_names)) | Networks keep the executable's names |
 | `participants[].j1939_nodes` | | Other addresses and NAME fields for the J1939 nodes of this executable, one entry for each node (see [Matching J1939 addresses and NAMEs](#matching-j1939-addresses-and-names-j1939_nodes)) | Nodes keep the values in the executable's code |
+
+Keys of each element of `faults` (selective CAN fault rules):
+
+| Key | Required | Value |
+|---|---|---|
+| `faults[].network` | Yes | Name of a CAN network from `networks` |
+| `faults[].participant` | Yes | Target SIL Kit participant name |
+| `faults[].controller` | | Target CAN controller name on `participant`. If omitted, matches all CAN controllers of `participant` on `network` |
+| `faults[].direction` | Yes | Traffic direction to suppress: `tx` (outgoing), `rx` (incoming), or `both` |
+| `faults[].from_ms` | Yes | Inclusive start of the fault window in virtual milliseconds (`0 <= from_ms < until_ms <= 10^12`) |
+| `faults[].until_ms` | Yes | Exclusive end of the fault window in virtual milliseconds (`from_ms < until_ms <= 10^12`) |
 
 Notes on individual keys:
 
@@ -146,6 +158,8 @@ To migrate from format 1, set `vehicle_sil_simulation: 2`, move `stop_at_ms` and
 **`variants`**: A configuration file with variants needs `--variant <name>` for `check` and `run`.
 
 **`params`**: The values are substituted for `${name}` in the scenario.
+
+**`faults`**: Selective CAN communication fault rules active over half-open virtual-time intervals `[from_ms, until_ms)`. Rules from `simulation.yaml`, the scenario file, and the run request are combined for the run.
 
 ### Syntax rules
 
@@ -876,6 +890,29 @@ A later value replaces an earlier one, in this order:
 - `params` of the configuration file and of the variants may contain names that the scenario does not use, because one configuration file runs several scenarios.
 
 For the syntax and the errors, see "Variants and parameters" in [scenario.md](scenario.md#variants-and-parameters).
+
+### Selective CAN fault injection (`faults`)
+
+`faults` declares selective CAN communication fault rules executed by `vehicle_sil_can_bus_simulator` on a CAN network without modifying ECU code. Each entry suppresses outgoing (`tx`), incoming (`rx`), or bidirectional (`both`) CAN traffic for the target `participant` (and optionally a specific `controller`) during the half-open virtual-time window `[from_ms, until_ms)`:
+
+```yaml
+faults:
+  - network: J1939_CAN
+    participant: Engine
+    direction: tx
+    from_ms: 200
+    until_ms: 800
+  - network: J1939_CAN
+    participant: Dashboard
+    controller: J1939_CAN
+    direction: rx
+    from_ms: 1000
+    until_ms: 1500
+```
+
+- **Per-run automatic management**: Whenever a run has one or more fault rules (from `simulation.yaml`, a scenario file, or a run request), the launcher automatically starts and stops `vehicle_sil_can_bus_simulator` for that run as a coordinated participant with a generated per-run simulator configuration. Runs with no fault rules do not start `vehicle_sil_can_bus_simulator`.
+- **Automatic `time_step_ms` preserved**: Do not add `vehicle_sil_can_bus_simulator` manually to `participants` with `describe: false`. Because the launcher manages it per run outside `participants`, automatic step resolution (`plan_time_step()`) keeps full visibility of the described ECUs instead of degrading to a 1 ms fallback or suppressing coarse-step warnings.
+- **Validation and runtime details**: Fault rules are checked by `vehicle_sil_launch check` (see [simulation-check.md](simulation-check.md#finding-codes)). For runtime semantics, TX confirmation/buffer behavior, and simulator constraints, see [simulation-run.md](simulation-run.md).
 
 ## Arguments and exit codes
 

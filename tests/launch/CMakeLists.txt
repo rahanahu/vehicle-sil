@@ -555,6 +555,30 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
                        launch_run.connect_nothing_received launch_run.timeline_events PROPERTIES COST 6)
 endif()
 
+if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_can_bus_simulator AND TARGET vehicle_sil_engine_ecu AND
+   TARGET vehicle_sil_dashboard_ecu AND TARGET standard_silkit_participant)
+  add_executable(vehicle_sil_launch_faults_test launch_run_faults.cpp)
+  target_link_libraries(vehicle_sil_launch_faults_test PRIVATE vehicle_sil_test_process vehicle_sil::config
+                        vehicle_sil::core vehicle_sil::can_silkit SilKit::SilKit rapidyaml)
+  vehicle_sil_target_defaults(vehicle_sil_launch_faults_test)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_faults_test)
+  add_dependencies(vehicle_sil_launch_faults_test vehicle_sil_launch vehicle_sil_can_bus_simulator
+                   vehicle_sil_engine_ecu vehicle_sil_dashboard_ecu standard_silkit_participant)
+  vehicle_sil_add_scenario_tests(vehicle_sil_launch_faults_test
+    PREFIX launch_run.faults LABELS integration launch TIMEOUT 300
+    WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/run_faults
+    SCENARIOS
+      acceptance
+      serve_isolation
+      unmatched_and_strict
+    ARGS --launch $<TARGET_FILE:vehicle_sil_launch>
+         --fault-sim $<TARGET_FILE:vehicle_sil_can_bus_simulator>
+         --engine $<TARGET_FILE:vehicle_sil_engine_ecu>
+         --dashboard $<TARGET_FILE:vehicle_sil_dashboard_ecu>
+         --standard-peer $<TARGET_FILE:standard_silkit_participant>)
+  set_tests_properties(launch_run.faults.acceptance launch_run.faults.serve_isolation PROPERTIES COST 12)
+endif()
+
 # The run of vehicle_sil_launch as a library, whose hub the caller keeps from the start window on:
 # a parameter written in the window before the start is what each ECU's process sees in its step
 # at 0, and the values the hub has at the end are those of the last steps.

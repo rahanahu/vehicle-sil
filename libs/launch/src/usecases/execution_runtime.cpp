@@ -154,10 +154,6 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
         out.request.intent = submission.intent;
         out.request.origin = submission.origin;
     }
-    if (out.request.intent.connect.empty())
-    {
-        out.request.host.tool_directory.clear();
-    }
     out.request.host.timeline = submission.timeline;
     if (!base.host.log_dir.empty())
     {

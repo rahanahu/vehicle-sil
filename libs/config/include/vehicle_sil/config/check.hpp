@@ -316,6 +316,37 @@ struct ConfigConnect
 [[nodiscard]] ConfigConnect connect_for_config(const SimulationConfig& config, std::span<const ConnectRequest> connect,
                                                const RequestOrigin& origin);
 
+/// Executable stem of the CAN network simulator started when CAN fault rules are declared.
+inline constexpr std::string_view kCanBusSimulatorTool = "vehicle_sil_can_bus_simulator";
+
+/// One declared CAN fault rule together with its source file and list index for check_faults().
+struct FaultEntry
+{
+    CanFaultConfig fault;
+    /// Declaring file as shown ("" for the configuration file, scenario path, or request file path).
+    std::string file{};
+    /// 0-based index within the declaring file's "faults" list.
+    std::size_t index = 0;
+};
+
+/// Tool lookup for vehicle_sil_can_bus_simulator used by check_faults() (same pattern as ConnectTools).
+struct FaultTools
+{
+    /// Where the tool of that name is (find_tool() in launch/probe.hpp), or empty.
+    std::function<std::optional<std::filesystem::path>(std::string_view)> find;
+    /// The first place `find` looks (RunHost::tool_directory), for the message when it finds nothing.
+    std::filesystem::path launcher_dir{};
+};
+
+/// Validates declared CAN selective fault rules (`config.faults`, `scenario.faults`, `intent.faults`)
+/// against the configuration's networks, participants, participant descriptions, resolved RunTiming,
+/// and (when `tools` is provided) availability of vehicle_sil_can_bus_simulator. Pure.
+[[nodiscard]] std::vector<Finding> check_faults(const SimulationConfig& config,
+                                                const std::vector<ParticipantResult>& results,
+                                                const std::optional<RunTiming>& timing,
+                                                std::span<const FaultEntry> entries,
+                                                const FaultTools* tools = nullptr);
+
 /// check --compare-commands: whether the commands that run are the same as in another file
 /// (compare_commands()).
 enum class CommandsCompared

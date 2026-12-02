@@ -90,6 +90,7 @@ participants:
 | `participants` | はい | participant の配列（1 つ以上） | |
 | `variants` | | 機種の対応（機種の名前 → 共通の部分との差分。[機種](#機種variants--variant)） | 機種のない設定ファイルです |
 | `params` | | シナリオのパラメーターの値（名前 → 値。[シナリオのパラメーター](#シナリオのパラメーターparams--param)） | |
+| `faults` | | CAN の選択的な通信障害ルール（[CAN 選択通信障害注入](#can-選択通信障害注入faults)） | 障害ルールなし |
 
 `networks` の要素のキーは次のとおりです。ECU が使うネットワークは、すべて `networks` に書きます。
 
@@ -114,6 +115,17 @@ participants:
 | `participants[].variables` | | 変数の対応表（[変数の名前と値を合わせる](#変数の名前と値を合わせるvariables)） | 変数は、実行ファイルの名前のまま見えます |
 | `participants[].network_names` | | ネットワークの名前の対応。シミュレーションの名前（`networks` の名前）から、この実行ファイルがコードで使っている名前への対応を書きます（[ネットワークの名前を合わせる](#ネットワークの名前を合わせるnetwork_names)） | ネットワークは、実行ファイルの名前のままです |
 | `participants[].j1939_nodes` | | この実行ファイルの J1939 のノードの、別のアドレスと NAME の欄。ノードごとに 1 行です（[J1939 のアドレスと NAME を合わせる](#j1939-のアドレスと-name-を合わせるj1939_nodes)） | ノードは、実行ファイルのコードの値のままです |
+
+`faults` の要素のキー（CAN 選択通信障害ルール）は次のとおりです。
+
+| キー | 必須 | 値 |
+|---|---|---|
+| `faults[].network` | はい | `networks` に書いた CAN ネットワークの名前 |
+| `faults[].participant` | はい | 対象とする SIL Kit participant 名 |
+| `faults[].controller` | | 対象とする `participant` 上の CAN コントローラー名。省略すると `network` 上の当該 `participant` の全 CAN コントローラーに一致 |
+| `faults[].direction` | はい | 遮断する通信方向: `tx`（送信）、`rx`（受信）、`both`（双方向） |
+| `faults[].from_ms` | はい | 障害区間の開始時刻（仮想ミリ秒、区間内に含む。`0 <= from_ms < until_ms <= 10^12`） |
+| `faults[].until_ms` | はい | 障害区間の終了時刻（仮想ミリ秒、区間内に含まない。`from_ms < until_ms <= 10^12`） |
 
 キーごとの補足です。
 
@@ -146,6 +158,8 @@ participants:
 **`variants`**: 機種を書いた設定ファイルは、`check` と `run` に `--variant <名前>` が必要です。
 
 **`params`**: 値は、シナリオの `${name}` に反映されます。
+
+**`faults`**: 半開区間 `[from_ms, until_ms)`（仮想時刻、ミリ秒）で有効になる CAN の選択的な通信障害ルールです。`simulation.yaml`、シナリオファイル、要求ファイルの各 `faults` は Run 実行時に統合されます。
 
 ### 書き方のルール
 
@@ -874,6 +888,29 @@ variants:
 - 設定ファイルと機種の `params` には、シナリオが使わない名前があってもかまいません（1 つの設定ファイルで、いくつものシナリオを実行するため）。
 
 書き方とエラーは [scenario.md](scenario.md) の「機種とパラメーター」にあります。
+
+### CAN 選択通信障害注入（`faults`）
+
+`faults` は、ECU のコードを変更せずに `vehicle_sil_can_bus_simulator` で CAN ネットワーク上の選択的な通信障害を注入するルールを宣言します。各エントリは、対象の `participant`（任意で特定の `controller`）について、半開区間 `[from_ms, until_ms)` のあいだ送信（`tx`）、受信（`rx`）、または双方向（`both`）の CAN 通信を遮断します。
+
+```yaml
+faults:
+  - network: J1939_CAN
+    participant: Engine
+    direction: tx
+    from_ms: 200
+    until_ms: 800
+  - network: J1939_CAN
+    participant: Dashboard
+    controller: J1939_CAN
+    direction: rx
+    from_ms: 1000
+    until_ms: 1500
+```
+
+- **Run 単位の自動管理**: 障害ルールが 1 件以上指定されている Run（`simulation.yaml`、シナリオファイル、要求ファイルのいずれか）では、ランチャーが Run ごとにシミュレーター設定を生成し、`vehicle_sil_can_bus_simulator` を協調 participant として自動的に起動・終了管理します。障害ルールが 0 件の Run では起動しません。
+- **`time_step_ms` 自動決定の維持**: `vehicle_sil_can_bus_simulator` を `describe: false` の participant として `participants` に手動追加しないでください。ランチャーが `participants` の外で Run 単位に自動管理するため、`plan_time_step()` の自動ステップ決定は全 ECU の周期情報を維持したまま行われ、1 ms へのフォールバック劣化や粗いステップ幅の警告抑止を起こしません。
+- **検証と実行時の詳細**: 障害ルールの検証コードは [simulation-check.md](simulation-check.md#指摘のコード) を、実行時の挙動・送信バッファの注意点・制約事項は [simulation-run.md](simulation-run.md) を参照してください。
 
 ## 引数と終了コード
 

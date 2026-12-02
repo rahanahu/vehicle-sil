@@ -17,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -118,15 +120,14 @@ public:
         model_(CanBusModelOptions{options.default_bitrate, options.transmit_queue_capacity})
     {
         bitrate_.store(options.default_bitrate, std::memory_order_relaxed);
-        for (const auto& rule : options_.faults)
+        for (std::size_t i = 0; i < options_.faults.size(); ++i)
         {
+            const auto& rule = options_.faults[i];
             if (rule.network == name_)
             {
-                faults_.push_back(rule);
+                fault_slots_.emplace_back(i, rule);
             }
         }
-        rule_matched_controllers_.assign(faults_.size(), 0);
-        rule_warned_unmatched_.assign(faults_.size(), false);
     }
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
@@ -165,14 +166,14 @@ public:
         discovered_.push_back(CanSimulatedControllerInfo{
             descriptor, stored.participant_name, stored.controller_name, stored.network_name,
             stored.metadata_resolved, stored.discovered_before_step0});
-        for (std::size_t r = 0; r < faults_.size(); ++r)
+        for (auto& slot : fault_slots_)
         {
-            if (rule_matches_controller(faults_[r], stored.participant_name, stored.controller_name))
+            if (rule_matches_controller(slot.rule, stored.participant_name, stored.controller_name))
             {
-                ++rule_matched_controllers_[r];
+                ++slot.matched_controllers;
             }
         }
-        if (!metadataFound && !faults_.empty())
+        if (!metadataFound && !fault_slots_.empty())
         {
             warnings_.push_back("network '" + name_ + "': controller " + std::to_string(descriptor) +
                                 " metadata could not be resolved; participant/controller fault rules cannot match it");
@@ -328,16 +329,18 @@ public:
         std::optional<std::uint32_t> bitrate;
         bool hasProducer = false;
         const auto stepNs = (step - SimDuration::zero()).count();
+        const SimTime stepEnd = now + step;
         step_ns_.store(stepNs, std::memory_order_relaxed);
         {
             const std::lock_guard lock(mutex_);
             warnings.swap(warnings_);
             infos.swap(infos_);
-            if (!faults_.empty() && (!last_checked_step_ || *last_checked_step_ != step))
+            if (!fault_slots_.empty() && (!last_checked_step_ || *last_checked_step_ != step))
             {
                 last_checked_step_ = step;
-                for (const auto& rule : faults_)
+                for (const auto& slot : fault_slots_)
                 {
+                    const auto& rule = slot.rule;
                     const auto fromNs = to_ns(rule.from);
                     const auto untilNs = to_ns(rule.until);
                     if (untilNs - fromNs < stepNs || fromNs % stepNs != 0 || untilNs % stepNs != 0)
@@ -348,12 +351,17 @@ public:
                     }
                 }
             }
-            for (std::size_t r = 0; r < faults_.size(); ++r)
+            for (auto& slot : fault_slots_)
             {
-                if (!rule_warned_unmatched_[r] && rule_matched_controllers_[r] == 0 && now >= faults_[r].until)
+                const SimTime endBound = effective_until(slot);
+                if (slot.matched_controllers > 0 && stepEnd > slot.rule.from && now < endBound)
                 {
-                    rule_warned_unmatched_[r] = true;
-                    warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(faults_[r]) +
+                    record_rule_effective_start(slot, std::max(now, slot.rule.from));
+                }
+                if (!slot.warned_unmatched && slot.matched_controllers == 0 && now >= endBound)
+                {
+                    slot.warned_unmatched = true;
+                    warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(slot.rule) +
                                        " matched 0 controllers");
                 }
             }
@@ -430,6 +438,7 @@ public:
         }
         if (!hasProducer)
         {
+            record_last_step_end(stepEnd);
             return;
         }
         auto& producer = static_cast<ns::Can::ICanEventProducer&>(*producer_);
@@ -460,6 +469,7 @@ public:
             {
                 const SimTime cancelAt = std::max(inflight_cut_->cut_at, last_tx_end_[inflight_cut_->sender_index]);
                 fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                record_tx_cancel_for_sender(inflight_cut_->sender_index, inflight_cut_->cut_at, 1);
                 refuse(inflight_cut_->sender, inflight_cut_->frame.id, inflight_cut_->user_context,
                        sk::CanTransmitStatus::Canceled, cancelAt);
                 model_.truncate_bus_free(inflight_cut_->cut_at);
@@ -492,7 +502,7 @@ public:
         // at `now` BEFORE draining `inbox_` ensures queued frames are canceled before newer
         // requests drained at `now`.
         const auto cancel_active_tx = [&](SimTime segStart) {
-            if (faults_.empty())
+            if (fault_slots_.empty())
             {
                 return;
             }
@@ -506,7 +516,11 @@ public:
                         refuse(sender, r.frame.id, reinterpret_cast<void*>(r.context),
                                sk::CanTransmitStatus::Canceled, cancelAt);
                     });
-                    fault_tx_canceled_.fetch_add(removed, std::memory_order_relaxed);
+                    if (removed > 0)
+                    {
+                        fault_tx_canceled_.fetch_add(removed, std::memory_order_relaxed);
+                        record_tx_cancel_for_sender(idx, segStart, removed);
+                    }
                 }
             }
         };
@@ -528,6 +542,7 @@ public:
             {
                 const SimTime cancelAt = std::max(now, last_tx_end_[*accepted.index]);
                 fault_tx_canceled_.fetch_add(1, std::memory_order_relaxed);
+                record_tx_cancel_for_sender(*accepted.index, now, 1);
                 refuse(request.sender, request.frame.id, request.user_context, sk::CanTransmitStatus::Canceled, cancelAt);
                 return;
             }
@@ -538,22 +553,23 @@ public:
             }
         });
 
-        const SimTime stepEnd = now + step;
         edges_.clear();
         edges_.push_back(now);
-        for (const auto& rule : faults_)
+        for (const auto& slot : fault_slots_)
         {
+            const auto& rule = slot.rule;
             if (rule.direction == CanFaultDirection::Rx)
             {
                 continue;
             }
+            const SimTime endBound = effective_until(slot);
             if (rule.from > now && rule.from < stepEnd)
             {
                 edges_.push_back(rule.from);
             }
-            if (rule.until > now && rule.until < stepEnd)
+            if (endBound > now && endBound < stepEnd)
             {
-                edges_.push_back(rule.until);
+                edges_.push_back(endBound);
             }
         }
         edges_.push_back(stepEnd);
@@ -597,7 +613,7 @@ public:
                     {
                         senderPresent = true;
                     }
-                    else if (overlaps_rx_cut_meta(pc.participant_name, pc.controller_name, tx.start, tx.end))
+                    else if (suppress_rx_cut_meta(pc.participant_name, pc.controller_name, tx.start, tx.end))
                     {
                         fault_rx_suppressed_.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -625,6 +641,7 @@ public:
                 }
             });
         }
+        record_last_step_end(stepEnd);
     }
 
     std::size_t report_unmatched_faults()
@@ -633,15 +650,15 @@ public:
         std::vector<std::string> warnings;
         {
             const std::lock_guard lock(mutex_);
-            for (std::size_t r = 0; r < faults_.size(); ++r)
+            for (auto& slot : fault_slots_)
             {
-                if (rule_matched_controllers_[r] == 0)
+                if (slot.matched_controllers == 0)
                 {
                     ++unmatchedCount;
-                    if (!rule_warned_unmatched_[r])
+                    if (!slot.warned_unmatched)
                     {
-                        rule_warned_unmatched_[r] = true;
-                        warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(faults_[r]) +
+                        slot.warned_unmatched = true;
+                        warnings.push_back("network '" + name_ + "': fault rule " + describe_rule(slot.rule) +
                                            " matched 0 controllers");
                     }
                 }
@@ -680,7 +697,111 @@ public:
         return discovered_;
     }
 
+    void append_fault_reports(bool aborted, std::vector<CanFaultRuleReport>& out) const
+    {
+        if (fault_slots_.empty())
+        {
+            return;
+        }
+        std::vector<std::size_t> matched;
+        matched.reserve(fault_slots_.size());
+        {
+            const std::lock_guard lock(mutex_);
+            for (const auto& slot : fault_slots_)
+            {
+                matched.push_back(slot.matched_controllers);
+            }
+        }
+        const std::int64_t lastStepEndNs = last_step_end_ns_.load(std::memory_order_acquire);
+        const std::optional<SimTime> lastStepEnd =
+            lastStepEndNs != kUnsetNs ? std::optional<SimTime>(SimTime{} + std::chrono::nanoseconds(lastStepEndNs))
+                                      : std::nullopt;
+
+        std::size_t idx = 0;
+        for (const auto& slot : fault_slots_)
+        {
+            const auto& rule = slot.rule;
+            CanFaultRuleReport report;
+            report.index = slot.id;
+            report.rule = rule;
+            report.tx_canceled = slot.tx_canceled.load(std::memory_order_relaxed);
+            report.rx_suppressed = slot.rx_suppressed.load(std::memory_order_relaxed);
+            report.matched_controllers = static_cast<std::uint64_t>(matched[idx]);
+
+            const std::int64_t clearedNs = slot.cleared_at_ns.load(std::memory_order_acquire);
+            const std::optional<SimTime> clearedAt =
+                clearedNs != kUnsetNs ? std::optional<SimTime>(SimTime{} + std::chrono::nanoseconds(clearedNs))
+                                      : std::nullopt;
+            const SimTime endBound = clearedAt ? std::min(*clearedAt, rule.until) : rule.until;
+
+            const std::int64_t effStartNs = slot.effective_start_ns.load(std::memory_order_acquire);
+            if (effStartNs != kUnsetNs)
+            {
+                const SimTime effStart = SimTime{} + std::chrono::nanoseconds(effStartNs);
+                report.effective_start = effStart;
+                if (clearedAt)
+                {
+                    report.effective_end = std::max(endBound, effStart);
+                }
+                else if (lastStepEnd)
+                {
+                    report.effective_end = std::min(std::max(*lastStepEnd, effStart), rule.until);
+                }
+                else
+                {
+                    report.effective_end = effStart;
+                }
+            }
+
+            const bool reachedUntil = lastStepEnd && *lastStepEnd >= rule.until;
+            if (clearedAt && *clearedAt < rule.until)
+            {
+                report.end_reason = CanFaultEndReason::Cleared;
+            }
+            else if (reachedUntil)
+            {
+                report.end_reason = CanFaultEndReason::ScheduledEnd;
+            }
+            else if (aborted)
+            {
+                report.end_reason = CanFaultEndReason::Aborted;
+            }
+            else
+            {
+                report.end_reason = CanFaultEndReason::RunEnded;
+            }
+
+            out[report.index] = std::move(report);
+            ++idx;
+        }
+    }
+
 private:
+    static constexpr std::int64_t kUnsetNs = std::numeric_limits<std::int64_t>::min();
+
+    struct FaultSlot
+    {
+        std::size_t id = 0; ///< Stable 0-based rule ID/index from CanBusSimulatorOptions::faults.
+        CanFaultRule rule;
+        std::size_t matched_controllers = 0; ///< Guarded by mutex_.
+        bool warned_unmatched = false;       ///< Guarded by mutex_.
+        std::atomic<std::uint64_t> tx_canceled{0};
+        std::atomic<std::uint64_t> rx_suppressed{0};
+        std::atomic<std::int64_t> effective_start_ns{kUnsetNs};
+        std::atomic<std::int64_t> cleared_at_ns{kUnsetNs}; ///< Reserved for future dynamic clear.
+
+        FaultSlot(std::size_t ruleId, CanFaultRule ruleValue) : id(ruleId), rule(std::move(ruleValue)) {}
+    };
+
+    [[nodiscard]] static SimTime effective_until(const FaultSlot& slot) noexcept
+    {
+        const std::int64_t clearedNs = slot.cleared_at_ns.load(std::memory_order_acquire);
+        if (clearedNs != kUnsetNs)
+        {
+            return std::min(slot.rule.until, SimTime{} + std::chrono::nanoseconds(clearedNs));
+        }
+        return slot.rule.until;
+    }
     struct Controller
     {
         std::optional<std::size_t> model_index;
@@ -724,13 +845,14 @@ private:
     [[nodiscard]] bool is_cut_meta(std::string_view participantName, std::string_view controllerName,
                                    CanFaultDirection dir, SimTime evalTime) const noexcept
     {
-        for (const auto& rule : faults_)
+        for (const auto& slot : fault_slots_)
         {
+            const auto& rule = slot.rule;
             if (rule.direction != CanFaultDirection::Both && rule.direction != dir)
             {
                 continue;
             }
-            if (!(rule.from <= evalTime && evalTime < rule.until))
+            if (!(rule.from <= evalTime && evalTime < effective_until(slot)))
             {
                 continue;
             }
@@ -742,11 +864,57 @@ private:
         return false;
     }
 
-    [[nodiscard]] bool overlaps_rx_cut_meta(std::string_view participantName, std::string_view controllerName,
-                                            SimTime txStart, SimTime txEnd) const noexcept
+    static void record_rule_effective_start(FaultSlot& slot, SimTime t) noexcept
     {
-        for (const auto& rule : faults_)
+        if (slot.effective_start_ns.load(std::memory_order_relaxed) == kUnsetNs)
         {
+            slot.effective_start_ns.store(to_ns(t), std::memory_order_release);
+        }
+    }
+
+    void record_last_step_end(SimTime stepEnd) noexcept
+    {
+        const std::int64_t ns = to_ns(stepEnd);
+        const std::int64_t prev = last_step_end_ns_.load(std::memory_order_relaxed);
+        if (prev == kUnsetNs || ns > prev)
+        {
+            last_step_end_ns_.store(ns, std::memory_order_release);
+        }
+    }
+
+    void record_tx_cancel_for_sender(std::size_t senderIndex, SimTime evalTime, std::uint64_t count) noexcept
+    {
+        if (count == 0 || fault_slots_.empty())
+        {
+            return;
+        }
+        const SenderInfo& s = senders_[senderIndex];
+        for (auto& slot : fault_slots_)
+        {
+            const auto& rule = slot.rule;
+            if (rule.direction == CanFaultDirection::Rx)
+            {
+                continue;
+            }
+            if (!(rule.from <= evalTime && evalTime < effective_until(slot)))
+            {
+                continue;
+            }
+            if (rule_matches_controller(rule, s.participant_name, s.controller_name))
+            {
+                slot.tx_canceled.fetch_add(count, std::memory_order_relaxed);
+                record_rule_effective_start(slot, evalTime);
+            }
+        }
+    }
+
+    [[nodiscard]] bool suppress_rx_cut_meta(std::string_view participantName, std::string_view controllerName,
+                                            SimTime txStart, SimTime txEnd) noexcept
+    {
+        bool suppressed = false;
+        for (auto& slot : fault_slots_)
+        {
+            const auto& rule = slot.rule;
             if (rule.direction == CanFaultDirection::Tx)
             {
                 continue;
@@ -755,17 +923,19 @@ private:
             {
                 continue;
             }
-            if (txStart < rule.until && rule.from <= txEnd)
+            if (txStart < effective_until(slot) && rule.from <= txEnd)
             {
-                return true;
+                suppressed = true;
+                slot.rx_suppressed.fetch_add(1, std::memory_order_relaxed);
+                record_rule_effective_start(slot, std::max(txStart, rule.from));
             }
         }
-        return false;
+        return suppressed;
     }
 
     [[nodiscard]] bool is_cut_sender(std::size_t senderIndex, CanFaultDirection dir, SimTime evalTime) const noexcept
     {
-        if (faults_.empty())
+        if (fault_slots_.empty())
         {
             return false;
         }
@@ -780,7 +950,7 @@ private:
     [[nodiscard]] std::optional<SimTime> first_tx_cut(std::size_t senderIndex,
                                                       SimTime txStart, SimTime txEnd) const noexcept
     {
-        if (faults_.empty())
+        if (fault_slots_.empty())
         {
             return std::nullopt;
         }
@@ -790,8 +960,9 @@ private:
             return std::nullopt;
         }
         std::optional<SimTime> earliest;
-        for (const auto& rule : faults_)
+        for (const auto& slot : fault_slots_)
         {
+            const auto& rule = slot.rule;
             if (rule.direction == CanFaultDirection::Rx)
             {
                 continue;
@@ -800,7 +971,7 @@ private:
             {
                 continue;
             }
-            if (txStart < rule.until && rule.from <= txEnd)
+            if (txStart < effective_until(slot) && rule.from <= txEnd)
             {
                 const SimTime hit = std::max(txStart, rule.from);
                 if (!earliest || hit < *earliest)
@@ -844,10 +1015,10 @@ private:
 
     const std::string name_;
     const CanBusSimulatorOptions options_;
-    std::vector<CanFaultRule> faults_;
+    std::deque<FaultSlot> fault_slots_; ///< Per-rule slots (stable addresses for future dynamic add/clear).
     const Log log_;
 
-    mutable std::mutex mutex_; // guards the members up to rule_warned_unmatched_
+    mutable std::mutex mutex_; // guards the members up to last_checked_step_ and FaultSlot::{matched_controllers,warned_unmatched}
     std::map<ns::ControllerDescriptor, Controller> controllers_;
     std::unique_ptr<ns::IEventProducer> producer_;
     std::optional<std::uint32_t> configured_bitrate_;
@@ -858,8 +1029,6 @@ private:
     std::vector<std::string> infos_;
     std::vector<CanSimulatedControllerInfo> discovered_;
     std::optional<SimDuration> last_checked_step_;
-    std::vector<std::size_t> rule_matched_controllers_;
-    std::vector<bool> rule_warned_unmatched_;
 
     StepInbox<Request> inbox_; // thread safe
 
@@ -875,6 +1044,7 @@ private:
     bool announced_bitrate_ = false; // the step handler's thread
     std::atomic<bool> step_started_{false};
     std::atomic<std::int64_t> last_step_ns_{0};
+    std::atomic<std::int64_t> last_step_end_ns_{kUnsetNs};
     std::atomic<std::int64_t> step_ns_{0};
     std::atomic<std::uint32_t> bitrate_{0};
     std::atomic<std::size_t> controller_count_{0};
@@ -999,6 +1169,7 @@ CanBusSimulator::CanBusSimulator(SilKit::IParticipant& participant, const std::v
         }
     }
     validate_fault_rules(networks, options.faults);
+    fault_count_ = options.faults.size();
     for (const auto& name : networks)
     {
         networks_.push_back(std::make_shared<Network>(name, options, log));
@@ -1018,11 +1189,20 @@ void CanBusSimulator::step(SimTime now, SimDuration step)
 {
     if (step <= SimDuration::zero())
     {
+        aborted_.store(true, std::memory_order_release);
         throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: the step size must be > 0");
     }
-    for (const auto& network : networks_)
+    try
     {
-        network->step(now, step);
+        for (const auto& network : networks_)
+        {
+            network->step(now, step);
+        }
+    }
+    catch (...)
+    {
+        aborted_.store(true, std::memory_order_release);
+        throw;
     }
 }
 
@@ -1034,6 +1214,22 @@ std::size_t CanBusSimulator::report_unmatched_faults()
         total += network->report_unmatched_faults();
     }
     return total;
+}
+
+void CanBusSimulator::mark_aborted() noexcept
+{
+    aborted_.store(true, std::memory_order_release);
+}
+
+std::vector<CanFaultRuleReport> CanBusSimulator::fault_reports() const
+{
+    std::vector<CanFaultRuleReport> out(fault_count_);
+    const bool aborted = aborted_.load(std::memory_order_acquire);
+    for (const auto& network : networks_)
+    {
+        network->append_fault_reports(aborted, out);
+    }
+    return out;
 }
 
 std::vector<std::string> CanBusSimulator::networks() const

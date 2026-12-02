@@ -312,6 +312,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
     samples_.resize(scenario.participants.size());
+    disconnects_.resize(scenario.participants.size());
     open_writes_.resize(scenario.steps.size(), 0);
     step_applied_.resize(scenario.steps.size());
     for (const ScenarioVariable& v : scenario.variables)
@@ -529,6 +530,22 @@ void ScenarioEngine::sample(std::size_t participant, std::shared_ptr<const contr
     if (participant < samples_.size() && sample && phase_ != Phase::Over && (!stop_at_ || sample->time < *stop_at_))
     {
         samples_[participant].push_back(std::move(sample));
+    }
+}
+
+void ScenarioEngine::peer_disconnected(std::size_t participant, SimTime at)
+{
+    if (participant < disconnects_.size() && phase_ != Phase::Over && (!stop_at_ || at < *stop_at_))
+    {
+        auto& q = disconnects_[participant];
+        if (q.empty() || at >= q.back())
+        {
+            q.push_back(at);
+        }
+        else
+        {
+            q.insert(std::upper_bound(q.begin(), q.end(), at), at);
+        }
     }
 }
 

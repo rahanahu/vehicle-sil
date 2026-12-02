@@ -90,6 +90,39 @@ const char* control_link_name(ControlLink link)
     return "none";
 }
 
+const char* fault_end_reason_name(FaultEndReason reason) noexcept
+{
+    switch (reason)
+    {
+    case FaultEndReason::ScheduledEnd: return "scheduled_end";
+    case FaultEndReason::Cleared: return "cleared";
+    case FaultEndReason::RunEnded: return "run_ended";
+    case FaultEndReason::Aborted: return "aborted";
+    }
+    return "aborted";
+}
+
+std::optional<FaultEndReason> fault_end_reason_named(std::string_view name) noexcept
+{
+    if (name == "scheduled_end")
+    {
+        return FaultEndReason::ScheduledEnd;
+    }
+    if (name == "cleared")
+    {
+        return FaultEndReason::Cleared;
+    }
+    if (name == "run_ended")
+    {
+        return FaultEndReason::RunEnded;
+    }
+    if (name == "aborted")
+    {
+        return FaultEndReason::Aborted;
+    }
+    return std::nullopt;
+}
+
 std::string_view stop_request_name()
 {
 #ifdef _WIN32

@@ -99,7 +99,7 @@ namespace {
 template <class Var>
 bool has_sample_since(const Var& var, const std::optional<SimTime>& since) noexcept
 {
-    return var.value.has_value() && (!since || (var.value_time && *var.value_time >= *since));
+    return !var.disconnected_at && var.value.has_value() && (!since || (var.value_time && *var.value_time >= *since));
 }
 
 bool is_non_finite(const control::Value& val) noexcept
@@ -134,9 +134,13 @@ std::vector<std::size_t> failed_rhs_variables(const ScenarioCondition& condition
         const auto& rhs = variables[*c.rhs_variable];
         const bool hasRhs = has_sample_since(rhs, since);
         bool failed = false;
-        if (!hasLhs)
+        if (rhs.disconnected_at)
         {
-            failed = !since || (hasRhs && is_non_finite(*rhs.value));
+            failed = true;
+        }
+        else if (!hasLhs)
+        {
+            failed = !since || lhs.disconnected_at || (hasRhs && is_non_finite(*rhs.value));
         }
         else if (lhsNonFinite)
         {
@@ -159,6 +163,11 @@ std::vector<std::size_t> failed_rhs_variables(const ScenarioCondition& condition
 bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const
 {
     const Variable& lhs = variables_[condition.variable];
+    if (lhs.disconnected_at)
+    {
+        judged = true;
+        return true;
+    }
     const bool hasLhs = has_sample_since(lhs, since);
     if (!hasLhs)
     {
@@ -172,7 +181,7 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
             if (c.rhs_variable)
             {
                 const Variable& rhs = variables_[*c.rhs_variable];
-                if (has_sample_since(rhs, since) && is_non_finite(*rhs.value))
+                if (rhs.disconnected_at || (has_sample_since(rhs, since) && is_non_finite(*rhs.value)))
                 {
                     judged = true;
                     return true;
@@ -180,7 +189,7 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
             }
         }
         judged = false;
-        return false; // no sample of its ECU from `since` yet (and no non-finite RHS in window): not judged
+        return false; // no sample of its ECU from `since` yet (and no disconnected/non-finite RHS in window): not judged
     }
     if (!condition.all.empty() && is_non_finite(*lhs.value))
     {
@@ -193,6 +202,11 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
         if (c.rhs_variable)
         {
             const Variable& rhs = variables_[*c.rhs_variable];
+            if (rhs.disconnected_at)
+            {
+                judged = true;
+                return true;
+            }
             if (since && (!rhs.value_time || *rhs.value_time < *since))
             {
                 continue; // no sample of the right-hand ECU from `since` yet: checked at later samples / close()
@@ -268,11 +282,15 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         const bool hasLhs = has_sample_since(lhs, since);
         const std::string clauseLoc =
             distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
+        const std::string& lhsPeer = scenario_.participants[v.participant].name;
         std::string entry =
             condition.text + clauseLoc + ", but " +
             (hasLhs ? "it was " + value_text(*lhs.value, &v) + " (its sample of " + ms_text(*lhs.value_time) + " ms)"
-                    : since ? "it had no sample from " + ms_text(*since) + " ms yet"
-                            : std::string("it had no value yet (no sample of its ECU had arrived)"));
+                    : lhs.disconnected_at
+                          ? "it was unavailable (participant '" + lhsPeer + "' disconnected at " +
+                                ms_text(*lhs.disconnected_at) + " ms)"
+                          : since ? "it had no sample from " + ms_text(*since) + " ms yet"
+                                  : std::string("it had no value yet (no sample of its ECU had arrived)"));
         const std::vector<std::size_t> rhsVars = failed_rhs_variables(condition, variables_, since);
         if (!rhsVars.empty())
         {
@@ -286,10 +304,14 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
                 {
                     entry += " and ";
                 }
+                const std::string& rhsPeer = scenario_.participants[rv.participant].name;
                 entry += rv.text + " " +
                          (hasRhs ? "was " + value_text(*rhs.value, &rv) + " (its sample of " + ms_text(*rhs.value_time) + " ms)"
-                                 : since ? "had no sample from " + ms_text(*since) + " ms yet"
-                                         : std::string("had no value yet (no sample of its ECU had arrived)"));
+                                 : rhs.disconnected_at
+                                       ? "was unavailable (participant '" + rhsPeer + "' disconnected at " +
+                                             ms_text(*rhs.disconnected_at) + " ms)"
+                                       : since ? "had no sample from " + ms_text(*since) + " ms yet"
+                                               : std::string("had no value yet (no sample of its ECU had arrived)"));
             }
         }
         out += (out.empty() ? "" : "; ") + entry;

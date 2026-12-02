@@ -973,6 +973,92 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
     {
         out.push_back(std::move(f));
     }
+    if (outcome.fault_simulator_missing)
+    {
+        out.push_back(config::Finding{
+            config::Severity::Error, "fault-simulator-failed",
+            "CAN fault simulator '" + std::string(kFaultSimulatorName) + "' did not join the simulation within " +
+                std::to_string(outcome.start.timeout_ms) + " ms (start_timeout_ms)",
+            0, std::string(kFaultSimulatorName), ""});
+    }
+    else if (outcome.end.failed_participant == kFaultSimulatorName)
+    {
+        std::string detail = outcome.fault_simulator_exit
+                                 ? "its process " + exit_text(*outcome.fault_simulator_exit)
+                             : !outcome.end.failure_reason.empty()
+                                 ? outcome.end.failure_reason
+                                 : std::string("it left the simulation");
+        if (!outcome.fault_simulator_last_line.empty())
+        {
+            detail += ": " + outcome.fault_simulator_last_line;
+        }
+        out.push_back(config::Finding{
+            config::Severity::Error, "fault-simulator-failed",
+            "CAN fault simulator '" + std::string(kFaultSimulatorName) + "' failed (" + detail + "): " +
+                (ran ? "the launcher aborted the simulation" : "the simulation was not started"),
+            0, std::string(kFaultSimulatorName), ""});
+    }
+    else if (outcome.fault_simulator_exit &&
+             (outcome.fault_simulator_exit->signal.has_value() || outcome.fault_simulator_exit->code != 0) &&
+             !(!ran && outcome.fault_simulator_stopped))
+    {
+        std::string detail = "its process " + exit_text(*outcome.fault_simulator_exit);
+        if (!outcome.fault_simulator_report_error.empty())
+        {
+            detail += "; " + outcome.fault_simulator_report_error;
+        }
+        if (!outcome.fault_simulator_last_line.empty())
+        {
+            detail += ": " + outcome.fault_simulator_last_line;
+        }
+        out.push_back(config::Finding{
+            config::Severity::Error, "fault-simulator-failed",
+            "CAN fault simulator '" + std::string(kFaultSimulatorName) + "' failed (" + detail +
+                "): fault telemetry may be incomplete",
+            0, std::string(kFaultSimulatorName), ""});
+    }
+    else if (outcome.fault_simulator_killed)
+    {
+        std::string detail = "its process did not end cleanly and was terminated by force";
+        if (!outcome.fault_simulator_report_error.empty())
+        {
+            detail += "; " + outcome.fault_simulator_report_error;
+        }
+        out.push_back(config::Finding{
+            config::Severity::Error, "fault-simulator-failed",
+            "CAN fault simulator '" + std::string(kFaultSimulatorName) + "' failed (" + detail +
+                "): fault telemetry may be incomplete",
+            0, std::string(kFaultSimulatorName), ""});
+    }
+    else if (!outcome.fault_simulator_report_error.empty())
+    {
+        std::string detail = outcome.fault_simulator_report_error;
+        if (!outcome.fault_simulator_last_line.empty())
+        {
+            detail += ": " + outcome.fault_simulator_last_line;
+        }
+        out.push_back(config::Finding{
+            config::Severity::Error, "fault-simulator-failed",
+            "CAN fault simulator '" + std::string(kFaultSimulatorName) + "' produced no valid fault report (" + detail +
+                "): fault telemetry is unavailable",
+            0, std::string(kFaultSimulatorName), ""});
+    }
+    if (ran)
+    {
+        for (const FaultRun& f : outcome.faults)
+        {
+            if (f.from_report && f.matched_controllers == 0)
+            {
+                out.push_back(config::Finding{
+                    config::Severity::Warning, "fault-unmatched",
+                    "faults[" + std::to_string(f.index) + "]: CAN fault rule on network '" + f.network +
+                        "' targeting participant '" + f.participant + "'" +
+                        (f.controller && !f.controller->empty() ? " controller '" + *f.controller + "'" : std::string{}) +
+                        " matched 0 controllers during the run (no frames were affected)",
+                    f.line, f.participant, f.network, "", f.file});
+            }
+        }
+    }
     config::sort_findings(out);
     return out;
 }
@@ -987,7 +1073,11 @@ std::vector<config::Finding> detail::settled_findings(const RunOutcome& outcome)
         if (f.code == "connect-failed" || f.code == "connect-lost" || f.code == "connect-nothing-received" ||
             f.code == "outside-link-down" || f.code == "outside-bus-off" || f.code == "outside-bus-errors" ||
             f.code == "outside-frames-dropped" || f.code == "outside-loop-suspected" || f.code == "outside-device-shared" ||
-            f.code == "connect-target-shared")
+            f.code == "connect-target-shared" || f.code == "fault-unmatched")
+        {
+            continue;
+        }
+        if (f.code == "fault-simulator-failed" && !outcome.fault_simulator_missing)
         {
             continue;
         }

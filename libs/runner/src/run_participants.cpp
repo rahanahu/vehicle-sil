@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "run_participants.hpp"
+#include "run_faults.hpp"
 
 #include "vehicle_sil/runner/detail/run_words.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
@@ -572,7 +573,18 @@ bool RunParticipants::any_running(bool required_only)
     return false;
 }
 
-void RunParticipants::end_children(bool ran, int interrupts_at_end)
+std::string RunParticipants::ensure_socket_dir()
+{
+#ifndef _WIN32
+    if (!config::registry_on_network(ctx_.config))
+    {
+        socket_dir_.ensure_created();
+    }
+#endif
+    return socket_dir_.path();
+}
+
+void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimulator* fault_sim)
 {
     const std::chrono::milliseconds stopTimeout(ctx_.plan.stop_timeout_ms);
     // An interrupt while the launcher waits for the participants to end by themselves stops
@@ -582,7 +594,9 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end)
     bool cutShort = false; // a stop request cut the wait for them to end by themselves short
     if (ran)
     {
-        const Waited waited = wait_until(stopTimeout, interrupts_at_end, [this] { return !any_running(true); });
+        const Waited waited = wait_until(stopTimeout, interrupts_at_end, [this, fault_sim] {
+            return !any_running(true) && !(fault_sim != nullptr && fault_sim->running());
+        });
         waitedInFull = waited == Waited::TimedOut;
         cutShort = waited == Waited::Interrupted;
         if (waited == Waited::Interrupted && outcome_.end.interrupted_by.empty())
@@ -622,14 +636,30 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end)
             break;
         }
     }
-    if (!asked.empty())
+    bool askedFaultSim = false;
+    if (fault_sim != nullptr && fault_sim->running())
+    {
+        if (fault_sim->request_stop())
+        {
+            out_.say("asking " + std::string(kFaultSimulatorName) + " to stop (" + std::string(stop_request_name()) + ")");
+            askedFaultSim = true;
+        }
+        else if (fault_sim->running())
+        {
+            out_.say("cannot ask " + std::string(kFaultSimulatorName) + " to stop: ending it");
+            fault_sim->kill_tree();
+        }
+    }
+    if (!asked.empty() || askedFaultSim)
     {
         // The first process of each and what it started: a wrapper (sh -c) may end before the
         // program it started has cleaned up.
-        const Waited waited = wait_until(stopTimeout, stop_level::kGraceful, [this, &asked] {
-            return std::all_of(asked.begin(), asked.end(), [this](std::size_t i) {
+        const Waited waited = wait_until(stopTimeout, stop_level::kGraceful, [this, &asked, fault_sim, askedFaultSim] {
+            const bool childrenDone = std::all_of(asked.begin(), asked.end(), [this](std::size_t i) {
                 return children_[i]->poll().has_value() && !children_[i]->others_running();
             });
+            const bool faultDone = !askedFaultSim || fault_sim == nullptr || fault_sim->finished_tree();
+            return childrenDone && faultDone;
         });
         cutShort = cutShort || waited == Waited::Interrupted;
     }
@@ -649,6 +679,18 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end)
             run.ending = Ending::Killed;
             run.end_cut_short = cutShort;
             out_.event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
+        }
+    }
+    if (askedFaultSim && fault_sim != nullptr)
+    {
+        if (!fault_sim->poll_exited())
+        {
+            out_.say("ending " + std::string(kFaultSimulatorName) + " (it did not stop)");
+            fault_sim->kill_tree();
+        }
+        else if (!fault_sim->finished_tree())
+        {
+            fault_sim->kill_tree();
         }
     }
     for (std::size_t i = 0; i < children_.size(); ++i)
@@ -671,6 +713,10 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end)
         {
             static_cast<void>(child->finish_output(std::chrono::milliseconds(2000)));
         }
+    }
+    if (fault_sim != nullptr)
+    {
+        fault_sim->finish_output(std::chrono::milliseconds(2000));
     }
     socket_dir_.cleanup();
 }

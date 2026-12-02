@@ -135,9 +135,9 @@ TEST_CASE(unknown_keys_are_errors_with_a_suggestion)
 {
     check_text(read(std::string(kExample) + "time_step: 3\nextra: 1\n"),
                "E 18 unknown-key: unknown key 'time_step': did you mean 'time_step_ms'? (the keys here: "
-               "vehicle_sil_simulation, registry_uri, time_step_ms, networks, participants, variants, params)\n"
+               "vehicle_sil_simulation, registry_uri, time_step_ms, networks, participants, variants, params, faults)\n"
                "E 19 unknown-key: unknown key 'extra': remove it, or use one of the keys here ("
-               "vehicle_sil_simulation, registry_uri, time_step_ms, networks, participants, variants, params)\n");
+               "vehicle_sil_simulation, registry_uri, time_step_ms, networks, participants, variants, params, faults)\n");
     check_text(read(with_participants("  - name: A\n    command: a\n    requird: false\n    Step_ms: 5\n")),
                "E 6 unknown-key: participant 'A': unknown key 'requird': did you mean 'required'? (the keys here: name, "
                "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
@@ -2238,4 +2238,86 @@ TEST_CASE(yaml_unclosed_flow_mapping_keeps_uncorrupted_snippet_and_parse_error_h
     CHECK_EQ(cap_err.findings.size(), std::size_t{1});
     CHECK(vehicle_sil::detail::is_utf8(cap_err.findings[0].detail));
     CHECK(cap_err.findings[0].detail.find("...") != std::string::npos);
+}
+
+TEST_CASE(reads_and_validates_can_faults_in_yaml_and_json)
+{
+    // Valid YAML with tx/rx/both and optional controller.
+    const std::string yaml =
+        "vehicle_sil_simulation: 2\n"
+        "networks:\n"
+        "  - name: J1939_CAN\n"
+        "    kind: can\n"
+        "participants:\n"
+        "  - name: Engine\n"
+        "    command: [engine_ecu]\n"
+        "faults:\n"
+        "  - network: J1939_CAN\n"
+        "    participant: Engine\n"
+        "    direction: both\n"
+        "    from_ms: 0\n"
+        "    until_ms: 500\n"
+        "  - network: J1939_CAN\n"
+        "    participant: Engine\n"
+        "    controller: J1939_CAN.raw\n"
+        "    direction: tx\n"
+        "    from_ms: 100\n"
+        "    until_ms: 200\n"
+        "  - { network: J1939_CAN, participant: Engine, direction: rx, from_ms: 10, until_ms: 20 }\n";
+    const ConfigRead r = read_config(yaml);
+    check_text(lines(r.findings), "");
+    CHECK(r.config.has_value());
+    if (r.config)
+    {
+        CHECK_EQ(r.config->faults.size(), std::size_t{3});
+        CHECK(r.config->faults[0].network == "J1939_CAN" && r.config->faults[0].participant == "Engine" &&
+              !r.config->faults[0].controller.has_value() && r.config->faults[0].direction == CanFaultDirection::Both &&
+              r.config->faults[0].from_ms == 0 && r.config->faults[0].until_ms == 500 && r.config->faults[0].line == 9);
+        CHECK(r.config->faults[1].controller == std::optional<std::string>("J1939_CAN.raw") &&
+              r.config->faults[1].direction == CanFaultDirection::Tx && r.config->faults[1].from_ms == 100 &&
+              r.config->faults[1].until_ms == 200 && r.config->faults[1].line == 14);
+        CHECK(r.config->faults[2].direction == CanFaultDirection::Rx && r.config->faults[2].from_ms == 10 &&
+              r.config->faults[2].until_ms == 20 && r.config->faults[2].line == 20);
+    }
+
+    // Empty faults list is valid.
+    const ConfigRead empty = read_config(with_participants("  - name: A\n    command: a\n") + "faults: []\n");
+    check_text(lines(empty.findings), "");
+    CHECK(empty.config && empty.config->faults.empty());
+
+    // Valid JSON.
+    const ConfigRead json = read_config(
+        R"({"vehicle_sil_simulation": 2, "networks": [{"name": "CAN1", "kind": "can"}],
+            "participants": [{"name": "A", "command": "a"}],
+            "faults": [{"network": "CAN1", "participant": "A", "controller": "CAN1", "direction": "rx", "from_ms": 50, "until_ms": 150}]})");
+    check_text(lines(json.findings), "");
+    CHECK(json.config && json.config->faults.size() == 1 && json.config->faults[0].direction == CanFaultDirection::Rx &&
+          json.config->faults[0].controller == std::optional<std::string>("CAN1"));
+
+    // Rejects non-list, unknown key, duplicate key, missing required keys, bad direction, bad integers, non-string scalars.
+    const std::string base = "vehicle_sil_simulation: 2\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n"
+                             "  - { name: A, command: a }\n";
+    CHECK(read(base + "faults: {}\n").find("faults must be a list") != std::string::npos);
+    CHECK(read(base + "faults:\n  - not_a_map\n").find("faults[0] must be a mapping") != std::string::npos);
+    const std::string unk =
+        read(base + "faults: [{ network: CAN1, participant: A, direction: tx, from_ms: 0, until_ms: 10, extra: 1 }]\n");
+    CHECK(unk.find("unknown-key: faults[0]: unknown key 'extra'") != std::string::npos);
+    CHECK(unk.find("network, participant, controller, direction, from_ms, until_ms") != std::string::npos);
+    const std::string dup =
+        read(base + "faults: [{ network: CAN1, network: CAN1, participant: A, direction: tx, from_ms: 0, until_ms: 10 }]\n");
+    CHECK(dup.find("duplicate-key: faults[0]: 'network' appears twice") != std::string::npos);
+    const std::string missing = read(base + "faults: [{}]\n");
+    CHECK(missing.find("missing-key: faults[0] has no network") != std::string::npos);
+    CHECK(missing.find("missing-key: faults[0] has no participant") != std::string::npos);
+    CHECK(missing.find("missing-key: faults[0] has no direction") != std::string::npos);
+    CHECK(missing.find("missing-key: faults[0] has no from_ms") != std::string::npos);
+    CHECK(missing.find("missing-key: faults[0] has no until_ms") != std::string::npos);
+    CHECK(read(base + "faults: [{ network: CAN1, participant: A, direction: all, from_ms: 0, until_ms: 10 }]\n")
+              .find("direction must be tx, rx or both") != std::string::npos);
+    CHECK(read(base + "faults: [{ network: CAN1, participant: A, direction: tx, from_ms: -1, until_ms: 10 }]\n")
+              .find("from_ms must be an integer from 0") != std::string::npos);
+    CHECK(read(base + "faults: [{ network: CAN1, participant: A, direction: tx, from_ms: 0, until_ms: 0 }]\n")
+              .find("until_ms must be an integer from 1") != std::string::npos);
+    CHECK(read(base + "faults: [{ network: 7, participant: true, controller: \"\", direction: tx, from_ms: \"0\", until_ms: 1.5 }]\n")
+              .find("network must be a non-empty string") != std::string::npos);
 }

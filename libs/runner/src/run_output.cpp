@@ -225,6 +225,19 @@ void RunOutput::on_line(std::size_t index, std::string_view line)
     show(index, line);
 }
 
+void RunOutput::on_extra_line(const std::string& source, std::string_view line)
+{
+    const std::lock_guard lock(mutex_);
+    if (ctx_.events != nullptr)
+    {
+        ctx_.events->log(source, printable(line));
+    }
+    else
+    {
+        write("[" + source + "] " + printable(line));
+    }
+}
+
 void RunOutput::tell_outside(std::chrono::steady_clock::time_point now)
 {
     std::vector<RunState::Outside> all;

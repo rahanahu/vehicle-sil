@@ -369,6 +369,7 @@ With the state, each peer's result says which of its writes took effect and whic
 ### Reading the latest values together (`latest_of()`)
 
 - `latest_of(peers)` returns the latest values of several peers (all of them if empty) as of one instant, taking the Hub's lock once (values are shared, not copied).
+- For a disconnected peer (`!connected`) or a peer that reconnected with the same incarnation before sending a new sample (`!has_live_sample`), `latest_of()` returns `snapshot == nullptr` so `GetSnapshot` and `GetValues` never expose stale cached `entry.latest` values as live.
 - To read time and values as one set, read the time state first, then call this.
 - Values only ever get newer, so everything the Hub had when you read the time state is included.
 - `none_after(values, now)` returns whether none of the values comes from a step after `now`.
@@ -904,7 +905,7 @@ The time lock (see "Time of a run that is connected outside (`--time-policy`)" i
 | When | Returns | `consistent` |
 |---|---|---|
 | While stopped in the start window before the first step | Stopped at 0, no values yet | True |
-| After the run has ended | The last time and the last values | False |
+| After the run has ended | The last time, and values only for peers still connected with a live sample (disconnected peers and reconnected peers without a new live sample have no `snapshot`) | False |
 
 ### Pausing before the start (`--start-paused`)
 

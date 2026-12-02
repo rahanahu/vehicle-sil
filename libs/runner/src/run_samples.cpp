@@ -66,6 +66,27 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             recorder_queue_.emplace_back(i, sample);
         }
     });
+    hub.set_disconnect_tap([this](const std::string& participant, const std::string& incarnation) {
+        const auto name = std::find(names_.begin(), names_.end(), participant);
+        if (name == names_.end())
+        {
+            return;
+        }
+        const auto i = static_cast<std::size_t>(name - names_.begin());
+        // Stamp with controller virtual time (lock-free atomic read) before acquiring mutex_;
+        // preserves Hub::mutex_ -> RunSamples::mutex_ lock ordering without calling back into Hub.
+        const SimTime at = now_();
+        const std::lock_guard lock(mutex_);
+        if (keep_history_ && kept_[i].incarnation == incarnation)
+        {
+            kept_[i].prev.reset();
+            kept_[i].curr.reset();
+        }
+        if (!scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
+        {
+            disconnect_queue_.push_back(DisconnectEvent{i, at});
+        }
+    });
     if (tap_events)
     {
         events_tapped_ = true;
@@ -91,6 +112,7 @@ void RunSamples::untap()
     {
         tapped_ = false;
         hub_->set_values_tap({});
+        hub_->set_disconnect_tap({});
     }
     if (events_tapped_)
     {
@@ -105,6 +127,7 @@ void RunSamples::scenario_begins(std::vector<std::string> incarnations)
     const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
     scenario_queue_.clear();
+    disconnect_queue_.clear();
 }
 
 std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenario_begins(
@@ -115,6 +138,7 @@ std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenar
     const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
     scenario_queue_.clear();
+    disconnect_queue_.clear();
     for (std::size_t i = 0; i < names_.size(); ++i)
     {
         if (scenario_[i].empty())
@@ -150,6 +174,7 @@ void RunSamples::scenario_ends()
     const std::lock_guard lock(mutex_);
     scenario_.clear();
     scenario_queue_.clear();
+    disconnect_queue_.clear();
 }
 
 void RunSamples::recording_begins(std::vector<std::string> incarnations)
@@ -186,6 +211,14 @@ std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> Ru
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
     const std::lock_guard lock(mutex_);
     taken.swap(scenario_queue_);
+    return taken;
+}
+
+std::vector<RunSamples::DisconnectEvent> RunSamples::take_disconnects()
+{
+    std::vector<DisconnectEvent> taken;
+    const std::lock_guard lock(mutex_);
+    taken.swap(disconnect_queue_);
     return taken;
 }
 
