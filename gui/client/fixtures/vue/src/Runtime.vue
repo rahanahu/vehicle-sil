@@ -75,6 +75,33 @@ function onCursor(e: CustomEvent<{ cursor: number | null }>) {
       @vsil-write-queued="(e) => onQueued('sl', e)"
       @vsil-write-result="(e) => onResult('sl', e)"
     />
+    <vsil-switch
+      id="sw"
+      :client="front"
+      variable="E.e.enabled"
+      on="ON"
+      off="OFF"
+      @vsil-write-queued="(e) => onQueued('sw', e)"
+      @vsil-write-result="(e) => onResult('sw', e)"
+    />
+    <vsil-select
+      id="sel"
+      :client="front"
+      variable="E.e.mode"
+      @vsil-write-queued="(e) => onQueued('sel', e)"
+      @vsil-write-result="(e) => onResult('sel', e)"
+    />
+    <vsil-number
+      id="num"
+      :client="front"
+      variable="E.e.rpm"
+      :min="0"
+      :max="8000"
+      :step="50"
+      label="Apply"
+      @vsil-write-queued="(e) => onQueued('num', e)"
+      @vsil-write-result="(e) => onResult('num', e)"
+    />
     <vsil-value id="val" :client="front" variable="E.e.speed" :noUnit="noUnit" />
     <vsil-value id="val-kebab" :client="front" variable="E.e.speed" :no-unit="noUnit" />
     <button id="toggle-unit" type="button" @click="noUnit = !noUnit">Toggle unit</button>

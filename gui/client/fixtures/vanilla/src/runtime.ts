@@ -45,6 +45,33 @@ slider.variable = 'E.e.throttle';
 slider.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'sl', e.detail));
 slider.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'sl', e.detail));
 
+const sw = document.createElement('vsil-switch');
+sw.id = 'sw';
+sw.client = front;
+sw.variable = 'E.e.enabled';
+sw.on = 'ON';
+sw.off = 'OFF';
+sw.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'sw', e.detail));
+sw.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'sw', e.detail));
+
+const sel = document.createElement('vsil-select');
+sel.id = 'sel';
+sel.client = front;
+sel.variable = 'E.e.mode';
+sel.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'sel', e.detail));
+sel.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'sel', e.detail));
+
+const num = document.createElement('vsil-number');
+num.id = 'num';
+num.client = front;
+num.variable = 'E.e.rpm';
+num.min = 0;
+num.max = 8000;
+num.step = 50;
+num.label = 'Apply';
+num.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'num', e.detail));
+num.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'num', e.detail));
+
 const val = document.createElement('vsil-value');
 val.id = 'val';
 val.client = front;
@@ -93,5 +120,19 @@ tl.addEventListener('cursorchange', (e) => {
   smoke.cursors.push(e.detail.cursor);
 });
 
-app.append(writeFalse, writeZero, writeFail, slider, val, toggle, rc, clearClient, tc, tl);
+app.append(
+  writeFalse,
+  writeZero,
+  writeFail,
+  slider,
+  sw,
+  sel,
+  num,
+  val,
+  toggle,
+  rc,
+  clearClient,
+  tc,
+  tl,
+);
 smoke.ready = true;

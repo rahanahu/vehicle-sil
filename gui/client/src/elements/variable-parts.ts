@@ -1,5 +1,5 @@
-// The parts of one variable: show it, set it with a slider, write one value with a button.
-import { ActionError, DROPPED_MESSAGE, watch } from '../index';
+// The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
+import { ActionError, DROPPED_MESSAGE, WATCH_PERIODS_MS, watch } from '../index';
 import type {
   Front,
   FrontVariable,
@@ -12,7 +12,29 @@ import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contrac
 import { Part, h, isQuietReason, setData } from './part';
 import { reasonText } from './reasons';
 
+const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
+const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
+
 let noteIds = 0;
+
+function parseFiniteAttr(raw: string | null): number | null {
+  if (raw === null || raw.trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseStepAttr(raw: string | null): string | null {
+  if (raw === null || raw.trim() === '') return null;
+  const trimmed = raw.trim();
+  if (trimmed === 'any') return 'any';
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? String(n) : null;
+}
+
+function enumKey(items: readonly { name: string; value: number }[] | null | undefined): string {
+  if (!items || items.length === 0) return '';
+  return JSON.stringify(items.map((item) => [item.value, item.name]));
+}
 
 /** The line under a variable part: why it cannot be written, or why the last write failed. */
 const writeNote = (v: VariableView): string => {
@@ -71,11 +93,12 @@ interface VariableDrawContext {
   readonly alive: () => boolean;
   readonly fallbackRef: VariableRef;
   readonly trackLifecycle: WriteLifecycleTracker;
+  readonly onRunBoundary: (listener: () => void) => void;
 }
 
 /** A part that shows or sets the variable of its `variable` attribute (`"ECU.variable"`). */
 abstract class VariablePart extends Part {
-  static override observedAttributes = ['variable'];
+  static override observedAttributes = ['variable', 'period-ms'];
 
   /** Whether the part writes (so that it says why it cannot and tracks `data-write-status`). */
   protected readonly writes: boolean = false;
@@ -87,9 +110,17 @@ abstract class VariablePart extends Part {
     this.reflectNonEmpty('variable', value);
   }
 
+  get periodMs(): string {
+    return this.getAttribute('period-ms') ?? '';
+  }
+  set periodMs(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('period-ms');
+    else this.setAttribute('period-ms', String(value));
+  }
+
   constructor() {
     super();
-    this.upgrade('variable');
+    this.upgrade('variable', 'periodMs');
   }
 
   /** Builds the controls once; returns what to do with each new view. */
@@ -101,6 +132,23 @@ abstract class VariablePart extends Part {
       throw new Error(
         `<${this.localName}> needs the attribute variable="ECU.variable" (the ECU's name, a dot and the variable's name)`,
       );
+    }
+    const rawPeriod = this.getAttribute('period-ms');
+    let periodMs: number | undefined;
+    if (rawPeriod !== null && rawPeriod !== '') {
+      const parsed = Number(rawPeriod);
+      if (
+        !Number.isFinite(parsed) ||
+        parsed < WATCH_PERIOD_MS_MIN ||
+        parsed > WATCH_PERIOD_MS_MAX
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          `period-ms must be a finite number of milliseconds between ${WATCH_PERIOD_MS_MIN} and ${WATCH_PERIOD_MS_MAX}`,
+          'refused',
+        );
+      }
+      periodMs = parsed;
     }
     const variable = client.variable(name);
     const note = h('small', { id: `vsil-note-${++noteIds}`, class: 'vsil-note' });
@@ -131,6 +179,10 @@ abstract class VariablePart extends Part {
       queuedCount = 0;
       syncWriteStatus();
     };
+    const boundaryListeners: (() => void)[] = [];
+    const notifyBoundary = (): void => {
+      for (const listener of boundaryListeners) listener();
+    };
 
     const show = this.build({
       variable,
@@ -138,6 +190,7 @@ abstract class VariablePart extends Part {
       note,
       alive,
       fallbackRef: parseFallbackRef(name),
+      onRunBoundary: (listener) => boundaryListeners.push(listener),
       trackLifecycle: {
         enqueueStarted: () => {
           const token = ++nextToken;
@@ -191,7 +244,11 @@ abstract class VariablePart extends Part {
               s.run !== prevRun &&
               (RUN_BOUNDARY_STATES.has(s.run) || RUN_BOUNDARY_STATES.has(prevRun));
             const fileChanged = s.file !== prevFile;
-            if (runChanged || fileChanged) resetLocalStatus();
+            if (runChanged || fileChanged) {
+              resetLocalStatus();
+              notifyBoundary();
+              if (lastView) show(lastView);
+            }
           }
           prevRun = s.run;
           prevFile = s.file;
@@ -202,54 +259,58 @@ abstract class VariablePart extends Part {
     let prevWhyCode: string | null = null;
     let prevCanWrite: boolean | null = null;
     let prevHasProblem = false;
-    this.own(
-      watch(variable, (v) => {
-        const condKind = v.condition.kind;
-        const whyCode = v.why?.code ?? null;
-        if (this.writes && lastView !== null) {
-          const enteredBoundary =
-            condKind !== prevConditionKind && RUN_BOUNDARY_CONDITIONS.has(condKind);
-          const leftBoundary =
-            prevConditionKind !== null &&
-            RUN_BOUNDARY_CONDITIONS.has(prevConditionKind) &&
-            !RUN_BOUNDARY_CONDITIONS.has(condKind);
-          const reopenedFromEnded =
-            prevCanWrite === false &&
-            v.can_write &&
-            prevWhyCode !== null &&
-            RUN_BOUNDARY_REASONS.has(prevWhyCode);
-          const problemClearedExternally =
-            prevHasProblem && v.problem === null && shownStatus === 'failed';
-          if (enteredBoundary || leftBoundary || reopenedFromEnded || problemClearedExternally) {
-            shownToken = 0;
-            shownStatus = 'idle';
-            if (enteredBoundary || leftBoundary || reopenedFromEnded) queuedCount = 0;
+    const onView = (v: VariableView): void => {
+      const condKind = v.condition.kind;
+      const whyCode = v.why?.code ?? null;
+      if (this.writes && lastView !== null) {
+        const enteredBoundary =
+          condKind !== prevConditionKind && RUN_BOUNDARY_CONDITIONS.has(condKind);
+        const leftBoundary =
+          prevConditionKind !== null &&
+          RUN_BOUNDARY_CONDITIONS.has(prevConditionKind) &&
+          !RUN_BOUNDARY_CONDITIONS.has(condKind);
+        const reopenedFromEnded =
+          prevCanWrite === false &&
+          v.can_write &&
+          prevWhyCode !== null &&
+          RUN_BOUNDARY_REASONS.has(prevWhyCode);
+        const problemClearedExternally =
+          prevHasProblem && v.problem === null && shownStatus === 'failed';
+        if (enteredBoundary || leftBoundary || reopenedFromEnded || problemClearedExternally) {
+          shownToken = 0;
+          shownStatus = 'idle';
+          if (enteredBoundary || leftBoundary || reopenedFromEnded) {
+            queuedCount = 0;
+            notifyBoundary();
           }
         }
-        lastView = v;
-        prevConditionKind = condKind;
-        prevWhyCode = whyCode;
-        prevCanWrite = v.can_write;
-        prevHasProblem = v.problem !== null;
-        setData(this, 'stale', String(v.stale));
-        setData(this, 'canWrite', String(v.can_write));
-        setData(this, 'availability', v.availability);
-        if (this.writes) {
-          const text = writeNote(v);
-          note.textContent = text;
-          setData(this, 'reason', !v.can_write && v.why ? v.why.code : null);
-          note.hidden =
-            text === '' ||
-            (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
-          syncWriteStatus();
-        }
-        show(v);
-      }),
-    );
+      }
+      lastView = v;
+      prevConditionKind = condKind;
+      prevWhyCode = whyCode;
+      prevCanWrite = v.can_write;
+      prevHasProblem = v.problem !== null;
+      setData(this, 'stale', String(v.stale));
+      setData(this, 'canWrite', String(v.can_write));
+      setData(this, 'availability', v.availability);
+      if (this.writes) {
+        const text = writeNote(v);
+        note.textContent = text;
+        setData(this, 'reason', !v.can_write && v.why ? v.why.code : null);
+        note.hidden =
+          text === '' ||
+          (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+        syncWriteStatus();
+      }
+      show(v);
+    };
+    const stop = variable.subscribe(onView, periodMs !== undefined ? { periodMs } : undefined);
+    this.own(stop);
+    onView(variable.get());
   }
 }
 
-/** Shared base for variable parts that write (`<vsil-slider>`, `<vsil-write>`) and emit write lifecycle DOM events. */
+/** Shared base for variable parts that write and emit write lifecycle DOM events. */
 abstract class WritingVariablePart extends VariablePart {
   protected override readonly writes = true;
 
@@ -342,7 +403,7 @@ abstract class WritingVariablePart extends VariablePart {
 
 /** `<vsil-value variable="ECU.variable" [on="LOST" off="ok"] [no-unit]>`: the value and its unit; a bool shows as the `on` and `off` text. */
 export class VsilValueElement extends VariablePart {
-  static override observedAttributes = ['variable', 'on', 'off', 'no-unit'];
+  static override observedAttributes = ['variable', 'period-ms', 'on', 'off', 'no-unit'];
 
   get on(): string {
     return this.getAttribute('on') ?? '';
@@ -391,8 +452,47 @@ export class VsilValueElement extends VariablePart {
 
 /** `<vsil-slider variable="ECU.variable">`: a number in the variable's range; it is written when the knob is released. */
 export class VsilSliderElement extends WritingVariablePart {
+  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max'];
+
+  get step(): string {
+    return this.getAttribute('step') ?? '';
+  }
+  set step(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('step');
+    else this.setAttribute('step', String(value));
+  }
+
+  get min(): string {
+    return this.getAttribute('min') ?? '';
+  }
+  set min(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('min');
+    else this.setAttribute('min', String(value));
+  }
+
+  get max(): string {
+    return this.getAttribute('max') ?? '';
+  }
+  set max(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('max');
+    else this.setAttribute('max', String(value));
+  }
+
+  constructor() {
+    super();
+    this.upgrade('step', 'min', 'max');
+  }
+
   protected build(ctx: VariableDrawContext) {
     const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const attrMin = parseFiniteAttr(this.getAttribute('min'));
+    const attrMax = parseFiniteAttr(this.getAttribute('max'));
+    const attrStep = parseStepAttr(this.getAttribute('step'));
+    const effectiveRange = (v: VariableView) => {
+      const min = attrMin ?? v.min;
+      const max = attrMax ?? v.max;
+      return { min, max, ranged: min !== null && max !== null && min <= max };
+    };
     const input = h('input', { type: 'range', 'aria-describedby': note.id });
     // Inside a page's <label> the name is the label's text: the range input already says its value, and the note
     // reaches it as its description (aria-describedby works on a hidden element), so neither goes into the name.
@@ -466,7 +566,7 @@ export class VsilSliderElement extends WritingVariablePart {
         pending = null;
         if (next !== null) {
           const current = variable.get();
-          const currentRanged = current.min !== null && current.max !== null;
+          const { ranged: currentRanged } = effectiveRange(current);
           if (!input.disabled && current.can_write && currentRanged) {
             send(next.value);
           } else {
@@ -515,13 +615,13 @@ export class VsilSliderElement extends WritingVariablePart {
       input.addEventListener(name, () => (dragging = false));
     root.append(input, ' ', output);
     return (v: VariableView) => {
-      const ranged = v.min !== null && v.max !== null;
+      const { min, max, ranged } = effectiveRange(v);
       input.disabled = !v.can_write || !ranged;
       if (!v.can_write) dragging = false; // a knob that cannot be released must not stay held
       if (ranged) {
-        input.min = String(v.min);
-        input.max = String(v.max);
-        input.step = v.step === null ? 'any' : String(v.step);
+        input.min = String(min);
+        input.max = String(max);
+        input.step = attrStep ?? (v.step === null ? 'any' : String(v.step));
       } else if (v.can_write && !v.problem) {
         note.textContent = 'this variable has no range to set';
         note.hidden = false;
@@ -547,7 +647,7 @@ const target = (text: string | null): number | boolean | string => {
 
 /** `<vsil-write variable="ECU.variable" value="false" label="Cut">`: writes one value when pressed (not when it already is that value). */
 export class VsilWriteElement extends WritingVariablePart {
-  static override observedAttributes = ['variable', 'value', 'label'];
+  static override observedAttributes = ['variable', 'period-ms', 'value', 'label'];
 
   get value(): string | number | boolean | null {
     const raw = this.getAttribute('value');
@@ -626,5 +726,414 @@ export class VsilWriteElement extends WritingVariablePart {
         setData(this, 'reason', 'already');
       }
     };
+  }
+}
+
+/** `<vsil-number variable="ECU.variable" [step="1"] [min="0"] [max="100"] [label="Apply"]>`: numeric input with draft preservation and explicit submit. */
+export class VsilNumberElement extends WritingVariablePart {
+  static override observedAttributes = ['variable', 'period-ms', 'step', 'min', 'max', 'label'];
+
+  get step(): string {
+    return this.getAttribute('step') ?? '';
+  }
+  set step(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('step');
+    else this.setAttribute('step', String(value));
+  }
+
+  get min(): string {
+    return this.getAttribute('min') ?? '';
+  }
+  set min(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('min');
+    else this.setAttribute('min', String(value));
+  }
+
+  get max(): string {
+    return this.getAttribute('max') ?? '';
+  }
+  set max(value: number | string | null) {
+    if (value === null || value === undefined || value === '') this.removeAttribute('max');
+    else this.setAttribute('max', String(value));
+  }
+
+  get label(): string {
+    return this.getAttribute('label') ?? '';
+  }
+  set label(value: string | null) {
+    this.reflectString('label', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('step', 'min', 'max', 'label');
+  }
+
+  protected build(ctx: VariableDrawContext) {
+    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const attrMin = parseFiniteAttr(this.getAttribute('min'));
+    const attrMax = parseFiniteAttr(this.getAttribute('max'));
+    const attrStep = parseStepAttr(this.getAttribute('step'));
+    const form = h('form', { novalidate: '' });
+    const input = h('input', { type: 'number', 'aria-describedby': note.id });
+    const unit = h('span', { class: 'vsil-unit', 'aria-hidden': 'true' });
+    const submit = h('button', { type: 'submit' }, this.text('label', 'Apply'));
+    form.append(input, ' ', unit, ' ', submit);
+    root.append(form);
+
+    let editing = false;
+    let sending = false;
+    let composing = false;
+    let validationError: string | null = null;
+    ctx.onRunBoundary(() => {
+      editing = false;
+      validationError = null;
+    });
+
+    const syncNote = (v: VariableView): void => {
+      if (validationError !== null && v.can_write && !v.problem) {
+        note.textContent = validationError;
+        note.hidden = false;
+        return;
+      }
+      const text = writeNote(v);
+      note.textContent = text;
+      note.hidden =
+        text === '' || (!v.problem && !v.can_write && v.why !== null && isQuietReason(v.why.code));
+    };
+
+    const syncControls = (v: VariableView): void => {
+      const disabled = !v.can_write || sending;
+      input.disabled = disabled;
+      submit.disabled = disabled;
+      const busy = v.writing || sending || trackLifecycle.hasQueued();
+      if (!editing && !busy) {
+        input.value = typeof v.value === 'number' ? String(v.value) : '';
+      }
+    };
+
+    input.addEventListener('compositionstart', () => (composing = true));
+    input.addEventListener('compositionend', () => (composing = false));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.isComposing || composing)) {
+        event.preventDefault();
+        return;
+      }
+      if (event.key === 'Escape') {
+        editing = false;
+        validationError = null;
+        const current = variable.get();
+        input.value = typeof current.value === 'number' ? String(current.value) : '';
+        syncNote(current);
+      }
+    });
+    input.addEventListener('input', () => {
+      editing = true;
+      validationError = null;
+      syncNote(variable.get());
+    });
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!alive() || composing || sending || input.disabled) return;
+      const current = variable.get();
+      if (!current.can_write) return;
+
+      const raw = input.value.trim();
+      const parsed = raw === '' ? Number.NaN : Number(raw);
+      const effectiveMin = attrMin ?? current.min;
+      const effectiveMax = attrMax ?? current.max;
+      let message: string | null = null;
+      if (raw === '' || input.validity.badInput || !Number.isFinite(parsed)) {
+        message = 'enter a finite number';
+      } else if (current.info?.type === 'integer' && !Number.isInteger(parsed)) {
+        message = 'enter a whole number';
+      } else if (effectiveMin !== null && effectiveMax !== null && effectiveMin > effectiveMax) {
+        message = 'invalid range (min is greater than max)';
+      } else if (effectiveMin !== null && parsed < effectiveMin) {
+        message = `value must be at least ${effectiveMin}`;
+      } else if (effectiveMax !== null && parsed > effectiveMax) {
+        message = `value must be at most ${effectiveMax}`;
+      }
+
+      if (message !== null) {
+        validationError = message;
+        note.textContent = message;
+        note.hidden = false;
+        trackLifecycle.dropped();
+        this.emitWriteEvent(
+          'vsil-write-result',
+          {
+            ok: false,
+            peer: fallbackRef.peer,
+            name: fallbackRef.name,
+            value: Number.isFinite(parsed) ? parsed : raw,
+            error: new ActionError('invalid-argument', message, 'refused'),
+          },
+          alive,
+        );
+        return;
+      }
+
+      editing = false;
+      validationError = null;
+      sending = true;
+      syncControls(current);
+      const token = trackLifecycle.enqueueStarted();
+      void (async () => {
+        let queued: QueuedWrite;
+        try {
+          queued = await variable.enqueue(parsed);
+        } catch (error: unknown) {
+          sending = false;
+          if (!alive()) return;
+          trackLifecycle.enqueueFailed(token);
+          syncControls(variable.get());
+          this.emitWriteEvent(
+            'vsil-write-result',
+            {
+              ok: false,
+              peer: fallbackRef.peer,
+              name: fallbackRef.name,
+              value: parsed,
+              error: toActionError(error),
+            },
+            alive,
+          );
+          return;
+        }
+        sending = false;
+        if (!alive()) return;
+        trackLifecycle.enqueueQueued(token);
+        syncControls(variable.get());
+        const info: WriteQueuedInfo = {
+          session: queued.session,
+          seq: queued.seq,
+          peer: queued.peer,
+          name: queued.name,
+          value: queued.value,
+        };
+        this.emitWriteEvent('vsil-write-queued', info, alive);
+        if (!alive()) return;
+        await this.awaitApplied(queued, token, ctx, () => syncControls(variable.get()));
+      })();
+    });
+
+    return (v: VariableView) => {
+      const effectiveMin = attrMin ?? v.min;
+      const effectiveMax = attrMax ?? v.max;
+      if (effectiveMin !== null) input.min = String(effectiveMin);
+      else input.removeAttribute('min');
+      if (effectiveMax !== null) input.max = String(effectiveMax);
+      else input.removeAttribute('max');
+      input.step =
+        attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');
+      unit.textContent = v.unit;
+      unit.hidden = !v.unit;
+      if (!v.can_write || v.problem) validationError = null;
+      syncNote(v);
+      syncControls(v);
+    };
+  }
+}
+
+/** `<vsil-select variable="ECU.variable">`: chooses an enum variable's value from its declared enum options. */
+export class VsilSelectElement extends WritingVariablePart {
+  static override observedAttributes = ['variable', 'period-ms'];
+
+  protected build(ctx: VariableDrawContext) {
+    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const select = h('select', { 'aria-describedby': note.id });
+    root.append(select);
+
+    let lastKey: string | null = null;
+    let hasEnum = false;
+    let sendingCount = 0;
+
+    const syncSelection = (v: VariableView): void => {
+      if (!hasEnum) return;
+      const busy = v.writing || sendingCount > 0 || trackLifecycle.hasQueued();
+      if (!busy) select.value = typeof v.value === 'number' ? String(v.value) : '';
+    };
+
+    select.addEventListener('change', () => {
+      if (!alive() || select.disabled || !hasEnum) return;
+      const current = variable.get();
+      if (!current.can_write || select.value === '') return;
+      const nextValue = Number(select.value);
+      if (!Number.isFinite(nextValue)) return;
+
+      sendingCount++;
+      const token = trackLifecycle.enqueueStarted();
+      void (async () => {
+        let queued: QueuedWrite;
+        try {
+          queued = await variable.enqueue(nextValue);
+        } catch (error: unknown) {
+          sendingCount = Math.max(0, sendingCount - 1);
+          if (!alive()) return;
+          trackLifecycle.enqueueFailed(token);
+          syncSelection(variable.get());
+          this.emitWriteEvent(
+            'vsil-write-result',
+            {
+              ok: false,
+              peer: fallbackRef.peer,
+              name: fallbackRef.name,
+              value: nextValue,
+              error: toActionError(error),
+            },
+            alive,
+          );
+          return;
+        }
+        sendingCount = Math.max(0, sendingCount - 1);
+        if (!alive()) return;
+        trackLifecycle.enqueueQueued(token);
+        const info: WriteQueuedInfo = {
+          session: queued.session,
+          seq: queued.seq,
+          peer: queued.peer,
+          name: queued.name,
+          value: queued.value,
+        };
+        this.emitWriteEvent('vsil-write-queued', info, alive);
+        if (!alive()) return;
+        await this.awaitApplied(queued, token, ctx, () => syncSelection(variable.get()));
+      })();
+    });
+
+    return (v: VariableView) => {
+      const items = v.info?.enum ?? null;
+      const nextKey = enumKey(items);
+      if (nextKey !== lastKey) {
+        lastKey = nextKey;
+        hasEnum = nextKey !== '';
+        if (!hasEnum) {
+          const empty = new Option('(no options)', '');
+          empty.disabled = true;
+          select.replaceChildren(empty);
+          select.value = '';
+        } else {
+          select.replaceChildren(
+            ...items!.map((item) => new Option(item.name, String(item.value))),
+          );
+        }
+      }
+      if (!hasEnum) {
+        select.disabled = true;
+        if (v.can_write && !v.problem) {
+          note.textContent = 'this variable has no enum options';
+          note.hidden = false;
+          setData(this, 'reason', 'no-enum');
+        }
+      } else {
+        select.disabled = !v.can_write;
+        syncSelection(v);
+      }
+    };
+  }
+}
+
+/** `<vsil-switch variable="ECU.variable" [on="ON" off="OFF"]>`: toggles a boolean variable. */
+export class VsilSwitchElement extends WritingVariablePart {
+  static override observedAttributes = ['variable', 'period-ms', 'on', 'off'];
+
+  get on(): string {
+    return this.getAttribute('on') ?? '';
+  }
+  set on(value: string | null) {
+    this.reflectString('on', value);
+  }
+
+  get off(): string {
+    return this.getAttribute('off') ?? '';
+  }
+  set off(value: string | null) {
+    this.reflectString('off', value);
+  }
+
+  constructor() {
+    super();
+    this.upgrade('on', 'off');
+  }
+
+  protected build(ctx: VariableDrawContext) {
+    const { variable, root, note, alive, fallbackRef, trackLifecycle } = ctx;
+    const button = h('button', {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': 'false',
+      'aria-describedby': note.id,
+    });
+    root.append(button);
+    this.own(() => setData(this, 'on', null));
+
+    let sending = false;
+
+    const syncButton = (v: VariableView): void => {
+      const isBool = typeof v.value === 'boolean';
+      setData(this, 'on', isBool ? String(v.value) : null);
+      button.textContent =
+        v.value === true
+          ? this.text('on', 'on')
+          : v.value === false
+            ? this.text('off', 'off')
+            : '-';
+      button.setAttribute('aria-checked', String(v.value === true));
+      button.setAttribute(
+        'aria-disabled',
+        String(!v.can_write || !isBool || v.writing || sending || trackLifecycle.hasQueued()),
+      );
+    };
+
+    button.addEventListener('click', () => {
+      if (button.getAttribute('aria-disabled') === 'true' || !alive()) return;
+      const current = variable.get();
+      if (!current.can_write || typeof current.value !== 'boolean') return;
+      const nextValue = !current.value;
+      sending = true;
+      syncButton(current);
+      const token = trackLifecycle.enqueueStarted();
+      void (async () => {
+        let queued: QueuedWrite;
+        try {
+          queued = await variable.enqueue(nextValue);
+        } catch (error: unknown) {
+          sending = false;
+          if (!alive()) return;
+          trackLifecycle.enqueueFailed(token);
+          syncButton(variable.get());
+          this.emitWriteEvent(
+            'vsil-write-result',
+            {
+              ok: false,
+              peer: fallbackRef.peer,
+              name: fallbackRef.name,
+              value: nextValue,
+              error: toActionError(error),
+            },
+            alive,
+          );
+          return;
+        }
+        sending = false;
+        if (!alive()) return;
+        trackLifecycle.enqueueQueued(token);
+        syncButton(variable.get());
+        const info: WriteQueuedInfo = {
+          session: queued.session,
+          seq: queued.seq,
+          peer: queued.peer,
+          name: queued.name,
+          value: queued.value,
+        };
+        this.emitWriteEvent('vsil-write-queued', info, alive);
+        if (!alive()) return;
+        await this.awaitApplied(queued, token, ctx, () => syncButton(variable.get()));
+      })();
+    });
+
+    return syncButton;
   }
 }

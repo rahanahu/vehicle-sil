@@ -9,6 +9,7 @@ import type {
   CheckScenarioParam,
   ConfigList,
   ConfigText,
+  DashboardResponse,
   SavedConfig,
   Finding,
   Open,
@@ -22,7 +23,7 @@ import type {
   ScenarioStep,
 } from './protocol';
 import type { ValueCondition, WriteBlock, WriteStatus } from './variable-state';
-import type { VariableRef, VariableValue, WriteWaitOptions } from './variables';
+import type { VariableInfo, VariableRef, VariableValue, WriteWaitOptions } from './variables';
 import type { Readable } from './values';
 
 import type { Reason } from './session-state';
@@ -247,6 +248,19 @@ export interface Outside {
   from_outside: number | null;
 }
 
+/** Options of `until()`, `front.synced()`, `front.run.ready()`, and `front.run.done()`. */
+export interface UntilOptions<T = unknown> {
+  /** Maximum wait duration in milliseconds before rejecting with `ActionError('timeout', ..., 'unknown')`. */
+  timeoutMs?: number;
+  /** Signal to abort the wait with `ActionError('aborted', ..., 'unknown')`. */
+  signal?: AbortSignal;
+  /**
+   * When this returns an `ActionError`, `Reason`, `string`, or `true`, the wait rejects immediately with an
+   * `ActionError` instead of waiting for `timeoutMs`.
+   */
+  failIf?: (value: T) => ActionError | Reason | string | boolean | null | undefined;
+}
+
 /** Operations of the run. Each resolves when the server has taken the request; whether the run began is `status.run`. */
 export interface FrontRun {
   /** Starts a run of `file` (default: the start-up file). Rejects with `check-failed` and the findings if the check refuses it. */
@@ -254,6 +268,16 @@ export interface FrontRun {
     intent?: Intent,
     options?: { file?: string; onStarted?: (started: RunAck) => void },
   ): Promise<void>;
+  /**
+   * Waits until the run reaches `'running'` or `'paused'`, rejecting immediately if the run crashes, ends, is stopping,
+   * is not running, the connection fails, or the client closes.
+   */
+  ready(options?: UntilOptions<FrontStatus>): Promise<FrontStatus>;
+  /**
+   * Waits until the run finishes (`'ended'` or `'crashed'` with a non-null `result`) and resolves with `FrontResult`.
+   * Rejects immediately if there is no run (`not-running`), the connection fails, or the client closes.
+   */
+  done(options?: UntilOptions<FrontStatus>): Promise<FrontResult>;
   /** Stops in order. Works whatever the state of the connection (the request is sent if the network is up). */
   stop(): Promise<void>;
   /** Stops without waiting for the participants. */
@@ -276,6 +300,8 @@ export interface FrontTime {
 
 /** What a screen shows for one variable. */
 export interface VariableView {
+  /** The variable's metadata from the ECU (`type`, `role`, `writable`, `builtin`, `description`, `enum`, ...), or null if not yet discovered. */
+  readonly info: VariableInfo | null;
   value: VariableValue;
   /** The value as text (an enum shows its item's name). Empty while there is no value. */
   text: string;
@@ -403,6 +429,21 @@ export interface Front {
   configs(): Promise<ConfigList>;
   /** Returns applied writes recorded in the current or last run as scenario YAML (`GET api/recording`). */
   recording(): Promise<Recording | null>;
+  /**
+   * Waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`.
+   * Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.
+   */
+  synced(options?: UntilOptions<FrontStatus>): Promise<FrontStatus>;
+  /**
+   * Fetches the recorded timeline JSON over the authenticated transport (`GET api/timeline/<run_id>` or `options.url`,
+   * defaulting to the current `timelineUrl`). Failures do not write to `status.problem`.
+   */
+  timeline(options?: { runId?: string; url?: string; signal?: AbortSignal }): Promise<unknown>;
+  /**
+   * Reads the dashboard file next to `options.file` (default: the start-up file) via `GET api/dashboard`.
+   * Failures do not write to `status.problem`.
+   */
+  dashboard(options?: { file?: string }): Promise<DashboardResponse>;
   /**
    * The networks of the run that the start's `connect` connected outside (empty when there are none, when no run is
    * going, and in a run that a `role: bridge` participant of the file connects: do not read "connected or not" from it).

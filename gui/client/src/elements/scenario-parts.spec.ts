@@ -1,3 +1,4 @@
+import { ActionError } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { pageIntent } from './index';
@@ -5,9 +6,15 @@ import { pageIntent } from './index';
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function mount<
-  K extends 'vsil-scenario-select' | 'vsil-case-select' | 'vsil-scenario-result',
->(tag: K, front: FakeFront): Promise<HTMLElementTagNameMap[K]> {
+  K extends
+    'vsil-scenario-select' | 'vsil-variant-select' | 'vsil-case-select' | 'vsil-scenario-result',
+>(
+  tag: K,
+  front: FakeFront,
+  attributes: Record<string, string> = {},
+): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
   part.client = front;
   document.body.append(part);
   await settle();
@@ -16,7 +23,8 @@ async function mount<
 
 afterEach(() => {
   document.body.replaceChildren();
-  pageIntent.update({ scenario: '', case: '', variant: '' });
+  pageIntent.reset();
+  vi.restoreAllMocks();
 });
 
 describe('<vsil-scenario-select>', () => {
@@ -56,6 +64,114 @@ describe('<vsil-scenario-select>', () => {
     pageIntent.update({ scenario: 'scenarios/gone.yaml' });
     await mount('vsil-scenario-select', front);
     expect(pageIntent.get().scenario).toBeUndefined();
+  });
+
+  it('prefers the explicit file attribute over status.file', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-scenario-select', front, { file: 'custom/sim.yaml' });
+    expect(front.spies.scenarios).toHaveBeenCalledWith({ file: 'custom/sim.yaml' });
+    front.cells.status.patch({ file: 'other.yaml' });
+    await settle();
+    expect(front.spies.scenarios).toHaveBeenCalledTimes(1);
+    part.file = 'next/sim.yaml';
+    await settle();
+    expect(front.spies.scenarios).toHaveBeenLastCalledWith({ file: 'next/sim.yaml' });
+  });
+});
+
+describe('<vsil-variant-select>', () => {
+  it('checks variants for the active file, writes variant to pageIntent, and clears stale variant', async () => {
+    const front = fakeFront();
+    front.spies.check.mockResolvedValueOnce({
+      result: 'usage',
+      findings: [],
+      variants: ['sil', 'hil'],
+    });
+    const part = await mount('vsil-variant-select', front);
+    const select = part.querySelector('select')!;
+
+    expect(front.spies.check).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ file: 'simulation.yaml', signal: expect.any(AbortSignal) }),
+    );
+    expect(part.dataset['variants']).toBe('available');
+    expect(select.disabled).toBe(false);
+    expect([...select.options].map((o) => [o.value, o.textContent])).toEqual([
+      ['', '(choose a variant)'],
+      ['sil', 'sil'],
+      ['hil', 'hil'],
+    ]);
+
+    select.value = 'hil';
+    select.dispatchEvent(new Event('change'));
+    expect(pageIntent.get().variant).toBe('hil');
+
+    // External pageIntent updates sync select.value
+    pageIntent.update({ variant: 'sil' });
+    expect(select.value).toBe('sil');
+    pageIntent.reset();
+    expect(select.value).toBe('');
+
+    // Switching to a file with different variants clears a stale invalid variant
+    pageIntent.update({ variant: 'sil' });
+    front.spies.check.mockResolvedValueOnce({
+      result: 'usage',
+      findings: [],
+      variants: ['bench'],
+    });
+    front.cells.status.patch({ file: 'bench.yaml' });
+    await settle();
+    expect(pageIntent.get().variant).toBeUndefined();
+    expect(select.value).toBe('');
+    expect([...select.options].map((o) => o.value)).toEqual(['', 'bench']);
+
+    // Switching to a file with no variants disables select and clears variant
+    pageIntent.update({ variant: 'bench' });
+    front.spies.check.mockResolvedValueOnce({ result: 'ok', findings: [] });
+    front.cells.status.patch({ file: 'plain.yaml' });
+    await settle();
+    expect(select.disabled).toBe(true);
+    expect(part.dataset['variants']).toBe('none');
+    expect([...select.options].map((o) => o.textContent)).toEqual(['(no variants)']);
+    expect(pageIntent.get().variant).toBeUndefined();
+  });
+
+  it('respects file attribute, aborts in-flight checks on change/disconnect, and recovers from errors', async () => {
+    const front = fakeFront();
+    const signals: AbortSignal[] = [];
+    front.spies.check.mockImplementation((_intent: unknown, opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) signals.push(opts.signal);
+      return new Promise(() => undefined);
+    });
+    const part = await mount('vsil-variant-select', front, { file: 'first.yaml' });
+    expect(front.spies.check).toHaveBeenLastCalledWith(
+      {},
+      expect.objectContaining({ file: 'first.yaml', signal: expect.any(AbortSignal) }),
+    );
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    part.file = 'second.yaml';
+    await settle();
+    expect(signals).toHaveLength(2);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(signals[1]!.aborted).toBe(false);
+
+    part.remove();
+    expect(signals[1]!.aborted).toBe(true);
+    expect(part.dataset['variants']).toBeUndefined();
+
+    // Error recovery on subsequent status update
+    const front2 = fakeFront();
+    front2.spies.check
+      .mockRejectedValueOnce(new Error('503 check-busy'))
+      .mockResolvedValueOnce({ result: 'usage', findings: [], variants: ['v1'] });
+    const part2 = await mount('vsil-variant-select', front2);
+    expect(part2.dataset['variants']).toBe('none');
+    front2.cells.status.patch({ link: 'online' });
+    await settle();
+    expect(part2.dataset['variants']).toBe('available');
+    expect([...part2.querySelector('select')!.options].map((o) => o.value)).toEqual(['', 'v1']);
   });
 });
 
@@ -239,6 +355,27 @@ describe('<vsil-case-select>', () => {
     expect(part.dataset['cases']).toBe('available');
     expect([...select.options].map((o) => o.value)).toEqual(['', 'caseC1']);
   });
+
+  it('prefers the explicit file attribute over status.file', async () => {
+    const front = fakeFront();
+    front.spies.check.mockResolvedValueOnce({
+      result: 'usage',
+      findings: [],
+      scenario: {
+        file: 'scenarios/a.yaml',
+        name: 'a',
+        case: null,
+        cases: [{ name: 'c1', only: null }],
+        steps: 0,
+      },
+    });
+    pageIntent.update({ scenario: 'scenarios/a.yaml' });
+    await mount('vsil-case-select', front, { file: 'override.yaml' });
+    expect(front.spies.check).toHaveBeenCalledWith(
+      { scenario: 'scenarios/a.yaml' },
+      expect.objectContaining({ file: 'override.yaml', signal: expect.any(AbortSignal) }),
+    );
+  });
 });
 
 describe('<vsil-scenario-result>', () => {
@@ -366,82 +503,279 @@ describe('<vsil-timeline>', () => {
     return part;
   }
 
-  it("uses the page's own element, and changes only src and hidden", async () => {
+  function mockTimelineDefined() {
+    vi.spyOn(customElements, 'get').mockImplementation((name) =>
+      name === 'vehicle-sil-timeline'
+        ? (HTMLElement as unknown as CustomElementConstructor)
+        : undefined,
+    );
+  }
+
+  it("uses the page's own element, fetches via client.timeline(), assigns data, and clears on null", async () => {
+    mockTimelineDefined();
     const front = fakeFront();
+    const doc = { format: 'vehicle-sil-timeline', version: 1, signals: [] };
+    front.spies.timeline.mockResolvedValueOnce(doc);
     const part = await mountTimeline(
       front,
-      '<vehicle-sil-timeline compact hide="help tables"></vehicle-sil-timeline>',
+      '<vehicle-sil-timeline compact hide="help tables" src="/stale.json"></vehicle-sil-timeline>',
     );
-    const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
     expect(part.querySelectorAll('vehicle-sil-timeline')).toHaveLength(1);
     expect(timeline.hidden).toBe(true);
+    expect(timeline.data).toBeNull();
+    expect(timeline.hasAttribute('src')).toBe(false);
     expect(part.dataset['timeline']).toBe('none');
+
     front.cells.timelineUrl.set('timelines/run.json');
     expect(timeline.hidden).toBe(false);
-    expect(timeline.getAttribute('src')).toBe('/timelines/run.json');
+    expect(part.dataset['timeline']).toBe('shown');
+    expect(front.spies.timeline).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'timelines/run.json', signal: expect.any(AbortSignal) }),
+    );
+    await settle();
+    expect(timeline.data).toBe(doc);
+    expect(timeline.hasAttribute('src')).toBe(false);
     expect(timeline.hasAttribute('compact')).toBe(true);
     expect(timeline.getAttribute('hide')).toBe('help tables');
-    expect([...timeline.attributes].map((a) => a.name).sort()).toEqual(['compact', 'hide', 'src']);
-    expect(part.dataset['timeline']).toBe('shown');
+    expect([...timeline.attributes].map((a) => a.name).sort()).toEqual(['compact', 'hide']);
+    expect(part.dataset['error']).toBeUndefined();
+
     front.cells.timelineUrl.set(null);
     expect(timeline.hidden).toBe(true);
+    expect(timeline.data).toBeNull();
+    expect(timeline.hasAttribute('src')).toBe(false);
     expect(part.dataset['timeline']).toBe('none');
+    expect(part.dataset['error']).toBeUndefined();
   });
 
   it('shows a manual-run timeline from front.timelineUrl when scenario is null', async () => {
+    mockTimelineDefined();
     const front = fakeFront();
+    const doc = { manual: true };
+    front.spies.timeline.mockResolvedValueOnce(doc);
     const part = await mountTimeline(front);
-    const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
     expect(timeline.hidden).toBe(true);
     expect(part.dataset['timeline']).toBe('none');
 
     front.cells.timelineUrl.set('api/timeline/manual-1');
+    await settle();
     expect(timeline.hidden).toBe(false);
-    expect(timeline.getAttribute('src')).toBe('/api/timeline/manual-1');
+    expect(timeline.data).toBe(doc);
     expect(part.dataset['timeline']).toBe('shown');
 
     front.cells.timelineUrl.set(null);
     expect(timeline.hidden).toBe(true);
+    expect(timeline.data).toBeNull();
     expect(part.dataset['timeline']).toBe('none');
   });
 
-  it('adds a default element when there is none, and removes only that one when it leaves', async () => {
+  it('adds a default element when there is none, releases data and aborts on disconnect', async () => {
+    mockTimelineDefined();
     const front = fakeFront();
+    const signals: AbortSignal[] = [];
+    front.spies.timeline.mockImplementation((opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) signals.push(opts.signal);
+      return new Promise(() => undefined);
+    });
     const part = await mountTimeline(front);
-    const made = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
+    const made = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
     expect(made).not.toBeNull();
     front.cells.timelineUrl.set('t.json');
-    expect(made.getAttribute('src')).toBe('/t.json');
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
     part.remove();
+    expect(signals[0]!.aborted).toBe(true);
     expect(made.isConnected).toBe(false);
+    expect(made.data).toBeNull();
     expect(part.dataset['timeline']).toBeUndefined();
 
-    const page = await mountTimeline(fakeFront(), '<vehicle-sil-timeline></vehicle-sil-timeline>');
-    const own = page.querySelector('vehicle-sil-timeline')!;
+    const front2 = fakeFront();
+    const doc = { loaded: true };
+    front2.spies.timeline.mockResolvedValueOnce(doc);
+    const page = await mountTimeline(front2, '<vehicle-sil-timeline></vehicle-sil-timeline>');
+    const own = page.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+    front2.cells.timelineUrl.set('t2.json');
+    await settle();
+    expect(own.data).toBe(doc);
     page.remove();
     expect(own.parentElement).toBe(page);
+    expect(own.data).toBeNull();
+    expect(own.hasAttribute('src')).toBe(false);
   });
 
-  it('does not set the same file again', async () => {
+  it('dedupes identical URLs and aborts superseded requests on rapid URL switches', async () => {
+    mockTimelineDefined();
     const front = fakeFront();
+    const signals: AbortSignal[] = [];
+    const resolvers: ((doc: unknown) => void)[] = [];
+    front.spies.timeline.mockImplementation((opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) signals.push(opts.signal);
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+    const part = await mountTimeline(front);
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+
+    front.cells.timelineUrl.set('t1.json');
+    front.cells.timelineUrl.set('t1.json'); // deduped while in-flight
+    expect(front.spies.timeline).toHaveBeenCalledTimes(1);
+
+    // Switch URL while t1 is still in-flight
+    front.cells.timelineUrl.set('t2.json');
+    expect(front.spies.timeline).toHaveBeenCalledTimes(2);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(signals[1]!.aborted).toBe(false);
+
+    // Resolving superseded t1 does nothing; resolving t2 updates data
+    resolvers[0]!({ old: true });
+    await settle();
+    expect(timeline.data).toBeNull();
+
+    const doc2 = { current: true };
+    resolvers[1]!(doc2);
+    await settle();
+    expect(timeline.data).toBe(doc2);
+
+    // Setting t2 again after loaded is deduped
+    front.cells.timelineUrl.set('t2.json');
+    expect(front.spies.timeline).toHaveBeenCalledTimes(2);
+  });
+
+  it('sets data-error on non-abort failure and recovers on retry', async () => {
+    mockTimelineDefined();
+    const front = fakeFront();
+    front.spies.timeline.mockRejectedValueOnce(
+      new ActionError('timeline-unavailable', 'not found', 'refused'),
+    );
+    const part = await mountTimeline(front);
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+
+    front.cells.timelineUrl.set('t.json');
+    await settle();
+    expect(part.dataset['error']).toBe('timeline-unavailable');
+    expect(timeline.data).toBeNull();
+
+    // Retry same URL succeeds because loadedUrl was reset on error
+    const doc = { ok: true };
+    front.spies.timeline.mockResolvedValueOnce(doc);
+    front.cells.timelineUrl.set('t.json');
+    await settle();
+    expect(front.spies.timeline).toHaveBeenCalledTimes(2);
+    expect(part.dataset['error']).toBeUndefined();
+    expect(timeline.data).toBe(doc);
+  });
+
+  it('warns once, sets data-timeline="missing-element" when undefined, and transitions to "shown" on whenDefined', async () => {
+    expect(customElements.get('vehicle-sil-timeline')).toBeUndefined();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let resolveDefined!: (ctor: CustomElementConstructor) => void;
+    vi.spyOn(customElements, 'whenDefined').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveDefined = resolve;
+        }),
+    );
+
+    const front = fakeFront();
+    const doc1 = { v: 1 };
+    const doc2 = { v: 2 };
+    front.spies.timeline.mockResolvedValueOnce(doc1).mockResolvedValueOnce(doc2);
+    front.cells.timelineUrl.set('t1.json');
+    const part = await mountTimeline(front);
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+
+    expect(part.dataset['timeline']).toBe('missing-element');
+    expect(part.dataset['error']).toBeUndefined();
+    expect(timeline.data).toBe(doc1);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // Changing URL does not warn a second time in the same binding
+    front.cells.timelineUrl.set('t2.json');
+    await settle();
+    expect(timeline.data).toBe(doc2);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // Late definition transitions data-timeline to 'shown'
+    resolveDefined(HTMLElement as unknown as CustomElementConstructor);
+    await settle();
+    expect(part.dataset['timeline']).toBe('shown');
+  });
+
+  it('falls back to setting src attribute when client.timeline is unavailable', async () => {
+    mockTimelineDefined();
+    const front = fakeFront();
+    (front as unknown as { timeline?: unknown }).timeline = undefined;
     const part = await mountTimeline(front);
     const timeline = part.querySelector<HTMLElement>('vehicle-sil-timeline')!;
     const set = vi.spyOn(timeline, 'setAttribute');
+
     front.cells.timelineUrl.set('t.json');
     front.cells.timelineUrl.set('t.json');
+    expect(timeline.getAttribute('src')).toBe('/t.json');
     expect(set).toHaveBeenCalledTimes(1);
+
     front.cells.timelineUrl.set('u.json');
+    expect(timeline.getAttribute('src')).toBe('/u.json');
     expect(set).toHaveBeenCalledTimes(2);
   });
 
-  it('works while <vehicle-sil-timeline> is not defined', async () => {
-    expect(customElements.get('vehicle-sil-timeline')).toBeUndefined();
+  it('clears stale timeline data when fetching a new timelineUrl fails', async () => {
+    mockTimelineDefined();
     const front = fakeFront();
-    front.cells.timelineUrl.set('t.json');
+    const doc1 = { v: 1 };
+    front.spies.timeline
+      .mockResolvedValueOnce(doc1)
+      .mockRejectedValueOnce(Object.assign(new Error('boom'), { code: 'http-500' }));
+    front.cells.timelineUrl.set('api/timeline/1');
     const part = await mountTimeline(front);
-    expect(part.querySelector<HTMLElement>('vehicle-sil-timeline')!.getAttribute('src')).toBe(
-      '/t.json',
+    const timeline = part.querySelector<HTMLElement & { data?: unknown }>('vehicle-sil-timeline')!;
+    expect(timeline.data).toBe(doc1);
+
+    front.cells.timelineUrl.set('api/timeline/2');
+    await settle();
+    expect(timeline.data).toBeNull();
+    expect(part.dataset['error']).toBe('http-500');
+  });
+
+  it('reconciles variant-select and case-select DOM and pageIntent when pageIntent.reset() sets invalid or disabled options', async () => {
+    const front = fakeFront();
+    front.spies.check.mockImplementation(async (intent: { scenario?: string }) =>
+      intent.scenario
+        ? ({
+            variant: 'summer',
+            scenario: {
+              cases: [
+                { name: 'cold_start', only: ['winter'] },
+                { name: 'hot_soak', only: ['summer'] },
+              ],
+            },
+          } as never)
+        : ({ variants: ['summer', 'winter'] } as never),
     );
-    expect(part.dataset['error']).toBeUndefined();
+    const variantEl = document.createElement('vsil-variant-select');
+    variantEl.client = front;
+    const caseEl = document.createElement('vsil-case-select');
+    caseEl.client = front;
+    document.body.append(variantEl, caseEl);
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'hot_soak' });
+    await settle();
+
+    const varSelect = variantEl.querySelector('select')!;
+    const caseSelect = caseEl.querySelector('select')!;
+    expect(varSelect.value).toBe('summer');
+    expect(caseSelect.value).toBe('hot_soak');
+
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'cold_start' });
+    await settle();
+    expect(caseSelect.value).toBe('');
+    expect(pageIntent.get().case).toBeUndefined();
+
+    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'arctic' });
+    await settle();
+    expect(varSelect.value).toBe('');
+    expect(pageIntent.get().variant).toBeUndefined();
   });
 });

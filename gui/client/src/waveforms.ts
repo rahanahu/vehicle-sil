@@ -1,4 +1,6 @@
 import { clientErrorSink, type GuiClient } from './client';
+import { ActionError, type Front } from './front-types';
+import { refOf } from './front-variable';
 import { Writable, type Readable } from './values';
 import type { HistoryPoint, VariableRef, VariableWatch, WatchOptions } from './variables';
 
@@ -9,12 +11,35 @@ export interface WaveformSeries {
 
 export interface Waveforms {
   readonly series: Readable<readonly WaveformSeries[]>;
-  setSignals(refs: readonly VariableRef[]): void;
+  setSignals(refs: readonly (string | VariableRef)[]): void;
   close(): void;
 }
 
+function resolveClient(clientOrFront: GuiClient | Front): GuiClient {
+  if (typeof clientOrFront !== 'object' || clientOrFront === null) {
+    throw new ActionError(
+      'invalid-argument',
+      'createWaveforms requires a GuiClient or Front instance',
+      'refused',
+    );
+  }
+  const client = 'low' in clientOrFront ? clientOrFront.low : clientOrFront;
+  if (typeof client !== 'object' || client === null) {
+    throw new ActionError(
+      'invalid-argument',
+      'createWaveforms requires a GuiClient or Front instance',
+      'refused',
+    );
+  }
+  return client;
+}
+
 /** Keeps histories for the selected signals of the current run in selection order. */
-export function createWaveforms(client: GuiClient, options: WatchOptions = {}): Waveforms {
+export function createWaveforms(
+  clientOrFront: GuiClient | Front,
+  options: WatchOptions = {},
+): Waveforms {
+  const client = resolveClient(clientOrFront);
   const settings = { ...options, history: options.history ?? 600 };
   const series = new Writable<readonly WaveformSeries[]>([], Object.is, clientErrorSink(client));
   let historyTarget = client.session.currentTarget();
@@ -23,10 +48,11 @@ export function createWaveforms(client: GuiClient, options: WatchOptions = {}): 
   let unsubscribe: (() => void) | undefined;
   let closed = false;
 
-  const setSignals = (refs: readonly VariableRef[]) => {
+  const setSignals = (refs: readonly (string | VariableRef)[]) => {
     if (closed) return;
     const seen = new Set<string>();
-    const next = refs.flatMap(({ peer, name }) => {
+    const next = refs.flatMap((item) => {
+      const { peer, name } = refOf(item);
       const key = JSON.stringify([peer, name]);
       if (seen.has(key)) return [];
       seen.add(key);

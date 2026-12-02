@@ -42,10 +42,22 @@ test('the one file is what the sources make, gives the same functions and CSS, a
   assert.equal(one.VehicleSilTimelineStyles, undefined);
   // IIFE bundle has no module system: safe for <script src> and inline script tags.
   assert.doesNotMatch(iife, /\brequire\(|module\.exports|\bexport\s|^import\s/m);
-  // Pure ESM bundle for @vehicle-sil/gui-client/timeline has export {} and no CommonJS branching.
+  // Pure ESM bundle for @vehicle-sil/gui-client/timeline exports the named analysis APIs with no CommonJS branching.
   const esm = await buildTimelineEsm();
   assert.doesNotMatch(esm, /\brequire\(|module\.exports/);
   assert.match(esm, /\bexport\s*\{/);
+  for (const name of [
+    'readTimeline',
+    'buildModel',
+    'modelMetadata',
+    'valueAt',
+    'decodeJ1939Id',
+    'filterCanFrames',
+    'filterEcuEvents',
+    'TIMELINE_MESSAGES',
+  ]) {
+    assert.match(esm, new RegExp(`\\b${name}\\b`), `ESM bundle exports ${name}`);
+  }
 });
 
 test('the scripts can be put inline in a page: no closing script tag, no comment opener', () => {
@@ -248,6 +260,19 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
   assert.match(types, /^ {2}pan\(fraction: number\): void;/m);
   assert.match(types, /^ {2}pinCursor\(atMs: number\): boolean;/m);
   assert.match(types, /^ {2}variablehide: CustomEvent<\{ variable: string \}>;/m);
+  // HTML attributes and JS properties declare boolean-attr compact and lang.
+  const attrsBlock = types.slice(
+    types.indexOf('export interface VehicleSilTimelineAttributes'),
+    types.indexOf('export interface VehicleSilTimelineProperties'),
+  );
+  assert.match(attrsBlock, /^ {2}compact\?: true \| '';/m);
+  assert.match(attrsBlock, /^ {2}lang\?: 'en' \| 'ja' \| \(string & \{\}\);/m);
+  const propsBlock = types.slice(
+    types.indexOf('export interface VehicleSilTimelineProperties'),
+    types.indexOf('export interface VehicleSilTimelineContract'),
+  );
+  assert.match(propsBlock, /^ {2}compact\?: boolean;/m);
+  assert.match(propsBlock, /^ {2}lang\?: 'en' \| 'ja' \| \(string & \{\}\);/m);
   // The parts of hide: the type, the element's check and the CSS name the same words
   const union = /export type VehicleSilTimelinePart =([^;]+);/.exec(types)[1];
   const parts = [...union.matchAll(/'(\w+)'/g)].map((m) => m[1]);

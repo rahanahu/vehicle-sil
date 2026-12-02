@@ -38,6 +38,28 @@ export function NegativeReact19() {
       />
       {/* @ts-expect-error stepMs rejects boolean */}
       <vsil-time-controls stepMs={true} />
+      {/* @ts-expect-error period-ms rejects boolean */}
+      <vsil-number period-ms={true} />
+      {/* @ts-expect-error file rejects number */}
+      <vsil-variant-select file={123} />
+      <vsil-switch
+        onvsil-write-queued={(e) => {
+          // @ts-expect-error seq is number, not string
+          const bad: string = e.detail.seq;
+          void bad;
+        }}
+      />
+      <vsil-select
+        onvsil-write-result={(e) => {
+          // @ts-expect-error appliedAtMs does not exist before narrowing ok === true
+          const bad: number | null = e.detail.appliedAtMs;
+          void bad;
+        }}
+      />
+      {/* @ts-expect-error lang requires string */}
+      <vehicle-sil-timeline lang={123} />
+      {/* @ts-expect-error compact rejects number */}
+      <vehicle-sil-timeline compact={123} />
       {/* @ts-expect-error theme rejects unknown literal */}
       <vehicle-sil-timeline theme="neon" />
       {/* @ts-expect-error variables rejects number[] */}

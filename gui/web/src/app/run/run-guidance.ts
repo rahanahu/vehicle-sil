@@ -1,13 +1,14 @@
 import {
+  CaseOption,
   CheckResult,
   ConnectionState,
   RuntimeStatus,
   SessionView,
+  checkSelectionGuidance,
   errorMessage,
   isRunActive,
 } from '@vehicle-sil/gui-client';
 import { STDERR_CODE } from './launcher-stderr';
-import { CaseOption, checkSelectionGuidance } from './scenario-param-model';
 
 /** 画面に出すサーバーの知らせの種類（code）の数。 */
 const MAX_PROBLEM_GROUPS = 50;

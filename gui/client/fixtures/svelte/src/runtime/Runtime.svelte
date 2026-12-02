@@ -73,6 +73,33 @@
     onvsil-write-queued={onQueuedFor('sl')}
     onvsil-write-result={onResultFor('sl')}
   ></vsil-slider>
+  <vsil-switch
+    id="sw"
+    client={front}
+    variable="E.e.enabled"
+    on="ON"
+    off="OFF"
+    onvsil-write-queued={onQueuedFor('sw')}
+    onvsil-write-result={onResultFor('sw')}
+  ></vsil-switch>
+  <vsil-select
+    id="sel"
+    client={front}
+    variable="E.e.mode"
+    onvsil-write-queued={onQueuedFor('sel')}
+    onvsil-write-result={onResultFor('sel')}
+  ></vsil-select>
+  <vsil-number
+    id="num"
+    client={front}
+    variable="E.e.rpm"
+    min={0}
+    max={8000}
+    step={50}
+    label="Apply"
+    onvsil-write-queued={onQueuedFor('num')}
+    onvsil-write-result={onResultFor('num')}
+  ></vsil-number>
   <vsil-value id="val" client={front} variable="E.e.speed" {noUnit}></vsil-value>
   <button id="toggle-unit" type="button" onclick={() => (noUnit = !noUnit)}>Toggle unit</button>
   <vsil-run-controls id="rc" client={rcClient} intent={rcIntent}></vsil-run-controls>

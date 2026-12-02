@@ -55,6 +55,33 @@ function App() {
         onvsil-write-queued={(e) => recordQueued(smoke, 'sl', e.detail)}
         onvsil-write-result={(e) => recordResult(smoke, 'sl', e.detail)}
       />
+      <vsil-switch
+        id="sw"
+        client={front}
+        variable="E.e.enabled"
+        on="ON"
+        off="OFF"
+        onvsil-write-queued={(e) => recordQueued(smoke, 'sw', e.detail)}
+        onvsil-write-result={(e) => recordResult(smoke, 'sw', e.detail)}
+      />
+      <vsil-select
+        id="sel"
+        client={front}
+        variable="E.e.mode"
+        onvsil-write-queued={(e) => recordQueued(smoke, 'sel', e.detail)}
+        onvsil-write-result={(e) => recordResult(smoke, 'sel', e.detail)}
+      />
+      <vsil-number
+        id="num"
+        client={front}
+        variable="E.e.rpm"
+        min={0}
+        max={8000}
+        step={50}
+        label="Apply"
+        onvsil-write-queued={(e) => recordQueued(smoke, 'num', e.detail)}
+        onvsil-write-result={(e) => recordResult(smoke, 'num', e.detail)}
+      />
       <vsil-value id="val" client={front} variable="E.e.speed" noUnit={noUnit} />
       <button id="toggle-unit" type="button" onClick={() => setNoUnit((v) => !v)}>
         Toggle unit

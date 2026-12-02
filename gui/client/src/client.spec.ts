@@ -502,4 +502,134 @@ describe('createClient', () => {
       vi.useRealTimers();
     }
   });
+
+  it('extracts #token= from baseUrl for HTTP and WebSocket, strips fragments, and checks conflicts', async () => {
+    const app = (await httpExamples()).find((e) => e.name === 'app')?.response;
+    const { calls, fetch } = fakeFetch(() => json(app));
+    vi.stubGlobal('fetch', fetch);
+
+    // 1. baseUrl with #token= and no options.token uses URL token for HTTP & WS and strips hash
+    const fake = new FakeWebSockets();
+    const client = createClient({
+      baseUrl: 'http://127.0.0.1:8765/gui/#token=from%20url',
+      socket: fake.factory,
+    });
+    await client.loadApp();
+    expect(calls[0].url).toBe('http://127.0.0.1:8765/gui/api/app');
+    expect((calls[0].init.headers as Record<string, string>)['Authorization']).toBe(
+      'Bearer from url',
+    );
+    client.connect();
+    fake.last().open();
+    expect(fake.last().url).toBe('ws://127.0.0.1:8765/gui/ws');
+    expect(fake.last().greeting).toEqual([{ type: 'auth', token: 'from url' }]);
+    client.close();
+
+    // 2. Explicit null token falls back to #token=; matching string token succeeds
+    const fakeMatch = new FakeWebSockets();
+    const matchClient = createClient({
+      baseUrl: 'http://127.0.0.1:8765/#token=same-tok',
+      token: 'same-tok',
+      socket: fakeMatch.factory,
+      http: new FakeHttp().transport,
+    });
+    matchClient.connect();
+    fakeMatch.last().open();
+    expect(fakeMatch.last().greeting).toEqual([{ type: 'auth', token: 'same-tok' }]);
+    matchClient.close();
+
+    const fakeNull = new FakeWebSockets();
+    const nullClient = createClient({
+      baseUrl: 'http://127.0.0.1:8765/#token=url-tok',
+      token: null,
+      socket: fakeNull.factory,
+      http: new FakeHttp().transport,
+    });
+    nullClient.connect();
+    fakeNull.last().open();
+    expect(fakeNull.last().greeting).toEqual([{ type: 'auth', token: 'url-tok' }]);
+    nullClient.close();
+
+    // 3. Conflicting string token rejects without echoing either token
+    let stringConflict: unknown;
+    try {
+      createClient({
+        baseUrl: 'http://127.0.0.1:8765/#token=secret-url-token',
+        token: 'secret-opt-token',
+      });
+    } catch (error) {
+      stringConflict = error;
+    }
+    expect(stringConflict).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((stringConflict as Error).message).not.toContain('secret-url-token');
+    expect((stringConflict as Error).message).not.toContain('secret-opt-token');
+
+    // 4. Token function: falls back to urlToken on null/undefined, allows matching, rejects conflict
+    let dynToken: string | null = null;
+    const fakeFn = new FakeWebSockets();
+    const fnCalls: { url: string; init: RequestInit }[] = [];
+    const fnFetch = ((url: string, init: RequestInit) => {
+      fnCalls.push({ url, init });
+      return json(app);
+    }) as typeof globalThis.fetch;
+    vi.stubGlobal('fetch', fnFetch);
+    const fnClient = createClient({
+      baseUrl: 'http://127.0.0.1:8765/#token=fn-url-tok',
+      token: () => dynToken,
+      socket: fakeFn.factory,
+    });
+    await fnClient.loadApp();
+    expect((fnCalls[0].init.headers as Record<string, string>)['Authorization']).toBe(
+      'Bearer fn-url-tok',
+    );
+    fnClient.connect();
+    fakeFn.last().open();
+    expect(fakeFn.last().greeting).toEqual([{ type: 'auth', token: 'fn-url-tok' }]);
+    fnClient.close();
+
+    dynToken = 'fn-url-tok';
+    await fnClient.loadApp();
+    expect((fnCalls[1].init.headers as Record<string, string>)['Authorization']).toBe(
+      'Bearer fn-url-tok',
+    );
+
+    dynToken = 'other-secret';
+    const dynamicConflict = await fnClient.loadApp().catch((e: unknown) => e as Error);
+    expect(dynamicConflict).toBeInstanceOf(Error);
+    expect(dynamicConflict).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((dynamicConflict as Error).message).not.toContain('fn-url-tok');
+    expect((dynamicConflict as Error).message).not.toContain('other-secret');
+
+    // Eager conflict when token function already returns a differing value at construction
+    let eagerFnConflict: unknown;
+    try {
+      createClient({
+        baseUrl: 'http://127.0.0.1:8765/#token=tok-a',
+        token: () => 'tok-b',
+      });
+    } catch (error) {
+      eagerFnConflict = error;
+    }
+    expect(eagerFnConflict).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((eagerFnConflict as Error).message).not.toContain('tok-a');
+    expect((eagerFnConflict as Error).message).not.toContain('tok-b');
+
+    // 5. Invalid baseUrl redacts #fragment in error message, and createClient still rejects waitForSync
+    let badUrlErr: unknown;
+    try {
+      createClient({ baseUrl: 'not-a-url#token=do-not-leak' });
+    } catch (error) {
+      badUrlErr = error;
+    }
+    expect(badUrlErr).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((badUrlErr as Error).message).not.toContain('do-not-leak');
+    expect((badUrlErr as Error).message).not.toContain('#token');
+
+    expect(() =>
+      createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        waitForSync: true,
+      } as unknown as Parameters<typeof createClient>[0]),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+  });
 });
