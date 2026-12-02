@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -128,6 +129,19 @@ SUMMARY_LINES = {
 BROWSER_MISSING = re.compile(r"Executable doesn't exist|npx playwright install")
 BROWSER_HINT = ("The browser of the unit tests is not installed. Install it with `npx playwright install "
                 "--only-shell chromium` in gui/web (add --with-deps on a fresh Linux); scripts/doctor.py checks it.")
+
+# Independent pre-E2E execution lanes (steps within a lane run serially; lanes run concurrently).
+# Output and --json always preserve ALL_STEPS canonical order.
+PRE_E2E_LANES: tuple[tuple[str, ...], ...] = (
+    # Lane A: Angular CLI steps run serially to avoid .angular/cache races;
+    # run lint/i18n/build before test so Angular browser unit tests run with Lanes B & C finished.
+    ("lint", "i18n", "build", "test"),
+    # Lane B: client bundle -> package -> consumers (consumers uses package's .tgz), then client unit tests.
+    ("bundle", "package", "consumers", "client"),
+    # Lane C: Prettier format check + timeline build/tsc/unit tests.
+    ("format", "timeline"),
+)
+PRE_E2E_STEPS: frozenset[str] = frozenset(name for lane in PRE_E2E_LANES for name in lane)
 
 # Steps that wait while timing-sensitive work runs on the machine.
 HEAVY = {"test", "client", "consumers", "e2e", "e2e-dev"}
@@ -209,12 +223,54 @@ def check_engine(tool: str, path: str, spec: str) -> None:
 stop_group = verify_common.stop_group
 
 
+class _StepCancelled(Exception):
+    """Raised inside a parallel worker lane when another lane failed or the run was interrupted."""
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+_CANCEL_EVENT = threading.Event()
+
+
+def _stop_active_procs() -> None:
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    if len(procs) <= 1:
+        for proc in procs:
+            stop_group(proc)
+        return
+    stoppers = [threading.Thread(target=stop_group, args=(proc,)) for proc in procs]
+    for t in stoppers:
+        t.start()
+    for t in stoppers:
+        t.join()
+
+
+def _print_step(step: Step) -> None:
+    head = f"web {step.name}: " + ("ok" if step.ok else f"FAILED (exit {step.code})")
+    head += f" ({step.seconds:.0f} s)"
+    if step.summary:
+        head += f" - {step.summary}"
+    print(head)
+    for ln in step.notes:
+        print("  note: " + ln)
+    for ln in step.errors:
+        print("    " + ln)
+    if not step.ok:
+        print(f"  log: {step.log}")
+    sys.stdout.flush()
+
+
 def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = None) -> None:
+    if _CANCEL_EVENT.is_set():
+        raise _StepCancelled
     step.log = rel(log)
     start = time.monotonic()
     # Vitest ignores FORCE_COLOR=0; Playwright warns about NO_COLOR next to its own FORCE_COLOR.
+    # Keep CI=1 on non-e2e steps (non-interactive npm/Angular/Vitest), while preserving the caller's
+    # CI env for e2e steps so local runs use the local worker cap in playwright.config.ts and CI keeps workers: 3.
     if not step.name.startswith("e2e"):
-        env = {**env, "NO_COLOR": "1"}
+        env = {**env, "CI": "1", "NO_COLOR": "1"}
     if junit is not None:
         env = {**env, "VEHICLE_SIL_PLAYWRIGHT_JUNIT": str(junit)}
     group = verify_common.process_group_kwargs()
@@ -223,11 +279,25 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
         f.flush()
         process = subprocess.Popen(step.command, cwd=WEB, env=env, stdout=f, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, **group)
+        with _ACTIVE_LOCK:
+            if _CANCEL_EVENT.is_set():
+                cancelled = True
+            else:
+                _ACTIVE_PROCS.add(process)
+                cancelled = False
+        if cancelled:
+            stop_group(process)
+            raise _StepCancelled
         try:
             step.code = process.wait()
         except BaseException:
             stop_group(process)
             raise
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_PROCS.discard(process)
+    if _CANCEL_EVENT.is_set() and step.code != 0:
+        raise _StepCancelled
     step.seconds = time.monotonic() - start
     step.ok = step.code == 0
     if junit is not None and junit.is_file():
@@ -245,6 +315,99 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
         step.errors = errors[:MAX_ERROR_LINES] or [ln for ln in lines if ln.strip()][-8:]
         if any(BROWSER_MISSING.search(ln) for ln in lines):
             step.errors.insert(0, BROWSER_HINT)
+
+
+def _run_parallel_stage(
+    stage_steps: list[Step],
+    active_lanes: list[list[Step]],
+    env: dict[str, str],
+    logs: dict[str, Path],
+    junits: dict[str, Path],
+    allow_untranslated: bool,
+    as_json: bool,
+    done: list[Step],
+) -> bool:
+    """Run independent pre-E2E lanes concurrently while preserving canonical stdout/--json order and fail-fast cleanup."""
+    _CANCEL_EVENT.clear()
+    state_lock = threading.Lock()
+    completed: dict[str, Step] = {}
+    unexpected_errors: list[BaseException] = []
+    progress_event = threading.Event()
+
+    def _run_lane(lane: list[Step]) -> None:
+        for step in lane:
+            if _CANCEL_EVENT.is_set():
+                return
+            try:
+                run_step(step, env, logs[step.name], junits.get(step.name))
+                if step.name == "i18n" and step.ok and not _CANCEL_EVENT.is_set():
+                    check_translations(step, logs[step.name], allow_untranslated)
+            except _StepCancelled:
+                progress_event.set()
+                return
+            except BaseException as exc:
+                with state_lock:
+                    unexpected_errors.append(exc)
+                _CANCEL_EVENT.set()
+                progress_event.set()
+                _stop_active_procs()
+                return
+            stop_siblings = False
+            with state_lock:
+                if not step.ok:
+                    if _CANCEL_EVENT.is_set():
+                        progress_event.set()
+                        return
+                    _CANCEL_EVENT.set()
+                    stop_siblings = True
+                completed[step.name] = step
+            progress_event.set()
+            if stop_siblings:
+                _stop_active_procs()
+                return
+
+    threads = [
+        threading.Thread(target=_run_lane, args=(lane,), name=f"verify-web-lane-{idx}")
+        for idx, lane in enumerate(active_lanes)
+    ]
+    next_idx = 0
+    try:
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            progress_event.wait(0.05)
+            progress_event.clear()
+            while not _CANCEL_EVENT.is_set() and next_idx < len(stage_steps):
+                name = stage_steps[next_idx].name
+                with state_lock:
+                    ready = completed.get(name)
+                if ready is None:
+                    break
+                done.append(ready)
+                if not as_json:
+                    _print_step(ready)
+                next_idx += 1
+        for t in threads:
+            t.join()
+    except BaseException:
+        _CANCEL_EVENT.set()
+        _stop_active_procs()
+        for t in threads:
+            t.join()
+        raise
+    finally:
+        _CANCEL_EVENT.clear()
+
+    if unexpected_errors:
+        raise unexpected_errors[0]
+    for step in stage_steps[next_idx:]:
+        ready = completed.get(step.name)
+        if ready is None:
+            continue
+        done.append(ready)
+        if not as_json:
+            _print_step(ready)
+    return all(s.ok for s in done)
 
 
 def check_translations(step: Step, log: Path, allow_untranslated: bool) -> None:
@@ -491,8 +654,8 @@ def main() -> int:
         if tool in engines:
             check_engine(tool, path, engines[tool])
 
-    grep = args.e2e_grep or ("workbench" if args.workbench else None)
-    narrow = [*e2e_specs, *(["--grep", grep] if grep else []),
+    specs = e2e_specs or (["e2e/workbench.spec.ts"] if args.workbench else [])
+    narrow = [*specs, *(["--grep", args.e2e_grep] if args.e2e_grep else []),
               *(["--repeat-each", str(args.e2e_repeat)] if args.e2e_repeat > 1 else [])]
     extra = ["--", *narrow] if narrow else []
 
@@ -553,7 +716,7 @@ def main() -> int:
                 if args.e2e_dev:
                     steps += [Step("e2e-dev", [npm, "run", "e2e:dev", *extra])]
 
-    env = {**os.environ, "CI": "1", "NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
+    env = {**os.environ, "NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
     if args.workbench:
         env["VEHICLE_SIL_VERIFY_WORKBENCH"] = "1"
     env.pop("NO_COLOR", None)  # Playwright warns when NO_COLOR and FORCE_COLOR are both set
@@ -572,8 +735,10 @@ def main() -> int:
             return 130
 
     done: list[Step] = []
-    try:
-        for step in steps:
+    _CANCEL_EVENT.clear()
+
+    def _run_serial(serial_steps: list[Step]) -> bool:
+        for step in serial_steps:
             if step.name in HEAVY and not args.no_wait:
                 wait_until_quiet("verify-web", args.wait_limit * 60)
             run_step(step, env, logs[step.name], junits.get(step.name))
@@ -581,20 +746,49 @@ def main() -> int:
                 check_translations(step, logs[step.name], args.allow_untranslated)
             done.append(step)
             if not args.json:
-                head = f"web {step.name}: " + ("ok" if step.ok else f"FAILED (exit {step.code})")
-                head += f" ({step.seconds:.0f} s)"
-                if step.summary:
-                    head += f" - {step.summary}"
-                print(head)
-                for ln in step.notes:
-                    print("  note: " + ln)
-                for ln in step.errors:
-                    print("    " + ln)
-                if not step.ok:
-                    print(f"  log: {step.log}")
-                sys.stdout.flush()
+                _print_step(step)
             if not step.ok:
-                break
+                return False
+        return True
+
+    prefix_steps: list[Step] = []
+    pre_e2e_steps: list[Step] = []
+    suffix_steps: list[Step] = []
+    for step in steps:
+        if step.name in PRE_E2E_STEPS:
+            pre_e2e_steps.append(step)
+        elif not pre_e2e_steps and step.name not in ("e2e", "e2e-dev"):
+            prefix_steps.append(step)
+        else:
+            suffix_steps.append(step)
+
+    by_name = {s.name: s for s in pre_e2e_steps}
+    active_lanes = [
+        [by_name[name] for name in lane if name in by_name]
+        for lane in PRE_E2E_LANES
+    ]
+    active_lanes = [lane for lane in active_lanes if lane]
+
+    try:
+        ok = _run_serial(prefix_steps)
+        if ok and pre_e2e_steps:
+            if len(active_lanes) > 1:
+                if not args.no_wait and any(s.name in HEAVY for s in pre_e2e_steps):
+                    wait_until_quiet("verify-web", args.wait_limit * 60)
+                ok = _run_parallel_stage(
+                    pre_e2e_steps,
+                    active_lanes,
+                    env,
+                    logs,
+                    junits,
+                    args.allow_untranslated,
+                    args.json,
+                    done,
+                )
+            else:
+                ok = _run_serial(pre_e2e_steps)
+        if ok and suffix_steps:
+            _run_serial(suffix_steps)
     except KeyboardInterrupt:
         print("verify-web: interrupted", file=sys.stderr)
         return 130

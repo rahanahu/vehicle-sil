@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { CONFIGS, launchGuiServer, REPLAY_LAUNCHER, REPOSITORY } from './support/gui-server';
 import { protocolExample, RUN_TIMEOUT } from './support/run-page';
 
+test.describe.configure({ mode: 'parallel' });
+
 const features = [
   'events',
   'stdin-commands',

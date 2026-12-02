@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -458,9 +459,11 @@ class VerifyWebFilteringTest(unittest.TestCase):
         self.assertEqual(waits, ["verify-web"])
 
     def test_only_format_lint_skips_uv_and_busy_wait(self) -> None:
-        code, _out, err, ran, waits = self._run_main(["--only", "format,lint"], has_uv=False, has_dist=False)
+        code, out, err, ran, waits = self._run_main(["--only", "format,lint", "--json"], has_uv=False, has_dist=False)
         self.assertEqual(code, 0, err)
-        self.assertEqual([name for name, _ in ran], ["format", "lint"])
+        self.assertEqual({name for name, _ in ran}, {"format", "lint"})
+        payload = json.loads(out)
+        self.assertEqual([s["step"] for s in payload["steps"]], ["format", "lint"])
         self.assertEqual(waits, [])
 
     def test_only_e2e_dev_does_not_require_dist_browser(self) -> None:
@@ -505,18 +508,134 @@ class VerifyWebFilteringTest(unittest.TestCase):
 
     def test_default_pipeline_and_only_package_consumers(self) -> None:
         # Release / CI invocation (--skip-install --skip-e2e) runs all checks, build, bundle, package and consumers
-        code, _out, err, ran, _ = self._run_main(["--skip-install", "--skip-e2e", "--no-wait"])
+        # across parallel lanes while preserving canonical step order in --json and stdout.
+        code, out, err, ran, _ = self._run_main(["--skip-install", "--skip-e2e", "--no-wait", "--json"])
         self.assertEqual(code, 0, err)
-        self.assertEqual(
-            [name for name, _ in ran],
-            ["format", "lint", "test", "client", "timeline", "i18n", "build", "bundle", "package", "consumers"],
-        )
+        expected_canonical = [
+            "format", "lint", "test", "client", "timeline", "i18n", "build", "bundle", "package", "consumers",
+        ]
+        ran_names = [name for name, _ in ran]
+        self.assertEqual(set(ran_names), set(expected_canonical))
+        self.assertEqual(len(ran_names), len(expected_canonical))
+        # Intra-lane serial ordering is respected (e.g. Angular CLI steps and bundle -> package -> consumers).
+        for lane in verify_web_mod.PRE_E2E_LANES:
+            positions = [ran_names.index(name) for name in lane]
+            self.assertEqual(positions, sorted(positions), f"lane {lane} ran out of order: {ran_names}")
+        payload = json.loads(out)
+        self.assertEqual([s["step"] for s in payload["steps"]], expected_canonical)
 
-        # --only package,consumers runs in canonical order and waits before heavy consumers step
+        # --only package,consumers runs in canonical order (single lane) and waits before heavy consumers step
         code, _out, err, ran, waits = self._run_main(["--only", "consumers,package"], has_dist=False)
         self.assertEqual(code, 0, err)
         self.assertEqual([name for name, _ in ran], ["package", "consumers"])
         self.assertEqual(waits, ["verify-web"])
+
+    def test_parallel_pre_e2e_lanes_run_concurrently_and_preserve_canonical_stdout(self) -> None:
+        # All 3 lanes must enter their first step concurrently (enforced by a 3-party barrier).
+        barrier = threading.Barrier(3, timeout=5.0)
+        first_steps = {lane[0] for lane in verify_web_mod.PRE_E2E_LANES}
+        waits: list[str] = []
+        nm = self.web_dir / "node_modules"
+        nm.mkdir(exist_ok=True)
+
+        def fake_run_step(step, _env, _log, _junit=None) -> None:
+            if step.name in first_steps:
+                barrier.wait()
+            step.ok = True
+            step.code = 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(verify_web_mod, "WEB", self.web_dir),
+            mock.patch.object(verify_web_mod, "LOG_DIR", self.log_dir),
+            mock.patch.object(verify_web_mod.shutil, "which", side_effect=lambda cmd: f"/fake/{cmd}"),
+            mock.patch.object(verify_web_mod, "check_engine"),
+            mock.patch.object(verify_web_mod, "run_step", side_effect=fake_run_step),
+            mock.patch.object(verify_web_mod, "check_translations"),
+            mock.patch.object(verify_web_mod, "wait_until_quiet", side_effect=lambda prog, _s=0: waits.append(prog)),
+            mock.patch.object(verify_web_mod.verify_common, "install_sigterm_handler"),
+            mock.patch.object(sys, "argv", ["scripts/verify-web.py", "--skip-install"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = verify_web_mod.main()
+        self.assertEqual(code, 0, err.getvalue() + out.getvalue())
+        # One busy-machine wait before the parallel pre-E2E stage and one before e2e.
+        self.assertEqual(waits, ["verify-web", "verify-web"])
+        printed_steps = [
+            line.split(":")[0].removeprefix("web ")
+            for line in out.getvalue().splitlines()
+            if line.startswith("web ")
+        ]
+        self.assertEqual(
+            printed_steps,
+            ["format", "lint", "test", "client", "timeline", "i18n", "build", "bundle", "package", "consumers", "e2e"],
+        )
+
+    def test_parallel_pre_e2e_fail_fast_stops_siblings_and_skips_e2e(self) -> None:
+        (self.web_dir / "node_modules").mkdir(exist_ok=True)
+        (self.web_dir / "dist" / "browser").mkdir(parents=True, exist_ok=True)
+        stop_calls: list[str] = []
+        ran: list[str] = []
+        lock = threading.Lock()
+        sibling_entered = threading.Event()
+
+        def fake_run_step(step, _env, _log, _junit=None) -> None:
+            with lock:
+                ran.append(step.name)
+            if step.name == "format":
+                sibling_entered.wait(timeout=5.0)
+                step.ok = False
+                step.code = 1
+                step.errors = ["[warn] bad formatting"]
+                return
+            if step.name == "lint":
+                sibling_entered.set()
+                # Wait until fail-fast signals cancellation, then mimic a cancelled process.
+                verify_web_mod._CANCEL_EVENT.wait(timeout=5.0)
+                raise verify_web_mod._StepCancelled
+            step.ok = True
+            step.code = 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(verify_web_mod, "WEB", self.web_dir),
+            mock.patch.object(verify_web_mod, "LOG_DIR", self.log_dir),
+            mock.patch.object(verify_web_mod.shutil, "which", side_effect=lambda cmd: f"/fake/{cmd}"),
+            mock.patch.object(verify_web_mod, "check_engine"),
+            mock.patch.object(verify_web_mod, "run_step", side_effect=fake_run_step),
+            mock.patch.object(verify_web_mod, "_stop_active_procs", side_effect=lambda: stop_calls.append("stop")),
+            mock.patch.object(verify_web_mod, "wait_until_quiet"),
+            mock.patch.object(verify_web_mod.verify_common, "install_sigterm_handler"),
+            mock.patch.object(sys, "argv", ["scripts/verify-web.py", "--only", "format,lint,e2e", "--no-wait", "--json"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = verify_web_mod.main()
+        self.assertEqual(code, 1, err.getvalue() + out.getvalue())
+        self.assertNotIn("e2e", ran)
+        self.assertEqual(stop_calls, ["stop"])
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        # Cancelled sibling 'lint' must not be reported as a bogus failure.
+        self.assertEqual([(s["step"], s["ok"]) for s in payload["steps"]], [("format", False)])
+
+    def test_workbench_targets_workbench_spec_directly(self) -> None:
+        code, _out, err, ran, _ = self._run_main(["--skip-install", "--workbench", "--no-wait"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual([name for name, _ in ran], ["build", "e2e"])
+        self.assertEqual(ran[0][1], ["/fake/npm", "run", "build:workbench"])
+        self.assertEqual(ran[1][1], ["/fake/npm", "run", "e2e", "--", "e2e/workbench.spec.ts"])
+
+        # --e2e-grep still works alongside --workbench without matching unrelated specs
+        code, _out, err, ran, _ = self._run_main([
+            "--skip-install", "--workbench", "--no-wait", "--e2e-grep", "handover",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            ran[1][1],
+            ["/fake/npm", "run", "e2e", "--", "e2e/workbench.spec.ts", "--grep", "handover"],
+        )
 
     def test_removed_flags_rejected_and_workbench_i18n_update_conflict(self) -> None:
         for removed in ("--skip-checks", "--skip-build", "--i18n-only"):
@@ -552,6 +671,48 @@ class VerifyWebFilteringTest(unittest.TestCase):
             self.assertEqual(code, 2, (bad, err))
             self.assertIn("--e2e-spec", err)
             self.assertEqual(ran, [])
+
+    def test_run_step_sets_ci_for_non_e2e_and_preserves_caller_ci_for_e2e(self) -> None:
+        captured: list[tuple[str, dict[str, str]]] = []
+
+        class FakePopen:
+            def __init__(self, _cmd, *, env, **_kwargs):
+                captured.append((current_step, dict(env)))
+
+            def wait(self) -> int:
+                return 0
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        local_base = {"NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
+        ci_base = {**local_base, "CI": "true"}
+
+        with (
+            mock.patch.object(verify_web_mod, "WEB", self.web_dir),
+            mock.patch.object(verify_web_mod.subprocess, "Popen", FakePopen),
+        ):
+            for current_step, base_env in (
+                ("test", local_base),
+                ("e2e", local_base),
+                ("e2e-dev", local_base),
+                ("e2e", ci_base),
+            ):
+                step = verify_web_mod.Step(current_step, ["/fake/npm", "run", current_step])
+                verify_web_mod.run_step(step, base_env, self.log_dir / f"{current_step}.log")
+
+        env_by_case = [(name, env.get("CI"), env.get("NO_COLOR")) for name, env in captured]
+        self.assertEqual(
+            env_by_case,
+            [
+                ("test", "1", "1"),
+                ("e2e", None, None),
+                ("e2e-dev", None, None),
+                ("e2e", "true", None),
+            ],
+        )
+
+        pw_cfg = (ROOT / "gui" / "web" / "playwright.config.ts").read_text(encoding="utf-8")
+        self.assertIn("PLAYWRIGHT_WORKERS", pw_cfg)
+        self.assertIn("Math.min(8, Math.max(2, Math.floor(cpus().length / 2)))", pw_cfg)
 
 
 class VerifyGuiFilteringTest(unittest.TestCase):
@@ -658,6 +819,22 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             self.assertEqual(code, 2, (bad, err))
             self.assertIn("--workers", err)
             self.assertEqual(ran, [])
+
+    def test_default_workers_scales_with_cpu_count_and_keeps_4_vcpu_ci_unchanged(self) -> None:
+        for cpu_count, expected_n in ((4, "4"), (8, "8"), (24, "12")):
+            with mock.patch.object(verify_gui_mod.os, "cpu_count", return_value=cpu_count):
+                code, out, err, ran, _ = self._run_main(["--no-sync", "--no-wait"])
+            self.assertEqual(code, 0, (cpu_count, err + out))
+            by_name = dict(ran)
+            self.assertEqual(by_name["server"][by_name["server"].index("-n") + 1], expected_n, cpu_count)
+            self.assertEqual(by_name["example"][by_name["example"].index("-n") + 1], expected_n, cpu_count)
+
+        with mock.patch.object(verify_gui_mod.os, "cpu_count", return_value=1):
+            code, out, err, ran, _ = self._run_main(["--no-sync", "--no-wait"])
+        self.assertEqual(code, 0, err + out)
+        by_name = dict(ran)
+        self.assertNotIn("-n", by_name["server"])
+        self.assertNotIn("-n", by_name["example"])
 
     def test_positional_targets_implies_server_only_without_n_or_ignore(self) -> None:
         target = "gui/server/tests/test_availability.py"
