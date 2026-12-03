@@ -7,6 +7,7 @@ GUI やスクリプトなどのプログラムから `vehicle_sil_launch` を起
 | 使うもの | できること | 節 |
 |---|---|---|
 | `serve [--once]` | 実行の経過を NDJSON イベント（`vehicle_sil_events: 4`）として標準出力に書き、標準入力からコマンドを読みます。 | [イベント](#イベントserve---once)、[常駐ランチャー（`serve`）](#常駐ランチャーserve) |
+| `monitor --json [--stdin-commands]` | 実行を起動せずに外部のループバック SIL Kit registry から CAN フレームを受動取得し、Events v4 NDJSON として出力します。 | [スタンドアロン CAN モニター（`monitor --json`）](#スタンドアロン-can-モニターmonitor---json) |
 | `run --stdin-commands` | 単発の `run` で標準入力からコマンドを読みます。 | [標準入力のコマンド](#標準入力のコマンドrun---stdin-commands) |
 | `version --json` | この `vehicle_sil_launch` が書く形式のバージョンと、機能の一覧を書きます。 | [バージョンと機能の一覧](#バージョンと機能の一覧vehicle_sil_launch-version) |
 
@@ -114,20 +115,20 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `log_dropped` は[読む側が遅いとき](#読む側が遅いとき読まないとき)にあります。
 
-`can_status`、`can_batch`、`can_dropped`（`record_can` が `true` のときだけ）:
+`can_status`、`can_batch`、`can_dropped`（`record_can: true` の `serve [--once]` 実行、またはスタンドアロンの `monitor --json`）:
 
 | イベント | キー | 値 |
 |---|---|---|
 | `can_status` | `state` | `"recording"`、`"no_can_networks"`、`"ended"` のいずれか |
-| `can_status` | `networks` | 構成順の CAN ネットワーク名の配列（`state` が `"no_can_networks"` のときは `[]`） |
-| `can_status` | `max_bytes` | 省略可能（`state` が `"recording"` のときに出力）: C++ CAN リングバッファのバイト予算（`can_max_bytes`、既定 `67108864`） |
+| `can_status` | `networks` | 構成順（`monitor` では `--network` 指定順）の CAN ネットワーク名の配列（`state` が `"no_can_networks"` のときは `[]`） |
+| `can_status` | `max_bytes` | 省略可能（通常実行で `state` が `"recording"` のときに出力）: C++ CAN リングバッファのバイト予算（`can_max_bytes`、既定 `67108864`） |
 | `can_batch` | `networks` | 各フレームの `net_idx` が指す CAN ネットワーク名の配列 |
-| `can_batch` | `frames` | `[at_ms, net_idx, id, flags, dlc, data_hex]` タプルの配列（`at_ms`: 有限の仮想時刻 ms、`flags`: ビットマスク `1` 拡張 ID・`2` RTR・`4` CAN FD、`data_hex`: 大文字 16 進データ、RTR または 0 バイトでは `""`） |
+| `can_batch` | `frames` | `[at_ms, net_idx, id, flags, dlc, data_hex]` タプルの配列（`at_ms`: `>= 0` の有限な仮想時刻 ms、または `monitor --json` が観測した時刻なし・非同期フレームの `null`、`flags`: ビットマスク `1` 拡張 ID・`2` RTR・`4` CAN FD、`data_hex`: 大文字 16 進データ、RTR または 0 バイトでは `""`） |
 | `can_batch` | `seqs` | 省略可能（リングバッファの正規通し番号が振られるときに出力）: `frames` と同じ並びの 1 始まり単調増加 `frame_seq` 整数の配列 |
 | `can_dropped` | `count` | `queue`、`stream`、`untimed` を合わせたドロップ総数 |
 | `can_dropped` | `queue` | ランチャーの固定長キャプチャリング満杯で上書きされたネットワーク別フレーム数 |
 | `can_dropped` | `stream` | 読む側が遅いために `can_batch` から省かれたネットワーク別フレーム数 |
-| `can_dropped` | `untimed` | SIL Kit の `timestamp < 0` により除外されたネットワーク別フレーム数 |
+| `can_dropped` | `untimed` | `serve [--once]` 実行中に SIL Kit の `timestamp < 0` により除外されたネットワーク別フレーム数（`monitor --json` は時刻なしフレームを破棄せず `at_ms: null` として保持する） |
 
 `fault`（Run に CAN 選択通信障害ルールが宣言されているとき、実行ウィンドウ内で `result` より前に決定論的な `index` 順でルールごとに 1 回出力）:
 
@@ -783,7 +784,8 @@ participant の `log` の終わりの側には、保証がありません。part
     "dynamic-scenarios",
     "can-live",
     "faults",
-    "can-ring-log"
+    "can-ring-log",
+    "can-monitor"
   ]
 }
 ```
@@ -867,6 +869,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-live` | `serve` と `serve --once` で `record_can` が `true` のときに `--timeline` と独立して出力するライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`） |
 | `faults` | CAN の選択的な通信障害ルール（`simulation.yaml`・シナリオ・要求ファイルの `faults`）、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`--timeline` の `faults[]`、および Events v4 の `"fault"` イベント |
 | `can-ring-log` | `check` と `run` の `--can-max-bytes`、要求ファイル・`serve` インライン `intent` の `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、バイト予算付き C++ CAN リングバッファ、`--timeline` に併記する `.canlog` v1 サイドカーファイル、および Control Server の CAN 照会 RPC |
+| `can-monitor` | スタンドアロンの受動 CAN モニター（`vehicle_sil_launch monitor --registry <uri> --network <name>... [--json] [--stdin-commands] [--timeout-ms <ms>]`）と `can_batch` の nullable `at_ms`（[simulation-run.md](simulation-run.md#外部レジストリの受動-can-監視vehicle_sil_launch-monitor) の「外部レジストリの受動 CAN 監視（`vehicle_sil_launch monitor`）」） |
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
@@ -909,6 +912,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `can-live` | `serve [--once]` で `record_can` が `true` のときのイベント `can_status`・`can_batch`・`can_dropped`（`timeline` の有無によらず出力）、上限付き `can_batch` ストリームドロップ集約、および `after_scenario: "pause"` 引き継ぎ後も継続するライブ CAN ストリーミング |
 | `faults` | `simulation.yaml`・シナリオ・要求ファイル／`serve` `intent` の最上位 `faults`、照合の指摘 `fault-*`、`--timeline` の省略可能な `faults[]`、および実行ウィンドウ内で `result` より前に出力する `"fault"` イベント |
 | `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）、`--timeline` なしでの `run --control --record-can`、`--timeline` と並ぶ `.canlog` v1 ファイルおよび最上位 `can_log` メタデータ、追加の `can_status.max_bytes` と `can_batch.seqs`、および Control Server の `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` RPC |
+| `can-monitor` | `vehicle_sil_launch monitor`（`TimeSyncService` なしの `OperationMode::Autonomous`、受動 RX 専用 CAN タップ）、`"run"` なしの Events v4 `can_status`・`can_batch`・`can_dropped`、時刻なしフレーム向けの nullable `at_ms`（`number \| null`）、および `monitor --stdin-commands`（`{"command":"stop"}` / EOF） |
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 
@@ -952,6 +956,21 @@ participant の `log` の終わりの側には、保証がありません。part
 - `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"record_can": true` は `"timeline"` なしでもライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`）を出力し（C++ CAN リングバッファの容量を指定する省略可能な `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）も指定可能）、タイムライン専用の記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`）を `"timeline"` なしで指定した場合は即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
 - `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
+
+## スタンドアロン CAN モニター（`monitor --json`）
+
+`vehicle_sil_launch monitor --registry <uri> --network <name>... --json [--stdin-commands]` は、シミュレーションを起動せず実行窓も開かずに、受動的な外部 SIL Kit participant から直接 Events v4 NDJSON（`vehicle_sil_events: 4`）をストリーム出力します（[simulation-run.md](simulation-run.md#外部レジストリの受動-can-監視vehicle_sil_launch-monitor) の「外部レジストリの受動 CAN 監視（`vehicle_sil_launch monitor`）」）。
+
+| `event` | タイミング | 備考 |
+|---|---|---|
+| `hello` | 最初の行（接続完了後） | `vehicle_sil_events: 4`、`file: null`、`launcher: "<instance>"`。`"run"` キーなし |
+| `can_status` | `hello` の直後（`"recording"`）と終了直前（`"ended"`） | `--network` 指定順の `"networks"` を持つ。`"run"` キーなし |
+| `can_batch` | 受動 RX リングからフレームを取り出したとき（1 バッチ最大 512 件） | `"run"` キーなし。フレームタプル `[at_ms, net_idx, id, flags, dlc, data_hex]` の `at_ms` は時刻なし・非同期フレームで `null` になる |
+| `can_dropped` | リング超過（`queue`）または読む側の遅れによる集約（`stream`）時 | `"run"` キーなし（時刻なしフレームは `at_ms: null` として保持するため `untimed` は `{}` のまま） |
+| `heartbeat` | 1 秒間何も書かなかったとき | `"run"` キーなし |
+
+- **実行窓なし**: `monitor --json` は `run_start`、`phase`、`state`、`result` を出力せず、どのイベントにも `"run"` キーを付けません。起動時の引数検証エラー（終了コード 4）や外部 registry への接続失敗（終了コード 3）では標準エラー出力にエラーを書き、イベントストリームは開始しません。
+- **`--stdin-commands` による停止**: 標準入力へ `{"command":"stop"}` を送るか標準入力を閉じる（EOF）と、残りのフレームを掃き出して最終の `can_batch` / `can_dropped`（あれば）と `can_status`（`"ended"`）を出力し、標準出力をフラッシュして終了コード `0` で終了します。標準入力の不正な JSON 行や未対応コマンドは標準エラー出力に警告を出すだけで、モニターを停止させたりクラッシュさせたりしません。
 
 ## 関連するドキュメント
 

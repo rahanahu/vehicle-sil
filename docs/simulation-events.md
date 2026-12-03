@@ -7,6 +7,7 @@ This reference is for programs, such as the GUI or a script, that start `vehicle
 | Use | What it does | Section |
 |---|---|---|
 | `serve [--once]` | Writes the progress of runs to stdout as NDJSON events (`vehicle_sil_events: 4`), and reads commands from stdin. | [Events](#events-serve---once), [Resident launcher (`serve`)](#resident-launcher-serve) |
+| `monitor --json [--stdin-commands]` | Passively streams CAN frames from an external loopback SIL Kit registry as Events v4 NDJSON without starting a run. | [Standalone CAN monitor (`monitor --json`)](#standalone-can-monitor-monitor---json) |
 | `run --stdin-commands` | Reads commands from stdin during a single `run`. | [Stdin commands](#stdin-commands-run---stdin-commands) |
 | `version --json` | Writes the format versions this `vehicle_sil_launch` writes, and its list of features. | [Version and features](#version-and-features-vehicle_sil_launch-version) |
 
@@ -114,20 +115,20 @@ The phases advance in this order and never go back. A phase can be skipped: if t
 
 `log_dropped` appears when the reader is slow (see [Slow readers and readers that stop reading](#slow-readers-and-readers-that-stop-reading)).
 
-`can_status`, `can_batch` and `can_dropped` (only when `record_can` is `true`):
+`can_status`, `can_batch` and `can_dropped` (`serve [--once]` with `record_can: true`, or standalone `monitor --json`):
 
 | Event | Key | Value |
 |---|---|---|
 | `can_status` | `state` | `"recording"`, `"no_can_networks"`, or `"ended"` |
-| `can_status` | `networks` | Array of tapped CAN network names in configuration order (`[]` when `state` is `"no_can_networks"`) |
-| `can_status` | `max_bytes` | Optional (present when `state` is `"recording"`): byte budget of the C++ CAN ring buffer (`can_max_bytes`, default `67108864`) |
+| `can_status` | `networks` | Array of tapped CAN network names in configuration order (or `--network` order in `monitor`; `[]` when `state` is `"no_can_networks"`) |
+| `can_status` | `max_bytes` | Optional (present when `state` is `"recording"` during managed runs): byte budget of the C++ CAN ring buffer (`can_max_bytes`, default `67108864`) |
 | `can_batch` | `networks` | Array of CAN network names indexed by each frame's `net_idx` |
-| `can_batch` | `frames` | Array of `[at_ms, net_idx, id, flags, dlc, data_hex]` tuples (`at_ms`: finite virtual time in ms; `flags`: bitmask `1` extended, `2` RTR, `4` CAN FD; `data_hex`: uppercase hex payload, `""` when RTR or zero length) |
+| `can_batch` | `frames` | Array of `[at_ms, net_idx, id, flags, dlc, data_hex]` tuples (`at_ms`: finite virtual time in ms `>= 0`, or `null` for untimed/asynchronous frames observed by `monitor --json`; `flags`: bitmask `1` extended, `2` RTR, `4` CAN FD; `data_hex`: uppercase hex payload, `""` when RTR or zero length) |
 | `can_batch` | `seqs` | Optional (present when canonical ring sequence numbers are assigned): array of 1-based monotonic `frame_seq` integers parallel to `frames` |
 | `can_dropped` | `count` | Total number of dropped CAN frames across `queue`, `stream`, and `untimed` |
 | `can_dropped` | `queue` | Object of frames overwritten in the launcher's fixed capture ring per network |
 | `can_dropped` | `stream` | Object of frames dropped from `can_batch` events because the reader is slow, per network |
-| `can_dropped` | `untimed` | Object of frames rejected because SIL Kit delivered `timestamp < 0`, per network |
+| `can_dropped` | `untimed` | Object of frames rejected during `serve [--once]` runs because SIL Kit delivered `timestamp < 0`, per network (`monitor --json` preserves untimed frames with `at_ms: null` instead of dropping them) |
 
 `fault` (emitted inside the active run window, before `result`, once per rule in deterministic `index` order when the run declared selective CAN fault rules):
 
@@ -783,7 +784,8 @@ A run with a scenario (`--scenario`) accepts the time commands from both. They d
     "dynamic-scenarios",
     "can-live",
     "faults",
-    "can-ring-log"
+    "can-ring-log",
+    "can-monitor"
   ]
 }
 ```
@@ -867,6 +869,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `can-live` | Live CAN events (`can_status`, `can_batch`, `can_dropped`) in `serve` and `serve --once` when `record_can` is `true`, decoupled from `--timeline` |
 | `faults` | Selective CAN communication fault rules (`faults` in `simulation.yaml`, scenarios, and run requests), per-run `vehicle_sil_can_bus_simulator` management, `--timeline` `faults[]`, and Events v4 `"fault"` events |
 | `can-ring-log` | `--can-max-bytes` on `check` and `run`, `"can_max_bytes"` (`65536..4294967296`, default `67108864`) in request files and `serve` inline `intent`, byte-budgeted C++ CAN ring buffer, `.canlog` v1 sidecar files alongside `--timeline`, and Control Server CAN query RPCs |
+| `can-monitor` | Standalone passive CAN monitor (`vehicle_sil_launch monitor --registry <uri> --network <name>... [--json] [--stdin-commands] [--timeout-ms <ms>]`) and nullable `at_ms` in `can_batch` (see "[Passive external CAN monitoring (`vehicle_sil_launch monitor`)](simulation-run.md#passive-external-can-monitoring-vehicle_sil_launch-monitor)") |
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
 | `scenario-time` | Control Server clients can move time while a scenario runs (only in builds with the Control Server) |
@@ -909,6 +912,7 @@ Each name indicates that the following are present:
 | `can-live` | The events `can_status`, `can_batch`, and `can_dropped` in `serve [--once]` when `record_can` is `true` (with or without `timeline`), bounded `can_batch` stream drop coalescing, and uninterrupted live CAN streaming across `after_scenario: "pause"` handover |
 | `faults` | Top-level `faults` in `simulation.yaml`, scenarios, and request files / `serve` `intent`, check findings `fault-*`, optional `faults[]` in `--timeline`, and the `"fault"` event emitted inside the active run window before `result` |
 | `can-ring-log` | `--can-max-bytes` / `"can_max_bytes"` (`65536..4294967296`, default `67108864`), `--record-can` on `run --control` without `--timeline`, sibling `.canlog` v1 files and top-level `can_log` metadata in `--timeline`, additive `can_status.max_bytes` and `can_batch.seqs`, and Control Server `GetCanSummary` / `QueryCanFrames` / `GetCanBuckets` RPCs |
+| `can-monitor` | `vehicle_sil_launch monitor` (`OperationMode::Autonomous` without `TimeSyncService`, passive RX-only CAN taps), Events v4 `can_status` / `can_batch` / `can_dropped` without `"run"`, nullable `at_ms` (`number \| null`) for untimed frames, and `monitor --stdin-commands` (`{"command":"stop"}` / EOF) |
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).
 
@@ -952,6 +956,21 @@ If `serve` fails at startup (usage error, including `VEHICLE_SIL_TRACE` without 
 - `run`: starts a run when ready (or unprepared). `"request"` (path to a run request JSON file) and `"intent"` (inline run-request JSON object up to the 64 KiB line limit, with `"vehicle_sil_run_request"` optional, supporting fields such as `"case"`, `"after_scenario"`, `"allow_scenarios"`, and inline-only `"cli_params": { "<name>": "<value>" }` parsed with `--param` command-line semantics and precedence) are mutually exclusive; `"timeline"` (path to write the timeline JSON) and `"id"` are optional. `"record_can": true` streams live CAN events (`can_status`, `can_batch`, `can_dropped`) even without `"timeline"` (and accepts optional `"can_max_bytes"` in `65536..4294967296`, default `67108864`, to size the C++ CAN ring buffer); timeline-only recording fields (`"record"`, `"record_after_fail_ms"`, `"record_events"`) without `"timeline"` emit the note `request-record-unused` rather than failing fast. Refused with `"busy"` while a run or prepare is active, `"launcher-ending"` once the launcher is ending, `"contaminated"` after a contaminated run, `"not-prepared"` if no configuration is set, or the eligibility reason when `cold_only`.
 - `stop`, `pause`, `resume`, `step`, `run_until`, `speed`, `run_scenario`: in multi-run `serve`, require `"run": "<run ID>"` (missing `"run"` is refused with `"run-required"`; any other value is refused with `"run-changed"` and `"asked_run"`); in `serve --once`, `"run"` may be omitted. On `stop`, optional boolean `"force"` selects idempotent graceful (`false`, stops at 1 request) or immediate force (`true`, raises to 2 requests). Unknown keys for any command (including `"run"` on `run`, `prepare`, or `status`, or `"config"` on `prepare`) are refused with `"invalid-argument"`.
 - Closing stdin (EOF) ends the launcher (exit code 0 when idle; stops the active run and exits with 130 when a run is in progress). An un-interrupted contaminated run ends the launcher with `"launcher_ends": true` and exit code 6 (even if EOF follows afterwards).
+
+## Standalone CAN monitor (`monitor --json`)
+
+`vehicle_sil_launch monitor --registry <uri> --network <name>... --json [--stdin-commands]` streams Events v4 NDJSON (`vehicle_sil_events: 4`) directly from a passive external SIL Kit participant without starting a simulation or opening a run window (see "[Passive external CAN monitoring (`vehicle_sil_launch monitor`)](simulation-run.md#passive-external-can-monitoring-vehicle_sil_launch-monitor)").
+
+| `event` | When | Notes |
+|---|---|---|
+| `hello` | First line (once connected) | `vehicle_sil_events: 4`, `file: null`, `launcher: "<instance>"`; no `"run"` key |
+| `can_status` | Right after `hello` (`"recording"`) and right before exit (`"ended"`) | Carries `"networks"` in `--network` order; no `"run"` key |
+| `can_batch` | Whenever frames are drained from the passive RX ring (up to 512 frames per batch) | No `"run"` key; frame tuples `[at_ms, net_idx, id, flags, dlc, data_hex]` allow `at_ms: null` for untimed/asynchronous frames |
+| `can_dropped` | On ring overflow (`queue`) or slow-reader coalescing (`stream`) | No `"run"` key (`untimed` stays `{}` because untimed frames are preserved with `at_ms: null`) |
+| `heartbeat` | Nothing written for 1 second | No `"run"` key |
+
+- **No run window**: `monitor --json` never emits `run_start`, `phase`, `state`, or `result`, and never sets `"run"` on any event. On startup validation errors (exit code 4) or registry connection failures (exit code 3), errors are written to stderr and no event stream is started.
+- **Stopping with `--stdin-commands`**: send `{"command":"stop"}` on stdin or close stdin (EOF) to drain remaining frames, emit the final `can_batch` / `can_dropped` (if any) and `can_status` (`"ended"`), flush stdout, and exit with code `0`. Invalid JSON lines or unsupported commands on stdin write a warning to stderr without stopping or crashing the monitor.
 
 ## See also
 

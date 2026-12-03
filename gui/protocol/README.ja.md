@@ -100,12 +100,15 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `GET api/runs/<run_id>/can/summary` | 実行中または保持中の実行の CAN 記録保持要約とネットワーク別破棄数（下の「CAN 履歴の照会」） | — |
 | `GET api/runs/<run_id>/can/frames` | 条件絞り込みと `frame_seq` カーソルページング付きの CAN フレーム照会（`network`、`can_id`、`extended`、`rtr`、`fd`、`pgn`、`sa`、`da`、`da_kind`、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`、`after_seq`、`before_seq`、`limit`、`scan_limit_chunks`） | — |
 | `GET api/runs/<run_id>/can/buckets` | 等幅の時間バケットごとの CAN フレーム件数集計（同フィルターに加え `bucket_count`、`scan_limit_chunks`、`after_seq`） | — |
+| `GET api/can-monitor` | 現在または直近のスタンドアロン外部 CAN モニターの要約: `{instance, monitor}`（`monitor` は `CanMonitorSummary \| null`。下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」） | — |
+| `POST api/can-monitor` `{registry_uri, networks, participant_name}` | `{instance, monitor}`: ローカルのループバック SIL Kit レジストリへ受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）を接続する（実行またはモニター稼働中は `409 already-running`、ランチャーが `can-monitor` 未対応なら `400 unsupported`） | — |
+| `POST api/can-monitor/stop`（`{}` または空本文） | `{instance, monitor}`: 稼働中のスタンドアロン外部 CAN モニターを正常切断する（冪等） | — |
 
 - `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
-- `api/write` は下の「ECU の変数」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
-- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`api/connections`、`api/time`、`api/write` は 503 `shutting-down` です。
+- `api/write` は下の「ECU の変数」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
+- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`api/connections`、`api/time`、`api/write`、`POST api/can-monitor` は 503 `shutting-down` です。
 
 ### `disable` と `manual`
 
@@ -207,7 +210,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 ### 時間のコマンド（`api/time`）
 
-機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`ErrorResponse` を含む全 17 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
+機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`POST /api/can-monitor`、`/api/runs/{run_id}/can/{summary,frames,buckets}`、`ErrorResponse` を含む全 23 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 
 本文は次のいずれかのコマンドに、必須の `instance` と `run_id`、および下の任意の `id` を合わせたものです。
 
@@ -261,7 +264,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 404 | `not-found` | そういう API や画面のファイルはない |
 | 404 | `no-timeline` | `api/timeline/<run_id>`: その実行の時間の軸のファイルを、サーバーが持っていない（「シナリオの実行の時間の軸（`api/timeline`）」） |
 | 405 | `method-not-allowed` | 画面のファイルに `GET` 以外 |
-| 409 | `already-running` | `api/run`: 実行が動いている |
+| 409 | `already-running` | `api/run`: 実行またはスタンドアロン外部 CAN モニターが稼働中。`POST api/can-monitor`: シミュレーション実行またはスタンドアロン外部 CAN モニターがすでに稼働中 |
 | 409 | `starting` | `api/run`: 別の `api/run` が実行を始めている途中（ランチャーをまだ登録していない） |
 | 422 | `check-failed` | `api/run`: 実行を成す内容の照合が通らなかったので、実行を始めなかった（`detail` は `{result, findings}`。上の「照合と開始」）。例: `error-check-failed.json` |
 | 409 | `not-running` | `api/time`、`api/write`: 動いている実行がない |
@@ -291,7 +294,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 - `api/check` と `api/run` は同じフィールドを受けます: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
 - `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
-- `unsupported` の対象: `control-server` を持たないのに `api/write` を送った。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
+- `unsupported` の対象: `control-server` を持たないのに `api/write` を送った場合、または `can-monitor` を持たないのに `POST api/can-monitor` を送った場合。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
 
 例のファイルは次のとおりです。ほかのコードは、GUI サーバーのテストの中で確認します。
 
@@ -332,7 +335,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 認証の後、サーバーは次の順に送ります。
 
-1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）。画面は状態をこの要約で作り直す。
+1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）、および任意の `can_monitor`（`CanMonitorSummary | null`: スタンドアロン外部 CAN モニターが有効な CAN ソースのときに入る）。画面は状態をこの要約で作り直す。
 2. `dropped`（あれば）: `after_stream_seq` より後の log の行のうち、サーバーが覚えていないので送れない数（source ごと）。
 3. `event`: 覚えている log の行のうち `after_stream_seq` より後のものを、`stream_seq` と `seq` の順に。
 4. `synced`: `{stream_seq, run_id, last_seq}`。再送の終わり。
@@ -359,7 +362,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | `values` | `{watch_id, run_id, sim_ms, paused, peers}`。watch している変数の最後の値（下の「ECU の変数」。`stream_seq` の対象外） | `ws-variables.json` |
 | `operation` | `{stream_seq, run_id, seq, state, done, peers}`。書き込みの結果が変わった（下の「ECU の変数」）。全部の接続へ送り、落とさない | `ws-variables.json` |
 | `availability` | `{stream_seq, run_id, peers}`。ECU が変数を使っているかが変わった（下の「ECU の変数」）。全部の接続へ送る | `ws-availability.json`（下の「利用状態」） |
-| `can_status` | `{stream_seq, run_id, can}`。ライブ CAN トレースの状態かネットワーク一覧が変わった（下の「ライブ CAN トレース」）。全部の接続へ送る | `ws-can.json` |
+| `can_status` | `{stream_seq, run_id, can, monitor?}`。ライブ CAN トレースの状態かネットワーク一覧が変わった（下の「ライブ CAN トレース」。スタンドアロン外部 CAN モニターでは任意の `monitor` に `CanMonitorMeta` が入る）。全部の接続へ送る | `ws-can.json` |
 | `can_frames` | `{run_id, networks, frames, dropped, client_dropped, latest_seq, has_more}`。`watch_can` を送った接続向けの、間引かれたライブ CAN フレームのバッチ（下の「ライブ CAN トレース」。`stream_seq` の対象外） | `ws-can.json` |
 
 `session` を送るのは、次のときです。
@@ -691,7 +694,7 @@ participant ごとの `state` は次のとおりです。
 
 ### 状態（`session.can`、`can_status`）
 
-`session.can`（`hello`、`session`、`api/session` に含まれる）と `{"type": "can_status", "stream_seq", "run_id", "can"}` は同じ `CanSummary` の形を持ちます:
+`session.can`（`hello`、`session`、`api/session` に含まれる）、`can_monitor.can`（`hello`、`api/can-monitor` に含まれる）、および `{"type": "can_status", "stream_seq", "run_id", "can", "monitor"?}` は同じ `CanSummary` の形を持ちます:
 
 `{"state", "reason", "networks", "total_frames", "kept_frames", "oldest_seq", "latest_seq", "dropped"}`
 
@@ -700,7 +703,7 @@ participant ごとの `state` は次のとおりです。
 | `state` | `"off"`、`"waiting"`、`"recording"`、`"ended"` のいずれか |
 | `reason` | `state` が `"off"` のときだけ非 `null`: `"not-requested"`、`"unsupported"`（ランチャーが `can-live` 未対応）、`"no-can-networks"` |
 | `networks` | `can_frames` の `net_idx` が参照する CAN ネットワーク名の配列 |
-| `total_frames` | この実行でサーバーが取り込んだ時刻付きフレームの総数 |
+| `total_frames` | この実行または外部モニターセッションでサーバーが取り込んだフレームの総数 |
 | `kept_frames` | 現在サーバーのリングバッファに保持されているフレーム数 |
 | `oldest_seq` | サーバーのリングバッファに残っている最小の `frame_seq`（`kept_frames` が 0 なら `null`） |
 | `latest_seq` | この実行で採番された最大の `frame_seq`（フレーム受信前は `0`） |
@@ -746,6 +749,22 @@ WebSocket 接続は認証後にオプトインできます:
 | `GET api/runs/<run_id>/can/summary` | なし | `{format, retention, networks}`（`retention`: `available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`、`networks`: ネットワークごとの `total_frames`、`dropped_frames`、`untimed_dropped`、`dropped_from_*`、`dropped_before_*`） |
 | `GET api/runs/<run_id>/can/frames` | 省略可能: `network`（複数可）、`can_id`（複数可、10 進または `0x` 16 進）、`extended`、`rtr`、`fd`、`pgn`（複数可）、`sa`（複数可）、`da`（複数可）、`da_kind`（`specific`\|`global`\|`none`）、`from_ns`/`from_ms`、`to_ns`/`to_ms`、`direction`（`forward`\|`backward`）、`after_seq`、`before_seq`、`limit`（`0..2000`、既定 `500`）、`scan_limit_chunks`（`1..256`、既定 `64`） | `{retention, networks, items, has_more, scan_limited, cursor_seq, scanned_chunks, skipped_chunks, total_chunks_in_range, requested_evicted}`（`items[]`: `{seq, at_ns, at_ms, network, id, id_hex, extended, dlc, data, rtr, fd, j1939}`、常に `seq` 昇順） |
 | `GET api/runs/<run_id>/can/buckets` | 同フィルターに加え `bucket_count`（`1..500`、既定 `120`）、`scan_limit_chunks`、`after_seq` | `{retention, from_ns, to_ns, from_ms, to_ms, buckets, approximate, complete, cursor_seq}`（`buckets[]`: `{from_ns, to_ns, from_ms, to_ms, count, first_seq, last_seq}`） |
+
+### スタンドアロン外部 CAN モニター（`api/can-monitor`）
+
+ランチャーが `can-monitor` feature に対応しているとき、クライアントはシミュレーション実行を起動せずに、受動的なスタンドアロン CAN モニター（`vehicle_sil_launch monitor`）をローカルの外部 SIL Kit レジストリへ接続できます:
+
+| エンドポイント | リクエスト本文 | レスポンス |
+|---|---|---|
+| `GET api/can-monitor` | — | `{instance, monitor}`（`CanMonitorSummary \| null`） |
+| `POST api/can-monitor` | `{registry_uri, networks, participant_name?}` | `{instance, monitor}`（`CanMonitorSummary`） |
+| `POST api/can-monitor/stop` | `{}`（省略・空本文も可） | `{instance, monitor}`（`CanMonitorSummary \| null`） |
+
+- **リクエスト検証（`POST api/can-monitor`）**: `registry_uri` はループバックの `silkit://<loopback-host>:<port>`（ポート `1`〜`65535`、パス・クエリ・フラグメント不可）、`networks` は制御文字を含まない空でない一意な文字列を `1`〜`32` 個、任意の `participant_name` は省略のみ可（制御文字を含まない空でない文字列）。不正な値や未知のフィールドは `400 invalid-field` を返します。
+- **通常実行との排他（`409 already-running`）**: シミュレーション実行または別のスタンドアロン外部モニターが稼働中のとき、`POST api/can-monitor` は `409 already-running` を返します。逆に外部モニターが稼働中のときは `POST api/run` が `409 already-running` を返し、`allowed.start` も `ok: false`・`reason: "already-running"` になります。
+- **機能ゲート（`400 unsupported`）**: ランチャーの `version --json` に `"can-monitor"` が含まれない場合、`POST api/can-monitor` は `400 unsupported` を返します。
+- **要約と WebSocket 通知**: `CanMonitorMeta` は `{id, registry_uri, networks, participant_name, state, error}`（`id`: `"can-monitor-<n>"`、`state`: `"connecting" | "recording" | "ended" | "failed"`、`error`: 文字列または `null`）、`CanMonitorSummary` はこれに `can`（`CanSummary`）を加えた形です。状態変化時は `run_id: monitor.id`、`can`、`monitor: CanMonitorMeta` を持つ `can_status` を全接続へ送信し、外部モニターが有効（または直近）の CAN ソースである場合は `hello` に `can_monitor: CanMonitorSummary | null` を含めます。`watch_can` を購読中の接続には有効なソースから `run_id` をモニター ID とする `can_frames` が届き、時刻なしの外部フレームは 7 要素タプルの `at_ms` が `null` で届きます。
+- **正常停止**: `POST api/can-monitor/stop` は `vehicle_sil_launch monitor` へ標準入力 `{"command":"stop"}` + EOF を送り（タイムアウト時はシグナル・プロセスグループ終了へフォールバック）、稼働中のモニターがなくても冪等に 200 を返します。
 
 ## シナリオ
 
