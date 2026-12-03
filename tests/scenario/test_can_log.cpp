@@ -910,3 +910,590 @@ TEST_CASE(can_log_cutoff_out_of_order_preserves_seq_and_file_hardening)
         }
     }
 }
+
+TEST_CASE(can_log_requested_evicted_from_ns_and_boundary_parity)
+{
+    const TempDirGuard tmp{unique_temp_dir("req_evicted")};
+    const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+
+    // 1. Evicted ring (dropped_frames > 0, oldest_seq > 1): from_ns < oldest_at_ns must set requested_evicted = true,
+    //    matching Python CanLogReader.query() and GUI CanTraceStore.query() on both CanRingLog and CanLogFileReader.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 2500;
+        opts.chunk_target_bytes = 300;
+        CanRingLog ring({"CAN0"}, opts);
+        for (std::uint64_t i = 0; i < 200; ++i)
+        {
+            ring.append(from_ns(static_cast<std::int64_t>((i + 1) * 1'000'000LL)), 0, 0x100u, false, false, false, 8,
+                        payload);
+        }
+        ring.close();
+
+        const CanSummaryResult sum = ring.summary();
+        CHECK(sum.retention.dropped_frames > 0);
+        CHECK(sum.retention.oldest_seq > 1);
+        CHECK(sum.retention.oldest_at_ns.has_value());
+        const std::uint64_t oldest_seq = sum.retention.oldest_seq;
+        const std::int64_t oldest_ns = *sum.retention.oldest_at_ns;
+
+        const fs::path log_path = tmp.dir / "evicted_parity.canlog";
+        CHECK(ring.write_file(log_path).empty());
+        CanLogFileReader reader;
+        CHECK(reader.open(log_path).empty());
+
+        const auto verify_source = [&](const auto& src) {
+            // from_ns strictly before oldest_at_ns -> requested_evicted = true (straddling returns surviving frames).
+            {
+                CanQueryRequest q;
+                q.filter.from_ns = oldest_ns - 1;
+                const CanQueryResult r = src.query(q);
+                CHECK(r.requested_evicted);
+                CHECK(!r.items.empty());
+                CHECK_EQ(r.items.front().seq, oldest_seq);
+            }
+            // from_ns = 0 with to_ns inside evicted region -> requested_evicted = true, 0 items.
+            {
+                CanQueryRequest q;
+                q.filter.from_ns = 0;
+                q.filter.to_ns = oldest_ns - 1;
+                const CanQueryResult r = src.query(q);
+                CHECK(r.requested_evicted);
+                CHECK(r.items.empty());
+            }
+            // Exact boundary from_ns == oldest_at_ns -> requested_evicted = false.
+            {
+                CanQueryRequest q;
+                q.filter.from_ns = oldest_ns;
+                const CanQueryResult r = src.query(q);
+                CHECK(!r.requested_evicted);
+                CHECK(!r.items.empty());
+                CHECK_EQ(r.items.front().seq, oldest_seq);
+            }
+            // from_ns > oldest_at_ns -> requested_evicted = false.
+            {
+                CanQueryRequest q;
+                q.filter.from_ns = oldest_ns + 5'000'000LL;
+                const CanQueryResult r = src.query(q);
+                CHECK(!r.requested_evicted);
+            }
+            // Inverted range from_ns > to_ns does not falsely trigger requested_evicted via from_ns.
+            {
+                CanQueryRequest q;
+                q.filter.from_ns = oldest_ns - 1'000'000LL;
+                q.filter.to_ns = oldest_ns - 2'000'000LL;
+                const CanQueryResult r = src.query(q);
+                CHECK(!r.requested_evicted);
+                CHECK(r.items.empty());
+            }
+            // Cursor exact boundaries.
+            {
+                CanQueryRequest q;
+                q.after_seq = oldest_seq - 1;
+                CHECK(!src.query(q).requested_evicted);
+                q.after_seq = oldest_seq - 2;
+                CHECK(src.query(q).requested_evicted);
+            }
+            {
+                CanQueryRequest q;
+                q.direction = CanScanDirection::Backward;
+                q.before_seq = oldest_seq + 1;
+                const CanQueryResult r = src.query(q);
+                CHECK(!r.requested_evicted);
+                CHECK_EQ(r.items.size(), std::size_t{1});
+                CHECK_EQ(r.items[0].seq, oldest_seq);
+            }
+        };
+
+        verify_source(ring);
+        verify_source(reader);
+    }
+
+    // 2. Non-evicted ring (dropped_frames == 0, oldest_seq == 1): from_ns < oldest_at_ns is NOT evicted.
+    {
+        CanRingLog ring({"CAN0"});
+        for (int i = 0; i < 10; ++i)
+        {
+            ring.append(from_ns((10 + i) * 1'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+        }
+        ring.close();
+
+        CanQueryRequest q;
+        q.filter.from_ns = 0;
+        const CanQueryResult r = ring.query(q);
+        CHECK(!r.requested_evicted);
+        CHECK_EQ(r.items.size(), std::size_t{10});
+
+        CanQueryRequest qb;
+        qb.direction = CanScanDirection::Backward;
+        qb.before_seq = 1;
+        const CanQueryResult rb = ring.query(qb);
+        CHECK(!rb.requested_evicted);
+        CHECK(rb.items.empty());
+    }
+
+    // 3. Evicted ring subsequently cut off to 0 retained frames (dropped_frames > 0, retained_frames == 0,
+    //    oldest_seq == 0): matches CanLogReader.query() (oldest_seq > 1 guard -> requested_evicted = false).
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 2500;
+        opts.chunk_target_bytes = 300;
+        CanRingLog ring({"CAN0"}, opts);
+        for (std::uint64_t i = 0; i < 200; ++i)
+        {
+            ring.append(from_ns(static_cast<std::int64_t>((i + 1) * 1'000'000LL)), 0, 0x100u, false, false, false, 8,
+                        payload);
+        }
+        ring.close(CanCutoff{.max_at_ns = 0});
+        const CanSummaryResult sum = ring.summary();
+        CHECK(sum.retention.dropped_frames > 0);
+        CHECK_EQ(sum.retention.retained_frames, std::uint64_t{0});
+        CHECK_EQ(sum.retention.oldest_seq, std::uint64_t{0});
+
+        CanQueryRequest q1;
+        q1.after_seq = 1;
+        CHECK(!ring.query(q1).requested_evicted);
+
+        CanQueryRequest q2;
+        q2.before_seq = 50;
+        CHECK(!ring.query(q2).requested_evicted);
+
+        CanQueryRequest q3;
+        q3.filter.from_ns = 0;
+        CHECK(!ring.query(q3).requested_evicted);
+    }
+
+    // 4. Synthetic .canlog with dropped_frames > 0 while oldest_seq == 1 (non-head drop):
+    //    seq 1 is still retained so neither before_seq == 1 nor from_ns < oldest_at_ns may set requested_evicted.
+    {
+        CanRingLog ring({"CAN0"});
+        for (int i = 0; i < 10; ++i)
+        {
+            ring.append(from_ns((10 + i) * 1'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+        }
+        ring.close();
+        const fs::path base_path = tmp.dir / "oldest_seq_one.canlog";
+        CHECK(ring.write_file(base_path).empty());
+        std::ifstream in(base_path, std::ios::binary);
+        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        CHECK(raw.size() >= kCanLogFileFooterBytes);
+        // Patch footer total_frames (offset +24 in 64-byte footer) from 10 to 25 so dropped_frames == 15 while oldest_seq == 1.
+        const std::size_t foff = raw.size() - kCanLogFileFooterBytes;
+        raw[foff + 24] = static_cast<char>(25);
+        for (std::size_t b = 1; b < 8; ++b)
+        {
+            raw[foff + 24 + b] = 0;
+        }
+        const fs::path patched_path = tmp.dir / "oldest_seq_one_dropped.canlog";
+        {
+            std::ofstream out(patched_path, std::ios::binary);
+            out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        }
+        CanLogFileReader reader;
+        CHECK(reader.open(patched_path).empty());
+        const CanSummaryResult rsum = reader.summary();
+        CHECK_EQ(rsum.retention.oldest_seq, std::uint64_t{1});
+        CHECK_EQ(rsum.retention.dropped_frames, std::uint64_t{15});
+
+        CanQueryRequest q_time;
+        q_time.filter.from_ns = 0;
+        CHECK(!reader.query(q_time).requested_evicted);
+
+        CanQueryRequest q_bwd;
+        q_bwd.direction = CanScanDirection::Backward;
+        q_bwd.before_seq = 1;
+        CHECK(!reader.query(q_bwd).requested_evicted);
+    }
+}
+
+TEST_CASE(can_log_has_more_false_positive_guard_and_scan_limit)
+{
+    const TempDirGuard tmp{unique_temp_dir("has_more_fp")};
+    const std::array<std::uint8_t, 8> payload{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+
+    // Helper: compute the 3 bit indices (0..511) used by id_bloom for a standard CAN ID.
+    const auto std_bloom_bits = [](std::uint32_t std_id) -> std::array<std::size_t, 3> {
+        const std::uint64_t h = can_log_splitmix64(static_cast<std::uint64_t>(std_id));
+        return {static_cast<std::size_t>(h & 511u), static_cast<std::size_t>((h >> 9) & 511u),
+                static_cast<std::size_t>((h >> 18) & 511u)};
+    };
+
+    // Deterministically find 3 standard IDs != kTargetId whose combined id_bloom bits cover kTargetId's 3 bits.
+    constexpr std::uint32_t kTargetId = 0x700u;
+    const auto target_bits = std_bloom_bits(kTargetId);
+    std::array<std::uint32_t, 3> colliding_ids{0, 0, 0};
+    for (std::size_t slot = 0; slot < 3; ++slot)
+    {
+        for (std::uint32_t cand = 1; cand <= 0x7FFu; ++cand)
+        {
+            if (cand == kTargetId || cand == 0x100u)
+            {
+                continue;
+            }
+            const auto cb = std_bloom_bits(cand);
+            if (cb[0] == target_bits[slot] || cb[1] == target_bits[slot] || cb[2] == target_bits[slot])
+            {
+                colliding_ids[slot] = cand;
+                break;
+            }
+        }
+        CHECK(colliding_ids[slot] != 0);
+    }
+
+    // 1. DA mismatch across chunks (chunk passes pgn_bloom + sa_bitmap, fails DA): Forward & Backward.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 1024 * 1024;
+        opts.chunk_target_bytes = 256; // 11 x 24-byte frames = 264 bytes -> seals 1 chunk per 11 frames
+        CanRingLog fwd_ring({"J1939"}, opts);
+        std::int64_t t_ns = 1'000'000LL;
+        // Chunk 0: 2 matching frames (PGN 0xEF00, DA 0x21, SA 0x10) + 9 non-matching DA (0x33).
+        fwd_ring.append(from_ns(t_ns), 0, 0x18EF2110u, true, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        fwd_ring.append(from_ns(t_ns), 0, 0x18EF2110u, true, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        for (int i = 0; i < 31; ++i) // seals Chunk 0 + creates Chunks 1 & 2 of DA=0x33 only
+        {
+            fwd_ring.append(from_ns(t_ns), 0, 0x18EF3310u, true, false, false, 8, payload);
+            t_ns += 1'000'000LL;
+        }
+        fwd_ring.close();
+        CHECK(fwd_ring.summary().retention.chunk_count >= 3);
+
+        CanQueryRequest q;
+        q.filter.pgns = {0xEF00u};
+        q.filter.sas = {0x10u};
+        q.filter.das = {0x21u};
+        q.limit = 2;
+        q.scan_limit_chunks = 64;
+        const CanQueryResult r = fwd_ring.query(q);
+        CHECK_EQ(r.items.size(), std::size_t{2});
+        CHECK(!r.has_more);
+        CHECK(!r.cursor_seq.has_value());
+        CHECK(!r.scan_limited);
+        CHECK(r.scanned_chunks >= 3);
+
+        // Mirror for Backward: 2 chunks of DA=0x33 first, then 2 matching DA=0x21 frames in the last chunk.
+        CanRingLog bwd_ring({"J1939"}, opts);
+        t_ns = 1'000'000LL;
+        for (int i = 0; i < 31; ++i)
+        {
+            bwd_ring.append(from_ns(t_ns), 0, 0x18EF3310u, true, false, false, 8, payload);
+            t_ns += 1'000'000LL;
+        }
+        bwd_ring.append(from_ns(t_ns), 0, 0x18EF2110u, true, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        bwd_ring.append(from_ns(t_ns), 0, 0x18EF2110u, true, false, false, 8, payload);
+        bwd_ring.close();
+        CHECK(bwd_ring.summary().retention.chunk_count >= 3);
+
+        q.direction = CanScanDirection::Backward;
+        const CanQueryResult rb = bwd_ring.query(q);
+        CHECK_EQ(rb.items.size(), std::size_t{2});
+        CHECK(rb.items[0].seq < rb.items[1].seq);
+        CHECK(!rb.has_more);
+        CHECK(!rb.cursor_seq.has_value());
+        CHECK(!rb.scan_limited);
+        CHECK(rb.scanned_chunks >= 3);
+
+        // Contradictory das + da_kind short-circuits with 0 scanned chunks.
+        {
+            CanQueryRequest qc;
+            qc.filter.das = {0x21u};
+            qc.filter.da_kind = CanDaKind::Global;
+            const CanQueryResult rc = fwd_ring.query(qc);
+            CHECK(rc.items.empty());
+            CHECK_EQ(rc.scanned_chunks, std::uint32_t{0});
+            CHECK_EQ(rc.skipped_chunks, std::uint32_t{0});
+        }
+        {
+            CanQueryRequest qc;
+            qc.filter.das = {0xFFu};
+            qc.filter.da_kind = CanDaKind::Specific;
+            const CanQueryResult rc = fwd_ring.query(qc);
+            CHECK(rc.items.empty());
+            CHECK_EQ(rc.scanned_chunks, std::uint32_t{0});
+            CHECK_EQ(rc.skipped_chunks, std::uint32_t{0});
+        }
+    }
+
+    // 2. True 512-bit ID Bloom false positive: trailing chunk collides all 3 bits of kTargetId without containing it.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 1024 * 1024;
+        opts.chunk_target_bytes = 256; // 11 x 24-byte frames seals a chunk
+        CanRingLog ring({"CAN0"}, opts);
+        std::int64_t t_ns = 1'000'000LL;
+        // Chunk 0 (11 frames): 2 x kTargetId + 9 x 0x100.
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        for (int i = 0; i < 9; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, 0x100u, false, false, false, 8, payload);
+            t_ns += 1'000'000LL;
+        }
+        // Chunk 1 (11 frames): colliding IDs only -> Bloom false positive for kTargetId!
+        for (int i = 0; i < 11; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, colliding_ids[static_cast<std::size_t>(i % 3)], false, false, false, 8,
+                        payload);
+            t_ns += 1'000'000LL;
+        }
+        ring.close();
+        CHECK_EQ(ring.summary().retention.chunk_count, std::uint32_t{2});
+
+        // Forward with sufficient scan_limit_chunks: decodes Chunk 1, confirms no match -> has_more = false.
+        {
+            CanQueryRequest q;
+            q.filter.can_ids = {kTargetId};
+            q.limit = 2;
+            q.scan_limit_chunks = 64;
+            const CanQueryResult r = ring.query(q);
+            CHECK_EQ(r.items.size(), std::size_t{2});
+            CHECK(!r.has_more);
+            CHECK(!r.cursor_seq.has_value());
+            CHECK(!r.scan_limited);
+            CHECK_EQ(r.scanned_chunks, std::uint32_t{2});
+            CHECK_EQ(r.skipped_chunks, std::uint32_t{0});
+        }
+        // Forward with scan_limit_chunks = 1: stops before Chunk 1 with scan_limited = true, then continuation finishes empty.
+        {
+            CanQueryRequest q;
+            q.filter.can_ids = {kTargetId};
+            q.limit = 2;
+            q.scan_limit_chunks = 1;
+            const CanQueryResult r1 = ring.query(q);
+            CHECK_EQ(r1.items.size(), std::size_t{2});
+            CHECK(r1.has_more);
+            CHECK(r1.scan_limited);
+            CHECK(r1.cursor_seq.has_value());
+            CHECK_EQ(*r1.cursor_seq, std::uint64_t{11});
+            CHECK_EQ(r1.scanned_chunks, std::uint32_t{1});
+
+            q.after_seq = r1.cursor_seq;
+            const CanQueryResult r2 = ring.query(q);
+            CHECK(r2.items.empty());
+            CHECK(!r2.has_more);
+            CHECK(!r2.scan_limited);
+            CHECK(!r2.cursor_seq.has_value());
+            CHECK_EQ(r2.scanned_chunks, std::uint32_t{1});
+        }
+    }
+
+    // 3. Backward Bloom false positive + scan_limit_chunks = 1.
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 1024 * 1024;
+        opts.chunk_target_bytes = 256;
+        CanRingLog ring({"CAN0"}, opts);
+        std::int64_t t_ns = 1'000'000LL;
+        // Chunk 0 (11 frames): colliding IDs only.
+        for (int i = 0; i < 11; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, colliding_ids[static_cast<std::size_t>(i % 3)], false, false, false, 8,
+                        payload);
+            t_ns += 1'000'000LL;
+        }
+        // Chunk 1 (11 frames): 9 x 0x100 + 2 x kTargetId.
+        for (int i = 0; i < 9; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, 0x100u, false, false, false, 8, payload);
+            t_ns += 1'000'000LL;
+        }
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        ring.close();
+        CHECK_EQ(ring.summary().retention.chunk_count, std::uint32_t{2});
+
+        {
+            CanQueryRequest q;
+            q.direction = CanScanDirection::Backward;
+            q.filter.can_ids = {kTargetId};
+            q.limit = 2;
+            q.scan_limit_chunks = 64;
+            const CanQueryResult r = ring.query(q);
+            CHECK_EQ(r.items.size(), std::size_t{2});
+            CHECK_EQ(r.items[0].seq, std::uint64_t{21});
+            CHECK_EQ(r.items[1].seq, std::uint64_t{22});
+            CHECK(!r.has_more);
+            CHECK(!r.cursor_seq.has_value());
+            CHECK(!r.scan_limited);
+            CHECK_EQ(r.scanned_chunks, std::uint32_t{2});
+        }
+        {
+            CanQueryRequest q;
+            q.direction = CanScanDirection::Backward;
+            q.filter.can_ids = {kTargetId};
+            q.limit = 2;
+            q.scan_limit_chunks = 1;
+            const CanQueryResult r1 = ring.query(q);
+            CHECK_EQ(r1.items.size(), std::size_t{2});
+            CHECK(r1.has_more);
+            CHECK(r1.scan_limited);
+            CHECK(r1.cursor_seq.has_value());
+            CHECK_EQ(*r1.cursor_seq, std::uint64_t{12});
+            CHECK_EQ(r1.scanned_chunks, std::uint32_t{1});
+
+            q.before_seq = r1.cursor_seq;
+            const CanQueryResult r2 = ring.query(q);
+            CHECK(r2.items.empty());
+            CHECK(!r2.has_more);
+            CHECK(!r2.scan_limited);
+            CHECK(!r2.cursor_seq.has_value());
+            CHECK_EQ(r2.scanned_chunks, std::uint32_t{1});
+        }
+    }
+
+    // 4. True match after a Bloom false-positive gap chunk (Forward & Backward, both CanRingLog and CanLogFileReader).
+    {
+        CanRingOptions opts;
+        opts.max_bytes = 1024 * 1024;
+        opts.chunk_target_bytes = 256;
+        CanRingLog ring({"CAN0"}, opts);
+        std::int64_t t_ns = 1'000'000LL;
+        // Chunk 0 (seq 1..11): 2 x kTargetId at seq 1, 2.
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        for (int i = 0; i < 9; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, 0x100u, false, false, false, 8, payload);
+            t_ns += 1'000'000LL;
+        }
+        // Chunk 1 (seq 12..22): Bloom false positive (no kTargetId).
+        for (int i = 0; i < 11; ++i)
+        {
+            ring.append(from_ns(t_ns), 0, colliding_ids[static_cast<std::size_t>(i % 3)], false, false, false, 8,
+                        payload);
+            t_ns += 1'000'000LL;
+        }
+        // Chunk 2 (seq 23..25): 1 x kTargetId at seq 25.
+        ring.append(from_ns(t_ns), 0, 0x100u, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        ring.append(from_ns(t_ns), 0, 0x100u, false, false, false, 8, payload);
+        t_ns += 1'000'000LL;
+        ring.append(from_ns(t_ns), 0, kTargetId, false, false, false, 8, payload);
+        ring.close();
+        CHECK_EQ(ring.summary().retention.chunk_count, std::uint32_t{3});
+
+        const fs::path log_path = tmp.dir / "gap_match.canlog";
+        CHECK(ring.write_file(log_path).empty());
+        CanLogFileReader reader;
+        CHECK(reader.open(log_path).empty());
+
+        const auto verify_gap = [&](const auto& src) {
+            // Forward: page 1 gets seq 1,2 with has_more=true (confirmed by Chunk 2); page 2 gets seq 25, has_more=false.
+            CanQueryRequest qf;
+            qf.filter.can_ids = {kTargetId};
+            qf.limit = 2;
+            qf.scan_limit_chunks = 64;
+            const CanQueryResult pf1 = src.query(qf);
+            CHECK_EQ(pf1.items.size(), std::size_t{2});
+            CHECK_EQ(pf1.items[0].seq, std::uint64_t{1});
+            CHECK_EQ(pf1.items[1].seq, std::uint64_t{2});
+            CHECK(pf1.has_more);
+            CHECK(!pf1.scan_limited);
+            CHECK(pf1.cursor_seq.has_value());
+            CHECK_EQ(*pf1.cursor_seq, std::uint64_t{2});
+            CHECK_EQ(pf1.scanned_chunks, std::uint32_t{3});
+
+            qf.after_seq = pf1.cursor_seq;
+            const CanQueryResult pf2 = src.query(qf);
+            CHECK_EQ(pf2.items.size(), std::size_t{1});
+            CHECK_EQ(pf2.items[0].seq, std::uint64_t{25});
+            CHECK(!pf2.has_more);
+            CHECK(!pf2.cursor_seq.has_value());
+
+            // Backward: page 1 (limit=1) gets seq 25 with has_more=true (confirmed by Chunk 0); page 2 gets seq 1,2.
+            CanQueryRequest qb;
+            qb.direction = CanScanDirection::Backward;
+            qb.filter.can_ids = {kTargetId};
+            qb.limit = 1;
+            qb.scan_limit_chunks = 64;
+            const CanQueryResult pb1 = src.query(qb);
+            CHECK_EQ(pb1.items.size(), std::size_t{1});
+            CHECK_EQ(pb1.items[0].seq, std::uint64_t{25});
+            CHECK(pb1.has_more);
+            CHECK(!pb1.scan_limited);
+            CHECK(pb1.cursor_seq.has_value());
+            CHECK_EQ(*pb1.cursor_seq, std::uint64_t{25});
+            CHECK_EQ(pb1.scanned_chunks, std::uint32_t{3});
+
+            qb.before_seq = pb1.cursor_seq;
+            qb.limit = 2;
+            const CanQueryResult pb2 = src.query(qb);
+            CHECK_EQ(pb2.items.size(), std::size_t{2});
+            CHECK_EQ(pb2.items[0].seq, std::uint64_t{1});
+            CHECK_EQ(pb2.items[1].seq, std::uint64_t{2});
+            CHECK(!pb2.has_more);
+            CHECK(!pb2.cursor_seq.has_value());
+
+            // Range-cutoff false positive: Chunk 2 passes Bloom because of seq 25, but before_seq = 25
+            // excludes seq 25 (max_seq = 24), so Forward limit = 2 must report has_more = false.
+            CanQueryRequest qf_cut;
+            qf_cut.filter.can_ids = {kTargetId};
+            qf_cut.before_seq = 25;
+            qf_cut.limit = 2;
+            const CanQueryResult pf_cut = src.query(qf_cut);
+            CHECK_EQ(pf_cut.items.size(), std::size_t{2});
+            CHECK(!pf_cut.has_more);
+            CHECK(!pf_cut.cursor_seq.has_value());
+
+            // Symmetric Backward cutoff: Chunk 0 passes Bloom because of seq 1,2, but after_seq = 2
+            // excludes them (min_seq = 3), so Backward limit = 1 must report has_more = false.
+            CanQueryRequest qb_cut;
+            qb_cut.direction = CanScanDirection::Backward;
+            qb_cut.filter.can_ids = {kTargetId};
+            qb_cut.after_seq = 2;
+            qb_cut.limit = 1;
+            const CanQueryResult pb_cut = src.query(qb_cut);
+            CHECK_EQ(pb_cut.items.size(), std::size_t{1});
+            CHECK_EQ(pb_cut.items[0].seq, std::uint64_t{25});
+            CHECK(!pb_cut.has_more);
+            CHECK(!pb_cut.cursor_seq.has_value());
+        };
+
+        verify_gap(ring);
+        verify_gap(reader);
+    }
+
+    // 5. Empty-ring and inverted/out-of-range buckets() contracts.
+    {
+        CanRingLog empty_ring({"CAN0"});
+        CanBucketsRequest bq;
+        bq.bucket_count = 10;
+        const CanBucketsResult br = empty_ring.buckets(bq);
+        CHECK(br.buckets.empty());
+        CHECK(br.complete);
+        CHECK(!br.approximate);
+        CHECK_EQ(br.scanned_chunks, std::uint32_t{0});
+
+        empty_ring.append(from_ns(10'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+        empty_ring.append(from_ns(20'000'000LL), 0, 0x100u, false, false, false, 8, payload);
+        empty_ring.close();
+
+        // Explicit from_ns > to_ns -> empty buckets, complete = true.
+        CanBucketsRequest bq_inv;
+        bq_inv.from_ns = 30'000'000LL;
+        bq_inv.to_ns = 10'000'000LL;
+        bq_inv.bucket_count = 5;
+        const CanBucketsResult br_inv = empty_ring.buckets(bq_inv);
+        CHECK(br_inv.buckets.empty());
+        CHECK(br_inv.complete);
+        CHECK(!br_inv.approximate);
+
+        // Single-sided from_ns > latest_at_ns -> empty buckets, complete = true.
+        CanBucketsRequest bq_after;
+        bq_after.from_ns = 50'000'000LL;
+        bq_after.bucket_count = 5;
+        const CanBucketsResult br_after = empty_ring.buckets(bq_after);
+        CHECK(br_after.buckets.empty());
+        CHECK(br_after.complete);
+        CHECK(!br_after.approximate);
+    }
+}

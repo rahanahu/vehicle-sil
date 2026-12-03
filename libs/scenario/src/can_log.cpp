@@ -398,10 +398,25 @@ struct CompiledFilter
             cf.impossible = true;
             return cf;
         }
-        if (!f.das.empty() && cf.da_kind == CanDaKind::None)
+        if (!f.das.empty() && cf.da_kind.has_value())
         {
-            cf.impossible = true;
-            return cf;
+            if (*cf.da_kind == CanDaKind::None)
+            {
+                cf.impossible = true;
+                return cf;
+            }
+            if (*cf.da_kind == CanDaKind::Global &&
+                std::find(f.das.begin(), f.das.end(), std::uint8_t{0xFFu}) == f.das.end())
+            {
+                cf.impossible = true;
+                return cf;
+            }
+            if (*cf.da_kind == CanDaKind::Specific &&
+                std::all_of(f.das.begin(), f.das.end(), [](std::uint8_t d) { return d == 0xFFu; }))
+            {
+                cf.impossible = true;
+                return cf;
+            }
         }
         if (!f.can_networks.empty())
         {
@@ -650,14 +665,18 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
         return res;
     }
 
-    if (retention.dropped_frames > 0)
+    if (retention.dropped_frames > 0 && retention.oldest_seq > 1)
     {
-        if (req.after_seq && (*req.after_seq + 1 < retention.oldest_seq || retention.retained_frames == 0))
+        if (req.after_seq && *req.after_seq + 1 < retention.oldest_seq)
         {
             res.requested_evicted = true;
         }
-        if (req.before_seq &&
-            ((retention.oldest_seq > 0 && *req.before_seq <= retention.oldest_seq) || retention.retained_frames == 0))
+        if (req.before_seq && *req.before_seq <= retention.oldest_seq)
+        {
+            res.requested_evicted = true;
+        }
+        if (req.filter.from_ns && (!req.filter.to_ns || *req.filter.from_ns <= *req.filter.to_ns) &&
+            retention.oldest_at_ns && *req.filter.from_ns < *retention.oldest_at_ns)
         {
             res.requested_evicted = true;
         }
@@ -733,7 +752,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     std::vector<std::uint8_t> scratch;
     if (req.direction == CanScanDirection::Forward)
     {
-        bool limit_reached = false;
         for (std::size_t ci = first_ci; ci <= last_ci; ++ci)
         {
             const CanChunkHeader& hdr = get_header(ci);
@@ -741,13 +759,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
             {
                 ++res.skipped_chunks;
                 continue;
-            }
-            if (limit_reached)
-            {
-                // Another candidate chunk exists beyond the limit we already filled.
-                res.has_more = true;
-                res.cursor_seq = res.items.back().seq;
-                break;
             }
             if (res.scanned_chunks >= scan_limit)
             {
@@ -784,10 +795,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 if (res.items.size() < limit)
                 {
                     res.items.push_back(rec);
-                    if (res.items.size() == limit)
-                    {
-                        limit_reached = true;
-                    }
                 }
                 else
                 {
@@ -800,7 +807,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
     }
     else
     {
-        bool limit_reached = false;
         std::vector<std::size_t> offsets;
         for (std::size_t step = 0; step <= last_ci - first_ci; ++step)
         {
@@ -811,12 +817,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 ++res.skipped_chunks;
                 continue;
             }
-            if (limit_reached)
-            {
-                res.has_more = true;
-                res.cursor_seq = res.items.back().seq;
-                break;
-            }
             if (res.scanned_chunks >= scan_limit)
             {
                 res.scan_limited = true;
@@ -826,6 +826,39 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
             }
             ++res.scanned_chunks;
             const std::span<const std::uint8_t> payload = get_payload(ci, scratch);
+            if (res.items.size() == limit)
+            {
+                // Already filled `limit` items; confirm this candidate chunk contains at least one
+                // actual matching frame before reporting `has_more` (avoids Bloom / DA false positives).
+                std::size_t off = 0;
+                for (std::uint32_t r = 0; r < hdr.frame_count; ++r)
+                {
+                    const std::uint64_t seq = hdr.first_seq + r;
+                    CanFrameRecord rec{};
+                    std::size_t next_off = 0;
+                    if (!decode_record_at(payload, off, seq, rec, next_off))
+                    {
+                        break;
+                    }
+                    off = next_off;
+                    if (seq < min_seq)
+                    {
+                        continue;
+                    }
+                    if (seq > max_seq)
+                    {
+                        break;
+                    }
+                    if (cf.frame_matches(rec))
+                    {
+                        res.has_more = true;
+                        res.cursor_seq = res.items.back().seq;
+                        std::reverse(res.items.begin(), res.items.end());
+                        return res;
+                    }
+                }
+                continue;
+            }
             offsets.clear();
             offsets.reserve(hdr.frame_count);
             std::size_t off = 0;
@@ -868,10 +901,6 @@ CanQueryResult run_query_engine(const CanRetention& retention, const std::vector
                 if (res.items.size() < limit)
                 {
                     res.items.push_back(rec);
-                    if (res.items.size() == limit)
-                    {
-                        limit_reached = true;
-                    }
                 }
                 else
                 {
