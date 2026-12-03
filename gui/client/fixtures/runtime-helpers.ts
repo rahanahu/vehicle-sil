@@ -1,5 +1,15 @@
 import { ActionError } from '@vehicle-sil/gui-client';
-import type { Front, QueuedWrite, VariableView, WriteResult } from '@vehicle-sil/gui-client';
+import type {
+  Front,
+  OperationView,
+  QueuedOperation,
+  QueuedWrite,
+  VariableInfo,
+  VariableView,
+  VariablesState,
+  WatchValues,
+  WriteResult,
+} from '@vehicle-sil/gui-client';
 import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elements';
 
 export interface SmokeQueuedEvent {
@@ -27,6 +37,7 @@ export interface SmokeResultEvent {
 
 export interface SmokeState {
   writes: { ref: string; value: unknown }[];
+  busWrites: { peer: string; writes: Record<string, number | boolean | string> }[];
   queuedEvents: SmokeQueuedEvent[];
   resultEvents: SmokeResultEvent[];
   eventLog: string[];
@@ -46,6 +57,7 @@ declare global {
 export function initSmokeState(): SmokeState {
   const state: SmokeState = {
     writes: [],
+    busWrites: [],
     queuedEvents: [],
     resultEvents: [],
     eventLog: [],
@@ -345,8 +357,125 @@ export function createSmokeFront(smoke: SmokeState): Front {
     release?.();
   };
 
+  const boolInfo = (name: string): VariableInfo => ({
+    name,
+    type: 'bool',
+    role: 'input',
+    writable: true,
+    builtin: true,
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+  });
+  const variablesState = makeCell<VariablesState>({
+    session: 's1',
+    status: 'ready',
+    reason: null,
+    peers: [
+      {
+        name: 'E',
+        connected: true,
+        variables: [
+          boolInfo('ecu.connected'),
+          boolInfo('ecu.bus.CAN1.connected'),
+          boolInfo('ecu.bus.CAN1.tx'),
+          boolInfo('ecu.bus.CAN1.rx'),
+        ],
+      },
+    ],
+    availability: new Map(),
+    peersOmitted: 0,
+    variablesOmitted: 0,
+  });
+  const watchValues = makeCell<WatchValues>({
+    E: {
+      'ecu.connected': { value: true, sampleMs: 100, simMs: 100, paused: false },
+      'ecu.bus.CAN1.connected': { value: true, sampleMs: 100, simMs: 100, paused: false },
+      'ecu.bus.CAN1.tx': { value: true, sampleMs: 100, simMs: 100, paused: false },
+      'ecu.bus.CAN1.rx': { value: true, sampleMs: 100, simMs: 100, paused: false },
+    },
+  });
+  const lowSession = makeCell(null);
+
   const front = {
-    low: {},
+    low: {
+      session: { session: lowSession },
+      variables: {
+        state: variablesState,
+        watch: () => {
+          const local = makeCell<WatchValues>(watchValues.get());
+          const unsub = watchValues.subscribe((vals) => local.set(vals));
+          return {
+            values: local,
+            value: (ref: { peer: string; name: string }) => local.get()[ref.peer]?.[ref.name],
+            history: () => [],
+            close: () => unsub(),
+          };
+        },
+        enqueue: async (
+          writes: Record<string, Record<string, number | boolean | string>>,
+        ): Promise<QueuedOperation> => {
+          const seq = ++nextSeq;
+          const peersResult: OperationView['peers'] = {};
+          for (const [peerName, entries] of Object.entries(writes)) {
+            smoke.busWrites.push({ peer: peerName, writes: { ...entries } });
+            peersResult[peerName] = {
+              state: 'applied',
+              appliedAtMs: 100 + seq * 10,
+              late: false,
+              reason: null,
+              appliedWrites: Object.keys(entries).length,
+              failedWrite: null,
+            };
+          }
+          const op: OperationView = {
+            session: 's1',
+            seq,
+            state: 'applied',
+            done: true,
+            peers: peersResult,
+          };
+          return {
+            session: 's1',
+            seq,
+            applied: async () => {
+              const cur = watchValues.get();
+              const next: Record<
+                string,
+                Record<
+                  string,
+                  {
+                    value: number | boolean | null;
+                    sampleMs: number;
+                    simMs: number | null;
+                    paused: boolean;
+                  }
+                >
+              > = {};
+              for (const [p, map] of Object.entries(cur)) next[p] = { ...map };
+              for (const [peerName, entries] of Object.entries(writes)) {
+                next[peerName] ??= {};
+                for (const [varName, val] of Object.entries(entries)) {
+                  if (typeof val === 'boolean' || typeof val === 'number') {
+                    next[peerName]![varName] = {
+                      value: val,
+                      sampleMs: 100 + seq * 10,
+                      simMs: 100 + seq * 10,
+                      paused: false,
+                    };
+                  }
+                }
+              }
+              watchValues.set(next);
+              return op;
+            },
+          };
+        },
+      },
+    },
     status,
     clock,
     controls,

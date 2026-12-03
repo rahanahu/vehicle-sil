@@ -2,6 +2,7 @@ import { CUSTOM_ELEMENTS_SCHEMA, Component, ElementRef, signal, viewChild } from
 import type { Front, Intent } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import type {
+  VsilBusGatesElement,
   VsilNumberElement,
   VsilSelectElement,
   VsilSliderElement,
@@ -93,6 +94,15 @@ import type {
     <vsil-write [client]="front" variable="Engine.e.throttle" [value]="0"></vsil-write>
     <vsil-connect [client]="front" network="CAN1" [file]="'bench.yaml'"></vsil-connect>
     <vsil-outside [client]="front"></vsil-outside>
+    <vsil-bus-gates
+      #busGatesRef
+      [client]="front"
+      peer="Engine"
+      network="CAN1"
+      [periodMs]="50"
+      (vsil-write-queued)="onWriteQueued($event)"
+      (vsil-write-result)="onWriteResult($event)"
+    ></vsil-bus-gates>
     <vsil-scenario-select [client]="front" file="bench.yaml"></vsil-scenario-select>
     <vsil-variant-select [client]="front" file="bench.yaml"></vsil-variant-select>
     <vsil-case-select [client]="front" file="bench.yaml"></vsil-case-select>
@@ -130,6 +140,7 @@ export class AngularConsumerComponent {
   readonly selectRef = viewChild<ElementRef<VsilSelectElement>>('selectRef');
   readonly switchRef = viewChild<ElementRef<VsilSwitchElement>>('switchRef');
   readonly writeRef = viewChild<ElementRef<VsilWriteElement>>('writeRef');
+  readonly busGatesRef = viewChild<ElementRef<VsilBusGatesElement>>('busGatesRef');
   readonly tlRef = viewChild<ElementRef<VehicleSilTimelineElement>>('tlRef');
 
   onWriteQueued(event: Event): void {
@@ -232,6 +243,25 @@ export class AngularConsumerComponent {
         void session;
       });
       write.addEventListener('vsil-write-result', (e) => {
+        // @ts-expect-error appliedAtMs requires narrowing ok === true
+        const bad: number | null = e.detail.appliedAtMs;
+        void bad;
+      });
+    }
+    const busGates = this.busGatesRef()?.nativeElement;
+    if (busGates) {
+      busGates.peer = 'Engine';
+      busGates.network = 'CAN1';
+      busGates.periodMs = 50;
+      // @ts-expect-error periodMs rejects boolean
+      busGates.periodMs = true;
+      busGates.addEventListener('vsil-write-queued', (e) => {
+        const seq: number = e.detail.seq;
+        // @ts-expect-error seq is number, not string
+        const bad: string = e.detail.seq;
+        void [seq, bad];
+      });
+      busGates.addEventListener('vsil-write-result', (e) => {
         // @ts-expect-error appliedAtMs requires narrowing ok === true
         const bad: number | null = e.detail.appliedAtMs;
         void bad;

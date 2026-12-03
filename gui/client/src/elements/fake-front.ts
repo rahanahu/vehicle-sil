@@ -10,11 +10,19 @@ import type {
   FrontStatus,
   FrontVariable,
   FrontWriteOptions,
+  OperationView,
   Outside,
+  QueuedOperation,
   QueuedWrite,
   Readable,
   SessionView,
+  VariableRef,
   VariableView,
+  VariableWatch,
+  VariablesState,
+  WatchOptions,
+  WatchValues,
+  WriteOptions,
   WriteResult,
 } from '../index';
 
@@ -91,8 +99,19 @@ export interface FakeFront extends Front {
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
     limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
+    variablesState: Cell<VariablesState>;
+    watchValues: Cell<WatchValues>;
   };
   variables: Map<string, FakeVariable>;
+  watchCalls: { refs: readonly VariableRef[]; options: WatchOptions | undefined }[];
+  enqueueBatch: ReturnType<
+    typeof vi.fn<
+      (
+        writes: Record<string, Record<string, number | boolean | string>>,
+        options?: WriteOptions,
+      ) => Promise<QueuedOperation>
+    >
+  >;
   spies: Record<
     | 'start'
     | 'stop'
@@ -146,6 +165,52 @@ export function fakeFront(): FakeFront {
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
+  const variablesState = new Cell<VariablesState>({
+    session: null,
+    status: 'off',
+    reason: null,
+    peers: [],
+    availability: new Map(),
+    peersOmitted: 0,
+    variablesOmitted: 0,
+  });
+  const watchValues = new Cell<WatchValues>({});
+  const watchCalls: { refs: readonly VariableRef[]; options: WatchOptions | undefined }[] = [];
+  const activeWatches = new Set<() => void>();
+  let batchSeq = 0;
+  const enqueueBatch = vi.fn(
+    async (
+      writes: Record<string, Record<string, number | boolean | string>>,
+      options?: WriteOptions,
+    ): Promise<QueuedOperation> => {
+      void options;
+      const seq = ++batchSeq;
+      const sessionId = variablesState.get().session ?? '1';
+      const peersResult: OperationView['peers'] = {};
+      for (const peerName of Object.keys(writes)) {
+        peersResult[peerName] = {
+          state: 'applied',
+          appliedAtMs: seq * 10,
+          late: false,
+          reason: null,
+          appliedWrites: Object.keys(writes[peerName] ?? {}).length,
+          failedWrite: null,
+        };
+      }
+      const op: OperationView = {
+        session: sessionId,
+        seq,
+        state: 'applied',
+        done: true,
+        peers: peersResult,
+      };
+      return {
+        session: sessionId,
+        seq,
+        applied: async () => op,
+      };
+    },
+  );
   const variables = new Map<string, FakeVariable>();
   const spies = {
     start: vi.fn(async () => undefined),
@@ -171,7 +236,38 @@ export function fakeFront(): FakeFront {
     synced: vi.fn(async () => status.get()),
   };
   const front = {
-    low: { session: { session }, limits },
+    low: {
+      session: { session },
+      limits,
+      variables: {
+        state: variablesState,
+        watch: (refs: readonly VariableRef[] | 'all', options?: WatchOptions): VariableWatch => {
+          const list = refs === 'all' ? [] : refs;
+          watchCalls.push({ refs: list, options });
+          const handleValues = new Cell<WatchValues>(watchValues.get());
+          const unsub = watchValues.subscribe((vals) => handleValues.set(vals));
+          let closed = false;
+          const stop = () => {
+            if (closed) return;
+            closed = true;
+            unsub();
+            activeWatches.delete(stop);
+          };
+          activeWatches.add(stop);
+          return {
+            values: handleValues,
+            value: (ref) => handleValues.get()[ref.peer]?.[ref.name],
+            history: () => [],
+            close: stop,
+          };
+        },
+        enqueue: enqueueBatch,
+        write: (
+          writes: Record<string, Record<string, number | boolean | string>>,
+          options?: WriteOptions,
+        ) => enqueueBatch(writes, options).then((q) => q.applied()),
+      },
+    },
     status,
     clock,
     controls,
@@ -242,8 +338,21 @@ export function fakeFront(): FakeFront {
       return variable;
     },
     close: vi.fn(),
-    cells: { status, clock, controls, scenario, timelineUrl, session, outside, limits },
+    cells: {
+      status,
+      clock,
+      controls,
+      scenario,
+      timelineUrl,
+      session,
+      outside,
+      limits,
+      variablesState,
+      watchValues,
+    },
     variables,
+    watchCalls,
+    enqueueBatch,
     spies,
     subscriptions: () =>
       [
@@ -255,8 +364,10 @@ export function fakeFront(): FakeFront {
         session,
         outside,
         limits,
+        variablesState,
+        watchValues,
         ...[...variables.values()].map((v) => v.cell),
-      ].reduce((sum, cell) => sum + cell.listeners.size, 0),
+      ].reduce((sum, cell) => sum + cell.listeners.size, 0) + activeWatches.size,
   };
   return front as unknown as FakeFront;
 }

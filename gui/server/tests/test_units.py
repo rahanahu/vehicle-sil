@@ -2442,3 +2442,81 @@ def test_external_registry_uri_validation_and_serve_command(tmp_path: Path) -> N
         "--",
         "simulation.live.yaml",
     ]
+
+
+def test_fault_events_v4_passthrough_without_problems_or_summary_corruption() -> None:
+    from vehicle_sil_gui.contracts import SessionSummary, WS_SERVER_MESSAGE_ADAPTER
+
+    s = new_session()
+    assert kinds(feed_line(s, line("run_start", 0, run="r-1"))) == ["event"]
+    assert kinds(feed_line(s, line("phase", 1, phase="running"))) == ["event"]
+
+    fault_populated = {
+        "event": "fault",
+        "seq": 2,
+        "t_ms": 20,
+        "run": "r-1",
+        "index": 0,
+        "placement": "can_bus_simulator",
+        "network": "CAN1",
+        "participant": "Engine",
+        "controller": "CAN1",
+        "direction": "both",
+        "requested_start_ms": 100,
+        "requested_end_ms": 200,
+        "effective_start_ms": 100.0,
+        "effective_end_ms": 200.0,
+        "end_reason": "scheduled_end",
+        "drop_counts": {"tx_canceled": 3, "rx_suppressed": 5},
+        "matched_controllers": 1,
+    }
+    fault_nullable = {
+        "event": "fault",
+        "seq": 3,
+        "t_ms": 21,
+        "run": "r-1",
+        "index": 1,
+        "placement": "can_bus_simulator",
+        "network": "CAN1",
+        "participant": "Gateway",
+        "direction": "rx",
+        "requested_start_ms": 250,
+        "requested_end_ms": None,
+        "effective_start_ms": None,
+        "effective_end_ms": None,
+        "end_reason": "aborted",
+        "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+        "matched_controllers": 0,
+    }
+    fault_omitted_end = {
+        "event": "fault",
+        "seq": 4,
+        "t_ms": 22,
+        "run": "r-1",
+        "index": 2,
+        "placement": "can_bus_simulator",
+        "network": "CAN1",
+        "participant": "Brake",
+        "direction": "tx",
+        "requested_start_ms": 300,
+        "effective_start_ms": 300,
+        "effective_end_ms": 500,
+        "end_reason": "run_ended",
+        "drop_counts": {"tx_canceled": 2, "rx_suppressed": 0},
+        "matched_controllers": 1,
+    }
+
+    for ev in (fault_populated, fault_nullable, fault_omitted_end):
+        out = s.feed_event(ev, len(json.dumps(ev).encode("utf-8")))
+        assert kinds(out) == ["event"]
+        assert out[0]["event"] == ev
+        WS_SERVER_MESSAGE_ADAPTER.validate_python(out[0])
+
+    assert kinds(feed_line(s, line("result", 5, result={"result": "passed", "ok": True}))) == ["event"]
+    summary = s.summary()
+    SessionSummary.model_validate(summary)
+    assert summary["problems"] == []
+    assert summary["phase"] == "running"
+    assert summary["last_seq"] == 5
+    assert summary["result"] == {"result": "passed", "ok": True}
+

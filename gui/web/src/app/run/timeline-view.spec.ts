@@ -646,4 +646,48 @@ describe('TimelineView', () => {
     expect(shell.open).toBe(false);
     expect(shell.classList.contains('expanded')).toBe(false);
   });
+
+  it('navigates to /can?timeline=<url>&at=<ms> on timeline opencan event and closes expanded dialog', async () => {
+    const el = timelineEl()!;
+    const navSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    emitLoad(makeLoadDetail({ canFrameCount: 4 }));
+    await fixture.whenStable();
+
+    const expandBtn = root().querySelector<HTMLButtonElement>('[data-testid="timeline-expand"]')!;
+    const shell = root().querySelector<HTMLDialogElement>('[data-testid="timeline-shell"]')!;
+    expandBtn.click();
+    fixture.detectChanges();
+    expect(shell.open).toBe(true);
+
+    el.dispatchEvent(
+      new CustomEvent('opencan', {
+        detail: {
+          atMs: 125,
+          fault: {
+            index: 0,
+            placement: 'can_bus_simulator',
+            network: 'CAN1',
+            participant: 'Brake',
+            controller: null,
+            direction: 'rx',
+            requestedStartMs: 100,
+            requestedEndMs: 200,
+            effectiveStartMs: 125,
+            effectiveEndMs: 200,
+            endReason: 'requested_end',
+            dropCounts: { txCanceled: 0, rxSuppressed: 3 },
+            matchedControllers: 1,
+            applied: true,
+          },
+        },
+        bubbles: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    expect(shell.open).toBe(false);
+    expect(navSpy).toHaveBeenCalledWith(['/can'], {
+      queryParams: { timeline: 'api/timeline/1', at: 125 },
+    });
+  });
 });

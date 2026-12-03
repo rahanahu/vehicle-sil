@@ -7,6 +7,8 @@ export type {
   VehicleSilTimelineEventMap,
   VehicleSilTimelineFailedCompared,
   VehicleSilTimelineFailedCondition,
+  VehicleSilTimelineFault,
+  VehicleSilTimelineFaultDropCounts,
   VehicleSilTimelineFocusOptions,
   VehicleSilTimelineLoadDetail,
   VehicleSilTimelineLoadFailure,
@@ -14,10 +16,13 @@ export type {
   VehicleSilTimelineLoadFailureWrite,
   VehicleSilTimelineLoadVariable,
   VehicleSilTimelineMessages,
+  VehicleSilTimelineOpenCanDetail,
   VehicleSilTimelinePart,
   VehicleSilTimelineProperties,
   VehicleSilTimelineWatchCondition,
 } from '../vehicle-sil-timeline.d.ts';
+
+import type { VehicleSilTimelineFault } from '../vehicle-sil-timeline.d.ts';
 
 export const FORMAT = 2;
 
@@ -29,6 +34,9 @@ export const KNOWN = {
   op: ['eq', 'ne', 'ge', 'le', 'gt', 'lt', 'near'],
   lineKind: ['set', 'ramp', 'wave', 'dither'],
   type: ['real', 'integer', 'bool', 'enum'],
+  faultPlacement: ['can_bus_simulator', 'ecu_gate'],
+  faultDirection: ['tx', 'rx', 'both'],
+  faultEndReason: ['scheduled_end', 'cleared', 'run_ended', 'aborted'],
   /** The encoding that goes with each source of a series. */
   encoding: { written: 'all', sampled: 'changes' } as Record<string, string>,
 };
@@ -39,6 +47,7 @@ export const COMPACT_NUMBER_HEIGHT = 44;
 export const BAND_HEIGHT = 24;
 export const STRIP_HEIGHT = 16;
 export const STEP_ROW = 22;
+export const FAULT_ROW = 20;
 
 export function isObject<T extends object>(
   v: T | null | undefined,
@@ -286,6 +295,28 @@ export interface RawCanFrame {
   fd?: boolean;
 }
 
+export interface RawFaultDropCounts {
+  tx_canceled?: number;
+  rx_suppressed?: number;
+}
+
+export interface RawFault {
+  index?: number;
+  placement?: string;
+  network?: string;
+  participant?: string;
+  controller?: string | null;
+  direction?: string;
+  requested_start_ms?: number;
+  requested_end_ms?: number | null;
+  effective_start_ms?: number | null;
+  effective_end_ms?: number | null;
+  end_reason?: string;
+  drop_counts?: RawFaultDropCounts | null;
+  matched_controllers?: number;
+  [key: string]: unknown;
+}
+
 export interface RawScenario {
   name?: string | null;
   file?: string | null;
@@ -312,6 +343,7 @@ export interface RawTimeline {
   limits?: RawLimits;
   events?: RawEcuEvent[];
   can_frames?: RawCanFrame[];
+  faults?: RawFault[];
   [key: string]: unknown;
 }
 
@@ -532,6 +564,7 @@ export interface TimelineModel {
   eventsDropped: RawEventsDropped[];
   canFrames: CanFrameModel[];
   canDropped: RawCanDropped[];
+  faults: VehicleSilTimelineFault[];
   late: boolean;
   domain: TimelineView;
 }
@@ -573,6 +606,21 @@ export interface HoldSegment {
 export interface DecimatedSegment extends HoldSegment {
   min: ScalarValue;
   max: ScalarValue;
+}
+
+export interface FaultBandGeometry {
+  x: number;
+  width: number;
+  zeroWidth: boolean;
+}
+
+export interface FaultLayoutItem {
+  fault: VehicleSilTimelineFault;
+  x: number;
+  width: number;
+  x0: number;
+  x1: number;
+  zeroWidth: boolean;
 }
 
 export interface ValueAtResult {

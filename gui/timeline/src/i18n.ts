@@ -71,3 +71,27 @@ export function statusWord(status: unknown, tr: Translator = t): string {
   const key = `status.${String(status)}`;
   return Object.prototype.hasOwnProperty.call(MESSAGES.en, key) ? tr(key) : String(status);
 }
+
+/** Localized label for a fault placement (`can_bus_simulator`, `ecu_gate`, or raw fallback). */
+export function faultPlacementWord(placement: string, tr: Translator = t): string {
+  if (placement === 'can_bus_simulator') return tr('faults.placementSim');
+  if (placement === 'ecu_gate') return tr('faults.placementGate');
+  return placement;
+}
+
+/** Localized label for a fault direction (`tx`, `rx`, `both`, or raw fallback). */
+export function faultDirectionWord(direction: string, tr: Translator = t): string {
+  if (direction === 'tx') return tr('faults.dirTx');
+  if (direction === 'rx') return tr('faults.dirRx');
+  if (direction === 'both') return tr('faults.dirBoth');
+  return direction;
+}
+
+/** Localized label for a fault end reason (`scheduled_end`, `cleared`, `run_ended`, `aborted`, or raw fallback). */
+export function faultEndReasonWord(reason: string, tr: Translator = t): string {
+  if (reason === 'scheduled_end') return tr('faults.reasonScheduled');
+  if (reason === 'cleared') return tr('faults.reasonCleared');
+  if (reason === 'run_ended') return tr('faults.reasonRunEnded');
+  if (reason === 'aborted') return tr('faults.reasonAborted');
+  return reason;
+}

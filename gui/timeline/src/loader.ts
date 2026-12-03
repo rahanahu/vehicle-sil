@@ -118,6 +118,7 @@ export function load(
       showAll: false,
     };
     c.state.selectedCanIndex = null;
+    c.state.selectedFaultIndex = null;
     const o = c.options;
     c.state.view = initialView(model);
     c.state.cursor = isNum(o.cursor) ? o.cursor : null;

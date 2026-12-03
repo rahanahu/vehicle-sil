@@ -172,7 +172,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | `on`、`off` | bool の変数で、true と false に出す文字です（`on="LOST" off="ok"` なら `LOST` か `ok` と出ます）。指定しないと `on` と `off` と出ます。 |
 | `no-unit` | 単位を出しません（`1200 rpm` でなく `1200`）。 |
 
-部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
+部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。
 
 `<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。選ばないと、GUI サーバーが実時間で始めます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で最速です。もっと速く始めるには、自分のスクリプトから `pageIntent.update({ speed: 'max' })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。`<vsil-time-controls>` は、「Start」の前は次の実行の速さ（ページの選択、なければサーバーの既定）を表示して変えられます。始まった後は、その実行の速さを変えます。
 
@@ -185,7 +185,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | 名前 | この実行にない名前は、ページのエラーにはなりません。部品が「this variable is not in the current run: check the names (ECU and variable)」と表示します。 |
 | 接続は 1 本 | 部品はページの接続を共有します。自分のスクリプトも同じ接続を使います。テンプレートの `main.js` の `connect()` が同じ接続を返します。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品（たとえばスライダー）の所と、自分のスクリプトが受ける `ActionError` に出ます。 |
 | ボタンが使えない理由 | 今は仕事をできない部品（実行がないときの「Stop」）は `aria-disabled="true"` になり、理由のコードが `data-reason` に入ります。文はスクリーンリーダーが読み、空の説明や自明な `QUIET` 理由（`not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`）は `hidden` が付いてレイアウトを乱しません。`.vsil-why` や `.vsil-note` に CSS を当てるときは `:not([hidden])` を使ってください（[gui.md](../gui.md#部品のスタイリングと書き込みイベントの購読) の「部品のスタイリングと書き込みイベントの購読」）。 |
-| 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
+| 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>`・`<vsil-bus-gates>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
 
 ## 手順 4: 配信して確認する
 

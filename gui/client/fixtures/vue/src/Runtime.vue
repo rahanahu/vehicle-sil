@@ -108,6 +108,14 @@ function onCursor(e: CustomEvent<{ cursor: number | null }>) {
     <vsil-run-controls id="rc" :client="rcClient" :intent="rcIntent" />
     <button id="clear-client" type="button" @click="clearClient">Clear client</button>
     <vsil-time-controls id="tc" :client="front" :stepMs="25" speeds="1 5 max" />
+    <vsil-bus-gates
+      id="bg"
+      :client="front"
+      peer="E"
+      network="CAN1"
+      @vsil-write-queued="(e) => onQueued('bg', e)"
+      @vsil-write-result="(e) => onResult('bg', e)"
+    />
     <vehicle-sil-timeline
       id="tl"
       style="display: block; width: 700px"

@@ -106,6 +106,14 @@ tc.client = front;
 tc.stepMs = 25;
 tc.speeds = '1 5 max';
 
+const bg = document.createElement('vsil-bus-gates');
+bg.id = 'bg';
+bg.client = front;
+bg.peer = 'E';
+bg.network = 'CAN1';
+bg.addEventListener('vsil-write-queued', (e) => recordQueued(smoke, 'bg', e.detail));
+bg.addEventListener('vsil-write-result', (e) => recordResult(smoke, 'bg', e.detail));
+
 const tl = document.createElement('vehicle-sil-timeline');
 tl.id = 'tl';
 tl.style.display = 'block';
@@ -133,6 +141,7 @@ app.append(
   rc,
   clearClient,
   tc,
+  bg,
   tl,
 );
 smoke.ready = true;

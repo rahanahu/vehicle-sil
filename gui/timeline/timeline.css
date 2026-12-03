@@ -80,6 +80,8 @@
 :host([hide~='steps']) :is(.lane.steps, #step-details),
 :host([hide~='events']) :is(.lane.ecu-events, #ecu-events),
 :host([hide~='can']) #can-frames,
+:host([hide~='faults'])
+  :is(.lane.faults, .fault-band, #faults-drawer, #summary-faults, #fault-tooltip),
 :host([hide~='readout']) :is(.readout, .hover-readout),
 :host([hide~='legend']) .legend .key {
   display: none !important;
@@ -1451,4 +1453,224 @@ tr.can-frame-row:focus-visible {
   align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+
+/* selective communication fault overlay bands, stacked strip, floating readout, and drawer */
+.fault-band {
+  pointer-events: none !important;
+  stroke-width: 1;
+}
+.fault-band.fault-p-sim {
+  fill: color-mix(in oklab, var(--_bad) 13%, transparent);
+  stroke: color-mix(in oklab, var(--_bad) 50%, transparent);
+}
+.fault-band.fault-p-sim.fault-d-rx {
+  fill: color-mix(in oklab, var(--_base) 14%, transparent);
+  stroke: color-mix(in oklab, var(--_base) 55%, transparent);
+  stroke-dasharray: 2 2;
+}
+.fault-band.fault-p-sim.fault-d-tx {
+  stroke-dasharray: 5 3;
+}
+.fault-band.fault-p-gate {
+  fill: color-mix(in oklab, var(--_warn) 15%, transparent);
+  stroke: color-mix(in oklab, var(--_warn) 55%, transparent);
+  stroke-dasharray: 6 3;
+}
+.fault-band.fault-p-gate.fault-d-rx {
+  fill: color-mix(in oklab, var(--_seen) 14%, transparent);
+  stroke: color-mix(in oklab, var(--_seen) 55%, transparent);
+  stroke-dasharray: 2 2;
+}
+.fault-band.fault-p-other {
+  fill: var(--_neutral-fill);
+  stroke: var(--_neutral);
+  stroke-dasharray: 4 2;
+}
+.fault-band.fault-zero-width {
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+
+.lane.faults {
+  border-bottom: 1px solid var(--_border);
+  background: var(--_panel);
+}
+.lane.faults .lane-head > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.lane.faults .readout {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fault-bar {
+  cursor: pointer;
+}
+.fault-bar:focus-visible {
+  outline: 2px solid var(--_sent);
+  outline-offset: 1px;
+}
+.fault-bar .fault-bar-rect {
+  stroke-width: 1.25;
+}
+.fault-bar.fault-p-sim .fault-bar-rect {
+  fill: color-mix(in oklab, var(--_bad) 22%, var(--_panel));
+  stroke: var(--_bad);
+}
+.fault-bar.fault-p-sim.fault-d-rx .fault-bar-rect {
+  fill: color-mix(in oklab, var(--_base) 22%, var(--_panel));
+  stroke: var(--_base);
+  stroke-dasharray: 2 2;
+}
+.fault-bar.fault-p-sim.fault-d-tx .fault-bar-rect {
+  stroke-dasharray: 5 2;
+}
+.fault-bar.fault-p-gate .fault-bar-rect {
+  fill: color-mix(in oklab, var(--_warn) 24%, var(--_panel));
+  stroke: var(--_warn);
+  stroke-dasharray: 4 2;
+}
+.fault-bar.fault-p-gate.fault-d-rx .fault-bar-rect {
+  fill: color-mix(in oklab, var(--_seen) 22%, var(--_panel));
+  stroke: var(--_seen);
+  stroke-dasharray: 2 2;
+}
+.fault-bar.fault-p-other .fault-bar-rect {
+  fill: var(--_neutral-fill);
+  stroke: var(--_neutral);
+}
+.fault-bar:hover .fault-bar-rect,
+.fault-bar:focus-visible .fault-bar-rect,
+.fault-bar.selected .fault-bar-rect {
+  stroke-width: 2.25;
+}
+.fault-bar .fault-zero-tick {
+  stroke: var(--_fg);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+.fault-bar .fault-bar-label {
+  fill: var(--_fg);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.fault-tooltip {
+  position: absolute;
+  left: var(--tip-x, 6px);
+  top: var(--tip-y, 4px);
+  z-index: 10;
+  max-width: min(380px, calc(100% - 12px));
+  padding: 6px 10px;
+  border: 1px solid var(--_border);
+  border-radius: 6px;
+  background: var(--_panel);
+  color: var(--_fg);
+  box-shadow: 0 4px 14px color-mix(in oklab, var(--_fg) 18%, transparent);
+  pointer-events: none;
+  line-height: 1.35;
+}
+.fault-tooltip[hidden] {
+  display: none;
+}
+.fault-tooltip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 3px;
+}
+.fault-tooltip-meta {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+#faults-drawer {
+  margin-top: 10px;
+}
+.faults-panel {
+  margin: 0;
+  border: 1px solid var(--_border);
+  border-radius: 6px;
+  background: var(--_panel);
+  padding: 6px 10px;
+}
+.faults-panel > summary {
+  padding: 2px 0;
+}
+.faults-wrap {
+  max-height: 240px;
+  overflow: auto;
+  border-top: 1px solid var(--_grid);
+  margin-top: 6px;
+}
+.faults-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--_panel);
+  z-index: 1;
+}
+tr.fault-row {
+  cursor: pointer;
+}
+tr.fault-row:hover td {
+  background: var(--_bg);
+}
+tr.fault-row.selected td,
+tr.fault-row.active-at-cursor td {
+  background: var(--_selection);
+}
+.fault-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+.fault-badge.fault-p-sim {
+  color: var(--_bad);
+}
+.fault-badge.fault-p-gate {
+  color: var(--_warn);
+}
+.fault-badge.fault-p-other {
+  color: var(--_neutral);
+}
+.fault-badge.fault-d-rx {
+  color: var(--_base);
+  border-style: dashed;
+}
+.fault-badge.fault-d-tx {
+  color: var(--_bad);
+  border-style: dotted;
+}
+.fault-badge.fault-d-both {
+  color: var(--_warn);
+}
+.fault-badge.fault-d-other {
+  color: var(--_neutral);
+}
+.fault-effective.unapplied {
+  color: var(--_muted);
+  font-style: italic;
+}
+button.fault-open-can {
+  padding: 2px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+@media (forced-colors: active) {
+  .fault-bar:focus-visible {
+    outline: 2px solid Highlight;
+  }
+  .fault-bar .fault-bar-rect,
+  .fault-band {
+    stroke: CanvasText;
+  }
 }

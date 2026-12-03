@@ -15,6 +15,7 @@ import type {
   WriteQueuedInfo,
   WriteSuccess,
 } from './contracts';
+import { VsilBusGatesElement } from './bus-parts';
 import { VsilConnectElement, VsilOutsideElement } from './outside-parts';
 import { VsilRunControlsElement, VsilStatusElement, VsilTimeControlsElement } from './run-parts';
 import {
@@ -47,6 +48,7 @@ export type {
   WriteSuccess,
 };
 export {
+  VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilConnectElement,
   VsilNumberElement,
@@ -83,6 +85,7 @@ declare global {
     'vsil-timeline': VsilTimelineElement;
     'vsil-connect': VsilConnectElement;
     'vsil-outside': VsilOutsideElement;
+    'vsil-bus-gates': VsilBusGatesElement;
   }
 }
 
@@ -103,6 +106,7 @@ const PARTS: [string, CustomElementConstructor][] = [
   ['vsil-timeline', VsilTimelineElement],
   ['vsil-connect', VsilConnectElement],
   ['vsil-outside', VsilOutsideElement],
+  ['vsil-bus-gates', VsilBusGatesElement],
 ];
 
 // A name that is defined already (another copy of this module) is left alone.

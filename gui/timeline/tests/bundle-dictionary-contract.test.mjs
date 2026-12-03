@@ -260,6 +260,7 @@ test('the types (vehicle-sil-timeline.d.ts) name every option of the element, an
   assert.match(types, /^ {2}pan\(fraction: number\): void;/m);
   assert.match(types, /^ {2}pinCursor\(atMs: number\): boolean;/m);
   assert.match(types, /^ {2}variablehide: CustomEvent<\{ variable: string \}>;/m);
+  assert.match(types, /^ {2}opencan: CustomEvent<VehicleSilTimelineOpenCanDetail>;/m);
   // HTML attributes and JS properties declare boolean-attr compact and lang.
   const attrsBlock = types.slice(
     types.indexOf('export interface VehicleSilTimelineAttributes'),

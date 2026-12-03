@@ -91,6 +91,7 @@ const ELEMENTS_EXAMPLE = `
 import '@vehicle-sil/gui-client/elements';
 import { pageIntent, setReasonText } from '@vehicle-sil/gui-client/elements';
 import type {
+  VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilElementContracts,
   VsilNumberElement,
@@ -131,25 +132,30 @@ const write = document.createElement('vsil-write');
 write.variable = 'Engine.e.connected';
 write.value = false;
 write.periodMs = 100;
+const busGates: VsilBusGatesElement = document.createElement('vsil-bus-gates');
+busGates.peer = 'Engine';
+busGates.network = 'CAN1';
+busGates.periodMs = 50;
 const _contractChecks: (keyof VsilElementContracts)[] = [
+  'vsil-bus-gates',
   'vsil-case-select',
   'vsil-number',
   'vsil-select',
   'vsil-switch',
   'vsil-variant-select',
 ];
-void [_contractChecks, caseSelect, variantSelect, num, sel, sw];
+void [_contractChecks, busGates, caseSelect, variantSelect, num, sel, sw];
 document.body.append(write);
 `;
 
 const EMPTY_MODULE =
   '// Runtime no-op module for type-only framework adapter entry points (./react, ./vue, ./svelte).\nexport {};\n';
 
-const ALL_CONTRACTS_DTS = `// Single source of truth combining all 16 vsil-* parts and <vehicle-sil-timeline>.
+const ALL_CONTRACTS_DTS = `// Single source of truth combining all 17 vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
 import type { VehicleSilTimelineContract } from '../../timeline/vehicle-sil-timeline.js';
 
-/** Combined contract map for all 17 vehicle-sil custom elements. */
+/** Combined contract map for all 18 vehicle-sil custom elements. */
 export type AllElementContracts = VsilElementContracts & VehicleSilTimelineContract;
 
 /** Per-key union of HTML attributes and JS properties (avoids intersection collapse on union types). */
@@ -516,7 +522,7 @@ async function check(packageDir, checkDir, tsc) {
   const tProbe = performance.now();
   const probe =
     `const m = await import('${NAME}');` +
-    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText']) " +
+    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) " +
     "if (typeof m[name] !== 'function') throw new Error('not exported: ' + name);" +
     // Without a DOM the element's file defines only its functions that need none.
     `const tl = await import('${NAME}/timeline');` +

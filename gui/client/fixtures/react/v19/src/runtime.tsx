@@ -98,6 +98,14 @@ function App() {
         Clear client
       </button>
       <vsil-time-controls id="tc" client={front} stepMs={25} speeds="1 5 max" />
+      <vsil-bus-gates
+        id="bg"
+        client={front}
+        peer="E"
+        network="CAN1"
+        onvsil-write-queued={(e) => recordQueued(smoke, 'bg', e.detail)}
+        onvsil-write-result={(e) => recordResult(smoke, 'bg', e.detail)}
+      />
       <vehicle-sil-timeline
         id="tl"
         style={{ display: 'block', width: '700px' }}

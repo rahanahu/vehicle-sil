@@ -1,11 +1,13 @@
 import { fmtMs, fmtValue } from './format.ts';
-import { t } from './i18n.ts';
+import { faultDirectionWord, faultEndReasonWord, faultPlacementWord, t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { isNum, isObject, nonEmptyString } from './types.ts';
 import type {
   DecimatedSegment,
   FailureModel,
   FailureWriteModel,
+  FaultBandGeometry,
+  FaultLayoutItem,
   HoldSegment,
   PointState,
   RawStep,
@@ -19,6 +21,7 @@ import type {
   TimelineView,
   ValueAtResult,
   VariableModel,
+  VehicleSilTimelineFault,
   VehicleSilTimelineFocusOptions,
 } from './types.ts';
 
@@ -670,4 +673,152 @@ export function laneKind(v: VariableModel): 'bool' | 'enum' | 'number' {
   if (v.info.type === 'bool') return 'bool';
   if (v.info.type === 'enum') return 'enum';
   return 'number';
+}
+
+export const FAULT_BAND_MIN_WIDTH_PX = 4;
+export const FAULT_BAR_MIN_WIDTH_PX = 8;
+
+/** CSS class token for a fault's placement (`can_bus_simulator` vs `ecu_gate` vs unknown). */
+export function faultPlacementClass(placement: string): string {
+  if (placement === 'can_bus_simulator') return 'fault-p-sim';
+  if (placement === 'ecu_gate') return 'fault-p-gate';
+  return 'fault-p-other';
+}
+
+/** CSS class token for a fault's direction (`rx` vs `tx` vs `both` vs unknown). */
+export function faultDirectionClass(direction: string): string {
+  if (direction === 'rx') return 'fault-d-rx';
+  if (direction === 'tx') return 'fault-d-tx';
+  if (direction === 'both') return 'fault-d-both';
+  return 'fault-d-other';
+}
+
+/** Human-readable target label (`participant` or `participant / controller`). */
+export function faultTargetLabel(
+  fault: Pick<VehicleSilTimelineFault, 'participant' | 'controller'>,
+): string {
+  return fault.controller ? `${fault.participant} / ${fault.controller}` : fault.participant;
+}
+
+/** Formatted virtual-time window for a fault interval (supports open-ended `endMs === null`). */
+export function faultWindowText(
+  startMs: number | null,
+  endMs: number | null,
+  tr: Translator = t,
+): string {
+  if (startMs === null) return tr('faults.unapplied');
+  if (endMs === null) return tr('faults.openEnded', { start: fmtMs(startMs) });
+  return tr('faults.window', { start: fmtMs(startMs), end: fmtMs(endMs) });
+}
+
+/** Formatted effective window text, showing an unapplied label when `effectiveStartMs` or `effectiveEndMs` is null. */
+export function faultEffectiveText(fault: VehicleSilTimelineFault, tr: Translator = t): string {
+  if (!fault.applied || fault.effectiveStartMs === null || fault.effectiveEndMs === null) {
+    return fault.matchedControllers === 0 ? tr('faults.unappliedNoMatch') : tr('faults.unapplied');
+  }
+  return tr('faults.window', {
+    start: fmtMs(fault.effectiveStartMs),
+    end: fmtMs(fault.effectiveEndMs),
+  });
+}
+
+/** Formatted single-line hover/focus readout for an applied or unapplied fault. */
+export function faultReadoutText(fault: VehicleSilTimelineFault, tr: Translator = t): string {
+  return tr('faults.readout', {
+    placement: faultPlacementWord(fault.placement, tr),
+    network: fault.network,
+    target: faultTargetLabel(fault),
+    direction: faultDirectionWord(fault.direction, tr),
+    window: faultEffectiveText(fault, tr),
+    drops: tr('faults.drops', {
+      tx: fault.dropCounts.txCanceled,
+      rx: fault.dropCounts.rxSuppressed,
+    }),
+    reason: faultEndReasonWord(fault.endReason, tr),
+  });
+}
+
+/** Accessible `aria-label` for a clickable fault bar in the waveform strip. */
+export function faultAriaLabel(fault: VehicleSilTimelineFault, tr: Translator = t): string {
+  return tr('faults.barAriaLabel', {
+    index: fault.index,
+    placement: faultPlacementWord(fault.placement, tr),
+    network: fault.network,
+    target: faultTargetLabel(fault),
+    direction: faultDirectionWord(fault.direction, tr),
+    window: faultEffectiveText(fault, tr),
+    drops: tr('faults.drops', {
+      tx: fault.dropCounts.txCanceled,
+      rx: fault.dropCounts.rxSuppressed,
+    }),
+    reason: faultEndReasonWord(fault.endReason, tr),
+  });
+}
+
+/**
+ * Computes clipped horizontal SVG geometry for an applied fault on `scale`.
+ * Returns `null` for unapplied faults (`effectiveStartMs === null || effectiveEndMs === null`)
+ * or faults completely outside `[scale.t0, scale.t1]`, and enforces a visible minimum width
+ * without NaN for zero-width applied intervals (`effectiveStartMs === effectiveEndMs`).
+ */
+export function faultBandGeometry(
+  fault: VehicleSilTimelineFault,
+  scale: Scale,
+  minWidthPx = FAULT_BAND_MIN_WIDTH_PX,
+): FaultBandGeometry | null {
+  if (!fault.applied || fault.effectiveStartMs === null || fault.effectiveEndMs === null) {
+    return null;
+  }
+  const start = fault.effectiveStartMs;
+  const end = fault.effectiveEndMs;
+  if (end < scale.t0 || start > scale.t1) return null;
+  const rawX0 = scale.x(start);
+  const rawX1 = scale.x(end);
+  if (!Number.isFinite(rawX0) || !Number.isFinite(rawX1) || !(scale.width > 0)) return null;
+  const clampedX0 = Math.max(0, Math.min(scale.width, rawX0));
+  const clampedX1 = Math.max(0, Math.min(scale.width, rawX1));
+  const zeroWidth = end === start;
+  const rawWidth = clampedX1 - clampedX0;
+  if (rawWidth >= minWidthPx) {
+    return { x: clampedX0, width: rawWidth, zeroWidth };
+  }
+  const width = Math.min(minWidthPx, scale.width);
+  const center = (clampedX0 + clampedX1) / 2;
+  const x = Math.max(0, Math.min(scale.width - width, center - width / 2));
+  return { x, width, zeroWidth };
+}
+
+/**
+ * Packs visible applied faults into non-overlapping horizontal rows for the compact Faults strip.
+ * Unapplied faults (`!fault.applied`) are never placed on the waveform strip.
+ */
+export function layoutFaultItems(
+  faults: readonly VehicleSilTimelineFault[] | null | undefined,
+  scale: Scale,
+): { items: FaultLayoutItem[]; rows: number[]; count: number } {
+  const candidates: FaultLayoutItem[] = [];
+  for (const fault of faults || []) {
+    const geom = faultBandGeometry(fault, scale, FAULT_BAR_MIN_WIDTH_PX);
+    if (!geom) continue;
+    candidates.push({
+      fault,
+      x: geom.x,
+      width: geom.width,
+      x0: geom.x,
+      x1: geom.x + geom.width,
+      zeroWidth: geom.zeroWidth,
+    });
+  }
+  candidates.sort((a, b) => {
+    const as = a.fault.effectiveStartMs ?? 0;
+    const bs = b.fault.effectiveStartMs ?? 0;
+    if (as !== bs) return as - bs;
+    const ae = a.fault.effectiveEndMs ?? 0;
+    const be = b.fault.effectiveEndMs ?? 0;
+    if (ae !== be) return ae - be;
+    return a.fault.index - b.fault.index;
+  });
+  if (candidates.length === 0) return { items: [], rows: [], count: 0 };
+  const packed = packRows(candidates, 2);
+  return { items: candidates, rows: packed.rows, count: packed.count };
 }

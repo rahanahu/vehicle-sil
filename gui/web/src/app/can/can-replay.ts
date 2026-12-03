@@ -30,11 +30,37 @@ export interface CanReplayDropSummary {
   untimed: number;
 }
 
+/** 選択的通信障害で記録されたドロップ件数の内訳。 */
+export interface CanReplayFaultDropCounts {
+  readonly txCanceled: number;
+  readonly rxSuppressed: number;
+}
+
+/** タイムライン `faults[]` に記録された選択的通信障害 1 件の正規化モデル。 */
+export interface CanReplayFault {
+  readonly index: number;
+  readonly placement: string;
+  readonly network: string;
+  readonly participant: string;
+  readonly controller: string | null;
+  readonly direction: string;
+  readonly requestedStartMs: number;
+  readonly requestedEndMs: number | null;
+  readonly effectiveStartMs: number | null;
+  readonly effectiveEndMs: number | null;
+  readonly endReason: string;
+  readonly dropCounts: CanReplayFaultDropCounts;
+  readonly matchedControllers: number;
+  /** `effectiveStartMs` / `effectiveEndMs` がともに有限値かつ `effectiveEndMs >= effectiveStartMs` のとき true。 */
+  readonly applied: boolean;
+}
+
 /** `/can` のポストラン・リプレイ表示用モデル。 */
 export interface CanReplayModel {
   readonly frames: readonly CanFrame[];
   readonly latest: readonly CanLatestEntry[];
   readonly networks: readonly string[];
+  readonly faults: readonly CanReplayFault[];
   readonly droppedCount: number;
   readonly dropped: CanReplayDropSummary;
   readonly recordingState: CanReplayRecordingState;
@@ -171,6 +197,116 @@ export function findNearestFrameMatch(
     }
   }
   return { primaryIndex, nearestSeqs };
+}
+
+/**
+ * タイムラインの省略可能フィールド `faults[]` を安全に正規化する。
+ * `faults` を持たない従来の format-2 タイムラインでも空配列を返し、読み込みを壊さない。
+ */
+export function parseReplayFaults(raw: unknown): CanReplayFault[] {
+  if (!Array.isArray(raw)) return [];
+  const faults: CanReplayFault[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    if (!hasOwn(item, 'requested_start_ms') || !isFiniteNonNegative(item['requested_start_ms'])) {
+      continue;
+    }
+    const requestedStartMs = item['requested_start_ms'];
+    const rawIndex = hasOwn(item, 'index') ? item['index'] : undefined;
+    const index =
+      typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0
+        ? rawIndex
+        : faults.length;
+    const requestedEndMs =
+      hasOwn(item, 'requested_end_ms') && isFiniteNonNegative(item['requested_end_ms'])
+        ? item['requested_end_ms']
+        : null;
+    const effectiveStartMs =
+      hasOwn(item, 'effective_start_ms') && isFiniteNonNegative(item['effective_start_ms'])
+        ? item['effective_start_ms']
+        : null;
+    const effectiveEndMs =
+      hasOwn(item, 'effective_end_ms') && isFiniteNonNegative(item['effective_end_ms'])
+        ? item['effective_end_ms']
+        : null;
+    const applied =
+      effectiveStartMs !== null && effectiveEndMs !== null && effectiveEndMs >= effectiveStartMs;
+
+    const rawDrop =
+      hasOwn(item, 'drop_counts') && isPlainObject(item['drop_counts'])
+        ? item['drop_counts']
+        : null;
+    const txCanceled =
+      rawDrop && hasOwn(rawDrop, 'tx_canceled') && isFiniteNonNegative(rawDrop['tx_canceled'])
+        ? Math.trunc(rawDrop['tx_canceled'])
+        : 0;
+    const rxSuppressed =
+      rawDrop && hasOwn(rawDrop, 'rx_suppressed') && isFiniteNonNegative(rawDrop['rx_suppressed'])
+        ? Math.trunc(rawDrop['rx_suppressed'])
+        : 0;
+    const matchedControllers =
+      hasOwn(item, 'matched_controllers') && isFiniteNonNegative(item['matched_controllers'])
+        ? Math.trunc(item['matched_controllers'])
+        : 0;
+
+    faults.push({
+      index,
+      placement:
+        hasOwn(item, 'placement') && typeof item['placement'] === 'string' ? item['placement'] : '',
+      network:
+        hasOwn(item, 'network') && typeof item['network'] === 'string' ? item['network'] : '',
+      participant:
+        hasOwn(item, 'participant') && typeof item['participant'] === 'string'
+          ? item['participant']
+          : '',
+      controller: hasOwn(item, 'controller') ? nonEmptyString(item['controller']) : null,
+      direction:
+        hasOwn(item, 'direction') && typeof item['direction'] === 'string' ? item['direction'] : '',
+      requestedStartMs,
+      requestedEndMs,
+      effectiveStartMs,
+      effectiveEndMs,
+      endReason:
+        hasOwn(item, 'end_reason') && typeof item['end_reason'] === 'string'
+          ? item['end_reason']
+          : '',
+      dropCounts: { txCanceled, rxSuppressed },
+      matchedControllers,
+      applied,
+    });
+  }
+  return faults;
+}
+
+/**
+ * 指定仮想時刻 `atMs` において有効な通信障害一覧を返す。
+ * 適用済み区間は半開区間 `[effectiveStartMs, effectiveEndMs)`、点障害（`start === end`）は `atMs === start` で有効とみなす。
+ */
+export function activeFaultsAt(
+  faults: readonly CanReplayFault[],
+  atMs: number | null,
+): readonly CanReplayFault[] {
+  if (atMs === null || !Number.isFinite(atMs) || faults.length === 0) return [];
+  return faults.filter((fault) => {
+    if (!fault.applied || fault.effectiveStartMs === null || fault.effectiveEndMs === null) {
+      return false;
+    }
+    if (fault.effectiveStartMs === fault.effectiveEndMs) {
+      return atMs === fault.effectiveStartMs;
+    }
+    return atMs >= fault.effectiveStartMs && atMs < fault.effectiveEndMs;
+  });
+}
+
+/**
+ * 有効な障害の中にタップ位置の非対称性（バス上の観測点にはフレームが出ても対象 ECU に届かない可能性）を
+ * 生じさせる障害（`rx` / `both` / `ecu_gate`）が含まれるかを返す。
+ */
+export function hasTapAsymmetryFault(activeFaults: readonly CanReplayFault[]): boolean {
+  return activeFaults.some(
+    (fault) =>
+      fault.direction === 'rx' || fault.direction === 'both' || fault.placement === 'ecu_gate',
+  );
 }
 
 function extractFailureAtMs(steps: readonly unknown[]): number | null {
@@ -434,6 +570,7 @@ export function parseCanReplayTimeline(
   const steps =
     hasOwn(doc, 'steps') && Array.isArray(doc['steps']) ? (doc['steps'] as unknown[]) : [];
   const failureAtMs = extractFailureAtMs(steps);
+  const faults = parseReplayFaults(hasOwn(doc, 'faults') ? doc['faults'] : undefined);
   const sourceUrl = options.sourceUrl ?? null;
 
   return {
@@ -442,6 +579,7 @@ export function parseCanReplayTimeline(
       frames,
       latest: aggregateCanLatest(frames),
       networks: [...networkSet].sort(),
+      faults,
       droppedCount,
       dropped: {
         total: droppedCount,

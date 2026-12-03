@@ -1,16 +1,20 @@
 import {
+  BusGateNetwork,
   VariableInfo,
   VariablePeer,
   VariableRef,
   VariableValue,
   WriteValue,
+  discoverPeerBusGates,
   hasRange,
 } from '@vehicle-sil/gui-client';
 import {
   CONNECTED_VARIABLE,
   DashboardEntry,
   DashboardSpec,
+  busGateSearchText,
   isPanel,
+  isPerBusGateVariable,
   isWidget,
 } from '../widgets/dashboard-spec';
 
@@ -45,6 +49,7 @@ export interface DenseEcuGroup {
   readonly peer: string;
   readonly connected: boolean;
   readonly connection: VariableRef | null;
+  readonly busGates: readonly BusGateNetwork[];
   readonly items: readonly DenseVariableItem[];
 }
 
@@ -158,6 +163,7 @@ export function collectEcuNames(
   }
   for (const section of spec.sections) {
     if (section.connection) add(section.connection.peer);
+    for (const gate of section.busGates ?? []) add(gate.peer);
     for (const item of section.items) {
       if (isWidget(item)) add(item.peer);
       else if (isPanel(item)) {
@@ -190,25 +196,35 @@ export function filterDashboardByPeer(spec: DashboardSpec, peer: string | null):
     ...spec,
     sections: spec.sections
       .map((section) => {
-        const { connection, ...rest } = section;
+        const { connection, busGates, ...rest } = section;
         const keptConnection = connection?.peer === peer ? { connection } : {};
+        const matchedGates = busGates?.filter((gate) => gate.peer === peer);
+        const keptBusGates =
+          matchedGates && matchedGates.length > 0 ? { busGates: matchedGates } : {};
         const items = section.items.filter((entry) =>
           matchesEntry(entry, section.title, connection?.peer),
         );
-        return { ...rest, ...keptConnection, items };
+        return { ...rest, ...keptConnection, ...keptBusGates, items };
       })
-      .filter((section) => section.items.length > 0 || section.connection),
+      .filter(
+        (section) =>
+          section.items.length > 0 ||
+          section.connection ||
+          (section.busGates && section.busGates.length > 0),
+      ),
   };
 }
 
-/** Builds per-ECU dense variable groups from peers (splitting out `ecu.connected` for header toggle). */
+/** Builds per-ECU dense variable groups from peers (splitting out `ecu.connected` and per-bus gate controls). */
 export function buildDenseGroups(peers: readonly VariablePeer[]): readonly DenseEcuGroup[] {
+  const peerGatesByName = new Map(discoverPeerBusGates(peers).map((g) => [g.peer, g.networks]));
   const groups: DenseEcuGroup[] = [];
   for (const peer of peers) {
     const connectionVar = peer.variables.find(isBusConnectionVariable);
+    const busGates = peerGatesByName.get(peer.name) ?? [];
     const items: DenseVariableItem[] = [];
     for (const info of peer.variables) {
-      if (info === connectionVar) continue;
+      if (info === connectionVar || isPerBusGateVariable(info)) continue;
       items.push({
         key: variableKey(peer.name, info.name),
         peer: peer.name,
@@ -218,11 +234,12 @@ export function buildDenseGroups(peers: readonly VariablePeer[]): readonly Dense
         hasRange: hasRange(info),
       });
     }
-    if (items.length > 0 || connectionVar) {
+    if (items.length > 0 || connectionVar || busGates.length > 0) {
       groups.push({
         peer: peer.name,
         connected: peer.connected,
         connection: connectionVar ? { peer: peer.name, name: connectionVar.name } : null,
+        busGates,
         items,
       });
     }
@@ -264,6 +281,13 @@ function matchesConnectionQuery(group: DenseEcuGroup, words: readonly string[]):
   if (!group.connection) return false;
   if (words.length === 0) return true;
   const haystack = `${group.peer} ${group.connection.name}`.toLowerCase();
+  return words.every((word) => haystack.includes(word));
+}
+
+/** Checks whether a per-bus gate matches the whitespace-separated search query. */
+function matchesBusGateQuery(gate: BusGateNetwork, words: readonly string[]): boolean {
+  if (words.length === 0) return true;
+  const haystack = busGateSearchText(gate).toLowerCase();
   return words.every((word) => haystack.includes(word));
 }
 
@@ -310,12 +334,19 @@ export function filterDenseGroups(
       matchesWorkbenchFilter(item, options.filter, options.pins, options.changed),
     );
     shown += items.length;
+    const matchedBusGates = group.busGates.filter((gate) => matchesBusGateQuery(gate, words));
     const keepConnectionOnly =
       group.connection !== null &&
       (options.filter === 'all' || options.filter === 'input') &&
       matchesConnectionQuery(group, words);
-    if (items.length > 0 || keepConnectionOnly) {
-      filteredGroups.push({ ...group, items });
+    const keepBusGatesOnly =
+      matchedBusGates.length > 0 && (options.filter === 'all' || options.filter === 'input');
+    if (items.length > 0 || keepConnectionOnly || keepBusGatesOnly) {
+      filteredGroups.push({
+        ...group,
+        busGates: words.length > 0 ? matchedBusGates : group.busGates,
+        items,
+      });
     }
   }
 

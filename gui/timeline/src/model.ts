@@ -9,7 +9,7 @@ import { compareText, fmtValue, stepFile } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
 import { sameStartGroups } from './layout.ts';
-import { gapOf, participantOf, readSeries } from './reader.ts';
+import { gapOf, participantOf, readFaults, readSeries } from './reader.ts';
 import { KNOWN, compareTarget, isNum, isObject, knows, nonEmptyString } from './types.ts';
 import type {
   CanFrameModel,
@@ -362,6 +362,14 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
               (isNum(d.untimed_dropped) && d.untimed_dropped > 0)),
         )
       : [];
+  const faults = readFaults(tl.faults);
+  let hasAppliedFault = false;
+  for (const fault of faults) {
+    if (fault.applied && fault.effectiveEndMs !== null) {
+      hasAppliedFault = true;
+      end = Math.max(end, fault.effectiveEndMs);
+    }
+  }
   const finalMargin = Math.max(timeStep ?? 0, end * 0.04, end > 0 ? 0 : 10);
   const finalDomain: TimelineView = [0, end + finalMargin];
   return {
@@ -388,8 +396,9 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     eventsDropped,
     canFrames,
     canDropped,
+    faults,
     late: findings.some((f) => f.code === 'control-link-late-values'),
-    domain: events.length > 0 || canFrames.length > 0 ? finalDomain : domain,
+    domain: events.length > 0 || canFrames.length > 0 || hasAppliedFault ? finalDomain : domain,
   };
 }
 
@@ -522,6 +531,10 @@ export function modelMetadata(
       relatedToFailure: v.failing || related.has(v.name),
       changedNearFailure:
         f && isNum(f.at) ? variableChangedNear(v, f.at, nearWindow, model.recordedTo) : false,
+    })),
+    faults: model.faults.map((fault) => ({
+      ...fault,
+      dropCounts: { ...fault.dropCounts },
     })),
   };
 }

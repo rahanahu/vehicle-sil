@@ -1,12 +1,16 @@
 import {
+  busGateWritesForMode,
   caseOptionsFor,
+  computeBusGateState,
   connect,
   createVariableEditor,
   createWaveforms,
+  parseBusGateVariable,
   parseServerUrl,
   until,
 } from '@vehicle-sil/gui-client';
 import type {
+  BusGateState,
   CaseOption,
   DashboardPanelProps,
   DashboardResponse,
@@ -18,6 +22,7 @@ import type {
 import '@vehicle-sil/gui-client/elements';
 import { pageIntent } from '@vehicle-sil/gui-client/elements';
 import type {
+  VsilBusGatesElement,
   VsilCaseSelectElement,
   VsilElementContracts,
   VsilNumberElement,
@@ -242,6 +247,27 @@ export function checkVanilla(front: Front): void {
   conn.file = 'bench.yaml';
   const outside = document.createElement('vsil-outside');
   outside.client = front;
+  const busGates: VsilBusGatesElement = document.createElement('vsil-bus-gates');
+  busGates.client = front;
+  busGates.peer = 'Engine';
+  busGates.network = 'CAN1';
+  busGates.periodMs = 50;
+  busGates.addEventListener('vsil-write-queued', (e) => {
+    const seq: number = e.detail.seq;
+    void seq;
+  });
+  busGates.addEventListener('vsil-write-result', (e) => {
+    if (e.detail.ok) {
+      const at: number | null = e.detail.appliedAtMs;
+      void at;
+    } else {
+      const code: string = e.detail.error.code;
+      void code;
+    }
+  });
+  const parsedBus = parseBusGateVariable('ecu.bus.CAN.1.rx');
+  const busState: BusGateState = computeBusGateState(true, true, true, false);
+  const busBatch: Record<string, boolean> = busGateWritesForMode('CAN.1', 'rx-cut');
 
   const doc: TimelineDocument = {
     vehicle_sil_timeline: 2,
@@ -278,6 +304,7 @@ export function checkVanilla(front: Front): void {
   });
 
   const _tags: (keyof VsilElementContracts)[] = [
+    'vsil-bus-gates',
     'vsil-case-select',
     'vsil-number',
     'vsil-select',
@@ -304,5 +331,9 @@ export function checkVanilla(front: Front): void {
     tlWrap,
     conn,
     outside,
+    busGates,
+    parsedBus,
+    busState,
+    busBatch,
   ];
 }

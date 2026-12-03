@@ -413,6 +413,7 @@ export type SignalPreset = 'all' | 'related' | 'changed' | 'inputs' | 'outputs';
             (stepselect)="onStep($event)"
             (viewchange)="onViewChange($event)"
             (variablehide)="onVariableHide($event)"
+            (opencan)="onOpenCan($event)"
           />
 
           <p class="readout" data-testid="timeline-readout">
@@ -942,7 +943,19 @@ export class TimelineView {
     if (atMs !== null && Number.isFinite(atMs) && atMs >= 0) {
       queryParams['at'] = atMs;
     }
+    if (this.expanded()) {
+      this.setExpanded(false);
+    }
     void this.router?.navigate(['/can'], { queryParams });
+  }
+
+  protected onOpenCan(event: Event): void {
+    const detail = (event as VehicleSilTimelineEventMap['opencan']).detail;
+    const atMs =
+      detail && typeof detail.atMs === 'number' && Number.isFinite(detail.atMs)
+        ? detail.atMs
+        : null;
+    this.openCanAt(atMs);
   }
 
   protected failureHeading(f: VehicleSilTimelineLoadFailure): string {

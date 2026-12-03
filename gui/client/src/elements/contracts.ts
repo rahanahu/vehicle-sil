@@ -2,6 +2,7 @@
 // Framework adapters (`@vehicle-sil/gui-client/react`, `/vue`, `/svelte`) derive their types from this map and
 // `VehicleSilTimelineContract` without duplicating element tables or pulling framework packages into core types.
 import type { ActionError, Front, Intent, WriteResult } from '../index';
+import type { VsilBusGatesElement } from './bus-parts';
 import type { VsilConnectElement, VsilOutsideElement } from './outside-parts';
 import type {
   VsilRunControlsElement,
@@ -72,13 +73,13 @@ export interface WriteFailure {
 /** Detail of the `vsil-write-result` event: either applied (`ok: true`) or failed (`ok: false`). */
 export type WriteOutcome = WriteSuccess | WriteFailure;
 
-/** Custom DOM events dispatched by `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>`. */
+/** Custom DOM events dispatched by `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>`. */
 export interface VsilWriteEventMap {
   'vsil-write-queued': CustomEvent<WriteQueuedInfo>;
   'vsil-write-result': CustomEvent<WriteOutcome>;
 }
 
-/** Contracts of all 16 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
+/** Contracts of all 17 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
 export interface VsilElementContracts {
   'vsil-status': ElementContract<VsilStatusElement, Record<never, never>, VsilPartProps>;
   'vsil-run-controls': ElementContract<
@@ -260,4 +261,18 @@ export interface VsilElementContracts {
     }
   >;
   'vsil-outside': ElementContract<VsilOutsideElement, Record<never, never>, VsilPartProps>;
+  'vsil-bus-gates': ElementContract<
+    VsilBusGatesElement,
+    {
+      peer?: string;
+      network?: string;
+      'period-ms'?: string | number;
+    },
+    VsilPartProps & {
+      peer?: string | null;
+      network?: string | null;
+      periodMs?: number | string | null;
+    },
+    VsilWriteEventMap
+  >;
 }

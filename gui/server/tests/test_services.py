@@ -1047,3 +1047,153 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
             await configs.cleanup()
 
     asyncio.run(main())
+
+
+def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> None:
+    import aiohttp
+    from aiohttp.test_utils import TestServer
+    from conftest import free_port
+    from vehicle_sil_gui.server import GuiServer, Options
+    from vehicle_sil_gui.source import OperationInfo, PeerInfo, TargetInfo
+
+    def gate(name: str) -> dict:
+        return {
+            "name": name, "type": "bool", "role": "input", "writable": True, "builtin": True,
+            "unit": "", "min": None, "max": None, "step": None, "description": "", "enum": None,
+            "availability": None,
+        }
+
+    class _BatchedGateSource:
+        def __init__(self) -> None:
+            self.recorded_writes: list[list[tuple[str, str, object]]] = []
+            self._sink = None
+
+        def start(self, sink) -> None:
+            self._sink = sink
+            sink.on_peers([
+                PeerInfo("Engine", "1", True, [
+                    gate("ecu.connected"),
+                    gate("ecu.bus.CAN1.connected"),
+                    gate("ecu.bus.CAN1.tx"),
+                    gate("ecu.bus.CAN1.rx"),
+                ]),
+                PeerInfo("Gateway", "1", True, [
+                    gate("ecu.connected"),
+                    gate("ecu.bus.ETH1.connected"),
+                    gate("ecu.bus.ETH1.tx"),
+                    gate("ecu.bus.ETH1.rx"),
+                ]),
+            ], [])
+            sink.on_synced()
+
+        async def write(self, writes, at_ns, late, timeout):
+            self.recorded_writes.append(list(writes))
+            seq = len(self.recorded_writes)
+            counts: dict[str, int] = {}
+            for peer, _, _ in writes:
+                counts[peer] = counts.get(peer, 0) + 1
+            op = OperationInfo(
+                seq=seq,
+                done=True,
+                targets=[
+                    TargetInfo(peer=p, status="applied", applied_at_ns=20_000_000, applied_writes=n)
+                    for p, n in counts.items()
+                ],
+            )
+            self._last_op = op
+            if self._sink is not None:
+                self._sink.on_operations([op])
+            return seq
+
+        async def wait_queued(self, seq, timeout):
+            return self._last_op
+
+        async def close(self) -> None:
+            return
+
+    root = _simple_root(tmp_path)
+
+    async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
+                         text: bytes | None = None) -> tuple[int, dict]:
+        return 0, default_check_result("simple.yaml")
+
+    async def main() -> None:
+        port = free_port()
+        stub_src = _BatchedGateSource()
+        server = GuiServer(Options(
+            root=root,
+            launcher=FakeLauncher(),
+            port=port,
+            token="tok",
+            runtime=FakeRuntime(),
+            check_runner=fake_check,
+            variables=True,
+            source=lambda _addr, _tok: stub_src,
+        ))
+        ts = TestServer(server.app(), host="127.0.0.1", port=port)
+        headers = {
+            "Authorization": "Bearer tok",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with ts, aiohttp.ClientSession() as http:
+                async with http.post(ts.make_url("/api/run"), headers=headers, json={"file": "simple.yaml"}) as r:
+                    assert r.status == 200
+                    started = await r.json()
+                run = server.runs.current
+                assert run is not None
+                run.variables.connect(stub_src)
+
+                payload = {
+                    "instance": started["instance"],
+                    "run_id": started["run_id"],
+                    "writes": {
+                        "Engine": {
+                            "ecu.bus.CAN1.connected": False,
+                            "ecu.bus.CAN1.tx": False,
+                            "ecu.bus.CAN1.rx": True,
+                        },
+                        "Gateway": {
+                            "ecu.bus.ETH1.tx": False,
+                        },
+                    },
+                }
+                async with http.post(ts.make_url("/api/write"), headers=headers, json=payload) as r:
+                    assert r.status == 200
+                    body = await r.json()
+                    assert body == {"run_id": started["run_id"], "operation": 1}
+
+                assert stub_src.recorded_writes == [[
+                    ("Engine", "ecu.bus.CAN1.connected", False),
+                    ("Engine", "ecu.bus.CAN1.tx", False),
+                    ("Engine", "ecu.bus.CAN1.rx", True),
+                    ("Gateway", "ecu.bus.ETH1.tx", False),
+                ]]
+
+                # Non-bool write in a batch is rejected cleanly with 400 invalid-field before hitting the source.
+                bad_payload = {
+                    "instance": started["instance"],
+                    "run_id": started["run_id"],
+                    "writes": {"Engine": {"ecu.bus.CAN1.connected": False, "ecu.bus.CAN1.rx": "yes"}},
+                }
+                async with http.post(ts.make_url("/api/write"), headers=headers, json=bad_payload) as r:
+                    assert r.status == 400
+                    err = await r.json()
+                    assert err["error"]["code"] == "invalid-field"
+                assert len(stub_src.recorded_writes) == 1
+
+                # Applied bus gate writes are exported cleanly in GET /api/recording YAML.
+                async with http.get(ts.make_url("/api/recording"), headers={"Authorization": "Bearer tok"}) as r:
+                    assert r.status == 200
+                    rec = (await r.json())["recording"]
+                    assert rec["writes"] == 4
+                    assert "Engine.ecu.bus.CAN1.connected: false" in rec["yaml"]
+                    assert "Engine.ecu.bus.CAN1.tx: false" in rec["yaml"]
+                    assert "Engine.ecu.bus.CAN1.rx: true" in rec["yaml"]
+                    assert "Gateway.ecu.bus.ETH1.tx: false" in rec["yaml"]
+        finally:
+            await server.shutdown()
+
+    asyncio.run(main())
+

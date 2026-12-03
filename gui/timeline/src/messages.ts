@@ -468,6 +468,57 @@ const en: MessageDictionary = {
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} dropped`,
   'can.droppedUntimed': ({ network, count }) =>
     `${network}: ${count} untimed frame${count === 1 ? '' : 's'} dropped (no virtual timestamp)`,
+
+  // --- selective communication faults
+  'faults.stripLabel': 'Faults',
+  'faults.summaryCount': ({ total, applied, unapplied }) =>
+    Number(unapplied) > 0
+      ? `Communication faults: ${total} (${applied} applied, ${unapplied} unapplied)`
+      : `Communication faults: ${applied} applied`,
+  'faults.drawerCount': ({ total }) => `Communication faults (${total})`,
+  'faults.placementSim': 'CAN bus simulator',
+  'faults.placementGate': 'ECU gate',
+  'faults.dirTx': 'TX',
+  'faults.dirRx': 'RX',
+  'faults.dirBoth': 'TX+RX',
+  'faults.reasonScheduled': 'scheduled end',
+  'faults.reasonCleared': 'cleared',
+  'faults.reasonRunEnded': 'run ended',
+  'faults.reasonAborted': 'aborted',
+  'faults.unapplied': 'Unapplied',
+  'faults.unappliedNoMatch': 'Unapplied (0 matched)',
+  'faults.openEnded': ({ start }) => `${start} to ∞`,
+  'faults.window': ({ start, end }) => `${start} to ${end}`,
+  'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.matched': ({ count }) => `matched ${count}`,
+  'faults.barAriaLabel': ({
+    index,
+    placement,
+    network,
+    target,
+    direction,
+    window,
+    drops,
+    reason,
+  }) =>
+    `Fault #${index}: ${placement}, ${network}, ${target}, ${direction}, ${window}, drops ${drops}, ${reason}. Open CAN.`,
+  'faults.readout': ({ placement, network, target, direction, window, drops, reason }) =>
+    `${placement} · ${network} · ${target} · ${direction} · ${window} · ${drops} · ${reason}`,
+  'faults.openCan': 'Open CAN',
+  'faults.openCanLabel': ({ at, index, target, network }) =>
+    `Open CAN at ${at} for fault #${index} (${target} on ${network})`,
+  'faults.pinRow': ({ at }) => `Pin cursor at ${at}`,
+  'faults.colIndex': '#',
+  'faults.colPlacement': 'Placement',
+  'faults.colNetwork': 'Network',
+  'faults.colTarget': 'Target',
+  'faults.colDirection': 'Direction',
+  'faults.colRequested': 'Requested',
+  'faults.colEffective': 'Effective',
+  'faults.colEndReason': 'End reason',
+  'faults.colDrops': 'Drops',
+  'faults.colMatched': 'Matched',
+  'faults.colAction': 'Action',
 };
 
 const ja: MessageDictionary = {
@@ -916,6 +967,57 @@ const ja: MessageDictionary = {
     `${network}: ${count} 件欠落（${from}〜${to}）`,
   'can.droppedTimelineNoRange': ({ network, count }) => `${network}: ${count} 件欠落`,
   'can.droppedUntimed': ({ network, count }) => `${network}: 仮想時刻なしの ${count} 件を除外`,
+
+  // --- 選択的通信フォールト
+  'faults.stripLabel': 'フォールト',
+  'faults.summaryCount': ({ total, applied, unapplied }) =>
+    Number(unapplied) > 0
+      ? `通信フォールト: ${total} 件（適用 ${applied} 件、未適用 ${unapplied} 件）`
+      : `通信フォールト: ${applied} 件適用`,
+  'faults.drawerCount': ({ total }) => `通信フォールト（${total}）`,
+  'faults.placementSim': 'CAN バスシミュレーター',
+  'faults.placementGate': 'ECU ゲート',
+  'faults.dirTx': 'TX（送信）',
+  'faults.dirRx': 'RX（受信）',
+  'faults.dirBoth': 'TX+RX（双方向）',
+  'faults.reasonScheduled': '予定終了',
+  'faults.reasonCleared': '解除',
+  'faults.reasonRunEnded': '実行終了',
+  'faults.reasonAborted': '中断',
+  'faults.unapplied': '未適用',
+  'faults.unappliedNoMatch': '未適用（一致 0）',
+  'faults.openEnded': ({ start }) => `${start} 〜 ∞`,
+  'faults.window': ({ start, end }) => `${start} 〜 ${end}`,
+  'faults.drops': ({ tx, rx }) => `TX ${tx} / RX ${rx}`,
+  'faults.matched': ({ count }) => `一致 ${count}`,
+  'faults.barAriaLabel': ({
+    index,
+    placement,
+    network,
+    target,
+    direction,
+    window,
+    drops,
+    reason,
+  }) =>
+    `フォールト #${index}: ${placement}、${network}、${target}、${direction}、${window}、ドロップ ${drops}、${reason}。CAN を開く。`,
+  'faults.readout': ({ placement, network, target, direction, window, drops, reason }) =>
+    `${placement} · ${network} · ${target} · ${direction} · ${window} · ${drops} · ${reason}`,
+  'faults.openCan': 'CAN を開く',
+  'faults.openCanLabel': ({ at, index, target, network }) =>
+    `CAN を開く（${at}、フォールト #${index}: ${network} の ${target}）`,
+  'faults.pinRow': ({ at }) => `${at} にカーソルを固定`,
+  'faults.colIndex': '#',
+  'faults.colPlacement': '適用位置',
+  'faults.colNetwork': 'ネットワーク',
+  'faults.colTarget': '対象',
+  'faults.colDirection': '方向',
+  'faults.colRequested': '要求区間',
+  'faults.colEffective': '実効区間',
+  'faults.colEndReason': '終了理由',
+  'faults.colDrops': 'ドロップ数',
+  'faults.colMatched': '一致数',
+  'faults.colAction': '操作',
 };
 
 export const MESSAGES: Record<BuiltinLanguage, MessageDictionary> = { en, ja };

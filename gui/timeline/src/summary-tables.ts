@@ -350,6 +350,22 @@ export function renderSummary(c: TimelineContext, m: TimelineModel): void {
       ),
     );
   }
+  if (m.faults.length > 0) {
+    const applied = m.faults.filter((fault) => fault.applied).length;
+    const unapplied = m.faults.length - applied;
+    parts.push(
+      h('div', {
+        id: 'summary-faults',
+        class: 'banner warn small',
+        'data-testid': 'faults-summary',
+        text: c.t('faults.summaryCount', {
+          total: m.faults.length,
+          applied,
+          unapplied,
+        }),
+      }),
+    );
+  }
   box.replaceChildren(...parts);
 }
 

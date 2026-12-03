@@ -1225,3 +1225,55 @@ def test_can_long_recording_contracts() -> None:
     assert q.items[0].j1939 is not None and q.items[0].j1939.pgn == 0xF004
     assert q.scan_limited is True and q.requested_evicted is True
 
+
+def test_fault_event_v4_passthrough_and_ws_contract() -> None:
+    populated = {
+        "event": "fault",
+        "seq": 10,
+        "t_ms": 250,
+        "run": "1",
+        "index": 0,
+        "placement": "can_bus_simulator",
+        "network": "CAN_A",
+        "participant": "Engine",
+        "controller": "CAN1",
+        "direction": "both",
+        "requested_start_ms": 100,
+        "requested_end_ms": 200,
+        "effective_start_ms": 100,
+        "effective_end_ms": 200,
+        "end_reason": "scheduled_end",
+        "drop_counts": {"tx_canceled": 4, "rx_suppressed": 7},
+        "matched_controllers": 1,
+    }
+    nullable = {
+        "event": "fault",
+        "seq": 11,
+        "t_ms": 251,
+        "run": "1",
+        "index": 1,
+        "placement": "can_bus_simulator",
+        "network": "CAN_A",
+        "participant": "MissingEcu",
+        "direction": "tx",
+        "requested_start_ms": 150,
+        "requested_end_ms": None,
+        "effective_start_ms": None,
+        "effective_end_ms": None,
+        "end_reason": "run_ended",
+        "drop_counts": {"tx_canceled": 0, "rx_suppressed": 0},
+        "matched_controllers": 0,
+    }
+    omitted_end = {k: v for k, v in nullable.items() if k != "requested_end_ms"}
+    omitted_end["seq"] = 12
+    omitted_end["index"] = 2
+
+    for stream_seq, ev in enumerate((populated, nullable, omitted_end), start=1):
+        assert C.validate_launcher_event(ev) is None, ev
+        ws_msg = {"type": "event", "stream_seq": stream_seq, "run_id": "1", "event": ev}
+        validated = C.WS_SERVER_MESSAGE_ADAPTER.validate_python(ws_msg)
+        dumped = C.WS_SERVER_MESSAGE_ADAPTER.dump_python(validated, mode="json", exclude_unset=True)
+        C.WS_SERVER_MESSAGE_ADAPTER.validate_python(dumped)
+        assert dumped["event"] == ev
+
+

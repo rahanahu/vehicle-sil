@@ -4,6 +4,7 @@ import {
   attachControls,
   downloadJsonImpl,
   focusStepImpl,
+  hideFaultTooltip,
   hideStepTooltip,
   jumpToFailureImpl,
   pinCursorImpl,
@@ -58,6 +59,7 @@ export const PARTS: readonly VehicleSilTimelinePart[] = [
   'steps',
   'events',
   'can',
+  'faults',
   'readout',
   'legend',
   'tables',
@@ -143,6 +145,7 @@ export function skeleton(): HTMLElement[] {
         hidden: true,
       }),
       h('p', { id: 'chart-hint', 'data-text': 'page.hint' }),
+      h('section', { id: 'faults-drawer', hidden: true }),
       h('section', { id: 'ecu-events', hidden: true }),
       h('section', { id: 'can-frames', hidden: true }),
       h('div', { id: 'tables' }),
@@ -265,6 +268,7 @@ export function createTimelineElementClass(
       // A load under way stops, and starts again when the element is put back (a framework may move it).
       const c = this.#c;
       hideStepTooltip(c);
+      hideFaultTooltip(c);
       if (c.abort) {
         stopLoad(c);
         c.changes.add('source');
@@ -365,6 +369,7 @@ export function createTimelineElementClass(
           c.state.cursor = o.cursor;
           c.state.selectedEventIndex = null;
           c.state.selectedCanIndex = null;
+          c.state.selectedFaultIndex = null;
           c.state.pinned = false;
           c.state.pinnedCursor = null;
           updateCursor(c);
@@ -461,6 +466,7 @@ export function createTimelineElementClass(
         c.state.refCursor = null;
         c.state.selectedEventIndex = null;
         c.state.selectedCanIndex = null;
+        c.state.selectedFaultIndex = null;
         updateCursor(c);
         return true;
       });

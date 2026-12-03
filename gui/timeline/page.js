@@ -76,6 +76,52 @@
     return false;
   }
 
+  const API_TIMELINE_PATH_RE = /^\/api\/timeline\/([A-Za-z0-9_.-]+)$/;
+
+  function isSameOriginUrl(parsed, base) {
+    try {
+      const OriginCtor = globalThis.Origin;
+      if (typeof OriginCtor === 'function' && typeof OriginCtor.from === 'function') {
+        const a = OriginCtor.from(parsed);
+        const b = OriginCtor.from(base);
+        return !a.opaque && !b.opaque && a.isSameOrigin(b);
+      }
+    } catch {
+      return false;
+    }
+    return parsed.origin !== 'null' && base.origin !== 'null' && parsed.origin === base.origin;
+  }
+
+  function resolveSafeApiTimelinePath(rawSrc) {
+    if (typeof rawSrc !== 'string') return null;
+    const trimmed = rawSrc.trim();
+    if (trimmed === '' || trimmed.includes('..') || trimmed.includes('\\')) return null;
+    if (typeof location.href === 'string' && location.href !== '') {
+      let base;
+      let parsed;
+      try {
+        base = new URL(location.href);
+        if (base.protocol === 'file:' || base.origin === 'null') return null;
+        parsed = new URL(trimmed, base);
+      } catch {
+        return null;
+      }
+      if (!isSameOriginUrl(parsed, base)) return null;
+      if (parsed.search !== '' || parsed.hash !== '') return null;
+      const match = API_TIMELINE_PATH_RE.exec(parsed.pathname);
+      if (!match) return null;
+      const runId = match[1];
+      if (runId === '.' || runId === '..' || runId.includes('..')) return null;
+      return `api/timeline/${runId}`;
+    }
+    if (location.protocol === 'file:' || location.origin === 'null') return null;
+    const match = API_TIMELINE_PATH_RE.exec(trimmed);
+    if (!match) return null;
+    const runId = match[1];
+    if (runId === '.' || runId === '..' || runId.includes('..')) return null;
+    return `api/timeline/${runId}`;
+  }
+
   function makeNonce() {
     const c = window.crypto;
     if (c && typeof c.randomUUID === 'function') {
@@ -213,6 +259,23 @@
   timeline.addEventListener('error', () => {
     $('load').hidden = false;
     document.title = t('page.title');
+  });
+  timeline.addEventListener('opencan', (e) => {
+    if (timeline.data !== null && timeline.data !== undefined) return;
+    const detail = e && e.detail;
+    const atMs =
+      detail && typeof detail.atMs === 'number' && Number.isFinite(detail.atMs) && detail.atMs >= 0
+        ? detail.atMs
+        : null;
+    if (atMs === null) return;
+    const apiPath = resolveSafeApiTimelinePath(timeline.src || src);
+    if (!apiPath) return;
+    const target = `../can?timeline=${apiPath}&at=${encodeURIComponent(String(atMs))}`;
+    if (typeof location.assign === 'function') {
+      location.assign(target);
+    } else {
+      location.href = target;
+    }
   });
 
   $('open').addEventListener('click', () => $('file').click());
