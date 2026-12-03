@@ -224,6 +224,7 @@ def test_template_archive(tmp: Path) -> None:
     check(bool(readmes), "template/ has a README")
     for name in ["LICENSE", "CMakeLists.txt", "CMakePresets.json", *readmes, ".gitignore", "get_tools.py",
                  "simulation.yaml", "simulation.live.yaml", "simulation.live.dashboard.yaml",
+                 "vehicle-sil.yaml", "schema/project.schema.json",
                  "engine/main.cpp", "dashboard/main.cpp", "scenarios/throttle_step.yaml"]:
         check((top / name).is_file(), f"the template archive has {name}")
     pkg_common, _, _ = package_modules()

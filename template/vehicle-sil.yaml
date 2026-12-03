@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=schema/project.schema.json
+# Optional project-level defaults for the browser GUI (vehicle-sil-gui) at this directory.
+# See "Project configuration (vehicle-sil.yaml)" in docs/gui.md of vehicle-sil.
+vehicle_sil_project: 1
+
+simulation: simulation.live.yaml
+paths:
+  scenarios:
+    - scenarios
+  # dashboard: simulation.dashboard.yaml
+  # recordings: recordings

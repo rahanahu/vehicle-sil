@@ -1032,16 +1032,28 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("Launch", readme)
         self.assertIn("Serve", readme)
         self.assertIn("control-metrics.schema.json", readme)
+        self.assertIn("project.schema.json", readme)
         staged_cm = stage / "schema" / "control-metrics.schema.json"
         self.assertTrue(staged_cm.is_file(), "control-metrics.schema.json should be staged in <tools>/schema/")
         self.assertEqual(
             staged_cm.read_text(encoding="utf-8"),
             (ROOT / "schema" / "control-metrics.schema.json").read_text(encoding="utf-8"),
         )
+        staged_proj = stage / "schema" / "project.schema.json"
+        self.assertTrue(staged_proj.is_file(), "project.schema.json should be staged in <tools>/schema/")
+        self.assertEqual(
+            staged_proj.read_text(encoding="utf-8"),
+            (ROOT / "schema" / "project.schema.json").read_text(encoding="utf-8"),
+        )
         self.assertNotIn(
             "control-metrics.schema.json",
             pkg_common.TEMPLATE_SCHEMAS,
             "control-metrics.schema.json is a launcher output schema and must not be in TEMPLATE_SCHEMAS",
+        )
+        self.assertIn(
+            "project.schema.json",
+            pkg_common.TEMPLATE_SCHEMAS,
+            "project.schema.json must be staged into template/schema/",
         )
         # Generated protocol specs and built timeline bundle are staged cleanly from build outputs.
         self.assertTrue(
@@ -1056,9 +1068,10 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         ):
             self.assertEqual(staged_tl.read_text(encoding="utf-8"), "// fake timeline bundle\n")
 
-        # copy_template() stages all 5 canonical schemas without tracked template/schema/ copies.
+        # copy_template() stages all canonical schemas without tracked template/schema/ copies.
         staged_tpl = self.dir / "copied-template"
         pkg_tools.copy_template(staged_tpl)
+        self.assertTrue((staged_tpl / "vehicle-sil.yaml").is_file())
         self.assertEqual(
             {p.name for p in (staged_tpl / "schema").iterdir()},
             set(pkg_common.TEMPLATE_SCHEMAS),

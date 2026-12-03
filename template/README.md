@@ -181,7 +181,8 @@ On Windows, add `--managed-python` to `uv venv` as well. For scripts that start 
 | `scenarios/throttle_step.yaml` | A scenario that presses the throttle and checks the engine speed and the dashboard. |
 | `simulation.dashboard.yaml` | The layout of the **Variables** screen of the GUI. |
 | `simulation.live.yaml`, `simulation.live.dashboard.yaml` | A configuration file for watching and operating the ECUs, and its screen layout. |
-| `schema/` | JSON Schemas for the 3 kinds of YAML above. |
+| `vehicle-sil.yaml` | Optional project-level GUI defaults (`simulation` and `paths.*` under the project root). |
+| `schema/` | JSON Schemas for the simulation, scenario, dashboard, run-request, and project YAML/JSON files. |
 | `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`) for AI coding agents. |
 | `get_tools.py` | Downloads the tools (`vehicle_sil_launch` and the GUI) to `tools/`, checking the version and the SHA-256. |
 

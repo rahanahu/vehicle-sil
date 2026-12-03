@@ -1,0 +1,72 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "vehicle-sil project configuration (vehicle-sil.yaml), format 1",
+  "description": "Optional project-level defaults for vehicle-sil-gui placed at --root (vehicle-sil.yaml). Sets the default simulation configuration and root-relative paths for scenarios, dashboard, and recordings. The GUI server validates the same keys and path rules when reading the file, plus filesystem checks (existing files, symbolic links, and encoding). The manual is docs/gui.md of vehicle-sil.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["vehicle_sil_project"],
+  "properties": {
+    "vehicle_sil_project": {
+      "type": "integer",
+      "const": 1,
+      "description": "The format version. Always 1."
+    },
+    "simulation": {
+      "$ref": "#/definitions/root_relative_yaml_file",
+      "description": "Default simulation configuration file under --root (root-relative .yaml or .yml path, not vehicle-sil.yaml itself). Used when vehicle-sil-gui starts without an explicit configuration file argument on the command line.",
+      "examples": ["simulation.live.yaml", "configs/bench/simulation.yaml"]
+    },
+    "paths": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional root-relative paths under --root that override legacy sibling path resolution.",
+      "properties": {
+        "scenarios": {
+          "description": "Root-relative scenario directory or non-empty list of up to 32 directories under --root, scanned in order instead of the default sibling scenarios/ directory.",
+          "oneOf": [
+            { "$ref": "#/definitions/root_relative_dir" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "$ref": "#/definitions/root_relative_dir" }
+            }
+          ],
+          "examples": ["scenarios", ["scenarios/common", "configs/bench/scenarios"]]
+        },
+        "dashboard": {
+          "$ref": "#/definitions/root_relative_yaml_file",
+          "description": "Root-relative dashboard YAML file (.yaml or .yml, not vehicle-sil.yaml itself) under --root. Overrides the default sibling <configuration>.dashboard.yaml resolution.",
+          "examples": ["dashboards/bench.dashboard.yaml"]
+        },
+        "recordings": {
+          "$ref": "#/definitions/root_relative_dir",
+          "description": "Root-relative directory under --root for recorded scenarios (exposed as recording.directory by GET api/recording).",
+          "examples": ["recordings"]
+        }
+      }
+    }
+  },
+  "definitions": {
+    "root_relative_dir": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^/\\\\:\\x00.][^/\\\\:\\x00]*(?:/[^/\\\\:\\x00.][^/\\\\:\\x00]*)*$",
+      "not": {
+        "pattern": "^\\s+$"
+      },
+      "description": "A root-relative directory path under --root using '/' separators (no leading or trailing '/', '..', '.', empty segments, backslashes, ':', NUL, or hidden '.'-prefixed segments)."
+    },
+    "root_relative_yaml_file": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?:[^/\\\\:\\x00.][^/\\\\:\\x00]*/)*[^/\\\\:\\x00.][^/\\\\:\\x00]*\\.[Yy](?:[Aa][Mm]|[Mm])[Ll]$(?!\\n)",
+      "not": {
+        "pattern": "^[Vv][Ee][Hh][Ii][Cc][Ll][Ee]-[Ss][Ii][Ll]\\.[Yy][Aa][Mm][Ll]$"
+      },
+      "description": "A root-relative .yaml or .yml file path under --root using '/' separators (no leading '/', '..', '.', empty segments, backslashes, ':', NUL, hidden '.'-prefixed segments, or vehicle-sil.yaml itself)."
+    }
+  }
+}

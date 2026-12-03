@@ -58,6 +58,7 @@ PROTOCOL_SPECS = (
 # Canonical schemas staged into schema/ of the tools archive.
 ARCHIVE_SCHEMAS: dict[str, Path] = {
     "schema/dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
+    "schema/project.schema.json": ROOT / "schema" / "project.schema.json",
     "schema/simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
     "schema/scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
     "schema/scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
@@ -72,6 +73,7 @@ TEMPLATE_SCHEMAS: dict[str, Path] = {
     "scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
     "run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
     "dashboard.schema.json": ROOT / "gui" / "protocol" / "dashboard.schema.json",
+    "project.schema.json": ROOT / "schema" / "project.schema.json",
 }
 # Official user-facing agent skills (canonical source: .agents/skills/<name>/).
 # Copied as real files (no symlinks) into tools archives under skills/ and template archives under .agents/skills/.
