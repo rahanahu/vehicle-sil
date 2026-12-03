@@ -1,18 +1,23 @@
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
 import { MatSidenavContent } from '@angular/material/sidenav';
 import {
+  BATCH_MS,
   ConnectionState,
   FrontStatus,
   RunTarget,
   SessionView,
   Speed,
 } from '@vehicle-sil/gui-client';
+import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gui-client/testing';
 import { App } from './app';
 import { ControlBar } from './control-bar';
 import { Layout, WidthClass } from './core/layout/layout';
+import { SOCKET_FACTORY } from './core/session/gui-client';
 import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from './core/session/simulation-time';
@@ -443,9 +448,8 @@ describe('App', () => {
     expect(query(element, 'header-speed-max')?.getAttribute('aria-pressed')).toBe('true');
 
     startBtn().click();
-    expect(startCalls).toEqual([
-      { intent: { variant: 'fast', speed: 'max' }, file: 'custom.yaml' },
-    ]);
+    // RunCommands.start() owns applying draftSpeed; ControlBar forwards the base launchDraft intent.
+    expect(startCalls).toEqual([{ intent: { variant: 'fast' }, file: 'custom.yaml' }]);
 
     // Running state: Start aria-disabled, Pause and Stop enabled, Resume aria-disabled
     startControl.set({
@@ -830,5 +834,181 @@ describe('ControlBar FreeRun toggle and fixed Stop label', () => {
     expect(freeRunBtn.disabled).toBe(true);
     expect(Number(getComputedStyle(freeRunBtn).opacity)).toBeGreaterThanOrEqual(0.95);
     expect(freeRunBtn.getAttribute('title')).toBe('フリーラン（シナリオ未選択）');
+  });
+});
+
+describe('ControlBar idle launch-intent overrides with real RunCommands off /run', () => {
+  async function mountControlBar() {
+    const httpEx = new Map((await httpExamples()).map((e) => [e.name, e]));
+    const wsEx = new Map((await webSocketExamples()).map((e) => [e.name, e.server]));
+    const fake = new FakeWebSockets();
+
+    await TestBed.configureTestingModule({
+      imports: [ControlBar],
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        { provide: SOCKET_FACTORY, useValue: fake.factory },
+        { provide: ACTION_GUARD, useValue: 0 },
+      ],
+    }).compileComponents();
+
+    const http = TestBed.inject(HttpTestingController);
+    const runCommands = TestBed.inject(RunCommands);
+    const fixture = TestBed.createComponent(ControlBar);
+    const element = fixture.nativeElement as HTMLElement;
+    TestBed.tick();
+    http.expectOne('api/app').flush(httpEx.get('app')?.response as object);
+
+    // Bring Front online so idle controls are enabled
+    fake.last().open();
+    fake.last().send((wsEx.get('ws-pass') ?? [])[0]);
+    fake.last().send((wsEx.get('ws-pass') ?? [])[1]);
+    await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 5));
+    TestBed.tick();
+
+    const speedBtn = (id: string) =>
+      element.querySelector(`[data-testid="header-speed-${id}"]`) as HTMLButtonElement;
+    const startBtn = () => element.querySelector('[data-testid="start"]') as HTMLButtonElement;
+    const freeRunBtn = () =>
+      element.querySelector('[data-testid="header-freerun"]') as HTMLButtonElement;
+
+    return { httpEx, wsEx, fake, http, runCommands, speedBtn, startBtn, freeRunBtn };
+  }
+
+  it('applies Tier 2 idle draftSpeed off /run when launchDraft.intent.speed is populated', async () => {
+    const { httpEx, http, runCommands, speedBtn, startBtn } = await mountControlBar();
+
+    // Off /run after visiting /run — launchDraft.intent.speed is already populated (1)
+    runCommands.setLaunchDraft({
+      file: 'sim.yaml',
+      intent: {
+        variant: 'fast',
+        speed: 1,
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+      },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    TestBed.tick();
+    expect(speedBtn('1').getAttribute('aria-pressed')).toBe('true');
+
+    speedBtn('2').click();
+    TestBed.tick();
+    expect(runCommands.draftSpeed()).toBe(2);
+    expect(speedBtn('2').getAttribute('aria-pressed')).toBe('true');
+    expect(speedBtn('1').getAttribute('aria-pressed')).toBe('false');
+
+    startBtn().click();
+    const firstRun = http.expectOne('api/run');
+    expect(firstRun.request.body).toEqual({
+      file: 'sim.yaml',
+      disable: [],
+      variant: 'fast',
+      speed: 2,
+      scenario: 'scenarios/a.yaml',
+      case: 'c1',
+    });
+    expect(runCommands.draftSpeed()).toBeUndefined();
+    firstRun.flush(httpEx.get('run')?.response as object);
+  });
+
+  it('applies both FreeRun override and Tier 2 idle draftSpeed off /run', async () => {
+    const { httpEx, http, runCommands, speedBtn, startBtn, freeRunBtn } = await mountControlBar();
+
+    runCommands.setLaunchDraft({
+      file: 'sim.yaml',
+      intent: {
+        variant: 'fast',
+        speed: 1,
+        scenario: 'scenarios/a.yaml',
+        case: 'c1',
+      },
+      pageBlocked: false,
+      onRunPage: false,
+    });
+    TestBed.tick();
+
+    freeRunBtn().click();
+    speedBtn('max').click();
+    TestBed.tick();
+    expect(speedBtn('max').getAttribute('aria-pressed')).toBe('true');
+
+    startBtn().click();
+    const secondRun = http.expectOne('api/run');
+    expect(secondRun.request.body).toEqual({
+      file: 'sim.yaml',
+      disable: [],
+      variant: 'fast',
+      speed: 'max',
+    });
+    expect(runCommands.draftSpeed()).toBeUndefined();
+    secondRun.flush(httpEx.get('run')?.response as object);
+  });
+
+  it('applies Tier 2 idle draftSpeed off /run when starting from ended session.intent without launchDraft', async () => {
+    const { httpEx, wsEx, fake, http, runCommands, speedBtn, startBtn } = await mountControlBar();
+
+    const baseSession = ((wsEx.get('ws-pass') ?? [])[3] as { session: Record<string, unknown> })
+      .session;
+    fake.last().send({
+      type: 'session',
+      stream_seq: 10,
+      session: {
+        ...baseSession,
+        id: 'ended-1',
+        file: 'sim.yaml',
+        speed: 1,
+        state: 'ended',
+        launcher: {
+          mode: 'cold',
+          running: false,
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        allowed: {
+          ...(baseSession['allowed'] as Record<string, unknown>),
+          start: { ok: true, reason: null, message: null },
+        },
+        intent: { variant: 'small', speed: 1 },
+        result: {
+          vehicle_sil_run: 3,
+          file: 'sim.yaml',
+          result: 'passed',
+          end: 'completed',
+          ok: true,
+          simulation: 'ended',
+          interrupted_by: null,
+          errors: 0,
+          warnings: 0,
+          notes: 0,
+          participants: [],
+          findings: [],
+          timing: null,
+          scenario: null,
+        },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 5));
+    TestBed.tick();
+    expect(speedBtn('1').getAttribute('aria-pressed')).toBe('true');
+
+    speedBtn('5').click();
+    TestBed.tick();
+    expect(speedBtn('5').getAttribute('aria-pressed')).toBe('true');
+
+    startBtn().click();
+    const thirdRun = http.expectOne('api/run');
+    expect(thirdRun.request.body).toEqual({
+      file: 'sim.yaml',
+      disable: [],
+      variant: 'small',
+      speed: 5,
+    });
+    expect(runCommands.draftSpeed()).toBeUndefined();
+    thirdRun.flush(httpEx.get('run')?.response as object);
   });
 });

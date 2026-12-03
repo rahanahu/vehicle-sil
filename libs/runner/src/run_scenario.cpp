@@ -216,65 +216,6 @@ void RunScenario::drain_events(std::optional<SimTime> before)
     pending_events_ = std::move(remaining);
 }
 
-void RunScenario::drain_can(std::optional<SimTime> before)
-{
-    if (can_recorder_.ring_log() != nullptr)
-    {
-        can_recorder_.flush_ring_before(before);
-        return;
-    }
-    if (!record_ || !record_->can_enabled())
-    {
-        return;
-    }
-    RunCanRecorder::Taken taken = can_recorder_.take_timeline();
-    for (std::size_t i = 0; i < taken.queue_dropped.size(); ++i)
-    {
-        if (taken.queue_dropped[i] > 0)
-        {
-            record_->note_can_dropped(
-                can_recorder_.network_name(static_cast<std::uint16_t>(i)), taken.queue_dropped[i],
-                i < taken.queue_dropped_from.size() ? taken.queue_dropped_from[i] : std::nullopt);
-        }
-    }
-    for (std::size_t i = 0; i < taken.untimed_dropped.size(); ++i)
-    {
-        if (taken.untimed_dropped[i] > 0)
-        {
-            record_->note_untimed_can_dropped(can_recorder_.network_name(static_cast<std::uint16_t>(i)),
-                                              taken.untimed_dropped[i]);
-        }
-    }
-    pending_can_.insert(pending_can_.end(), taken.frames.begin(), taken.frames.end());
-    const auto push_frame = [this](const CapturedCanFrame& f) {
-        const std::string_view net = can_recorder_.network_name(f.net_idx);
-        record_->can_frame(net, f.at, f.id, f.extended(), f.rtr(), f.fd(), f.dlc,
-                           std::span<const std::uint8_t>(f.data.data(), f.data_len));
-    };
-    if (!before)
-    {
-        for (const CapturedCanFrame& f : pending_can_)
-        {
-            push_frame(f);
-        }
-        pending_can_.clear();
-        return;
-    }
-    std::vector<CapturedCanFrame> remaining;
-    for (const CapturedCanFrame& f : pending_can_)
-    {
-        if (f.at < *before)
-        {
-            push_frame(f);
-        }
-        else
-        {
-            remaining.push_back(f);
-        }
-    }
-    pending_can_ = std::move(remaining);
-}
-
 void RunScenario::populate_can_preview(std::optional<scenario::CanCutoff> cutoff)
 {
     if (can_preview_populated_ || !record_ || !record_->can_enabled())
@@ -343,13 +284,9 @@ void RunScenario::drain(std::optional<SimTime> before)
     }
     drain_disconnects(before);
     drain_events(before);
-    // When backed by CanRingLog, defer flush_ring_before(...) until after engine_->tick(p) /
+    // CanRingLog flushing is deferred via flush_ring_before(...) after engine_->tick(p) /
     // stopped_at(now) / cut_short() so (recorded_to, p) frames cannot evict valid chunks when
-    // time_step_ms > ecu_step_ms. Keep legacy staging-ring drain before tick() when ring_log is null.
-    if (can_recorder_.ring_log() == nullptr)
-    {
-        drain_can(before);
-    }
+    // time_step_ms > ecu_step_ms.
 }
 
 void RunScenario::begin(control_silkit::HubTransport& transport, const std::function<bool()>& cancelled)
@@ -498,10 +435,6 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     if (record_ && record_->events_enabled())
     {
         samples_.events_begins();
-    }
-    if (record_ && record_->can_enabled() && !can_recorder_.ring_log())
-    {
-        can_recorder_.timeline_begins();
     }
     engine_->begin(found);
     port_->give_up = [this] { return quit_.load(); };
@@ -1000,9 +933,7 @@ void RunScenario::loop(SimulationController& controller)
                     cutoff.strict_before_ns = to_ns(p);
                     can_cutoff_ = cutoff;
                     samples_.events_ends();
-                    can_recorder_.timeline_ends();
                     pending_events_.clear();
-                    pending_can_.clear();
                 }
                 if (can_recorder_.ring_log() != nullptr)
                 {
@@ -1122,7 +1053,6 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
     const struct Ends
     {
         RunSamples& samples;
-        RunCanRecorder& can;
         bool has_record;
         ~Ends()
         {
@@ -1130,10 +1060,9 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             if (has_record)
             {
                 samples.events_ends();
-                can.timeline_ends();
             }
         }
-    } ends{samples_, can_recorder_, record_ != nullptr};
+    } ends{samples_, record_ != nullptr};
     const bool was_in_failing_tail = engine_->in_failing_tail();
     const bool had_failing_tail = engine_->had_failing_tail();
     if (!engine_->over())
@@ -1175,10 +1104,6 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             else
             {
                 drain_events(std::nullopt);
-                if (can_recorder_.ring_log() == nullptr)
-                {
-                    drain_can(std::nullopt);
-                }
             }
             engine_->cut_short();
             if (record_ != nullptr)
@@ -1240,7 +1165,6 @@ void RunScenario::end()
     if (record_ != nullptr)
     {
         samples_.events_ends();
-        can_recorder_.timeline_ends();
     }
     if (ctx_.plan.allow_scenarios)
     {

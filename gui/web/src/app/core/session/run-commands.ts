@@ -22,6 +22,14 @@ export function withoutScenarioFields(intent: Intent): Intent {
   return next;
 }
 
+/** Options controlling whether Tier 2 idle overrides apply to a start request. */
+export interface StartOptions {
+  /** Keep scenario fields even when Tier 2 FreeRun override is active (e.g. exact session rerun). */
+  readonly preserveScenario?: boolean;
+  /** Keep `intent.speed` and leave `draftSpeed` untouched (e.g. exact session rerun). */
+  readonly preserveIntentSpeed?: boolean;
+}
+
 /** Active Run-page launch target and validation state shared with Tier 2 header controls. */
 export interface LaunchDraft {
   readonly file: string | null;
@@ -86,17 +94,25 @@ export class RunCommands {
     return this.front.check(intent, { file, ...options });
   }
 
-  /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
-  start(intent: Intent, file: string, options: { preserveScenario?: boolean } = {}): void {
+  /** Apply active Tier 2 idle overrides (`draftSpeed`, `freeRunOverride`) to a launch intent. */
+  applyLaunchOverrides(intent: Intent, options: StartOptions = {}): Intent {
     const draftSpeed = this.draftSpeedState();
     let effective =
-      draftSpeed !== undefined && intent.speed === undefined
+      !options.preserveIntentSpeed && draftSpeed !== undefined
         ? { ...intent, speed: draftSpeed }
         : intent;
     if (!options.preserveScenario && this.freeRunOverrideState()) {
       effective = withoutScenarioFields(effective);
     }
-    this.draftSpeedState.set(undefined);
+    return effective;
+  }
+
+  /** `file` の実行を `intent` で始める。断られたら `status.problem` に出る。 */
+  start(intent: Intent, file: string, options: StartOptions = {}): void {
+    const effective = this.applyLaunchOverrides(intent, options);
+    if (!options.preserveIntentSpeed) {
+      this.draftSpeedState.set(undefined);
+    }
     this.send('start', () => this.front.run.start(effective, { file }));
   }
 

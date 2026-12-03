@@ -3,7 +3,7 @@ import { RunTarget, Speed, isRunActive, isScenarioHandedOver } from '@vehicle-si
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { numberText } from './core/format/number-text';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
-import { RunCommands, withoutScenarioFields } from './core/session/run-commands';
+import { RunCommands } from './core/session/run-commands';
 import { ServerConnection } from './core/session/server-connection';
 import { ServerInfo } from './core/session/server-info';
 import { SimulationTime } from './core/session/simulation-time';
@@ -739,13 +739,7 @@ export class ControlBar {
       : session?.file === file && session?.intent
         ? { ...session.intent }
         : {};
-    const draftSpeed = this.runCommands.draftSpeed?.();
-    const rawIntent =
-      draftSpeed !== undefined && baseIntent.speed === undefined
-        ? { ...baseIntent, speed: draftSpeed }
-        : baseIntent;
     const freeRun = this.runCommands.freeRunOverride?.() ?? false;
-    const intent = freeRun ? withoutScenarioFields(rawIntent) : rawIntent;
     const sessionDiffersOffRunPage =
       freeRun &&
       session !== null &&
@@ -754,8 +748,8 @@ export class ControlBar {
       session.scenario != null;
     return {
       file,
-      intent,
-      hasSelectedScenario: Boolean(rawIntent.scenario),
+      intent: baseIntent,
+      hasSelectedScenario: Boolean(baseIntent.scenario),
       hasDraftOrServerFile: draft !== null || file !== null || !this.info,
       pageBlocked: draft?.pageBlocked ?? false,
       blockedReason: draft?.blockedReason ?? null,
@@ -945,11 +939,17 @@ export class ControlBar {
 
   protected isSpeedSelected(value: number | 'max'): boolean {
     if (this.timeButtonsShown()) return this.time.speed() === value;
-    const draft = this.runCommands.draftSpeed?.();
-    if (draft !== undefined) return draft === value;
-    const draftIntentSpeed = this.runCommands.launchDraft?.()?.intent.speed;
-    if (draftIntentSpeed !== undefined) return draftIntentSpeed === value;
-    return (this.server.session()?.speed ?? this.speedRange().defaultSpeed) === value;
+    const { file, intent } = this.launchTarget();
+    const effective = this.runCommands.applyLaunchOverrides
+      ? this.runCommands.applyLaunchOverrides(intent)
+      : (() => {
+          const draft = this.runCommands.draftSpeed?.();
+          return draft !== undefined ? { ...intent, speed: draft } : intent;
+        })();
+    if (effective.speed !== undefined) return effective.speed === value;
+    const session = this.server.session();
+    const fallback = session?.file === file ? session?.speed : null;
+    return (fallback ?? this.speedRange().defaultSpeed) === value;
   }
 
   protected isSpeedEnabled(value: number | 'max'): boolean {
