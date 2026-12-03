@@ -717,6 +717,7 @@ export class CanFeed implements ClientCan {
     }
 
     if (this.summary !== null) {
+      const prevBufferDrops = this.summary.dropped.buffer;
       const nextSummary = cloneSummary(this.summary);
       nextSummary.networks = [...message.networks];
       nextSummary.latest_seq = Math.max(nextSummary.latest_seq, message.latest_seq);
@@ -727,6 +728,40 @@ export class CanFeed implements ClientCan {
           Object.entries(message.dropped.by_network).map(([k, v]) => [k, { ...v }]),
         ),
       };
+      const serverMaxFrames = this.limits().max_frames;
+      const maxCap =
+        serverMaxFrames !== undefined && Number.isFinite(serverMaxFrames) && serverMaxFrames >= 0
+          ? Math.floor(serverMaxFrames)
+          : Number.POSITIVE_INFINITY;
+      const upperKept = Math.min(
+        maxCap,
+        Math.max(0, nextSummary.latest_seq - message.dropped.buffer),
+      );
+      if (message.dropped.queue === 0 && message.dropped.stream === 0) {
+        nextSummary.kept_frames = upperKept;
+        if (nextSummary.kept_frames === 0) {
+          nextSummary.oldest_seq = null;
+        } else if (message.dropped.buffer === 0) {
+          nextSummary.oldest_seq = nextSummary.oldest_seq ?? 1;
+        } else {
+          const derivedOldest = nextSummary.latest_seq - nextSummary.kept_frames + 1;
+          nextSummary.oldest_seq =
+            nextSummary.oldest_seq !== null
+              ? Math.max(nextSummary.oldest_seq, derivedOldest)
+              : derivedOldest;
+        }
+      } else {
+        const deltaBuffer = Math.max(0, message.dropped.buffer - prevBufferDrops);
+        nextSummary.kept_frames = Math.min(
+          upperKept,
+          Math.max(0, nextSummary.kept_frames + addedCount + message.client_dropped - deltaBuffer),
+        );
+        if (nextSummary.kept_frames === 0) {
+          nextSummary.oldest_seq = null;
+        } else if (nextSummary.oldest_seq === null && message.frames.length > 0) {
+          nextSummary.oldest_seq = message.frames[0][0];
+        }
+      }
       this.summary = nextSummary;
       changed = true;
     }

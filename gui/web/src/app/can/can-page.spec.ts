@@ -1387,6 +1387,298 @@ describe('CanPage replay & cross-navigation', () => {
     expect(el().querySelectorAll('[data-testid="can-fault-chip"]')).toHaveLength(2);
     expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(2);
   });
+
+  it('pauses watch_can (sends unwatch_can) while in replay and re-watches on returnToLive() (C-3)', async () => {
+    const sentTypes = () =>
+      fake
+        .last()
+        .sent.map((raw) =>
+          typeof raw === 'string'
+            ? ((JSON.parse(raw) as { type?: string }).type ?? '')
+            : ((raw as { type?: string }).type ?? ''),
+        );
+
+    sendEndedSession('api/timeline/run-1');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    expect(sentTypes().filter((t) => t === 'watch_can')).toHaveLength(1);
+    expect(sentTypes().filter((t) => t === 'unwatch_can')).toHaveLength(0);
+
+    // Entering replay immediately stops watch_can
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/run-1' }));
+    await settle();
+    expect(sentTypes().filter((t) => t === 'unwatch_can')).toHaveLength(1);
+    httpMock.expectOne('api/timeline/run-1').flush(JSON.stringify(timelineDoc({ can_frames: [] })));
+    await settle();
+    expect(sentTypes().filter((t) => t === 'watch_can')).toHaveLength(1);
+
+    // Returning to live re-subscribes watch_can
+    vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    byId('can-back-live')?.click();
+    await settle();
+    expect(sentTypes().filter((t) => t === 'watch_can')).toHaveLength(2);
+  });
+
+  it('routes /can?timeline=api/timeline/<run_id> with server .canlog through CanQueryController for focus, density bar, scrollback, and faults (C-2/P-3)', async () => {
+    const bigRetention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 512_000,
+      chunk_count: 8,
+      total_frames: 25_000,
+      retained_frames: 25_000,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 25_000,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 25_000_000_000,
+      oldest_ms: 1,
+      latest_ms: 25_000,
+    };
+    const makeItem = (seq: number, atMs: number) => ({
+      seq,
+      at_ns: atMs * 1_000_000,
+      at_ms: atMs,
+      network: 'J1939_CAN',
+      id: 0x0cf00400,
+      id_hex: '0x0CF00400',
+      extended: true,
+      dlc: 8,
+      data: '0102030405060708',
+      rtr: false,
+      fd: false,
+      j1939: {
+        priority: 3,
+        pgn: 0xf004,
+        pgn_hex: '0xF004',
+        sa: 0,
+        sa_hex: '0x00',
+        da: null,
+        da_hex: null,
+        da_kind: 'none',
+        pdu1: false,
+      },
+    });
+
+    // Open replay focused at 10ms — which was truncated out of inline can_frames[] (starts at 5001ms)
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/run-big', at: '10' }));
+    await settle();
+
+    httpMock.expectOne('api/timeline/run-big').flush(
+      JSON.stringify(
+        timelineDoc({
+          recorded_to_ms: 25_000,
+          steps: [
+            {
+              index: 1,
+              kind: 'expect',
+              status: 'failed',
+              start_ms: 200,
+              at_ms: 200,
+              failed: { at_ms: 200 },
+            },
+          ],
+          can_frames: [
+            {
+              at_ms: 5001,
+              network: 'J1939_CAN',
+              id: 0x0cf00400,
+              extended: true,
+              dlc: 8,
+              data: '0102030405060708',
+            },
+          ],
+          limits: {
+            dropped: [],
+            can_dropped: [{ network: 'J1939_CAN', dropped: 5_000, untimed_dropped: 0 }],
+          },
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: 25_000,
+            retained_frames: 25_000,
+            dropped_frames: 0,
+            untimed_dropped: 0,
+            oldest_seq: 1,
+            latest_seq: 25_000,
+            oldest_ms: 1,
+            latest_ms: 25_000,
+          },
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'J1939_CAN',
+              participant: 'Brake',
+              controller: 'CanCtrl0',
+              direction: 'rx',
+              requested_start_ms: 5,
+              requested_end_ms: 25,
+              effective_start_ms: 5,
+              effective_end_ms: 25,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 3 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      ),
+    );
+    await settle();
+
+    // Server probes summary and discovers format: 1 (.canlog)
+    httpMock.expectOne('api/runs/run-big/can/summary').flush({
+      format: 1,
+      retention: bigRetention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 25_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+
+    // Density buckets & jumpToTime(10) fire automatically against /api/runs/run-big/can/*
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-big/can/buckets'))
+      .flush({
+        retention: bigRetention,
+        from_ns: 1_000_000,
+        to_ns: 25_000_000_000,
+        from_ms: 1,
+        to_ms: 25_000,
+        buckets: [
+          {
+            from_ns: 1_000_000,
+            to_ns: 12_500_000_000,
+            from_ms: 1,
+            to_ms: 12_500,
+            count: 12_500,
+            first_seq: 1,
+            last_seq: 12_500,
+          },
+          {
+            from_ns: 12_500_000_001,
+            to_ns: 25_000_000_000,
+            from_ms: 12_500,
+            to_ms: 25_000,
+            count: 12_500,
+            first_seq: 12_501,
+            last_seq: 25_000,
+          },
+        ],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-big/can/frames') &&
+          r.url.includes('from_ms=10') &&
+          r.url.includes('direction=forward'),
+      )
+      .flush({
+        retention: bigRetention,
+        networks: ['J1939_CAN'],
+        items: [makeItem(10, 10), makeItem(11, 11)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 11,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 8,
+        requested_evicted: false,
+      });
+    await settle();
+
+    // Full .canlog total_frames shown, preview truncation does NOT trigger false drop banner
+    expect(text('can-total-frames')).toContain('25000');
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-density-bar')).not.toBeNull();
+    // Frame #10 (outside inline JSON preview) is loaded, highlighted, and inspected
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['10', '11']);
+    expect(
+      el()
+        .querySelector('[data-testid="can-row"][data-focus-nearest="true"]')
+        ?.getAttribute('data-seq'),
+    ).toBe('10');
+    expect(text('inspector-time')).toBe('10.000');
+    // Fault banner + tap asymmetry still work at cursor 10ms
+    expect(byId('can-fault-banner')?.getAttribute('data-tap-asymmetry')).toBe('true');
+    expect(byId('can-tap-asymmetry-warning')).not.toBeNull();
+    // Scrollback controls available in server replay
+    expect(byId('can-load-earlier')).not.toBeNull();
+    expect(byId('can-load-newer')).not.toBeNull();
+
+    // Clicking failure button jumps to 200ms via .canlog query
+    byId('can-replay-failure-btn')?.click();
+    await settle();
+    httpMock
+      .expectOne(
+        (r) =>
+          r.url.startsWith('api/runs/run-big/can/frames') &&
+          r.url.includes('from_ms=200') &&
+          r.url.includes('direction=forward'),
+      )
+      .flush({
+        retention: bigRetention,
+        networks: ['J1939_CAN'],
+        items: [makeItem(200, 200)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 200,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 8,
+        requested_evicted: false,
+      });
+    await settle();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['200']);
+    expect(text('inspector-time')).toBe('200.000');
+  });
+
+  it('falls back to inline timeline.json frames when /api/runs/<id>/can/summary returns 404 or format: null (C-2 fallback)', async () => {
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/run-inline', at: '20' }));
+    await settle();
+
+    httpMock.expectOne('api/timeline/run-inline').flush(
+      JSON.stringify(
+        timelineDoc({
+          can_frames: [
+            { at_ms: 20, network: 'J1939_CAN', id: 0x123, extended: false, dlc: 2, data: '1122' },
+          ],
+          limits: {
+            dropped: [],
+            can_dropped: [{ network: 'J1939_CAN', dropped: 9, untimed_dropped: 0 }],
+          },
+        }),
+      ),
+    );
+    await settle();
+
+    httpMock
+      .expectOne('api/runs/run-inline/can/summary')
+      .flush('not found', { status: 404, statusText: 'Not Found' });
+    await settle();
+
+    expect(byId('can-density-bar')).toBeNull();
+    expect(rows()).toHaveLength(1);
+    expect(text('inspector-time')).toBe('20.000');
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('9');
+  });
 });
 
 describe('CanPage live update throttling (10 Hz)', () => {
@@ -1995,5 +2287,289 @@ describe('CanPage server-backed scrollback, density bar, sparse progress & evict
       cursor_seq: null,
     });
     await settle();
+  });
+
+  it('suppresses false can-dropped-banner for Python WS-tail buffer eviction when CanRingLog backs the session, while keeping real drops and C++ eviction (C-1)', async () => {
+    startRun('run-ringlog');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Server confirms CanRingLog (format: 1) with 10,000 retained frames and 0 C++ drops
+    const zeroDropRetention = makeRetention({
+      total_frames: 10_000,
+      retained_frames: 10_000,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 10_000,
+      oldest_at_ns: 1_000_000,
+      latest_at_ns: 10_000_000_000,
+      oldest_ms: 1,
+      latest_ms: 10_000,
+    });
+    httpMock.expectOne('api/runs/run-ringlog/can/summary').flush({
+      format: 1,
+      retention: zeroDropRetention,
+      networks: [
+        {
+          name: 'J1939_CAN',
+          total_frames: 10_000,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-ringlog/can/buckets'))
+      .flush({
+        retention: zeroDropRetention,
+        from_ns: 1_000_000,
+        to_ns: 10_000_000_000,
+        from_ms: 1,
+        to_ms: 10_000,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+
+    // Python CanTraceStore evicts 6,000 frames from its 4,000-frame WS tail window -> NOT data loss
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-ringlog',
+      networks: ['J1939_CAN'],
+      frames: [[10_000, 10_000, 0, 0x0cf00400, 1, 8, '0102030405060708']],
+      latest_seq: 10_000,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 6_000, queue: 0, stream: 0, untimed: 0, buffer: 6_000, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
+    await settle();
+
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-retention-evicted')).toBeNull();
+    expect(text('can-buffered-frames')).toContain('10000');
+
+    // Real drops (queue + stream + client) still trigger can-dropped-banner WITHOUT counting buffer (6,000)
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-ringlog',
+      networks: ['J1939_CAN'],
+      frames: [[10_001, 10_001, 0, 0x0cf00400, 1, 8, '0102030405060708']],
+      latest_seq: 10_001,
+      client_dropped: 3,
+      has_more: false,
+      dropped: { total: 6_003, queue: 2, stream: 1, untimed: 0, buffer: 6_000, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
+    await settle();
+
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('6 件の CAN フレームが欠落');
+    expect(byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="queue"]')).not.toBeNull();
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="stream"]'),
+    ).not.toBeNull();
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="client"]'),
+    ).not.toBeNull();
+    expect(byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="buffer"]')).toBeNull();
+  });
+
+  it('preserves summary.dropped.buffer warning when CanRingLog is absent (format: null standalone fallback) (C-1/I-4)', async () => {
+    startRun('run-standalone');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // Standalone / CanTraceStore fallback returns format: null
+    const fallbackRetention = makeRetention({
+      max_bytes: 2_097_152,
+      total_frames: 4_500,
+      retained_frames: 4_000,
+      dropped_frames: 500,
+      oldest_seq: 501,
+      latest_seq: 4_500,
+    });
+    httpMock.expectOne('api/runs/run-standalone/can/summary').flush({
+      format: null,
+      retention: fallbackRetention,
+      networks: [],
+    });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-standalone/can/buckets'))
+      .flush({
+        retention: fallbackRetention,
+        from_ns: 0,
+        to_ns: 4_500_000_000,
+        from_ms: 0,
+        to_ms: 4_500,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    await settle();
+
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-standalone',
+      networks: ['J1939_CAN'],
+      frames: [[5_001, 5_001, 0, 0x0cf00400, 1, 8, '0102030405060708']],
+      latest_seq: 5_001,
+      client_dropped: 0,
+      has_more: false,
+      dropped: { total: 1_001, queue: 0, stream: 0, untimed: 0, buffer: 1_001, by_network: {} },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + LIVE_UPDATE_THROTTLE_MS);
+    await settle();
+
+    // Without CanRingLog, buffer eviction IS real data loss and must still show can-dropped-banner
+    expect(byId('can-dropped-banner')).not.toBeNull();
+    expect(text('can-dropped-banner')).toContain('1001');
+    expect(
+      byId('can-dropped-breakdown')?.querySelector('[data-drop-kind="buffer"]')?.textContent,
+    ).toContain('1001');
+    // And can-retention-evicted must not duplicate the same CanTraceStore drop
+    expect(byId('can-retention-evicted')).toBeNull();
+  });
+
+  it('resets CanQueryController scrollback state cleanly across replay -> returnToLive() and WS disconnect (C-3)', async () => {
+    startRun('run-lifecycle');
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    const flushOverview = () => {
+      httpMock.expectOne('api/runs/run-lifecycle/can/summary').flush({
+        format: 1,
+        retention: makeRetention(),
+        networks: [],
+      });
+      httpMock
+        .expectOne((r) => r.url.startsWith('api/runs/run-lifecycle/can/buckets'))
+        .flush({
+          retention: makeRetention(),
+          from_ns: 200_000_000,
+          to_ns: 5_000_000_000,
+          from_ms: 200,
+          to_ms: 5_000,
+          buckets: [
+            {
+              from_ns: 200_000_000,
+              to_ns: 5_000_000_000,
+              from_ms: 200,
+              to_ms: 5_000,
+              count: 4_800,
+              first_seq: 201,
+              last_seq: 5_000,
+            },
+          ],
+          approximate: false,
+          complete: true,
+          cursor_seq: null,
+        });
+    };
+    flushOverview();
+    await settle();
+
+    // Enter scrollback with requested_evicted: true
+    el().querySelector<HTMLButtonElement>('[data-testid="can-density-bucket"]')?.click();
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-lifecycle/can/frames'))
+      .flush({
+        retention: makeRetention(),
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(201, 201), makeQueryItem(202, 202)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 202,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 4,
+        requested_evicted: true,
+      });
+    await settle();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['201', '202']);
+    expect(byId('can-requested-evicted')).not.toBeNull();
+    expect(byId('can-return-live-tail')).not.toBeNull();
+
+    // 1. Enter local file replay, then returnToLive() to the SAME runId -> scrollback & requestedEvicted must be reset
+    const localFile = new File(
+      [
+        JSON.stringify({
+          vehicle_sil_timeline: 2,
+          recorded_to_ms: 100,
+          scenario: null,
+          variables: [],
+          steps: [],
+          series: [],
+          can_frames: [
+            { at_ms: 10, network: 'CAN1', id: 0x100, extended: false, dlc: 1, data: 'AA' },
+          ],
+        }),
+      ],
+      'local.timeline.json',
+      { type: 'application/json' },
+    );
+    const comp = fixture.componentInstance as unknown as {
+      onFileSelected(ev: Event): Promise<void>;
+    };
+    await comp.onFileSelected({
+      target: { files: [localFile], value: 'local.timeline.json' } as unknown as HTMLInputElement,
+    } as unknown as Event);
+    await settle();
+    expect(byId('can-replay-banner')).not.toBeNull();
+
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    byId('can-back-live')?.click();
+    await settle();
+    flushOverview();
+    await settle();
+
+    expect(byId('can-replay-banner')).toBeNull();
+    expect(byId('can-requested-evicted')).toBeNull();
+    expect(byId('can-return-live-tail')).toBeNull();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4999', '5000']);
+
+    // 2. Re-enter scrollback and start an in-flight loadNewer() request, then close WS -> aborts & resets scrollback
+    el().querySelector<HTMLButtonElement>('[data-testid="can-density-bucket"]')?.click();
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-lifecycle/can/frames'))
+      .flush({
+        retention: makeRetention(),
+        networks: ['J1939_CAN'],
+        items: [makeQueryItem(201, 201)],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 201,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 4,
+        requested_evicted: true,
+      });
+    await settle();
+    expect(byId('can-requested-evicted')).not.toBeNull();
+
+    byId('can-load-newer')?.click();
+    await settle();
+    const inFlight = httpMock.expectOne(
+      (r) =>
+        r.url.startsWith('api/runs/run-lifecycle/can/frames') && r.url.includes('after_seq=201'),
+    );
+
+    // WS disconnect -> visibility becomes 'unattached' while monitor.runId() may still hold 'run-lifecycle'
+    fake.last().close(1006, 'dropped');
+    await settle();
+
+    expect(inFlight.cancelled).toBe(true);
+    expect(byId('can-requested-evicted')).toBeNull();
+    expect(byId('can-return-live-tail')).toBeNull();
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['4999', '5000']);
   });
 });

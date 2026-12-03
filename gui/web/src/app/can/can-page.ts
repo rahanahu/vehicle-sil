@@ -4,11 +4,13 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  Injector,
   afterRenderEffect,
   computed,
   effect,
   inject,
   linkedSignal,
+  runInInjectionContext,
   signal,
   untracked,
   viewChild,
@@ -24,6 +26,7 @@ import {
   CanQueryState,
   CanVisibilityState,
   MAX_WINDOW_ROWS,
+  aggregateCanLatest,
   createCanQueryController,
   isCanLatestStale,
   isRunActive,
@@ -258,6 +261,7 @@ export class CanPage {
   protected readonly simTime = inject(SimulationTime);
   private readonly guiClient = inject(GUI_CLIENT);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly injector = inject(Injector);
   private readonly language = inject(LanguageChoice);
   private readonly replayLoader = inject(CanReplayLoader);
   private readonly route = inject(ActivatedRoute, { optional: true });
@@ -307,6 +311,15 @@ export class CanPage {
   protected readonly replayLoading = signal(false);
   protected readonly replayError = signal<string | null>(null);
   private readonly replayVersion = signal(0);
+  /** 現在のセッション／リプレイが C++ `CanRingLog` または `.canlog`（format >= 1）で裏付けられているか。 */
+  protected readonly hasServerRingLog = signal(false);
+  /** サーバー上の `.canlog` 経由でリプレイ中の実行 ID（ローカルファイル／フォールバック時は null）。 */
+  private readonly serverReplayRunId = signal<string | null>(null);
+  protected readonly isServerReplay = computed(
+    () => this.isReplay() && this.serverReplayRunId() !== null,
+  );
+  /** `CanQueryController` の状態（保持統計・バケット・スクロールバック）を画面に反映する対象か。 */
+  protected readonly isQueryBacked = computed(() => !this.isReplay() || this.isServerReplay());
 
   /** リプレイ時のフォーカス仮想時刻（`?at=<ms>`）。 */
   protected readonly focusAtMs = signal<number | null>(null);
@@ -381,9 +394,9 @@ export class CanPage {
     () => !this.isReplay() && this.queryState().mode === 'scrollback',
   );
 
-  /** サーバーから取得した最新の保持・押し出しメタデータ（リプレイ時は null）。 */
+  /** サーバーから取得した最新の保持・押し出しメタデータ（ローカルリプレイ時は null）。 */
   protected readonly serverRetention = computed(() =>
-    this.isReplay() ? null : this.queryState().retention,
+    this.isQueryBacked() ? this.queryState().retention : null,
   );
 
   /** サーバーリングバッファに残っている最古時刻（ms）。 */
@@ -441,8 +454,13 @@ export class CanPage {
     return params;
   });
 
-  /** 表示中のフレーム列（リプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
+  /** 表示中のフレーム列（サーバーリプレイ / ローカルリプレイ / サーバー履歴 / ライブ 10 Hz スナップショット）。 */
   protected readonly displayFrames = computed<readonly CanFrame[]>(() => {
+    if (this.isServerReplay()) {
+      return this.queryState().mode === 'scrollback'
+        ? this.queryState().frames
+        : (this.replayModel()?.frames ?? []);
+    }
     if (this.isReplay()) return this.replayModel()?.frames ?? [];
     if (this.queryState().mode === 'scrollback') return this.queryState().frames;
     return this.throttledLive().frames;
@@ -450,6 +468,7 @@ export class CanPage {
 
   /** サーバー側に現在の表示ウィンドウより古いフレームが存在し得るか。 */
   protected readonly hasServerOlder = computed(() => {
+    if (this.isServerReplay()) return this.queryState().hasOlder;
     if (this.isReplay()) return false;
     const runId = this.monitor.runId();
     const v = this.visibility();
@@ -465,11 +484,12 @@ export class CanPage {
 
   /** サーバー履歴表示中に新しい側のページがさらに残っているか。 */
   protected readonly hasServerNewer = computed(
-    () => this.isScrollback() && this.queryState().hasNewer,
+    () => (this.isScrollback() || this.isServerReplay()) && this.queryState().hasNewer,
   );
 
   /** クライアント 4,000 件ウィンドウを超える履歴がサーバーに存在し、フィルター時にサーバー検索すべきか。 */
   protected readonly hasDeepServerHistory = computed(() => {
+    if (this.isServerReplay()) return true;
     if (this.isReplay()) return false;
     const runId = this.monitor.runId();
     const v = this.visibility();
@@ -510,7 +530,7 @@ export class CanPage {
     const names = new Set<string>(
       this.isReplay() ? (this.replayModel()?.networks ?? []) : (this.summary()?.networks ?? []),
     );
-    if (!this.isReplay()) {
+    if (this.isQueryBacked()) {
       for (const net of this.queryState().networkSummaries) {
         if (net.name) names.add(net.name);
       }
@@ -622,9 +642,39 @@ export class CanPage {
   protected readonly tapAsymmetryActive = computed(() => hasTapAsymmetryFault(this.activeFaults()));
 
   /** 全表示フレームを `(network, id, extended)` 単位で集計した固定行一覧（リング押し出しから独立）。 */
-  protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() =>
-    this.isReplay() ? (this.replayModel()?.latest ?? []) : this.throttledLive().latest,
-  );
+  protected readonly allLatestEntries = computed<readonly CanLatestEntry[]>(() => {
+    if (this.isServerReplay()) {
+      const inlineLatest = this.replayModel()?.latest ?? [];
+      if (inlineLatest.length > 0) return inlineLatest;
+      return aggregateCanLatest(this.queryState().frames);
+    }
+    return this.isReplay() ? (this.replayModel()?.latest ?? []) : this.throttledLive().latest;
+  });
+
+  /** リプレイ時のステータス帯に表示する総フレーム数（サーバー `.canlog` 経由時はリング総数）。 */
+  protected readonly replayTotalFrames = computed(() => {
+    if (this.isServerReplay()) {
+      const retention = this.serverRetention();
+      if (retention !== null) return retention.total_frames;
+    }
+    return this.replayModel()?.frames.length ?? 0;
+  });
+
+  /** リプレイ時の実効 CAN 記録状態（`.canlog` にフレームがあれば `recorded` として扱う）。 */
+  protected readonly replayRecordingState = computed(() => {
+    if (this.isServerReplay() && (this.serverRetention()?.retained_frames ?? 0) > 0) {
+      return 'recorded' as const;
+    }
+    return this.replayModel()?.recordingState ?? 'not-recorded';
+  });
+
+  /** ライブ時のステータス帯に表示する保持フレーム数（C++ `CanRingLog` がある場合はサーバー保持数を反映）。 */
+  protected readonly liveBufferedFrames = computed(() => {
+    const displayed = this.displayFrames().length;
+    if (!this.hasServerRingLog()) return displayed;
+    const retention = this.serverRetention();
+    return retention ? Math.max(displayed, retention.retained_frames) : displayed;
+  });
 
   /** ID 別最新値に集計された総フレーム数（リング押し出しの影響を受けない）。 */
   protected readonly latestTotalFrames = computed(() => {
@@ -686,6 +736,12 @@ export class CanPage {
 
   /** 欠落カウントの内訳（0 より大きい項目のみ）。 */
   protected readonly dropBreakdown = computed<readonly DropBreakdownItem[]>(() => {
+    if (this.isServerReplay()) {
+      const untimed = this.serverRetention()?.untimed_dropped ?? 0;
+      return untimed > 0
+        ? [{ key: 'untimed', label: $localize`時刻なし除外`, count: untimed }]
+        : [];
+    }
     if (this.isReplay()) {
       const dropped = this.replayModel()?.dropped;
       if (!dropped || dropped.total <= 0) return [];
@@ -700,6 +756,7 @@ export class CanPage {
     }
     const summaryDrops = this.summary()?.dropped;
     const clientDropped = this.snapshot().clientDropped;
+    const ringLogBacked = this.hasServerRingLog();
     const items: DropBreakdownItem[] = [];
     if ((summaryDrops?.queue ?? 0) > 0) {
       items.push({ key: 'queue', label: $localize`キュー超過`, count: summaryDrops!.queue });
@@ -710,7 +767,9 @@ export class CanPage {
     if ((summaryDrops?.untimed ?? 0) > 0) {
       items.push({ key: 'untimed', label: $localize`時刻なし除外`, count: summaryDrops!.untimed });
     }
-    if ((summaryDrops?.buffer ?? 0) > 0) {
+    // C++ CanRingLog が裏付けている場合、Python CanTraceStore (4,000 件 WS 末尾窓) の buffer 押し出しは
+    // データ欠落ではないため除外する。CanRingLog がない（スタンドアロン外部モニター等）場合は従来どおり警告する。
+    if (!ringLogBacked && (summaryDrops?.buffer ?? 0) > 0) {
       items.push({
         key: 'buffer',
         label: $localize`サーバーバッファ上限`,
@@ -727,12 +786,21 @@ export class CanPage {
     return items;
   });
 
-  /** 欠落の合計（リプレイ時は記録欠落、ライブ時はサーバー側 + WS クライアント側）。 */
+  /** 欠落の合計（リプレイ時は記録欠落、ライブ時は真のデータ欠落のみ集計）。 */
   protected readonly totalDropped = computed(() => {
+    if (this.isServerReplay()) {
+      return this.serverRetention()?.untimed_dropped ?? 0;
+    }
     if (this.isReplay()) {
       return this.replayModel()?.droppedCount ?? 0;
     }
     const summaryDrops = this.summary()?.dropped;
+    if (this.hasServerRingLog()) {
+      const nonBufferTotal = Math.max(0, (summaryDrops?.total ?? 0) - (summaryDrops?.buffer ?? 0));
+      const bucketSum =
+        (summaryDrops?.queue ?? 0) + (summaryDrops?.stream ?? 0) + (summaryDrops?.untimed ?? 0);
+      return Math.max(nonBufferTotal, bucketSum) + this.snapshot().clientDropped;
+    }
     const bucketSum =
       (summaryDrops?.queue ?? 0) +
       (summaryDrops?.stream ?? 0) +
@@ -834,8 +902,6 @@ export class CanPage {
   protected readonly formatInterval = formatIntervalMs;
 
   constructor() {
-    // この画面が開いている間だけライブ CAN フレーム購読を有効化する（離脱時に自動で unwatch_can）
-    this.monitor.watch();
     const stopQuerySub = this.queryController.subscribe((next) => this.queryState.set(next));
     this.destroyRef.onDestroy(() => {
       stopQuerySub();
@@ -844,31 +910,46 @@ export class CanPage {
       this.queryController.dispose();
     });
 
-    // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ時は停止）
+    // ライブ表示中のみ watch_can を購読し、リプレイ中は unwatch_can で停止する（離脱時も自動で unwatch_can）
+    effect((onCleanup) => {
+      if (this.isReplay()) return;
+      const stopWatch = runInInjectionContext(this.injector, () => this.monitor.watch());
+      onCleanup(() => stopWatch());
+    });
+
+    // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ・切断時はリセット）
     effect(() => {
       if (this.isReplay()) {
-        this.clearServerFilterTimer();
-        this.lastFetchedOverviewKey = null;
-        this.queryController.dispose();
         return;
       }
       const runId = this.monitor.runId();
       const vis = this.visibility();
-      this.queryController.setRun(runId);
       if (!runId || (vis !== 'recording' && vis !== 'ended')) {
+        this.clearServerFilterTimer();
         this.lastFetchedOverviewKey = null;
+        this.hasServerRingLog.set(false);
+        this.queryController.setRun(null);
         return;
       }
+      if (untracked(() => this.queryState().runId) !== runId) {
+        this.hasServerRingLog.set(false);
+      }
+      this.queryController.setRun(runId);
       const overviewKey = `${runId}:${vis}`;
       if (overviewKey !== this.lastFetchedOverviewKey) {
         this.lastFetchedOverviewKey = overviewKey;
         const filter = untracked(() => this.serverFilterParams());
-        void this.queryController.refreshSummary();
+        void this.queryController.refreshSummary().then((resp) => {
+          if (this.isReplay() || this.monitor.runId() !== runId) return;
+          this.hasServerRingLog.set(
+            Boolean(resp && resp.format !== null && resp.retention.available),
+          );
+        });
         void this.queryController.loadBuckets(filter);
       }
     });
 
-    // クライアント保持上限を超える長期記録でフィルターが変わったらサーバー側クエリと密度バーを更新する
+    // クライアント保持上限を超える長期記録（およびサーバーリプレイ）でフィルターが変わったらサーバー側クエリと密度バーを更新する
     effect(() => {
       const deep = this.hasDeepServerHistory();
       const filter = this.serverFilterParams();
@@ -881,7 +962,11 @@ export class CanPage {
       }
       if (key === this.lastServerFilterKey) return;
       this.lastServerFilterKey = key;
-      if (!activeFilters && !untracked(() => this.isScrollback())) {
+      if (
+        !activeFilters &&
+        !untracked(() => this.isScrollback()) &&
+        !untracked(() => this.isServerReplay())
+      ) {
         // ライブ末尾復帰後にフィルターを解除した場合も、密度バーを無フィルターへ戻す
         this.clearServerFilterTimer();
         void this.queryController.loadBuckets(filter);
@@ -990,9 +1075,15 @@ export class CanPage {
           ) {
             this.focusAppliedKey = null;
             this.pendingFocusScroll = nextAt !== null;
+            if (this.isServerReplay() && nextAt !== null) {
+              this.clearServerFilterTimer();
+              this.renderWindow.set(MAX_WINDOW_ROWS);
+              void this.queryController.jumpToTime(nextAt, { filter: this.serverFilterParams() });
+            }
             return EMPTY;
           }
 
+          this.resetQueryForReplayTransition();
           this.replaySourceKind.set('url');
           this.replayModel.set(null);
           this.replayError.set(null);
@@ -1014,11 +1105,13 @@ export class CanPage {
       const model = this.replayModel();
       const reqSeq = this.focusRequestSeq();
       if (atMs === null || !model) return;
+      const serverBacked = this.isServerReplay();
+      if (serverBacked && this.queryState().loading) return;
       const filtered = this.filteredFrames();
       const match = findNearestFrameMatch(filtered, atMs);
       if (!match) return;
 
-      const key = `${this.replayVersion()}:${atMs}:${reqSeq}`;
+      const key = `${this.replayVersion()}:${serverBacked ? 'server' : 'inline'}:${atMs}:${reqSeq}`;
       if (this.focusAppliedKey !== key) {
         const needed = filtered.length - match.primaryIndex;
         if (untracked(() => this.renderWindow()) < needed) {
@@ -1146,6 +1239,7 @@ export class CanPage {
     if (!file) return;
 
     this.cancelUrlLoad$.next();
+    this.resetQueryForReplayTransition();
     const seq = ++this.fileLoadSeq;
     this.replaySourceKind.set('file');
     this.replayModel.set(null);
@@ -1190,6 +1284,11 @@ export class CanPage {
     this.focusAtMs.set(at);
     this.replayCursorAtMs.set(at);
     this.focusRequestSeq.update((v) => v + 1);
+    if (this.isServerReplay()) {
+      this.clearServerFilterTimer();
+      this.renderWindow.set(MAX_WINDOW_ROWS);
+      void this.queryController.jumpToTime(at, { filter: this.serverFilterParams() });
+    }
   }
 
   protected focusAtFault(fault: CanReplayFault): void {
@@ -1201,6 +1300,11 @@ export class CanPage {
     this.focusAtMs.set(at);
     this.replayCursorAtMs.set(at);
     this.focusRequestSeq.update((v) => v + 1);
+    if (this.isServerReplay()) {
+      this.clearServerFilterTimer();
+      this.renderWindow.set(MAX_WINDOW_ROWS);
+      void this.queryController.jumpToTime(at, { filter: this.serverFilterParams() });
+    }
   }
 
   protected openTimelineAt(atMs: number | null): void {
@@ -1275,10 +1379,13 @@ export class CanPage {
   }
 
   protected jumpToBucketMs(targetMs: number): void {
-    if (this.isReplay()) return;
+    if (this.isReplay() && !this.isServerReplay()) return;
     this.clearServerFilterTimer();
     if (this.isLiveRunning() && !this.pausedFollow()) {
       this.monitor.pauseFollow(this.simTime.simMs());
+    }
+    if (this.isServerReplay()) {
+      this.replayCursorAtMs.set(targetMs);
     }
     this.viewKind.set('trace');
     this.renderWindow.set(MAX_WINDOW_ROWS);
@@ -1357,7 +1464,7 @@ export class CanPage {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
     if (
-      !this.isReplay() &&
+      this.isQueryBacked() &&
       top <= 8 &&
       scrolledUp &&
       this.hiddenEarlierCount() === 0 &&
@@ -1375,7 +1482,7 @@ export class CanPage {
       this.monitor.pauseFollow(this.simTime.simMs());
     }
     this.renderWindow.set(MAX_WINDOW_ROWS);
-    if (this.isScrollback()) {
+    if (this.isScrollback() || this.isServerReplay()) {
       void this.queryController.loadOlder();
       return;
     }
@@ -1440,6 +1547,13 @@ export class CanPage {
       this.replaySourceKind.set(kind);
       this.replayModel.set(result.model);
       this.replayError.set(null);
+      if (
+        kind === 'url' &&
+        result.model.runId !== null &&
+        (result.model.canLog !== null || result.model.recordingState === 'recorded')
+      ) {
+        this.probeServerReplay(result.model.runId, this.replayVersion());
+      }
       return;
     }
     this.replaySourceKind.set(kind);
@@ -1447,7 +1561,51 @@ export class CanPage {
     this.replayError.set(replayErrorText(result));
   }
 
+  private probeServerReplay(runId: string, version: number): void {
+    this.clearServerFilterTimer();
+    this.serverReplayRunId.set(null);
+    this.hasServerRingLog.set(false);
+    this.queryController.setRun(null);
+    this.queryController.setRun(runId);
+    void this.queryController.refreshSummary().then((resp) => {
+      if (
+        this.replayVersion() !== version ||
+        this.replaySourceKind() !== 'url' ||
+        this.replayModel()?.runId !== runId
+      ) {
+        return;
+      }
+      if (!resp || resp.format === null || !resp.retention.available) {
+        this.queryController.setRun(null);
+        return;
+      }
+      this.hasServerRingLog.set(true);
+      this.serverReplayRunId.set(runId);
+      const filter = untracked(() => this.serverFilterParams());
+      this.lastServerFilterKey = JSON.stringify(filter);
+      if (resp.retention.retained_frames > 0) {
+        this.renderWindow.set(MAX_WINDOW_ROWS);
+        void this.queryController.loadBuckets(filter);
+        const atMs = untracked(() => this.focusAtMs());
+        if (atMs !== null) {
+          void this.queryController.jumpToTime(atMs, { filter });
+        } else {
+          void this.queryController.queryLatest(filter);
+        }
+      }
+    });
+  }
+
+  private resetQueryForReplayTransition(): void {
+    this.clearServerFilterTimer();
+    this.lastFetchedOverviewKey = null;
+    this.serverReplayRunId.set(null);
+    this.hasServerRingLog.set(false);
+    this.queryController.setRun(null);
+  }
+
   private clearReplayState(): void {
+    this.resetQueryForReplayTransition();
     this.replaySourceKind.set(null);
     this.replayModel.set(null);
     this.replayError.set(null);

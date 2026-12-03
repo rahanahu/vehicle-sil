@@ -7,6 +7,7 @@ import {
   CanReplayLoader,
   activeFaultsAt,
   buildStandaloneTimelineUrl,
+  extractTimelineRunId,
   findNearestFrameMatch,
   hasTapAsymmetryFault,
   isValidTimelineApiPath,
@@ -15,7 +16,9 @@ import {
   parseCanReplayTimeline,
   parseCanViewParam,
   parseFiniteNonNegativeMs,
+  parseReplayFaults,
 } from './can-replay';
+import { isFaultActiveAt, readFaults } from '@vehicle-sil/gui-client/timeline';
 
 function baseTimeline(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -51,6 +54,8 @@ describe('can-replay', () => {
     it('accepts same-origin api/timeline/<id> paths with or without leading slash', () => {
       expect(normalizeTimelineApiPath('api/timeline/run-1')).toBe('api/timeline/run-1');
       expect(normalizeTimelineApiPath('/api/timeline/run_2.json')).toBe('api/timeline/run_2.json');
+      expect(extractTimelineRunId('/api/timeline/run-1')).toBe('run-1');
+      expect(extractTimelineRunId('https://evil.example/api/timeline/1')).toBeNull();
       expect(isValidTimelineApiPath('api/timeline/abc-123_4.5')).toBe(true);
     });
 
@@ -197,18 +202,121 @@ describe('can-replay', () => {
         expect(empty.model.networks).toEqual(['J1939_CAN']);
       }
 
-      const fallbackDropped = parseCanReplayTimeline(
+      // Undocumented legacy top-level can_frames_dropped is ignored; limits.can_dropped is authoritative
+      const unknownDroppedKey = parseCanReplayTimeline(
         baseTimeline({
           can_frames: [],
           can_frames_dropped: 7,
           limits: { dropped: [] },
         }),
       );
-      expect(fallbackDropped.ok).toBe(true);
-      if (fallbackDropped.ok) {
-        expect(fallbackDropped.model.droppedCount).toBe(7);
-        expect(fallbackDropped.model.dropped).toEqual({ total: 7, limit: 7, untimed: 0 });
+      expect(unknownDroppedKey.ok).toBe(true);
+      if (unknownDroppedKey.ok) {
+        expect(unknownDroppedKey.model.droppedCount).toBe(0);
+        expect(unknownDroppedKey.model.dropped).toEqual({ total: 0, limit: 0, untimed: 0 });
       }
+    });
+
+    it('enforces 4-bit CAN/CAN-FD DLC 0..15 while preserving 64-byte CAN FD payloads and maps omitted DLC to 4-bit codes', () => {
+      const payload64 = 'AA'.repeat(64);
+      const payload12 = 'BB'.repeat(12);
+      const validFd = parseCanReplayTimeline(
+        baseTimeline({
+          can_frames: [
+            {
+              at_ms: 10,
+              network: 'FD_CAN',
+              id: 0x123,
+              extended: false,
+              fd: true,
+              dlc: 15,
+              data: payload64,
+            },
+            {
+              at_ms: 20,
+              network: 'FD_CAN',
+              id: 0x124,
+              extended: false,
+              fd: true,
+              data: payload12,
+            },
+            {
+              at_ms: 30,
+              network: 'FD_CAN',
+              id: 0x125,
+              extended: false,
+              fd: true,
+              data: payload64,
+            },
+          ],
+        }),
+      );
+      expect(validFd.ok).toBe(true);
+      if (validFd.ok) {
+        expect(validFd.model.frames[0].dlc).toBe(15);
+        expect(validFd.model.frames[0].dataHex).toBe(payload64);
+        // Omitted DLC derives 4-bit CAN FD DLC code (12 bytes -> 9, 64 bytes -> 15)
+        expect(validFd.model.frames[1].dlc).toBe(9);
+        expect(validFd.model.frames[2].dlc).toBe(15);
+      }
+
+      for (const badDlc of [-1, 16, 64, 1.5]) {
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              can_frames: [
+                {
+                  at_ms: 10,
+                  network: 'FD_CAN',
+                  id: 0x123,
+                  extended: false,
+                  fd: true,
+                  dlc: badDlc,
+                  data: payload64,
+                },
+              ],
+            }),
+          ),
+          `dlc=${badDlc}`,
+        ).toMatchObject({ ok: false, code: 'invalid-structure', detail: 'can_frames[0].dlc' });
+      }
+    });
+
+    it('parses optional can_log metadata and runId from server timeline URLs', () => {
+      const parsed = parseCanReplayTimeline(
+        baseTimeline({
+          can_log: {
+            format: 1,
+            max_bytes: 67_108_864,
+            total_frames: 25_000,
+            retained_frames: 25_000,
+            dropped_frames: 0,
+            untimed_dropped: 2,
+            oldest_seq: 1,
+            latest_seq: 25_000,
+            oldest_ms: 1.5,
+            latest_ms: 2500.5,
+          },
+        }),
+        { sourceUrl: 'api/timeline/run-big' },
+      );
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.model.runId).toBe('run-big');
+      expect(parsed.model.recordingState).toBe('recorded');
+      expect(parsed.model.canLog).toEqual({
+        format: 1,
+        maxBytes: 67_108_864,
+        totalFrames: 25_000,
+        retainedFrames: 25_000,
+        droppedFrames: 0,
+        untimedDropped: 2,
+        oldestSeq: 1,
+        latestSeq: 25_000,
+        oldestMs: 1.5,
+        latestMs: 2500.5,
+      });
+      expect(parsed.model.durationMs).toBe(2500.5);
     });
 
     it('rejects malformed JSON, non-timeline payloads, unsupported formats, invalid frames, and prototype pollution safely', () => {
@@ -456,6 +564,28 @@ describe('can-replay', () => {
       // Unapplied fault is never active
       expect(activeFaultsAt(faults, 400)).toEqual([]);
       expect(activeFaultsAt(faults, null)).toEqual([]);
+
+      // Verify exact parity with shared gui/timeline exports
+      const rawFaults = [
+        {
+          index: 0,
+          placement: 'can_bus_simulator',
+          network: 'CAN1',
+          participant: 'Brake',
+          controller: 'CanCtrl0',
+          direction: 'rx',
+          requested_start_ms: 100,
+          requested_end_ms: 200,
+          effective_start_ms: 100,
+          effective_end_ms: 200,
+          end_reason: 'requested_end',
+          drop_counts: { tx_canceled: 0, rx_suppressed: 5 },
+          matched_controllers: 1,
+        },
+      ];
+      expect(parseReplayFaults(rawFaults)).toEqual(readFaults(rawFaults));
+      expect(isFaultActiveAt(faults[0], 100)).toBe(true);
+      expect(isFaultActiveAt(faults[0], 200)).toBe(false);
     });
   });
 });

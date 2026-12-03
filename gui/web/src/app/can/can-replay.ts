@@ -9,13 +9,20 @@ import {
   aggregateCanLatest,
   createLazyCanFrame,
 } from '@vehicle-sil/gui-client';
+import {
+  VehicleSilTimelineFault,
+  VehicleSilTimelineFaultDropCounts,
+  isFaultActiveAt,
+  readFaults,
+} from '@vehicle-sil/gui-client/timeline';
 import { Observable, catchError, map, of } from 'rxjs';
 
 const TIMELINE_API_PATH_RE = /^\/?api\/timeline\/([A-Za-z0-9_.-]+)$/;
 const EXPECTED_TIMELINE_FORMAT = 2;
 const MAX_STD_CAN_ID = 0x7ff;
 const MAX_EXT_CAN_ID = 0x1fffffff;
-const MAX_CAN_FD_DLC = 64;
+const MAX_CAN_DLC = 15;
+const CAN_FD_PAYLOAD_LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64] as const;
 
 /** タイムラインにおける CAN 記録の有無と件数区分。 */
 export type CanReplayRecordingState = 'recorded' | 'empty' | 'not-recorded';
@@ -30,30 +37,25 @@ export interface CanReplayDropSummary {
   untimed: number;
 }
 
-/** 選択的通信障害で記録されたドロップ件数の内訳。 */
-export interface CanReplayFaultDropCounts {
-  readonly txCanceled: number;
-  readonly rxSuppressed: number;
+/** タイムライン `can_log` に記録されたサイドカー `.canlog` の保持メタデータ。 */
+export interface CanReplayCanLogMeta {
+  readonly format: number;
+  readonly maxBytes: number;
+  readonly totalFrames: number;
+  readonly retainedFrames: number;
+  readonly droppedFrames: number;
+  readonly untimedDropped: number;
+  readonly oldestSeq: number;
+  readonly latestSeq: number;
+  readonly oldestMs: number | null;
+  readonly latestMs: number | null;
 }
 
+/** 選択的通信障害で記録されたドロップ件数の内訳。 */
+export type CanReplayFaultDropCounts = VehicleSilTimelineFaultDropCounts;
+
 /** タイムライン `faults[]` に記録された選択的通信障害 1 件の正規化モデル。 */
-export interface CanReplayFault {
-  readonly index: number;
-  readonly placement: string;
-  readonly network: string;
-  readonly participant: string;
-  readonly controller: string | null;
-  readonly direction: string;
-  readonly requestedStartMs: number;
-  readonly requestedEndMs: number | null;
-  readonly effectiveStartMs: number | null;
-  readonly effectiveEndMs: number | null;
-  readonly endReason: string;
-  readonly dropCounts: CanReplayFaultDropCounts;
-  readonly matchedControllers: number;
-  /** `effectiveStartMs` / `effectiveEndMs` がともに有限値かつ `effectiveEndMs >= effectiveStartMs` のとき true。 */
-  readonly applied: boolean;
-}
+export type CanReplayFault = VehicleSilTimelineFault;
 
 /** `/can` のポストラン・リプレイ表示用モデル。 */
 export interface CanReplayModel {
@@ -68,6 +70,8 @@ export interface CanReplayModel {
   readonly failureAtMs: number | null;
   readonly durationMs: number | null;
   readonly sourceUrl: string | null;
+  readonly runId: string | null;
+  readonly canLog: CanReplayCanLogMeta | null;
   readonly maxAtMs: number | null;
 }
 
@@ -114,17 +118,26 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 /**
- * `?timeline=` クエリ引数およびサーバーのタイムライン URL を厳密に検証し、
- * 同一オリジンの相対 API パス（`api/timeline/<run_id>`）へ正規化する。
- * 外部 URL・`//`・`..` トラバーサル・クエリ・フラグメントはすべて `null` で拒否する。
+ * `?timeline=` クエリ引数およびサーバーのタイムライン URL から `<run_id>` を抽出する。
+ * 不正なパス・トラバーサル・外部 URL は `null` を返す。
  */
-export function normalizeTimelineApiPath(raw: string | null | undefined): string | null {
+export function extractTimelineRunId(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const match = TIMELINE_API_PATH_RE.exec(raw);
   if (!match) return null;
   const runId = match[1];
   if (runId === '.' || runId === '..' || runId.includes('..')) return null;
-  return `api/timeline/${runId}`;
+  return runId;
+}
+
+/**
+ * `?timeline=` クエリ引数およびサーバーのタイムライン URL を厳密に検証し、
+ * 同一オリジンの相対 API パス（`api/timeline/<run_id>`）へ正規化する。
+ * 外部 URL・`//`・`..` トラバーサル・クエリ・フラグメントはすべて `null` で拒否する。
+ */
+export function normalizeTimelineApiPath(raw: string | null | undefined): string | null {
+  const runId = extractTimelineRunId(raw);
+  return runId ? `api/timeline/${runId}` : null;
 }
 
 /** タイムライン API パスが同一オリジンの安全な形式かを返す。 */
@@ -200,82 +213,11 @@ export function findNearestFrameMatch(
 }
 
 /**
- * タイムラインの省略可能フィールド `faults[]` を安全に正規化する。
+ * タイムラインの省略可能フィールド `faults[]` を `gui/timeline` の共通リーダーで正規化する。
  * `faults` を持たない従来の format-2 タイムラインでも空配列を返し、読み込みを壊さない。
  */
 export function parseReplayFaults(raw: unknown): CanReplayFault[] {
-  if (!Array.isArray(raw)) return [];
-  const faults: CanReplayFault[] = [];
-  for (const item of raw) {
-    if (!isPlainObject(item)) continue;
-    if (!hasOwn(item, 'requested_start_ms') || !isFiniteNonNegative(item['requested_start_ms'])) {
-      continue;
-    }
-    const requestedStartMs = item['requested_start_ms'];
-    const rawIndex = hasOwn(item, 'index') ? item['index'] : undefined;
-    const index =
-      typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0
-        ? rawIndex
-        : faults.length;
-    const requestedEndMs =
-      hasOwn(item, 'requested_end_ms') && isFiniteNonNegative(item['requested_end_ms'])
-        ? item['requested_end_ms']
-        : null;
-    const effectiveStartMs =
-      hasOwn(item, 'effective_start_ms') && isFiniteNonNegative(item['effective_start_ms'])
-        ? item['effective_start_ms']
-        : null;
-    const effectiveEndMs =
-      hasOwn(item, 'effective_end_ms') && isFiniteNonNegative(item['effective_end_ms'])
-        ? item['effective_end_ms']
-        : null;
-    const applied =
-      effectiveStartMs !== null && effectiveEndMs !== null && effectiveEndMs >= effectiveStartMs;
-
-    const rawDrop =
-      hasOwn(item, 'drop_counts') && isPlainObject(item['drop_counts'])
-        ? item['drop_counts']
-        : null;
-    const txCanceled =
-      rawDrop && hasOwn(rawDrop, 'tx_canceled') && isFiniteNonNegative(rawDrop['tx_canceled'])
-        ? Math.trunc(rawDrop['tx_canceled'])
-        : 0;
-    const rxSuppressed =
-      rawDrop && hasOwn(rawDrop, 'rx_suppressed') && isFiniteNonNegative(rawDrop['rx_suppressed'])
-        ? Math.trunc(rawDrop['rx_suppressed'])
-        : 0;
-    const matchedControllers =
-      hasOwn(item, 'matched_controllers') && isFiniteNonNegative(item['matched_controllers'])
-        ? Math.trunc(item['matched_controllers'])
-        : 0;
-
-    faults.push({
-      index,
-      placement:
-        hasOwn(item, 'placement') && typeof item['placement'] === 'string' ? item['placement'] : '',
-      network:
-        hasOwn(item, 'network') && typeof item['network'] === 'string' ? item['network'] : '',
-      participant:
-        hasOwn(item, 'participant') && typeof item['participant'] === 'string'
-          ? item['participant']
-          : '',
-      controller: hasOwn(item, 'controller') ? nonEmptyString(item['controller']) : null,
-      direction:
-        hasOwn(item, 'direction') && typeof item['direction'] === 'string' ? item['direction'] : '',
-      requestedStartMs,
-      requestedEndMs,
-      effectiveStartMs,
-      effectiveEndMs,
-      endReason:
-        hasOwn(item, 'end_reason') && typeof item['end_reason'] === 'string'
-          ? item['end_reason']
-          : '',
-      dropCounts: { txCanceled, rxSuppressed },
-      matchedControllers,
-      applied,
-    });
-  }
-  return faults;
+  return readFaults(raw);
 }
 
 /**
@@ -287,15 +229,53 @@ export function activeFaultsAt(
   atMs: number | null,
 ): readonly CanReplayFault[] {
   if (atMs === null || !Number.isFinite(atMs) || faults.length === 0) return [];
-  return faults.filter((fault) => {
-    if (!fault.applied || fault.effectiveStartMs === null || fault.effectiveEndMs === null) {
-      return false;
-    }
-    if (fault.effectiveStartMs === fault.effectiveEndMs) {
-      return atMs === fault.effectiveStartMs;
-    }
-    return atMs >= fault.effectiveStartMs && atMs < fault.effectiveEndMs;
-  });
+  return faults.filter((fault) => isFaultActiveAt(fault, atMs));
+}
+
+function payloadLengthToDlc(byteLength: number): number {
+  if (byteLength <= 8) return Math.max(0, byteLength);
+  for (let dlc = 9; dlc <= MAX_CAN_DLC; dlc++) {
+    if (byteLength <= CAN_FD_PAYLOAD_LENGTHS[dlc]) return dlc;
+  }
+  return MAX_CAN_DLC;
+}
+
+function parseCanLogMeta(raw: unknown): CanReplayCanLogMeta | null {
+  if (!isPlainObject(raw)) return null;
+  const format = raw['format'];
+  if (typeof format !== 'number' || !Number.isInteger(format) || format < 1) return null;
+  const maxBytes =
+    isFiniteNonNegative(raw['max_bytes']) && raw['max_bytes'] >= 1
+      ? Math.trunc(raw['max_bytes'])
+      : 0;
+  const totalFrames = isFiniteNonNegative(raw['total_frames'])
+    ? Math.trunc(raw['total_frames'])
+    : 0;
+  const retainedFrames = isFiniteNonNegative(raw['retained_frames'])
+    ? Math.trunc(raw['retained_frames'])
+    : 0;
+  const droppedFrames = isFiniteNonNegative(raw['dropped_frames'])
+    ? Math.trunc(raw['dropped_frames'])
+    : 0;
+  const untimedDropped = isFiniteNonNegative(raw['untimed_dropped'])
+    ? Math.trunc(raw['untimed_dropped'])
+    : 0;
+  const oldestSeq = isFiniteNonNegative(raw['oldest_seq']) ? Math.trunc(raw['oldest_seq']) : 0;
+  const latestSeq = isFiniteNonNegative(raw['latest_seq']) ? Math.trunc(raw['latest_seq']) : 0;
+  const oldestMs = isFiniteNonNegative(raw['oldest_ms']) ? raw['oldest_ms'] : null;
+  const latestMs = isFiniteNonNegative(raw['latest_ms']) ? raw['latest_ms'] : null;
+  return {
+    format,
+    maxBytes,
+    totalFrames,
+    retainedFrames,
+    droppedFrames,
+    untimedDropped,
+    oldestSeq,
+    latestSeq,
+    oldestMs,
+    latestMs,
+  };
 }
 
 /**
@@ -344,8 +324,8 @@ function extractTitle(
 /**
  * `vehicle_sil_timeline` (format 2) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
  *
- * - `can_frames === undefined`（未記録）、`can_frames: []`（0 件記録）、欠落（`limits.can_dropped` /
- *   `can_frames_dropped`）を厳密に区別する。
+ * - `can_frames === undefined`（未記録）、`can_frames: []`（0 件記録）、欠落（`limits.can_dropped`）を
+ *   厳密に区別する。
  * - 不正 JSON・非タイムラインファイル・未対応フォーマット・不正フィールドを明示エラーで返す。
  */
 export function parseCanReplayTimeline(
@@ -455,7 +435,7 @@ export function parseCanReplayTimeline(
           typeof raw['dlc'] !== 'number' ||
           !Number.isInteger(raw['dlc']) ||
           raw['dlc'] < 0 ||
-          raw['dlc'] > MAX_CAN_FD_DLC
+          raw['dlc'] > MAX_CAN_DLC
         ) {
           return { ok: false, code: 'invalid-structure', detail: `can_frames[${i}].dlc` };
         }
@@ -463,7 +443,7 @@ export function parseCanReplayTimeline(
       const dlc =
         hasOwn(raw, 'dlc') && typeof raw['dlc'] === 'number'
           ? raw['dlc']
-          : Math.floor(dataHex.length / 2);
+          : payloadLengthToDlc(Math.floor(dataHex.length / 2));
 
       if (hasOwn(raw, 'rtr') && raw['rtr'] !== undefined && typeof raw['rtr'] !== 'boolean') {
         return { ok: false, code: 'invalid-structure', detail: `can_frames[${i}].rtr` };
@@ -514,10 +494,8 @@ export function parseCanReplayTimeline(
 
   let limitDropped = 0;
   let untimedDropped = 0;
-  let sawLimitsCanDropped = false;
   const limits = hasOwn(doc, 'limits') && isPlainObject(doc['limits']) ? doc['limits'] : null;
   if (limits && hasOwn(limits, 'can_dropped') && Array.isArray(limits['can_dropped'])) {
-    sawLimitsCanDropped = true;
     for (const entry of limits['can_dropped'] as unknown[]) {
       if (!isPlainObject(entry)) continue;
       if (typeof entry['network'] === 'string' && entry['network']) {
@@ -541,37 +519,37 @@ export function parseCanReplayTimeline(
       }
     }
   }
-  if (
-    !sawLimitsCanDropped &&
-    hasOwn(doc, 'can_frames_dropped') &&
-    typeof doc['can_frames_dropped'] === 'number' &&
-    Number.isFinite(doc['can_frames_dropped']) &&
-    doc['can_frames_dropped'] > 0
-  ) {
-    limitDropped += Math.trunc(doc['can_frames_dropped']);
-  }
 
+  const canLog = parseCanLogMeta(hasOwn(doc, 'can_log') ? doc['can_log'] : undefined);
   const droppedCount = limitDropped + untimedDropped;
-  const recordingState: CanReplayRecordingState = !hasCanFramesProp
-    ? 'not-recorded'
-    : frames.length === 0
-      ? 'empty'
-      : 'recorded';
+  const recordingState: CanReplayRecordingState =
+    !hasCanFramesProp && canLog === null
+      ? 'not-recorded'
+      : frames.length === 0 && (canLog === null || canLog.retainedFrames === 0)
+        ? 'empty'
+        : 'recorded';
 
   const recordedToMs =
     hasOwn(doc, 'recorded_to_ms') && isFiniteNonNegative(doc['recorded_to_ms'])
       ? doc['recorded_to_ms']
       : null;
+  const effectiveMaxAtMs =
+    canLog !== null && canLog.latestMs !== null
+      ? maxAtMs !== null
+        ? Math.max(maxAtMs, canLog.latestMs)
+        : canLog.latestMs
+      : maxAtMs;
   const durationMs =
-    recordedToMs !== null && maxAtMs !== null
-      ? Math.max(recordedToMs, maxAtMs)
-      : (recordedToMs ?? maxAtMs);
+    recordedToMs !== null && effectiveMaxAtMs !== null
+      ? Math.max(recordedToMs, effectiveMaxAtMs)
+      : (recordedToMs ?? effectiveMaxAtMs);
 
   const steps =
     hasOwn(doc, 'steps') && Array.isArray(doc['steps']) ? (doc['steps'] as unknown[]) : [];
   const failureAtMs = extractFailureAtMs(steps);
   const faults = parseReplayFaults(hasOwn(doc, 'faults') ? doc['faults'] : undefined);
   const sourceUrl = options.sourceUrl ?? null;
+  const runId = extractTimelineRunId(sourceUrl);
 
   return {
     ok: true,
@@ -591,7 +569,9 @@ export function parseCanReplayTimeline(
       failureAtMs,
       durationMs,
       sourceUrl,
-      maxAtMs,
+      runId,
+      canLog,
+      maxAtMs: effectiveMaxAtMs,
     },
   };
 }

@@ -263,7 +263,9 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
         decodeJ1939Id,
         filterCanFrames,
         filterEcuEvents,
+        isFaultActiveAt,
         modelMetadata,
+        readFaults,
         readTimeline,
         valueAt,
       } from ${JSON.stringify(pathToFileURL(mjsPath).href)};
@@ -273,7 +275,9 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
 
       // globalThis compatibility stays intact.
       assert.equal(globalThis.VehicleSilTimeline?.readTimeline, readTimeline);
+      assert.equal(globalThis.VehicleSilTimeline?.readFaults, readFaults);
       assert.equal(globalThis.VehicleSilTimeline?.buildModel, buildModel);
+      assert.equal(globalThis.VehicleSilTimeline?.isFaultActiveAt, isFaultActiveAt);
       assert.equal(globalThis.VehicleSilTimelineMessages, TIMELINE_MESSAGES);
       assert.equal(typeof TIMELINE_MESSAGES.en['page.title'], 'string');
       assert.equal(typeof TIMELINE_MESSAGES.ja['page.title'], 'string');
@@ -355,6 +359,27 @@ test('TL-2: built ESM bundle imports in DOM-less Node and exports working analys
       });
       assert.equal(filteredEvents.length, 1);
       assert.equal(filteredEvents[0].atMs, 80);
+
+      // Fault parser & half-open active-interval predicate.
+      const parsedFaults = readFaults([
+        {
+          index: 0,
+          placement: 'can_bus_simulator',
+          network: 'can0',
+          participant: 'Brake',
+          direction: 'rx',
+          requested_start_ms: 20,
+          requested_end_ms: 60,
+          effective_start_ms: 20,
+          effective_end_ms: 60,
+          end_reason: 'requested_end',
+          drop_counts: { tx_canceled: 0, rx_suppressed: 2 },
+          matched_controllers: 1,
+        },
+      ]);
+      assert.equal(parsedFaults.length, 1);
+      assert.equal(isFaultActiveAt(parsedFaults[0], 20), true);
+      assert.equal(isFaultActiveAt(parsedFaults[0], 60), false);
     `;
 
     execFileSync(process.execPath, ['--input-type=module', '-e', script], {
@@ -386,7 +411,9 @@ import {
   decodeJ1939Id,
   filterCanFrames,
   filterEcuEvents,
+  isFaultActiveAt,
   modelMetadata,
+  readFaults,
   readTimeline,
   valueAt,
 } from './vehicle-sil-timeline.js';
@@ -456,6 +483,8 @@ if (parsed.timeline) {
   const attrsBad: VehicleSilTimelineAttributes = { compact: false };
   const propsOk: VehicleSilTimelineProperties = { compact: false, lang: 'en', data: doc };
   const faultList: VehicleSilTimelineFault[] = model.faults;
+  const parsedFaultList: VehicleSilTimelineFault[] = readFaults(doc.faults);
+  const faultActive: boolean = parsedFaultList.some((f) => isFaultActiveAt(f, 10));
   const metaFaults: VehicleSilTimelineFault[] | undefined = meta.faults;
   const faultPart: VehicleSilTimelinePart = 'faults';
   el.addEventListener('opencan', (ev) => {
@@ -463,7 +492,22 @@ if (parsed.timeline) {
     void [detail.atMs, detail.fault.placement, detail.fault.dropCounts.txCanceled];
   });
 
-  void [meta, val, j1939, frames, events, attrsOk1, attrsOk2, attrsBad, propsOk, faultList, metaFaults, faultPart];
+  void [
+    meta,
+    val,
+    j1939,
+    frames,
+    events,
+    attrsOk1,
+    attrsOk2,
+    attrsBad,
+    propsOk,
+    faultList,
+    parsedFaultList,
+    faultActive,
+    metaFaults,
+    faultPart,
+  ];
 }
 `,
     );
@@ -509,9 +553,11 @@ declare const impl: typeof Impl;
 const check: {
   TIMELINE_MESSAGES: typeof Dts.TIMELINE_MESSAGES;
   readTimeline: typeof Dts.readTimeline;
+  readFaults: typeof Dts.readFaults;
   buildModel: typeof Dts.buildModel;
   modelMetadata: typeof Dts.modelMetadata;
   valueAt: typeof Dts.valueAt;
+  isFaultActiveAt: typeof Dts.isFaultActiveAt;
   decodeJ1939Id: typeof Dts.decodeJ1939Id;
   filterCanFrames: typeof Dts.filterCanFrames;
   filterEcuEvents: typeof Dts.filterEcuEvents;

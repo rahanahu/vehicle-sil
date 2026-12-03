@@ -847,4 +847,100 @@ describe('ClientCan / CanFeed', () => {
     expect(snap.frames[63].seq).toBe(100);
     expect(snap.clientEvicted).toBe(36);
   });
+
+  it('keeps summary.kept_frames and summary.oldest_seq consistent across can_frames batches without conflating client clear()', () => {
+    const listeners: ((batch: readonly unknown[], current: () => boolean) => void)[] = [];
+    const emit = (batch: readonly unknown[]) => listeners.forEach((fn) => fn(batch, () => true));
+    const feed = new CanFeed(
+      {
+        send: () => true,
+        onBatch: (listener) => {
+          listeners.push(listener);
+          return () => undefined;
+        },
+      },
+      undefined,
+      () => ({ max_frames: 4_000 }),
+    );
+    emit([makeHelloPayload('inst-1', makeSessionPayload('run-sum', makeCanSummary()))]);
+    expect(feed.state().summary?.kept_frames).toBe(0);
+    expect(feed.state().summary?.oldest_seq).toBeNull();
+
+    // 1. No drops: kept_frames === latest_seq, oldest_seq === 1
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-sum',
+        networks: ['J1939_CAN'],
+        frames: [
+          [1, 1.0, 0, 0x100, 0, 1, '01'],
+          [2, 2.0, 0, 0x100, 0, 1, '02'],
+          [3, 3.0, 0, 0x100, 0, 1, '03'],
+        ],
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 3,
+        has_more: false,
+      },
+    ]);
+    expect(feed.state().summary?.kept_frames).toBe(3);
+    expect(feed.state().summary?.oldest_seq).toBe(1);
+
+    // 2. Server buffer eviction past 4,000 frames updates kept_frames and oldest_seq
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-sum',
+        networks: ['J1939_CAN'],
+        frames: [[4_500, 4_500.0, 0, 0x100, 0, 1, 'aa']],
+        dropped: { total: 500, queue: 0, stream: 0, untimed: 0, buffer: 500, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 4_500,
+        has_more: false,
+      },
+    ]);
+    expect(feed.state().summary?.kept_frames).toBe(4_000);
+    expect(feed.state().summary?.oldest_seq).toBe(501);
+
+    // 3. client.can.clear() empties the client ring but preserves server summary.kept_frames / oldest_seq
+    feed.clear();
+    expect(feed.state().frames).toHaveLength(0);
+    expect(feed.state().summary?.kept_frames).toBe(4_000);
+    expect(feed.state().summary?.oldest_seq).toBe(501);
+
+    // 4. Subsequent batch after clear() still tracks server buffer eviction independently of client ring length
+    emit([
+      {
+        type: 'can_frames',
+        run_id: 'run-sum',
+        networks: ['J1939_CAN'],
+        frames: [[4_600, 4_600.0, 0, 0x100, 0, 1, 'bb']],
+        dropped: { total: 600, queue: 0, stream: 0, untimed: 0, buffer: 600, by_network: {} },
+        client_dropped: 0,
+        latest_seq: 4_600,
+        has_more: false,
+      },
+    ]);
+    expect(feed.state().frames).toHaveLength(1);
+    expect(feed.state().summary?.kept_frames).toBe(4_000);
+    expect(feed.state().summary?.oldest_seq).toBe(601);
+
+    // 5. Authoritative can_status overrides derived values cleanly
+    emit([
+      {
+        type: 'can_status',
+        stream_seq: 10,
+        run_id: 'run-sum',
+        can: makeCanSummary({
+          state: 'ended',
+          total_frames: 4_600,
+          kept_frames: 3_500,
+          oldest_seq: 1_101,
+          latest_seq: 4_600,
+        }),
+      },
+    ]);
+    expect(feed.state().summary?.kept_frames).toBe(3_500);
+    expect(feed.state().summary?.oldest_seq).toBe(1_101);
+  });
 });
