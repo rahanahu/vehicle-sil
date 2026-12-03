@@ -1091,7 +1091,10 @@ export class RunPage {
     if (!session?.intent || !this.rerunAllowed()) return;
     this.clearInitialTimelineCursor();
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    this.run.start({ ...session.intent }, session.file, { preserveScenario: true });
+    this.run.start({ ...session.intent }, session.file, {
+      preserveScenario: true,
+      preserveIntentSpeed: true,
+    });
   }
 
   /** 失敗後の追加記録を付けて同じセッションを再実行する。 */
@@ -1105,6 +1108,7 @@ export class RunPage {
     this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     this.run.start({ ...session.intent, record_after_fail_ms: ms }, session.file, {
       preserveScenario: true,
+      preserveIntentSpeed: true,
     });
   }
 

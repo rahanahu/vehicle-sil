@@ -194,4 +194,40 @@ describe('RunSession', () => {
     });
     preserveReq.flush(examples.get('run')?.response as object);
   });
+
+  it('overrides an existing intent.speed with draftSpeed on start and clears draftSpeed', () => {
+    run.setDraftSpeed('max');
+    run.start({ variant: 'small', speed: 1 }, 'a.yaml');
+    const req = http.expectOne('api/run');
+    expect(req.request.body).toEqual({
+      file: 'a.yaml',
+      disable: [],
+      variant: 'small',
+      speed: 'max',
+    });
+    expect(run.draftSpeed()).toBeUndefined();
+    req.flush(examples.get('run')?.response as object);
+  });
+
+  it('preserves intent.speed and leaves draftSpeed intact when preserveIntentSpeed is set', () => {
+    run.setDraftSpeed(5);
+    run.setFreeRunOverride(true);
+    run.start(
+      {
+        scenario: 'scenarios/a.yaml',
+        speed: 1,
+      },
+      'a.yaml',
+      { preserveScenario: true, preserveIntentSpeed: true },
+    );
+    const req = http.expectOne('api/run');
+    expect(req.request.body).toEqual({
+      file: 'a.yaml',
+      disable: [],
+      scenario: 'scenarios/a.yaml',
+      speed: 1,
+    });
+    expect(run.draftSpeed()).toBe(5);
+    req.flush(examples.get('run')?.response as object);
+  });
 });
