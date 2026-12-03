@@ -690,6 +690,16 @@ export class CanPage {
     return this.isReplay() ? (this.replayModel()?.latest ?? []) : this.throttledLive().latest;
   });
 
+  /** サーバーリプレイの ID 別最新値（`/can/latest`）を読み込み中か。 */
+  protected readonly isLatestLoading = computed(
+    () => this.isServerReplay() && this.queryState().latestLoading,
+  );
+
+  /** サーバーリプレイの ID 別最新値（`/can/latest`）取得エラー。 */
+  protected readonly latestError = computed<string | null>(() =>
+    this.isServerReplay() ? this.queryState().latestError : null,
+  );
+
   /** リプレイ時のステータス帯に表示する総フレーム数（サーバー `.canlog` 経由時はリング総数）。 */
   protected readonly replayTotalFrames = computed(() => {
     if (this.isServerReplay()) {
@@ -1105,6 +1115,17 @@ export class CanPage {
       }
     });
 
+    // サーバーリプレイで ID 別最新値ビューが開かれたときだけ `/can/latest` を遅延取得する（初回 Trace 読み込みの競合を避ける）
+    effect(() => {
+      if (!this.isServerReplay() || this.viewKind() !== 'latest') return;
+      if ((this.serverRetention()?.retained_frames ?? 0) <= 0) return;
+      const qs = this.queryState();
+      if (qs.latestLoaded || qs.latestLoading || qs.latestError !== null) return;
+      untracked(() => {
+        void this.queryController.loadLatest();
+      });
+    });
+
     // クエリ引数（?timeline=&at=&view=&mode=）からリプレイ表示・フォーカス・表示モードを復元する
     this.route?.queryParamMap
       .pipe(
@@ -1138,6 +1159,9 @@ export class CanPage {
             this.focusAppliedKey = null;
             this.pendingFocusScroll = nextAt !== null;
             if (this.isServerReplay()) {
+              if (viewParam === 'latest') {
+                this.ensureServerLatestLoaded({ retryOnError: true });
+              }
               if (nextAt !== null) {
                 this.jumpServerReplayTo(nextAt);
               } else {
@@ -1280,6 +1304,13 @@ export class CanPage {
 
   protected setViewKind(next: CanViewKind): void {
     this.viewKind.set(next);
+    if (next === 'latest') {
+      this.ensureServerLatestLoaded({ retryOnError: true });
+    }
+  }
+
+  protected retryLatest(): void {
+    this.ensureServerLatestLoaded({ retryOnError: true });
   }
 
   protected setMode(next: CanTraceMode): void {
@@ -1768,7 +1799,9 @@ export class CanPage {
       if (resp.retention.retained_frames > 0) {
         this.renderWindow.set(MAX_WINDOW_ROWS);
         void this.queryController.loadBuckets(filter);
-        void this.queryController.loadLatest();
+        if (untracked(() => this.viewKind()) === 'latest') {
+          void this.queryController.loadLatest();
+        }
         const atMs = untracked(() => this.focusAtMs());
         if (atMs !== null) {
           void this.queryController.jumpToTime(atMs, {
@@ -1780,6 +1813,15 @@ export class CanPage {
         }
       }
     });
+  }
+
+  private ensureServerLatestLoaded(options: { retryOnError?: boolean } = {}): void {
+    if (!this.isServerReplay()) return;
+    if ((this.serverRetention()?.retained_frames ?? 0) <= 0) return;
+    const qs = this.queryState();
+    if (qs.latestLoaded || qs.latestLoading) return;
+    if (qs.latestError !== null && !options.retryOnError) return;
+    void this.queryController.loadLatest();
   }
 
   private resetQueryForReplayTransition(): void {

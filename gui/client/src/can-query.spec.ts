@@ -5,6 +5,7 @@ import { HttpError, HttpRequest, HttpTransport } from './http';
 import {
   CanBucketsResponse,
   CanFramesQueryResponse,
+  CanLatestResponse,
   CanQueryFrameItem,
   CanRetention,
   CanRunSummaryResponse,
@@ -991,6 +992,8 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     expect(resp).not.toBeNull();
     const st = ctrl.state();
     expect(st.latestLoading).toBe(false);
+    expect(st.latestLoaded).toBe(true);
+    expect(st.latestError).toBeNull();
     expect(st.latestOverflow).toBe(3);
     expect(st.latestEntries).toHaveLength(2);
     expect(st.latestEntries[0]).toMatchObject({
@@ -1015,6 +1018,115 @@ describe('createCanQueryController (headless, platform-agnostic)', () => {
     ctrl.setRun(null);
     expect(ctrl.state().latestEntries).toEqual([]);
     expect(ctrl.state().latestOverflow).toBe(0);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestError).toBeNull();
+    ctrl.dispose();
+  });
+
+  it('deduplicates concurrent in-flight loadLatest calls, surfaces errors cleanly, and discards stale responses on run switch', async () => {
+    let calls = 0;
+    const resolvers: {
+      runId: string;
+      resolve: (value: CanLatestResponse) => void;
+      reject: (err: unknown) => void;
+    }[] = [];
+
+    const mockClient: CanQueryClient = {
+      async getCanSummary() {
+        throw new Error('unused');
+      },
+      async getCanBuckets() {
+        throw new Error('unused');
+      },
+      async queryCanFrames() {
+        throw new Error('unused');
+      },
+      getCanLatest(runId) {
+        calls += 1;
+        return new Promise<CanLatestResponse>((resolve, reject) => {
+          resolvers.push({ runId, resolve, reject });
+        });
+      },
+    };
+
+    const ctrl = createCanQueryController(mockClient);
+    ctrl.setRun('run-1');
+
+    // Concurrent calls on the same run share a single in-flight request.
+    const p1 = ctrl.loadLatest();
+    const p2 = ctrl.loadLatest();
+    expect(calls).toBe(1);
+    expect(ctrl.state().latestLoading).toBe(true);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestError).toBeNull();
+
+    // Reject -> sets latestError without touching frame error, allows subsequent retry.
+    resolvers.shift()!.reject(new Error('backend unavailable'));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBeNull();
+    expect(r2).toBeNull();
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestError).toBe('backend unavailable');
+    expect(ctrl.state().error).toBeNull();
+
+    // Retry while switching runs mid-flight: late response from run-1 must be discarded.
+    const stalePromise = ctrl.loadLatest();
+    expect(calls).toBe(2);
+    expect(ctrl.state().latestLoading).toBe(true);
+    expect(ctrl.state().latestError).toBeNull();
+    const run1Req = resolvers.shift()!;
+    expect(run1Req.runId).toBe('run-1');
+
+    ctrl.setRun('run-2');
+    expect(ctrl.state().runId).toBe('run-2');
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestEntries).toEqual([]);
+
+    const run2Promise = ctrl.loadLatest();
+    expect(calls).toBe(3);
+    const run2Req = resolvers.shift()!;
+    expect(run2Req.runId).toBe('run-2');
+
+    // Even if run-1 resolves after switching to run-2 (ignoring AbortSignal), it must not pollute run-2.
+    run1Req.resolve({
+      retention: makeRetention({ total_frames: 10, retained_frames: 10 }),
+      entries: [
+        {
+          latest: { ...makeQueryItem(1, 1.0), id: 0x111, id_hex: '0x111', data: 'AA' },
+          prev_data: null,
+          count: 1,
+          last_interval_ms: null,
+          last_at_ms: 1.0,
+        },
+      ],
+      overflow: 0,
+    });
+    expect(await stalePromise).toBeNull();
+    expect(ctrl.state().runId).toBe('run-2');
+    expect(ctrl.state().latestLoading).toBe(true);
+    expect(ctrl.state().latestLoaded).toBe(false);
+    expect(ctrl.state().latestEntries).toEqual([]);
+
+    run2Req.resolve({
+      retention: makeRetention({ total_frames: 20, retained_frames: 20 }),
+      entries: [
+        {
+          latest: { ...makeQueryItem(2, 2.0), id: 0x222, id_hex: '0x222', data: 'BB' },
+          prev_data: null,
+          count: 5,
+          last_interval_ms: 1.0,
+          last_at_ms: 2.0,
+        },
+      ],
+      overflow: 0,
+    });
+    expect(await run2Promise).not.toBeNull();
+    expect(ctrl.state().latestLoading).toBe(false);
+    expect(ctrl.state().latestLoaded).toBe(true);
+    expect(ctrl.state().latestError).toBeNull();
+    expect(ctrl.state().latestEntries.map((e) => e.latestFrame.id)).toEqual([0x222]);
     ctrl.dispose();
   });
 

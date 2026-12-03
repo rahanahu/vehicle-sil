@@ -3301,6 +3301,26 @@
     "1850733118754003061": {
       "source": "監視する CAN ネットワーク名を 1 つ以上入力してください。",
       "target": "Enter at least one CAN network name to monitor."
+    },
+    "654838499033621848": {
+      "source": "ID 別最新値を集計しています…",
+      "target": "Aggregating latest values by ID…"
+    },
+    "995723720151930507": {
+      "source": "ID 別最新値の取得に失敗しました",
+      "target": "Failed to load latest values by ID"
+    },
+    "33301631651539757": {
+      "source": " 記録全体の ID 別最新値を集計しています… ",
+      "target": " Aggregating latest values by ID across the recording… "
+    },
+    "7819029878575043230": {
+      "source": "ID 別最新値の取得に失敗しました: {$INTERPOLATION}",
+      "target": "Failed to load latest values by ID: {$INTERPOLATION}"
+    },
+    "5105602906877803279": {
+      "source": " 再試行 ",
+      "target": " Retry "
     }
   }
 }

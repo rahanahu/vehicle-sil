@@ -2983,6 +2983,66 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         complete: true,
         cursor_seq: null,
       });
+    // Trace-only initial load MUST NOT fetch /can/latest eagerly.
+    httpMock.expectNone('api/runs/run-25k/can/latest');
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/frames'))
+      .flush({
+        retention: retention25k,
+        networks: ['CAN0'],
+        items: [
+          {
+            seq: 24_999,
+            at_ns: 2_499_900_000,
+            at_ms: 2499.9,
+            network: 'CAN0',
+            id: 0x100,
+            id_hex: '0x100',
+            extended: false,
+            dlc: 1,
+            data: 'FF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          {
+            seq: 25_000,
+            at_ns: 2_500_000_000,
+            at_ms: 2500.0,
+            network: 'CAN0',
+            id: 0x777,
+            id_hex: '0x777',
+            extended: false,
+            dlc: 2,
+            data: 'BEEF',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+        ],
+        has_more: true,
+        scan_limited: false,
+        cursor_seq: 24_999,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 10,
+        requested_evicted: false,
+      });
+    await settle();
+    httpMock.expectNone('api/runs/run-25k/can/latest');
+
+    expect(byId('can-dropped-banner')).toBeNull();
+    expect(byId('can-density-bar')).not.toBeNull();
+    expect(text('can-total-frames')).toContain('25000');
+    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['24999', '25000']);
+
+    // Switch to Latest view -> lazily fetches /can/latest, shows loading state while in flight,
+    // then renders full .canlog /can/latest (including early stalled 0x180 + post-20k 0x100/0x777)!
+    byId('view-latest')?.click();
+    fixture.detectChanges();
+    expect(byId('can-latest-loading')).not.toBeNull();
+    expect(text('can-match-count')).not.toContain('0 件の ID');
+
     httpMock.expectOne('api/runs/run-25k/can/latest').flush({
       retention: retention25k,
       entries: [
@@ -3049,59 +3109,8 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       ],
       overflow: 0,
     });
-    httpMock
-      .expectOne((r) => r.url.startsWith('api/runs/run-25k/can/frames'))
-      .flush({
-        retention: retention25k,
-        networks: ['CAN0'],
-        items: [
-          {
-            seq: 24_999,
-            at_ns: 2_499_900_000,
-            at_ms: 2499.9,
-            network: 'CAN0',
-            id: 0x100,
-            id_hex: '0x100',
-            extended: false,
-            dlc: 1,
-            data: 'FF',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-          {
-            seq: 25_000,
-            at_ns: 2_500_000_000,
-            at_ms: 2500.0,
-            network: 'CAN0',
-            id: 0x777,
-            id_hex: '0x777',
-            extended: false,
-            dlc: 2,
-            data: 'BEEF',
-            rtr: false,
-            fd: false,
-            j1939: null,
-          },
-        ],
-        has_more: true,
-        scan_limited: false,
-        cursor_seq: 24_999,
-        scanned_chunks: 1,
-        skipped_chunks: 0,
-        total_chunks_in_range: 10,
-        requested_evicted: false,
-      });
     await settle();
-
-    expect(byId('can-dropped-banner')).toBeNull();
-    expect(byId('can-density-bar')).not.toBeNull();
-    expect(text('can-total-frames')).toContain('25000');
-    expect(rows().map((r) => r.getAttribute('data-seq'))).toEqual(['24999', '25000']);
-
-    // Switch to Latest view -> MUST reflect full .canlog /can/latest (including early stalled 0x180 + post-20k 0x100/0x777)!
-    byId('view-latest')?.click();
-    await settle();
+    expect(byId('can-latest-loading')).toBeNull();
     expect(latestRows()).toHaveLength(3);
     expect(latestRows()[0].getAttribute('data-status')).toBe('stale');
     expect(latestRows()[0].textContent).toContain('0x180');
@@ -3112,6 +3121,14 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     expect(latestRows()[2].getAttribute('data-status')).toBe('active');
     expect(latestRows()[2].textContent).toContain('0x777');
     expect(latestRows()[2].textContent).toContain('BEEF');
+
+    // Switching away and back to Latest on the same run MUST NOT re-fetch /can/latest.
+    byId('view-trace')?.click();
+    await settle();
+    byId('view-latest')?.click();
+    await settle();
+    httpMock.expectNone('api/runs/run-25k/can/latest');
+    expect(latestRows()).toHaveLength(3);
 
     // Navigating ?at=25 on the same server replay jumps Trace with pre-focus context without erasing/corrupting Latest (B1),
     // and clearing ?at back to null re-queries the tail!
@@ -3364,11 +3381,8 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
         complete: true,
         cursor_seq: null,
       });
-    httpMock.expectOne('api/runs/run-focus/can/latest').flush({
-      retention,
-      entries: [],
-      overflow: 0,
-    });
+    // ?at=50 in Trace view MUST NOT fetch /can/latest eagerly.
+    httpMock.expectNone('api/runs/run-focus/can/latest');
     httpMock
       .expectOne(
         (r) =>
@@ -3476,6 +3490,230 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       '[data-testid="can-row"][data-focus-nearest="true"]',
     ) as HTMLElement | null;
     expect(nearest?.getAttribute('data-seq')).toBe('5');
+    httpMock.expectNone('api/runs/run-focus/can/latest');
+  });
+
+  it('fetches /can/latest immediately on direct ?view=latest with loading/error/retry UI and discards stale run responses', async () => {
+    const makeDoc = () => ({
+      vehicle_sil_timeline: 2,
+      file: 'simulation.yaml',
+      recorded_to_ms: 100,
+      scenario: null,
+      variables: [],
+      steps: [],
+      series: [],
+      limits: { dropped: [] },
+      can_log: {
+        format: 1,
+        max_bytes: 67_108_864,
+        total_frames: 5,
+        retained_frames: 5,
+        dropped_frames: 0,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 5,
+        oldest_ms: 10.0,
+        latest_ms: 50.0,
+      },
+      can_frames: [],
+    });
+    const retention = {
+      available: true,
+      recording: false,
+      closed: true,
+      clean_close: true,
+      max_bytes: 67_108_864,
+      retained_bytes: 512,
+      chunk_count: 1,
+      total_frames: 5,
+      retained_frames: 5,
+      dropped_frames: 0,
+      untimed_dropped: 0,
+      oldest_seq: 1,
+      latest_seq: 5,
+      oldest_at_ns: 10_000_000,
+      latest_at_ns: 50_000_000,
+      oldest_ms: 10.0,
+      latest_ms: 50.0,
+    };
+
+    // 1. Direct open with ?view=latest triggers /can/latest immediately and shows loading state.
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-a', view: 'latest' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-a').flush(JSON.stringify(makeDoc()));
+    await settle();
+    httpMock.expectOne('api/runs/run-a/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 5,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-a/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 10_000_000,
+        to_ns: 50_000_000,
+        from_ms: 10.0,
+        to_ms: 50.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-a/can/frames'))
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+
+    const latestReqA1 = httpMock.expectOne('api/runs/run-a/can/latest');
+    fixture.detectChanges();
+    expect(byId('can-latest-loading')).not.toBeNull();
+    expect(byId('can-latest-error')).toBeNull();
+    expect(text('can-match-count')).not.toContain('0 件の ID');
+
+    // 2. Failure surfaces error banner + retry button (no infinite retry loop).
+    latestReqA1.flush(
+      { error: { code: 'internal', message: 'read failed' } },
+      { status: 500, statusText: 'Internal Server Error' },
+    );
+    await settle();
+    expect(byId('can-latest-loading')).toBeNull();
+    expect(byId('can-latest-error')).not.toBeNull();
+    expect(byId('can-latest-retry')).not.toBeNull();
+    httpMock.expectNone('api/runs/run-a/can/latest');
+
+    // Clicking the Retry button re-requests /can/latest.
+    byId('can-latest-retry')?.click();
+    fixture.detectChanges();
+    expect(byId('can-latest-loading')).not.toBeNull();
+    httpMock
+      .expectOne('api/runs/run-a/can/latest')
+      .flush(
+        { error: { code: 'internal', message: 'still failing' } },
+        { status: 500, statusText: 'Internal Server Error' },
+      );
+    await settle();
+    expect(byId('can-latest-error')).not.toBeNull();
+
+    // 3. Re-opening Latest via tab switch retries after error; switching runs mid-flight discards run-a.
+    byId('view-trace')?.click();
+    await settle();
+    byId('view-latest')?.click();
+    fixture.detectChanges();
+    expect(byId('can-latest-loading')).not.toBeNull();
+    const latestReqA2 = httpMock.expectOne('api/runs/run-a/can/latest');
+
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-b', view: 'latest' }));
+    TestBed.tick();
+    expect(latestReqA2.cancelled).toBe(true);
+    httpMock.expectOne('api/timeline/run-b').flush(JSON.stringify(makeDoc()));
+    await settle();
+    httpMock.expectOne('api/runs/run-b/can/summary').flush({
+      format: 1,
+      retention,
+      networks: [
+        {
+          name: 'CAN0',
+          total_frames: 5,
+          dropped_frames: 0,
+          untimed_dropped: 0,
+          dropped_from_ns: null,
+          dropped_before_ns: null,
+          dropped_from_ms: null,
+          dropped_before_ms: null,
+        },
+      ],
+    });
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-b/can/buckets'))
+      .flush({
+        retention,
+        from_ns: 10_000_000,
+        to_ns: 50_000_000,
+        from_ms: 10.0,
+        to_ms: 50.0,
+        buckets: [],
+        approximate: false,
+        complete: true,
+        cursor_seq: null,
+      });
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-b/can/frames'))
+      .flush({
+        retention,
+        networks: ['CAN0'],
+        items: [],
+        has_more: false,
+        scan_limited: false,
+        cursor_seq: null,
+        scanned_chunks: 1,
+        skipped_chunks: 0,
+        total_chunks_in_range: 1,
+        requested_evicted: false,
+      });
+    httpMock.expectOne('api/runs/run-b/can/latest').flush({
+      retention,
+      entries: [
+        {
+          latest: {
+            seq: 5,
+            at_ns: 50_000_000,
+            at_ms: 50.0,
+            network: 'CAN0',
+            id: 0x333,
+            id_hex: '0x333',
+            extended: false,
+            dlc: 2,
+            data: 'CAFE',
+            rtr: false,
+            fd: false,
+            j1939: null,
+          },
+          prev_data: null,
+          count: 5,
+          last_interval_ms: 10.0,
+          last_at_ms: 50.0,
+        },
+      ],
+      overflow: 0,
+    });
+    await settle();
+    expect(byId('can-latest-loading')).toBeNull();
+    expect(byId('can-latest-error')).toBeNull();
+    expect(latestRows()).toHaveLength(1);
+    expect(latestRows()[0].textContent).toContain('0x333');
+    expect(latestRows()[0].textContent).toContain('CAFE');
+
+    // Switching away and back does not re-fetch run-b /can/latest.
+    byId('view-trace')?.click();
+    await settle();
+    byId('view-latest')?.click();
+    await settle();
+    httpMock.expectNone('api/runs/run-b/can/latest');
   });
 
   it('toggles watch_can / unwatch_can across live <-> replay via watchManual without leaking DestroyRef callbacks', async () => {
