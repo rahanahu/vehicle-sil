@@ -1,5 +1,6 @@
 // 部品の言葉。状態の名前（機械が読む値）から、画面の言葉を作る。
 import {
+  NumberValidationProblem,
   Reason,
   ValueCondition,
   VariableInfo,
@@ -172,13 +173,14 @@ const droppedText = () =>
 const NUMBER_PROBLEMS = {
   'not-a-number': () => $localize`数を入れてください`,
   'not-integer': () => $localize`整数を入れてください`,
+  'invalid-range': () => $localize`範囲の設定が正しくありません`,
   below: (min: string) => $localize`${min}:min: 以上にしてください`,
   above: (max: string) => $localize`${max}:max: 以下にしてください`,
 };
 
 /** 数値の入力の誤りの文。 */
 export function numberProblemText(
-  problem: 'not-a-number' | 'not-integer' | 'below' | 'above',
+  problem: NumberValidationProblem,
   info: Pick<VariableInfo, 'min' | 'max'>,
 ): string {
   switch (problem) {

@@ -2,8 +2,7 @@ import { Component, computed, input, linkedSignal, model, signal } from '@angula
 import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
-import { Speed } from '@vehicle-sil/gui-client';
-import { numberText } from '../core/format/number-text';
+import { Speed, normalizeNumberText } from '@vehicle-sil/gui-client';
 
 /** max: 最速、real: 等速、factor: 倍率。 */
 export type SpeedChoice = 'max' | 'real' | 'factor';
@@ -144,7 +143,7 @@ export class SpeedPicker {
   protected readonly factorText = linkedSignal<Speed, string>({
     source: this.speed,
     computation: (speed, previous) => {
-      if (previous && Number(numberText(previous.value)) === speed) return previous.value;
+      if (previous && Number(normalizeNumberText(previous.value)) === speed) return previous.value;
       return typeof speed === 'number' && speed !== 1 ? String(speed) : (previous?.value ?? '2');
     },
   });
@@ -211,7 +210,7 @@ export class SpeedPicker {
 
   /** 倍率の欄の文字（全角の数字も）が範囲の中の数なら、その数。 */
   private factorOf(text: string): number | null {
-    const trimmed = numberText(text);
+    const trimmed = normalizeNumberText(text);
     const value = Number(trimmed);
     return trimmed !== '' && Number.isFinite(value) && value >= this.min() && value <= this.max()
       ? value

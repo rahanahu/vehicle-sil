@@ -89,6 +89,8 @@ export interface VariableBinding {
   write(value: WriteValue): void;
   /** 送る前に部品が見つけた誤り（範囲の外など）を、書き込みの様子として出す。 */
   reject(message: string): void;
+  /** 送る前の誤り（`invalid`）だけを消す。送信中やサーバーからの誤りはそのまま残す。 */
+  clearInvalid(): void;
 }
 
 let nextId = 0;
@@ -139,9 +141,22 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
         visible: visible(),
       }),
     );
-    const stop = opened.state.subscribe((next) => state.set(next));
+    const initial = opened.state.get();
+    let wasBlocked = initial.block !== null;
+    const stop = opened.state.subscribe((next) => {
+      state.set(next);
+      const blocked = next.block !== null;
+      const becameBlocked = blocked && !wasBlocked;
+      wasBlocked = blocked;
+      if (becameBlocked) opened.clearInvalid();
+    });
     bound.set(opened);
-    state.set(opened.state.get());
+    state.set(initial);
+    // すでに変数全体が書けない状態（部品固有の no-range / no-value を除く）で結び直した場合は、
+    // 以前の未送信エラー（invalid）を残さない
+    if (initial.block !== null && initial.block !== 'no-range' && initial.block !== 'no-value') {
+      opened.clearInvalid();
+    }
     onCleanup(() => {
       stop();
       opened.close();
@@ -180,6 +195,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     },
     write: (value) => untracked(bound)?.write(value),
     reject: (message) => untracked(bound)?.reject(message),
+    clearInvalid: () => untracked(bound)?.clearInvalid(),
   };
 }
 

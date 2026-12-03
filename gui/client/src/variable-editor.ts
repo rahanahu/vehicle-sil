@@ -9,7 +9,7 @@ import {
   type VariableInfo,
   type VariableRef,
 } from './variables';
-import type { WriteValue } from './variable-state';
+import { validateVariableNumber, type WriteValue } from './variable-state';
 
 const READBACK_MS = 500;
 const EDITOR_OPTION_FIELDS = new Set(['periodMs', 'visible']);
@@ -210,23 +210,29 @@ export function createVariableEditor(
     write(value) {
       const { canWrite, info } = read();
       if (!canWrite || !info) return false;
-      const valid =
-        typeof value === 'boolean'
-          ? info.type === 'bool'
-          : typeof value === 'string'
-            ? info.type === 'enum' && info.enum?.some((item) => item.name === value)
-            : Number.isFinite(value) &&
-              (info.type === 'real' ||
-                (info.type === 'integer' && Number.isInteger(value)) ||
-                (info.type === 'enum' && info.enum?.some((item) => item.value === value))) &&
-              (info.min === null || value >= info.min) &&
-              (info.max === null || value <= info.max);
+      let writeValue: WriteValue = value;
+      let valid = false;
+      if (typeof value === 'boolean') {
+        valid = info.type === 'bool';
+      } else if (typeof value === 'string') {
+        valid = info.type === 'enum' && Boolean(info.enum?.some((item) => item.name === value));
+      } else if (
+        info.type === 'real' ||
+        info.type === 'integer' ||
+        (info.type === 'enum' && Boolean(info.enum?.some((item) => item.value === value)))
+      ) {
+        const checked = validateVariableNumber(info, value);
+        if ('value' in checked) {
+          valid = true;
+          writeValue = checked.value;
+        }
+      }
       if (!valid) {
         binding.reject('the edit does not match the variable type or range');
         return false;
       }
-      requested = typeof value === 'boolean' ? value : null;
-      binding.write(value);
+      requested = typeof writeValue === 'boolean' ? writeValue : null;
+      binding.write(writeValue);
       return true;
     },
     setVisible(visible) {
