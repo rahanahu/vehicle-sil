@@ -108,6 +108,21 @@ def _decode_j1939_id(can_id: int) -> dict[str, Any]:
     }
 
 
+def decode_j1939_id(can_id: int) -> dict[str, Any]:
+    """Decode a 29-bit extended CAN identifier into priority, PGN, SA, DA, DA kind, and PDU1 flag.
+
+    Performs pure bit-field extraction on the 29-bit integer ``can_id`` (0..0x1FFFFFFF):
+    bits 28..26 = priority, bit 25 = EDP, bit 24 = DP, bits 23..16 = PF, bits 15..8 = PS,
+    bits 7..0 = SA. When ``PF < 240`` (``pdu1=True``), ``da = PS``, ``da_hex = f"0x{PS:02X}"``,
+    ``da_kind`` is ``"global"`` if ``PS == 0xFF`` else ``"specific"``, and the low 8 bits of
+    ``pgn`` are zero; otherwise (``pdu1=False``, PDU2), ``PS`` is a Group Extension in ``pgn``,
+    ``da = None``, ``da_hex = None``, and ``da_kind = "none"``.
+    """
+    if not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF:
+        raise ValueError(f"29-bit CAN ID must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
+    return _decode_j1939_id(can_id)
+
+
 def splitmix64(x: int) -> int:
     """Canonical 64-bit SplitMix64 hash matching C++ ``vehicle_sil::scenario::can_log``."""
     x = (x + 0x9E3779B97F4A7C15) & _MASK64

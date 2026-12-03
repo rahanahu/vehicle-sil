@@ -18,9 +18,12 @@ import os
 import pathlib
 from typing import Any, Literal, Mapping, Sequence, Union
 
-from .can_log import CanLogError, CanLogReader, can_log_path_for
+from .can_log import CanLogError, CanLogReader, _format_can_id_hex, can_log_path_for, decode_j1939_id
 
 TIMELINE_FORMAT = 2
+_SUMMARY_CAN_MAX_CHUNKS = 64
+_DIFF_CAN_MAX_CHUNKS = 256
+_CAN_PAGE_LIMIT = 100_000
 
 _PathLike = Union[str, os.PathLike[str]]
 
@@ -170,46 +173,152 @@ def _participant_of(variable_name: str) -> str:
     return head if sep else variable_name
 
 
-def _format_can_id_hex(can_id: int, extended: bool) -> str:
-    return f"0x{can_id:08X}" if extended else f"0x{can_id:03X}"
+def _copy_can_frame(fr: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(fr)
+    j = out.get("j1939")
+    if j is not None:
+        out["j1939"] = dict(j)
+    return out
 
 
-def decode_j1939_id(can_id: int) -> dict[str, Any]:
-    """Decode a 29-bit extended CAN identifier into priority, PGN, SA, DA, DA kind, and PDU1 flag.
+def _copy_fault(fault: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(fault)
+    dc = out.get("drop_counts")
+    if isinstance(dc, Mapping):
+        out["drop_counts"] = dict(dc)
+    return out
 
-    Performs pure bit-field extraction on the 29-bit integer ``can_id`` (0..0x1FFFFFFF):
-    bits 28..26 = priority, bit 25 = EDP, bit 24 = DP, bits 23..16 = PF, bits 15..8 = PS,
-    bits 7..0 = SA. When ``PF < 240`` (``pdu1=True``), ``da = PS``, ``da_hex = f"0x{PS:02X}"``,
-    ``da_kind`` is ``"global"`` if ``PS == 0xFF`` else ``"specific"``, and the low 8 bits of
-    ``pgn`` are zero; otherwise (``pdu1=False``, PDU2), ``PS`` is a Group Extension in ``pgn``,
-    ``da = None``, ``da_hex = None``, and ``da_kind = "none"``.
-    """
-    if not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF:
-        raise ValueError(f"29-bit CAN ID must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
-    priority = (can_id >> 26) & 0x7
-    edp = (can_id >> 25) & 0x1
-    dp = (can_id >> 24) & 0x1
-    pf = (can_id >> 16) & 0xFF
-    ps = (can_id >> 8) & 0xFF
-    sa = can_id & 0xFF
-    pdu1 = pf < 240
-    pgn = (edp << 17) | (dp << 16) | (pf << 8) | (0 if pdu1 else ps)
-    da: int | None = ps if pdu1 else None
-    da_hex: str | None = f"0x{ps:02X}" if pdu1 else None
-    da_kind: Literal["specific", "global", "none"] = (
-        ("global" if ps == 0xFF else "specific") if pdu1 else "none"
+
+def _fault_overlaps_window(fault: Mapping[str, Any], start_ms: float, end_ms: float) -> bool:
+    """Return True if a fault's effective (or requested when unapplied) interval overlaps closed ``[start_ms, end_ms]``."""
+    if fault["applied"]:
+        f_start: float = fault["effective_start_ms"]
+        f_end: float | None = fault["effective_end_ms"]
+    else:
+        f_start = fault["requested_start_ms"]
+        f_end = fault["requested_end_ms"]
+    if f_end is None:
+        return f_start <= end_ms
+    if f_start == f_end:
+        return start_ms <= f_start <= end_ms
+    return f_start <= end_ms and f_end > start_ms
+
+
+def _fault_diff_key(fault: Mapping[str, Any]) -> tuple[Any, ...]:
+    dc = fault["drop_counts"]
+    return (
+        fault["placement"],
+        fault["network"],
+        fault["participant"],
+        fault["controller"],
+        fault["direction"],
+        fault["requested_start_ms"],
+        fault["requested_end_ms"],
+        fault["effective_start_ms"],
+        fault["effective_end_ms"],
+        fault["end_reason"],
+        dc["tx_canceled"],
+        dc["rx_suppressed"],
+        fault["matched_controllers"],
     )
-    return {
-        "priority": priority,
-        "pgn": pgn,
-        "pgn_hex": f"0x{pgn:04X}",
-        "sa": sa,
-        "sa_hex": f"0x{sa:02X}",
-        "da": da,
-        "da_hex": da_hex,
-        "da_kind": da_kind,
-        "pdu1": pdu1,
-    }
+
+
+def _fault_sort_key(fault: Mapping[str, Any]) -> tuple[Any, ...]:
+    start = fault["effective_start_ms"] if fault["effective_start_ms"] is not None else fault["requested_start_ms"]
+    return (
+        start,
+        fault["requested_start_ms"],
+        fault["index"],
+        fault["placement"],
+        fault["network"],
+        fault["participant"],
+    )
+
+
+def _normalize_can_filter_args(
+    *,
+    network: Union[str, Sequence[str], None] = None,
+    networks: Union[str, Sequence[str], None] = None,
+    can_id: int | None = None,
+    can_ids: Sequence[int] | None = None,
+    extended: bool | None = None,
+    rtr: bool | None = None,
+    fd: bool | None = None,
+    pgn: int | None = None,
+    pgns: Sequence[int] | None = None,
+    sa: int | None = None,
+    sas: Sequence[int] | None = None,
+    da: int | None = None,
+    das: Sequence[int] | None = None,
+    da_kind: Literal["specific", "global", "none"] | None = None,
+    from_ms: float | None = None,
+    to_ms: float | None = None,
+    from_ns: int | None = None,
+    to_ns: int | None = None,
+) -> tuple[
+    set[str] | None,
+    set[int] | None,
+    set[int] | None,
+    set[int] | None,
+    set[int] | None,
+    int | None,
+    int | None,
+    float | None,
+    float | None,
+]:
+    if from_ns is not None and from_ms is not None:
+        raise TimelineError("cannot specify both from_ns and from_ms")
+    if to_ns is not None and to_ms is not None:
+        raise TimelineError("cannot specify both to_ns and to_ms")
+    if from_ns is not None and not _is_strict_int(from_ns):
+        raise TimelineError(f"from_ns must be an integer, got {from_ns!r}")
+    if to_ns is not None and not _is_strict_int(to_ns):
+        raise TimelineError(f"to_ns must be an integer, got {to_ns!r}")
+    start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
+    end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
+    explicit_from_ns = from_ns if from_ns is not None else (int(round(start * 1_000_000)) if start is not None else None)
+    explicit_to_ns = to_ns if to_ns is not None else (int(round(end * 1_000_000)) if end is not None else None)
+    if explicit_from_ns is not None and explicit_to_ns is not None and explicit_from_ns > explicit_to_ns:
+        raise TimelineError(f"from_ns ({explicit_from_ns}) must be <= to_ns ({explicit_to_ns})")
+
+    if network is not None and networks is not None:
+        raise TimelineError("cannot specify both network and networks")
+    net_filter = _normalize_filter(network if network is not None else networks, "network" if network is not None else "networks")
+
+    def _collect_ints(
+        single: int | None,
+        many: Sequence[int] | None,
+        single_name: str,
+        plural_name: str,
+        max_val: int,
+    ) -> set[int] | None:
+        if single is not None and many is not None:
+            raise TimelineError(f"cannot specify both {single_name} and {plural_name}")
+        if single is not None:
+            if not _is_strict_int(single) or single < 0 or single > max_val:
+                raise TimelineError(f"{single_name} must be an integer in 0..{max_val:#x}, got {single!r}")
+            return {single}
+        if many is None:
+            return None
+        if isinstance(many, (str, bytes)) or not isinstance(many, Sequence):
+            raise TimelineError(f"{plural_name} must be a sequence of integers")
+        out: set[int] = set()
+        for val in many:
+            if not _is_strict_int(val) or val < 0 or val > max_val:
+                raise TimelineError(f"{plural_name} element must be an integer in 0..{max_val:#x}, got {val!r}")
+            out.add(val)
+        return out
+
+    id_set = _collect_ints(can_id, can_ids, "can_id", "can_ids", 0x1FFFFFFF)
+    pgn_set = _collect_ints(pgn, pgns, "pgn", "pgns", 0x3FFFF)
+    sa_set = _collect_ints(sa, sas, "sa", "sas", 0xFF)
+    da_set = _collect_ints(da, das, "da", "das", 0xFF)
+    for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
+        if flag_val is not None and not isinstance(flag_val, bool):
+            raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
+    if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
+        raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+    return net_filter, id_set, pgn_set, sa_set, da_set, explicit_from_ns, explicit_to_ns, start, end
 
 
 @dataclasses.dataclass(frozen=True)
@@ -303,7 +412,9 @@ class _ParsedSeries:
         return len(self.times) if include_not_applied else self.applied_len
 
     def hold_index(self, at_ms: float, *, include_not_applied: bool = False) -> int:
-        """Return index of zero-order hold point at ``at_ms``, or -1 if absent or blocked by a dropped gap."""
+        """Return index of zero-order hold point at ``at_ms``, or -1 if absent, past ``last_ms``, or blocked by a dropped gap."""
+        if self.source == "sampled" and self.last_ms is not None and at_ms > self.last_ms:
+            return -1
         n = self.effective_len(include_not_applied=include_not_applied)
         idx = bisect.bisect_right(self.times, at_ms, 0, n) - 1
         if idx < 0:
@@ -484,21 +595,48 @@ class Timeline:
         can_frames: list[dict[str, Any]],
         findings: list[dict[str, Any]],
         limits: dict[str, Any],
+        faults: list[dict[str, Any]] | None = None,
         source_path: pathlib.Path | None = None,
         can_log: Mapping[str, Any] | None = None,
+        _own_raw: bool = False,
     ) -> None:
         """Create a Timeline from pre-validated data; prefer ``Timeline.load`` or ``Timeline.from_dict``."""
-        self._raw: dict[str, Any] = copy.deepcopy(dict(raw))
+        if _own_raw and isinstance(raw, dict):
+            self._raw: dict[str, Any] = raw
+            self._can_log: dict[str, Any] | None = (
+                can_log if isinstance(can_log, dict) else (dict(can_log) if isinstance(can_log, Mapping) else None)
+            )
+            sc = raw.get("scenario")
+            self._scenario: dict[str, Any] | None = (
+                sc if isinstance(sc, dict) else (dict(sc) if isinstance(sc, Mapping) else None)
+            )
+            raw_params = raw.get("params")
+            self._params: list[dict[str, Any]] = (
+                [p if isinstance(p, dict) else dict(p) for p in raw_params if isinstance(p, Mapping)]
+                if isinstance(raw_params, list)
+                else []
+            )
+        else:
+            self._raw = copy.deepcopy(dict(raw))
+            self._can_log = copy.deepcopy(dict(can_log)) if isinstance(can_log, Mapping) else None
+            sc = raw.get("scenario")
+            self._scenario = copy.deepcopy(dict(sc)) if isinstance(sc, Mapping) else None
+            raw_params = raw.get("params")
+            self._params = (
+                [copy.deepcopy(dict(p)) for p in raw_params if isinstance(p, Mapping)]
+                if isinstance(raw_params, list)
+                else []
+            )
         self._variables = variables
         self._var_map = var_map
         self._series_map = series_map
         self._steps = steps
         self._events = events
         self._can_frames = can_frames
+        self._faults: list[dict[str, Any]] = list(faults) if faults is not None else []
         self._findings = findings
         self._limits = limits
         self._source_path: pathlib.Path | None = source_path
-        self._can_log: dict[str, Any] | None = copy.deepcopy(dict(can_log)) if isinstance(can_log, Mapping) else None
         candidate_can_log = can_log_path_for(source_path) if source_path is not None else None
         self._can_log_path: pathlib.Path | None = (
             candidate_can_log if candidate_can_log is not None and candidate_can_log.is_file() else None
@@ -512,14 +650,6 @@ class Timeline:
         self._time_step_ms: float | None = _to_finite_float(ts, "time_step_ms") if ts is not None and _is_finite_number(ts) and ts > 0 else None
         rec = raw.get("recorded_to_ms")
         self._recorded_to_ms: float | None = _to_finite_float(rec, "recorded_to_ms") if rec is not None else None
-        sc = raw.get("scenario")
-        self._scenario: dict[str, Any] | None = copy.deepcopy(sc) if isinstance(sc, Mapping) else None
-        raw_params = raw.get("params")
-        self._params: list[dict[str, Any]] = (
-            [copy.deepcopy(dict(p)) for p in raw_params if isinstance(p, Mapping)]
-            if isinstance(raw_params, list)
-            else []
-        )
 
     def close(self) -> None:
         """Close any lazily opened sidecar ``.canlog`` reader."""
@@ -563,7 +693,7 @@ class Timeline:
             raise
         except json.JSONDecodeError as exc:
             raise TimelineError(f"timeline file {file_path} is not valid JSON: {exc}") from exc
-        return cls._from_dict_internal(data, source_path=file_path)
+        return cls._from_dict_internal(data, source_path=file_path, _own_raw=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
@@ -572,10 +702,16 @@ class Timeline:
         Unknown keys are ignored for forward compatibility. Raises ``TimelineError`` if
         ``vehicle_sil_timeline != 2`` or required structural fields are missing or malformed.
         """
-        return cls._from_dict_internal(data, source_path=None)
+        return cls._from_dict_internal(data, source_path=None, _own_raw=False)
 
     @classmethod
-    def _from_dict_internal(cls, data: Mapping[str, Any], *, source_path: pathlib.Path | None) -> Timeline:
+    def _from_dict_internal(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        source_path: pathlib.Path | None,
+        _own_raw: bool = False,
+    ) -> Timeline:
         if not isinstance(data, Mapping):
             raise TimelineError(f"timeline payload must be a JSON object, got {type(data).__name__}")
         if "vehicle_sil_timeline" not in data:
@@ -611,7 +747,7 @@ class Timeline:
                 if not isinstance(item, Mapping):
                     raise TimelineError(f"timeline '{key}[{idx}]' must be an object")
 
-        for opt_list in ("params", "lines", "findings", "events", "can_frames"):
+        for opt_list in ("params", "lines", "findings", "events", "can_frames", "faults"):
             if opt_list in data and data[opt_list] is not None:
                 arr = data[opt_list]
                 if not isinstance(arr, list):
@@ -623,12 +759,19 @@ class Timeline:
         raw_limits = data.get("limits")
         if raw_limits is not None and not isinstance(raw_limits, Mapping):
             raise TimelineError("timeline 'limits' must be an object")
-        limits = copy.deepcopy(dict(raw_limits)) if isinstance(raw_limits, Mapping) else {}
+        if isinstance(raw_limits, Mapping):
+            limits: dict[str, Any] = (
+                raw_limits
+                if _own_raw and isinstance(raw_limits, dict)
+                else (dict(raw_limits) if _own_raw else copy.deepcopy(dict(raw_limits)))
+            )
+        else:
+            limits = {}
 
         raw_can_log = data.get("can_log")
         if raw_can_log is not None and not isinstance(raw_can_log, Mapping):
             raise TimelineError("timeline 'can_log' must be an object or null")
-        can_log_meta = copy.deepcopy(dict(raw_can_log)) if isinstance(raw_can_log, Mapping) else None
+        can_log_meta = raw_can_log if isinstance(raw_can_log, Mapping) else None
 
         for lim_key in ("dropped", "events_dropped", "can_dropped"):
             if lim_key in limits and limits[lim_key] is not None:
@@ -667,7 +810,11 @@ class Timeline:
         # Validate steps[].index (strict int when present) and non-finite step times.
         steps: list[dict[str, Any]] = []
         for idx, rs in enumerate(data["steps"]):
-            step_copy = copy.deepcopy(dict(rs))
+            step_copy = (
+                rs
+                if _own_raw and isinstance(rs, dict)
+                else (dict(rs) if _own_raw else copy.deepcopy(dict(rs)))
+            )
             if "index" in step_copy and step_copy["index"] is not None:
                 if not _is_strict_int(step_copy["index"]):
                     raise TimelineError(
@@ -841,7 +988,11 @@ class Timeline:
                     dropped_gaps=series_gaps,
                 )
 
-        findings = [copy.deepcopy(dict(f)) for f in (data.get("findings") or [])]
+        findings = (
+            [f if isinstance(f, dict) else dict(f) for f in (data.get("findings") or [])]
+            if _own_raw
+            else [copy.deepcopy(dict(f)) for f in (data.get("findings") or [])]
+        )
 
         # Parse ECU events strictly.
         events: list[dict[str, Any]] = []
@@ -928,6 +1079,101 @@ class Timeline:
                 "j1939": j1939,
             })
 
+        # Parse selective communication faults strictly (optional faults[] array).
+        faults: list[dict[str, Any]] = []
+        for idx, raw_f in enumerate(data.get("faults") or []):
+            idx_raw = raw_f.get("index", idx)
+            if idx_raw is None:
+                f_index = idx
+            elif _is_strict_int(idx_raw) and idx_raw >= 0:
+                f_index = idx_raw
+            else:
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].index' must be a non-negative integer, got {idx_raw!r}"
+                )
+            for str_field in ("placement", "network", "participant", "direction", "end_reason"):
+                sval = raw_f.get(str_field)
+                if sval is not None and not isinstance(sval, str):
+                    raise TimelineError(
+                        f"timeline 'faults[{idx}].{str_field}' must be a string, got {sval!r}"
+                    )
+            ctrl_raw = raw_f.get("controller")
+            if ctrl_raw is not None and not isinstance(ctrl_raw, str):
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].controller' must be a string or null, got {ctrl_raw!r}"
+                )
+            controller = (ctrl_raw.strip() or None) if isinstance(ctrl_raw, str) else None
+
+            if "requested_start_ms" not in raw_f or raw_f["requested_start_ms"] is None:
+                raise TimelineError(f"timeline 'faults[{idx}]' missing required key 'requested_start_ms'")
+            req_start = _validate_non_negative_float(
+                raw_f["requested_start_ms"], f"faults[{idx}].requested_start_ms"
+            )
+            req_end_raw = raw_f.get("requested_end_ms")
+            req_end = (
+                _validate_non_negative_float(req_end_raw, f"faults[{idx}].requested_end_ms")
+                if req_end_raw is not None
+                else None
+            )
+            if req_end is not None and req_end < req_start:
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].requested_end_ms' ({req_end}) < requested_start_ms ({req_start})"
+                )
+
+            eff_start_raw = raw_f.get("effective_start_ms")
+            eff_start = (
+                _validate_non_negative_float(eff_start_raw, f"faults[{idx}].effective_start_ms")
+                if eff_start_raw is not None
+                else None
+            )
+            eff_end_raw = raw_f.get("effective_end_ms")
+            eff_end = (
+                _validate_non_negative_float(eff_end_raw, f"faults[{idx}].effective_end_ms")
+                if eff_end_raw is not None
+                else None
+            )
+            if eff_start is not None and eff_end is not None and eff_end < eff_start:
+                raise TimelineError(
+                    f"timeline 'faults[{idx}].effective_end_ms' ({eff_end}) < effective_start_ms ({eff_start})"
+                )
+
+            raw_dc = raw_f.get("drop_counts")
+            if raw_dc is not None and not isinstance(raw_dc, Mapping):
+                raise TimelineError(f"timeline 'faults[{idx}].drop_counts' must be an object")
+            tx_canceled = _validate_non_negative_int(
+                raw_dc.get("tx_canceled", 0) if isinstance(raw_dc, Mapping) else 0,
+                f"faults[{idx}].drop_counts.tx_canceled",
+            )
+            rx_suppressed = _validate_non_negative_int(
+                raw_dc.get("rx_suppressed", 0) if isinstance(raw_dc, Mapping) else 0,
+                f"faults[{idx}].drop_counts.rx_suppressed",
+            )
+            matched_raw = raw_f.get("matched_controllers", 0)
+            matched_ctrl = _validate_non_negative_int(
+                0 if matched_raw is None else matched_raw,
+                f"faults[{idx}].matched_controllers",
+            )
+            applied = eff_start is not None and eff_end is not None and eff_end >= eff_start
+            faults.append({
+                "index": f_index,
+                "placement": raw_f.get("placement") or "",
+                "network": raw_f.get("network") or "",
+                "participant": raw_f.get("participant") or "",
+                "controller": controller,
+                "direction": raw_f.get("direction") or "",
+                "requested_start_ms": req_start,
+                "requested_end_ms": req_end,
+                "effective_start_ms": eff_start,
+                "effective_end_ms": eff_end,
+                "end_reason": raw_f.get("end_reason") or "",
+                "drop_counts": {
+                    "tx_canceled": tx_canceled,
+                    "rx_suppressed": rx_suppressed,
+                },
+                "matched_controllers": matched_ctrl,
+                "applied": applied,
+            })
+
         return cls(
             data,
             variables=variables,
@@ -938,9 +1184,16 @@ class Timeline:
             can_frames=can_frames,
             findings=findings,
             limits=limits,
+            faults=faults,
             source_path=source_path,
             can_log=can_log_meta,
+            _own_raw=_own_raw,
         )
+
+    @property
+    def faults(self) -> list[dict[str, Any]]:
+        """Copy of normalized selective communication fault records (empty list if none)."""
+        return [_copy_fault(f) for f in self._faults]
 
     @property
     def source_path(self) -> pathlib.Path | None:
@@ -1262,17 +1515,60 @@ class Timeline:
         }
         return limits_summary, warnings_list
 
+    def _iter_can_log_pages(
+        self,
+        reader: CanLogReader,
+        *,
+        from_ms: float | None = None,
+        to_ms: float | None = None,
+        max_chunks: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Collect CAN frames from ``reader`` bounded by ``max_chunks`` decoded chunks."""
+        frames: list[dict[str, Any]] = []
+        cursor: int | None = None
+        remaining = max_chunks
+        scan_limited = False
+        while True:
+            if remaining <= 0:
+                scan_limited = True
+                break
+            try:
+                res = reader.query(
+                    from_ms=from_ms,
+                    to_ms=to_ms,
+                    after_seq=cursor,
+                    limit=_CAN_PAGE_LIMIT,
+                    scan_limit_chunks=remaining,
+                )
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+            frames.extend(res["items"])
+            remaining -= res["scanned_chunks"]
+            if not res["has_more"]:
+                break
+            if res["scan_limited"]:
+                scan_limited = True
+                break
+            next_cursor = res["cursor_seq"]
+            if next_cursor is None or (cursor is not None and next_cursor <= cursor):
+                scan_limited = True
+                break
+            cursor = next_cursor
+        return frames, scan_limited
+
     def summary(
         self,
         *,
         max_variables: int = 50,
         max_events: int = 10,
         max_can_ids: int = 20,
+        max_faults: int = 50,
     ) -> dict[str, Any]:
-        """Return a bounded, self-contained summary of metadata, failures, variables, events, CAN frames, and warnings."""
+        """Return a bounded, self-contained summary of metadata, failures, variables, events, CAN frames, faults, and warnings."""
         max_variables = _validate_non_negative_int(max_variables, "max_variables")
         max_events = _validate_non_negative_int(max_events, "max_events")
         max_can_ids = _validate_non_negative_int(max_can_ids, "max_can_ids")
+        max_faults = _validate_non_negative_int(max_faults, "max_faults")
 
         step_status_counts: dict[str, int] = {
             "total": len(self._steps),
@@ -1324,17 +1620,49 @@ class Timeline:
             if lvl in ("error", "warning"):
                 highlights_all.append(dict(ev))
 
-        # CAN frames aggregation by network, by ID, by standard 11-bit ID, and by 29-bit PGN.
+        # CAN frames aggregation: delegate to sibling .canlog when available (bounded), else inline preview.
+        reader = self._get_can_log_reader()
         can_by_network: dict[str, int] = {}
         can_id_groups: dict[tuple[str, int, bool], dict[str, Any]] = {}
         can_pgn_groups: dict[tuple[str, int], dict[str, Any]] = {}
-        for fr in self._can_frames:
+        if reader is not None:
+            try:
+                log_sum = reader.summary()
+            except CanLogError as exc:
+                raise TimelineError(str(exc)) from exc
+            can_source = "can_log"
+            can_total = int(log_sum["retention"]["retained_frames"])
+            for net_stat in log_sum["networks"]:
+                net_retained = int(net_stat["total_frames"]) - int(net_stat["dropped_frames"])
+                if net_retained > 0:
+                    can_by_network[net_stat["name"]] = net_retained
+            can_frames_src, can_scan_limited = self._iter_can_log_pages(
+                reader, max_chunks=_SUMMARY_CAN_MAX_CHUNKS
+            )
+            can_complete = not can_scan_limited
+        else:
+            can_source = "inline_preview"
+            can_frames_src = self._can_frames
+            can_total = len(self._can_frames)
+            preview_truncated = any(
+                isinstance(d, Mapping) and _is_strict_int(d.get("dropped")) and d["dropped"] > 0
+                for d in (self._limits.get("can_dropped") or [])
+            ) or (
+                isinstance(self._can_log, Mapping)
+                and _is_strict_int(self._can_log.get("retained_frames"))
+                and self._can_log["retained_frames"] > len(self._can_frames)
+            )
+            can_complete = not preview_truncated
+
+        for fr in can_frames_src:
             net = fr["network"]
-            can_by_network[net] = can_by_network.get(net, 0) + 1
+            if reader is None:
+                can_by_network[net] = can_by_network.get(net, 0) + 1
 
             id_key = (net, fr["id"], fr["extended"])
             id_grp = can_id_groups.get(id_key)
             if id_grp is None:
+                j_val = fr["j1939"]
                 id_grp = {
                     "network": net,
                     "id": fr["id"],
@@ -1343,7 +1671,7 @@ class Timeline:
                     "count": 0,
                     "first_ms": fr["at_ms"],
                     "last_ms": fr["at_ms"],
-                    "j1939": copy.deepcopy(fr["j1939"]),
+                    "j1939": dict(j_val) if j_val is not None else None,
                 }
                 can_id_groups[id_key] = id_grp
             id_grp["count"] += 1
@@ -1387,6 +1715,19 @@ class Timeline:
                 "last_ms": g["last_ms"],
             })
 
+        # Selective communication faults summary.
+        fault_by_placement: dict[str, int] = {}
+        applied_faults = 0
+        total_tx_canceled = 0
+        total_rx_suppressed = 0
+        for f in self._faults:
+            pl = f["placement"]
+            fault_by_placement[pl] = fault_by_placement.get(pl, 0) + 1
+            if f["applied"]:
+                applied_faults += 1
+            total_tx_canceled += f["drop_counts"]["tx_canceled"]
+            total_rx_suppressed += f["drop_counts"]["rx_suppressed"]
+
         limits_summary, warnings_list = self._collect_limit_warnings()
         total_vars = len(self._variables)
 
@@ -1420,7 +1761,9 @@ class Timeline:
                 },
             },
             "can": {
-                "total": len(self._can_frames),
+                "source": can_source,
+                "complete": can_complete,
+                "total": can_total,
                 "by_network": can_by_network,
                 "by_id": {
                     "items": sorted_id_groups[:max_can_ids],
@@ -1442,6 +1785,17 @@ class Timeline:
                 },
                 "can_log": copy.deepcopy(self._can_log),
             },
+            "faults": {
+                "items": [_copy_fault(f) for f in self._faults[:max_faults]],
+                "total": len(self._faults),
+                "applied": applied_faults,
+                "unapplied": len(self._faults) - applied_faults,
+                "tx_canceled": total_tx_canceled,
+                "rx_suppressed": total_rx_suppressed,
+                "by_placement": fault_by_placement,
+                "limit": max_faults,
+                "truncated": len(self._faults) > max_faults,
+            },
             "limits": limits_summary,
             "warnings": warnings_list,
         }
@@ -1457,7 +1811,8 @@ class Timeline:
         """Return the zero-order hold scalar value of ``variable`` at ``at_ms`` in O(log N) time.
 
         ``kind`` must be ``"sampled"`` (default) or ``"written"``. Returns ``None`` if the
-        variable has no series of that kind, has no point at or before ``at_ms``, or if
+        variable has no series of that kind, has no point at or before ``at_ms``, if
+        ``kind == "sampled"`` and ``at_ms`` exceeds the series ``last_ms`` horizon, or if
         ``at_ms`` falls inside or after a ``limits.dropped`` missing interval without an
         exact recorded point at ``at_ms``.
         """
@@ -1596,20 +1951,55 @@ class Timeline:
 
         can_block: dict[str, Any] | None = None
         if include_can:
-            matched_can = [
-                copy.deepcopy(fr)
-                for fr in self._can_frames
-                if start <= fr["at_ms"] <= end
-            ]
-            can_truncated = len(matched_can) > limit
-            if can_truncated:
-                any_truncated = True
-            can_block = {
-                "items": matched_can[:limit],
-                "total": len(matched_can),
-                "limit": limit,
-                "truncated": can_truncated,
-            }
+            reader = self._get_can_log_reader()
+            if reader is not None:
+                try:
+                    can_res = reader.query(from_ms=start, to_ms=end, limit=limit)
+                except CanLogError as exc:
+                    raise TimelineError(str(exc)) from exc
+                can_truncated = bool(can_res["has_more"])
+                if can_truncated:
+                    any_truncated = True
+                can_block = {
+                    "items": can_res["items"],
+                    "total": len(can_res["items"]) if not can_truncated else None,
+                    "limit": limit,
+                    "truncated": can_truncated,
+                    "source": "can_log",
+                    "requested_evicted": bool(can_res["requested_evicted"]),
+                }
+            else:
+                matched_can = [
+                    fr
+                    for fr in self._can_frames
+                    if start <= fr["at_ms"] <= end
+                ]
+                can_truncated = len(matched_can) > limit
+                if can_truncated:
+                    any_truncated = True
+                can_block = {
+                    "items": [_copy_can_frame(fr) for fr in matched_can[:limit]],
+                    "total": len(matched_can),
+                    "limit": limit,
+                    "truncated": can_truncated,
+                    "source": "inline_preview",
+                }
+
+        matched_faults = [
+            _copy_fault(f)
+            for f in self._faults
+            if _fault_overlaps_window(f, start, end)
+            and (part_filter is None or f["participant"] in part_filter)
+        ]
+        faults_truncated = len(matched_faults) > limit
+        if faults_truncated:
+            any_truncated = True
+        faults_block = {
+            "items": matched_faults[:limit],
+            "total": len(matched_faults),
+            "limit": limit,
+            "truncated": faults_truncated,
+        }
 
         return {
             "from_ms": start,
@@ -1619,6 +2009,7 @@ class Timeline:
             "series": series_entries,
             "events": events_block,
             "can_frames": can_block,
+            "faults": faults_block,
             "total_points": total_points,
             "limit_per_series": limit,
             "truncated": any_truncated,
@@ -1806,6 +2197,7 @@ class Timeline:
         self,
         *,
         network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
         can_ids: Sequence[int] | None = None,
         extended: bool | None = None,
@@ -1837,54 +2229,43 @@ class Timeline:
             raise TimelineError(f"after_seq must be a non-negative integer, got {after_seq!r}")
         if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
             raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
-        if from_ns is not None and from_ms is not None:
-            raise TimelineError("cannot specify both from_ns and from_ms")
-        if to_ns is not None and to_ms is not None:
-            raise TimelineError("cannot specify both to_ns and to_ms")
-        if from_ns is not None and not _is_strict_int(from_ns):
-            raise TimelineError(f"from_ns must be an integer, got {from_ns!r}")
-        if to_ns is not None and not _is_strict_int(to_ns):
-            raise TimelineError(f"to_ns must be an integer, got {to_ns!r}")
-        start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
-        end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
-        explicit_from_ns = from_ns if from_ns is not None else (int(round(start * 1_000_000)) if start is not None else None)
-        explicit_to_ns = to_ns if to_ns is not None else (int(round(end * 1_000_000)) if end is not None else None)
-        if explicit_from_ns is not None and explicit_to_ns is not None and explicit_from_ns > explicit_to_ns:
-            raise TimelineError(f"from_ns ({explicit_from_ns}) must be <= to_ns ({explicit_to_ns})")
-        net_filter = _normalize_filter(network, "network")
-
-        def _collect_ints(single: int | None, many: Sequence[int] | None, name: str, max_val: int) -> set[int] | None:
-            if single is None and many is None:
-                return None
-            out: set[int] = set()
-            if single is not None:
-                if not _is_strict_int(single) or single < 0 or single > max_val:
-                    raise TimelineError(f"{name} must be an integer in 0..{max_val:#x}, got {single!r}")
-                out.add(single)
-            if many is not None:
-                if isinstance(many, (str, bytes)):
-                    raise TimelineError(f"{name}s must be a sequence of integers")
-                for val in many:
-                    if not _is_strict_int(val) or val < 0 or val > max_val:
-                        raise TimelineError(f"{name}s element must be an integer in 0..{max_val:#x}, got {val!r}")
-                    out.add(val)
-            return out
-
-        id_set = _collect_ints(can_id, can_ids, "can_id", 0x1FFFFFFF)
-        pgn_set = _collect_ints(pgn, pgns, "pgn", 0x3FFFF)
-        sa_set = _collect_ints(sa, sas, "sa", 0xFF)
-        da_set = _collect_ints(da, das, "da", 0xFF)
-        for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
-            if flag_val is not None and not isinstance(flag_val, bool):
-                raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
-        if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
-            raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
+        (
+            net_filter,
+            id_set,
+            pgn_set,
+            sa_set,
+            da_set,
+            explicit_from_ns,
+            explicit_to_ns,
+            start,
+            end,
+        ) = _normalize_can_filter_args(
+            network=network,
+            networks=networks,
+            can_id=can_id,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgn=pgn,
+            pgns=pgns,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            from_ns=from_ns,
+            to_ns=to_ns,
+        )
 
         reader = self._get_can_log_reader()
         if reader is not None:
             try:
                 return reader.buckets(
                     network=network,
+                    networks=networks,
                     can_id=can_id,
                     can_ids=can_ids,
                     extended=extended,
@@ -2003,16 +2384,23 @@ class Timeline:
         self,
         *,
         network: Union[str, Sequence[str], None] = None,
+        networks: Union[str, Sequence[str], None] = None,
         can_id: int | None = None,
+        can_ids: Sequence[int] | None = None,
         extended: bool | None = None,
         rtr: bool | None = None,
         fd: bool | None = None,
         pgn: int | None = None,
+        pgns: Sequence[int] | None = None,
         sa: int | None = None,
+        sas: Sequence[int] | None = None,
         da: int | None = None,
+        das: Sequence[int] | None = None,
         da_kind: Literal["specific", "global", "none"] | None = None,
         from_ms: float | None = None,
         to_ms: float | None = None,
+        from_ns: int | None = None,
+        to_ns: int | None = None,
         after_seq: int | None = None,
         before_seq: int | None = None,
         direction: Literal["forward", "backward"] = "forward",
@@ -2021,25 +2409,12 @@ class Timeline:
     ) -> dict[str, Any]:
         """Filter recorded CAN frames by network, CAN ID, flags, J1939 fields, time range, and cursor.
 
+        Accepts both singular and plural filter kwargs (``network``/``networks``, ``can_id``/``can_ids``,
+        ``pgn``/``pgns``, ``sa``/``sas``, ``da``/``das``) and ``from_ms``/``to_ms`` or ``from_ns``/``to_ns``.
         Automatically delegates to the sibling ``.canlog`` binary reader when present,
         falling back to inline ``can_frames`` from ``timeline.json`` otherwise.
         """
         limit = _validate_non_negative_int(limit, "limit")
-        start = None if from_ms is None else _validate_finite_float(from_ms, "from_ms")
-        end = None if to_ms is None else _validate_finite_float(to_ms, "to_ms")
-        if start is not None and end is not None and start > end:
-            raise TimelineError(f"from_ms ({start}) must be <= to_ms ({end})")
-        net_filter = _normalize_filter(network, "network")
-        if can_id is not None and (not _is_strict_int(can_id) or can_id < 0 or can_id > 0x1FFFFFFF):
-            raise TimelineError(f"can_id must be an integer in 0..0x1FFFFFFF, got {can_id!r}")
-        for flag_name, flag_val in (("extended", extended), ("rtr", rtr), ("fd", fd)):
-            if flag_val is not None and not isinstance(flag_val, bool):
-                raise TimelineError(f"{flag_name} must be a bool or None, got {flag_val!r}")
-        for field_name, field_val, max_val in (("pgn", pgn, 0x3FFFF), ("sa", sa, 0xFF), ("da", da, 0xFF)):
-            if field_val is not None and (not _is_strict_int(field_val) or field_val < 0 or field_val > max_val):
-                raise TimelineError(f"{field_name} must be an integer in 0..{max_val:#x}, got {field_val!r}")
-        if da_kind is not None and (not isinstance(da_kind, str) or da_kind not in ("specific", "global", "none")):
-            raise TimelineError(f"da_kind must be 'specific', 'global', or 'none', got {da_kind!r}")
         if direction not in ("forward", "backward"):
             raise TimelineError(f"direction must be 'forward' or 'backward', got {direction!r}")
         if after_seq is not None and (not _is_strict_int(after_seq) or after_seq < 0):
@@ -2048,20 +2423,57 @@ class Timeline:
             raise TimelineError(f"before_seq must be a positive integer, got {before_seq!r}")
         if scan_limit_chunks is not None and (not _is_strict_int(scan_limit_chunks) or scan_limit_chunks < 0):
             raise TimelineError(f"scan_limit_chunks must be a non-negative integer, got {scan_limit_chunks!r}")
+        (
+            net_filter,
+            id_set,
+            pgn_set,
+            sa_set,
+            da_set,
+            explicit_from_ns,
+            explicit_to_ns,
+            start,
+            end,
+        ) = _normalize_can_filter_args(
+            network=network,
+            networks=networks,
+            can_id=can_id,
+            can_ids=can_ids,
+            extended=extended,
+            rtr=rtr,
+            fd=fd,
+            pgn=pgn,
+            pgns=pgns,
+            sa=sa,
+            sas=sas,
+            da=da,
+            das=das,
+            da_kind=da_kind,
+            from_ms=from_ms,
+            to_ms=to_ms,
+            from_ns=from_ns,
+            to_ns=to_ns,
+        )
 
         reader = self._get_can_log_reader()
         if reader is not None:
             try:
                 res = reader.query(
                     network=network,
+                    networks=networks,
                     can_id=can_id,
+                    can_ids=can_ids,
                     extended=extended,
                     rtr=rtr,
                     fd=fd,
                     pgn=pgn,
+                    pgns=pgns,
                     sa=sa,
+                    sas=sas,
                     da=da,
+                    das=das,
                     da_kind=da_kind,
+                    from_ns=from_ns,
+                    to_ns=to_ns,
                     from_ms=start,
                     to_ms=end,
                     direction=direction,
@@ -2081,22 +2493,22 @@ class Timeline:
             )
             return res
 
-        need_j1939 = pgn is not None or sa is not None or da is not None or da_kind is not None
-        matched: list[dict[str, Any]] = []
+        need_j1939 = pgn_set is not None or sa_set is not None or da_set is not None or da_kind is not None
+        matched_refs: list[tuple[int, int, dict[str, Any]]] = []
         for idx, fr in enumerate(self._can_frames):
             seq = idx + 1
             if after_seq is not None and seq <= after_seq:
                 continue
             if before_seq is not None and seq >= before_seq:
                 continue
-            t_val = fr["at_ms"]
-            if start is not None and t_val < start:
+            at_ns = int(round(fr["at_ms"] * 1_000_000))
+            if explicit_from_ns is not None and at_ns < explicit_from_ns:
                 continue
-            if end is not None and t_val > end:
+            if explicit_to_ns is not None and at_ns > explicit_to_ns:
                 continue
             if net_filter is not None and fr["network"] not in net_filter:
                 continue
-            if can_id is not None and fr["id"] != can_id:
+            if id_set is not None and fr["id"] not in id_set:
                 continue
             if extended is not None and fr["extended"] is not extended:
                 continue
@@ -2108,27 +2520,32 @@ class Timeline:
                 j = fr["j1939"]
                 if j is None:
                     continue
-                if pgn is not None and j["pgn"] != pgn:
+                if pgn_set is not None and j["pgn"] not in pgn_set:
                     continue
-                if sa is not None and j["sa"] != sa:
+                if sa_set is not None and j["sa"] not in sa_set:
                     continue
-                if da is not None and j["da"] != da:
+                if da_set is not None and (j["da"] is None or j["da"] not in da_set):
                     continue
                 if da_kind is not None and j["da_kind"] != da_kind:
                     continue
-            item = copy.deepcopy(fr)
-            item["seq"] = seq
-            item["at_ns"] = int(round(item["at_ms"] * 1_000_000))
-            matched.append(item)
+            matched_refs.append((seq, at_ns, fr))
 
         summary = self._inline_can_summary()
-        total = len(matched)
+        total = len(matched_refs)
         has_more = total > limit
         if direction == "backward":
-            items = matched[-limit:] if limit > 0 else []
+            selected_refs = matched_refs[-limit:] if limit > 0 else []
+        else:
+            selected_refs = matched_refs[:limit]
+        items: list[dict[str, Any]] = []
+        for seq, at_ns, fr in selected_refs:
+            item = _copy_can_frame(fr)
+            item["seq"] = seq
+            item["at_ns"] = at_ns
+            items.append(item)
+        if direction == "backward":
             cursor_seq = items[0]["seq"] if (has_more and limit > 0 and items) else None
         else:
-            items = matched[:limit]
             cursor_seq = items[-1]["seq"] if (has_more and limit > 0 and items) else None
         return {
             "retention": summary["retention"],
@@ -2157,13 +2574,15 @@ class Timeline:
         max_variables: int = 50,
         max_events: int = 20,
         max_can: int = 20,
+        max_faults: int = 20,
     ) -> dict[str, Any]:
         """Compare this timeline (before) with ``other`` (after) over their common virtual-time range.
 
         Compares each ``(variable, source)`` series independently (``sampled`` and ``written``
-        are never merged or cross-compared) on the union of timestamps and dropped-gap
-        boundaries in ``[0, min(end_a, end_b)]`` using gap-aware zero-order hold and
-        ``atol``/``rtol``.
+        are never merged or cross-compared) on the union of timestamps, ``sampled.last_ms``
+        horizons, and dropped-gap boundaries in ``[0, min(end_a, end_b)]`` using gap-aware
+        zero-order hold and ``atol``/``rtol``. Delegates CAN comparison to sibling ``.canlog``
+        files when available and includes ``faults[]`` differences.
         """
         if not isinstance(other, Timeline):
             raise TimelineError(f"other must be a Timeline instance, got {type(other).__name__}")
@@ -2172,6 +2591,7 @@ class Timeline:
         max_variables = _validate_non_negative_int(max_variables, "max_variables")
         max_events = _validate_non_negative_int(max_events, "max_events")
         max_can = _validate_non_negative_int(max_can, "max_can")
+        max_faults = _validate_non_negative_int(max_faults, "max_faults")
 
         end_a = self.end_ms
         end_b = other.end_ms
@@ -2282,6 +2702,7 @@ class Timeline:
                 hi_b = bisect.bisect_right(series_b.times, common_end_ms, 0, nb) if series_b is not None else 0
 
                 ts_set: set[float] = set()
+                has_early_horizon = False
                 if series_a is not None:
                     for i in range(hi_a):
                         ts_set.add(series_a.times[i])
@@ -2290,6 +2711,11 @@ class Timeline:
                             ts_set.add(g.from_ms)
                         if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
                             ts_set.add(g.before_ms)
+                    if series_a.source == "sampled" and series_a.last_ms is not None:
+                        if 0.0 <= series_a.last_ms <= common_end_ms:
+                            ts_set.add(series_a.last_ms)
+                        if series_a.last_ms < common_end_ms:
+                            has_early_horizon = True
                 if series_b is not None:
                     for i in range(hi_b):
                         ts_set.add(series_b.times[i])
@@ -2298,6 +2724,13 @@ class Timeline:
                             ts_set.add(g.from_ms)
                         if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
                             ts_set.add(g.before_ms)
+                    if series_b.source == "sampled" and series_b.last_ms is not None:
+                        if 0.0 <= series_b.last_ms <= common_end_ms:
+                            ts_set.add(series_b.last_ms)
+                        if series_b.last_ms < common_end_ms:
+                            has_early_horizon = True
+                if has_early_horizon:
+                    ts_set.add(common_end_ms)
 
                 times_union = sorted(ts_set)
                 first_div_ms: float | None = None
@@ -2385,16 +2818,36 @@ class Timeline:
         ev_only_after.sort(key=lambda e: (e["at_ms"], e["participant"], e["level"], e["text"]))
         ev_diff_total = len(ev_only_before) + len(ev_only_after)
 
-        # CAN frame differences within [0, common_end_ms].
+        # CAN frame differences within [0, common_end_ms] (delegating to sibling .canlog when available).
+        reader_a = self._get_can_log_reader()
+        reader_b = other._get_can_log_reader()
+        can_scan_limited = False
+        if reader_a is not None:
+            can_source_before = "can_log"
+            frames_a, lim_a = self._iter_can_log_pages(
+                reader_a, from_ms=0.0, to_ms=common_end_ms, max_chunks=_DIFF_CAN_MAX_CHUNKS
+            )
+            can_scan_limited = can_scan_limited or lim_a
+        else:
+            can_source_before = "inline_preview"
+            frames_a = [fr for fr in self._can_frames if 0.0 <= fr["at_ms"] <= common_end_ms]
+        if reader_b is not None:
+            can_source_after = "can_log"
+            frames_b, lim_b = other._iter_can_log_pages(
+                reader_b, from_ms=0.0, to_ms=common_end_ms, max_chunks=_DIFF_CAN_MAX_CHUNKS
+            )
+            can_scan_limited = can_scan_limited or lim_b
+        else:
+            can_source_after = "inline_preview"
+            frames_b = [fr for fr in other._can_frames if 0.0 <= fr["at_ms"] <= common_end_ms]
+
         can_a = [
             (fr["at_ms"], fr["network"], fr["id"], fr["extended"], fr["dlc"], fr["data"], fr["rtr"], fr["fd"])
-            for fr in self._can_frames
-            if 0.0 <= fr["at_ms"] <= common_end_ms
+            for fr in frames_a
         ]
         can_b = [
             (fr["at_ms"], fr["network"], fr["id"], fr["extended"], fr["dlc"], fr["data"], fr["rtr"], fr["fd"])
-            for fr in other._can_frames
-            if 0.0 <= fr["at_ms"] <= common_end_ms
+            for fr in frames_b
         ]
         can_ca = Counter(can_a)
         can_cb = Counter(can_b)
@@ -2430,6 +2883,37 @@ class Timeline:
         can_only_after.sort(key=lambda f: (f["at_ms"], f["network"], f["id"], f["data"]))
         can_diff_total = len(can_only_before) + len(can_only_after)
 
+        # Selective communication fault differences (filtered by participants when given).
+        faults_a_list = [
+            f for f in self._faults if part_filter is None or f["participant"] in part_filter
+        ]
+        faults_b_list = [
+            f for f in other._faults if part_filter is None or f["participant"] in part_filter
+        ]
+        faults_ca: Counter[tuple[Any, ...]] = Counter()
+        faults_cb: Counter[tuple[Any, ...]] = Counter()
+        faults_a_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        faults_b_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for f in faults_a_list:
+            fk = _fault_diff_key(f)
+            faults_ca[fk] += 1
+            faults_a_by_key.setdefault(fk, []).append(f)
+        for f in faults_b_list:
+            fk = _fault_diff_key(f)
+            faults_cb[fk] += 1
+            faults_b_by_key.setdefault(fk, []).append(f)
+        faults_only_before: list[dict[str, Any]] = []
+        faults_only_after: list[dict[str, Any]] = []
+        for fk, count in (faults_ca - faults_cb).items():
+            for f in faults_a_by_key[fk][:count]:
+                faults_only_before.append(_copy_fault(f))
+        for fk, count in (faults_cb - faults_ca).items():
+            for f in faults_b_by_key[fk][:count]:
+                faults_only_after.append(_copy_fault(f))
+        faults_only_before.sort(key=_fault_sort_key)
+        faults_only_after.sort(key=_fault_sort_key)
+        faults_diff_total = len(faults_only_before) + len(faults_only_after)
+
         end_close, _, _ = _values_close(end_a, end_b, atol=atol, rtol=rtol)
         end_equal = end_close and (
             (self._recorded_to_ms is None) == (other._recorded_to_ms is None)
@@ -2443,6 +2927,8 @@ class Timeline:
             and not diverged
             and ev_diff_total == 0
             and can_diff_total == 0
+            and not can_scan_limited
+            and faults_diff_total == 0
         )
 
         return {
@@ -2472,6 +2958,9 @@ class Timeline:
                 "truncated": len(ev_only_before) > max_events or len(ev_only_after) > max_events,
             },
             "can": {
+                "source_before": can_source_before,
+                "source_after": can_source_after,
+                "scan_limited": can_scan_limited,
                 "only_before": can_only_before[:max_can],
                 "only_after": can_only_after[:max_can],
                 "total_before": len(can_only_before),
@@ -2479,6 +2968,15 @@ class Timeline:
                 "total": can_diff_total,
                 "limit": max_can,
                 "truncated": len(can_only_before) > max_can or len(can_only_after) > max_can,
+            },
+            "faults": {
+                "only_before": faults_only_before[:max_faults],
+                "only_after": faults_only_after[:max_faults],
+                "total_before": len(faults_only_before),
+                "total_after": len(faults_only_after),
+                "total": faults_diff_total,
+                "limit": max_faults,
+                "truncated": len(faults_only_before) > max_faults or len(faults_only_after) > max_faults,
             },
         }
 
@@ -2504,17 +3002,25 @@ def diff_timelines(
     max_variables: int = 50,
     max_events: int = 20,
     max_can: int = 20,
+    max_faults: int = 20,
 ) -> dict[str, Any]:
     """Compare two timelines (each a ``Timeline``, file path, or parsed dict) via ``Timeline.diff``."""
     tl_before = _coerce_timeline(before)
     tl_after = _coerce_timeline(after)
-    return tl_before.diff(
-        tl_after,
-        atol=atol,
-        rtol=rtol,
-        variables=variables,
-        participants=participants,
-        max_variables=max_variables,
-        max_events=max_events,
-        max_can=max_can,
-    )
+    try:
+        return tl_before.diff(
+            tl_after,
+            atol=atol,
+            rtol=rtol,
+            variables=variables,
+            participants=participants,
+            max_variables=max_variables,
+            max_events=max_events,
+            max_can=max_can,
+            max_faults=max_faults,
+        )
+    finally:
+        if not isinstance(before, Timeline):
+            tl_before.close()
+        if not isinstance(after, Timeline):
+            tl_after.close()

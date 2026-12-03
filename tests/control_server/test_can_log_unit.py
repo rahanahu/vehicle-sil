@@ -679,6 +679,15 @@ class CanLogUnitTest(unittest.TestCase):
                 with self.assertRaises(CanLogError):
                     r.buckets(from_ms=50.0, to_ms=10.0, bucket_count=5)
 
+    def test_decode_j1939_id_exported_and_validated(self) -> None:
+        from vehicle_sil_control.can_log import decode_j1939_id
+
+        self.assertEqual(decode_j1939_id(0x0CF00400)["pgn"], 0xF004)
+        self.assertEqual(decode_j1939_id(0x18EAFF00)["da_kind"], "global")
+        for bad in (-1, 0x20000000, True, False, 1.5, "0x0CF00400"):
+            with self.assertRaises(ValueError):
+                decode_j1939_id(bad)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()
