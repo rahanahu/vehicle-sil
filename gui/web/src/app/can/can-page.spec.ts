@@ -1338,6 +1338,55 @@ describe('CanPage replay & cross-navigation', () => {
     expect(byId('can-fault-banner')).toBeNull();
     expect(byId('can-replay-fault-chips')).toBeNull();
   });
+
+  it('renders duplicate fault.index entries cleanly without Angular tracking errors', async () => {
+    queryParams$.next(convertToParamMap({ timeline: '/api/timeline/dup-faults', at: '120' }));
+    await settle();
+    httpMock.expectOne('api/timeline/dup-faults').flush(
+      JSON.stringify(
+        timelineDoc({
+          recorded_to_ms: 300,
+          can_frames: [
+            { at_ms: 120, network: 'CAN1', id: 0x100, extended: false, dlc: 2, data: '1122' },
+          ],
+          faults: [
+            {
+              index: 0,
+              placement: 'can_bus_simulator',
+              network: 'CAN1',
+              participant: 'Brake',
+              direction: 'rx',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 0, rx_suppressed: 2 },
+              matched_controllers: 1,
+            },
+            {
+              index: 0,
+              placement: 'ecu_gate',
+              network: 'CAN2',
+              participant: 'Gateway',
+              direction: 'both',
+              requested_start_ms: 100,
+              requested_end_ms: 200,
+              effective_start_ms: 100,
+              effective_end_ms: 200,
+              end_reason: 'requested_end',
+              drop_counts: { tx_canceled: 1, rx_suppressed: 1 },
+              matched_controllers: 1,
+            },
+          ],
+        }),
+      ),
+    );
+    await settle();
+
+    expect(el().querySelectorAll('[data-testid="can-fault-chip"]')).toHaveLength(2);
+    expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(2);
+  });
 });
 
 describe('CanPage live update throttling (10 Hz)', () => {

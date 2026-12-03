@@ -8,6 +8,7 @@ import {
   FAULT_BAND_MIN_WIDTH_PX,
   FAULT_BAR_MIN_WIDTH_PX,
   faultBandGeometry,
+  isFaultActiveAt,
   layoutFaultItems,
   makeScale,
 } from '../src/layout.ts';
@@ -754,4 +755,147 @@ test('page.js handles opencan: navigates to ../can?timeline=api/timeline/<id>&at
   badAt.fireOpenCan({ atMs: -1, fault: { index: 0 } });
   badAt.fireOpenCan({ atMs: Number.NaN, fault: { index: 0 } });
   assert.deepEqual(badAt.navigated, []);
+});
+
+test('half-open [effectiveStartMs, effectiveEndMs) boundary, controller trimming, and .fault-open-can button aria-selected isolation', async () => {
+  // Controller whitespace trimming
+  const parsed = readFaults([
+    {
+      index: 0,
+      placement: 'can_bus_simulator',
+      network: 'J1939_CAN',
+      participant: 'Engine',
+      controller: '  J1939_CAN  ',
+      direction: 'tx',
+      requested_start_ms: 200,
+      requested_end_ms: 500,
+      effective_start_ms: 200,
+      effective_end_ms: 500,
+      end_reason: 'scheduled_end',
+      drop_counts: { tx_canceled: 2, rx_suppressed: 0 },
+      matched_controllers: 1,
+    },
+    {
+      index: 1,
+      placement: 'ecu_gate',
+      network: 'J1939_CAN',
+      participant: 'Dashboard',
+      controller: '   ',
+      direction: 'rx',
+      requested_start_ms: 500,
+      requested_end_ms: 800,
+      effective_start_ms: 500,
+      effective_end_ms: 800,
+      end_reason: 'cleared',
+      drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+      matched_controllers: 1,
+    },
+    {
+      index: 2,
+      placement: 'can_bus_simulator',
+      network: 'AUX_CAN',
+      participant: 'Instant',
+      direction: 'both',
+      requested_start_ms: 900,
+      requested_end_ms: 900,
+      effective_start_ms: 900,
+      effective_end_ms: 900,
+      end_reason: 'cleared',
+      drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+      matched_controllers: 1,
+    },
+  ]);
+  assert.equal(parsed[0].controller, 'J1939_CAN');
+  assert.equal(parsed[1].controller, null);
+
+  // Unit half-open checks on adjacent [200, 500) and [500, 800) + zero-width [900, 900)
+  assert.equal(isFaultActiveAt(parsed[0], 200), true);
+  assert.equal(isFaultActiveAt(parsed[0], 499.9), true);
+  assert.equal(isFaultActiveAt(parsed[0], 500), false);
+  assert.equal(isFaultActiveAt(parsed[1], 500), true);
+  assert.equal(isFaultActiveAt(parsed[1], 799.9), true);
+  assert.equal(isFaultActiveAt(parsed[1], 800), false);
+  assert.equal(isFaultActiveAt(parsed[2], 900), true);
+  assert.equal(isFaultActiveAt(parsed[2], 899), false);
+  assert.equal(isFaultActiveAt(parsed[2], 901), false);
+
+  await withMockDom(async ({ Element }) => {
+    const tl = makeFaultTimeline([
+      {
+        index: 0,
+        placement: 'can_bus_simulator',
+        network: 'J1939_CAN',
+        participant: 'Engine',
+        controller: '  J1939_CAN  ',
+        direction: 'tx',
+        requested_start_ms: 200,
+        requested_end_ms: 500,
+        effective_start_ms: 200,
+        effective_end_ms: 500,
+        end_reason: 'scheduled_end',
+        drop_counts: { tx_canceled: 2, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+      {
+        index: 1,
+        placement: 'ecu_gate',
+        network: 'J1939_CAN',
+        participant: 'Dashboard',
+        controller: '   ',
+        direction: 'rx',
+        requested_start_ms: 500,
+        requested_end_ms: 800,
+        effective_start_ms: 500,
+        effective_end_ms: 800,
+        end_reason: 'cleared',
+        drop_counts: { tx_canceled: 0, rx_suppressed: 0 },
+        matched_controllers: 1,
+      },
+    ]);
+
+    const el = new Element();
+    el.data = tl;
+    el.connectedCallback();
+    await new Promise((r) => Promise.resolve().then(r));
+
+    const rows = () => el._shadow.querySelectorAll('[data-testid=fault-row]');
+    const openBtns = () => el._shadow.querySelectorAll('[data-testid=fault-open-can]');
+
+    // At t = 500: ONLY [500, 800) (fault #1) is active, NOT [200, 500) (fault #0)
+    el.pinCursor(500);
+    assert.equal(rows()[0].className.includes('active-at-cursor'), false);
+    assert.equal(rows()[0].getAttribute('aria-selected'), 'false');
+    assert.equal(rows()[1].className.includes('active-at-cursor'), true);
+    assert.equal(rows()[1].getAttribute('aria-selected'), 'true');
+    const readoutAt500 = el._shadow.getElementById('cursor-faults').textContent;
+    assert.ok(readoutAt500.includes('Dashboard'), readoutAt500);
+    assert.equal(readoutAt500.includes('Engine'), false, readoutAt500);
+
+    // .fault-open-can buttons must NEVER receive aria-selected, .selected, or .active-at-cursor
+    for (const btn of openBtns()) {
+      assert.equal(btn.hasAttribute('aria-selected'), false);
+      assert.equal(btn.className.includes('selected'), false);
+      assert.equal(btn.className.includes('active-at-cursor'), false);
+    }
+
+    // Clicking Open CAN on fault #1 selects row #1 but still never mutates any .fault-open-can button
+    openBtns()[1].dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.equal(rows()[1].className.includes('selected'), true);
+    for (const btn of openBtns()) {
+      assert.equal(btn.hasAttribute('aria-selected'), false);
+      assert.equal(btn.className.includes('selected'), false);
+      assert.equal(btn.className.includes('active-at-cursor'), false);
+    }
+
+    // At t = 800: NEITHER [200, 500) nor [500, 800) is active
+    el.pinCursor(800);
+    assert.equal(rows()[0].className.includes('active-at-cursor'), false);
+    assert.equal(rows()[0].getAttribute('aria-selected'), 'false');
+    assert.equal(rows()[1].className.includes('active-at-cursor'), false);
+    assert.equal(rows()[1].getAttribute('aria-selected'), 'false');
+    assert.equal(el._shadow.getElementById('cursor-faults').textContent, '');
+    for (const btn of openBtns()) {
+      assert.equal(btn.hasAttribute('aria-selected'), false);
+    }
+  });
 });

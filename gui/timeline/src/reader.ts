@@ -1,7 +1,7 @@
 import { fmtMs } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
-import { FORMAT, KNOWN, isNum, isObject, knows, nonEmptyString } from './types.ts';
+import { FORMAT, KNOWN, isNum, isObject, knows } from './types.ts';
 import type {
   RawLimits,
   RawSeries,
@@ -231,12 +231,17 @@ export function readFaults(raw: unknown): VehicleSilTimelineFault[] {
       isNum(item['matched_controllers']) && item['matched_controllers'] >= 0
         ? Math.trunc(item['matched_controllers'])
         : 0;
+    const rawController = item['controller'];
+    const controller =
+      typeof rawController === 'string' && rawController.trim().length > 0
+        ? rawController.trim()
+        : null;
     faults.push({
       index,
       placement: typeof item['placement'] === 'string' ? item['placement'] : '',
       network: typeof item['network'] === 'string' ? item['network'] : '',
       participant: typeof item['participant'] === 'string' ? item['participant'] : '',
-      controller: nonEmptyString(item['controller']),
+      controller,
       direction: typeof item['direction'] === 'string' ? item['direction'] : '',
       requestedStartMs,
       requestedEndMs,

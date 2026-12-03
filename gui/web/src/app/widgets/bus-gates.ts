@@ -233,23 +233,23 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                   row.gate.network
                 }}</code>
                 <span
-                  class="status-badge"
+                  class="badge"
                   data-testid="bus-gate-status"
                   [attr.data-status]="row.statusKind"
                 >
                   <span class="mark" aria-hidden="true">{{ row.statusMark }}</span>
                   <span>{{ row.statusLabel }}</span>
                 </span>
-                <span class="effective-pair pw-mono">
+                <span class="effs pw-mono">
                   <span
-                    class="effective-pill"
+                    class="eff"
                     data-testid="bus-gate-effective-tx"
                     [attr.data-effective]="row.effectiveTxData"
                   >
                     {{ row.effectiveTxText }}
                   </span>
                   <span
-                    class="effective-pill"
+                    class="eff"
                     data-testid="bus-gate-effective-rx"
                     [attr.data-effective]="row.effectiveRxData"
                   >
@@ -259,7 +259,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
               </div>
 
               <div
-                class="mode-group"
+                class="modes"
                 role="group"
                 data-testid="bus-gate-modes"
                 [attr.aria-label]="row.groupLabel"
@@ -267,7 +267,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                 @for (mode of modes; track mode) {
                   <button
                     type="button"
-                    class="mode-btn"
+                    class="mbtn"
                     [attr.data-testid]="'bus-gate-mode-' + mode"
                     [attr.data-mode]="mode"
                     [attr.aria-pressed]="row.pressedMode === mode"
@@ -336,14 +336,18 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     :host([data-compact='true']) {
       margin-block-end: var(--app-space-1);
     }
-    .panel {
+    .panel,
+    .list,
+    .row {
       display: grid;
+      min-inline-size: 0;
+    }
+    .panel {
       gap: var(--app-space-2);
       padding: 8px 12px;
       border: 1px solid var(--pw-border);
       border-radius: var(--mat-sys-corner-medium);
       background: var(--pw-surface-2);
-      min-inline-size: 0;
     }
     :host([data-compact='true']) .panel {
       padding: 6px 10px;
@@ -352,7 +356,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     .head,
     .row-main,
     .identity,
-    .effective-pair {
+    .effs {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -362,10 +366,13 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       align-items: baseline;
       gap: 4px 10px;
     }
-    .heading {
-      font: var(--mat-sys-label-large);
+    .heading,
+    .network {
       font-weight: 700;
       color: var(--pw-text);
+    }
+    .heading {
+      font: var(--mat-sys-label-large);
       white-space: nowrap;
     }
     .hint,
@@ -375,20 +382,17 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       overflow-wrap: anywhere;
     }
     .list {
-      display: grid;
       gap: 6px;
       margin: 0;
       padding: 0;
       list-style: none;
     }
     .row {
-      display: grid;
       gap: 4px;
       padding: 6px 10px;
       border: 1px solid var(--pw-border-subtle);
       border-radius: var(--mat-sys-corner-small);
       background: var(--pw-surface);
-      min-inline-size: 0;
     }
     .row[data-status='ecu-disconnected'],
     .row[data-status='disconnected'] {
@@ -407,11 +411,15 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     }
     .network {
       font-size: 0.8125rem;
-      font-weight: 700;
-      color: var(--pw-text);
       overflow-wrap: anywhere;
     }
-    .status-badge {
+    .badge,
+    .eff,
+    .mbtn {
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge {
       display: inline-flex;
       align-items: center;
       gap: 4px;
@@ -419,49 +427,46 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       border: 1px solid var(--pw-border);
       border-radius: 999px;
       font: var(--mat-sys-label-medium);
-      font-weight: 600;
-      white-space: nowrap;
       background: var(--pw-surface-muted);
       color: var(--pw-text-muted);
     }
-    .status-badge[data-status='connected'] {
+    .badge[data-status='connected'] {
       border-color: var(--pw-ok-border);
       background: var(--pw-ok-soft);
       color: var(--pw-ok-ink);
     }
-    .status-badge[data-status='rx-cut'],
-    .status-badge[data-status='tx-cut'] {
+    .badge[data-status='rx-cut'],
+    .badge[data-status='tx-cut'] {
       border-color: var(--pw-warn-border);
       background: var(--pw-warn-soft);
       color: var(--pw-warn-ink);
     }
-    .status-badge[data-status='disconnected'],
-    .status-badge[data-status='ecu-disconnected'] {
+    .badge[data-status='disconnected'],
+    .badge[data-status='ecu-disconnected'] {
       border-color: var(--pw-error-border);
       background: var(--pw-error-soft);
       color: var(--pw-error-ink);
     }
-    .effective-pair {
+    .effs {
       gap: 4px;
     }
-    .effective-pill {
+    .eff {
       padding: 1px 6px;
       border: 1px solid var(--pw-border-subtle);
       border-radius: 4px;
       font-size: 0.72rem;
-      font-weight: 600;
       background: var(--pw-surface-2);
       color: var(--pw-text-muted);
     }
-    .effective-pill[data-effective='true'] {
+    .eff[data-effective='true'] {
       border-color: var(--pw-ok-border);
       color: var(--pw-ok-ink);
     }
-    .effective-pill[data-effective='false'] {
+    .eff[data-effective='false'] {
       border-color: var(--pw-error-border);
       color: var(--pw-error-ink);
     }
-    .mode-group {
+    .modes {
       display: inline-flex;
       flex-wrap: wrap;
       align-items: center;
@@ -472,7 +477,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       background: var(--pw-surface-2);
       max-inline-size: 100%;
     }
-    .mode-btn {
+    .mbtn {
       appearance: none;
       display: inline-flex;
       align-items: center;
@@ -486,37 +491,35 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       color: var(--pw-text-muted);
       font: inherit;
       font-size: 0.75rem;
-      font-weight: 600;
       cursor: pointer;
-      white-space: nowrap;
     }
     @media (hover: hover) {
-      .mode-btn:hover:not([aria-disabled='true']):not([aria-pressed='true']) {
+      .mbtn:hover:not([aria-disabled='true']):not([aria-pressed='true']) {
         background: var(--pw-surface-muted);
         color: var(--pw-text);
       }
     }
-    .mode-btn[aria-pressed='true'] {
+    .mbtn[aria-pressed='true'] {
       border-color: var(--pw-accent);
       background: var(--pw-accent);
       color: var(--pw-on-accent);
     }
-    .mode-btn[data-mode='rx-cut'][aria-pressed='true'],
-    .mode-btn[data-mode='tx-cut'][aria-pressed='true'] {
+    .mbtn[data-mode='rx-cut'][aria-pressed='true'],
+    .mbtn[data-mode='tx-cut'][aria-pressed='true'] {
       border-color: var(--pw-warn);
       background: var(--pw-warn-soft);
       color: var(--pw-warn-ink);
     }
-    .mode-btn[data-mode='disconnected'][aria-pressed='true'] {
+    .mbtn[data-mode='disconnected'][aria-pressed='true'] {
       border-color: var(--pw-error);
       background: var(--pw-error);
       color: var(--pw-on-error);
     }
-    .mode-btn[aria-disabled='true'] {
+    .mbtn[aria-disabled='true'] {
       opacity: 0.5;
       cursor: not-allowed;
     }
-    .mode-btn:focus-visible {
+    .mbtn:focus-visible {
       outline: 2px solid var(--pw-accent);
       outline-offset: 2px;
     }
@@ -532,7 +535,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
       margin-inline-end: 2px;
     }
     @media (pointer: coarse) {
-      .mode-btn {
+      .mbtn {
         min-block-size: 36px;
         padding-inline: 11px;
       }
@@ -540,17 +543,17 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
     @media (forced-colors: active) {
       .panel,
       .row,
-      .status-badge,
-      .effective-pill,
-      .mode-group {
+      .badge,
+      .eff,
+      .modes {
         border-color: CanvasText;
       }
-      .mode-btn[aria-pressed='true'] {
+      .mbtn[aria-pressed='true'] {
         border-color: Highlight;
         background: Highlight;
         color: HighlightText;
       }
-      .mode-btn[aria-disabled='true'] {
+      .mbtn[aria-disabled='true'] {
         color: GrayText;
       }
     }
@@ -624,7 +627,7 @@ export class BusGates {
       const id = this.idFor(key);
       const ecuConnected = gate.hasEcuConnected
         ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
-        : null;
+        : true;
       const busConnected = readBoolValue(values, gate.peer, gate.connected);
       const busTx = readBoolValue(values, gate.peer, gate.tx);
       const busRx = readBoolValue(values, gate.peer, gate.rx);

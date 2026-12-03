@@ -756,6 +756,20 @@ export function faultAriaLabel(fault: VehicleSilTimelineFault, tr: Translator = 
 }
 
 /**
+ * Whether an applied fault is active at virtual time `atMs` under half-open `[effectiveStartMs, effectiveEndMs)`
+ * semantics (or exact `atMs === effectiveStartMs` for a zero-width applied fault).
+ */
+export function isFaultActiveAt(fault: VehicleSilTimelineFault, atMs: number): boolean {
+  if (!fault.applied || fault.effectiveStartMs === null || fault.effectiveEndMs === null) {
+    return false;
+  }
+  if (!isNum(atMs)) return false;
+  return fault.effectiveStartMs === fault.effectiveEndMs
+    ? atMs === fault.effectiveStartMs
+    : atMs >= fault.effectiveStartMs && atMs < fault.effectiveEndMs;
+}
+
+/**
  * Computes clipped horizontal SVG geometry for an applied fault on `scale`.
  * Returns `null` for unapplied faults (`effectiveStartMs === null || effectiveEndMs === null`)
  * or faults completely outside `[scale.t0, scale.t1]`, and enforces a visible minimum width

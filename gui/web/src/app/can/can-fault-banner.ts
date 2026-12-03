@@ -22,14 +22,14 @@ function formatTimeMs(value: number | null): string {
         data-testid="can-replay-fault-chips"
       >
         <span class="fault-chips-label" i18n="@@canFaultChipsLabel">通信障害:</span>
-        @for (fault of faults(); track fault.index) {
+        @for (fault of faults(); track $index) {
           <button
             type="button"
             class="fault-chip"
             data-testid="can-fault-chip"
             [attr.data-fault-index]="fault.index"
             [attr.data-applied]="fault.applied ? 'true' : 'false'"
-            [attr.aria-pressed]="activeIndexes().has(fault.index)"
+            [attr.aria-pressed]="activeFaultSet().has(fault)"
             (click)="jumpToFault.emit(fault)"
           >
             <span class="pw-mono">#{{ fault.index + 1 }}</span>
@@ -75,7 +75,7 @@ function formatTimeMs(value: number | null): string {
           </p>
         }
         <ul class="detail-list" data-testid="can-active-fault-list">
-          @for (fault of activeFaults(); track fault.index) {
+          @for (fault of activeFaults(); track $index) {
             <li
               class="detail-item"
               data-testid="can-active-fault-item"
@@ -287,8 +287,8 @@ export class CanFaultBanner {
   readonly jumpToFault = output<CanReplayFault>();
 
   protected readonly formatTime = formatTimeMs;
-  protected readonly activeIndexes = computed<ReadonlySet<number>>(
-    () => new Set(this.activeFaults().map((f) => f.index)),
+  protected readonly activeFaultSet = computed<ReadonlySet<CanReplayFault>>(
+    () => new Set(this.activeFaults()),
   );
 
   protected placementLabel(placement: string): string {

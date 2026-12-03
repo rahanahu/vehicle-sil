@@ -27,6 +27,7 @@ import {
   faultPlacementClass,
   faultReadoutText,
   faultTargetLabel,
+  isFaultActiveAt,
   makeScale,
   panView,
   readoutText,
@@ -356,14 +357,7 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
   }
   const faultReadout = c.$('cursor-faults');
   if (faultReadout) {
-    const atFaults = m.faults.filter(
-      (fault) =>
-        fault.applied &&
-        fault.effectiveStartMs !== null &&
-        fault.effectiveEndMs !== null &&
-        at >= fault.effectiveStartMs &&
-        at <= fault.effectiveEndMs,
-    );
+    const atFaults = m.faults.filter((fault) => isFaultActiveAt(fault, at));
     faultReadout.title = faultReadout.textContent = atFaults
       .map((fault) => faultReadoutText(fault, c.t))
       .join(' | ');

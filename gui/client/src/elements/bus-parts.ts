@@ -667,7 +667,7 @@ export class VsilBusGatesElement extends Part {
 
         const ecuConnected = row.hasEcuConnected
           ? readBoolValue(values, row.peer, ECU_CONNECTED_VARIABLE)
-          : null;
+          : true;
         const busConnected = readBoolValue(values, row.peer, row.connected);
         const busTx = readBoolValue(values, row.peer, row.tx);
         const busRx = readBoolValue(values, row.peer, row.rx);

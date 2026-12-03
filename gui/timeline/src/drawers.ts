@@ -10,6 +10,7 @@ import {
   faultPlacementClass,
   faultTargetLabel,
   faultWindowText,
+  isFaultActiveAt,
 } from './layout.ts';
 import { isNum } from './types.ts';
 import type { TimelineModel } from './types.ts';
@@ -822,13 +823,7 @@ export function renderFaultsDrawer(
   const rows = m.faults.map((fault) => {
     const jumpAt = fault.effectiveStartMs ?? fault.requestedStartMs;
     const isSelected = c.state.selectedFaultIndex === fault.index;
-    const isAtCursor =
-      pinnedAt !== null &&
-      fault.applied &&
-      fault.effectiveStartMs !== null &&
-      fault.effectiveEndMs !== null &&
-      pinnedAt >= fault.effectiveStartMs &&
-      pinnedAt <= fault.effectiveEndMs;
+    const isAtCursor = pinnedAt !== null && isFaultActiveAt(fault, pinnedAt);
     const cls = [
       'fault-row',
       fault.applied ? 'applied' : 'unapplied',
@@ -961,19 +956,11 @@ export function syncFaultsCursor(c: TimelineContext): void {
   const byIdx = new Map(m.faults.map((f) => [f.index, f]));
   const tbody = c.$('faults-body');
   if (tbody) {
-    for (const row of tbody.querySelectorAll('[data-fault-index]')) {
+    for (const row of tbody.querySelectorAll('tr[data-fault-index]')) {
       const idx = Number(row.getAttribute('data-fault-index'));
       const fault = byIdx.get(idx);
       const isSelected = c.state.selectedFaultIndex === idx;
-      const isAtCursor = Boolean(
-        pinnedAt !== null &&
-        fault &&
-        fault.applied &&
-        fault.effectiveStartMs !== null &&
-        fault.effectiveEndMs !== null &&
-        pinnedAt >= fault.effectiveStartMs &&
-        pinnedAt <= fault.effectiveEndMs,
-      );
+      const isAtCursor = Boolean(pinnedAt !== null && fault && isFaultActiveAt(fault, pinnedAt));
       row.classList.toggle('selected', isSelected);
       row.classList.toggle('active-at-cursor', isAtCursor);
       row.setAttribute('aria-selected', isSelected || isAtCursor ? 'true' : 'false');

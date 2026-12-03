@@ -886,4 +886,58 @@ describe('variable widgets', () => {
     fixture.detectChanges();
     expect(text(fixture, 'bus-gate-write')).toBe('');
   });
+
+  it('BusGates computes effective TX/RX cleanly when hasEcuConnected is false', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'CAN1',
+        hasEcuConnected: false,
+        ecuConnectedWritable: false,
+        connected: 'ecu.bus.CAN1.connected',
+        tx: 'ecu.bus.CAN1.tx',
+        rx: 'ecu.bus.CAN1.rx',
+        complete: true,
+        writable: true,
+      },
+    ]);
+    fixture.detectChanges();
+    fake.sockets[0].open();
+    await deliver(
+      fixture,
+      hello('ready', '1'),
+      synced('1'),
+      values(100, false, {
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    const row = element<HTMLLIElement>(fixture, '[data-testid="bus-gate-row"]');
+    expect(row.dataset['mode']).toBe('connected');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('true');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 接続');
+
+    await deliver(
+      fixture,
+      values(120, false, {
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': false,
+      }),
+    );
+    expect(row.dataset['mode']).toBe('rx-cut');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(text(fixture, 'bus-gate-status')).toContain('RX遮断 (TX維持)');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 接続');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
+  });
 });

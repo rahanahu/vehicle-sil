@@ -249,6 +249,10 @@ export async function withMockDom(fn) {
       return byTag(this, (n) => n.attrs.id === id)[0] || null;
     }
     matches(sel) {
+      const tagAttr = /^([a-z0-9-]+)(\[.+\])$/i.exec(sel);
+      if (tagAttr) {
+        return this.tagName === tagAttr[1] && this.matches(tagAttr[2]);
+      }
       if (sel.startsWith('.')) {
         const cls = sel.slice(1);
         const c = this.className || this.attrs.class || '';

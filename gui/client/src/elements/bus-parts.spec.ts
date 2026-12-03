@@ -519,4 +519,36 @@ describe('<vsil-bus-gates>', () => {
     expect(part.dataset['canWrite']).toBeUndefined();
     expect(part.dataset['writeStatus']).toBeUndefined();
   });
+
+  it('computes live effective TX/RX when a peer exposes ecu.bus.<net>.* without ecu.connected', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Standalone', ['CAN1'], { includeEcuConnected: false })], {
+      Standalone: {
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const effective = row.querySelector<HTMLElement>('.vsil-bus-effective')!;
+    expect(row.dataset['mode']).toBe('connected');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('true');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(effective.textContent).toBe('TX on, RX on');
+
+    front.cells.watchValues.set({
+      Standalone: {
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(false),
+      },
+    });
+    expect(row.dataset['mode']).toBe('rx-cut');
+    expect(row.dataset['effectiveTx']).toBe('true');
+    expect(row.dataset['effectiveRx']).toBe('false');
+    expect(effective.textContent).toBe('TX on, RX off');
+  });
 });
