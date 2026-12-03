@@ -186,6 +186,7 @@ interface ResolvedSources {
   readonly client: GuiClient | null;
   readonly varsApi: ClientVariables | null;
   readonly sessionReadable: Readable<SessionView | null> | null;
+  readonly lastCloseReadable: Readable<unknown> | null;
   readonly getInstance: () => string;
   readonly onError: ErrorSink | undefined;
 }
@@ -216,6 +217,7 @@ function resolveSources(clientOrFront: GuiClient | Front): ResolvedSources {
       client: null,
       varsApi: (low?.variables as ClientVariables | undefined) ?? null,
       sessionReadable: session?.session ?? null,
+      lastCloseReadable: low?.connection?.lastClose ?? null,
       getInstance: () => session?.currentInstance?.() ?? session?.currentTarget?.()?.instance ?? '',
       onError: low ? clientErrorSink(low as GuiClient) : undefined,
     };
@@ -233,6 +235,7 @@ function resolveSources(clientOrFront: GuiClient | Front): ResolvedSources {
     client,
     varsApi: client.variables,
     sessionReadable: client.session.session,
+    lastCloseReadable: client.connection.lastClose,
     getInstance: () =>
       client.session.currentInstance() ?? client.session.currentTarget()?.instance ?? '',
     onError: clientErrorSink(client),
@@ -357,6 +360,8 @@ function deriveRunFromSession(session: SessionView | null): RunState {
   }
   const phase = state?.phase || session.phase;
   switch (phase) {
+    case null:
+    case undefined:
     case 'checking':
     case 'starting':
       return 'starting';
@@ -424,7 +429,7 @@ function evaluateBlock(
       reason: { code: 'ended', message: 'the run has ended: start a new one to write again' },
     };
   }
-  if (varsState.status !== 'ready' || conn.run === 'none') {
+  if (varsState.status !== 'ready' || conn.run === 'none' || conn.run === 'starting') {
     return {
       block: 'not-ready',
       reason: {
@@ -541,10 +546,10 @@ class BusGateControllerImpl implements BusGateController {
   private explicitGates: readonly BusGateNetwork[] | null;
   private visible: boolean;
   private closed = false;
-  private closedBefore = false;
+  private hadOnline = false;
+  private needsSync = false;
   private refreshing = false;
   private dirty = false;
-  private dirtyForce = false;
 
   private activeWatch: VariableWatch | null = null;
   private stopWatchValues: (() => void) | null = null;
@@ -596,11 +601,13 @@ class BusGateControllerImpl implements BusGateController {
     this.lastSessionState = initialSession?.state ?? null;
     this.lastLink = initialConn.link;
     this.lastVarsStatus = initialVars.status;
+    this.hadOnline = initialConn.link === 'online' || this.hasClosedBefore();
+    this.needsSync = OFFLINE_LINKS.has(initialConn.link) && this.hadOnline;
 
     const initialSnap = this.buildSnapshot(initialVars, initialSession, initialConn);
     this.snapshot = new Writable<BusGatesSnapshot>(initialSnap, Object.is, this.sources.onError);
 
-    const onUpstreamChange = () => this.refresh(true);
+    const onUpstreamChange = () => this.refresh();
     if (this.sources.varsApi) {
       this.stops.push(this.sources.varsApi.state.subscribe(onUpstreamChange));
     }
@@ -610,11 +617,9 @@ class BusGateControllerImpl implements BusGateController {
     if (this.sources.client) {
       const c = this.sources.client;
       this.stops.push(
-        c.connection.state.subscribe((st) => {
-          if (st === 'closed') this.closedBefore = true;
-          onUpstreamChange();
-        }),
+        c.connection.state.subscribe(onUpstreamChange),
         c.connection.failures.subscribe(onUpstreamChange),
+        c.connection.lastClose.subscribe(onUpstreamChange),
         c.session.ready.subscribe(onUpstreamChange),
         c.session.rejected.subscribe(onUpstreamChange),
         c.session.incompatible.subscribe(onUpstreamChange),
@@ -627,7 +632,7 @@ class BusGateControllerImpl implements BusGateController {
     this.state = {
       get: () => {
         if (!this.closed && !this.refreshing) {
-          this.refresh(false);
+          this.refresh();
         }
         return this.snapshot.get();
       },
@@ -638,13 +643,13 @@ class BusGateControllerImpl implements BusGateController {
   setGates(gates: readonly BusGateNetwork[] | null): void {
     if (this.closed) return;
     this.explicitGates = gates;
-    this.refresh(false);
+    this.refresh();
   }
 
   setVisible(visible: boolean): void {
     if (this.closed || this.visible === visible) return;
     this.visible = visible;
-    this.refresh(false);
+    this.refresh();
   }
 
   selectMode(peer: string, network: string, targetMode: BusGateTargetMode): void {
@@ -652,7 +657,7 @@ class BusGateControllerImpl implements BusGateController {
     if (!BUS_GATE_MODES.includes(targetMode)) return;
 
     // Ensure snapshot and boundary state reflect latest upstream state before deciding.
-    this.refresh(false);
+    this.refresh();
     const key = rowKeyOf(peer, network);
     const currentSnap = this.snapshot.get();
     const row = currentSnap.rows.find((r) => r.key === key);
@@ -704,8 +709,9 @@ class BusGateControllerImpl implements BusGateController {
 
     this.hostShownToken = token;
     this.hostWriteStatus = 'sending';
-    this.refresh(true);
+    this.refresh();
 
+    if (this.closed || gen !== this.boundaryGen) return;
     void this.dispatchBatchWrite(key, gate.peer, gate.network, writes, targetMode, token, gen);
   }
 
@@ -726,6 +732,7 @@ class BusGateControllerImpl implements BusGateController {
     token: number,
     gen: number,
   ): Promise<void> {
+    if (this.closed || gen !== this.boundaryGen) return;
     const varsApi = this.sources.varsApi;
     if (!varsApi) return;
     const eventName = `ecu.bus.${network}`;
@@ -748,7 +755,7 @@ class BusGateControllerImpl implements BusGateController {
         if (this.hostShownToken === token) {
           this.hostWriteStatus = 'failed';
         }
-        this.refresh(true);
+        this.refresh();
       }
       this.emitWriteResult({
         ok: false,
@@ -774,7 +781,7 @@ class BusGateControllerImpl implements BusGateController {
       if (this.hostShownToken === token) {
         this.hostWriteStatus = 'queued';
       }
-      this.refresh(true);
+      this.refresh();
     }
 
     this.emitWriteQueued({
@@ -790,7 +797,7 @@ class BusGateControllerImpl implements BusGateController {
     try {
       const operation = await queuedOp.applied();
       if (this.closed) return;
-      const peerResult = operation.peers[peer];
+      const peerResult = Object.hasOwn(operation.peers, peer) ? operation.peers[peer] : undefined;
       if (gen === this.boundaryGen) {
         const entry = this.rowWrites.get(key);
         if (entry) {
@@ -803,7 +810,7 @@ class BusGateControllerImpl implements BusGateController {
         if (this.hostShownToken === token) {
           this.hostWriteStatus = 'applied';
         }
-        this.refresh(true);
+        this.refresh();
       }
       this.emitWriteResult({
         ok: true,
@@ -831,7 +838,7 @@ class BusGateControllerImpl implements BusGateController {
         if (this.hostShownToken === token) {
           this.hostWriteStatus = 'failed';
         }
-        this.refresh(true);
+        this.refresh();
       }
       this.emitWriteResult({
         ok: false,
@@ -861,6 +868,10 @@ class BusGateControllerImpl implements BusGateController {
     } catch (error) {
       this.sources.onError?.(error);
     }
+  }
+
+  private hasClosedBefore(): boolean {
+    return (this.sources.lastCloseReadable?.get() ?? null) !== null;
   }
 
   private readVariablesState(): VariablesState {
@@ -904,7 +915,10 @@ class BusGateControllerImpl implements BusGateController {
         linkProblem: null,
       };
     }
-    const offline = conn === 'closed' || client.connection.failures.get() > 0 || this.closedBefore;
+    const offline =
+      conn === 'closed' ||
+      client.connection.failures.get() > 0 ||
+      client.connection.lastClose.get() !== null;
     return {
       link: offline ? 'offline' : 'connecting',
       run,
@@ -917,7 +931,7 @@ class BusGateControllerImpl implements BusGateController {
     varsState: VariablesState,
     sessionView: SessionView | null,
   ): boolean {
-    if (OFFLINE_LINKS.has(conn.link)) return false;
+    if (conn.link !== 'online') return false;
     if (RUN_STOP_STATES.has(conn.run)) return false;
     if (isStoppedSessionState(sessionView?.state)) return false;
     if (INACTIVE_VAR_STATUSES.has(varsState.status)) return false;
@@ -941,13 +955,21 @@ class BusGateControllerImpl implements BusGateController {
     this.latestValues = null;
   }
 
-  private syncWatch(gates: readonly BusGateNetwork[], shouldWatch: boolean): void {
+  private syncWatch(
+    gates: readonly BusGateNetwork[],
+    shouldWatch: boolean,
+    seedFromCache: boolean,
+  ): void {
     const varsApi = this.sources.varsApi;
     if (!varsApi || !shouldWatch || gates.length === 0) {
       this.closeWatch();
       return;
     }
     const refs = watchRefsFor(gates);
+    if (refs.length === 0) {
+      this.closeWatch();
+      return;
+    }
     const nextKey = watchKeyOf(refs);
     if (nextKey === this.activeWatchKey && this.activeWatch !== null) return;
     this.closeWatch();
@@ -957,11 +979,11 @@ class BusGateControllerImpl implements BusGateController {
       this.periodMs !== undefined ? { periodMs: this.periodMs } : undefined,
     );
     this.activeWatch = watch;
-    this.latestValues = watch.values.get();
+    this.latestValues = seedFromCache ? watch.values.get() : null;
     this.stopWatchValues = watch.values.subscribe((vals) => {
       if (this.closed) return;
       this.latestValues = vals;
-      this.refresh(false);
+      this.refresh();
     });
   }
 
@@ -1018,16 +1040,22 @@ class BusGateControllerImpl implements BusGateController {
           })
         : [];
     }
-    const live = this.isDisplayLive(conn, varsState, sessionView);
-    this.syncWatch(gates, this.visible && live);
-
-    // Prune write entries for rows that are no longer managed.
-    const activeKeys = new Set(gates.map((g) => rowKeyOf(g.peer, g.network)));
-    for (const key of this.rowWrites.keys()) {
-      if (!activeKeys.has(key)) {
-        this.rowWrites.delete(key);
-      }
+    if (conn.link === 'online') {
+      this.hadOnline = true;
+      this.needsSync = false;
+    } else if (OFFLINE_LINKS.has(conn.link) && (this.hadOnline || this.hasClosedBefore())) {
+      this.needsSync = true;
     }
+
+    const live = this.isDisplayLive(conn, varsState, sessionView);
+    const canWatch =
+      live ||
+      (conn.link === 'connecting' &&
+        !this.needsSync &&
+        !RUN_STOP_STATES.has(conn.run) &&
+        !isStoppedSessionState(sessionView?.state) &&
+        varsState.status === 'ready');
+    this.syncWatch(gates, this.visible && canWatch, live);
 
     // Build live peerConnected lookup so explicitly supplied gates always see fresh peer status.
     const peerConnectedByName = new Map<string, boolean>();
@@ -1092,27 +1120,23 @@ class BusGateControllerImpl implements BusGateController {
     };
   }
 
-  private refresh(forceNotify: boolean): void {
+  private refresh(): void {
     if (this.closed) return;
     if (this.refreshing) {
       this.dirty = true;
-      if (forceNotify) this.dirtyForce = true;
       return;
     }
     this.refreshing = true;
     try {
-      let force = forceNotify;
       do {
         this.dirty = false;
-        this.dirtyForce = false;
         const varsState = this.readVariablesState();
         const sessionView = this.sources.sessionReadable?.get() ?? null;
         const conn = this.readConnection(sessionView);
         const next = this.buildSnapshot(varsState, sessionView, conn);
-        if (force || !sameSnapshot(this.snapshot.get(), next)) {
+        if (!sameSnapshot(this.snapshot.get(), next)) {
           this.snapshot.set(next);
         }
-        force = this.dirtyForce;
       } while (this.dirty && !this.closed);
     } finally {
       this.refreshing = false;

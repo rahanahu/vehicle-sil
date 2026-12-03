@@ -343,7 +343,9 @@ export class VsilBusGatesElement extends Part {
     };
 
     const stopState = controller.state.subscribe(render);
+    const stopStatus = client.status.subscribe(() => render(controller.state.get()));
     this.own(() => {
+      stopStatus();
       stopState();
       controller.close();
       rowMap.clear();

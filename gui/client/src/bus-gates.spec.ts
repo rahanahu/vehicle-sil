@@ -604,4 +604,268 @@ describe('createBusGates headless controller', () => {
     expect(ctrl.state.get().rows[0]!.block).toBe('incompatible');
     ctrl.close();
   });
+
+  it('preserves sending and queued rowWrites across setGates() filter hide/restore cycles', async () => {
+    const gate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: true,
+    };
+    const ctrl = createBusGates(front, { gates: [gate] });
+    client.connect();
+    sockets.last().open();
+    await deliver(
+      makeHello(),
+      { type: 'synced', run_id: '1', last_seq: null },
+      {
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 100,
+        paused: true,
+        peers: {
+          Engine: {
+            sample_ms: 100,
+            values: {
+              'ecu.connected': true,
+              'ecu.bus.CAN1.connected': true,
+              'ecu.bus.CAN1.tx': true,
+              'ecu.bus.CAN1.rx': true,
+            },
+          },
+        },
+      },
+    );
+
+    // Start a write (sending), hide via search filter, then restore while still sending.
+    ctrl.selectMode('Engine', 'CAN1', 'rx-cut');
+    expect(ctrl.state.get().rows[0]!.busy).toBe(true);
+    expect(ctrl.state.get().rows[0]!.pendingMode).toBe('rx-cut');
+
+    ctrl.setGates([]);
+    expect(ctrl.state.get().rows).toEqual([]);
+    ctrl.setGates([gate]);
+    expect(ctrl.state.get().rows[0]!.busy).toBe(true);
+    expect(ctrl.state.get().rows[0]!.pendingMode).toBe('rx-cut');
+
+    // Still busy -> clicking another mode must remain blocked (no second HTTP request).
+    ctrl.selectMode('Engine', 'CAN1', 'tx-cut');
+    expect(http.requests).toHaveLength(1);
+
+    // Transition to queued, hide via filter, then restore -> queued state stays intact.
+    http.expectOne('api/write').flush({ run_id: '1', operation: 12 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctrl.state.get().rows[0]!.busy).toBe(false);
+    expect(ctrl.state.get().rows[0]!.queuedCount).toBe(1);
+    expect(ctrl.state.get().rows[0]!.pendingMode).toBe('rx-cut');
+
+    ctrl.setGates([]);
+    ctrl.setGates([gate]);
+    expect(ctrl.state.get().rows[0]!.queuedCount).toBe(1);
+    expect(ctrl.state.get().rows[0]!.pendingMode).toBe('rx-cut');
+    expect(ctrl.state.get().rows[0]!.writeStatus).toEqual({ kind: 'queued', seq: 12 });
+
+    // Settle operation -> clears cleanly.
+    await deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 12,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: { state: 'applied', applied_at_ms: 150, late: false, reason: null },
+      },
+    });
+    expect(ctrl.state.get().rows[0]!.queuedCount).toBe(0);
+    expect(ctrl.state.get().rows[0]!.pendingMode).toBeNull();
+    expect(ctrl.state.get().rows[0]!.writeStatus).toEqual({ kind: 'applied', atMs: 150 });
+    ctrl.close();
+  });
+
+  it('deduplicates unchanged snapshots on high-frequency session events and skips empty watches', async () => {
+    const ctrl = createBusGates(front);
+    client.connect();
+    sockets.last().open();
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: null });
+
+    const listener = vi.fn();
+    const snapBefore = ctrl.state.get();
+    ctrl.state.subscribe(listener);
+    expect(listener).not.toHaveBeenCalled();
+
+    // Unrelated time event updates session.time without changing bus-gate state -> 0 notifications & same reference.
+    sockets.last().send({
+      type: 'event',
+      stream_seq: nextSeq++,
+      run_id: '1',
+      event: { seq: 2, t_ms: 200, event: 'time', sim_ms: 200, speed: 1, actual_speed: 1 },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(listener).not.toHaveBeenCalled();
+    expect(ctrl.state.get()).toBe(snapBefore);
+
+    // Explicit partial gate with zero bool axes does not send an empty watch frame.
+    const watchCountBefore = sockets
+      .last()
+      .sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ).length;
+    ctrl.setGates([
+      {
+        peer: 'Engine',
+        peerConnected: true,
+        network: 'EMPTY',
+        hasEcuConnected: false,
+        ecuConnectedWritable: false,
+        connected: null,
+        tx: null,
+        rx: null,
+        complete: false,
+        writable: false,
+      },
+    ]);
+    await Promise.resolve();
+    const watchCountAfter = sockets
+      .last()
+      .sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ).length;
+    expect(watchCountAfter).toBe(watchCountBefore);
+    ctrl.close();
+  });
+
+  it('matches Front parity for phase:null sessions and post-close reconnecting GuiClient', async () => {
+    client.connect();
+    sockets.last().open();
+    const startingHello = makeHello();
+    (startingHello.session as Record<string, unknown>)['launcher_state'] = null;
+    await deliver(startingHello, { type: 'synced', run_id: '1', last_seq: null });
+
+    // Newly created session with phase: null is 'starting' (live: false) on both Front and raw GuiClient.
+    const clientCtrl = createBusGates(client);
+    const frontCtrl = createBusGates(front);
+    expect(clientCtrl.state.get().live).toBe(false);
+    expect(frontCtrl.state.get().live).toBe(false);
+    clientCtrl.close();
+    frontCtrl.close();
+
+    // Close socket so client enters reconnect backoff, then advance into connecting with lastClose != null.
+    sockets.last().close(1006, 'dropped');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.connection.state.get()).toBe('connecting');
+    expect(client.connection.lastClose.get()).not.toBeNull();
+
+    // Constructing createBusGates(client) mid-reconnect matches Front ('disconnected', not 'connecting').
+    const reconnectGate = {
+      peer: 'Engine',
+      peerConnected: true,
+      network: 'CAN1',
+      hasEcuConnected: true,
+      ecuConnectedWritable: true,
+      connected: 'ecu.bus.CAN1.connected',
+      tx: 'ecu.bus.CAN1.tx',
+      rx: 'ecu.bus.CAN1.rx',
+      complete: true,
+      writable: true,
+    };
+    const reconnClient = createBusGates(client, { gates: [reconnectGate] });
+    const reconnFront = createBusGates(front, { gates: [reconnectGate] });
+    expect(reconnClient.state.get().rows[0]!.block).toBe('disconnected');
+    expect(reconnFront.state.get().rows[0]!.block).toBe('disconnected');
+    reconnClient.close();
+    reconnFront.close();
+  });
+
+  it('blocks writes during run=starting, stays non-live while link=connecting, and guards re-entrant close in selectMode', async () => {
+    const ctrl = createBusGates(front);
+    client.connect();
+    sockets.last().open();
+
+    // 1. Genuine phase === 'starting' with varsState === 'ready': live=false, block='not-ready', no POST api/write.
+    const startingMsg = makeHello();
+    (startingMsg.session.launcher_state as Record<string, unknown>)['phase'] = 'starting';
+    await deliver(startingMsg, { type: 'synced', run_id: '1', last_seq: null });
+    expect(front.status.get().run).toBe('starting');
+    expect(ctrl.state.get().live).toBe(false);
+    expect(ctrl.state.get().rows[0]!.block).toBe('not-ready');
+    expect(ctrl.state.get().rows[0]!.canWrite).toBe(false);
+    ctrl.selectMode('Engine', 'CAN1', 'rx-cut');
+    expect(http.requests).toHaveLength(0);
+
+    // Also starting a new run after a crash while POST api/run is in flight.
+    await deliver(
+      makeHello({ sessionState: 'crashed', launcherRunning: false, varsState: 'ready' }),
+      { type: 'synced', run_id: '1', last_seq: null },
+    );
+    expect(ctrl.state.get().rows[0]!.block).toBe('ended');
+    const startPromise = front.run.start({}, { file: 'simulation.yaml' });
+    expect(front.status.get().run).toBe('starting');
+    expect(ctrl.state.get().live).toBe(false);
+    expect(ctrl.state.get().rows[0]!.block).toBe('not-ready');
+    expect(ctrl.state.get().rows[0]!.disabled).toBe(true);
+    ctrl.selectMode('Engine', 'CAN1', 'rx-cut');
+    expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+    // Cancel pending api/run request cleanly
+    http
+      .expectOne('api/run')
+      .flush({ message: 'cancelled' }, { status: 409, statusText: 'Conflict' });
+    await startPromise.catch(() => undefined);
+
+    // 2. While link === 'connecting' after TCP reconnect (pre-synced), stay live=false even if another watch holds cached values.
+    await deliver(makeHello({ runId: '2' }), { type: 'synced', run_id: '2', last_seq: null });
+    const peerWatch = client.variables.watch([
+      { peer: 'Engine', name: 'ecu.connected' },
+      { peer: 'Engine', name: 'ecu.bus.CAN1.connected' },
+      { peer: 'Engine', name: 'ecu.bus.CAN1.tx' },
+      { peer: 'Engine', name: 'ecu.bus.CAN1.rx' },
+    ]);
+    await deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '2',
+      sim_ms: 100,
+      paused: false,
+      peers: {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'ecu.connected': true,
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+          },
+        },
+      },
+    });
+    expect(ctrl.state.get().live).toBe(true);
+    expect(ctrl.state.get().rows[0]!.state.mode).toBe('rx-cut');
+
+    // Drop WS, advance to reconnect socket open BEFORE hello/synced -> link is 'connecting'.
+    sockets.last().close(1006, 'dropped');
+    await vi.advanceTimersByTimeAsync(1000);
+    sockets.last().open();
+    expect(front.status.get().link).toBe('connecting');
+    expect(ctrl.state.get().live).toBe(false);
+    expect(ctrl.state.get().rows[0]!.block).toBe('connecting');
+    expect(ctrl.state.get().rows[0]!.state.mode).toBe('unknown');
+    peerWatch.close();
+
+    // 3. Re-entrancy guard: synchronous subscriber calling close() during selectMode prevents POST api/write.
+    await deliver(makeHello({ runId: '3' }), { type: 'synced', run_id: '3', last_seq: null });
+    expect(ctrl.state.get().rows[0]!.canWrite).toBe(true);
+    ctrl.state.subscribe((snap) => {
+      if (snap.writeStatus === 'sending') {
+        ctrl.close();
+      }
+    });
+    ctrl.selectMode('Engine', 'CAN1', 'disconnected');
+    expect(http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+  });
 });

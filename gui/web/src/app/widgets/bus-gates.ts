@@ -22,6 +22,7 @@ import {
 } from '@vehicle-sil/gui-client';
 import { GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
+import { reasonLine } from './control-labels';
 import { ReasonLine, blockText, writeText } from './labels';
 import { Visibility } from './visibility';
 
@@ -126,7 +127,13 @@ function statusDisplayOf(state: BusGateState): {
 
 function busGateBlockLine(block: BusGateBlockKind | null, reason: Reason | null): ReasonLine {
   if (block === null || block === 'read-only') return { text: '', english: false };
-  if (block === 'rejected' || block === 'incompatible' || block === 'connecting') {
+  if (block === 'connecting') {
+    return reasonLine(
+      'pause',
+      reason ?? { code: 'connecting', message: 'connecting to the GUI server' },
+    );
+  }
+  if (block === 'rejected' || block === 'incompatible') {
     return reason ? { text: reason.message, english: true } : blockText('disconnected', null);
   }
   return blockText(block, block === 'launcher' ? reason : null);

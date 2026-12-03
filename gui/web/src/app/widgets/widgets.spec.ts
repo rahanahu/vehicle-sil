@@ -959,8 +959,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
 
-    // 1. Before connection opens (or when closed), connection block takes priority over read-only.
-    expect(text(fixture, 'bus-gate-block')).not.toBe('');
+    // 1. Before connection opens (or when closed), connection block takes priority over read-only
+    // and displays the localized connecting message rather than raw English.
+    expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
 
     fake.sockets[0].open();
     await deliver(
