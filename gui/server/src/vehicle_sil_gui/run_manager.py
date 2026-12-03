@@ -203,7 +203,7 @@ class RunManager:
         return self._can_source_order
 
     def is_run_active(self) -> bool:
-        return self._starting or self.run_facts().running
+        return self._starting or self._prepares_in_flight > 0 or self.run_facts().running
 
     def push_allowed(self) -> None:
         self._push_allowed()
@@ -571,7 +571,12 @@ class RunManager:
             self.not_closing()
             start = allowed_start(self.facts(), self.run_facts().running)
             if start["reason"] in ("already-running", "starting"):
-                raise Refused(409, "already-running", "a simulation is running: stop it before preparing another")
+                message = (
+                    start["message"]
+                    if self._can_monitor_active() and start["message"]
+                    else "a simulation is running: stop it before preparing another"
+                )
+                raise Refused(409, "already-running", message)
             yield
         finally:
             self._prepares_in_flight -= 1
@@ -581,7 +586,21 @@ class RunManager:
     async def prepare(self, req: PrepareRequest, raw_file: object) -> dict:
         config = self._configs.resolve(raw_file)
         await self.ensure_usable()
+        self.not_closing()
+        if self._can_monitor_active():
+            raise Refused(
+                409,
+                "already-running",
+                "an external CAN monitor is active: disconnect it before starting a simulation",
+            )
         why_not = await self._no_variables()
+        self.not_closing()
+        if self._can_monitor_active():
+            raise Refused(
+                409,
+                "already-running",
+                "an external CAN monitor is active: disconnect it before starting a simulation",
+            )
         want_control = why_not is None
         disable = tuple(req.disable or ())
         enable = tuple(req.enable or ())
@@ -606,6 +625,13 @@ class RunManager:
             want_control=want_control,
             cached_hot_decision=cached_hot_decision,
         )
+        if self._can_monitor_active():
+            await self.runtime.release_config(config.relative)
+            raise Refused(
+                409,
+                "already-running",
+                "an external CAN monitor is active: disconnect it before starting a simulation",
+            )
         return {"instance": self.instance}
 
     async def start_run(self, req: RunRequest, body: dict) -> dict:

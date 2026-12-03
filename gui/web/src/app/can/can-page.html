@@ -211,7 +211,7 @@
             [placeholder]="'silkit://127.0.0.1:8500'"
             [disabled]="isExternalActive() || externalBusy()"
             [value]="externalUri()"
-            (input)="externalUri.set(extUriInput.value)"
+            (input)="onExternalUriInput(extUriInput.value)"
           />
         </label>
         <label class="f-ctl">
@@ -224,7 +224,7 @@
             [placeholder]="'CAN1'"
             [disabled]="isExternalActive() || externalBusy()"
             [value]="externalNetworks()"
-            (input)="externalNetworks.set(extNetInput.value)"
+            (input)="onExternalNetworksInput(extNetInput.value)"
           />
         </label>
         <label class="f-ctl">
@@ -238,7 +238,7 @@
             i18n-placeholder
             [disabled]="isExternalActive() || externalBusy()"
             [value]="externalParticipantName()"
-            (input)="externalParticipantName.set(extNameInput.value)"
+            (input)="onExternalNameInput(extNameInput.value)"
           />
         </label>
         @if (isExternalActive()) {
@@ -318,7 +318,7 @@
         </div>
       </div>
 
-      @if (externalMonitor() === null && (replay.faults.length > 0 || activeFaults().length > 0)) {
+      @if (replay.faults.length > 0 || activeFaults().length > 0) {
         <app-can-fault-banner
           [faults]="replay.faults"
           [activeFaults]="activeFaults()"

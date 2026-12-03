@@ -358,14 +358,106 @@ def test_can_monitor_start_stop_race_and_premature_exit_hardening(monkeypatch: p
             await asyncio.sleep(0.02)
             release.set()
 
-            st_start, _ = await start_task
+            st_start, start_body = await start_task
             st_stop, stop_body = await stop_task
-            assert st_start == 200
+            assert st_start == 409
+            assert start_body["error"]["code"] == "already-running"
             assert st_stop == 200
             assert stop_body["monitor"] is None
             assert env.server.can_monitor.is_active() is False
             assert len(spawned) == 1
             assert spawned[0].returncode is not None
+
+        monkeypatch.undo()
+
+        # 1b. Cancelling CanMonitorManager.start() mid-_cancel_starting wait kills child (B1)
+        #     and shutdown() during start returns 503 shutting-down (B2).
+        monkeypatch.setenv("REPLAY_MONITOR_FAULT", "ignore-stop")
+        async with in_process_gui(CONFIGS) as env:
+            env.server.can_monitor._stop_grace_s = 2.0
+            real_wait = cm_mod.process.wait_bounded
+            wait_entered = asyncio.Event()
+            spawned_b1: list[asyncio.subprocess.Process] = []
+            real_start_b1 = cm_mod.process.start
+
+            async def track_start(*args, **kwargs):
+                proc = await real_start_b1(*args, **kwargs)
+                spawned_b1.append(proc)
+                env.server.can_monitor._cancel_starting = True
+                return proc
+
+            async def slow_wait(proc, timeout):
+                wait_entered.set()
+                return await real_wait(proc, timeout)
+
+            monkeypatch.setattr(cm_mod.process, "start", track_start)
+            monkeypatch.setattr(cm_mod.process, "wait_bounded", slow_wait)
+
+            from vehicle_sil_gui.contracts import CanMonitorStartRequest
+
+            start_task = asyncio.create_task(
+                env.server.can_monitor.start(
+                    CanMonitorStartRequest(registry_uri="silkit://127.0.0.1:8500", networks=["CAN1"])
+                )
+            )
+            await asyncio.wait_for(wait_entered.wait(), timeout=5.0)
+            assert env.server.can_monitor._starting_proc is spawned_b1[0]
+            start_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await start_task
+            assert env.server.can_monitor._starting_proc is None
+            assert await real_wait(spawned_b1[0], 2.0) is True
+            assert spawned_b1[0].returncode is not None
+
+        monkeypatch.undo()
+
+        # 1c. Concurrent POST /api/prepare vs POST /api/can-monitor enforces mutual exclusion (B3),
+        #     and POST /api/prepare while monitor is active returns monitor-specific 409 message.
+        async with in_process_gui(CONFIGS) as env:
+            # First verify 409 message when monitor is active.
+            st_m, _ = await env.client.post(
+                "api/can-monitor",
+                {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
+            )
+            assert st_m == 200
+            st_prep, prep_body = await env.client.post("api/prepare", {"file": "simulation.yaml"})
+            assert st_prep == 409
+            assert prep_body["error"]["code"] == "already-running"
+            assert "external CAN monitor" in prep_body["error"]["message"]
+            st_stop, _ = await env.client.post("api/can-monitor/stop", {})
+            assert st_stop == 200
+
+            # Also verify invalid registry_uri names `registry_uri`, not `--external-registry`.
+            st_bad, bad_body = await env.client.post(
+                "api/can-monitor",
+                {"registry_uri": "silkit://192.0.2.10:8500", "networks": ["CAN1"]},
+            )
+            assert st_bad == 400
+            assert "registry_uri" in bad_body["error"]["message"]
+            assert "--external-registry" not in bad_body["error"]["message"]
+
+            # Now race POST /api/prepare in flight against POST /api/can-monitor.
+            real_ensure = env.server.runs.ensure_usable
+            prep_entered = asyncio.Event()
+            prep_release = asyncio.Event()
+
+            async def slow_ensure():
+                prep_entered.set()
+                await prep_release.wait()
+                return await real_ensure()
+
+            monkeypatch.setattr(env.server.runs, "ensure_usable", slow_ensure)
+            prep_task = asyncio.create_task(env.client.post("api/prepare", {"file": "simulation.yaml"}))
+            await asyncio.wait_for(prep_entered.wait(), timeout=5.0)
+            st_mon_race, mon_race_body = await env.client.post(
+                "api/can-monitor",
+                {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]},
+            )
+            assert st_mon_race == 409
+            assert mon_race_body["error"]["code"] == "already-running"
+            prep_release.set()
+            st_prep_race, _ = await prep_task
+            assert st_prep_race == 200
 
         monkeypatch.undo()
 

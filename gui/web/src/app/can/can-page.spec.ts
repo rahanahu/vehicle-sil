@@ -1719,7 +1719,84 @@ describe('CanPage replay & cross-navigation', () => {
     expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(2);
   });
 
-  it('hides CanFaultBanner when an external CAN monitor is attached', async () => {
+  it('hides CanFaultBanner in live external monitor mode and preserves it in Replay after monitor ends', async () => {
+    // 1. Live external monitor mode renders no CanFaultBanner and issues no /api/runs/* queries
+    fake.last().open();
+    fake.last().send({
+      type: 'hello',
+      vehicle_sil_gui: 5,
+      version: '0.1.0',
+      instance: 'inst-1',
+      stream_seq: 1,
+      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+      session: null,
+      allowed: {
+        start: { ok: true, reason: null, message: null, caution: null },
+        stop: { ok: true, reason: null, message: null, caution: null },
+        force: { ok: true, reason: null, message: null, caution: null },
+        save: { ok: true, reason: null, message: null, caution: null },
+      },
+      replay: null,
+      can_monitor: {
+        id: 'can-monitor-fault-iso',
+        registry_uri: 'silkit://127.0.0.1:9500',
+        networks: ['CAN1', 'CAN2'],
+        participant_name: 'ReloadMon',
+        state: 'recording',
+        error: null,
+        can: {
+          state: 'recording',
+          reason: null,
+          networks: ['CAN1', 'CAN2'],
+          total_frames: 0,
+          kept_frames: 0,
+          oldest_seq: null,
+          latest_seq: 0,
+          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    expect(byId('can-fault-banner')).toBeNull();
+    expect(byId('can-replay-fault-chips')).toBeNull();
+    expect(httpMock.match((req) => req.url.includes('api/runs/'))).toHaveLength(0);
+
+    // Panel inputs sync from attached external monitor on reload when untouched
+    (byId('can-external-toggle') as HTMLButtonElement).click();
+    await settle();
+    expect((byId('can-external-uri') as HTMLInputElement).value).toBe('silkit://127.0.0.1:9500');
+    expect((byId('can-external-networks') as HTMLInputElement).value).toBe('CAN1, CAN2');
+    expect((byId('can-external-name') as HTMLInputElement).value).toBe('ReloadMon');
+
+    // 2. After external monitor ends (externalMonitor() remains non-null with state: 'ended'),
+    //    opening a .timeline.json Replay with faults must still render CanFaultBanner!
+    fake.last().send({
+      type: 'can_status',
+      run_id: null,
+      can: {
+        state: 'ended',
+        reason: null,
+        networks: ['CAN1', 'CAN2'],
+        total_frames: 0,
+        kept_frames: 0,
+        oldest_seq: null,
+        latest_seq: 0,
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      },
+      monitor: {
+        id: 'can-monitor-fault-iso',
+        registry_uri: 'silkit://127.0.0.1:9500',
+        networks: ['CAN1', 'CAN2'],
+        participant_name: 'ReloadMon',
+        state: 'ended',
+        error: null,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
     queryParams$.next(convertToParamMap({ timeline: '/api/timeline/fault-ext', at: '120' }));
     await settle();
     httpMock.expectOne('api/timeline/fault-ext').flush(
@@ -1749,10 +1826,62 @@ describe('CanPage replay & cross-navigation', () => {
       ),
     );
     await settle();
+
     expect(byId('can-fault-banner')).not.toBeNull();
     expect(byId('can-replay-fault-chips')).not.toBeNull();
+    expect(el().querySelectorAll('[data-testid="can-active-fault-item"]')).toHaveLength(1);
+  });
 
-    // Attaching an external monitor hides CanFaultBanner and issues no /api/runs/* queries
+  it('keeps externalActionError across WS session ticks during a Live Run and clears it on source switch', async () => {
+    const allowed = {
+      start: { ok: false, reason: 'already-running', message: 'running', caution: null },
+      stop: { ok: true, reason: null, message: null, caution: null },
+      force: { ok: true, reason: null, message: null, caution: null },
+      save: { ok: true, reason: null, message: null, caution: null },
+    };
+    const runningSession = (runId: string, timeMs: number) => ({
+      id: runId,
+      run_t0_ms: 0,
+      file: 'sim.yaml',
+      speed: '1',
+      state: 'running' as const,
+      phase: 'running' as const,
+      stop: 'none' as const,
+      last_seq: timeMs,
+      last_t_ms: timeMs,
+      time: { at_ms: timeMs, paused: false, speed: '1' },
+      last_command: null,
+      launcher_state: null,
+      allowed,
+      timeline_url: null,
+      intent: { record_can: true },
+      check: null,
+      participants: [],
+      findings: [],
+      result: null,
+      launcher: {
+        mode: 'cold' as const,
+        pid: 1,
+        running: true,
+        process_alive: true,
+        exit_code: null,
+        signal: null,
+        silent_s: null,
+      },
+      log: {},
+      problems: [],
+      can: {
+        state: 'recording' as const,
+        reason: null,
+        networks: ['CAN1'],
+        total_frames: 0,
+        kept_frames: 0,
+        oldest_seq: null,
+        latest_seq: 0,
+        dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      },
+    });
+
     fake.last().open();
     fake.last().send({
       type: 'hello',
@@ -1760,40 +1889,166 @@ describe('CanPage replay & cross-navigation', () => {
       version: '0.1.0',
       instance: 'inst-1',
       stream_seq: 1,
-      runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
-      session: null,
-      allowed: {
-        start: { ok: true, reason: null, message: null, caution: null },
-        stop: { ok: true, reason: null, message: null, caution: null },
-        force: { ok: true, reason: null, message: null, caution: null },
-        save: { ok: true, reason: null, message: null, caution: null },
-      },
+      runtime: { mode: 'cold', state: 'running', config: 'sim.yaml', reason: null, message: null },
+      session: runningSession('run-err-1', 10),
+      allowed,
       replay: null,
-      can_monitor: {
-        id: 'can-monitor-fault-iso',
-        registry_uri: 'silkit://127.0.0.1:8500',
-        networks: ['CAN1'],
-        participant_name: null,
-        state: 'recording',
-        error: null,
-        can: {
-          state: 'recording',
-          reason: null,
-          networks: ['CAN1'],
-          total_frames: 0,
-          kept_frames: 0,
-          oldest_seq: null,
-          latest_seq: 0,
-          dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
-        },
-      },
+      can_monitor: null,
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
+    // Flush initial overview queries for run-err-1
+    for (const req of httpMock.match((r) => r.url.includes('api/runs/run-err-1/can/'))) {
+      req.flush(
+        req.request.url.includes('/summary')
+          ? {
+              retention: {
+                total_frames: 0,
+                retained_frames: 0,
+                dropped_frames: 0,
+                untimed_dropped: 0,
+                oldest_seq: null,
+                latest_seq: 0,
+                retained_from_ns: null,
+                retained_to_ns: null,
+                retained_from_ms: null,
+                retained_to_ms: null,
+                dropped_from_ns: null,
+                dropped_before_ns: null,
+                dropped_from_ms: null,
+                dropped_before_ms: null,
+                capacity_bytes: 1024,
+                used_bytes: 0,
+              },
+              networks: [],
+            }
+          : {
+              retention: {
+                total_frames: 0,
+                retained_frames: 0,
+                dropped_frames: 0,
+                untimed_dropped: 0,
+                oldest_seq: null,
+                latest_seq: 0,
+                retained_from_ns: null,
+                retained_to_ns: null,
+                retained_from_ms: null,
+                retained_to_ms: null,
+                dropped_from_ns: null,
+                dropped_before_ns: null,
+                dropped_from_ms: null,
+                dropped_before_ms: null,
+                capacity_bytes: 1024,
+                used_bytes: 0,
+              },
+              from_ns: 0,
+              to_ns: 0,
+              from_ms: 0,
+              to_ms: 0,
+              buckets: [],
+              approximate: false,
+              complete: true,
+              cursor_seq: null,
+            },
+      );
+    }
+    await settle();
 
-    expect(byId('can-fault-banner')).toBeNull();
-    expect(byId('can-replay-fault-chips')).toBeNull();
-    expect(httpMock.match((req) => req.url.includes('api/runs/'))).toHaveLength(0);
+    // Open external panel and trigger a 409 already-running response
+    (byId('can-external-toggle') as HTMLButtonElement).click();
+    await settle();
+    (byId('can-external-connect') as HTMLButtonElement).click();
+    await settle();
+    httpMock.expectOne('api/can-monitor').flush(
+      {
+        error: {
+          code: 'already-running',
+          message:
+            'a simulation run is active: stop the run before attaching an external CAN monitor',
+          detail: null,
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await settle();
+    expect(byId('can-external-error')?.textContent).toContain('a simulation run is active');
+
+    // Incoming WS session/time ticks during the same Live Run must NOT erase externalActionError
+    fake.last().send({
+      type: 'session',
+      stream_seq: 2,
+      session: runningSession('run-err-1', 100),
+      allowed,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    expect(byId('can-external-error')?.textContent).toContain('a simulation run is active');
+
+    // Switching to a new Live Run clears stale externalActionError
+    fake.last().send({
+      type: 'session',
+      stream_seq: 3,
+      session: runningSession('run-err-2', 0),
+      allowed,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+    for (const req of httpMock.match((r) => r.url.includes('api/runs/run-err-2/can/'))) {
+      req.flush(
+        req.request.url.includes('/summary')
+          ? {
+              retention: {
+                total_frames: 0,
+                retained_frames: 0,
+                dropped_frames: 0,
+                untimed_dropped: 0,
+                oldest_seq: null,
+                latest_seq: 0,
+                retained_from_ns: null,
+                retained_to_ns: null,
+                retained_from_ms: null,
+                retained_to_ms: null,
+                dropped_from_ns: null,
+                dropped_before_ns: null,
+                dropped_from_ms: null,
+                dropped_before_ms: null,
+                capacity_bytes: 1024,
+                used_bytes: 0,
+              },
+              networks: [],
+            }
+          : {
+              retention: {
+                total_frames: 0,
+                retained_frames: 0,
+                dropped_frames: 0,
+                untimed_dropped: 0,
+                oldest_seq: null,
+                latest_seq: 0,
+                retained_from_ns: null,
+                retained_to_ns: null,
+                retained_from_ms: null,
+                retained_to_ms: null,
+                dropped_from_ns: null,
+                dropped_before_ns: null,
+                dropped_from_ms: null,
+                dropped_before_ms: null,
+                capacity_bytes: 1024,
+                used_bytes: 0,
+              },
+              from_ns: 0,
+              to_ns: 0,
+              from_ms: 0,
+              to_ms: 0,
+              buckets: [],
+              approximate: false,
+              complete: true,
+              cursor_seq: null,
+            },
+      );
+    }
+    await settle();
+    expect(byId('can-external-error')).toBeNull();
   });
 });
 

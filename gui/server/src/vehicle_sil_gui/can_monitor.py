@@ -50,6 +50,8 @@ def _has_control_char(value: str) -> bool:
 def _validate_start_request(req: CanMonitorStartRequest) -> None:
     uri_err = external_registry_uri_error(req.registry_uri)
     if uri_err is not None:
+        if uri_err.startswith("--external-registry"):
+            uri_err = "registry_uri" + uri_err[len("--external-registry") :]
         raise Refused(400, "invalid-field", uri_err)
     if not (1 <= len(req.networks) <= 32):
         raise Refused(400, "invalid-field", "networks must contain between 1 and 32 network names")
@@ -163,6 +165,7 @@ class CanMonitorManager:
         self._starting = False
         self._cancel_starting = False
         self._start_done: asyncio.Event | None = None
+        self._starting_proc: asyncio.subprocess.Process | None = None
         self._current: CanMonitorSession | None = None
 
     def bind_hub(self, hub: Hub, on_can_activity: Callable[[], None] = _noop) -> None:
@@ -216,7 +219,12 @@ class CanMonitorManager:
                     "a simulation run is active: stop the run before attaching an external CAN monitor",
                 )
             if self._cancel_starting:
-                return self.response_payload()
+                self._not_closing()
+                raise Refused(
+                    409,
+                    "already-running",
+                    "CAN monitor start was stopped before it finished",
+                )
             if CAN_MONITOR_FEATURE not in self._launcher.features:
                 raise Refused(
                     400,
@@ -239,6 +247,8 @@ class CanMonitorManager:
                     f"failed to start vehicle_sil_launch monitor: {exc}",
                 ) from None
 
+            self._starting_proc = proc
+            proc_handed_off = False
             try:
                 self._not_closing()
                 if self._is_run_active():
@@ -247,35 +257,47 @@ class CanMonitorManager:
                         "already-running",
                         "a simulation run is active: stop the run before attaching an external CAN monitor",
                     )
-            except BaseException:
-                process.kill_tree(proc)
-                process.close_pipes(proc)
-                raise
+                if self._cancel_starting:
+                    await self._send_stdin_stop(proc)
+                    if not await process.wait_bounded(proc, self._stop_grace_s):
+                        process.kill_tree(proc)
+                        await process.wait_bounded(proc, process.KILL_WAIT_S)
+                    process.close_pipes(proc)
+                    self._starting_proc = None
+                    proc_handed_off = True
+                    self._not_closing()
+                    raise Refused(
+                        409,
+                        "already-running",
+                        "CAN monitor start was stopped before it finished",
+                    )
 
-            if self._cancel_starting:
-                await self._send_stdin_stop(proc)
-                if not await process.wait_bounded(proc, self._stop_grace_s):
-                    process.kill_tree(proc)
-                    await process.wait_bounded(proc, process.KILL_WAIT_S)
-                process.close_pipes(proc)
+                self._monitor_seq += 1
+                mon = CanMonitorSession(
+                    monitor_id=f"can-monitor-{self._monitor_seq}",
+                    registry_uri=req.registry_uri,
+                    networks=list(req.networks),
+                    participant_name=req.participant_name,
+                    started_order=self._next_source_order(),
+                    limits=self._can_limits,
+                    proc=proc,
+                )
+                self._current = mon
+                self._starting_proc = None
+                proc_handed_off = True
+                started_monitor = mon
+                mon.task = asyncio.create_task(self._supervise(mon))
+                self._broadcast_status(mon)
+                self._on_can_activity()
                 return self.response_payload()
-
-            self._monitor_seq += 1
-            mon = CanMonitorSession(
-                monitor_id=f"can-monitor-{self._monitor_seq}",
-                registry_uri=req.registry_uri,
-                networks=list(req.networks),
-                participant_name=req.participant_name,
-                started_order=self._next_source_order(),
-                limits=self._can_limits,
-                proc=proc,
-            )
-            self._current = mon
-            started_monitor = mon
-            mon.task = asyncio.create_task(self._supervise(mon))
-            self._broadcast_status(mon)
-            self._on_can_activity()
-            return self.response_payload()
+            except BaseException:
+                if not proc_handed_off:
+                    if proc.returncode is None:
+                        process.kill_tree(proc)
+                    process.close_pipes(proc)
+                raise
+            finally:
+                self._starting_proc = None
         finally:
             self._starting = False
             start_done = self._start_done
@@ -307,6 +329,9 @@ class CanMonitorManager:
             await self._stop_session(mon)
 
     def kill_all(self) -> None:
+        starting_proc = self._starting_proc
+        if starting_proc is not None:
+            process.kill_tree(starting_proc)
         mon = self._current
         if mon is not None and mon.proc is not None:
             process.kill_tree(mon.proc)

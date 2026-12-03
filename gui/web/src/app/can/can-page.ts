@@ -367,7 +367,11 @@ export class CanPage {
   protected readonly externalNetworks = signal('CAN1');
   protected readonly externalParticipantName = signal('');
   protected readonly externalBusy = signal(false);
-  protected readonly externalActionError = signal<string | null>(null);
+  protected readonly externalActionError = linkedSignal<string, string | null>({
+    source: this.activeSourceKey,
+    computation: () => null,
+  });
+  private externalInputsDirty = false;
 
   protected readonly snapshot = this.monitor.snapshot;
   protected readonly summary = this.monitor.summary;
@@ -644,16 +648,14 @@ export class CanPage {
     this.isReplay() ? findNearestFrameMatch(this.filteredFrames(), this.focusAtMs()) : null,
   );
 
-  /** リプレイタイムラインに含まれる通信障害一覧（外部モニター接続時は表示しない）。 */
+  /** リプレイタイムラインに含まれる通信障害一覧。 */
   protected readonly replayFaults = computed<readonly CanReplayFault[]>(() =>
-    this.isReplay() && this.externalMonitor() === null ? (this.replayModel()?.faults ?? []) : [],
+    this.isReplay() ? (this.replayModel()?.faults ?? []) : [],
   );
 
   /** 現在のリプレイカーソル時刻で有効な通信障害一覧（半開区間 `[effectiveStartMs, effectiveEndMs)`）。 */
   protected readonly activeFaults = computed<readonly CanReplayFault[]>(() =>
-    this.isReplay() && this.externalMonitor() === null
-      ? activeFaultsAt(this.replayFaults(), this.replayCursorAtMs())
-      : [],
+    this.isReplay() ? activeFaultsAt(this.replayFaults(), this.replayCursorAtMs()) : [],
   );
 
   /** 有効な障害にタップ位置非対称性（RX 遮断・両方向遮断・ECU ゲート）が含まれるか。 */
@@ -904,6 +906,16 @@ export class CanPage {
       this.clearLiveThrottleTimer();
       this.clearServerFilterTimer();
       this.queryController.dispose();
+    });
+
+    // 未編集の入力欄は接続中の外部モニター設定へ同期する
+    effect(() => {
+      const ext = this.externalMonitor();
+      if (ext !== null && !this.externalInputsDirty) {
+        this.externalUri.set(ext.registry_uri);
+        this.externalNetworks.set(ext.networks.join(', '));
+        this.externalParticipantName.set(ext.participant_name ?? '');
+      }
     });
 
     // 実行切替・記録開始/終了時にサーバーの保持統計と密度バケットを同期する（リプレイ・外部接続時は停止）
@@ -1303,6 +1315,21 @@ export class CanPage {
     this.externalPanelOpen.update((open) => !open);
   }
 
+  protected onExternalUriInput(value: string): void {
+    this.externalInputsDirty = true;
+    this.externalUri.set(value);
+  }
+
+  protected onExternalNetworksInput(value: string): void {
+    this.externalInputsDirty = true;
+    this.externalNetworks.set(value);
+  }
+
+  protected onExternalNameInput(value: string): void {
+    this.externalInputsDirty = true;
+    this.externalParticipantName.set(value);
+  }
+
   protected async connectExternal(): Promise<void> {
     const uri = this.externalUri().trim();
     const networks = [
@@ -1334,6 +1361,7 @@ export class CanPage {
         networks,
         ...(name ? { participant_name: name } : {}),
       });
+      this.externalInputsDirty = false;
     } catch (error) {
       this.externalActionError.set(errorMessage(error));
     } finally {
