@@ -47,6 +47,10 @@ export interface Snapshot {
   awaitingRunSession?: boolean;
   /** A stop of this page for the current run was confirmed by `POST api/stop-session`. */
   stopConfirmed?: boolean;
+  /** Latest virtual time reported by a `values` frame of the active run. */
+  valuesSimMs?: number | null;
+  /** Run id that `valuesSimMs` belongs to. */
+  valuesSession?: string | null;
 }
 
 // --- link, run, result ----------------------------------------------------------------------------
@@ -189,8 +193,18 @@ export function clockOf(s: Snapshot): FrontClock {
   const time = session?.time ?? null;
   const live = isRunActive(session);
   const pacing = state?.pacing;
+  let simMs = simMsOf(session ?? null);
+  if (
+    session !== null &&
+    live &&
+    session.result === null &&
+    s.valuesSession === session.id &&
+    s.valuesSimMs != null
+  ) {
+    simMs = simMs === null ? s.valuesSimMs : Math.max(simMs, s.valuesSimMs);
+  }
   return {
-    sim_ms: simMsOf(session ?? null),
+    sim_ms: simMs,
     speed: state?.speed ?? null,
     // The last time event may be from before the pause: nothing moves while it stands still
     actual_speed: state?.paused === true ? null : (time?.actualSpeed ?? null),

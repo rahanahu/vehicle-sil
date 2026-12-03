@@ -612,6 +612,141 @@ describe('Connection', () => {
     });
   });
 
+  describe('implicit autoBatchMs tracking', () => {
+    it('shrinks implicit batching, reschedules an in-flight timer, steps up, caps at BATCH_MS, and restores on null', async () => {
+      const c = connection();
+      const got = batches(c);
+      c.connect();
+      fake.last().open();
+
+      // Default BATCH_MS = 100
+      fake.last().send({ n: 1 });
+      vi.advanceTimersByTime(BATCH_MS - 1);
+      expect(got).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(got).toEqual([[{ n: 1 }]]);
+
+      // Mid-timer reschedule with remaining > 0: armed at t=100 for deadline t=200; at t=110 shrink to 20 -> deadline t=120
+      fake.last().send({ n: 2 });
+      vi.advanceTimersByTime(10);
+      c.setAutoBatchMs(20);
+      vi.advanceTimersByTime(9);
+      expect(got).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(got).toHaveLength(2);
+      expect(got[1]).toEqual([{ n: 2 }]);
+
+      // Subsequent batch uses 20 ms
+      fake.last().send({ n: 3 });
+      vi.advanceTimersByTime(19);
+      expect(got).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(got).toHaveLength(3);
+      expect(got[2]).toEqual([{ n: 3 }]);
+
+      // Step up from 20 ms to 50 ms does not lengthen an already-armed 20 ms timer, then applies to next batch
+      fake.last().send({ n: 4 });
+      vi.advanceTimersByTime(5);
+      c.setAutoBatchMs(50);
+      vi.advanceTimersByTime(15);
+      expect(got).toHaveLength(4);
+      expect(got[3]).toEqual([{ n: 4 }]);
+
+      fake.last().send({ n: 5 });
+      vi.advanceTimersByTime(49);
+      expect(got).toHaveLength(4);
+      vi.advanceTimersByTime(1);
+      expect(got).toHaveLength(5);
+      expect(got[4]).toEqual([{ n: 5 }]);
+
+      // Mid-timer reschedule where desiredDeadline <= now flushes immediately on microtask
+      c.setAutoBatchMs(null); // restores 100 ms
+      fake.last().send({ n: 6 });
+      vi.advanceTimersByTime(30);
+      expect(got).toHaveLength(5);
+      c.setAutoBatchMs(20); // desiredDeadline = start + 20 < now (start + 30)
+      expect(got).toHaveLength(5);
+      await Promise.resolve();
+      expect(got).toHaveLength(6);
+      expect(got[5]).toEqual([{ n: 6 }]);
+
+      // Capped at BATCH_MS (100 ms) even when asked for 500 ms
+      c.setAutoBatchMs(500);
+      fake.last().send({ n: 7 });
+      vi.advanceTimersByTime(BATCH_MS - 1);
+      expect(got).toHaveLength(6);
+      vi.advanceTimersByTime(1);
+      expect(got).toHaveLength(7);
+      expect(got[6]).toEqual([{ n: 7 }]);
+
+      // Restores to BATCH_MS on null
+      c.setAutoBatchMs(20);
+      c.setAutoBatchMs(null);
+      fake.last().send({ n: 8 });
+      vi.advanceTimersByTime(20);
+      expect(got).toHaveLength(7);
+      vi.advanceTimersByTime(BATCH_MS - 20);
+      expect(got).toHaveLength(8);
+      expect(got[7]).toEqual([{ n: 8 }]);
+      c.close();
+    });
+
+    it('never overrides an explicit batchMs option (0, 100, or 250)', async () => {
+      // Explicit batchMs: 0 stays microtask-immediate
+      const zero = new Connection({
+        url: 'ws://127.0.0.1:1/ws',
+        socket: fake.factory,
+        greeting: () => [],
+        batchMs: 0,
+      });
+      const zeroGot = batches(zero);
+      zero.connect();
+      fake.last().open();
+      zero.setAutoBatchMs(50);
+      zero.setAutoBatchMs(null);
+      fake.last().send({ k: 'zero' });
+      await Promise.resolve();
+      expect(zeroGot).toEqual([[{ k: 'zero' }]]);
+      zero.close();
+
+      // Explicit batchMs: 100 is not shrunk to 20
+      const hundred = new Connection({
+        url: 'ws://127.0.0.1:1/ws',
+        socket: fake.factory,
+        greeting: () => [],
+        batchMs: 100,
+      });
+      const hundredGot = batches(hundred);
+      hundred.connect();
+      fake.last().open();
+      hundred.setAutoBatchMs(20);
+      fake.last().send({ k: 'hundred' });
+      vi.advanceTimersByTime(99);
+      expect(hundredGot).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(hundredGot).toEqual([[{ k: 'hundred' }]]);
+      hundred.close();
+
+      // Explicit batchMs: 250 is not shrunk to 20
+      const slow = new Connection({
+        url: 'ws://127.0.0.1:1/ws',
+        socket: fake.factory,
+        greeting: () => [],
+        batchMs: 250,
+      });
+      const slowGot = batches(slow);
+      slow.connect();
+      fake.last().open();
+      slow.setAutoBatchMs(20);
+      fake.last().send({ k: 'slow' });
+      vi.advanceTimersByTime(249);
+      expect(slowGot).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(slowGot).toEqual([[{ k: 'slow' }]]);
+      slow.close();
+    });
+  });
+
   describe('webSocketFactory', () => {
     /** Fake globalThis.WebSocket. Remembers the arguments it was created with. */
     class Recorder {

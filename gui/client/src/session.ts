@@ -168,6 +168,7 @@ export class SessionFeed implements ClientSession {
         sessionId: string | null,
         instanceChanged: boolean,
       ) => () => void;
+      stageBatch?: (rawToDeliver: readonly unknown[], sessionId: string | null) => () => void;
     },
   ) {
     this.current = new Writable<SessionView | null>(null, Object.is, onError);
@@ -561,11 +562,18 @@ export class SessionFeed implements ClientSession {
       this.onInstance?.(instance);
       if (!sameStream()) return;
     }
+    const rawToDeliver =
+      this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
+        ? selectedRaw.slice(lastSwitchRawIndex)
+        : selectedRaw;
+    const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
     notifySession();
     notifyAllowed();
     notifyRuntime();
     notifyUnsynced?.();
     notifyVarSwitch?.();
+    if (!sameStream()) return;
+    notifyBatchStage?.();
     if (!sameStream()) return;
     for (const notice of notices) {
       this.notify(notice);
@@ -575,10 +583,6 @@ export class SessionFeed implements ClientSession {
     if (!sameStream()) return;
     if (stale > 0) this.notify(STALE_EVENTS_NOTICE, stale);
     if (!sameStream()) return;
-    const rawToDeliver =
-      this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
-        ? selectedRaw.slice(lastSwitchRawIndex)
-        : selectedRaw;
     if (rawToDeliver.length > 0) {
       callEach(this.rawListeners, [rawToDeliver, sameStream], this.onError, sameStream);
     }

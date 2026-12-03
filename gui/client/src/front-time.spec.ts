@@ -409,4 +409,205 @@ describe('the front door: time operations', () => {
       expect(await pause).toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
   });
+
+  describe('Front.clock.sim_ms alignment with values.sim_ms', () => {
+    const varsSummary = {
+      state: 'ready',
+      reason: null,
+      peers: [
+        {
+          name: 'Score',
+          connected: true,
+          variables: [
+            {
+              name: 'score.last_hit_time_ms',
+              type: 'integer',
+              role: 'output',
+              writable: false,
+              builtin: false,
+              availability: 'active',
+              unit: 'ms',
+              min: null,
+              max: null,
+              step: null,
+              description: '',
+              enum: null,
+            },
+          ],
+        },
+      ],
+      peers_omitted: 0,
+      variables_omitted: 0,
+      operations: [],
+      operations_from_seq: 0,
+    };
+
+    const valuesMsg = (runId: string, simMs: number, val: number, paused = false) => ({
+      type: 'values',
+      watch_id: 1,
+      run_id: runId,
+      sim_ms: simMs,
+      paused,
+      peers: {
+        Score: {
+          sample_ms: simMs,
+          values: { 'score.last_hit_time_ms': val },
+        },
+      },
+    });
+
+    it('advances Front.clock.sim_ms with values.sim_ms while active and notifies once on a time+values batch', async () => {
+      const rig = await running();
+      await rig.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      const seenValuesClock: (number | null)[] = [];
+      const stopVar = rig.front.variable('Score.score.last_hit_time_ms').subscribe((view) => {
+        if (view.value !== null) seenValuesClock.push(rig.front.clock.get().sim_ms);
+      });
+      const clockUpdates: (number | null)[] = [];
+      const stopClock = rig.front.clock.subscribe((c) => clockUpdates.push(c.sim_ms));
+
+      // Initial sim_ms is 500 from running()
+      expect(rig.front.clock.get().sim_ms).toBe(500);
+
+      // Single batch with both event:time(1000) and values(1020) updates Front.clock ONCE with 1020 before watch publishes
+      await rig.deliver(event(timeEvent(60, 1000)), valuesMsg('1', 1020, 1020));
+      expect(rig.front.clock.get().sim_ms).toBe(1020);
+      expect(clockUpdates).toEqual([1020]);
+      expect(seenValuesClock).toEqual([1020]);
+
+      // Subsequent values(1040) without a time event advances clock monotonically; older values(1010) do not regress
+      await rig.deliver(valuesMsg('1', 1040, 1030));
+      expect(rig.front.clock.get().sim_ms).toBe(1040);
+      expect(clockUpdates).toEqual([1020, 1040]);
+
+      await rig.deliver(valuesMsg('1', 1010, 1030));
+      expect(rig.front.clock.get().sim_ms).toBe(1040);
+      expect(clockUpdates).toEqual([1020, 1040]);
+
+      // TimeControl remains a pure projection of session time events
+      expect(rig.front.low.time.state.get().time?.simMs).toBe(1000);
+
+      stopClock();
+      stopVar();
+    });
+
+    it('resets valuesSimMs on run switch without leaking the previous run clock', async () => {
+      const rig = await running();
+      await rig.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      await rig.deliver(valuesMsg('1', 1040, 1030));
+      expect(rig.front.clock.get().sim_ms).toBe(1040);
+
+      const seenOnSwitch: { sessionId: string | null; simMs: number | null }[] = [];
+      const stopSession = rig.front.low.session.session.subscribe((s) => {
+        seenOnSwitch.push({ sessionId: s?.id ?? null, simMs: rig.front.clock.get().sim_ms });
+      });
+      const clockUpdates: (number | null)[] = [];
+      const stopClock = rig.front.clock.subscribe((c) => clockUpdates.push(c.sim_ms));
+
+      // Switch to run 2 (no time event yet -> sim_ms must immediately be null, never 1040)
+      await rig.deliver({ type: 'session', session: summary({}, 2) });
+      expect(rig.front.clock.get().sim_ms).toBeNull();
+      expect(seenOnSwitch).toEqual([{ sessionId: '2', simMs: null }]);
+      expect(clockUpdates).toEqual([null]);
+
+      // A late values frame tagged with run 1 is ignored on run 2
+      await rig.deliver(valuesMsg('1', 2000, 2000));
+      expect(rig.front.clock.get().sim_ms).toBeNull();
+
+      // Run 2 values advance run 2's clock
+      await rig.deliver(valuesMsg('2', 60, 60));
+      expect(rig.front.clock.get().sim_ms).toBe(60);
+
+      stopClock();
+      stopSession();
+    });
+
+    it('never exceeds ended, crashed, or finishing time with valuesSimMs and keeps step arrival on session state', async () => {
+      // 1. Finishing (result arrived while launcher still running)
+      const finishing = await running();
+      await finishing.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      await finishing.deliver(valuesMsg('1', 620, 620));
+      expect(finishing.front.clock.get().sim_ms).toBe(620);
+      await finishing.deliver(
+        event({
+          event: 'result',
+          t_ms: 600,
+          result: {
+            vehicle_sil_run: 3,
+            result: 'passed',
+            end: 'completed',
+            ok: true,
+            message: 'completed',
+            interrupted_by: null,
+            errors: 0,
+            warnings: 0,
+            notes: 0,
+            participants: [],
+            findings: [],
+          },
+        }),
+      );
+      // With result present, clock falls back to session time (500) rather than active valuesSimMs (620)
+      expect(finishing.front.clock.get().sim_ms).toBe(500);
+
+      // 2. Ended run
+      await finishing.deliver({
+        type: 'session',
+        session: summary({
+          state: 'ended',
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+        }),
+      });
+      await finishing.deliver(valuesMsg('1', 900, 900));
+      expect(finishing.front.clock.get().sim_ms).toBe(500);
+
+      // 3. Crashed run
+      const crashed = await running();
+      await crashed.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      await crashed.deliver(valuesMsg('1', 640, 640));
+      expect(crashed.front.clock.get().sim_ms).toBe(640);
+      await crashed.deliver({
+        type: 'session',
+        session: summary({
+          state: 'ended',
+          launcher: {
+            mode: 'direct',
+            pid: 1,
+            running: false,
+            process_alive: false,
+            exit_code: 1,
+            signal: null,
+            silent_s: null,
+          },
+        }),
+      });
+      expect(crashed.front.clock.get().sim_ms).toBe(500);
+
+      // 4. Step arrival still waits for session paused_at_ms (standsAt/onItsWay unchanged)
+      const stepping = await running(pausedState(1, 500));
+      await stepping.deliver({ type: 'variables', run_id: '1', variables: varsSummary });
+      let stepDone = false;
+      const step = stepping.front.time.step(30).then(() => (stepDone = true));
+      const id = stepping.timeBody().id;
+      await stepping.deliver(
+        event(commandEvent(60, 'step', id, { ms: 30, at_ms: 530 })),
+        event(stateEvent(2, { paused: false })),
+      );
+      // Even when values.sim_ms reaches 530, step does not resolve until paused_at_ms arrives
+      await stepping.deliver(valuesMsg('1', 530, 530, true));
+      expect(stepping.front.clock.get().sim_ms).toBe(530);
+      expect(stepDone).toBe(false);
+      await stepping.deliver(event(pausedState(3, 530)));
+      await step;
+      expect(stepDone).toBe(true);
+    });
+  });
 });

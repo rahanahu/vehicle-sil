@@ -64,6 +64,7 @@ import { webSocketUrl } from './urls';
 import { VariableBinder } from './variable-binding';
 import {
   ClientVariables,
+  VariableRef,
   WATCH_PERIOD_MS,
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
@@ -286,13 +287,20 @@ export interface ClientParts {
   http: HttpTransport;
   onError: ErrorSink;
   runControl: RunControl;
+  valuesSimMs: Readable<number | null>;
 }
 
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
+const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 
 /** Use the client's error sink for readables built on top of it. */
 export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
   return clientErrorSinks.get(client);
+}
+
+/** Check whether a variable reading is awaiting post-reconnect refresh without widening ClientVariables. */
+export function isClientVariableStale(client: GuiClient, ref: VariableRef): boolean {
+  return clientStaleChecks.get(client)?.(ref) ?? false;
 }
 
 const CLIENT_OPTION_FIELDS = new Set([
@@ -460,6 +468,8 @@ export function buildClient(options: ClientOptions): ClientParts {
         notifyCan();
       };
     },
+    stageBatch: (rawToDeliver, sessionId) =>
+      variablesFeed?.stageValuesSimMs(rawToDeliver, sessionId) ?? (() => undefined),
   });
   const session = feed;
   variablesFeed = new VariablesFeed(
@@ -478,6 +488,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       session: session.session,
     },
     options.watchPeriodMs ?? WATCH_PERIOD_MS,
+    options.batchMs === undefined ? (minMs) => connection.setAutoBatchMs(minMs) : undefined,
   );
   const variables = variablesFeed;
   canFeed = new CanFeed(
@@ -705,5 +716,6 @@ export function buildClient(options: ClientOptions): ClientParts {
       ),
   };
   clientErrorSinks.set(client, onError);
-  return { client, http, onError, runControl: run };
+  clientStaleChecks.set(client, (ref) => variables.isStale(ref));
+  return { client, http, onError, runControl: run, valuesSimMs: variables.valuesSimMs };
 }

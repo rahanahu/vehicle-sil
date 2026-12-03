@@ -18,6 +18,7 @@ import {
   WriteClockSource,
   WriteOptions,
   isObject,
+  numberOrNull,
   runIdOf,
   text,
 } from './variables-types';
@@ -78,12 +79,14 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
+  private readonly valuesSimMsValue: Writable<number | null>;
   private readonly watches: WatchRegistry;
   private readonly writes: WriteTracker;
 
   readonly state: Readable<VariablesState>;
   readonly operations: Readable<readonly OperationView[]>;
   readonly watchProblem: Readable<WatchProblem | null>;
+  readonly valuesSimMs: Readable<number | null>;
 
   constructor(
     link: VariablesLink,
@@ -93,19 +96,23 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     limits: () => WatchLimits = () => ({}),
     clock?: WriteClockSource,
     defaultWatchPeriodMs: number = WATCH_PERIOD_MS,
+    onMinPeriodChange?: (minPeriodMs: number | null) => void,
   ) {
     this.stateValue = new Writable<VariablesState>(NO_VARIABLES, Object.is, onError);
     this.operationsValue = new Writable<readonly OperationView[]>([], Object.is, onError);
     this.problemValue = new Writable<WatchProblem | null>(null, Object.is, onError);
+    this.valuesSimMsValue = new Writable<number | null>(null, Object.is, onError);
     this.state = this.stateValue.readonly();
     this.operations = this.operationsValue.readonly();
     this.watchProblem = this.problemValue.readonly();
+    this.valuesSimMs = this.valuesSimMsValue.readonly();
     this.watches = new WatchRegistry({
       send: (message) => link.send(message),
       onError,
       limits,
       defaultWatchPeriodMs,
       clearProblem: () => this.problemValue.set(null),
+      ...(onMinPeriodChange ? { onMinPeriodChange } : {}),
     });
     this.writes = new WriteTracker({
       http,
@@ -200,6 +207,37 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   ): () => void {
     if (instance !== null) this.instanceId = instance;
     return this.prepareEnter(sessionId, instanceChanged, sessionId === null ? 'off' : 'unknown');
+  }
+
+  /**
+   * Advances `valuesSimMs` from any matching-run `values` frames in the incoming batch before
+   * `SessionFeed` notifies `session` subscribers, returning the deferred notification.
+   */
+  stageValuesSimMs(batch: readonly unknown[], sessionId: string | null): () => void {
+    if (sessionId === null || this.stateValue.get().session !== sessionId) {
+      return () => undefined;
+    }
+    let next: number | null = null;
+    for (const m of batch) {
+      if (
+        !isObject(m) ||
+        m['type'] !== 'values' ||
+        runIdOf(m['run_id']) !== sessionId ||
+        !isObject(m['peers'])
+      ) {
+        continue;
+      }
+      const simMs = numberOrNull(m['sim_ms']);
+      if (simMs === null) continue;
+      const floor = next ?? this.lastValuesSimMs;
+      if (floor === null || simMs > floor) {
+        next = simMs;
+      }
+    }
+    if (next === null) return () => undefined;
+    this.lastValuesSimMs = next;
+    this.writes.evaluateAllWaiters();
+    return this.valuesSimMsValue.setDeferred(next);
   }
 
   private receive(batch: readonly unknown[], current: () => boolean = () => true): void {
@@ -330,6 +368,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           this.watches.takeValues(message, touched, (simMs) => {
             if (this.lastValuesSimMs === null || simMs > this.lastValuesSimMs) {
               this.lastValuesSimMs = simMs;
+              this.valuesSimMsValue.set(simMs);
               this.writes.evaluateAllWaiters();
             }
           });
@@ -427,11 +466,13 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     this.lastValuesSimMs = null;
     this.watches.clearReadingsAndHistories();
     const initial = { ...NO_VARIABLES, session, status };
+    const notifyValuesSimMs = this.valuesSimMsValue.setDeferred(null);
     const notifyOperations = this.operationsValue.setDeferred([]);
     const notifyState = this.stateValue.setDeferred(initial);
     const notifyWatches = this.watches.deferClearHandleValues();
     this.writes.failForRunSwitch(session, force);
     return () => {
+      notifyValuesSimMs();
       notifyOperations();
       notifyState();
       notifyWatches();

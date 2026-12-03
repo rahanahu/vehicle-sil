@@ -114,7 +114,7 @@ function normalizeSameOriginTimelinePath(rawUrl: string, baseUrl: string): strin
 }
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
-  const { client: low, http, onError, runControl } = buildClient(options);
+  const { client: low, http, onError, runControl, valuesSimMs } = buildClient(options);
 
   let counter = 0;
   const stamp = () => ++counter;
@@ -142,6 +142,8 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
     busy: actions.busyForCurrent(),
     awaitingRunSession: actions.isAwaitingRunSession(),
     stopConfirmed: actions.isStopConfirmed(),
+    valuesSimMs: valuesSimMs.get(),
+    valuesSession: low.variables.state.get().session,
   });
 
   const sources: Readable<unknown>[] = [
@@ -233,7 +235,7 @@ function makeFront(options: ClientOptions, onClose: () => void): Front {
   );
 
   const clock: Readable<FrontClock> = derived(
-    sources,
+    [...sources, valuesSimMs],
     () => clockOf(snapshot()),
     sameData,
     onError,
