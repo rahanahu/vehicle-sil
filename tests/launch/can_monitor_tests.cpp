@@ -1118,8 +1118,25 @@ void scenario_coordinated_sync(const SuiteOptions& o)
     const auto w_exit = writer.wait_exit("coordinated writer exit");
     const auto r_exit = reader.wait_exit("coordinated reader exit");
     const auto sc_exit = sys_ctrl.wait_exit("sil-kit-system-controller exit");
-    require(w_exit.code == 0 && r_exit.code == 0 && sc_exit.code == 0,
-            "coordinated writer, reader, and system controller all exited 0");
+    if (w_exit.code != 0 || r_exit.code != 0 || sc_exit.code != 0)
+    {
+        std::ostringstream err;
+        err << "coordinated writer, reader, and system controller all exited 0 "
+            << "(writer=" << w_exit.code << ", reader=" << r_exit.code << ", sys_ctrl=" << sc_exit.code << ")";
+        if (w_exit.code != 0)
+        {
+            err << "\n=== writer ===\n" << writer.debug_dump();
+        }
+        if (r_exit.code != 0)
+        {
+            err << "\n=== reader ===\n" << reader.debug_dump();
+        }
+        if (sc_exit.code != 0)
+        {
+            err << "\n=== sys_ctrl ===\n" << sys_ctrl.debug_dump();
+        }
+        require(false, err.str());
+    }
 
     const PeerSummary ws = parse_peer_summary(writer_summary);
     const PeerSummary rs = parse_peer_summary(reader_summary);

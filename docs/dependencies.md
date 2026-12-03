@@ -231,6 +231,7 @@ The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied
 | 0006 | Coordinated participants (the ECUs of a run) | A participant that the run does not require (a mistyped `--name`, for example) can leave Error again during the start. `ParticipantRuntime::start()` still fails for it, but SIL Kit may not take its stop, so it can stay for up to `shutdown_timeout` and hold the virtual time of all participants at 0 meanwhile. Rarely, `start()` returns and the participant then runs no step and reports nothing. |
 | 0007 | Every program compiled with the SIL Kit headers that starts a lifecycle (the change is in the header-only C++ API). It matters for a process that creates and destroys participants one after the other, such as `vehicle_sil_launch serve` | With MinGW, one Win32 `Event` handle more for each participant that started its lifecycle (see "[MinGW GCC (`winpthreads`): `std::recursive_mutex` leaks a Win32 `Event` handle on destruction](#mingw-gcc-winpthreads-stdrecursive_mutex-leaks-a-win32-event-handle-on-destruction)"). |
 | 0008 | The participant that creates the network simulator (`vehicle_sil_can_bus_simulator`) | `INetworkSimulator::GetControllerMetadata` is unavailable, so the simulator cannot resolve `(participantName, controllerName, networkName)` for a `ControllerDescriptor` (targeted CAN fault rules cannot match controllers by participant or controller name). |
+| 0009 | `sil-kit-system-controller` (used by `launch_can_monitor.coordinated_sync`) | Under AddressSanitizer, `sil-kit-system-controller` can abort at shutdown with `stack-use-after-scope` when a coordinated peer disconnects after `WaitForFinalState()` returns. |
 
 The registry that `vehicle_sil_launch run` starts, and the executables built with vehicle-sil, have all patches applied.
 
@@ -531,8 +532,9 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 | [0006](#0006-the-lifecycle-does-not-leave-error-when-a-wait-of-the-start-ends) | The lifecycle does not leave Error when a wait of the start ends |
 | [0007](#0007-join-the-thread-that-startlifecycle-starts-in-the-c-api) | Joins the thread that `StartLifecycle()` starts in the C++ API |
 | [0008](#0008-expose-controller-service-descriptor-metadata-in-the-network-simulator) | Exposes controller service descriptor metadata in the network simulator |
+| [0009](#0009-destroy-the-participant-before-silkitcontroller-in-sil-kit-system-controller) | Destroys the participant before `SilKitController` in `sil-kit-system-controller` |
 
-**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007 and 0008, upstream `main` has not been checked).
+**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007, 0008 and 0009, upstream `main` has not been checked).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 
@@ -613,6 +615,16 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 **Upstream reproduction test**: `Test_CapiNetSim.netsim_function_mapping`, `Test_CapiNetSim.netsim_nullpointer_params`, and `Test_HourglassNetSim.SilKit_Experimental_NetworkSimulator_GetControllerMetadata` (in the patch).
 
 **Verification**: Verified with the upstream unit tests (including strict C11 header checks) and with `can_netsim.*` of vehicle-sil (including concurrent lookup and interoperability with unmodified `libSilKit` standard participants).
+
+### 0009: Destroy the participant before SilKitController in sil-kit-system-controller
+
+**Description**: In `Utilities/SilKitSystemController/SystemController.cpp`, `main()` previously declared `participant` before `SilKitController controller`. `SilKitController` registers `SetParticipantConnectedHandler`, `SetParticipantDisconnectedHandler`, and `AddSystemStateHandler` callbacks capturing `this`, which are invoked on the participant's VAsio I/O worker thread. When `controller.WaitForFinalState()` returned and the enclosing `try` block exited, `controller` was destroyed before `participant`, leaving the I/O thread running while `controller` was out of scope. Having `SilKitController` own `std::unique_ptr<SilKit::IParticipant> _participant` as its last data member guarantees `_participant` is destroyed (and its I/O worker joined) before any other `SilKitController` member is destroyed.
+
+**Why vehicle-sil needs it**: `launch_can_monitor.coordinated_sync` launches `sil-kit-system-controller` alongside coordinated peers. When the peers disconnect concurrently with `sil-kit-system-controller` exiting `main()`, AddressSanitizer reports `stack-use-after-scope` on `controller` inside `OnParticipantDisconnected`, aborting `sil-kit-system-controller` with exit code 1.
+
+**Upstream reproduction test**: None (reproduced with `launch_can_monitor.coordinated_sync` of vehicle-sil under AddressSanitizer).
+
+**Verification**: Verified by running `launch_can_monitor.coordinated_sync` under `linux-clang-asan` in a 32-worker × 100-iteration stress test (3,200 runs; before the patch, 6 of 32 workers reproduced the `stack-use-after-scope` abort; after the patch, 0 of 32 workers failed) and running `launch_can_monitor.*` under `linux-clang-tsan`.
 
 ## Updating the upstream version
 
