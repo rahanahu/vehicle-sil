@@ -602,13 +602,10 @@ export class BusGates {
   private stopWatchSub: (() => void) | null = null;
   private activeWatchKey = '';
   private watchNeedsSeed = false;
+  private staleWatchValues: WatchValues | null = null;
   private boundaryGen = 0;
   private nextToken = 0;
   private lastBoundaryKey: string | null = null;
-  private needsSync =
-    OFFLINE_LINKS.has(this.front.status.get().link) ||
-    (this.front.status.get().link === 'connecting' &&
-      this.client.connection.lastClose.get() !== null);
   private alive = true;
 
   /** Live values may be displayed only while synced online and the variable API is ready. */
@@ -892,9 +889,6 @@ export class BusGates {
     const status = this.front.status.get();
     const varsState = this.client.variables.state.get();
     const session = this.client.session.session.get();
-    if (status.link === 'online') this.needsSync = false;
-    else if (OFFLINE_LINKS.has(status.link)) this.needsSync = true;
-
     const live = this.isLiveNow(status, varsState.status, session);
     const instance = this.client.session.currentTarget()?.instance ?? '';
     const sessionId = varsState.session ?? session?.id ?? '';
@@ -913,35 +907,20 @@ export class BusGates {
       this.lastBoundaryKey = nextKey;
       this.resetState(live);
     }
-    const canWatch =
-      live ||
-      (status.link === 'connecting' &&
-        !this.needsSync &&
-        !RUN_STOP_STATES.has(status.run) &&
-        session?.state !== 'ended' &&
-        session?.state !== 'crashed' &&
-        varsState.status === 'ready');
-    const shouldWatch = this.visible() && canWatch && this.currentGates.length > 0;
-    this.syncWatch(this.currentGates, shouldWatch, live);
+    const shouldWatch = this.visible() && live && this.currentGates.length > 0;
+    this.syncWatch(this.currentGates, shouldWatch);
   }
 
   private resetState(live: boolean): void {
     const prevValues = this.latestValues();
+    if (prevValues !== null) this.staleWatchValues = prevValues;
     this.boundaryGen += 1;
     this.rowWrites.set(new Map());
-    if (!live) {
-      this.latestValues.set(null);
-      return;
-    }
-    const current = this.activeWatch?.values.get() ?? null;
-    this.latestValues.set(current !== null && current !== prevValues ? current : null);
+    this.latestValues.set(null);
+    this.watchNeedsSeed = live;
   }
 
-  private syncWatch(
-    gates: readonly BusGateNetwork[],
-    shouldWatch: boolean,
-    seedFromCache: boolean,
-  ): void {
+  private syncWatch(gates: readonly BusGateNetwork[], shouldWatch: boolean): void {
     if (!shouldWatch || gates.length === 0) {
       this.closeWatch();
       return;
@@ -949,9 +928,13 @@ export class BusGates {
     const refs = watchRefsFor(gates);
     const nextKey = watchKeyOf(refs);
     if (nextKey === this.activeWatchKey && this.activeWatch !== null) {
-      if (seedFromCache && this.watchNeedsSeed) {
+      if (this.watchNeedsSeed) {
         this.watchNeedsSeed = false;
-        this.latestValues.set(this.activeWatch.values.get());
+        const current = this.activeWatch.values.get();
+        if (current !== this.staleWatchValues) {
+          this.staleWatchValues = null;
+          this.latestValues.set(current);
+        }
       }
       return;
     }
@@ -959,11 +942,11 @@ export class BusGates {
     this.activeWatchKey = nextKey;
     const watch = this.client.variables.watch(refs);
     this.activeWatch = watch;
-    this.watchNeedsSeed = !seedFromCache;
-    if (seedFromCache) this.latestValues.set(watch.values.get());
+    this.latestValues.set(watch.values.get());
     this.stopWatchSub = watch.values.subscribe((vals) => {
       if (!this.alive) return;
       this.watchNeedsSeed = false;
+      this.staleWatchValues = null;
       this.latestValues.set(vals);
     });
   }
@@ -975,6 +958,7 @@ export class BusGates {
     this.activeWatch = null;
     this.activeWatchKey = '';
     this.watchNeedsSeed = false;
+    this.staleWatchValues = null;
     this.latestValues.set(null);
   }
 }

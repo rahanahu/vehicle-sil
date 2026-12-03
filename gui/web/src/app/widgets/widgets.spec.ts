@@ -801,10 +801,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, false, {
         'ecu.connected': true,
         'ecu.bus.CAN1.connected': true,
@@ -905,10 +904,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, false, {
         'ecu.bus.CAN1.connected': true,
         'ecu.bus.CAN1.tx': true,
@@ -967,16 +965,21 @@ describe('variable widgets', () => {
       ),
     ).toHaveLength(0);
 
-    // Opening socket and delivering hello BEFORE synced stays connecting (non-live display).
+    // Opening socket and delivering hello BEFORE synced stays connecting (non-live display and 0 watches).
     fake.sockets[0].open();
     await deliver(fixture, hello('ready', '1'));
     expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
     expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+    expect(
+      fake.sockets[0].sent.filter(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+      ),
+    ).toHaveLength(0);
 
     // Syncing online opens watch and displays live readings; read-only stays disabled with quiet block text.
+    await deliver(fixture, synced('1'));
     await deliver(
       fixture,
-      synced('1'),
       values(100, false, {
         'ecu.connected': true,
         'ecu.bus.CAN1.connected': true,
@@ -1097,10 +1100,9 @@ describe('variable widgets', () => {
     fixture.componentRef.setInput('gates', [can1Gate]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, true, {
         'ecu.connected': true,
         'ecu.bus.CAN1.connected': true,
@@ -1162,10 +1164,9 @@ describe('variable widgets', () => {
     ]);
     fixture.detectChanges();
     fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
     await deliver(
       fixture,
-      hello('ready', '1'),
-      synced('1'),
       values(100, true, {
         'ecu.connected': true,
         'ecu.bus.CAN1.connected': true,
@@ -1245,8 +1246,7 @@ describe('variable widgets', () => {
     await deliver(fixture, operation(24, 'applied', true, { applied_at_ms: 130 }));
   });
 
-  it('BusGates suppresses pre-sync watch when mounted while offline and transitioning to connecting', async () => {
-    // Establish a connection via ServerConnection, go live, then drop it offline BEFORE mounting BusGates.
+  it('BusGates suppresses pre-sync watch when mounted mid-reconnect after hello (before synced) and never resurrects stale values on double live boundary reset', async () => {
     const first = TestBed.createComponent(BusGates);
     const gate = {
       peer: 'Engine',
@@ -1270,14 +1270,15 @@ describe('variable widgets', () => {
     await vi.advanceTimersByTimeAsync(2000);
     const reconnectSocket = fake.sockets[fake.sockets.length - 1]!;
 
-    // Mount a fresh BusGates while offline, then transition to connecting (open + hello without synced).
-    const fixture = TestBed.createComponent(BusGates);
-    fixture.componentRef.setInput('gates', [gate]);
-    fixture.detectChanges();
+    // Deliver hello BEFORE mounting BusGates (so Connection has already cleared lastClose, while synced has not arrived).
     reconnectSocket.open();
     reconnectSocket.send({ ...hello('ready', '1'), stream_seq: nextStreamSeq++ });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [gate]);
     fixture.detectChanges();
+    await Promise.resolve();
 
     expect(text(fixture, 'bus-gate-block')).toContain('サーバーと揃うまで、操作できません');
     expect(
@@ -1286,14 +1287,47 @@ describe('variable widgets', () => {
       ),
     ).toHaveLength(0);
 
-    // Once synced arrives, watch opens cleanly.
+    // Once synced arrives, watch opens cleanly and receives live values.
     reconnectSocket.send({ ...synced('1'), stream_seq: nextStreamSeq++ });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     fixture.detectChanges();
-    expect(
-      reconnectSocket.sent.filter(
-        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
-      ),
-    ).toHaveLength(1);
+    const watchMsg = reconnectSocket.sent.find(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+    ) as { id: number } | undefined;
+    expect(watchMsg).toBeDefined();
+
+    reconnectSocket.send({
+      ...values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': false,
+      }),
+      watch_id: watchMsg!.id,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    const row = element<HTMLLIElement>(fixture, '[data-testid="bus-gate-row"]');
+    expect(row.dataset['mode']).toBe('rx-cut');
+
+    // Consecutive live boundary resets (r1 -> r2 -> r3) while watch still returns r1 values must stay unknown.
+    const activeWatch = (
+      fixture.componentInstance as unknown as { activeWatch: { values: { get: () => unknown } } }
+    ).activeWatch;
+    const staleR1 = activeWatch.values.get();
+    const origGet = activeWatch.values.get;
+    activeWatch.values.get = () => staleR1;
+    reconnectSocket.send({ ...hello('ready', '2'), stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('2'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(row.dataset['mode']).toBe('unknown');
+
+    reconnectSocket.send({ ...hello('ready', '3'), stream_seq: nextStreamSeq++ });
+    reconnectSocket.send({ ...synced('3'), stream_seq: nextStreamSeq++ });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(row.dataset['mode']).toBe('unknown');
+    activeWatch.values.get = origGet;
   });
 });

@@ -101,7 +101,8 @@ function readBoolValue(
   name: string | null,
 ): boolean | null {
   if (!values || name === null) return null;
-  const raw = values[peer]?.[name]?.value;
+  const peerValues = Object.hasOwn(values, peer) ? values[peer] : undefined;
+  const raw = peerValues && Object.hasOwn(peerValues, name) ? peerValues[name]?.value : undefined;
   return typeof raw === 'boolean' ? raw : null;
 }
 
@@ -293,16 +294,11 @@ export class VsilBusGatesElement extends Part {
 
     const varsApi = client.low?.variables;
     const sessionApi = client.low?.session;
-    const connApi = client.low?.connection;
     const sessionReadable = sessionApi?.session;
     const currentInstance = (): string | null =>
       sessionApi && typeof sessionApi.currentTarget === 'function'
         ? (sessionApi.currentTarget()?.instance ?? null)
         : null;
-    const hasClosedBefore = (): boolean =>
-      connApi !== undefined &&
-      typeof connApi.lastClose?.get === 'function' &&
-      connApi.lastClose.get() !== null;
 
     let activeWatch: VariableWatch | null = null;
     let stopWatchValues: (() => void) | null = null;
@@ -324,7 +320,6 @@ export class VsilBusGatesElement extends Part {
     let lastSessionStopped = isSessionStopped(sessionReadable?.get() ?? null);
     let lastLink: Link = client.status.get().link;
     let lastVarsStatus: VariablesStatus = varsApi?.state.get().status ?? 'unknown';
-    let needsSync = OFFLINE_LINKS.has(lastLink) || (lastLink === 'connecting' && hasClosedBefore());
 
     const closeWatch = (): void => {
       stopWatchValues?.();
@@ -343,11 +338,10 @@ export class VsilBusGatesElement extends Part {
     };
 
     const resetPendingAndDisplayed = (): void => {
-      const prevValues = latestValues;
+      if (latestValues !== null) staleWatchValues = latestValues;
       boundaryGen += 1;
       shownToken = 0;
       shownStatus = 'idle';
-      staleWatchValues = prevValues;
       watchNeedsSeed = true;
       latestValues = null;
       for (const row of rowMap.values()) {
@@ -401,8 +395,8 @@ export class VsilBusGatesElement extends Part {
           message: 'the ECU is not connected to the Control Server now',
         };
       }
-      if (sessionView?.launcherState) {
-        const answer = launcherAnswer(sessionView.launcherState, 'write');
+      if (sessionView !== null) {
+        const answer = launcherAnswer(sessionView.launcherState ?? null, 'write');
         if (answer.reason) return answer.reason;
       }
       return null;
@@ -637,11 +631,7 @@ export class VsilBusGatesElement extends Part {
       return rowDom;
     };
 
-    const syncWatch = (
-      rows: readonly BusGateNetwork[],
-      shouldWatch: boolean,
-      seedFromCache: boolean,
-    ): void => {
+    const syncWatch = (rows: readonly BusGateNetwork[], shouldWatch: boolean): void => {
       if (!varsApi || !shouldWatch || rows.length === 0) {
         closeWatch();
         return;
@@ -649,9 +639,9 @@ export class VsilBusGatesElement extends Part {
       const refs = watchRefsFor(rows);
       const nextKey = watchKeyOf(refs);
       if (nextKey === activeWatchKey && activeWatch !== null) {
-        if (seedFromCache && watchNeedsSeed) {
-          const current = activeWatch.values.get();
+        if (watchNeedsSeed) {
           watchNeedsSeed = false;
+          const current = activeWatch.values.get();
           if (current !== staleWatchValues) {
             staleWatchValues = null;
             latestValues = current;
@@ -662,8 +652,7 @@ export class VsilBusGatesElement extends Part {
       closeWatch();
       activeWatchKey = nextKey;
       activeWatch = varsApi.watch(refs, periodMs !== undefined ? { periodMs } : undefined);
-      watchNeedsSeed = !seedFromCache;
-      if (seedFromCache) latestValues = activeWatch.values.get();
+      latestValues = activeWatch.values.get();
       stopWatchValues = activeWatch.values.subscribe((vals) => {
         watchNeedsSeed = false;
         staleWatchValues = null;
@@ -724,18 +713,8 @@ export class VsilBusGatesElement extends Part {
         : [];
       currentRows = rows;
 
-      if (s.link === 'online') needsSync = false;
-      else if (OFFLINE_LINKS.has(s.link)) needsSync = true;
-
       const live = isDisplayLive(s, varsState, sessionView);
-      const canWatch =
-        live ||
-        (s.link === 'connecting' &&
-          !needsSync &&
-          !RUN_STOP_STATES.has(s.run) &&
-          !sessionStopped &&
-          varsState.status === 'ready');
-      syncWatch(rows, canWatch, live);
+      syncWatch(rows, live);
 
       // Reconcile <li> nodes in place so updates to values/attributes never destroy a focused button.
       const keepKeys = new Set(rows.map((r) => rowKeyOf(r.peer, r.network)));

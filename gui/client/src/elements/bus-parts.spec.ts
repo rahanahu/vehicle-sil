@@ -777,7 +777,13 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['reason']).toBe('ended');
 
     // Re-entrant removal inside vsil-write-queued does not throw or emit post-close events.
-    front.cells.session.set({ state: 'running' } as unknown as SessionView);
+    front.cells.session.set({
+      state: 'running',
+      launcherState: {
+        rev: 1,
+        allowed: { write: { ok: true, reason: null, message: null, caution: null } },
+      },
+    } as unknown as SessionView);
     const enq = deferred<QueuedOperation>();
     const appliedSpy = vi.fn(async () => {
       throw new Error('should not be awaited after removal');
@@ -795,7 +801,7 @@ describe('<vsil-bus-gates>', () => {
     expect(front.subscriptions()).toBe(0);
   });
 
-  it('re-seeds fresh watch values on a live session boundary change without keeping unknown', async () => {
+  it('re-seeds fresh watch values on a live session boundary change without resurrecting stale values across double resets', async () => {
     const front = fakeFront();
     const peer = busPeer('Engine', ['CAN1']);
     const r1Values: WatchValues = {
@@ -825,7 +831,13 @@ describe('<vsil-bus-gates>', () => {
     const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
     expect(row.dataset['mode']).toBe('rx-cut');
 
-    // Switch session while staying live with the same watched ref key and fresh values already in activeWatch.values.
+    // Consecutive live session switches r1 -> r2 -> r3 while watch still returns r1Values must stay unknown.
+    front.cells.variablesState.patch({ session: 'r2' });
+    expect(row.dataset['mode']).toBe('unknown');
+    front.cells.variablesState.patch({ session: 'r3' });
+    expect(row.dataset['mode']).toBe('unknown');
+
+    // Switch to r4 with fresh values already present in activeWatch.values -> immediately re-seeds.
     currentWatchValues = {
       Engine: {
         'ecu.connected': reading(true),
@@ -834,7 +846,38 @@ describe('<vsil-bus-gates>', () => {
         'ecu.bus.CAN1.rx': reading(true),
       },
     };
-    front.cells.variablesState.patch({ session: 'r2' });
+    front.cells.variablesState.patch({ session: 'r4' });
     expect(row.dataset['mode']).toBe('disconnected');
+  });
+
+  it('blocks writes with reason=unsupported when session.launcherState is null and opens no pre-sync watch when mounted connecting', async () => {
+    const front = fakeFront();
+    startRunning(front, [busPeer('Engine', ['CAN1'])], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    front.cells.status.patch({ link: 'connecting' });
+    front.cells.session.set({
+      state: 'running',
+      launcherState: null,
+    } as unknown as SessionView);
+
+    const part = await mount(front);
+    expect(front.watchCalls).toHaveLength(0);
+
+    // Once synced online, watch opens, but launcherState === null still blocks writes as unsupported.
+    front.cells.status.patch({ link: 'online' });
+    expect(front.watchCalls).toHaveLength(1);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const rxCutBtn = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    expect(row.dataset['canWrite']).toBe('false');
+    expect(row.dataset['reason']).toBe('unsupported');
+    expect(rxCutBtn.getAttribute('aria-disabled')).toBe('true');
+    rxCutBtn.click();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
   });
 });
