@@ -395,6 +395,72 @@ def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incar
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("mode", ["F->T", "T->T", "newer-pre-disconnect"])
+def test_inflight_refresh_before_same_incarnation_reconnect_does_not_clear_awaiting_live_sample(
+    monkeypatch, mode: str
+) -> None:
+    advance = install_fake_clock(monkeypatch)
+
+    async def main() -> None:
+        v, source, _ = make()
+        v.on_synced()
+        s9 = sample(90, 9, rpm=1200)
+        source.time = running(90)
+        source.values = {"Engine": s9}
+        await v.refresh()
+        assert message(v)["peers"]["Engine"]["values"]["rpm"] == 1200
+
+        # Start an in-flight GetSnapshot that captures a pre-disconnect sample (equal seq s9 or newer s10)
+        # before the peer disconnects/reconnects on the Hub.
+        pre_reconnect = sample(95, 10, rpm=1250) if mode == "newer-pre-disconnect" else s9
+        source.time = running(95)
+        source.values["Engine"] = pre_reconnect
+        source.gate = asyncio.Event()
+        inflight = asyncio.create_task(v.refresh())
+        await settle()
+
+        # While the RPC is in flight, on_peers delivers F->T or coalesced T->T same-incarnation reconnect
+        # and Hub clears has_live_sample (subsequent GetSnapshot returns None).
+        if mode in ("F->T", "newer-pre-disconnect"):
+            v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+
+        # Release the stale pre-reconnect RPC response.
+        source.gate.set()
+        await inflight
+        source.gate = None
+
+        # Simulation pauses before the reconnected peer emits a post-reconnect live sample.
+        source.values["Engine"] = None
+        source.time = standing(100)
+        v.on_time(standing(100))
+        del source.reads[:]
+        for _ in range(15):
+            await v.refresh()
+            advance(0.02)
+
+        m = message(v)
+        expected_rpm = 1250 if mode == "newer-pre-disconnect" else 1200
+        assert (m["paused"], m["sim_ms"]) == (True, 100)
+        assert m["peers"]["Engine"]["values"]["rpm"] == expected_rpm
+        # 300ms window at STANDING_READ_S=0.25s must issue at most 2 reads (not 15 at 50 Hz).
+        assert len(source.reads) == 2
+
+        # Once a post-reconnect refresh (started after on_peers) delivers a live sample, awaiting clears
+        # and a later unexpected None without disconnect/reconnect still drops paused to False.
+        source.values["Engine"] = sample(100, 11, rpm=1300)
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1300)
+
+        source.values["Engine"] = None
+        advance(variables_mod.STANDING_READ_S + 0.05)
+        await v.refresh()
+        assert message(v)["paused"] is False
+        await v.close()
+    asyncio.run(main())
+
+
 def test_a_command_passed_on_ends_paused_until_it_is_read_again() -> None:
     async def main() -> None:
         v, source, _ = make()

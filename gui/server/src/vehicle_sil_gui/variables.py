@@ -157,9 +157,11 @@ class Variables:
         self._last: tuple[bool, int] | None = None  # the last read: (standing, the time)
         self._per_call: int | None = None  # at most this many peers in one call (None: any): more did not fit
         self._too_large: set[str] = set()  # peers whose values no answer can hold: not read (until they change)
-        # Peers whose retained `peer.sample` (same incarnation) predates a disconnect or same-incarnation
-        # re-announcement: the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives.
-        self._awaiting_live_sample: set[str] = set()
+        self._live_sample_gen = 0
+        # Peer name -> `_live_sample_gen` when `on_peers` armed it after a same-incarnation disconnect or
+        # re-announcement: the Hub may omit `snapshot` (`sample is None`) until a new live sample arrives,
+        # and an in-flight `refresh()` started before that generation must not clear the entry.
+        self._awaiting_live_sample: dict[str, int] = {}
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
         self._schema_timer: asyncio.TimerHandle | None = None
@@ -311,7 +313,7 @@ class Variables:
         for name in removed:
             self.peers.pop(name, None)
             self._too_large.discard(name)
-            self._awaiting_live_sample.discard(name)
+            self._awaiting_live_sample.pop(name, None)
             self._told_availability.pop(name, None)
             if self._since_lost is not None:
                 self._since_lost.discard(name)
@@ -332,13 +334,12 @@ class Variables:
                 peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
                 peer.version += 1
                 self._too_large.discard(peer.name)
-                self._awaiting_live_sample.discard(peer.name)
+                self._awaiting_live_sample.pop(peer.name, None)
             peer.incarnation, peer.connected = info.incarnation, info.connected
             self._take_schema(peer, info.variables)
-            if same_incarnation and peer.sample is not None:
-                self._awaiting_live_sample.add(peer.name)
-            elif peer.sample is None:
-                self._awaiting_live_sample.discard(peer.name)
+            if same_incarnation:
+                self._live_sample_gen += 1
+                self._awaiting_live_sample[peer.name] = self._live_sample_gen
             peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
                              for v in info.variables]
             show_peer_availability(peer)
@@ -393,6 +394,7 @@ class Variables:
             peer = self._take_sample(name, sample)
             if peer is not None:
                 peer.read = None
+                self._awaiting_live_sample.pop(name, None)
 
     def _take_sample(self, name: str, sample: Sample) -> _Peer | None:
         """The peer whose latest sample this now is (None: not taken)."""
@@ -403,7 +405,6 @@ class Variables:
             return None
         peer.sample, peer.decoded = sample, None
         peer.version += 1
-        self._awaiting_live_sample.discard(name)
         return peer
 
     # ---- reading from the source. Everything that asks the source for values or for their time goes through
@@ -426,6 +427,7 @@ class Variables:
                 return
             self._news = False
             epoch = self._epoch
+            live_sample_gen = self._live_sample_gen
             try:
                 read = await self._read(source, [p.name for p in peers if p.name not in self._too_large])
             except Exception:  # a source that breaks its word (SourceError only): not the end of reading
@@ -437,7 +439,12 @@ class Variables:
             if time is not None:
                 # A standstill that was called over while this was read (a command, news of the time) is not
                 # called standing by an answer that may be from before that.
-                self._take_read(time, samples, standing and epoch == self._epoch)
+                self._take_read(
+                    time,
+                    samples,
+                    standing and epoch == self._epoch,
+                    live_sample_gen=live_sample_gen,
+                )
             self._count_read(time is not None, error)
 
     async def _read(self, source: Source, names: list[str]) \
@@ -494,11 +501,19 @@ class Variables:
                 self._set_state(READY, f"the values cannot be read from the control server ({error.kind}: {error}): "
                                        "those shown are the last that were read; it is tried again")
 
-    def _take_read(self, time: TimeInfo, samples: dict[str, Sample | None], standing: bool) -> None:
+    def _take_read(
+        self,
+        time: TimeInfo,
+        samples: dict[str, Sample | None],
+        standing: bool,
+        *,
+        live_sample_gen: int | None = None,
+    ) -> None:
         if (standing, time.now_ns) != self._last:
             self._last = (standing, time.now_ns)
             self._epoch += 1  # it moved, or stands elsewhere: what was read standing before is not "now" any more
         read = _Read(time.now_ns, standing, self._epoch, asyncio.get_running_loop().time())
+        read_gen = self._live_sample_gen if live_sample_gen is None else live_sample_gen
         for name, sample in samples.items():
             peer = self.peers.get(name)
             if peer is None:
@@ -514,8 +529,9 @@ class Variables:
                 same = mine is None or not peer.connected or name in self._awaiting_live_sample
             else:
                 same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
-                if same:
-                    self._awaiting_live_sample.discard(name)
+                armed_gen = self._awaiting_live_sample.get(name)
+                if same and armed_gen is not None and read_gen >= armed_gen:
+                    self._awaiting_live_sample.pop(name, None)
             peer.read = read if same else None
 
     def _stands(self, read: _Read | None) -> bool:
